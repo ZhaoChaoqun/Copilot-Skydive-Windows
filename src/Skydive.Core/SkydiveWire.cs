@@ -203,13 +203,31 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         sb.AppendLine("- say \"JSON string\" [at=x,y color=... size=N bold bg=dark|glass|off]");
         sb.AppendLine("- done");
         sb.AppendLine();
-        sb.AppendLine("Execution rules & examples:");
-        sb.AppendLine("1. Operate naturally like a human: launch apps via Windows Search (hotkey search / sleep 250 / text AppName / press return) or click visible icons; open URLs via browser address bar (hotkey ctrl+l / text https://... / press return). Never emit deprecated open_app or open_url.");
-        sb.AppendLine("2. After desktop, capture, inspect, clipboard, or memory commands, stop the batch WITHOUT done and wait for [WIRE_RESULTS] + fresh observation.");
-        sb.AppendLine("3. Only emit done after verifying completion or for pure say/overlay/task responses.");
-        sb.AppendLine("4. Always use JSON string escaping inside say \"...\". Never wrap commands in backticks or code fences.");
-        sb.AppendLine("5. Example launch Camera: hotkey search / sleep 250 / text Camera / press return");
-        sb.AppendLine("6. Example freehand flower stroke: pen color=forestgreen w=5 group=flower 640,460 640,620");
+        sb.AppendLine("Output contract (aligned with macOS Skydive):");
+        sb.AppendLine("- Action turn: emit ONLY raw command lines, one per line. NEVER mix say, task.finish, or done into an action turn that operates on desktop UI. Batch immediate micro-steps (e.g. move X,Y + click, or hotkey search + sleep 250 + text App + press return), then STOP so you receive a fresh screenshot before interacting with newly appeared UI.");
+        sb.AppendLine("- Final reply turn: ONLY once you have observed completion in the screenshot (or for pure overlay/question turns), emit say \"JSON-escaped concise reply\" (optional task.finish) + done.");
+        sb.AppendLine("- Launch apps naturally via Windows Search (hotkey search / sleep 250 / text AppName / press return) or click visible icons; open URLs via browser address bar (hotkey ctrl+l / text https://... / press return). Never emit backticks, code fences, or deprecated open_app/open_url.");
+        sb.AppendLine();
+        sb.AppendLine("Examples:");
+        sb.AppendLine("Launch Calculator (action turn — stop after press return to observe it open):");
+        sb.AppendLine("hotkey search");
+        sb.AppendLine("sleep 250");
+        sb.AppendLine("text Calculator");
+        sb.AppendLine("press return");
+        sb.AppendLine();
+        sb.AppendLine("Click search box and submit (action turn):");
+        sb.AppendLine("move 640,90");
+        sb.AppendLine("click");
+        sb.AppendLine("text quarterly report");
+        sb.AppendLine("press return");
+        sb.AppendLine();
+        sb.AppendLine("Freehand sketch stroke:");
+        sb.AppendLine("pen color=forestgreen w=5 group=flower 640,460 640,620");
+        sb.AppendLine();
+        sb.AppendLine("Final reply turn (only after observing completion):");
+        sb.AppendLine("task.finish");
+        sb.AppendLine("say \"Done.\"");
+        sb.AppendLine("done");
 
         if (!string.IsNullOrWhiteSpace(visibleOverlaysSummary))
         {

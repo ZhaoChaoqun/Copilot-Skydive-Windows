@@ -150,6 +150,11 @@ internal static class DesktopAgentChecks
               DesktopActions.ResolveAppLaunchTarget("相机") == "microsoft.windows.camera:" &&
               DesktopActions.ResolveAppLaunchTarget("Teams") == "msteams:",
             "Windows UWP app aliases resolve Camera/相机/Teams directly");
+        Check(DesktopActions.TryTypeCalculatorKeys("123*45=", out var calcKeys) &&
+              calcKeys.SequenceEqual(new ushort[] { 0x61, 0x62, 0x63, 0x6A, 0x64, 0x65, 0x0D }) &&
+              !DesktopActions.TryTypeCalculatorKeys("你好", out _) &&
+              !DesktopActions.TryTypeCalculatorKeys(@"C:\new\tools", out _),
+            "Calculator VK mapping translates 123*45= to IME-proof numpad keys while keeping Unicode path/CJK on KEYEVENTF_UNICODE");
         _ = gate.IsSystemChromeAtPoint(new DesktopPixel(0, 0));
         Check(gate.VerifyHotkeyAllowed("ctrl+c").Code != null, "ActionGate VerifyHotkeyAllowed executes safely");
 

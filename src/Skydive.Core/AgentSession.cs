@@ -624,6 +624,8 @@ public sealed class AgentSession : IDisposable
                 bool anyFailed = false;
                 bool batchTruncated = false;
                 bool needsPostActionSettle = false;
+                bool batchHasObservingCommand = parsedCommands.Any(c => _wire.RequiresPostActionObservation(c.ToolName));
+                bool prematureCompletionSuppressed = false;
                 (double X, double Y)? lastClickImagePoint = null;
 
                 for (int i = 0; i < parsedCommands.Count; i++)
@@ -682,6 +684,12 @@ public sealed class AgentSession : IDisposable
                     }
                     else if (cmd.Action is TaskFinishAction taskFinish)
                     {
+                        if (batchHasObservingCommand)
+                        {
+                            // Suppress premature task.finish in an action turn (mirrors premature say/done suppression).
+                            prematureCompletionSuppressed = true;
+                            continue;
+                        }
                         totalToolCalls++;
                         result = ExecuteTaskCommand(() => _tasks.Finish(taskFinish.TaskId), "task.finish");
                     }
@@ -1130,6 +1138,8 @@ public sealed class AgentSession : IDisposable
                 // Continuation required: suppress / clear any premature live say from this batch.
                 if (liveSayEmittedInStep)
                     EmitSay(string.Empty);
+                if (batchSayLines.Count > 0 || executedCommands.Any(static c => c.Action is DoneAction))
+                    prematureCompletionSuppressed = true;
 
                 // Out-of-queue held-input safety on batch failure / truncation (cb87e0a).
                 if ((anyFailed || batchTruncated) && _desktop.HeldInputs.Count > 0)
@@ -1247,6 +1257,10 @@ public sealed class AgentSession : IDisposable
                     screenshotCount: continuationImages.Count,
                     recalledOnly: recalledOnly,
                     heldInputs: _desktop.HeldInputs);
+                if (prematureCompletionSuppressed)
+                {
+                    nextUserText += "\n[Notice: premature say/task.finish/done from your previous action turn was suppressed. Inspect the attached fresh screenshot carefully to verify the actual screen state; if the goal is not yet achieved, emit the next action commands, and only once verified emit say + task.finish + done.]";
+                }
                 nextImages = continuationImages;
                 isContinuation = true;
             }
