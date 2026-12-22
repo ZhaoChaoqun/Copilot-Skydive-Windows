@@ -301,79 +301,7 @@ public sealed class TrayController : IDisposable
             if (hColor == nint.Zero || bitsPtr == nint.Zero)
                 return FallbackIcon();
 
-            byte[] pixels = new byte[size * size * 4];
-            const double center = (size - 1) * 0.5;
-            const double outerRadius = 14.0;
-            const double ringRadius = 7.4;
-
-            for (int y = 0; y < size; y++)
-            {
-                for (int x = 0; x < size; x++)
-                {
-                    double dx = x - center;
-                    double dy = y - center;
-                    double dist = Math.Sqrt(dx * dx + dy * dy);
-
-                    double alphaF = Math.Clamp(outerRadius + 0.8 - dist, 0.0, 1.0);
-                    if (alphaF <= 0.0)
-                        continue;
-
-                    // Diagonal gradient: sky cyan (#38BDF8) -> vibrant blue (#3B82F6) -> violet (#8B5CF6)
-                    double t = Math.Clamp((x + y) / (double)(2 * (size - 1)), 0.0, 1.0);
-                    double r, g, b;
-                    if (t < 0.5)
-                    {
-                        double k = t * 2.0;
-                        r = Lerp(0x38, 0x3B, k);
-                        g = Lerp(0xBD, 0x82, k);
-                        b = Lerp(0xF8, 0xF6, k);
-                    }
-                    else
-                    {
-                        double k = (t - 0.5) * 2.0;
-                        r = Lerp(0x3B, 0x8B, k);
-                        g = Lerp(0x82, 0x5C, k);
-                        b = Lerp(0xF6, 0xF6, k);
-                    }
-
-                    // Soft top-left specular glow
-                    double specDx = x - 11.0;
-                    double specDy = y - 10.0;
-                    double specDist = Math.Sqrt(specDx * specDx + specDy * specDy);
-                    double spec = Math.Clamp(1.0 - specDist / 9.5, 0.0, 1.0);
-                    spec = spec * spec * 0.42;
-                    r = Lerp(r, 255.0, spec);
-                    g = Lerp(g, 255.0, spec);
-                    b = Lerp(b, 255.0, spec);
-
-                    // Crisp luminous inner halo ring + bright center core
-                    double ringDelta = Math.Abs(dist - ringRadius);
-                    double ringMix = Math.Clamp(1.25 - ringDelta, 0.0, 1.0) * 0.78;
-                    double coreMix = Math.Clamp(3.1 - dist, 0.0, 1.0) * 0.85;
-                    double whiteMix = Math.Max(ringMix, coreMix);
-                    r = Lerp(r, 255.0, whiteMix);
-                    g = Lerp(g, 255.0, whiteMix);
-                    b = Lerp(b, 255.0, whiteMix);
-
-                    // Subtle dark rim for crisp contrast against light taskbars
-                    double rim = Math.Clamp((dist - (outerRadius - 1.5)) / 1.5, 0.0, 1.0) * 0.25;
-                    r *= 1.0 - rim;
-                    g *= 1.0 - rim;
-                    b *= 1.0 - rim;
-
-                    byte a = (byte)Math.Clamp(Math.Round(alphaF * 255.0), 0, 255);
-                    byte pb = (byte)Math.Clamp(Math.Round(b * a / 255.0), 0, 255);
-                    byte pg = (byte)Math.Clamp(Math.Round(g * a / 255.0), 0, 255);
-                    byte pr = (byte)Math.Clamp(Math.Round(r * a / 255.0), 0, 255);
-
-                    int offset = (y * size + x) * 4;
-                    pixels[offset] = pb;
-                    pixels[offset + 1] = pg;
-                    pixels[offset + 2] = pr;
-                    pixels[offset + 3] = a;
-                }
-            }
-
+            byte[] pixels = TryRenderBrandIconPixels(size) ?? RenderProceduralOrbPixels(size);
             Marshal.Copy(pixels, 0, bitsPtr, pixels.Length);
 
             byte[] maskBytes = new byte[size * (size / 8)];
@@ -399,9 +327,75 @@ public sealed class TrayController : IDisposable
         }
         finally
         {
-            if (hColor != nint.Zero) DeleteObject(hColor);
             if (hMask != nint.Zero) DeleteObject(hMask);
+            if (hColor != nint.Zero) DeleteObject(hColor);
         }
+    }
+
+    private static byte[]? TryRenderBrandIconPixels(int size)
+    {
+        try
+        {
+            var bmp = new System.Windows.Media.Imaging.BitmapImage();
+            bmp.BeginInit();
+            bmp.UriSource = new Uri("pack://application:,,,/Skydive.Windows;component/Assets/brand_icon.png", UriKind.Absolute);
+            bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+            bmp.EndInit();
+            bmp.Freeze();
+
+            var dv = new System.Windows.Media.DrawingVisual();
+            using (var dc = dv.RenderOpen())
+            {
+                System.Windows.Media.RenderOptions.SetBitmapScalingMode(dv, System.Windows.Media.BitmapScalingMode.HighQuality);
+                dc.DrawImage(bmp, new Rect(0, 0, size, size));
+            }
+            var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(
+                size, size, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+            rtb.Render(dv);
+            byte[] pixels = new byte[size * size * 4];
+            rtb.CopyPixels(pixels, size * 4, 0);
+            return pixels;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static byte[] RenderProceduralOrbPixels(int size)
+    {
+        byte[] pixels = new byte[size * size * 4];
+        const double center = 15.5;
+        const double outerRadius = 14.0;
+        const double ringRadius = 7.4;
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                double dx = x - center;
+                double dy = y - center;
+                double dist = Math.Sqrt(dx * dx + dy * dy);
+                double alphaF = Math.Clamp(outerRadius + 0.8 - dist, 0.0, 1.0);
+                if (alphaF <= 0.0) continue;
+                double t = Math.Clamp((x + y) / (double)(2 * (size - 1)), 0.0, 1.0);
+                double r = t < 0.5 ? Lerp(0x38, 0x3B, t * 2) : Lerp(0x3B, 0x8B, (t - 0.5) * 2);
+                double g = t < 0.5 ? Lerp(0xBD, 0x82, t * 2) : Lerp(0x82, 0x5C, (t - 0.5) * 2);
+                double b = t < 0.5 ? Lerp(0xF8, 0xF6, t * 2) : Lerp(0xF6, 0xF6, (t - 0.5) * 2);
+                double ringDelta = Math.Abs(dist - ringRadius);
+                double ringAlpha = Math.Clamp(1.3 - ringDelta, 0.0, 1.0) * 0.65;
+                r = Math.Clamp(r + ringAlpha * 255, 0, 255);
+                g = Math.Clamp(g + ringAlpha * 255, 0, 255);
+                b = Math.Clamp(b + ringAlpha * 255, 0, 255);
+                byte a = (byte)Math.Clamp(Math.Round(alphaF * 255.0), 0, 255);
+                int idx = (y * size + x) * 4;
+                pixels[idx + 0] = (byte)Math.Round(b * a / 255.0);
+                pixels[idx + 1] = (byte)Math.Round(g * a / 255.0);
+                pixels[idx + 2] = (byte)Math.Round(r * a / 255.0);
+                pixels[idx + 3] = a;
+            }
+        }
+        return pixels;
     }
 
     private static (nint Icon, bool OwnsIcon) FallbackIcon() =>

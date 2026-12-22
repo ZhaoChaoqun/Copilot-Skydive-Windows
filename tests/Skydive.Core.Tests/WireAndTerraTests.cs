@@ -232,9 +232,15 @@ public static class WireAndTerraTests
 
         var pen = (DrawShapeAction)SkydiveWireProtocol.ParseLine("pen3 color=#3366ff w=4 group=g1 id=s1 canvas=cv1 10,20 30,40 50,60").Action;
         var penBare = (DrawShapeAction)SkydiveWireProtocol.ParseLine("pen color red w 5 1,2 3,4").Action;
+        var penMacStyle = (DrawShapeAction)SkydiveWireProtocol.ParseLine("pen hotpink 4 line smooth closed group=flower 640,360 660,330 680,360").Action;
+        var penLineAttr = (DrawShapeAction)SkydiveWireProtocol.ParseLine("pen stroke_color=forestgreen line_width=5 line=5 fill_opacity=0.6 shape_id=stem canvas_id=c1 points=640,420;640,560").Action;
         check(pen is { Kind: "pen3", Color: "#3366ff", StrokeWidth: 4, Group: "g1", Id: "s1", CanvasId: "cv1" } &&
-              pen.Points.Count == 3 && penBare is { Kind: "pen", Color: "red", StrokeWidth: 5 } && penBare.Points.Count == 2,
-            "wire pen/pen3 kv and bare options");
+              pen.Points.Count == 3 && penBare is { Kind: "pen", Color: "red", StrokeWidth: 5 } && penBare.Points.Count == 2 &&
+              penMacStyle is { Kind: "pen", Color: "hotpink", StrokeWidth: 4, Group: "flower" } &&
+              penMacStyle.Points.Count == 4 && penMacStyle.Points[0] == penMacStyle.Points[^1] &&
+              penLineAttr is { Kind: "pen", Color: "forestgreen", StrokeWidth: 5, Id: "stem", CanvasId: "c1" } &&
+              penLineAttr.Points.Count == 2,
+            "wire pen/pen3 kv, bare color/width, line/line_width, closed, and macOS attribute aliases");
 
         var erPts = (EraserAction)SkydiveWireProtocol.ParseLine("eraser w=24 10,20 30,40").Action;
         var erGrp = (EraserAction)SkydiveWireProtocol.ParseLine("eraser g1").Action;

@@ -445,6 +445,7 @@ public sealed class AgentSession : IDisposable
                     }
                 }
 
+                var stepRawWire = new StringBuilder();
                 ModelTurnOutcome outcome = await _model.StreamTurnAsync(
                     request,
                     delta =>
@@ -459,9 +460,25 @@ public sealed class AgentSession : IDisposable
                         if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                             return;
 
-                        IReadOnlyList<WireCommand> cmds = parser.Feed(delta);
-                        if (cmds.Count > 0)
-                            ProcessStreamedCommands(cmds);
+                        if (stepRawWire.Length < 16_384 && !string.IsNullOrEmpty(delta))
+                            stepRawWire.Append(delta);
+
+                        try
+                        {
+                            IReadOnlyList<WireCommand> cmds = parser.Feed(delta);
+                            if (cmds.Count > 0)
+                                ProcessStreamedCommands(cmds);
+                        }
+                        catch (Exception parseEx)
+                        {
+                            _telemetry.RecordEvent("wire.parse_error", currentTurn.TurnId, new Dictionary<string, object?>
+                            {
+                                ["step"] = step + 1,
+                                ["error"] = parseEx.Message,
+                                ["raw_wire"] = stepRawWire.ToString()
+                            });
+                            throw;
+                        }
                     },
                     turnCt).ConfigureAwait(false);
 
@@ -470,7 +487,21 @@ public sealed class AgentSession : IDisposable
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                IReadOnlyList<WireCommand> trailing = parser.Finish();
+                IReadOnlyList<WireCommand> trailing;
+                try
+                {
+                    trailing = parser.Finish();
+                }
+                catch (Exception parseEx)
+                {
+                    _telemetry.RecordEvent("wire.parse_error", currentTurn.TurnId, new Dictionary<string, object?>
+                    {
+                        ["step"] = step + 1,
+                        ["error"] = parseEx.Message,
+                        ["raw_wire"] = stepRawWire.ToString()
+                    });
+                    throw;
+                }
                 if (trailing.Count > 0)
                     ProcessStreamedCommands(trailing);
 
@@ -483,7 +514,8 @@ public sealed class AgentSession : IDisposable
                     ["status"] = outcome.Status,
                     ["response_id"] = outcome.ResponseId,
                     ["images_count"] = nextImages.Count,
-                    ["commands_parsed"] = parsedCommands.Count
+                    ["commands_parsed"] = parsedCommands.Count,
+                    ["raw_wire"] = stepRawWire.ToString()
                 });
 
                 // Plain text reply (zero Wire commands parsed).

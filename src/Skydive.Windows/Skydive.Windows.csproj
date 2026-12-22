@@ -3,10 +3,15 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\skydive.ico</ApplicationIcon>
     <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets\brand_icon.png" />
+    <Resource Include="Assets\brand_mark.png" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Azure.Core" Version="1.57.0" />
     <PackageReference Include="NAudio.Wasapi" Version="2.3.0" />
