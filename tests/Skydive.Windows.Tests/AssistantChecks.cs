@@ -22,14 +22,24 @@ internal static class AssistantChecks
         {
             var source = new Source(progress, token);
             sources.Writer.TryWrite(source);
-            return source.Final.Task;
+            return source.Final.Task.WaitAsync(token);
         });
         var pending = pane.StartVoiceAsync(new VoiceGrant(target, false, true));
-        var current = await sources.Reader.ReadAsync(limit);
+        async Task<Source> Next()
+        {
+            var next = sources.Reader.ReadAsync(limit).AsTask();
+            if (await Task.WhenAny(next, pending) == pending)
+            {
+                await pending;
+                throw new InvalidOperationException($"Voice stopped during the scroll fixture: {pane.Status.Text}");
+            }
+            return await next;
+        }
+        var current = await Next();
         foreach (var (prompt, expected) in new[] { ("向下滚动。", "down"), ("向上滚动。", "up") })
         {
             current.Final.SetResult(prompt);
-            current = await sources.Reader.ReadAsync(limit);
+            current = await Next();
             Check(pane.Answer.Text.StartsWith("已滚动列表", StringComparison.Ordinal),
                 $"Voice UIA {expected} verified: {pane.Answer.Text}");
             Check(await fixture.ReadLineAsync(limit) == expected && !handler.Bodies[^1].Contains("input_image"),
