@@ -1,3 +1,4 @@
+using System.IO;
 using System.Runtime.InteropServices;
 using Skydive.Core;
 using Windows.Graphics.Capture;
@@ -5,6 +6,7 @@ using Windows.Graphics.DirectX;
 using Windows.Graphics.DirectX.Direct3D11;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
+using Windows.Storage.Streams;
 using WinRT;
 
 namespace Skydive.Windows;
@@ -99,6 +101,27 @@ internal static class WindowOcr
             item.Closed -= OnClosed;
             pool.FrameArrived -= OnFrame;
         }
+    }
+
+    internal static async Task<WindowImage> EncodePreviewAsync(SoftwareBitmap bitmap, CancellationToken cancellation)
+    {
+        double scale = Math.Min(1, 1280d / Math.Max(bitmap.PixelWidth, bitmap.PixelHeight));
+        int width = Math.Max(1, (int)Math.Round(bitmap.PixelWidth * scale));
+        int height = Math.Max(1, (int)Math.Round(bitmap.PixelHeight * scale));
+
+        using var buffer = new InMemoryRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.JpegEncoderId, buffer).AsTask(cancellation);
+        encoder.SetSoftwareBitmap(bitmap);
+        encoder.BitmapTransform.ScaledWidth = (uint)width;
+        encoder.BitmapTransform.ScaledHeight = (uint)height;
+        await encoder.FlushAsync().AsTask(cancellation);
+        if (buffer.Size is 0 or > 4_194_304)
+            throw new LocatorException("窗口图片为空或过大，未生成预览。");
+        buffer.Seek(0);
+        using var input = buffer.AsStreamForRead();
+        var jpeg = new byte[(int)buffer.Size];
+        await input.ReadExactlyAsync(jpeg, cancellation);
+        return new WindowImage(jpeg, width, height);
     }
 
     private static GraphicsCaptureItem CreateItem(nint handle)

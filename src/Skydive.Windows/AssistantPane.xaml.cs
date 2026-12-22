@@ -1,0 +1,390 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Skydive.Core;
+
+namespace Skydive.Windows;
+
+public partial class AssistantPane : UserControl, IDisposable
+{
+    private readonly AzureResponses _service;
+    private readonly ObservableCollection<TextExchange> _history = [];
+    private readonly DispatcherTimer _watch = new() { Interval = TimeSpan.FromMilliseconds(100) };
+    private readonly DispatcherTimer _expiry = new() { Interval = TimeSpan.FromMinutes(2) };
+    private AzureConnection? _connection;
+    private CancellationTokenSource? _operation;
+    private WindowImage? _queued;
+    private WindowFrame? _capturing;
+    private Window? _detail;
+
+    public AssistantPane() : this(new AzureResponses()) { }
+
+    internal AssistantPane(AzureResponses service)
+    {
+        _service = service;
+        InitializeComponent();
+        History.ItemsSource = _history;
+        Endpoint.TextChanged += (_, _) => ApiKey.Clear();
+        _watch.Tick += (_, _) =>
+        {
+            if (_capturing is { } frame && WindowAccess.Current(frame.Target) != frame)
+                Cancel("窗口已变化，已取消截取。");
+        };
+        _expiry.Tick += (_, _) =>
+        {
+            ClearPicture();
+            Status.Text = "图片预览已过期。如需分享，请重新截取。";
+        };
+    }
+
+    private void ApplySettings(object sender, RoutedEventArgs e) =>
+        Configure(Endpoint.Text, Deployment.Text, ApiKey.Password);
+
+    private void LoadEnvironment(object sender, RoutedEventArgs e) =>
+        Configure(Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT") ?? "",
+            Environment.GetEnvironmentVariable("SKYDIVE_TERRA_MODEL") ?? "",
+            Environment.GetEnvironmentVariable("AZURE_OPENAI_API_KEY") ?? "");
+
+    private void Configure(string endpoint, string model, string key)
+    {
+        try
+        {
+            _connection = new AzureConnection(endpoint, model, key);
+            ApiKey.Clear();
+            Settings.Visibility = Visibility.Collapsed;
+            DisconnectButton.Visibility = Visibility.Visible;
+            Destination.Text = $"{_connection.Endpoint.Host} · {_connection.Deployment}";
+            ConfirmPicture.IsChecked = false;
+            ConfirmPicture.IsEnabled = true;
+            Status.Text = "配置已载入，首次发送时连接。";
+            Question.Focus();
+        }
+        catch (AssistantException error)
+        {
+            Status.Text = error.Message;
+        }
+    }
+
+    private void Disconnect(object sender, RoutedEventArgs e)
+    {
+        ResetConversation();
+        _connection = null;
+        Endpoint.Clear();
+        Deployment.Clear();
+        ApiKey.Clear();
+        ConfirmPicture.IsEnabled = false;
+        Settings.Visibility = Visibility.Visible;
+        Settings.IsExpanded = true;
+        DisconnectButton.Visibility = Visibility.Collapsed;
+        Destination.Text = "未配置 Azure · 不会发送网络请求";
+        Status.Text = "连接配置和对话已清除。";
+    }
+
+    private void ListWindows(object sender, RoutedEventArgs e)
+    {
+        ClearPicture();
+        Targets.ItemsSource = null;
+        try
+        {
+            var windows = WindowAccess.ListWindows();
+            Targets.ItemsSource = windows;
+            Targets.IsDropDownOpen = windows.Count > 0;
+            Status.Text = windows.Count == 0 ? "没有可用窗口。" : "选择来源后点击“截取并预览”，不会自动发送。";
+        }
+        catch (Win32Exception error)
+        {
+            Status.Text = $"无法列出窗口（Windows 错误 {error.NativeErrorCode}）。";
+        }
+    }
+
+    private async void Capture(object sender, RoutedEventArgs e) => await CaptureAsync();
+
+    internal async Task CaptureAsync()
+    {
+        if (_operation != null) return;
+        if (Targets.SelectedItem is not WindowTarget target)
+        {
+            Status.Text = "请先选择本次要截取的窗口。";
+            return;
+        }
+        ClearPicture();
+        ClearActive();
+        Targets.ItemsSource = null;
+        using var run = Begin("仅在本地检查并截取所选窗口…");
+        try
+        {
+            var frame = await WindowAccess.ActivateAsync(target, run.Token, message => Status.Text = message);
+            run.Token.ThrowIfCancellationRequested();
+            _capturing = frame;
+            _watch.Start();
+            var image = await WindowLocator.PreviewAsync(frame, run.Token);
+            frame.RequireCurrent(run.Token);
+            _watch.Stop();
+            _capturing = null;
+            ShowPreview(image);
+            AttachmentPicker.IsExpanded = false;
+            Window.GetWindow(this)?.Activate();
+            Status.Text = "仅在本机预览，尚未发送。请核对图片，确认不含敏感信息。";
+            Feed.ScrollToEnd();
+        }
+        catch (OperationCanceledException) when (run.IsCancellationRequested) { }
+        catch (LocatorException error)
+        {
+            if (_operation == run) Status.Text = error.Message;
+        }
+        catch (Exception error) when (error is ElementNotAvailableException or COMException or Win32Exception
+            or UnauthorizedAccessException or InvalidOperationException or ArgumentException or NotSupportedException or IOException)
+        {
+            if (_operation == run) Status.Text = $"无法预览该窗口，未发送图片（0x{error.HResult:X8}）。";
+        }
+        finally
+        {
+            if (_operation == run) End();
+        }
+    }
+
+    private void ShowPreview(WindowImage image)
+    {
+        using var stream = new MemoryStream(image.Jpeg, writable: false);
+        var preview = new BitmapImage();
+        preview.BeginInit();
+        preview.CacheOption = BitmapCacheOption.OnLoad;
+        preview.StreamSource = stream;
+        preview.EndInit();
+        preview.Freeze();
+        if (preview.PixelWidth != image.Width || preview.PixelHeight != image.Height)
+            throw new LocatorException("预览尺寸不一致，已丢弃图片。");
+        Picture.Width = PictureCanvas.Width = image.Width;
+        Picture.Height = PictureCanvas.Height = image.Height;
+        Picture.Source = preview;
+        PictureInfo.Text = $"仅本机预览 · {image.Width} × {image.Height}";
+        PreviewPanel.Visibility = ConfirmPicture.Visibility = Visibility.Visible;
+        ConfirmPicture.IsChecked = false;
+        SendButton.Content = "发送图文";
+        Scope.Text = "仅发送本次图文 · 不带历史";
+        Welcome.Visibility = Visibility.Collapsed;
+        _queued = image;
+        _expiry.Start();
+    }
+
+    private async void OnQuestionKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter || Keyboard.Modifiers != ModifierKeys.Control) return;
+        e.Handled = true;
+        await SendAsync();
+    }
+
+    private async void Send(object sender, RoutedEventArgs e) => await SendAsync();
+
+    internal async Task SendAsync()
+    {
+        if (_operation != null) return;
+        if (_connection is not { } connection)
+        {
+            Settings.IsExpanded = true;
+            Feed.ScrollToTop();
+            Status.Text = "请先配置 Azure 资源、部署名和密钥。";
+            return;
+        }
+        string question = Question.Text.Trim();
+        if (question.Length == 0)
+        {
+            Status.Text = "请先输入问题。";
+            return;
+        }
+        var image = _queued;
+        if (image != null && (!ConfirmPicture.IsEnabled || ConfirmPicture.IsChecked != true))
+        {
+            Status.Text = "请先核对并勾选本次图片授权，或移除图片后只发文字。";
+            return;
+        }
+        if (image is null)
+            ClearPicture();
+        else
+        {
+            _expiry.Stop();
+            _queued = null;
+            ConfirmPicture.IsChecked = false;
+            ConfirmPicture.Visibility = Visibility.Collapsed;
+            PictureInfo.Text = "本次图文 · 不随追问重发";
+            SendButton.Content = "发送文字";
+            Scope.Text = "Ctrl+Enter 发送 · 附最近 4 轮纯文字";
+        }
+
+        using var run = Begin("正在等待 Azure 回答…");
+        Welcome.Visibility = Visibility.Collapsed;
+        ActivePanel.Visibility = Visibility.Visible;
+        ActiveQuestion.Text = question;
+        Answer.Clear();
+        Feed.ScrollToEnd();
+        var progress = new Progress<string>(text =>
+        {
+            if (_operation != run || run.IsCancellationRequested) return;
+            Answer.Text = text;
+            Status.Text = "正在接收回答…";
+            Feed.ScrollToEnd();
+        });
+        try
+        {
+            var reply = await _service.AskAsync(connection, question, _history.ToArray(), image, progress, run.Token);
+            if (_operation != run || run.IsCancellationRequested) return;
+            Question.Clear();
+            if (image is null)
+            {
+                _history.Add(new TextExchange(question, reply.Text));
+                if (_history.Count > 4) _history.RemoveAt(0);
+                ClearActive();
+                Status.Text = "回答完成。只有最近 4 轮纯文字会随追问发送。";
+            }
+            else
+            {
+                Answer.Text = reply.Text;
+                if (reply.Hint is { } hint) MarkPicture(hint);
+                Status.Text = "图文回答完成，不加入后续文字历史。";
+                _expiry.Start();
+            }
+            Feed.ScrollToEnd();
+        }
+        catch (OperationCanceledException) when (run.IsCancellationRequested) { }
+        catch (AssistantException error)
+        {
+            if (_operation != run) return;
+            ClearActive();
+            ClearPicture();
+            Status.Text = error.Message;
+        }
+        finally
+        {
+            if (_operation == run) End();
+        }
+    }
+
+    private void MarkPicture(PictureHint hint)
+    {
+        string action = hint.Kind switch
+        {
+            HintKind.Move => "移动至",
+            HintKind.LeftClick => "单击",
+            HintKind.RightClick => "右键",
+            HintKind.MiddleClick => "中键",
+            HintKind.DoubleClick => "双击",
+            _ => throw new ArgumentOutOfRangeException(nameof(hint))
+        };
+        Canvas.SetLeft(Marker, hint.X - Marker.Width / 2);
+        Canvas.SetTop(Marker, hint.Y - Marker.Height / 2);
+        Marker.Visibility = Visibility.Visible;
+        HintLabel.Text = $"建议位置：{action} ({hint.X:0.#}, {hint.Y:0.#}) · 仅图片标注，未操作桌面";
+    }
+
+    private CancellationTokenSource Begin(string message)
+    {
+        _operation = new CancellationTokenSource();
+        Settings.IsEnabled = AttachmentPicker.IsEnabled = RemoveButton.IsEnabled = false;
+        Question.IsEnabled = SendButton.IsEnabled = false;
+        StopButton.IsEnabled = true;
+        Status.Text = message;
+        return _operation;
+    }
+
+    private void End()
+    {
+        _watch.Stop();
+        _capturing = null;
+        _operation = null;
+        Settings.IsEnabled = AttachmentPicker.IsEnabled = RemoveButton.IsEnabled = true;
+        Question.IsEnabled = SendButton.IsEnabled = true;
+        StopButton.IsEnabled = false;
+    }
+
+    private void Stop(object sender, RoutedEventArgs e) => Cancel("已停止。本轮不加入历史，已发送的数据无法撤回。");
+
+    private void Cancel(string message)
+    {
+        var run = _operation;
+        End();
+        run?.Cancel();
+        ClearActive();
+        ClearPicture();
+        Status.Text = message;
+    }
+
+    private void InspectPicture(object sender, RoutedEventArgs e)
+    {
+        if (Picture.Source is not BitmapImage image) return;
+        var area = SystemParameters.WorkArea;
+        _detail = new Window
+        {
+            Title = "Skydive · 原始预览图",
+            Owner = Window.GetWindow(this),
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Width = Math.Min(image.PixelWidth + 48, area.Width * 0.9),
+            Height = Math.Min(image.PixelHeight + 72, area.Height * 0.9),
+            Content = new ScrollViewer
+            {
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = new Image { Source = image, Width = image.PixelWidth, Height = image.PixelHeight }
+            }
+        };
+        _detail.ShowDialog();
+        _detail = null;
+    }
+
+    private void RemovePicture(object sender, RoutedEventArgs e)
+    {
+        ClearPicture();
+        Status.Text = "已移除本地图片。";
+    }
+
+    private void ClearPicture()
+    {
+        _expiry.Stop();
+        _detail?.Close();
+        _queued = null;
+        Picture.Source = null;
+        PreviewPanel.Visibility = Marker.Visibility = Visibility.Collapsed;
+        ConfirmPicture.IsChecked = false;
+        HintLabel.Text = "";
+        SendButton.Content = "发送文字";
+        Scope.Text = "Ctrl+Enter 发送 · 附最近 4 轮纯文字";
+    }
+
+    private void ClearActive()
+    {
+        ActivePanel.Visibility = Visibility.Collapsed;
+        ActiveQuestion.Text = "";
+        Answer.Clear();
+    }
+
+    private void Reset(object sender, RoutedEventArgs e) => ResetConversation();
+
+    private void ResetConversation()
+    {
+        Cancel("已清空对话和本地图片。");
+        _history.Clear();
+        Question.Clear();
+        Targets.ItemsSource = null;
+        Welcome.Visibility = Visibility.Visible;
+    }
+
+    internal void LeavePage()
+    {
+        Cancel("已结束本次操作并移除窗口图片。");
+        Targets.ItemsSource = null;
+    }
+
+    public void Dispose()
+    {
+        ResetConversation();
+        _connection = null;
+        ApiKey.Clear();
+        _service.Dispose();
+    }
+}

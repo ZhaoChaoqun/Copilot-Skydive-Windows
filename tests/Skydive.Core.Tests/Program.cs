@@ -60,5 +60,6 @@ Check(ControlLocator.Find("21", window, [new("10:21", left), new("121", right)])
 Check(ControlLocator.Find(" ２１ ", window, [new("21", left), new("21", new(-10, 20, 20, 20))])
     == new ControlMatch(MatchKind.Found, left), "normalize fullwidth input and exclude overhanging controls");
 
+await AssistantTests.RunAsync(Check);
 Console.WriteLine($"{total - failures}/{total} passed");
 return failures == 0 ? 0 : 1;

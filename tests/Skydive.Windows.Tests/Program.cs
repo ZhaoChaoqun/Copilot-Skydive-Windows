@@ -23,7 +23,7 @@ internal static class Program
         {
             try
             {
-                await ExerciseLookupAsync(app);
+                await ExerciseLookupAsync(app, args.Length == 2);
                 await CheckExternalWindowAsync(capture: args.Length == 2);
                 app.Shutdown(0);
             }
@@ -36,18 +36,20 @@ internal static class Program
         return app.Run();
     }
 
-    private static async Task ExerciseLookupAsync(Application app)
+    private static async Task ExerciseLookupAsync(Application app, bool checkCapture)
     {
         var main = new MainWindow();
         main.Show();
+        Check(main.Pages.SelectedIndex == 0 && main.Assistant.Picture.Source == null, "Chat starts without a screenshot");
+        main.Pages.SelectedIndex = 1;
         Check(main.Targets.Items.Count == 0 && main.AllowOcr.IsChecked == false, "No selection or capture on launch");
         main.PracticeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         var fixture = app.Windows.OfType<PracticeWindow>().Single();
         var target = (WindowTarget)main.Targets.SelectedItem;
         Check(WindowAccess.ExternalWindow(target.Handle) is null, "The normal window list excludes our own process");
-        var frame = WindowAccess.Activate(target);
-        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var frame = await WindowAccess.ActivateAsync(target, limit.Token, Console.WriteLine);
         Check(WindowAccess.Current(target with { Started = target.Started - 1 }) is null,
             "A reused process identity is rejected");
         Check((frame with { Dpi = frame.Dpi + 1 }) != WindowAccess.Current(target), "DPI is bound to the frame");
@@ -66,10 +68,24 @@ internal static class Program
         {
             Console.WriteLine("Protected form rejected before capture");
         }
+        if (checkCapture)
+        {
+            try
+            {
+                await WindowLocator.PreviewAsync(frame, limit.Token);
+                throw new InvalidOperationException("Protected form was made available for sharing");
+            }
+            catch (LocatorException error) when (error.Message.Contains("无法分享"))
+            {
+                Console.WriteLine("Protected sample cannot become a chat attachment");
+            }
+        }
 
         await main.LocateAsync().WaitAsync(limit.Token);
-        Check(main.Status.Text.Contains("定位完成") && !app.Windows.OfType<HighlightWindow>().Any(),
-            "Highlight expires without drawing over its own target");
+        if (!main.Status.Text.Contains("定位完成") || app.Windows.OfType<HighlightWindow>().Any())
+            throw new InvalidOperationException($"Unexpected highlight termination: {main.Status.Text} " +
+                $"(original frame current: {WindowAccess.Current(target) == frame})");
+        Console.WriteLine("Highlight expires without drawing over its own target");
         var pending = main.LocateAsync();
         while (!pending.IsCompleted && !app.Windows.OfType<HighlightWindow>().Any())
             await Task.Delay(30, limit.Token);
@@ -89,7 +105,7 @@ internal static class Program
         var sameTitle = new PracticeWindow();
         sameTitle.Show();
         var secondTarget = WindowAccess.Practice(new WindowInteropHelper(sameTitle).Handle);
-        WindowAccess.Activate(secondTarget);
+        await WindowAccess.ActivateAsync(secondTarget, limit.Token, Console.WriteLine);
         Check(WindowAccess.Current(target) is null, "A window with the same caption cannot take over a grant");
         sameTitle.Close();
 
@@ -137,16 +153,11 @@ internal static class Program
                 target.ProcessId != process.Id || target.Title != "Skydive WGC fixture")
                 throw new InvalidOperationException("The test window's identity was not confirmed");
 
-            var frame = WindowAccess.Activate(target);
+            var frame = await WindowAccess.ActivateAsync(target, limit.Token, Console.WriteLine);
             var result = await WindowLocator.FindAsync(frame, "Synthetic sample", false, limit.Token);
             Check(result.Match.Kind == MatchKind.Found && WindowAccess.IsUncovered(frame, result.Match.Bounds),
                 "Located the button in a different process without enumerating other apps");
-            if (capture)
-            {
-                using var image = await WindowOcr.CaptureAsync(frame, limit.Token);
-                Check(image.PixelWidth == frame.Bounds.Width && image.PixelHeight == frame.Bounds.Height,
-                    "Captured the synthetic window, not the desktop");
-            }
+            await AssistantChecks.RunAsync(capture ? frame : null, limit.Token);
         }
         finally
         {
