@@ -15,53 +15,23 @@
             </Grid.ColumnDefinitions>
             <StackPanel>
                 <TextBlock Text="Skydive" FontSize="26" FontWeight="Bold" />
-                <TextBlock x:Name="Destination" Text="未配置 Azure · 不会发送网络请求"
+                <TextBlock x:Name="Destination"
                            TextWrapping="Wrap" Foreground="#425C71" Margin="0,4,8,0" FontSize="13" />
             </StackPanel>
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                <Button x:Name="DisconnectButton" Content="断开" Click="Disconnect" Visibility="Collapsed"
-                        Margin="0,0,8,0" />
+                <Button x:Name="LoginButton" Content="登录 Azure CLI" Click="Login" Margin="0,0,8,0"
+                        ToolTip="清空本地会话并运行 az login。已有登录时无需点击。" />
                 <Button x:Name="ResetButton" Content="新对话" Click="Reset" />
             </StackPanel>
         </Grid>
         <ScrollViewer x:Name="Feed" Grid.Row="1" Margin="0,14" VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
             <StackPanel>
-                <Expander x:Name="Settings" Header="配置 Azure OpenAI" IsExpanded="True" Margin="0,0,0,12">
-                    <Border Padding="16" Background="White" CornerRadius="10" Margin="0,8,0,0">
-                        <StackPanel>
-                            <Label Content="资源端点" Target="{Binding ElementName=Endpoint}" />
-                            <TextBox x:Name="Endpoint" MaxLength="256" IsUndoEnabled="False" />
-                            <TextBlock Text="例如 https://my-resource.openai.azure.com" Foreground="#526A82"
-                                       FontSize="12" Margin="0,5,0,8" />
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition />
-                                    <ColumnDefinition />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Margin="0,0,6,0">
-                                    <Label Content="模型部署名" Target="{Binding ElementName=Deployment}" />
-                                    <TextBox x:Name="Deployment" MaxLength="128" IsUndoEnabled="False" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="1" Margin="6,0,0,0">
-                                    <Label Content="API 密钥" Target="{Binding ElementName=ApiKey}" />
-                                    <PasswordBox x:Name="ApiKey" MaxLength="512" FontSize="16" Padding="10,8" />
-                                </StackPanel>
-                            </Grid>
-                            <TextBlock Text="配置仅在内存中使用。点击发送前不会连接 Azure。"
-                                       TextWrapping="Wrap" Foreground="#526A82" FontSize="13" Margin="0,10" />
-                            <StackPanel Orientation="Horizontal">
-                                <Button x:Name="ApplyButton" Content="使用此配置" Click="ApplySettings" />
-                                <Button Content="从环境变量加载" Click="LoadEnvironment" Margin="8,0,0,0" />
-                            </StackPanel>
-                        </StackPanel>
-                    </Border>
-                </Expander>
                 <Border x:Name="Welcome" Background="#E4EFFD" CornerRadius="10" Padding="16,13" Margin="0,0,0,10">
                     <StackPanel>
-                        <TextBlock Text="输入问题，或附上一张窗口画面" FontSize="16" FontWeight="SemiBold" />
+                        <TextBlock Text="直接提问，或附上一张窗口画面" FontSize="16" FontWeight="SemiBold" />
                         <TextBlock Margin="0,6,0,0" Foreground="#405977" TextWrapping="Wrap" LineHeight="22"
-                                   Text="纯文字对话不读取屏幕。要问“应该点哪里”，请先预览一张窗口图片。助手只在图片上标注，不控制键鼠。没有 Azure 账号也可以使用「本地定位」。" />
+                                   Text="纯文字对话不读取屏幕。要问“应该点哪里”，请先预览并确认分享一张窗口图片。助手只在图片上标注，不控制键鼠。「本地定位」不需要登录。" />
                     </StackPanel>
                 </Border>
                 <ItemsControl x:Name="History">
@@ -99,7 +69,7 @@
                             </Canvas>
                         </Viewbox>
                         <TextBlock x:Name="HintLabel" Foreground="#984020" TextWrapping="Wrap" />
-                        <CheckBox x:Name="ConfirmPicture" VerticalContentAlignment="Center" IsEnabled="False">
+                        <CheckBox x:Name="ConfirmPicture" VerticalContentAlignment="Center">
                             <TextBlock TextWrapping="Wrap" MaxWidth="380"
                                        Text="已核对预览，允许把此图和本次问题发送给上方 Azure 资源。图文问答不附带对话历史。" />
                         </CheckBox>
@@ -132,16 +102,24 @@
                 <TextBox x:Name="Question" MinHeight="62" MaxHeight="112" TextWrapping="Wrap" AcceptsReturn="True"
                          VerticalScrollBarVisibility="Auto" MaxLength="4000" IsUndoEnabled="False"
                          AutomationProperties.Name="问题" PreviewKeyDown="OnQuestionKeyDown" />
+                <TextBox x:Name="Interim" Visibility="Collapsed" IsReadOnly="True" IsUndoEnabled="False"
+                         TextWrapping="Wrap" MaxHeight="72" Background="#F2F7FF" BorderThickness="0"
+                         AutomationProperties.Name="临时听写" VerticalScrollBarVisibility="Auto" />
                 <DockPanel Margin="0,10,0,4">
                     <Button x:Name="SendButton" DockPanel.Dock="Right" Content="发送文字" Background="#1356A5"
                             BorderBrush="#1356A5" Foreground="White" Click="Send" />
                     <Button x:Name="StopButton" DockPanel.Dock="Right" Content="停止" Margin="0,0,8,0"
                             IsEnabled="False" Click="Stop" />
+                    <Button x:Name="VoiceButton" DockPanel.Dock="Right" Content="语音输入" Margin="0,0,8,0"
+                            Click="ToggleDictation" />
                     <TextBlock x:Name="Scope" VerticalAlignment="Center" FontSize="12" Foreground="#425C71"
                                TextWrapping="Wrap" Text="Ctrl+Enter 发送 · 附最近 4 轮纯文字" />
                 </DockPanel>
+                <TextBlock Text="语音输入会把麦克风音频实时发送给 MAI 转写，只生成草稿。"
+                           FontSize="12" Foreground="#526A82" TextWrapping="Wrap" Margin="0,3,0,0" />
                 <TextBlock x:Name="Status" TextWrapping="Wrap" FontSize="13" Foreground="#315C7A"
-                           AutomationProperties.LiveSetting="Polite" Margin="0,6,0,0" Text="请先配置服务。" />
+                           AutomationProperties.LiveSetting="Polite" Margin="0,6,0,0"
+                           Text="直接使用 Azure CLI 当前账号。尚未登录时，请点“登录 Azure CLI”。" />
             </StackPanel>
         </Border>
     </Grid>

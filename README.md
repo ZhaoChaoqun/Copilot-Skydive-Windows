@@ -2,27 +2,32 @@
 
 [**迁移设计与上游差异**](docs/Skydive-Windows-Migration.md) · [macOS 对照版本 `3109744`](https://github.com/ZhaoChaoqun/Copilot-Skydive/tree/310974489803ec3a2b69140dca431cfe45a2db24)
 
-**M2 预览：文字对话、单窗口图文问答和本地控件定位。** Skydive 是 Windows 11 原生 WPF 应用。配置自己的 Azure OpenAI 部署后，可以提问、追问或让助手在一张窗口图片上标出位置。不配置云服务也可使用本地定位。程序没有自动点击、键盘输入、语音采集或 MCP 控制入口。
+**M2.1 预览：文字对话、语音听写、单窗口图文问答和本地控件定位。** Skydive 是 Windows 11 原生 WPF 应用。云端功能直接使用 Azure CLI 已登录的账号，无需填写端点、部署名或密钥。**本地定位和窗口预览无需登录。** 程序不会替你点击或向其他应用输入文字，也不提供 MCP 控制入口。
 
 ## 助手对话
 
 1. 解压对应架构的预览包，运行 `Skydive.Windows.exe`。需要 Windows 11 24H2 或更新版本和对应架构的 [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0)。
-2. 在 **助手对话 → 配置 Azure OpenAI** 填写资源的 HTTPS 端点、部署名和 API 密钥，点 **使用此配置**。也可以点 **从环境变量加载**，读取当前进程的 `AZURE_OPENAI_ENDPOINT`、`SKYDIVE_TERRA_MODEL` 和 `AZURE_OPENAI_API_KEY`。不自动加载 `.env`，不把密钥写入文件。请勿将密钥粘到问题框、命令行历史或 Git 仓库。
-3. 输入问题，点 **发送文字** 或按 `Ctrl+Enter`。只有发送时才连接 Azure，加载配置不验证凭据。**停止** 会取消本轮，**新对话** 清除本地上下文，**断开** 还会清除当前服务配置。
+2. 如果 [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli-windows) 已登录且账号有权访问 `your-resource`，直接提问即可。尚未登录时，点 **登录 Azure CLI** 并选择工作账号，或在终端运行 `az login`。按钮会清空本地会话并启动 Azure CLI 登录，影响本机 CLI 的当前账号。
+3. 输入问题，点 **发送文字** 或按 `Ctrl+Enter`。**停止** 取消本轮，**新对话** 清除本地上下文，不会注销 Azure CLI。若在终端切换账号，请先清空对话。
 
-只接受 `https://<资源>.openai.azure.com` 或 `https://<资源>.services.ai.azure.com`，也可包含 `/openai/v1` 或 `/openai/v1/responses` 路径。使用 [Azure Responses API](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/responses) 的 **部署名**，不是资源名；图文问答还要求部署支持图像输入。未启用重定向或跨服务回退。
+### 用语音起草问题
+
+点 **语音输入**，看到“正在录音”再说话，每次最多 60 秒。音频会实时发给 Azure 转写。点 **完成听写** 只将最终转写追加到草稿，不会自动把文字发给 GPT 或上传图片。核对或修改后再发送。点 **停止**、切换页面、最小化或锁屏会取消正在进行的听写，保留原有问题。
 
 ### 问“应该点哪里”
 
 展开 **附加单窗口画面** → **列出窗口** → 选一个普通应用 → **截取并预览**。程序会将目标切到前台，只在内存里生成一张 JPEG。先用 **查看大图** 确认画面中没有敏感内容，再勾选本次授权并点 **发送图文**。例如：“请指出右侧的设置按钮在哪里”。如果模型返回合法位置，助手只在预览图上标注，不会移动真实鼠标。
 
+### 哪些内容会发给 Azure
+
 | 操作 | 发给 Azure 的内容 |
 |---|---|
 | 本地定位、列出窗口、截取预览 | 无。没有后台截屏或录音 |
+| 语音输入 | 本次麦克风音频，仅发给 `azure-streaming-asr` 转写 |
 | 发送文字 | 当前问题和最近最多 4 轮成功的纯文字问答，不读取屏幕 |
 | 发送图文 | 仅本次问题和已确认的这一张图；不带历史，不自动重试，图片和该轮回答不纳入后续请求 |
 
-每次请求都设置 `store: false`，不使用 `previous_response_id`。这不等于承诺云服务没有合规留存；已发送的内容不能通过本地清除撤回。图片预览闲置 2 分钟、切换到本地定位、停止或清除时会失效。程序不主动将图片、对话和密钥写盘。
+文字和图文问答使用 `gpt-4.1`，每次 Responses 请求都设置 `store: false`，不使用 `previous_response_id`。这不等于承诺云服务没有合规留存；停止或清除不能撤回已发送的音频、文字或图片。图片预览闲置 2 分钟、切换到本地定位、停止或清除时会失效。应用不主动将图片、音频、对话或令牌写盘，登录缓存由 Azure CLI 管理。
 
 **分享限制：** 捕获前后都通过 UI Automation 检查窗口。遇到密码标记、编辑区、文档区、跨进程子树或遍历不完整时拒绝分享，因此浏览器、编辑器等窗口可能不可用。该检查不能识别所有自绘敏感内容，仍须人工核对。捕获失败不会改抓整个显示器。
 
@@ -52,7 +57,7 @@ dotnet run --project .\tests\Skydive.Core.Tests -c Release --no-build
 dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ```
 
-第二条命令回放合成的 SSE 流和几何数据。第三条命令启动应用。以下**可选**检查需要可交互桌面，会短暂打开自建练习窗；不要在无桌面的 CI 上运行。附加 `--capture-sample` 才会用 WGC 捕获另一扇仅含合成文字的测试窗。测试使用进程内 HTTP 替身，不需要云端密钥或真实 Azure 请求。
+第二条命令回放合成的 SSE、Voice Live 事件和几何数据。第三条命令启动应用。以下**可选**检查需要可交互桌面，会短暂打开自建练习窗；不要在无桌面的 CI 上运行。附加 `--capture-sample` 才会用 WGC 捕获另一扇仅含合成文字的测试窗。测试使用进程内替身，不需要 Azure 登录、真实麦克风或云端请求。
 
 ```powershell
 dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --interactive
@@ -75,4 +80,4 @@ dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --in
 - [`Skydive.Windows`](src/Skydive.Windows)：对话、单次分享确认、选窗与身份确认、限时 UIA 遍历、可选单窗 OCR、非激活穿透浮层和练习窗。
 - [`Skydive.Core.Tests`](tests/Skydive.Core.Tests/Program.cs) 和 [`Skydive.Windows.Tests`](tests/Skydive.Windows.Tests/Program.cs)：分别覆盖离线规则与显式启用的 Windows 交互检查。
 
-尚待实机验收：真实 Azure 部署、已签名 MSIX 的 OCR 和混合 DPI 多屏。后续控制仍须经过 Windows 自己的授权与目标复核；旧 Python 的 7 个 MCP 工具仅作可选兼容目标。
+尚待实机验收：真实麦克风及设备切换、已签名 MSIX 的 OCR 和混合 DPI 多屏。后续控制仍须经过 Windows 自己的授权与目标复核；旧 Python 的 7 个 MCP 工具仅作可选兼容目标。

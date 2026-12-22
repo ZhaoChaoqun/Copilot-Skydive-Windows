@@ -1,0 +1,204 @@
+using System.Net;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+
+namespace Skydive.Core;
+
+public readonly record struct DictationUpdate(string Text, bool Finishing = false);
+
+public sealed class VoiceLive : IDisposable
+{
+    public const int SampleRate = 24_000;
+    private const string Transcript = "conversation.item.input_audio_transcription.";
+    private readonly HttpMessageInvoker _transport;
+
+    public VoiceLive() : this(AzureConnection.CreateHandler()) { }
+    internal VoiceLive(HttpMessageHandler handler) => _transport = new HttpMessageInvoker(handler);
+    public void Dispose() => _transport.Dispose();
+
+    public async Task<string> TranscribeAsync(AzureConnection connection, IAsyncEnumerable<byte[]> audio,
+        IProgress<DictationUpdate> progress, CancellationToken cancellation)
+    {
+        var authorization = await connection.AuthorizeAsync(cancellation).ConfigureAwait(false);
+        using var socket = new ClientWebSocket();
+        socket.Options.SetRequestHeader("Authorization", authorization.ToString());
+        socket.Options.CollectHttpResponseDetails = true;
+        using var session = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        session.CancelAfter(TimeSpan.FromSeconds(20));
+        try
+        {
+            await socket.ConnectAsync(AzureConnection.VoiceLive, _transport, session.Token).ConfigureAwait(false);
+            return await RunSessionAsync(socket, audio, progress, session).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        {
+            throw new AssistantException("听写连接或识别超时，已停止。");
+        }
+        catch (JsonException)
+        {
+            throw InvalidEvent();
+        }
+        catch (Exception error) when (error is WebSocketException or IOException or HttpRequestException)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            throw new AssistantException(socket.HttpStatusCode switch
+            {
+                HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => AzureConnection.AccessDenied,
+                HttpStatusCode.TooManyRequests => "语音服务已达到速率限制，请稍后再试。",
+                _ => "未能完成 Voice Live 听写，已停止录音。请检查网络后重试。"
+            });
+        }
+    }
+
+    internal static async Task<string> RunSessionAsync(WebSocket socket, IAsyncEnumerable<byte[]> audio,
+        IProgress<DictationUpdate> progress, CancellationTokenSource session)
+    {
+        var token = session.Token;
+        var buffer = new byte[65_536];
+        await ConfigureAsync(socket, buffer, token).ConfigureAwait(false);
+
+        // The microphone is a lazy stream: don't enumerate it before the server acknowledges the session.
+        token.ThrowIfCancellationRequested();
+        session.CancelAfter(TimeSpan.FromSeconds(75));
+        var committing = new TaskCompletionSource();
+        var receive = ReceiveTranscriptAsync(socket, buffer, committing.Task, progress, token);
+        if (receive.IsCompleted) return await receive.ConfigureAwait(false);
+        var send = UploadAsync();
+        var first = await Task.WhenAny(receive, send).ConfigureAwait(false);
+        if (!first.IsCompletedSuccessfully) session.Cancel();
+        await Task.WhenAll(receive, send).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        return await receive.ConfigureAwait(false);
+
+        async Task UploadAsync()
+        {
+            bool started = false;
+            await foreach (var pcm in audio.WithCancellation(token).ConfigureAwait(false))
+            {
+                token.ThrowIfCancellationRequested();
+                if (pcm.Length is 0 or > SampleRate * 2 || pcm.Length % 2 != 0)
+                    throw new AssistantException("麦克风返回了无效的 PCM16 音频。");
+                if (!started) progress.Report(new DictationUpdate(""));
+                started = true;
+                await SendAsync(socket, new { type = "input_audio_buffer.append", audio = pcm }, token)
+                    .ConfigureAwait(false);
+            }
+            token.ThrowIfCancellationRequested();
+            if (!started) throw new AssistantException("未收到麦克风音频，请检查输入设备。");
+            progress.Report(new DictationUpdate("", Finishing: true));
+            session.CancelAfter(TimeSpan.FromSeconds(15));
+            committing.SetResult();
+            await SendAsync(socket, new { type = "input_audio_buffer.commit" }, token).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task ConfigureAsync(WebSocket socket, byte[] buffer, CancellationToken token)
+    {
+        var created = await ReadEventAsync(socket, buffer, token).ConfigureAwait(false);
+        if (Text(created, "type") != "session.created") throw InvalidEvent();
+        await SendAsync(socket, new
+        {
+            type = "session.update",
+            session = new
+            {
+                type = "transcription",
+                audio = new
+                {
+                    input = new
+                    {
+                        format = new { type = "audio/pcm", rate = SampleRate },
+                        transcription = new { model = AzureConnection.SpeechModel },
+                        turn_detection = (object?)null
+                    }
+                }
+            }
+        }, token).ConfigureAwait(false);
+        var updated = await ReadEventAsync(socket, buffer, token).ConfigureAwait(false);
+        var settings = Field(updated, "session");
+        var input = Field(Field(settings, "audio"), "input");
+        var format = Field(input, "format");
+        var rate = Field(format, "rate");
+        if (Text(updated, "type") != "session.updated" ||
+            Text(settings, "type") != "transcription" ||
+            Text(Field(input, "transcription"), "model") != AzureConnection.SpeechModel ||
+            Text(format, "type") != "audio/pcm" || rate.ValueKind != JsonValueKind.Number ||
+            !rate.TryGetInt32(out var hz) || hz != SampleRate ||
+            Field(input, "turn_detection").ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))
+            throw new AssistantException("语音服务未确认本次听写设置，未开启麦克风。");
+    }
+
+    private static async Task<string> ReceiveTranscriptAsync(WebSocket socket, byte[] buffer, Task committing,
+        IProgress<DictationUpdate> progress, CancellationToken token)
+    {
+        var confirmed = new StringBuilder();
+        string? item = null;
+        bool committed = false;
+        while (true)
+        {
+            var message = await ReadEventAsync(socket, buffer, token).ConfigureAwait(false);
+            var type = Text(message, "type") ?? throw InvalidEvent();
+            if (type != "input_audio_buffer.committed" && !type.StartsWith(Transcript, StringComparison.Ordinal))
+                continue;
+            if (Text(message, "item_id") is { } id && (item ??= id) != id) throw InvalidEvent();
+            switch (type)
+            {
+                case "input_audio_buffer.committed":
+                    if (!committing.IsCompleted || committed) throw InvalidEvent();
+                    committed = true;
+                    break;
+                case Transcript + "delta":
+                    confirmed.Append(Text(message, "delta") ?? throw InvalidEvent());
+                    Report(confirmed.ToString());
+                    break;
+                case Transcript + "intermediate":
+                    // MAI replaces the provisional suffix; only deltas are cumulative.
+                    Report(confirmed.ToString() + (Text(message, "intermediate") ?? throw InvalidEvent()));
+                    break;
+                case Transcript + "completed":
+                    if (!committed) throw InvalidEvent();
+                    string text = Text(message, "transcript") ?? throw InvalidEvent();
+                    if (string.IsNullOrWhiteSpace(text)) throw new AssistantException("没有听清，请再试一次。");
+                    if (text.Length > 4000) throw TooLong();
+                    return text;
+            }
+        }
+
+        void Report(string text)
+        {
+            if (text.Length > 4000) throw TooLong();
+            progress.Report(new DictationUpdate(text, committing.IsCompleted));
+        }
+    }
+
+    private static ValueTask SendAsync(WebSocket socket, object message, CancellationToken token) =>
+        socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(message).AsMemory(), WebSocketMessageType.Text, true, token);
+
+    private static async Task<JsonElement> ReadEventAsync(WebSocket socket, byte[] buffer, CancellationToken token)
+    {
+        int size = 0;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var part = await socket.ReceiveAsync(buffer.AsMemory(size), token).ConfigureAwait(false);
+            if (part.MessageType != WebSocketMessageType.Text) throw InvalidEvent();
+            size += part.Count;
+            if (part.EndOfMessage) break;
+            if (size == buffer.Length) throw InvalidEvent();
+        }
+        using var doc = JsonDocument.Parse(buffer.AsMemory(0, size));
+        var root = doc.RootElement;
+        if (Text(root, "type") is "error" or Transcript + "failed" or "session.closed")
+            throw new AssistantException("语音服务未能完成本次听写，已丢弃临时转写。");
+        return root.Clone();
+    }
+
+    private static JsonElement Field(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var field) ? field : default;
+
+    private static string? Text(JsonElement element, string name) =>
+        Field(element, name) is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
+
+    private static AssistantException InvalidEvent() => new("听写事件不完整或顺序异常，未写入问题。");
+    private static AssistantException TooLong() => new("听写超过 4000 字，请分段输入。");
+}

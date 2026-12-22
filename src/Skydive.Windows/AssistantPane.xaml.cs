@@ -14,24 +14,32 @@ namespace Skydive.Windows;
 
 public partial class AssistantPane : UserControl, IDisposable
 {
+    internal delegate Task<string> Dictation(AzureConnection connection, IProgress<DictationUpdate> progress,
+        CancellationToken finish, CancellationToken cancellation);
+
     private readonly AzureResponses _service;
+    private readonly Dictation _dictate;
     private readonly ObservableCollection<TextExchange> _history = [];
     private readonly DispatcherTimer _watch = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private readonly DispatcherTimer _expiry = new() { Interval = TimeSpan.FromMinutes(2) };
     private AzureConnection? _connection;
     private CancellationTokenSource? _operation;
+    private CancellationTokenSource? _finishDictation;
     private WindowImage? _queued;
     private WindowFrame? _capturing;
     private Window? _detail;
 
     public AssistantPane() : this(new AzureResponses()) { }
 
-    internal AssistantPane(AzureResponses service)
+    internal AssistantPane(AzureResponses service, AzureConnection? connection = null, Dictation? dictate = null)
     {
         _service = service;
+        _connection = connection;
+        _dictate = dictate ?? Microphone.DictateAsync;
         InitializeComponent();
         History.ItemsSource = _history;
-        Endpoint.TextChanged += (_, _) => ApiKey.Clear();
+        Destination.Text = $"{AzureConnection.Resource} · {AzureConnection.ChatModel} · Entra ID";
+        VoiceButton.ToolTip = $"{AzureConnection.SpeechModel} · 最多 60 秒。完成后可编辑，停止则丢弃本次听写。";
         _watch.Tick += (_, _) =>
         {
             if (_capturing is { } frame && WindowAccess.Current(frame.Target) != frame)
@@ -40,51 +48,91 @@ public partial class AssistantPane : UserControl, IDisposable
         _expiry.Tick += (_, _) =>
         {
             ClearPicture();
-            Status.Text = "图片预览已过期。如需分享，请重新截取。";
+            if (_operation == null) Status.Text = "图片预览已过期。如需分享，请重新截取。";
         };
     }
 
-    private void ApplySettings(object sender, RoutedEventArgs e) =>
-        Configure(Endpoint.Text, Deployment.Text, ApiKey.Password);
+    private AzureConnection Connection => _connection ??= AzureCliSignIn.Connect();
 
-    private void LoadEnvironment(object sender, RoutedEventArgs e) =>
-        Configure(Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT") ?? "",
-            Environment.GetEnvironmentVariable("SKYDIVE_TERRA_MODEL") ?? "",
-            Environment.GetEnvironmentVariable("AZURE_OPENAI_API_KEY") ?? "");
-
-    private void Configure(string endpoint, string model, string key)
-    {
-        try
-        {
-            _connection = new AzureConnection(endpoint, model, key);
-            ApiKey.Clear();
-            Settings.Visibility = Visibility.Collapsed;
-            DisconnectButton.Visibility = Visibility.Visible;
-            Destination.Text = $"{_connection.Endpoint.Host} · {_connection.Deployment}";
-            ConfirmPicture.IsChecked = false;
-            ConfirmPicture.IsEnabled = true;
-            Status.Text = "配置已载入，首次发送时连接。";
-            Question.Focus();
-        }
-        catch (AssistantException error)
-        {
-            Status.Text = error.Message;
-        }
-    }
-
-    private void Disconnect(object sender, RoutedEventArgs e)
+    private async void Login(object sender, RoutedEventArgs e)
     {
         ResetConversation();
         _connection = null;
-        Endpoint.Clear();
-        Deployment.Clear();
-        ApiKey.Clear();
-        ConfirmPicture.IsEnabled = false;
-        Settings.Visibility = Visibility.Visible;
-        Settings.IsExpanded = true;
-        DisconnectButton.Visibility = Visibility.Collapsed;
-        Destination.Text = "未配置 Azure · 不会发送网络请求";
-        Status.Text = "连接配置和对话已清除。";
+        using var run = Begin("请在 Azure CLI 登录窗口选择工作账号…");
+        try
+        {
+            await AzureCliSignIn.LoginAsync(run.Token);
+            if (_operation == run) Status.Text = "Azure CLI 已登录，可以直接提问或听写。";
+        }
+        catch (OperationCanceledException) when (run.IsCancellationRequested) { }
+        catch (AssistantException error)
+        {
+            if (_operation == run) Status.Text = error.Message;
+        }
+        finally
+        {
+            if (_operation == run) End();
+        }
+    }
+
+    private async void ToggleDictation(object sender, RoutedEventArgs e) => await DictateAsync();
+
+    internal async Task DictateAsync()
+    {
+        if (_finishDictation != null)
+        {
+            VoiceButton.IsEnabled = false;
+            Status.Text = "正在结束录音并等待转写…";
+            _finishDictation.Cancel();
+            return;
+        }
+        if (_operation != null) return;
+        if (Question.Text.Length >= Question.MaxLength)
+        {
+            Status.Text = "问题已达到字数上限，请先缩短内容。";
+            return;
+        }
+
+        ConfirmPicture.IsChecked = false;
+        using var run = Begin("正在登录并连接 MAI，连接成功后开始录音…");
+        using var finish = new CancellationTokenSource();
+        _finishDictation = finish;
+        var progress = new Progress<DictationUpdate>(update =>
+        {
+            if (_operation != run || run.IsCancellationRequested) return;
+            bool finishing = update.Finishing || finish.IsCancellationRequested;
+            VoiceButton.Content = "完成听写";
+            VoiceButton.IsEnabled = !finishing;
+            Status.Text = finishing ? "正在等待最终转写…" : "正在录音 · 说完后点“完成听写”，点“停止”取消。";
+            if (update.Text.Length == 0) return;
+            Interim.Visibility = Visibility.Visible;
+            Interim.Text = update.Text;
+            Interim.ScrollToEnd();
+        });
+        try
+        {
+            var text = await _dictate(Connection, progress, finish.Token, run.Token);
+            if (_operation != run || run.IsCancellationRequested) return;
+            string draft = Question.Text.Length == 0 ? text : Question.Text + Environment.NewLine + text;
+            if (draft.Length > Question.MaxLength)
+                throw new AssistantException("加上听写后超过 4000 字，已保留原问题。请分段输入。");
+            Question.Text = draft;
+            Question.CaretIndex = draft.Length;
+            Status.Text = "听写已填入问题，可编辑后再发送。";
+        }
+        catch (OperationCanceledException) when (run.IsCancellationRequested) { }
+        catch (AssistantException error)
+        {
+            if (_operation == run) Status.Text = error.Message;
+        }
+        finally
+        {
+            if (_operation == run)
+            {
+                End();
+                Question.Focus();
+            }
+        }
     }
 
     private void ListWindows(object sender, RoutedEventArgs e)
@@ -186,13 +234,6 @@ public partial class AssistantPane : UserControl, IDisposable
     internal async Task SendAsync()
     {
         if (_operation != null) return;
-        if (_connection is not { } connection)
-        {
-            Settings.IsExpanded = true;
-            Feed.ScrollToTop();
-            Status.Text = "请先配置 Azure 资源、部署名和密钥。";
-            return;
-        }
         string question = Question.Text.Trim();
         if (question.Length == 0)
         {
@@ -218,7 +259,7 @@ public partial class AssistantPane : UserControl, IDisposable
             Scope.Text = "Ctrl+Enter 发送 · 附最近 4 轮纯文字";
         }
 
-        using var run = Begin("正在等待 Azure 回答…");
+        using var run = Begin("正在使用 Azure CLI 账号连接助手…");
         Welcome.Visibility = Visibility.Collapsed;
         ActivePanel.Visibility = Visibility.Visible;
         ActiveQuestion.Text = question;
@@ -233,7 +274,7 @@ public partial class AssistantPane : UserControl, IDisposable
         });
         try
         {
-            var reply = await _service.AskAsync(connection, question, _history.ToArray(), image, progress, run.Token);
+            var reply = await _service.AskAsync(Connection, question, _history.ToArray(), image, progress, run.Token);
             if (_operation != run || run.IsCancellationRequested) return;
             Question.Clear();
             if (image is null)
@@ -286,8 +327,8 @@ public partial class AssistantPane : UserControl, IDisposable
     private CancellationTokenSource Begin(string message)
     {
         _operation = new CancellationTokenSource();
-        Settings.IsEnabled = AttachmentPicker.IsEnabled = RemoveButton.IsEnabled = false;
-        Question.IsEnabled = SendButton.IsEnabled = false;
+        ConfirmPicture.IsEnabled = AttachmentPicker.IsEnabled = RemoveButton.IsEnabled = false;
+        LoginButton.IsEnabled = Question.IsEnabled = SendButton.IsEnabled = VoiceButton.IsEnabled = false;
         StopButton.IsEnabled = true;
         Status.Text = message;
         return _operation;
@@ -298,8 +339,12 @@ public partial class AssistantPane : UserControl, IDisposable
         _watch.Stop();
         _capturing = null;
         _operation = null;
-        Settings.IsEnabled = AttachmentPicker.IsEnabled = RemoveButton.IsEnabled = true;
-        Question.IsEnabled = SendButton.IsEnabled = true;
+        _finishDictation = null;
+        Interim.Clear();
+        Interim.Visibility = Visibility.Collapsed;
+        VoiceButton.Content = "语音输入";
+        ConfirmPicture.IsEnabled = AttachmentPicker.IsEnabled = RemoveButton.IsEnabled = true;
+        LoginButton.IsEnabled = Question.IsEnabled = SendButton.IsEnabled = VoiceButton.IsEnabled = true;
         StopButton.IsEnabled = false;
     }
 
@@ -380,11 +425,15 @@ public partial class AssistantPane : UserControl, IDisposable
         Targets.ItemsSource = null;
     }
 
+    internal void StopDictation()
+    {
+        if (_finishDictation != null) Cancel("已停止听写，临时转写已丢弃。");
+    }
+
     public void Dispose()
     {
         ResetConversation();
         _connection = null;
-        ApiKey.Clear();
         _service.Dispose();
     }
 }

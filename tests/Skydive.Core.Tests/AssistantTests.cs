@@ -5,26 +5,37 @@ using Skydive.Core;
 
 internal static class AssistantTests
 {
-    private static readonly AzureConnection Profile = new("https://sample.openai.azure.com/openai/v1/",
-        "demo-model", "synthetic-test-key");
+    private static readonly AzureConnection Profile = new(_ => ValueTask.FromResult("offline-bearer"));
     private static readonly WindowImage Picture = new([0xff, 0xd8, 0xff, 0xd9], 640, 360);
     private const string End = """{"type":"response.completed","response":{"id":"r1","status":"completed"}}""";
 
     public static async Task RunAsync(Action<bool, string> check)
     {
-        foreach (var endpoint in new[]
+        var blocked = new TestHandler((_, _) => throw new InvalidOperationException("Unexpected request"));
+        using (var service = new AzureResponses(blocked))
         {
-            "http://sample.openai.azure.com", "https://sample.openai.azure.com.evil.invalid",
-            "https://user@sample.openai.azure.com", "https://sample.openai.azure.com/?x=1",
-            "https://sample.openai.azure.com:8888", "https://sample.openai.azure.com/untrusted"
-        })
-        {
+            foreach (string invalid in new[] { "", "first\r\nanother: field" })
+            {
+                try
+                {
+                    await service.AskAsync(new(_ => ValueTask.FromResult(invalid)), "blocked", [], null,
+                        new Recorder(), default);
+                    check(false, "invalid authorization accepted");
+                }
+                catch (AssistantException) { check(blocked.Count == 0, "invalid bearer rejected before send"); }
+            }
+            using var cancelLogin = new CancellationTokenSource();
+            var login = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var pending = service.AskAsync(new(_ => new ValueTask<string>(login.Task)), "private", [], Picture,
+                new Recorder(), cancelLogin.Token);
+            cancelLogin.Cancel();
+            login.SetResult("late-login");
             try
             {
-                _ = new AzureConnection(endpoint, "test", "synthetic-test-key");
-                check(false, "accepted invalid endpoint");
+                await pending;
+                check(false, "cancelled sign-in should not send");
             }
-            catch (AssistantException) { check(true, "reject invalid endpoint"); }
+            catch (OperationCanceledException) { check(blocked.Count == 0, "late sign-in cannot send a picture"); }
         }
 
         var history = Enumerable.Range(1, 5).Select(n => new TextExchange($"question-{n}", $"reply-{n}")).ToArray();
@@ -41,10 +52,11 @@ internal static class AssistantTests
                 "byte-split UTF-8 and terminal text are not duplicated");
             using var body = JsonDocument.Parse(transport.LastBody);
             var input = body.RootElement.GetProperty("input");
-            check(transport.SentTo == "https://sample.openai.azure.com/openai/v1/responses" &&
-                transport.HasKeyHeader && body.RootElement.GetProperty("stream").GetBoolean() &&
+            check(transport.SentTo == "https://your-resource.openai.azure.com/openai/v1/responses" &&
+                transport.BearerOnly && body.RootElement.GetProperty("model").GetString() == "gpt-4.1" &&
+                body.RootElement.GetProperty("stream").GetBoolean() &&
                 !body.RootElement.GetProperty("store").GetBoolean() &&
-                !transport.LastBody.Contains("synthetic-test-key"), "endpoint and non-retention request");
+                !transport.LastBody.Contains("offline-bearer"), "pinned Foundry destination, model and header only");
             check(input.GetArrayLength() == 9 && input[0].GetProperty("content").GetString() == "question-2" &&
                 !transport.LastBody.Contains("input_image"), "only four prior exchanges, no picture on text turns");
         }
@@ -58,7 +70,8 @@ internal static class AssistantTests
             check(reply.Text == "看这里\n第二行" && reply.Hint == new PictureHint(330, 175, HintKind.DoubleClick),
                 "Wire split CRLF, relative displacement, quoted text, and final line");
             check(!transport.LastBody.Contains("question-") && transport.LastBody.Contains("input_image") &&
-                !transport.LastBody.Contains("previous_response_id"), "image turn isolated from prior context");
+                transport.BearerOnly && !transport.LastBody.Contains("previous_response_id"),
+                "image turn uses Entra and is isolated from prior context");
         }
 
         foreach (var (suffix, kind) in new[]
@@ -174,12 +187,13 @@ internal static class AssistantTests
         public int Count { get; private set; }
         public string LastBody { get; private set; } = "";
         public string? SentTo { get; private set; }
-        public bool HasKeyHeader { get; private set; }
+        public bool BearerOnly { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             LastBody = await request.Content!.ReadAsStringAsync(token);
             SentTo = request.RequestUri?.AbsoluteUri;
-            HasKeyHeader = request.Headers.TryGetValues("api-key", out var keys) && keys.Single() == "synthetic-test-key";
+            BearerOnly = request.Headers.Authorization is { Scheme: "Bearer", Parameter: "offline-bearer" } &&
+                         !request.Headers.Contains("api-key");
             return reply(++Count, request);
         }
     }
