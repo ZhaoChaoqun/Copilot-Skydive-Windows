@@ -13,9 +13,14 @@ internal static class Program
     private static int Main(string[] args)
     {
         if (args is ["--sample-window"]) return ShowSample();
+        if (args is ["--scroll-offline"])
+        {
+            ScrollChecks.RunAsync().GetAwaiter().GetResult();
+            return 0;
+        }
         if (args is not ["--interactive"] and not ["--interactive", "--capture-sample"])
         {
-            Console.Error.WriteLine("Use --interactive to test only the practice windows. Optional: --capture-sample");
+            Console.Error.WriteLine("Use --scroll-offline or --interactive [--capture-sample].");
             return 2;
         }
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };

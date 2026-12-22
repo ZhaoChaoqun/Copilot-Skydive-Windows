@@ -73,6 +73,14 @@ dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --in
 dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --interactive --capture-sample
 ```
 
+### 会话控制接口（待语音宿主接线）
+
+`dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --scroll-offline` 使用进程内替身检查授权、单次许可和滚动结果，不打开窗口或操作本机应用。
+
+`VoiceScrollSession` 仅用于用户另行授权的普通应用窗口。会话宿主创建一次实例，传入明确的列表滚动许可和可撤销的会话令牌。每次新帧在等待语音意图前调用 `BindFrameAsync(frame, frameId, frameEnded)`；正整数代次严格递增，失焦、换帧或用户接管应立即取消本帧令牌。无可用列表时保持只读。不要将截图授权、模型回复或静态位置标注转换成控制许可。
+
+`ScrollTicket.ExecuteAsync(direction, turn)` 每帧只能调用一次，15 秒内有效，不逐步弹窗。只支持聚焦的 UIA 列表小幅上滚或下滚；不切换窗口，不注入键鼠，不按住任何键，不支持点击、输入、提交、执行脚本或提权。只有同一列表垂直滚动百分比按预期变化才返回 `Verified`；`Rejected`、`Unchanged`、`Unverified` 均不得自动重放。取消不能撤回已发给应用的 UIA 请求。
+
 ## 离线坐标预览
 
 **为什么先做坐标。** 模型看到的是缩小后的图像，不是 Windows 的物理桌面。副屏可以处在主屏的左侧或上方，产生负坐标，而且两个轴的缩放不一定相等。离线示例将 `960 × 720` 图像映射到左上角为 `(-1920, -240)` 的 `1920 × 1080` 区域：
