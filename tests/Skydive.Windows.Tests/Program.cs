@@ -1,0 +1,163 @@
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Threading;
+using Skydive.Core;
+using Skydive.Windows;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        if (args is ["--sample-window"]) return ShowSample();
+        if (args is not ["--interactive"] and not ["--interactive", "--capture-sample"])
+        {
+            Console.Error.WriteLine("Use --interactive to test only the practice windows. Optional: --capture-sample");
+            return 2;
+        }
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        app.Startup += async (_, _) =>
+        {
+            try
+            {
+                await ExerciseLookupAsync(app);
+                await CheckExternalWindowAsync(capture: args.Length == 2);
+                app.Shutdown(0);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error);
+                app.Shutdown(1);
+            }
+        };
+        return app.Run();
+    }
+
+    private static async Task ExerciseLookupAsync(Application app)
+    {
+        var main = new MainWindow();
+        main.Show();
+        Check(main.Targets.Items.Count == 0 && main.AllowOcr.IsChecked == false, "No selection or capture on launch");
+        main.PracticeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var fixture = app.Windows.OfType<PracticeWindow>().Single();
+        var target = (WindowTarget)main.Targets.SelectedItem;
+        Check(WindowAccess.ExternalWindow(target.Handle) is null, "The normal window list excludes our own process");
+        var frame = WindowAccess.Activate(target);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        Check(WindowAccess.Current(target with { Started = target.Started - 1 }) is null,
+            "A reused process identity is rejected");
+        Check((frame with { Dpi = frame.Dpi + 1 }) != WindowAccess.Current(target), "DPI is bound to the frame");
+        var ambiguous = await WindowLocator.FindAsync(frame, "设置", false, limit.Token);
+        Check(ambiguous.Match.Kind == MatchKind.Ambiguous, "Duplicate names do not select an arbitrary control");
+        var day = await WindowLocator.FindAsync(frame, "21", false, limit.Token);
+        Check(day.Match.Kind == MatchKind.Found && ContainsCenter(day.Match.Bounds, fixture.Day), "Exact day, not time");
+        var secret = await WindowLocator.FindAsync(frame, "保护字段", false, limit.Token);
+        Check(secret.Match.Kind == MatchKind.NotFound, "Password field is not a localization candidate");
+        try
+        {
+            await WindowLocator.FindAsync(frame, "missing", true, limit.Token);
+            throw new InvalidOperationException("OCR was not blocked on a protected form");
+        }
+        catch (LocatorException error) when (error.Message.Contains("敏感"))
+        {
+            Console.WriteLine("Protected form rejected before capture");
+        }
+
+        await main.LocateAsync().WaitAsync(limit.Token);
+        Check(main.Status.Text.Contains("定位完成") && !app.Windows.OfType<HighlightWindow>().Any(),
+            "Highlight expires without drawing over its own target");
+        var pending = main.LocateAsync();
+        while (!pending.IsCompleted && !app.Windows.OfType<HighlightWindow>().Any())
+            await Task.Delay(30, limit.Token);
+        var highlight = app.Windows.OfType<HighlightWindow>().SingleOrDefault()
+            ?? throw new InvalidOperationException("Missing highlight: " + main.Status.Text);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(WindowAccess.Current(target) == frame, "Overlay does not steal focus");
+        var origin = highlight.PointToScreen(new Point(0, 0));
+        var corner = highlight.PointToScreen(new Point(highlight.ActualWidth, highlight.ActualHeight));
+        Check(PixelRect.TryEnclose(origin.X, origin.Y, corner.X, corner.Y, out var box)
+            && ContainsCenter(box, fixture.RightSetting) && !ContainsCenter(box, fixture.LeftSetting),
+            "Overlay covers only the right match");
+        fixture.Left -= 16;
+        await pending.WaitAsync(TimeSpan.FromSeconds(1));
+        Check(!highlight.IsVisible && WindowAccess.Current(target) != frame, "Moving the target invalidates the frame");
+
+        var sameTitle = new PracticeWindow();
+        sameTitle.Show();
+        var secondTarget = WindowAccess.Practice(new WindowInteropHelper(sameTitle).Handle);
+        WindowAccess.Activate(secondTarget);
+        Check(WindowAccess.Current(target) is null, "A window with the same caption cannot take over a grant");
+        sameTitle.Close();
+
+        var cancelled = main.LocateAsync();
+        main.ClearButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        await cancelled.WaitAsync(TimeSpan.FromSeconds(1));
+        Check(main.Targets.Items.Count == 0 && main.Query.Text == "" && !app.Windows.OfType<HighlightWindow>().Any(),
+            "Revocation drops the pending result");
+        main.Close();
+    }
+
+    private static bool ContainsCenter(PixelRect box, FrameworkElement control)
+    {
+        var center = control.PointToScreen(new Point(control.ActualWidth / 2, control.ActualHeight / 2));
+        return center.X >= box.Left && center.X < box.Right && center.Y >= box.Top && center.Y < box.Bottom;
+    }
+
+    private static int ShowSample()
+    {
+        var app = new Application();
+        var sample = new Window
+        {
+            Title = "Skydive WGC fixture", Width = 350, Height = 200,
+            Content = new Button { Content = "Synthetic sample", FontSize = 22, Margin = new Thickness(30) }
+        };
+        sample.ContentRendered += (_, _) => Console.WriteLine(new WindowInteropHelper(sample).Handle);
+        var expiry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+        expiry.Tick += (_, _) => sample.Close();
+        expiry.Start();
+        return app.Run(sample);
+    }
+
+    private static async Task CheckExternalWindowAsync(bool capture)
+    {
+        var executable = Path.ChangeExtension(typeof(Program).Assembly.Location, ".exe");
+        using var process = Process.Start(new ProcessStartInfo(executable, "--sample-window")
+        {
+            UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true
+        }) ?? throw new InvalidOperationException("Could not start test window");
+        try
+        {
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            string? line = await process.StandardOutput.ReadLineAsync(limit.Token);
+            if (!nint.TryParse(line, out var handle) || WindowAccess.ExternalWindow(handle) is not { } target ||
+                target.ProcessId != process.Id || target.Title != "Skydive WGC fixture")
+                throw new InvalidOperationException("The test window's identity was not confirmed");
+
+            var frame = WindowAccess.Activate(target);
+            var result = await WindowLocator.FindAsync(frame, "Synthetic sample", false, limit.Token);
+            Check(result.Match.Kind == MatchKind.Found && WindowAccess.IsUncovered(frame, result.Match.Bounds),
+                "Located the button in a different process without enumerating other apps");
+            if (capture)
+            {
+                using var image = await WindowOcr.CaptureAsync(frame, limit.Token);
+                Check(image.PixelWidth == frame.Bounds.Width && image.PixelHeight == frame.Bounds.Height,
+                    "Captured the synthetic window, not the desktop");
+            }
+        }
+        finally
+        {
+            if (!process.HasExited) process.CloseMainWindow();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(16));
+        }
+    }
+
+    private static void Check(bool passed, string description)
+    {
+        if (!passed) throw new InvalidOperationException(description);
+        Console.WriteLine(description);
+    }
+}

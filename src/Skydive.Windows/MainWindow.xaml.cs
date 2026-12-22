@@ -1,5 +1,11 @@
+using System.ComponentModel;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Threading;
 using Skydive.Core;
 
 namespace Skydive.Windows;
@@ -7,16 +13,190 @@ namespace Skydive.Windows;
 public partial class MainWindow : Window
 {
     private static readonly ScreenshotMap Sample = new(960, 720, -1920, -240, 1920, 1080);
+    private readonly DispatcherTimer _watch = new() { Interval = TimeSpan.FromMilliseconds(100) };
+    private PracticeWindow? _practice;
+    private CancellationTokenSource? _grant;
+    private WindowFrame? _frame;
+    private HighlightWindow? _highlight;
+    private PixelRect? _marked;
 
     public MainWindow()
     {
         InitializeComponent();
+        if (!WindowOcr.HasPackageIdentity)
+        {
+            AllowOcr.IsEnabled = false;
+            OcrLabel.Text = "当前仅使用 UI Automation。系统 OCR 需要 MSIX 包身份。";
+        }
+        _watch.Tick += CheckTarget;
+        SourceInitialized += (_, _) => HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(WindowMessage);
+        Closed += (_, _) => Stop("已关闭。");
         FrameInfo.Text =
             $"截图 {Sample.ImageWidth} × {Sample.ImageHeight} → 桌面区域 {Sample.DesktopWidth} × {Sample.DesktopHeight}\n" +
             $"左上角 ({Sample.DesktopLeft}, {Sample.DesktopTop})，横向 {(double)Sample.DesktopWidth / Sample.ImageWidth:0.##} 倍，纵向 {(double)Sample.DesktopHeight / Sample.ImageHeight:0.##} 倍";
         XInput.TextChanged += (_, _) => UpdateResult();
         YInput.TextChanged += (_, _) => UpdateResult();
         UpdateResult();
+    }
+
+    private void ListTargets(object sender, RoutedEventArgs e)
+    {
+        Targets.ItemsSource = null;
+        try
+        {
+            var targets = WindowAccess.ListWindows();
+            Targets.ItemsSource = targets;
+            Status.Text = targets.Count == 0
+                ? "未找到可用的窗口。请打开普通应用，或使用练习窗口。"
+                : $"列出 {targets.Count} 个窗口。已过滤最小化、受限及无法确认身份的窗口。";
+            Targets.IsDropDownOpen = targets.Count > 0;
+        }
+        catch (Win32Exception error)
+        {
+            Status.Text = $"无法列出窗口（Windows 错误 {error.NativeErrorCode}）。";
+        }
+    }
+
+    private void OpenPractice(object sender, RoutedEventArgs e)
+    {
+        if (_practice is null)
+        {
+            _practice = new PracticeWindow { Owner = this };
+            _practice.Closed += (_, _) =>
+            {
+                _practice = null;
+                if (Targets.SelectedItem is WindowTarget target && target.ProcessId == Environment.ProcessId)
+                {
+                    Stop("练习窗口已关闭。");
+                    Targets.ItemsSource = null;
+                }
+            };
+            _practice.Show();
+        }
+        _practice.WindowState = WindowState.Normal;
+        try
+        {
+            Targets.ItemsSource = new[] { WindowAccess.Practice(new WindowInteropHelper(_practice).Handle) };
+            Targets.SelectedIndex = 0;
+            Query.Text = "高亮右侧的设置";
+            Status.Text = "点击“允许本次定位并高亮”，试试能否找到右边的按钮。";
+        }
+        catch (LocatorException error)
+        {
+            Status.Text = error.Message;
+        }
+    }
+
+    private void TargetChanged(object sender, SelectionChangedEventArgs e)
+    {
+        AllowOcr.IsChecked = false;
+        if (Targets.SelectedItem is WindowTarget)
+            Status.Text = "已选择目标，尚未读取控件。请确认目标和控件名称。";
+    }
+
+    private async void Locate(object sender, RoutedEventArgs e) => await LocateAsync();
+
+    internal async Task LocateAsync()
+    {
+        if (_grant != null) return;
+        if (Targets.SelectedItem is not WindowTarget target || string.IsNullOrWhiteSpace(Query.Text))
+        {
+            Status.Text = "请先选择一个窗口并输入控件名称。";
+            return;
+        }
+
+        using var grant = new CancellationTokenSource();
+        _grant = grant;
+        bool allowOcr = AllowOcr.IsChecked == true;
+        AllowOcr.IsChecked = false;
+        Options.IsEnabled = LocateButton.IsEnabled = false;
+        Status.Text = "正在核对所选窗口并查找可见控件…";
+        try
+        {
+            var frame = WindowAccess.Activate(target);
+            _frame = frame;
+            _watch.Start();
+            var result = await WindowLocator.FindAsync(frame, Query.Text, allowOcr, grant.Token);
+            frame.RequireCurrent(grant.Token);
+            if (result.Match.Kind != MatchKind.Found)
+            {
+                Status.Text = result.Match.Kind switch
+                {
+                    MatchKind.Ambiguous => "发现多个同名目标，未高亮。请指定左侧、右侧、上方或下方。",
+                    MatchKind.InvalidQuery => "请在方位后面输入完整的控件名称。",
+                    _ => $"{result.Source} 没有找到完全匹配的可见控件。请核对名称或切换窗口。"
+                };
+                return;
+            }
+
+            var bounds = result.Match.Bounds;
+            if (!WindowAccess.IsUncovered(frame, bounds))
+                throw new LocatorException("目标被遮挡或超出窗口，未显示高亮。");
+
+            _marked = bounds;
+            _highlight = new HighlightWindow();
+            _highlight.ShowAt(bounds);
+            Status.Text = $"{result.Source} 已定位，蓝框显示 3 秒。切换或移动窗口会立即取消。";
+            await Task.Delay(TimeSpan.FromSeconds(3), grant.Token);
+            grant.Token.ThrowIfCancellationRequested();
+            Status.Text = $"{result.Source} 定位完成。高亮已清除，本次授权已结束。";
+        }
+        catch (OperationCanceledException) when (grant.IsCancellationRequested)
+        {
+            // Stop has already reported the reason and revoked this particular grant.
+        }
+        catch (LocatorException error)
+        {
+            if (!grant.IsCancellationRequested) Status.Text = error.Message;
+        }
+        catch (Exception error) when (error is ElementNotAvailableException or COMException or Win32Exception
+            or UnauthorizedAccessException or InvalidOperationException or ArgumentException or NotSupportedException)
+        {
+            if (!grant.IsCancellationRequested)
+                Status.Text = $"无法完成定位，请检查目标状态和系统权限（0x{error.HResult:X8}）。";
+        }
+        finally
+        {
+            if (_grant == grant) Stop(Status.Text);
+        }
+    }
+
+    private void CheckTarget(object? sender, EventArgs e)
+    {
+        if (_frame is { } frame && (WindowAccess.Current(frame.Target) != frame ||
+            (_marked is { } box && !WindowAccess.IsUncovered(frame, box))))
+            Stop("焦点、位置或可见性已变化，本次定位已停止。");
+    }
+
+    private nint WindowMessage(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
+    {
+        const int displayChange = 0x007E, endSession = 0x0016, powerBroadcast = 0x0218, suspend = 4;
+        if (_grant != null && (message == displayChange || message == endSession ||
+            (message == powerBroadcast && wParam == suspend)))
+            Stop("显示设置或系统会话已变化，本次定位已停止。");
+        return 0;
+    }
+
+    private void Clear(object sender, RoutedEventArgs e)
+    {
+        Stop("已停止并清除窗口选择和查询。");
+        Targets.ItemsSource = null;
+        Query.Clear();
+        AllowOcr.IsChecked = false;
+    }
+
+    private void Stop(string message)
+    {
+        var previous = _grant;
+        _grant = null;
+        _watch.Stop();
+        _frame = null;
+        _marked = null;
+        previous?.Cancel();
+        _highlight?.Close();
+        _highlight = null;
+        Options.IsEnabled = LocateButton.IsEnabled = true;
+        Status.Text = message;
     }
 
     private void UpdateResult()
