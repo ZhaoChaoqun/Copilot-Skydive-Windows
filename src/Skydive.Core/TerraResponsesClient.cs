@@ -274,6 +274,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     private readonly TerraClientOptions _options;
     private readonly HttpClient _client;
     private readonly TerraConversationWindow _window;
+    private long _lastPreWarmUtcTicks;
+    private int _preWarmInFlight;
 
     public TerraResponsesClient(AzureConnection connection, TerraClientOptions? options = null)
         : this(connection, AzureConnection.CreateHandler(), options)
@@ -295,6 +297,43 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     public void Dispose() => _client.Dispose();
 
     public void ResetConversation() => _window.Clear();
+
+    /// <summary>
+    /// Deduplicated best-effort connection warm-up (aligned with macOS 2e5cfef):
+    /// warms the Entra ID token cache and opens/pools the HTTPS + TLS + HTTP/2 socket to Azure Responses
+    /// using a zero-token HEAD probe, at most once every 4 minutes. Never throws on transient errors.
+    /// </summary>
+    public async Task<bool> PreWarmConnectionAsync(CancellationToken ct = default)
+    {
+        long nowTicks = DateTimeOffset.UtcNow.Ticks;
+        long lastTicks = Volatile.Read(ref _lastPreWarmUtcTicks);
+        if (lastTicks > 0 && nowTicks - lastTicks < TimeSpan.FromMinutes(4).Ticks)
+            return true;
+
+        if (Interlocked.CompareExchange(ref _preWarmInFlight, 1, 0) != 0)
+            return true;
+
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(8));
+            var auth = await _connection.AuthorizeAsync(timeout.Token).ConfigureAwait(false);
+            using var probe = new HttpRequestMessage(HttpMethod.Head, AzureConnection.Responses);
+            probe.Headers.Authorization = auth;
+            using var resp = await _client.SendAsync(probe, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                .ConfigureAwait(false);
+            Volatile.Write(ref _lastPreWarmUtcTicks, DateTimeOffset.UtcNow.Ticks);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _preWarmInFlight, 0);
+        }
+    }
 
     public async Task<ModelTurnOutcome> StreamTurnAsync(
         ModelTurnRequest request,

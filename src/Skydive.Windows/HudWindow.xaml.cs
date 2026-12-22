@@ -105,6 +105,7 @@ public partial class HudWindow : Window
         _hotKeys.ComposeHotKeyPressed += () => Dispatcher.InvokeAsync(() =>
         {
             _agentHost.RememberExternalForeground();
+            if (_agentHost.DesktopAgentMode) _agentHost.PreWarmOnUserIntent(includeScreen: false);
             if (!IsVisible) Show();
             Activate();
             SetEditor(true);
@@ -123,6 +124,7 @@ public partial class HudWindow : Window
         _tray.QuickComposeRequested += () => Dispatcher.InvokeAsync(() =>
         {
             _agentHost.RememberExternalForeground();
+            if (_agentHost.DesktopAgentMode) _agentHost.PreWarmOnUserIntent(includeScreen: false);
             if (!IsVisible) Show();
             Activate();
             SetEditor(true);
