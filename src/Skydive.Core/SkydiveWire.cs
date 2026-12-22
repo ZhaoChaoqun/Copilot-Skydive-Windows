@@ -183,7 +183,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (enabled.Contains("draw_shape"))
         {
             sb.AppendLine("- UI callouts & shapes: rect|box|fill x1,y1,x2,y2 [color fill w id group canvas] | circle cx cy r [color fill w id group] | arc cx cy r start end | line|arrow x1 y1 x2 y2 | polyline x1,y1 x2,y2 ...");
-            sb.AppendLine("- Freehand sketching (flowers, doodles, handwriting): pen|pen2..pen7 [color=...] [w=...] [group=...] [id=...] [canvas=...] x1,y1 x2,y2 ... (NEVER mix 'pen' with 'polyline' or 'line' on the same line)");
+            sb.AppendLine("- Freehand sketching (flowers, doodles, handwriting): pen|pen2..pen7 [color=...] [w=...] [@1..@10000] [group=...] [id=...] [canvas=...] x1,y1 x2,y2 ... (NEVER mix 'pen' with 'polyline' or 'line'; optional @SPEED is pt/s, default 800)");
         }
         if (enabled.Contains("eraser"))
             sb.AppendLine("- eraser [w=N] x1,y1 ... | eraser <id|group>");
@@ -1273,6 +1273,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? id = null;
         string? group = null;
         string? canvasId = null;
+        double? speed = null;
         bool closed = false;
 
         for (int i = 0; i < tokens.Count; i++)
@@ -1280,6 +1281,12 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             string tok = tokens[i].Text;
             if (!tokens[i].WasQuoted && TryConsumePointToken(tok, points))
                 continue;
+
+            if (!tokens[i].WasQuoted && TryParseInkSpeedToken(tok, out double parsedSpeed))
+            {
+                speed = parsedSpeed;
+                continue;
+            }
 
             if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tok, points.Count == 0, ref color, ref strokeWidth, ref closed))
                 continue;
@@ -1292,7 +1299,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 continue;
             }
 
-            // Permissive macOS parsePen behavior: ignore filler/tool tokens like "polyline", "down", "move", "@500"
+            // Permissive macOS parsePen behavior: ignore filler/tool tokens like "polyline", "down", "move"
             // so valid coordinate points on the same line are never dropped or aborted.
         }
 
@@ -1302,7 +1309,20 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (closed && points.Count >= 3 && points[0] != points[^1])
             points.Add(points[0]);
 
-        return new DrawShapeAction(verb, points, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId);
+        return new DrawShapeAction(verb, points, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId, Speed: speed);
+    }
+
+    private static bool TryParseInkSpeedToken(string token, out double speed)
+    {
+        speed = default;
+        if (token.Length < 2 || token[0] != '@')
+            return false;
+        if (!TryParseStrictNumber(token[1..], out double value))
+            throw new AssistantException($"Invalid ink speed '{token}'; expected @1..@10000.");
+        if (value < 1.0 || value > 10_000.0)
+            throw new AssistantException($"Ink speed '{token}' out of range; expected @1..@10000.");
+        speed = value;
+        return true;
     }
 
     private static bool IsKnownShapeAttributeToken(List<ParsedToken> tokens, int index)

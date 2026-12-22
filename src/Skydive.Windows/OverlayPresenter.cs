@@ -20,8 +20,11 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     /// <summary>When true, pen/polyline/line/arrow/circle strokes draw progressively at 60fps with cursor nib tracking.</summary>
     public bool AnimateStrokes { get; set; } = true;
 
-    /// <summary>Physical pixels per second for progressive stroke playback (mirrors macOS InkPlayback default).</summary>
-    public double StrokeSpeedPxPerSec { get; set; } = 1200.0;
+    /// <summary>
+    /// Default stroke playback speed in DPI-independent logical points/DIPs per second (aligned 1:1 with macOS
+    /// InkPlayback.defaultSpeed = 800.0 pt/s, automatically scaled by display DPI so visual cm/s matches across 100%/150%/200% displays).
+    /// </summary>
+    public double DefaultStrokeSpeedPtPerSec { get; set; } = 800.0;
 
     public event Action<StyleAnswerAction>? AnswerStyleChanged;
 
@@ -79,17 +82,27 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             }, ct).ConfigureAwait(false);
         }
 
-        // Build smooth progressive frames along path length (or circle circumference) at ~60fps
+        // Build smooth progressive frames along path length (or circle circumference) at ~60fps using DPI-independent pt/s
+        // aligned 1:1 with macOS InkPlayback (default 800 pt/s, optional LLM @1..@10000 pt/s override).
         const double frameMs = 16.0;
-        double speed = Math.Clamp(StrokeSpeedPxPerSec, 200.0, 20_000.0);
+        double dpiScale = await InvokeOnUiAsync(() =>
+        {
+            var canvas = EnsureCanvasOnUi();
+            var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(canvas);
+            return Math.Max(1.0, (dpi.DpiScaleX + dpi.DpiScaleY) * 0.5);
+        }, ct).ConfigureAwait(false);
+        double speedPtPerSec = shape.Speed is { } llmSpeed && double.IsFinite(llmSpeed)
+            ? Math.Clamp(llmSpeed, 1.0, 10_000.0)
+            : Math.Clamp(DefaultStrokeSpeedPtPerSec, 1.0, 10_000.0);
+        double speedPxPerSec = speedPtPerSec * dpiScale;
 
         if (isCircle)
         {
             var center = mappedPoints[0];
             double radius = mappedRadius!.Value;
             double circumference = 2.0 * Math.PI * radius;
-            double totalMs = Math.Clamp(circumference / speed * 1000.0, 140.0, 650.0);
-            int steps = Math.Clamp((int)Math.Round(totalMs / frameMs), 6, 36);
+            double totalMs = Math.Clamp(circumference / speedPxPerSec * 1000.0, 80.0, 1500.0);
+            int steps = Math.Clamp((int)Math.Round(totalMs / frameMs), 5, 60);
             string shapeId = string.IsNullOrWhiteSpace(translated.Id) ? $"shape-anim-{Guid.NewGuid():N}"[..18] : translated.Id.Trim();
 
             for (int step = 1; step <= steps; step++)
@@ -120,7 +133,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
             return ToolExecutionResult.Success(JsonSerializer.Serialize(new
             {
-                ok = true, tool = "draw_shape", id = shapeId, kind = shape.Kind, group = shape.Group, points = mappedPoints.Count
+                ok = true, tool = "draw_shape", id = shapeId, kind = shape.Kind, group = shape.Group, points = mappedPoints.Count, speed_pt_s = speedPtPerSec
             }));
         }
 
@@ -148,8 +161,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             }, ct).ConfigureAwait(false);
         }
 
-        double durationMs = Math.Clamp(totalLength / speed * 1000.0, 120.0, 800.0);
-        int totalSteps = Math.Clamp((int)Math.Round(durationMs / frameMs), 6, 45);
+        double durationMs = Math.Clamp(totalLength / speedPxPerSec * 1000.0, 80.0, 1500.0);
+        int totalSteps = Math.Clamp((int)Math.Round(durationMs / frameMs), 5, 60);
         string assignedId = string.IsNullOrWhiteSpace(translated.Id) ? $"shape-anim-{Guid.NewGuid():N}"[..18] : translated.Id.Trim();
 
         for (int step = 1; step <= totalSteps; step++)
@@ -179,7 +192,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             id = assignedId,
             kind = shape.Kind,
             group = shape.Group,
-            points = mappedPoints.Count
+            points = mappedPoints.Count,
+            speed_pt_s = speedPtPerSec
         }));
     }
 
