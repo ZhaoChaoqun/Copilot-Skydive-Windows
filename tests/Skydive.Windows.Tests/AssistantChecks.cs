@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using Skydive.Core;
 using Skydive.Windows;
 
@@ -12,22 +13,56 @@ internal static class AssistantChecks
     public static async Task RunAsync(WindowFrame? sample, CancellationToken limit)
     {
         var handler = new LocalReplay();
-        using var pane = new AssistantPane(new AzureResponses(handler));
+        int logins = 0, recordings = 0;
+        var account = new AzureConnection(_ => ValueTask.FromResult($"offline-{++logins}"));
+        var late = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken recordingToken = default;
+        async Task<string> Dictate(AzureConnection connection, IProgress<DictationUpdate> progress,
+            CancellationToken finish, CancellationToken cancellation)
+        {
+            Check(connection == account, "Dictation shares the active Entra credential");
+            recordingToken = cancellation;
+            progress.Report(new DictationUpdate("临时文字"));
+            if (++recordings == 1)
+            {
+                var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var registration = finish.Register(() => stopped.TrySetResult());
+                await stopped.Task.WaitAsync(cancellation);
+                return "最终文字";
+            }
+            string result = await late.Task;
+            progress.Report(new DictationUpdate(result));
+            return result;
+        }
+        using var pane = new AssistantPane(new AzureResponses(handler), account, Dictate);
         var host = new Window { Content = pane, Width = 660, Height = 740, Title = "Skydive chat fixture" };
         host.Show();
         try
         {
+            Check(logins == 0 && recordings == 0 && handler.Bodies.Count == 0, "Launch does not sign in or listen");
             pane.Question.Text = "text-only";
-            await pane.SendAsync();
-            Check(handler.Bodies.Count == 0, "No request before configuration");
-            pane.Endpoint.Text = "https://fixture.openai.azure.com";
-            pane.Deployment.Text = "synthetic-deployment";
-            pane.ApiKey.Password = "test-only";
-            Press(pane.ApplyButton);
-            Check(handler.Bodies.Count == 0 && pane.ApiKey.Password.Length == 0, "Configuration is not a network call");
             await pane.SendAsync().WaitAsync(limit);
-            Check(pane.History.Items.Count == 1 && !handler.Bodies[0].Contains("input_image"),
-                "Plain chat does not capture or attach a window");
+            Check(logins == 1 && recordings == 0 && pane.History.Items.Count == 1 &&
+                  !handler.Bodies[0].Contains("input_image"), "First send needs no setup, microphone or screen");
+
+            pane.Question.Text = "原稿";
+            var dictation = pane.DictateAsync();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(pane.Interim.Text == "临时文字" && pane.Question.Text == "原稿" && !pane.SendButton.IsEnabled,
+                "Listening keeps tentative speech out of the draft");
+            await pane.DictateAsync();
+            await dictation.WaitAsync(limit);
+            Check(pane.Question.Text == "原稿" + Environment.NewLine + "最终文字" && pane.Interim.Text.Length == 0 &&
+                  pane.SendButton.IsEnabled && handler.Bodies.Count == 1, "Finish appends once without auto-sending");
+            var abandoned = pane.DictateAsync();
+            pane.LeavePage();
+            pane.Question.Text = "new draft";
+            late.SetResult("迟到文字");
+            await abandoned.WaitAsync(limit);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(recordingToken.IsCancellationRequested && pane.Interim.Text.Length == 0 &&
+                  pane.Question.Text == "new draft" && handler.Bodies.Count == 1,
+                "Leaving cancels capture and discards late partial and final transcripts");
 
             pane.Question.Text = "cancel-me";
             var old = pane.SendAsync();
@@ -65,12 +100,10 @@ internal static class AssistantChecks
                       pane.Picture.Source == null && pane.History.Items.Count == 3,
                     "Follow-up contains neither the image nor its exchange");
             }
-            Press(pane.DisconnectButton);
-            pane.Question.Text = "cannot-send";
             int sent = handler.Bodies.Count;
-            await pane.SendAsync();
-            Check(pane.History.Items.Count == 0 && pane.Picture.Source == null && sent == handler.Bodies.Count,
-                "Disconnect clears conversation and requires new credentials");
+            Press(pane.ResetButton);
+            Check(pane.History.Items.Count == 0 && pane.Picture.Source == null && pane.Question.Text == "" &&
+                  sent == handler.Bodies.Count && logins == sent, "Reset clears data without a request");
         }
         finally
         {
@@ -89,6 +122,9 @@ internal static class AssistantChecks
         {
             string body = await request.Content!.ReadAsStringAsync(token);
             Bodies.Add(body);
+            if (request.Headers.Authorization?.ToString() != $"Bearer offline-{Bodies.Count}" ||
+                request.Headers.Contains("api-key"))
+                throw new InvalidOperationException("The credential must be consulted for each new request");
             if (body.Contains("cancel-me"))
             {
                 Pending.SetResult();

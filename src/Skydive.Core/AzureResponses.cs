@@ -6,34 +6,6 @@ using System.Text.Json;
 
 namespace Skydive.Core;
 
-public sealed class AzureConnection
-{
-    public Uri Endpoint { get; }
-    public string Deployment { get; }
-    internal string Key { get; }
-
-    public AzureConnection(string endpoint, string deployment, string key)
-    {
-        if (!Uri.TryCreate(endpoint.Trim(), UriKind.Absolute, out var uri) ||
-            uri.Scheme != Uri.UriSchemeHttps || uri.HostNameType != UriHostNameType.Dns ||
-            !uri.IsDefaultPort || uri.UserInfo.Length != 0 ||
-            uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
-            uri.AbsolutePath.TrimEnd('/') is not ("" or "/openai/v1" or "/openai/v1/responses") ||
-            uri.Host.Split('.') is not ([{ Length: > 0 }, "openai", "azure", "com"] or
-                                        [{ Length: > 0 }, "services", "ai", "azure", "com"]))
-            throw new AssistantException("请输入 Azure 资源的 HTTPS 地址，例如 https://资源名.openai.azure.com。");
-
-        Endpoint = new Uri(uri, "/openai/v1/responses");
-        Deployment = deployment.Trim();
-        if (Deployment.Length is 0 or > 128 ||
-            Deployment.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
-            throw new AssistantException("请填写 Azure 上实际部署的模型名称。");
-        Key = key.Trim();
-        if (Key.Length is 0 or > 512 || Key.Any(c => c is < '!' or > '~'))
-            throw new AssistantException("请填写当前 Azure 资源的 API 密钥。");
-    }
-}
-
 public sealed record TextExchange(string Question, string Answer);
 public sealed record WindowImage(byte[] Jpeg, int Width, int Height);
 
@@ -41,14 +13,7 @@ public sealed class AzureResponses : IDisposable
 {
     private readonly HttpClient _client;
 
-    public AzureResponses() : this(new SocketsHttpHandler
-    {
-        AllowAutoRedirect = false,
-        UseCookies = false,
-        ConnectTimeout = TimeSpan.FromSeconds(10),
-        PooledConnectionLifetime = TimeSpan.FromMinutes(5)
-    })
-    { }
+    public AzureResponses() : this(AzureConnection.CreateHandler()) { }
 
     internal AzureResponses(HttpMessageHandler handler) =>
         _client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
@@ -66,15 +31,16 @@ public sealed class AzureResponses : IDisposable
                                   image.Jpeg.Length is 0 or > 4_194_304))
             throw new AssistantException("图片为空或超出本次分享的大小限制。");
 
+        var authorization = await connection.AuthorizeAsync(cancellation).ConfigureAwait(false);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(TimeSpan.FromSeconds(75));
         var token = deadline.Token;
-        byte[] body = CreateBody(connection.Deployment, question, history, image);
+        byte[] body = CreateBody(question, history, image);
         bool receivedEvent = false;
         for (int attempt = 0; ; attempt++)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, connection.Endpoint);
-            request.Headers.Add("api-key", connection.Key);
+            using var request = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
+            request.Headers.Authorization = authorization;
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
             request.Content = new ByteArrayContent(body);
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
@@ -85,7 +51,7 @@ public sealed class AzureResponses : IDisposable
                 if (!response.IsSuccessStatusCode) throw ServiceError(response.StatusCode);
                 if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream",
                     StringComparison.OrdinalIgnoreCase))
-                    throw new AssistantException("服务没有返回 Responses 事件流，请检查端点和部署。");
+                    throw new AssistantException("服务没有返回 Responses 事件流。");
 
                 await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
                 var decoder = new ResponseStream(image, progress);
@@ -119,13 +85,12 @@ public sealed class AzureResponses : IDisposable
             }
             catch (Exception error) when (error is HttpRequestException or IOException or InvalidDataException)
             {
-                throw new AssistantException("无法完成 Azure 请求。请检查网络和端点，已停止接收。");
+                throw new AssistantException("无法完成 Azure 请求。请检查网络后重试。");
             }
         }
     }
 
-    private static byte[] CreateBody(string deployment, string question, IReadOnlyList<TextExchange> history,
-        WindowImage? image)
+    private static byte[] CreateBody(string question, IReadOnlyList<TextExchange> history, WindowImage? image)
     {
         var input = new List<object>();
         const string common = """
@@ -165,7 +130,7 @@ public sealed class AzureResponses : IDisposable
         }
         return JsonSerializer.SerializeToUtf8Bytes(new
         {
-            model = deployment,
+            model = AzureConnection.ChatModel,
             instructions,
             input,
             stream = true,
@@ -176,10 +141,10 @@ public sealed class AzureResponses : IDisposable
 
     private static AssistantException ServiceError(HttpStatusCode status) => new(status switch
     {
-        HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => "Azure 拒绝访问，请核对资源、密钥和权限。",
-        HttpStatusCode.NotFound => "找不到 Responses 接口或模型部署，请检查地址和部署名。",
+        HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => AzureConnection.AccessDenied,
+        HttpStatusCode.NotFound => $"指定资源中找不到 {AzureConnection.ChatModel} 服务。",
         HttpStatusCode.TooManyRequests => "已达到服务配额或速率限制，请稍后再试。",
-        HttpStatusCode.BadRequest => "服务拒绝了请求，请确认部署支持 Responses 以及所选输入类型。",
+        HttpStatusCode.BadRequest => "服务拒绝了本次请求或所选输入类型。",
         _ => $"Azure 请求失败（HTTP {(int)status}）。"
     });
 

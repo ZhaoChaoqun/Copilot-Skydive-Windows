@@ -6,6 +6,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using Skydive.Core;
 
 namespace Skydive.Windows;
@@ -31,8 +32,14 @@ public partial class MainWindow : Window
         }
         _watch.Tick += CheckTarget;
         SourceInitialized += (_, _) => HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(WindowMessage);
+        StateChanged += (_, _) =>
+        {
+            if (WindowState == WindowState.Minimized) Assistant.StopDictation();
+        };
+        SystemEvents.SessionSwitch += OnSessionSwitch;
         Closed += (_, _) =>
         {
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
             Stop("已关闭。");
             Assistant.Dispose();
         };
@@ -42,6 +49,13 @@ public partial class MainWindow : Window
         XInput.TextChanged += (_, _) => UpdateResult();
         YInput.TextChanged += (_, _) => UpdateResult();
         UpdateResult();
+    }
+
+    private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionLogoff
+            or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
+            Dispatcher.InvokeAsync(Assistant.StopDictation);
     }
 
     private void PageChanged(object sender, SelectionChangedEventArgs e)
