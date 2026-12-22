@@ -60,6 +60,9 @@ public sealed class AgentSession : IDisposable
     private readonly Func<byte[], int, int, double, double, byte[]>? _crosshairAnnotator;
     private readonly Func<DateTimeOffset> _clock;
     private readonly Stopwatch _sessionClock = Stopwatch.StartNew();
+    private readonly TaskQueueState _tasks = new();
+
+    public TaskQueueState Tasks => _tasks;
 
     private readonly object _turnControlGate = new();
     private readonly object _snapshotGate = new();
@@ -257,9 +260,13 @@ public sealed class AgentSession : IDisposable
             if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
+            // Auto-register user goal into the task queue; any interrupted prior active task becomes Queued.
+            string turnTaskId = _tasks.EnqueueAndActivate(userInput);
+
             var startFields = new Dictionary<string, object?>
             {
                 ["user_input"] = userInput,
+                ["task_id"] = turnTaskId,
                 ["from_voice"] = fromVoice,
                 ["epoch"] = currentTurn.Epoch,
                 ["screen_access"] = ScreenAccessEnabled,
@@ -411,7 +418,8 @@ public sealed class AgentSession : IDisposable
                     activeFrame?.ImageWidth ?? 0,
                     activeFrame?.ImageHeight ?? 0,
                     _desktop.HeldInputs,
-                    focusedUiSummary);
+                    focusedUiSummary,
+                    _tasks.FormatSummaryLine());
                 string framedUserText = string.IsNullOrWhiteSpace(turnHeader)
                     ? nextUserText
                     : $"{turnHeader}\n\n{nextUserText}";
@@ -661,6 +669,21 @@ public sealed class AgentSession : IDisposable
                         result = ToolExecutionResult.Failure(
                             "wire.parse_error",
                             $"{invalidCmd.ErrorMessage} {invalidCmd.UsageHint}".Trim());
+                    }
+                    else if (cmd.Action is TaskActivateAction taskActivate)
+                    {
+                        totalToolCalls++;
+                        result = ExecuteTaskCommand(() => _tasks.Activate(taskActivate.TaskId), "task.activate");
+                    }
+                    else if (cmd.Action is TaskDismissAction taskDismiss)
+                    {
+                        totalToolCalls++;
+                        result = ExecuteTaskCommand(() => _tasks.Dismiss(taskDismiss.TaskId), "task.dismiss");
+                    }
+                    else if (cmd.Action is TaskFinishAction taskFinish)
+                    {
+                        totalToolCalls++;
+                        result = ExecuteTaskCommand(() => _tasks.Finish(taskFinish.TaskId), "task.finish");
                     }
                     else if (cmd.Action is InspectAction)
                     {
@@ -1088,6 +1111,8 @@ public sealed class AgentSession : IDisposable
                     if (finalSay != lastEmittedSay)
                         EmitSay(finalSay);
 
+                    _tasks.MarkFinishedIfStillActive(turnTaskId);
+
                     return CompleteTurn(
                         currentTurn,
                         completed: true,
@@ -1427,6 +1452,7 @@ public sealed class AgentSession : IDisposable
             _ = SafeReleaseAllHeldInputsAsync();
 
         _ = SafeHideAgentCursorAsync();
+        _tasks.Clear();
         _model.ResetConversation();
 
         _telemetry.RecordEvent("session.reset", Snapshot.TurnId);
@@ -1465,6 +1491,25 @@ public sealed class AgentSession : IDisposable
             TryCancel(active.Cts);
 
         ClearPrefetchedFrame();
+    }
+
+    private ToolExecutionResult ExecuteTaskCommand(Func<string> action, string tool)
+    {
+        try
+        {
+            string taskId = action();
+            return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+            {
+                ok = true,
+                tool,
+                task_id = taskId,
+                active_task = _tasks.FormatSummaryLine()
+            }));
+        }
+        catch (AssistantException ex)
+        {
+            return ToolExecutionResult.Failure("task.invalid_id", ex.Message);
+        }
     }
 
     private AgentTurnReport CompleteTurn(

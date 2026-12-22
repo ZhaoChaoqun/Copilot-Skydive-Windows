@@ -5,13 +5,12 @@
   "cases": [
     {
       "id": "calculator-multiply",
-      "name": "计算器鼠标点击运算（123 × 45 = 5535）",
+      "name": "计算器拟人搜索启动与鼠标点击运算（123 × 45 = 5535）",
       "category": "desktop_mouse_control",
-      "prompt": "打开 Windows 计算器，只用鼠标点击计算 123 乘以 45，确认屏幕结果显示 5535 后告诉我结果。",
+      "prompt": "通过搜索打开 Windows 计算器，只用鼠标点击计算 123 乘以 45，确认屏幕结果显示 5535 后告诉我结果。",
       "timeout_sec": 75,
       "assertions": {
-        "must_call_tools": ["open_app", "move", "click"],
-        "forbid_tools": ["text"],
+        "must_call_tools": ["hotkey", "move", "click"],
         "min_tool_calls": 4,
         "max_steps": 18,
         "require_non_empty_reply": true,
@@ -22,12 +21,12 @@
     },
     {
       "id": "notepad-unicode-and-path",
-      "name": "记事本 Unicode 中文与 Windows 路径输入",
+      "name": "记事本拟人搜索启动与 Unicode/Windows 路径输入",
       "category": "desktop_text_input",
       "prompt": "打开记事本并输入一行文字：C:\\new\\tools  你好 🚀 {{timestamp}}，不要按回车提交，确认文字已显示在文档中。",
       "timeout_sec": 60,
       "assertions": {
-        "must_call_tools": ["open_app", "text"],
+        "must_call_tools": ["hotkey", "text"],
         "min_tool_calls": 2,
         "max_steps": 10,
         "require_non_empty_reply": true,

@@ -154,15 +154,35 @@ public static class WireAndTerraTests
         foreach (string badScroll in new[] { "scroll", "scroll down", "scroll at=10,20" })
             Reject(badScroll, check, badScroll);
 
-        // 7. open_app, open_url, list_windows, focus_window
-        check(((OpenAppAction)SkydiveWireProtocol.ParseLine("open_app \"Microsoft Edge\"").Action).AppName == "Microsoft Edge",
-            "wire open_app JSON-quoted");
-        check(((OpenAppAction)SkydiveWireProtocol.ParseLine("open_app Notepad").Action).AppName == "Notepad",
-            "wire open_app bare");
-        check(((OpenUrlAction)SkydiveWireProtocol.ParseLine("open_url \"https://example.com/a?b=1\"").Action).Url == "https://example.com/a?b=1",
-            "wire open_url https");
-        Reject("open_url \"file:///C:/Windows/win.ini\"", check, "open_url rejects file URI");
-        Reject("open_url \"javascript:alert(1)\"", check, "open_url rejects javascript URI");
+        // 7. open_app / open_url retired for orthogonal human-like DSL (Win+S search); list_windows, focus_window, task.*
+        Reject("open_app \"Microsoft Edge\"", check, "open_app retired as deprecated verb");
+        Reject("open_app Notepad", check, "open_app bare retired");
+        Reject("open_url \"https://example.com/a?b=1\"", check, "open_url retired as deprecated verb");
+        var retiredRes = SkydiveWireProtocol.Default.CreateResilientStreamParser();
+        var retiredCmds = retiredRes.Feed("open_app \"Camera\"\n").Concat(retiredRes.Finish()).ToList();
+        check(retiredCmds.Count == 1 && retiredCmds[0].Action is InvalidCommandAction invOpen &&
+              invOpen.UsageHint.Contains("hotkey search", StringComparison.Ordinal),
+            "resilient parser gives human Win+S search hint when deprecated open_app is emitted");
+
+        check(((TaskActivateAction)SkydiveWireProtocol.ParseLine("task.activate task-1").Action).TaskId == "task-1" &&
+              ((TaskDismissAction)SkydiveWireProtocol.ParseLine("task.dismiss task_2").Action).TaskId == "task_2" &&
+              ((TaskFinishAction)SkydiveWireProtocol.ParseLine("task.finish").Action).TaskId is null &&
+              ((TaskFinishAction)SkydiveWireProtocol.ParseLine("task.finish task-1").Action).TaskId == "task-1",
+            "wire task.activate, task.dismiss, and task.finish parse cleanly");
+        foreach (string badTask in new[] { "task.activate", "task.activate bad/id", "task.dismiss", "task.finish a b", "task.finish ../x" })
+            Reject(badTask, check, badTask);
+
+        // TaskQueueState state-machine regression (queued / active / finished / dismissed + barge-in preservation)
+        var tq = new TaskQueueState();
+        string t1 = tq.EnqueueAndActivate("打开计算器");
+        string t2 = tq.EnqueueAndActivate("关弹窗");
+        check(t1 == "task-1" && t2 == "task-2" && tq.ActiveTask?.Id == "task-2" &&
+              tq.FormatSummaryLine().Contains("active=task-2") && tq.FormatSummaryLine().Contains("queued=[task-1"),
+            "TaskQueueState demotes interrupted active task to queued and reports both in summary");
+        check(tq.Finish() == "task-2" && tq.Activate("task-1") == "task-1" && tq.ActiveTask?.Id == "task-1",
+            "TaskQueueState finishes active task and reactivates queued task-1");
+        check(tq.Dismiss("task-1") == "task-1" && tq.ActiveTask is null && tq.FormatSummaryLine() == string.Empty,
+            "TaskQueueState dismisses task-1 and clears active summary");
 
         check(SkydiveWireProtocol.ParseLine("list_windows").Action is ListWindowsAction, "wire list_windows");
         Reject("list_windows extra", check, "list_windows rejects args");
@@ -388,7 +408,7 @@ public static class WireAndTerraTests
         string[] desktopTools =
         [
             "move", "click", "hold", "release", "text", "press", "hotkey", "scroll",
-            "open_app", "open_url", "list_windows", "focus_window", "see_screen", "zoom",
+            "list_windows", "focus_window", "see_screen", "zoom",
             "recall_screen", "wait", "read_clipboard", "write_clipboard", "read_memory", "patch_memory"
         ];
 
@@ -678,8 +698,8 @@ public static class WireAndTerraTests
         // 1b. Multi-part / multi-item Responses stream: output_text.delta after prior part's output_text.done succeeds!
         var multiPartHandler = new FakeHandler((_, _) => SseResponse(
             """{"type":"response.created","response":{"id":"resp_mp"}}""",
-            """{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"open_app \"Camera\""}""",
-            """{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"open_app \"Camera\""}""",
+            """{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"hotkey search"}""",
+            """{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"hotkey search"}""",
             """{"type":"response.output_text.delta","item_id":"msg_2","output_index":1,"content_index":0,"delta":"wait 2s"}""",
             """{"type":"response.output_text.done","item_id":"msg_2","output_index":1,"content_index":0,"text":"wait 2s"}""",
             """{"type":"response.completed","response":{"id":"resp_mp","status":"completed"}}"""));
@@ -688,7 +708,7 @@ public static class WireAndTerraTests
         {
             var mpDeltas = new List<string>();
             var mpOut = await client.StreamTurnAsync(new ModelTurnRequest("inst", "Open camera", []), d => mpDeltas.Add(d), default);
-            check(mpOut.CompletedCleanly && mpOut.FullText == "open_app \"Camera\"\nwait 2s",
+            check(mpOut.CompletedCleanly && mpOut.FullText == "hotkey search\nwait 2s",
                 "TerraResponsesClient supports multiple output_text parts without rejecting delta after prior done");
         }
 

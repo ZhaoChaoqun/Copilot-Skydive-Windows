@@ -161,6 +161,9 @@ public enum CursorSpeedPreset
 }
 
 public sealed record InspectAction() : WireAction;
+public sealed record TaskActivateAction(string TaskId) : WireAction;
+public sealed record TaskDismissAction(string TaskId) : WireAction;
+public sealed record TaskFinishAction(string? TaskId = null) : WireAction;
 public sealed record InvalidCommandAction(string ErrorMessage, string UsageHint) : WireAction;
 
 public sealed record WireCommand(int LineIndex, string RawLine, string ToolName, WireAction Action);
@@ -305,7 +308,8 @@ public interface IWireProtocol
         int imageWidth,
         int imageHeight,
         IReadOnlyList<string>? heldInputs = null,
-        string? focusedUiSummary = null) => string.Empty;
+        string? focusedUiSummary = null,
+        string? activeTaskSummary = null) => string.Empty;
     string FormatWireResults(
         IReadOnlyList<WireLineResult> results,
         bool hasScreenshot,
