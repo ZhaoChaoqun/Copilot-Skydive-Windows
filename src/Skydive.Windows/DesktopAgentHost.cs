@@ -158,6 +158,8 @@ public sealed class DesktopAgentHost : IDisposable
                     TryFlushHtmlReplay();
                     if (!string.IsNullOrWhiteSpace(report.FinalSay))
                         DispatchMessage(report.FinalSay);
+                    else if (report.StopReason is { } reason && reason.StartsWith("error:", StringComparison.Ordinal))
+                        DispatchMessage($"执行失败：{reason[6..]}");
                 }
                 catch (OperationCanceledException) { }
                 catch (Exception ex)

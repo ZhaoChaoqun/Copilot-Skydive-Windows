@@ -1082,7 +1082,17 @@ public sealed class SkydiveWireProtocol : IWireProtocol
     {
         "red", "green", "blue", "yellow", "orange", "purple", "pink", "cyan", "teal",
         "magenta", "white", "black", "gray", "grey", "gold", "silver", "lime", "navy",
-        "indigo", "violet", "amber", "coral", "crimson", "mint", "sky", "aqua", "brown"
+        "indigo", "violet", "amber", "coral", "crimson", "mint", "sky", "aqua", "brown",
+        "hotpink", "deeppink", "lightpink", "palevioletred", "mediumvioletred", "rose",
+        "forestgreen", "darkgreen", "lightgreen", "limegreen", "seagreen", "mediumseagreen",
+        "springgreen", "yellowgreen", "olive", "olivedrab", "emerald", "chartreuse", "lawngreen",
+        "darkred", "firebrick", "indianred", "tomato", "orangered", "salmon", "lightsalmon",
+        "darkorange", "peach", "peachpuff", "khaki", "darkkhaki", "goldenrod", "darkgoldenrod",
+        "lemonchiffon", "lightyellow", "ivory", "beige", "wheat", "tan", "peru", "sienna", "chocolate",
+        "darkblue", "royalblue", "dodgerblue", "deepskyblue", "skyblue", "lightskyblue", "lightblue",
+        "steelblue", "cornflowerblue", "slateblue", "turquoise", "mediumturquoise", "darkturquoise",
+        "lavender", "plum", "orchid", "mediumorchid", "darkorchid", "darkviolet", "blueviolet",
+        "fuchsia", "maroon", "lightgray", "lightgrey", "darkgray", "darkgrey", "dimgray", "slate"
     };
 
     private static bool IsBareColorToken(string token) =>
@@ -1137,23 +1147,27 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? id = null;
         string? group = null;
         string? canvasId = null;
+        bool closed = false;
 
         for (int i = 0; i < tokens.Count; i++)
         {
             string tok = tokens[i].Text;
-            if (!tokens[i].WasQuoted && TryParseCoordinatePair(tok, out var pt))
-            {
-                points.Add(pt);
+            if (!tokens[i].WasQuoted && TryConsumePointToken(tok, points))
                 continue;
-            }
+
+            if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tok, points.Count == 0, ref color, ref strokeWidth, ref closed))
+                continue;
 
             var (key, val, nextIndex) = ReadAttribute(tokens, i, verb);
             i = nextIndex;
-            ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId);
+            ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, points);
         }
 
         if (points.Count == 0)
             throw new AssistantException($"{verb} requires at least one x,y point.");
+
+        if (closed && points.Count >= 3 && points[0] != points[^1])
+            points.Add(points[0]);
 
         return new DrawShapeAction(verb, points, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId);
     }
@@ -1230,11 +1244,14 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? group = null;
         string? canvasId = null;
 
+        bool closed = false;
         for (int i = consumed; i < tokens.Count; i++)
         {
+            if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tokens[i].Text, true, ref color, ref strokeWidth, ref closed))
+                continue;
             var (key, val, nextIndex) = ReadAttribute(tokens, i, verb);
             i = nextIndex;
-            ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId);
+            ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed);
         }
 
         if (verb == "fill" && fill is null && color is not null)
@@ -1285,11 +1302,14 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? group = null;
         string? canvasId = null;
 
+        bool closed = false;
         for (int i = consumed; i < tokens.Count; i++)
         {
+            if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tokens[i].Text, true, ref color, ref strokeWidth, ref closed))
+                continue;
             var (key, val, nextIndex) = ReadAttribute(tokens, i, "circle");
             i = nextIndex;
-            ApplyShapeAttribute("circle", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId);
+            ApplyShapeAttribute("circle", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed);
         }
 
         return new DrawShapeAction("circle", [(cx, cy)], Radius: r, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId);
@@ -1333,11 +1353,14 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? group = null;
         string? canvasId = null;
 
+        bool closed = false;
         for (int i = consumed; i < tokens.Count; i++)
         {
+            if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tokens[i].Text, true, ref color, ref strokeWidth, ref closed))
+                continue;
             var (key, val, nextIndex) = ReadAttribute(tokens, i, "arc");
             i = nextIndex;
-            ApplyShapeAttribute("arc", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId);
+            ApplyShapeAttribute("arc", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed);
         }
 
         return new DrawShapeAction("arc", [(cx, cy)], Radius: r, StartAngle: start, EndAngle: end, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId);
@@ -1387,11 +1410,14 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? group = null;
         string? canvasId = null;
 
+        bool closed = false;
         for (int i = consumed; i < tokens.Count; i++)
         {
+            if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tokens[i].Text, true, ref color, ref strokeWidth, ref closed))
+                continue;
             var (key, val, nextIndex) = ReadAttribute(tokens, i, verb);
             i = nextIndex;
-            ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId);
+            ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed);
         }
 
         return new DrawShapeAction(verb, [(x1, y1), (x2, y2)], Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId);
@@ -1411,24 +1437,96 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? group = null;
         string? canvasId = null;
 
+        bool closed = false;
         for (int i = 0; i < tokens.Count; i++)
         {
             string tok = tokens[i].Text;
-            if (!tokens[i].WasQuoted && TryParseCoordinatePair(tok, out var pt))
-            {
-                points.Add(pt);
+            if (!tokens[i].WasQuoted && TryConsumePointToken(tok, points))
                 continue;
-            }
+
+            if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tok, points.Count == 0, ref color, ref strokeWidth, ref closed))
+                continue;
 
             var (key, val, nextIndex) = ReadAttribute(tokens, i, "polyline");
             i = nextIndex;
-            ApplyShapeAttribute("polyline", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId);
+            ApplyShapeAttribute("polyline", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, points);
         }
 
         if (points.Count < 2)
             throw new AssistantException("polyline requires at least two x,y points.");
 
+        if (closed && points.Count >= 3 && points[0] != points[^1])
+            points.Add(points[0]);
+
         return new DrawShapeAction("polyline", points, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId);
+    }
+
+    private static bool TryConsumePointToken(string token, List<(double X, double Y)> points)
+    {
+        if (TryParseCoordinatePair(token, out var single))
+        {
+            points.Add(single);
+            return true;
+        }
+        if (token.Contains(';'))
+        {
+            string[] segments = token.Split(';', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length > 0)
+            {
+                var parsed = new List<(double X, double Y)>(segments.Length);
+                foreach (string seg in segments)
+                {
+                    if (!TryParseCoordinatePair(seg.Trim(), out var pt))
+                        return false;
+                    parsed.Add(pt);
+                }
+                points.AddRange(parsed);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryConsumeBareShapeToken(
+        string token,
+        bool allowBareWidth,
+        ref string? color,
+        ref double strokeWidth,
+        ref bool closed)
+    {
+        if (token.Contains('='))
+            return false;
+
+        if (token.Equals("closed", StringComparison.OrdinalIgnoreCase))
+        {
+            closed = true;
+            return true;
+        }
+
+        if (token.Equals("smooth", StringComparison.OrdinalIgnoreCase) ||
+            token.Equals("line", StringComparison.OrdinalIgnoreCase) ||
+            token.Equals("freehand", StringComparison.OrdinalIgnoreCase) ||
+            token.Equals("curved", StringComparison.OrdinalIgnoreCase) ||
+            token.Equals("dashed", StringComparison.OrdinalIgnoreCase) ||
+            token.Equals("dotted", StringComparison.OrdinalIgnoreCase) ||
+            token.Equals("filled", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (color is null && IsBareColorToken(token))
+        {
+            color = token;
+            return true;
+        }
+
+        if (allowBareWidth && TryParseStrictNumber(token, out double width) && width > 0 && width <= 64)
+        {
+            strokeWidth = width;
+            return true;
+        }
+
+        return false;
     }
 
     private static void ApplyShapeAttribute(
@@ -1440,14 +1538,18 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         ref double strokeWidth,
         ref string? id,
         ref string? group,
-        ref string? canvasId)
+        ref string? canvasId,
+        ref bool closed,
+        List<(double X, double Y)>? points = null)
     {
         switch (key)
         {
             case "color":
+            case "stroke_color":
                 color = RequireNonEmpty(val, verb + " color");
                 break;
             case "fill":
+            case "fill_color":
                 fill = RequireNonEmpty(val, verb + " fill");
                 break;
             case "stroke":
@@ -1458,16 +1560,51 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 break;
             case "w":
             case "width":
+            case "line_width":
+            case "stroke_width":
+            case "thickness":
+            case "size":
                 strokeWidth = ParsePositiveNumber(val, verb + " width");
                 break;
+            case "line":
+                if (TryParseStrictNumber(val, out double lw) && lw > 0)
+                    strokeWidth = lw;
+                break;
             case "id":
+            case "shape_id":
                 id = RequireNonEmpty(val, verb + " id");
                 break;
             case "group":
+            case "group_id":
                 group = RequireNonEmpty(val, verb + " group");
                 break;
             case "canvas":
+            case "canvas_id":
                 canvasId = RequireNonEmpty(val, verb + " canvas");
+                break;
+            case "closed":
+                closed = ParseBool(val, verb + " closed");
+                break;
+            case "points":
+                if (points != null)
+                {
+                    foreach (string part in val.Split([';', ' '], StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        if (TryParseCoordinatePair(part.Trim(), out var pt))
+                            points.Add(pt);
+                    }
+                }
+                break;
+            case "smooth":
+            case "fill_opacity":
+            case "opacity":
+            case "alpha":
+            case "label":
+            case "style":
+            case "cap":
+            case "join":
+            case "dash":
+                // Accepted optional macOS drawing metadata.
                 break;
             default:
                 throw new AssistantException($"Unknown {verb} attribute '{key}'.");

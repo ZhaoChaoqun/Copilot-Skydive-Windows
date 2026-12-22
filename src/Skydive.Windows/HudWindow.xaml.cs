@@ -1,9 +1,11 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using Skydive.Core;
 
 namespace Skydive.Windows;
@@ -16,8 +18,14 @@ public partial class HudWindow : Window
     private GlobalHotKeyManager? _hotKeys;
     private TrayController? _tray;
     private bool _agentBusy;
+    private bool _agentVoiceActive;
     private double _center;
     private bool _panelClosed;
+    private Point _orbDownPos;
+    private bool _orbDragged;
+
+    private static readonly SolidColorBrush IdleBorderBrush = Freeze(new SolidColorBrush(Color.FromArgb(0xE8, 0xFF, 0xFF, 0xFF)));
+    private static readonly SolidColorBrush FocusBorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x3B, 0x82, 0xF6)));
 
     public HudWindow() : this(null) { }
 
@@ -26,7 +34,7 @@ public partial class HudWindow : Window
         var work = SystemParameters.WorkArea;
         _center = work.Left + work.Width / 2;
         InitializeComponent();
-        Top = work.Top + 6;
+        Top = work.Top + 8;
         Panel = assistant == null ? new MainWindow() : new MainWindow(assistant);
         // Keep the existing display/suspend hooks active even before the tools are first shown.
         new WindowInteropHelper(Panel).EnsureHandle();
@@ -44,7 +52,9 @@ public partial class HudWindow : Window
         VoiceBadge.DataContext = Assistant.VoiceState;
         WindowPermission.DataContext = Assistant.Permissions;
         StopButton.DataContext = Assistant.StopButton;
-        Assistant.StopButton.IsEnabledChanged += (_, _) => UpdateActions();
+        Assistant.StopButton.IsEnabledChanged += (_, _) => SyncHudMode();
+        DependencyPropertyDescriptor.FromProperty(VisibilityProperty, typeof(UIElement))
+            ?.AddValueChanged(Assistant.VoiceStrip, (_, _) => SyncHudMode());
         Draft.TextChanged += (_, _) => UpdateActions();
         StateChanged += (_, _) =>
         {
@@ -56,7 +66,7 @@ public partial class HudWindow : Window
             }
         };
 
-        // Only mount full Desktop Agent Host, Global Hotkeys, and System Tray for normal production startup
+        // Mount full Desktop Agent Host, Global Hotkeys, and System Tray for normal production startup
         // (isolated test harnesses inject a custom AssistantPane).
         if (assistant == null)
         {
@@ -64,6 +74,7 @@ public partial class HudWindow : Window
             _agentHost.SnapshotChanged += OnAgentSnapshotChanged;
             _agentHost.LiveMessageChanged += message => Dispatcher.InvokeAsync(() => ShowMessage(message));
             _agentHost.AnswerStyleChanged += style => Dispatcher.InvokeAsync(() => ApplyAnswerStyle(style));
+            _agentHost.AudioLevelChanged += (rms, peak) => Dispatcher.InvokeAsync(() => UpdateAudioReactivity(rms, peak));
             SourceInitialized += OnHudSourceInitialized;
         }
         else
@@ -71,6 +82,12 @@ public partial class HudWindow : Window
             AgentModeMenuItem.IsChecked = false;
             AgentModeMenuItem.IsEnabled = false;
         }
+    }
+
+    private static T Freeze<T>(T freezable) where T : Freezable
+    {
+        freezable.Freeze();
+        return freezable;
     }
 
     private bool UseDesktopAgent => _agentHost != null && _agentHost.DesktopAgentMode;
@@ -123,42 +140,90 @@ public partial class HudWindow : Window
         Dispatcher.InvokeAsync(() =>
         {
             _agentBusy = snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
-            bool voiceOrBusy = _agentBusy || snapshot.VoiceActive;
-            StopButton.Visibility = voiceOrBusy || Assistant.StopButton.IsEnabled
-                ? Visibility.Visible : Visibility.Collapsed;
-            if (snapshot.VoiceActive)
-            {
-                VoiceBar.Visibility = Visibility.Visible;
-                VoiceBadge.Text = snapshot.StatusText;
-                WindowPermission.Visibility = Visibility.Collapsed;
-            }
-            else if (!Assistant.VoiceActive)
-            {
-                VoiceBar.Visibility = Visibility.Collapsed;
-                WindowPermission.Visibility = Visibility.Visible;
-            }
+            _agentVoiceActive = snapshot.VoiceActive;
 
-            if (_agentBusy && !string.IsNullOrWhiteSpace(snapshot.StatusText) && string.IsNullOrWhiteSpace(snapshot.LiveSayText))
-                ShowMessage(snapshot.StatusText);
+            string compactLabel = snapshot.State switch
+            {
+                AgentSessionState.Thinking => "Thinking…",
+                AgentSessionState.Executing => "Working…",
+                AgentSessionState.Observing => "Observing…",
+                _ when snapshot.VoiceActive => "Listening",
+                _ => snapshot.StatusText
+            };
+
+            AgentPillStatus.Text = compactLabel;
+            AgentPillStatus.ToolTip = snapshot.StatusText;
+            DraftPlaceholder.Text = snapshot.VoiceActive ? "Talk or type" : "Control computer";
+
+            if (!_agentVoiceActive && !_agentBusy)
+                UpdateAudioReactivity(0, 0);
 
             _tray?.UpdateTooltip($"Skydive · {snapshot.StatusText}");
-            UpdateActions();
+            SyncHudMode();
         });
+    }
+
+    private void UpdateAudioReactivity(double rms, double peak)
+    {
+        if (ActiveOrbHost.Visibility != Visibility.Visible) return;
+        double level = Math.Clamp(Math.Max(rms * 3.8, peak * 1.4), 0.0, 1.0);
+        double haloScale = 1.0 + level * 0.12;
+        double orbScale = 1.0 + level * 0.045;
+        OrbHaloScale.ScaleX = OrbHaloScale.ScaleY = haloScale;
+        OrbImageScale.ScaleX = OrbImageScale.ScaleY = orbScale;
+        OrbHalo.Opacity = 0.55 + level * 0.45;
+        Dot1Scale.ScaleY = 1.0 + level * 0.9;
+        Dot2Scale.ScaleY = 1.0 + level * 1.5;
+        Dot3Scale.ScaleY = 1.0 + level * 1.0;
+    }
+
+    /// <summary>
+    /// Synchronizes the 4-state macOS Skydive HUD visual mode:
+    /// State A: Idle Compact Capsule ("Control computer" + Mic)
+    /// State B: Focused Composing Capsule (2pt Blue Focus Ring + Draft + Send)
+    /// State C/D: 68px Translucent Cloud Orb + Overlapping Dark Frosted Status/Stop Micro-Pill
+    /// </summary>
+    private void SyncHudMode()
+    {
+        bool legacyVoice = Assistant.VoiceActive || Assistant.VoiceStrip.Visibility == Visibility.Visible;
+        bool legacyBusy = Assistant.StopButton.IsEnabled;
+        bool editing = Editor.Visibility == Visibility.Visible;
+        bool activeOrb = !editing && (_agentVoiceActive || _agentBusy || legacyVoice || legacyBusy);
+
+        ActiveOrbHost.Visibility = activeOrb ? Visibility.Visible : Visibility.Collapsed;
+        Bar.Visibility = activeOrb ? Visibility.Collapsed : Visibility.Visible;
+
+        if (activeOrb)
+        {
+            bool useAgentPill = (_agentVoiceActive || _agentBusy) && !legacyVoice;
+            AgentPillStatus.Visibility = useAgentPill ? Visibility.Visible : Visibility.Collapsed;
+            WindowPermission.Visibility = legacyVoice ? Visibility.Visible : Visibility.Collapsed;
+            StopButton.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            AgentPillStatus.Visibility = Visibility.Collapsed;
+            Bar.BorderBrush = editing ? FocusBorderBrush : IdleBorderBrush;
+            Bar.BorderThickness = editing ? new Thickness(2.0) : new Thickness(1.2);
+            Bar.Effect = (Effect)FindResource(editing ? "FocusGlow" : "GlassShadow");
+        }
+
+        UpdateActions();
     }
 
     private void ApplyAnswerStyle(StyleAnswerAction style)
     {
         if (style.Reset)
         {
-            Reply.Foreground = new SolidColorBrush(Color.FromRgb(0x1D, 0x36, 0x56));
-            Reply.FontSize = 14;
+            Reply.Foreground = new SolidColorBrush(Color.FromRgb(0x0F, 0x17, 0x2A));
+            Reply.FontSize = 13.5;
             Reply.FontWeight = FontWeights.Normal;
             return;
         }
         if (style.Size is > 8 and <= 48)
             Reply.FontSize = style.Size.Value;
         else if (style.Scale is > 0.5 and <= 3.0)
-            Reply.FontSize = Math.Clamp(14 * style.Scale.Value, 10, 40);
+            Reply.FontSize = Math.Clamp(13.5 * style.Scale.Value, 10, 40);
         if (style.Bold is { } bold)
             Reply.FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal;
         if (!string.IsNullOrWhiteSpace(style.Color))
@@ -185,12 +250,28 @@ public partial class HudWindow : Window
         _center = Left + ActualWidth / 2;
     }
 
+    private void OrbMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.LeftButton != MouseButtonState.Pressed) return;
+        _orbDownPos = PointToScreen(e.GetPosition(this));
+        _orbDragged = false;
+        DragMove();
+        var after = PointToScreen(Mouse.GetPosition(this));
+        if (Math.Abs(after.X - _orbDownPos.X) > 4 || Math.Abs(after.Y - _orbDownPos.Y) > 4)
+            _orbDragged = true;
+        _center = Left + ActualWidth / 2;
+        if (!_orbDragged)
+            SetEditor(true);
+    }
+
+    private void OrbMouseUp(object sender, MouseButtonEventArgs e) => _orbDragged = false;
+
     private void SetEditor(bool open)
     {
         if (open) _agentHost?.RememberExternalForeground();
         Editor.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
         ComposeButton.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
-        UpdateActions();
+        SyncHudMode();
         if (!open) return;
         Draft.Focus();
         Draft.CaretIndex = Draft.Text.Length;
@@ -199,9 +280,12 @@ public partial class HudWindow : Window
     private void UpdateActions()
     {
         bool busy = Assistant.StopButton.IsEnabled || _agentBusy;
+        bool hasDraft = !string.IsNullOrWhiteSpace(Draft.Text);
         More.IsEnabled = !busy;
-        SendButton.Visibility = !busy && Editor.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(Draft.Text)
+        SendButton.Visibility = !busy && Editor.Visibility == Visibility.Visible && hasDraft
             ? Visibility.Visible : Visibility.Collapsed;
+        Mic.Visibility = Editor.Visibility == Visibility.Visible && hasDraft
+            ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void ShowMessage(string text)
@@ -256,6 +340,8 @@ public partial class HudWindow : Window
                 var report = await _agentHost!.SubmitTextAsync(prompt);
                 if (!string.IsNullOrWhiteSpace(report.FinalSay))
                     ShowMessage(report.FinalSay);
+                else if (report.StopReason is { } reason && reason.StartsWith("error:", StringComparison.Ordinal))
+                    ShowMessage($"执行失败：{reason[6..]}");
                 else if (report.Interrupted)
                     ShowMessage("已停止当前任务。");
             }
@@ -282,6 +368,7 @@ public partial class HudWindow : Window
             await _agentHost.EmergencyStopAsync();
         if (Assistant.StopButton.IsEnabled || Assistant.VoiceActive)
             Assistant.StopCurrent();
+        SyncHudMode();
     }
 
     private async void Collapse(object sender, RoutedEventArgs e)
@@ -316,11 +403,19 @@ public partial class HudWindow : Window
     private void ToggleAgentMode(object sender, RoutedEventArgs e) =>
         SetAgentMode(AgentModeMenuItem.IsChecked);
 
+    private void ToggleAgentModeFromContext(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem item)
+            SetAgentMode(item.IsChecked);
+    }
+
     private void SetAgentMode(bool enabled)
     {
         if (_agentHost == null) return;
         _agentHost.DesktopAgentMode = enabled;
         AgentModeMenuItem.IsChecked = enabled;
+        if (Resources["HudContextMenu"] is ContextMenu ctx && ctx.Items[0] is MenuItem ctxItem)
+            ctxItem.IsChecked = enabled;
         if (_tray != null) _tray.DesktopAgentModeEnabled = enabled;
     }
 
