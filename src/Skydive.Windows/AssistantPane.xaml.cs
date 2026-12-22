@@ -29,6 +29,8 @@ public partial class AssistantPane : UserControl, IDisposable
     private WindowFrame? _capturing;
     private Window? _detail;
 
+    internal event Action<string>? HudMessage;
+
     public AssistantPane() : this(new AzureResponses()) { }
 
     internal AssistantPane(AzureResponses service, AzureConnection? connection = null, Dictation? dictate = null)
@@ -94,7 +96,7 @@ public partial class AssistantPane : UserControl, IDisposable
         }
 
         ConfirmPicture.IsChecked = false;
-        using var run = Begin("正在登录并连接 MAI，连接成功后开始录音…");
+        using var run = Begin("正在检查麦克风并连接 MAI…");
         using var finish = new CancellationTokenSource();
         _finishDictation = finish;
         var progress = new Progress<DictationUpdate>(update =>
@@ -104,6 +106,8 @@ public partial class AssistantPane : UserControl, IDisposable
             VoiceButton.Content = "完成听写";
             VoiceButton.IsEnabled = !finishing;
             Status.Text = finishing ? "正在等待最终转写…" : "正在录音 · 说完后点“完成听写”，点“停止”取消。";
+            HudMessage?.Invoke(finishing ? "正在完成听写…" :
+                update.Text.Length == 0 ? "正在录音 · 音频发往 MAI，点 ✓ 完成听写" : update.Text);
             if (update.Text.Length == 0) return;
             Interim.Visibility = Visibility.Visible;
             Interim.Text = update.Text;
@@ -119,11 +123,14 @@ public partial class AssistantPane : UserControl, IDisposable
             Question.Text = draft;
             Question.CaretIndex = draft.Length;
             Status.Text = "听写已填入问题，可编辑后再发送。";
+            HudMessage?.Invoke("");
         }
         catch (OperationCanceledException) when (run.IsCancellationRequested) { }
         catch (AssistantException error)
         {
-            if (_operation == run) Status.Text = error.Message;
+            if (_operation != run) return;
+            Status.Text = error.Message;
+            HudMessage?.Invoke(error.Message);
         }
         finally
         {
@@ -259,7 +266,7 @@ public partial class AssistantPane : UserControl, IDisposable
             Scope.Text = "Ctrl+Enter 发送 · 附最近 4 轮纯文字";
         }
 
-        using var run = Begin("正在使用 Azure CLI 账号连接助手…");
+        using var run = Begin("正在思考…");
         Welcome.Visibility = Visibility.Collapsed;
         ActivePanel.Visibility = Visibility.Visible;
         ActiveQuestion.Text = question;
@@ -269,6 +276,7 @@ public partial class AssistantPane : UserControl, IDisposable
         {
             if (_operation != run || run.IsCancellationRequested) return;
             Answer.Text = text;
+            HudMessage?.Invoke(text);
             Status.Text = "正在接收回答…";
             Feed.ScrollToEnd();
         });
@@ -283,6 +291,7 @@ public partial class AssistantPane : UserControl, IDisposable
                 if (_history.Count > 4) _history.RemoveAt(0);
                 ClearActive();
                 Status.Text = "回答完成。只有最近 4 轮纯文字会随追问发送。";
+                HudMessage?.Invoke(reply.Text);
             }
             else
             {
@@ -300,6 +309,7 @@ public partial class AssistantPane : UserControl, IDisposable
             ClearActive();
             ClearPicture();
             Status.Text = error.Message;
+            HudMessage?.Invoke(error.Message);
         }
         finally
         {
@@ -331,6 +341,7 @@ public partial class AssistantPane : UserControl, IDisposable
         LoginButton.IsEnabled = Question.IsEnabled = SendButton.IsEnabled = VoiceButton.IsEnabled = false;
         StopButton.IsEnabled = true;
         Status.Text = message;
+        HudMessage?.Invoke(message);
         return _operation;
     }
 
@@ -348,7 +359,9 @@ public partial class AssistantPane : UserControl, IDisposable
         StopButton.IsEnabled = false;
     }
 
-    private void Stop(object sender, RoutedEventArgs e) => Cancel("已停止。本轮不加入历史，已发送的数据无法撤回。");
+    private void Stop(object sender, RoutedEventArgs e) => StopCurrent();
+
+    internal void StopCurrent() => Cancel("已停止。本轮不加入历史，已发送的数据无法撤回。");
 
     private void Cancel(string message)
     {
@@ -358,6 +371,7 @@ public partial class AssistantPane : UserControl, IDisposable
         ClearActive();
         ClearPicture();
         Status.Text = message;
+        HudMessage?.Invoke("");
     }
 
     private void InspectPicture(object sender, RoutedEventArgs e)
@@ -410,7 +424,7 @@ public partial class AssistantPane : UserControl, IDisposable
 
     private void Reset(object sender, RoutedEventArgs e) => ResetConversation();
 
-    private void ResetConversation()
+    internal void ResetConversation()
     {
         Cancel("已清空对话和本地图片。");
         _history.Clear();
