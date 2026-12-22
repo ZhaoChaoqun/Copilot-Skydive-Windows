@@ -152,6 +152,16 @@ public sealed record UndoShapeAction() : WireAction;
 public sealed record ClearOverlayAction(string Scope = "all") : WireAction;
 public sealed record StyleAnswerAction(string? Color = null, double? Size = null, double? Scale = null, bool? Bold = null, bool Reset = false) : WireAction;
 
+public enum CursorSpeedPreset
+{
+    Fast,
+    Balanced,
+    Deliberate
+}
+
+public sealed record InspectAction() : WireAction;
+public sealed record InvalidCommandAction(string ErrorMessage, string UsageHint) : WireAction;
+
 public sealed record WireCommand(int LineIndex, string RawLine, string ToolName, WireAction Action);
 
 public sealed record WireLineResult(string RawLine, string ToolName, bool Ok, string SummaryJson);
@@ -222,10 +232,14 @@ public interface IDesktopEnvironment
     string ActiveAppName { get; }
     string ActiveWindowTitle { get; }
     IReadOnlyList<string> HeldInputs { get; }
+    CursorSpeedPreset CursorSpeed { get => CursorSpeedPreset.Balanced; set { } }
     uint GetLastInputTick();
     Task<bool> RestoreExternalFocusAsync(CancellationToken ct);
     Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct);
     Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct);
+    Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForEarlyExitAsync(CapturedFrame baseline, int waitMs, CancellationToken ct) =>
+        WaitForSettleAsync(baseline, waitMs, ct);
+    Task<string> InspectFocusedUiAsync(CancellationToken ct) => Task.FromResult(string.Empty);
     Task<ToolExecutionResult> ExecuteDesktopActionAsync(
         WireCommand command,
         CapturedFrame activeFrame,
@@ -281,7 +295,16 @@ public interface IWireProtocol
 {
     IReadOnlySet<string> SupportedToolNames { get; }
     IWireStreamParser CreateStreamParser();
+    IWireStreamParser CreateResilientStreamParser() => CreateStreamParser();
     string BuildSystemPrompt(IReadOnlyCollection<string> enabledTools, int imageWidth, int imageHeight, string? visibleOverlaysSummary = null);
+    string BuildTurnHeader(
+        DateTimeOffset nowUtc,
+        double monotonicSeconds,
+        double? lastRoundTripSeconds,
+        int imageWidth,
+        int imageHeight,
+        IReadOnlyList<string>? heldInputs = null,
+        string? focusedUiSummary = null) => string.Empty;
     string FormatWireResults(
         IReadOnlyList<WireLineResult> results,
         bool hasScreenshot,

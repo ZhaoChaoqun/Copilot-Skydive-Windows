@@ -37,11 +37,19 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         _ownsServices = ownsServices;
     }
 
+    private readonly SemaphoreSlim _inspectGate = new(1, 1);
+
     public string ActiveAppName => AppTracker.GetCurrentForegroundInfo().App;
 
     public string ActiveWindowTitle => AppTracker.GetCurrentForegroundInfo().Title;
 
     public IReadOnlyList<string> HeldInputs => Actions.HeldInputs;
+
+    public CursorSpeedPreset CursorSpeed
+    {
+        get => Actions.SpeedPreset;
+        set => Actions.SpeedPreset = value;
+    }
 
     public uint GetLastInputTick() => Actions.GetLastInputTick();
 
@@ -56,6 +64,133 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         int maxWaitMs,
         CancellationToken ct) =>
         CaptureService.WaitForSettleAsync(baseline, maxWaitMs, ct);
+
+    public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForEarlyExitAsync(
+        CapturedFrame baseline,
+        int waitMs,
+        CancellationToken ct) =>
+        CaptureService.WaitForEarlyExitAsync(baseline, waitMs, ct);
+
+    public async Task<string> InspectFocusedUiAsync(CancellationToken ct)
+    {
+        if (!_inspectGate.Wait(0))
+            return string.Empty;
+
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(400));
+            return await Task.Run(() => ReadFocusedUiSummary(timeoutCts.Token), timeoutCts.Token)
+                .WaitAsync(timeoutCts.Token)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            return string.Empty;
+        }
+        finally
+        {
+            _inspectGate.Release();
+        }
+    }
+
+    private string ReadFocusedUiSummary(CancellationToken ct)
+    {
+        var fg = AppTracker.GetCurrentForegroundInfo();
+        if (fg.Hwnd == 0 || fg.Pid == Environment.ProcessId || ActionGate.IsProcessForbidden(fg.App))
+            return string.Empty;
+
+        var sb = new System.Text.StringBuilder(512);
+        sb.Append($"App: {fg.App} | Window: {fg.Title}");
+
+        try
+        {
+            var focused = System.Windows.Automation.AutomationElement.FocusedElement;
+            if (focused != null)
+            {
+                var cur = focused.Current;
+                if (!cur.IsPassword && cur.ProcessId != Environment.ProcessId)
+                {
+                    string role = cur.ControlType?.ProgrammaticName?.Replace("ControlType.", "", StringComparison.Ordinal) ?? "Control";
+                    string name = cur.Name ?? string.Empty;
+                    if (name.Length > 60) name = name[..60];
+                    var rect = cur.BoundingRectangle;
+                    sb.AppendLine();
+                    sb.Append($"Focused: {role} \"{name}\"");
+                    if (!rect.IsEmpty && double.IsFinite(rect.X) && double.IsFinite(rect.Y))
+                        sb.Append($" @({(int)rect.X},{(int)rect.Y},{(int)rect.Width}x{(int)rect.Height})");
+                }
+            }
+
+            var root = System.Windows.Automation.AutomationElement.FromHandle(fg.Hwnd);
+            if (root != null)
+            {
+                var walker = System.Windows.Automation.TreeWalker.ControlViewWalker;
+                var items = new List<string>(24);
+                int visited = 0;
+                WalkControls(root, walker, items, ref visited, 0, ct);
+                if (items.Count > 0)
+                {
+                    sb.AppendLine();
+                    sb.Append("Controls: ").Append(string.Join(", ", items));
+                }
+            }
+        }
+        catch
+        {
+            // Return app/window header gracefully if UIA provider times out.
+        }
+
+        return sb.ToString();
+    }
+
+    private static void WalkControls(
+        System.Windows.Automation.AutomationElement node,
+        System.Windows.Automation.TreeWalker walker,
+        List<string> items,
+        ref int visited,
+        int depth,
+        CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested || visited >= 120 || items.Count >= 24 || depth > 8)
+            return;
+
+        visited++;
+        try
+        {
+            var cur = node.Current;
+            if (cur.IsPassword || cur.IsOffscreen || !cur.IsEnabled)
+                return;
+
+            var type = cur.ControlType;
+            bool interesting =
+                type == System.Windows.Automation.ControlType.Button ||
+                type == System.Windows.Automation.ControlType.Edit ||
+                type == System.Windows.Automation.ControlType.TabItem ||
+                type == System.Windows.Automation.ControlType.MenuItem ||
+                type == System.Windows.Automation.ControlType.CheckBox ||
+                type == System.Windows.Automation.ControlType.ComboBox ||
+                type == System.Windows.Automation.ControlType.Hyperlink ||
+                type == System.Windows.Automation.ControlType.ListItem;
+
+            if (interesting && !string.IsNullOrWhiteSpace(cur.Name))
+            {
+                string role = type.ProgrammaticName.Replace("ControlType.", "", StringComparison.Ordinal);
+                string name = cur.Name.Length > 32 ? cur.Name[..32] : cur.Name;
+                var r = cur.BoundingRectangle;
+                if (!r.IsEmpty && double.IsFinite(r.X) && double.IsFinite(r.Y) && r.Width > 0 && r.Height > 0)
+                    items.Add($"{role} \"{name}\" @({(int)(r.X + r.Width / 2)},{(int)(r.Y + r.Height / 2)})");
+            }
+
+            var child = walker.GetFirstChild(node);
+            while (child != null && visited < 120 && items.Count < 24 && !ct.IsCancellationRequested)
+            {
+                WalkControls(child, walker, items, ref visited, depth + 1, ct);
+                child = walker.GetNextSibling(child);
+            }
+        }
+        catch { }
+    }
 
     public Task<int> ReleaseAllHeldInputsAsync() => Actions.ReleaseAllHeldInputsAsync();
 

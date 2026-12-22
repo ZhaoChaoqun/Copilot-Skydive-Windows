@@ -35,6 +35,7 @@ public sealed class DesktopAgentHost : IDisposable
     private bool _desktopAgentMode = true;
     private bool _screenAccessEnabled = true;
     private bool _desktopControlEnabled = true;
+    private CursorSpeedPreset _cursorSpeed = CursorSpeedPreset.Balanced;
     private bool _voiceActive;
     private bool _disposed;
 
@@ -63,6 +64,17 @@ public sealed class DesktopAgentHost : IDisposable
                 _session.DesktopControlEnabled = value;
             }
             RaiseSnapshot(value ? "桌面 Agent 模式已开启（看屏+控制）" : "已切换为仅对话模式");
+        }
+    }
+
+    public CursorSpeedPreset CursorSpeed
+    {
+        get => _cursorSpeed;
+        set
+        {
+            _cursorSpeed = value;
+            if (_desktop != null)
+                _desktop.CursorSpeed = value;
         }
     }
 
@@ -273,6 +285,7 @@ public sealed class DesktopAgentHost : IDisposable
                 ImageTargetAfterPrune: 15,
                 ImageEmergencyTarget: 12));
             _desktop ??= new DesktopEnvironmentAdapter();
+            _desktop.CursorSpeed = _cursorSpeed;
             _overlay ??= new OverlayPresenter(_dispatcher);
             _overlay.AnswerStyleChanged += style => AnswerStyleChanged?.Invoke(style);
 

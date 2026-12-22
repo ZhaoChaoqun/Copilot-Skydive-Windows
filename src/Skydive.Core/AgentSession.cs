@@ -59,6 +59,7 @@ public sealed class AgentSession : IDisposable
     private readonly AgentSessionOptions _options;
     private readonly Func<byte[], int, int, double, double, byte[]>? _crosshairAnnotator;
     private readonly Func<DateTimeOffset> _clock;
+    private readonly Stopwatch _sessionClock = Stopwatch.StartNew();
 
     private readonly object _turnControlGate = new();
     private readonly object _snapshotGate = new();
@@ -371,6 +372,8 @@ public sealed class AgentSession : IDisposable
             string nextUserText = userInput;
             bool isContinuation = false;
             int maxSteps = Math.Max(1, _options.MaxStepsPerTurn);
+            int consecutiveParseErrorSteps = 0;
+            double? lastModelRttSeconds = null;
 
             for (int step = 0; step < maxSteps; step++)
             {
@@ -393,13 +396,33 @@ public sealed class AgentSession : IDisposable
                     activeFrame?.ImageHeight ?? 0,
                     _overlay.DescribeVisibleOverlays());
 
+                string? focusedUiSummary = null;
+                if (ScreenAccessEnabled)
+                {
+                    try { focusedUiSummary = await _desktop.InspectFocusedUiAsync(turnCt).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { throw; }
+                    catch { /* Best-effort UIA context; never block the turn. */ }
+                }
+
+                string turnHeader = _wire.BuildTurnHeader(
+                    _clock(),
+                    _sessionClock.Elapsed.TotalSeconds,
+                    lastModelRttSeconds,
+                    activeFrame?.ImageWidth ?? 0,
+                    activeFrame?.ImageHeight ?? 0,
+                    _desktop.HeldInputs,
+                    focusedUiSummary);
+                string framedUserText = string.IsNullOrWhiteSpace(turnHeader)
+                    ? nextUserText
+                    : $"{turnHeader}\n\n{nextUserText}";
+
                 var request = new ModelTurnRequest(
                     Instructions: instructions,
-                    UserText: nextUserText,
+                    UserText: framedUserText,
                     Images: nextImages,
                     IsContinuation: isContinuation);
 
-                IWireStreamParser parser = _wire.CreateStreamParser();
+                IWireStreamParser parser = _wire.CreateResilientStreamParser();
                 var parsedCommands = new List<WireCommand>();
                 var liveSayBuilder = new StringBuilder();
                 bool suppressLiveSay = false;
@@ -483,6 +506,7 @@ public sealed class AgentSession : IDisposable
                     turnCt).ConfigureAwait(false);
 
                 modelSw.Stop();
+                lastModelRttSeconds = modelSw.Elapsed.TotalSeconds;
 
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
@@ -584,7 +608,30 @@ public sealed class AgentSession : IDisposable
                     ToolExecutionResult result;
                     bool isDesktopAction = IsDesktopAction(cmd.Action);
 
-                    if (_wire.IsOverlayTool(cmd.ToolName))
+                    if (cmd.Action is InvalidCommandAction invalidCmd)
+                    {
+                        _telemetry.RecordEvent("wire.parse_error", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["step"] = step + 1,
+                            ["raw_line"] = cmd.RawLine,
+                            ["error"] = invalidCmd.ErrorMessage,
+                            ["hint"] = invalidCmd.UsageHint
+                        });
+                        result = ToolExecutionResult.Failure(
+                            "wire.parse_error",
+                            $"{invalidCmd.ErrorMessage} {invalidCmd.UsageHint}".Trim());
+                    }
+                    else if (cmd.Action is InspectAction)
+                    {
+                        totalToolCalls++;
+                        string uiSummary = await _desktop.InspectFocusedUiAsync(turnCt).ConfigureAwait(false);
+                        result = ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                        {
+                            ok = true,
+                            focused_ui = uiSummary
+                        }));
+                    }
+                    else if (_wire.IsOverlayTool(cmd.ToolName))
                     {
                         totalToolCalls++;
                         result = await ExecuteOverlaySafeAsync(cmd, activeFrame, turnCt).ConfigureAwait(false);
@@ -726,7 +773,7 @@ public sealed class AgentSession : IDisposable
                             });
 
                             var waitSw = Stopwatch.StartNew();
-                            var (settledFrame, changed, settled) = await _desktop.WaitForSettleAsync(activeFrame, waitMs, turnCt).ConfigureAwait(false);
+                            var (settledFrame, changed, settled) = await _desktop.WaitForEarlyExitAsync(activeFrame, waitMs, turnCt).ConfigureAwait(false);
                             waitSw.Stop();
                             totalCaptureMs += waitSw.ElapsedMilliseconds;
 
@@ -949,6 +996,37 @@ public sealed class AgentSession : IDisposable
 
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+
+                // Track consecutive pure parse-error self-correction retries (cap at 2 to prevent infinite syntax loops).
+                bool onlyParseErrors = executedCommands.Count > 0 &&
+                                       executedCommands.All(static c => c.Action is InvalidCommandAction or SayAction or DoneAction) &&
+                                       executedCommands.Any(static c => c.Action is InvalidCommandAction);
+                if (onlyParseErrors)
+                {
+                    if (++consecutiveParseErrorSteps > 2)
+                    {
+                        string lastErr = executedCommands
+                            .Select(static c => c.Action)
+                            .OfType<InvalidCommandAction>()
+                            .LastOrDefault()?.ErrorMessage ?? "Repeated Wire syntax error.";
+                        return CompleteTurn(
+                            currentTurn,
+                            completed: false,
+                            budgetExhausted: false,
+                            finalSay: $"指令格式连续解析失败：{lastErr}",
+                            stepsExecuted: stepsExecuted,
+                            totalToolCalls: totalToolCalls,
+                            stopReason: $"error:{lastErr}",
+                            totalCaptureMs: totalCaptureMs,
+                            firstTtfbMs: firstTtfbMs,
+                            totalToolExecMs: totalToolExecMs,
+                            turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                    }
+                }
+                else
+                {
+                    consecutiveParseErrorSteps = 0;
+                }
 
                 // Anti-premature-stop rule (26dfda9).
                 bool terminalAllowed = !anyFailed &&

@@ -105,8 +105,23 @@ public sealed class DesktopActions
         ["outlook"] = new("outlook", ["OUTLOOK", "olk"]),
         ["microsoft outlook"] = new("outlook", ["OUTLOOK", "olk"]),
 
-        ["teams"] = new("ms-teams", ["ms-teams", "Teams"]),
-        ["microsoft teams"] = new("ms-teams", ["ms-teams", "Teams"]),
+        ["teams"] = new("msteams:", ["ms-teams", "Teams"]),
+        ["microsoft teams"] = new("msteams:", ["ms-teams", "Teams"]),
+        ["ms teams"] = new("msteams:", ["ms-teams", "Teams"]),
+
+        ["camera"] = new("microsoft.windows.camera:", ["WindowsCamera"]),
+        ["windows camera"] = new("microsoft.windows.camera:", ["WindowsCamera"]),
+        ["相机"] = new("microsoft.windows.camera:", ["WindowsCamera"]),
+        ["摄像头"] = new("microsoft.windows.camera:", ["WindowsCamera"]),
+
+        ["weather"] = new("bingweather:", ["Microsoft.Msn.Weather"]),
+        ["天气"] = new("bingweather:", ["Microsoft.Msn.Weather"]),
+
+        ["calendar"] = new("outlookcal:", ["HxCalendarAppImm", "olk"]),
+        ["日历"] = new("outlookcal:", ["HxCalendarAppImm", "olk"]),
+
+        ["mail"] = new("olk:", ["olk", "OUTLOOK", "HxMail"]),
+        ["邮件"] = new("olk:", ["olk", "OUTLOOK", "HxMail"]),
 
         ["terminal"] = new("wt.exe", ["WindowsTerminal"]),
         ["windows terminal"] = new("wt.exe", ["WindowsTerminal"]),
@@ -114,16 +129,20 @@ public sealed class DesktopActions
 
         ["snipping tool"] = new("ms-screenclip:", ["SnippingTool"]),
         ["截图工具"] = new("ms-screenclip:", ["SnippingTool"]),
+        ["截图"] = new("ms-screenclip:", ["SnippingTool"]),
 
         ["photos"] = new("ms-photos:", ["Photos"]),
         ["照片"] = new("ms-photos:", ["Photos"]),
+        ["相册"] = new("ms-photos:", ["Photos"]),
 
         ["clock"] = new("ms-clock:", ["Time"]),
         ["时钟"] = new("ms-clock:", ["Time"]),
+        ["闹钟"] = new("ms-clock:", ["Time"]),
 
         ["store"] = new("ms-windows-store:", ["WinStore.App"]),
         ["microsoft store"] = new("ms-windows-store:", ["WinStore.App"]),
         ["应用商店"] = new("ms-windows-store:", ["WinStore.App"]),
+        ["商店"] = new("ms-windows-store:", ["WinStore.App"]),
 
         ["task manager"] = new("taskmgr.exe", ["Taskmgr"]),
         ["任务管理器"] = new("taskmgr.exe", ["Taskmgr"])
@@ -169,6 +188,14 @@ public sealed class DesktopActions
         return GetLastInputInfo(ref info) ? info.dwTime : 0;
     }
 
+    public CursorSpeedPreset SpeedPreset { get; set; } = CursorSpeedPreset.Balanced;
+
+    public static string ResolveAppLaunchTarget(string appName)
+    {
+        string trimmed = (appName ?? string.Empty).Trim();
+        return FriendlyApps.TryGetValue(trimmed, out var alias) ? alias.LaunchTarget : trimmed;
+    }
+
     public async Task<ToolExecutionResult> MoveMouseAsync(DesktopPixel target, double? speed, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -193,19 +220,59 @@ public sealed class DesktopActions
                     await Task.Delay(12, ct).ConfigureAwait(false);
             }
         }
-        else if (speed is > 1.0 && double.IsFinite(speed.Value))
+        else if (speed is >= 1.0 && double.IsFinite(speed.Value))
         {
-            var start = GetCurrentCursorPixel();
-            int steps = Math.Clamp((int)Math.Round(speed.Value * 3.0), 2, 24);
-            for (int step = 1; step <= steps; step++)
+            if (speed.Value > 6000.0)
             {
-                ct.ThrowIfCancellationRequested();
-                double t = step / (double)steps;
-                int ix = (int)Math.Round(start.X + (target.X - start.X) * t);
-                int iy = (int)Math.Round(start.Y + (target.Y - start.Y) * t);
-                SendAbsoluteMouseMove(ix, iy);
-                if (step < steps)
-                    await Task.Delay(10, ct).ConfigureAwait(false);
+                SendAbsoluteMouseMove(target.X, target.Y);
+            }
+            else
+            {
+                var start = GetCurrentCursorPixel();
+                double dist = double.Hypot(target.X - start.X, target.Y - start.Y);
+                double durationMs = Math.Clamp(dist / speed.Value * 1000.0, 16.0, 1200.0);
+                int steps = Math.Clamp((int)Math.Round(durationMs / 16.0), 2, 24);
+                int stepDelayMs = Math.Max(8, (int)Math.Round(durationMs / steps));
+                for (int step = 1; step <= steps; step++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    double t = step / (double)steps;
+                    int ix = (int)Math.Round(start.X + (target.X - start.X) * t);
+                    int iy = (int)Math.Round(start.Y + (target.Y - start.Y) * t);
+                    SendAbsoluteMouseMove(ix, iy);
+                    if (step < steps)
+                        await Task.Delay(stepDelayMs, ct).ConfigureAwait(false);
+                }
+            }
+        }
+        else if (SpeedPreset != CursorSpeedPreset.Fast)
+        {
+            // Logarithmic CursorSpeedPreset curve aligned with macOS a09e158 (Balanced ~1200px/s, Deliberate ~650px/s)
+            var start = GetCurrentCursorPixel();
+            double dist = double.Hypot(target.X - start.X, target.Y - start.Y);
+            if (dist < 18.0)
+            {
+                SendAbsoluteMouseMove(target.X, target.Y);
+            }
+            else
+            {
+                double baseRate = SpeedPreset == CursorSpeedPreset.Deliberate ? 650.0 : 1200.0;
+                double logScale = Math.Log2(1.0 + dist / 150.0);
+                double durationMs = Math.Clamp(logScale * (600.0 / baseRate) * 280.0,
+                    SpeedPreset == CursorSpeedPreset.Deliberate ? 80.0 : 40.0,
+                    SpeedPreset == CursorSpeedPreset.Deliberate ? 550.0 : 280.0);
+                int steps = Math.Clamp((int)Math.Round(durationMs / 24.0), 3, 14);
+                int stepDelayMs = Math.Max(10, (int)Math.Round(durationMs / steps));
+                for (int step = 1; step <= steps; step++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    double t = step / (double)steps;
+                    int ix = (int)Math.Round(start.X + (target.X - start.X) * t);
+                    int iy = (int)Math.Round(start.Y + (target.Y - start.Y) * t);
+                    SendAbsoluteMouseMove(ix, iy);
+                    if (step < steps)
+                        await Task.Delay(stepDelayMs, ct).ConfigureAwait(false);
+                }
             }
         }
         else

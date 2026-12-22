@@ -179,6 +179,93 @@ public sealed class ScreenCaptureService : IDisposable
         return (finalFrame, changed, settled);
     }
 
+    /// <summary>
+    /// App-agnostic EarlyExitWaitDetector aligned with macOS 58397de:
+    /// For sleeps >= 500ms, monitors both foreground HWND/PID switch and 32x20 luma MAD after a 350ms grace
+    /// period, exiting early once the UI changes and settles for 2 consecutive ticks, always returning a fresh frame.
+    /// </summary>
+    public async Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForEarlyExitAsync(
+        CapturedFrame baseline,
+        int waitMs,
+        CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ct.ThrowIfCancellationRequested();
+
+        int clampedMs = Math.Clamp(waitMs, 0, 30_000);
+        if (clampedMs < 500)
+        {
+            if (clampedMs > 0)
+                await Task.Delay(clampedMs, ct).ConfigureAwait(false);
+            var fresh = await CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct).ConfigureAwait(false);
+            bool shortChanged = baseline.LumaThumbnail is { Length: LumaWidth * LumaHeight } bLuma &&
+                                fresh.LumaThumbnail is { Length: LumaWidth * LumaHeight } fLuma &&
+                                ComputeMeanAbsDiff(bLuma, fLuma) >= SettleChangeThreshold;
+            return (fresh, shortChanged, true);
+        }
+
+        byte[]? baseLuma = baseline.LumaThumbnail;
+        nint baselineFg = GetForegroundWindow();
+        long start = Stopwatch.GetTimestamp();
+        var deadline = TimeSpan.FromMilliseconds(clampedMs);
+        var minGrace = TimeSpan.FromMilliseconds(Math.Min(400, clampedMs / 2));
+
+        byte[]? previousLuma = baseLuma;
+        RawCaptureResult? latestRaw = null;
+        bool changed = false;
+        bool settled = false;
+        int consecutiveStable = 0;
+
+        while (true)
+        {
+            var elapsed = Stopwatch.GetElapsedTime(start);
+            var remaining = deadline - elapsed;
+            if (remaining <= TimeSpan.Zero)
+                break;
+
+            int delayMs = (int)Math.Min(100, Math.Ceiling(remaining.TotalMilliseconds));
+            if (delayMs > 0)
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
+
+            latestRaw = await CaptureRawFrameAsync(fastPoll: true, ct).ConfigureAwait(false);
+            byte[] currentLuma = latestRaw.LumaThumbnail;
+
+            nint currentFg = GetForegroundWindow();
+            bool fgChanged = baselineFg != 0 && currentFg != 0 && currentFg != baselineFg;
+            double diffFromBaseline = baseLuma is { Length: LumaWidth * LumaHeight }
+                ? ComputeMeanAbsDiff(baseLuma, currentLuma)
+                : 0.0;
+            double diffFromPrevious = previousLuma is { Length: LumaWidth * LumaHeight }
+                ? ComputeMeanAbsDiff(previousLuma, currentLuma)
+                : 0.0;
+            previousLuma = currentLuma;
+
+            if (!changed && (fgChanged || diffFromBaseline >= SettleChangeThreshold))
+                changed = true;
+
+            if (changed && Stopwatch.GetElapsedTime(start) >= minGrace)
+            {
+                if (diffFromPrevious < SettleStableThreshold)
+                {
+                    if (++consecutiveStable >= 2)
+                    {
+                        settled = true;
+                        break;
+                    }
+                }
+                else
+                {
+                    consecutiveStable = 0;
+                }
+            }
+        }
+
+        latestRaw ??= await CaptureRawFrameAsync(fastPoll: false, ct).ConfigureAwait(false);
+        var finalFrame = await BuildCapturedFrameAsync(latestRaw, highDetail: false, roiOnFullImage: null, ct)
+            .ConfigureAwait(false);
+        return (finalFrame, changed, settled);
+    }
+
     public static byte[] ComputeLumaThumbnail(byte[] bgra, int width, int height)
     {
         var thumb = new byte[LumaWidth * LumaHeight];

@@ -125,7 +125,36 @@ public sealed class ActionGate
         return GateDecision.Allow;
     }
 
-    public GateDecision VerifyTargetAtPoint(DesktopPixel pixel)
+    private static readonly HashSet<string> SystemChromeClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TopLevelOverflowWindow"
+    };
+
+    public bool IsSystemChromeAtPoint(DesktopPixel pixel)
+    {
+        nint hwnd = WindowFromPoint(new NativePoint(pixel.X, pixel.Y));
+        if (hwnd == 0) return false;
+        nint root = GetAncestor(hwnd, GA_ROOT);
+        nint target = root != 0 ? root : hwnd;
+        var cls = new StringBuilder(128);
+        if (GetClassNameW(target, cls, cls.Capacity) <= 0)
+            return false;
+        return SystemChromeClasses.Contains(cls.ToString());
+    }
+
+    public GateDecision VerifyHotkeyAllowed(string chord)
+    {
+        if (string.IsNullOrWhiteSpace(chord))
+            return GateDecision.Deny("input.invalid_chord", "Hotkey chord cannot be empty.");
+        return VerifyTextInputAllowed();
+    }
+
+    public GateDecision VerifyTargetAtPoint(DesktopPixel pixel) => VerifyTargetAtPoint(pixel, blockSystemChrome: false);
+
+    public GateDecision VerifyTargetAtPoint(DesktopPixel pixel, bool blockSystemChrome)
     {
         int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -140,6 +169,9 @@ public sealed class ActionGate
                 "target.out_of_bounds",
                 $"Target pixel ({pixel.X}, {pixel.Y}) is outside virtual desktop bounds.");
         }
+
+        if (blockSystemChrome && IsSystemChromeAtPoint(pixel))
+            return GateDecision.Deny("target.system_chrome", "Targeting Windows taskbar or system chrome is blocked.");
 
         nint hwnd = WindowFromPoint(new NativePoint(pixel.X, pixel.Y));
         if (hwnd == 0)
