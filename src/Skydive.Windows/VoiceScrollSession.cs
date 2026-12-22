@@ -39,6 +39,7 @@ internal sealed class VoiceScrollSession
     private readonly WindowTarget _target;
     private readonly CancellationToken _revoked;
     private readonly IListSurface _surface;
+    private readonly uint _inputAtGrant;
     private readonly object _gate = new();
     private long _latest;
 
@@ -53,6 +54,16 @@ internal sealed class VoiceScrollSession
         _target = target;
         _revoked = revoked;
         _surface = surface;
+        _inputAtGrant = surface.LastInput();
+    }
+
+    public bool UserTookOver
+    {
+        get
+        {
+            try { return _surface.LastInput() != _inputAtGrant; }
+            catch (LocatorException) { return true; }
+        }
     }
 
     public async Task<ScrollTicket> BindFrameAsync(WindowFrame frame, long frameId, CancellationToken frameEnded)

@@ -11,25 +11,23 @@ internal sealed record VoiceGrant(WindowTarget Target, bool ShareWindow, bool Al
     };
 }
 
-internal enum VoiceDirection { Up, Down }
-internal delegate Task<string> VoiceScroll(VoiceDirection direction, CancellationToken turn);
-
-internal interface IVoiceControl
-{
-    bool UserTookOver { get; }
-    Task<VoiceScroll?> BindAsync(WindowFrame frame, long frameId, CancellationToken frameEnded);
-}
-
 internal static class VoiceAccess
 {
-    internal static Func<WindowTarget, CancellationToken, IVoiceControl>? Connect { get; }
-
     // Only the complete user utterance is eligible. Never interpret a reply, hint or Wire as permission.
-    internal static VoiceDirection? Direction(string transcript) =>
+    internal static ScrollDirection? Direction(string transcript) =>
         transcript.Trim().TrimEnd('。', '！', '.', '!').ToLowerInvariant() switch
         {
-            "向上滚动" or "向上滚动列表" or "向上滚动一下" or "scroll up" => VoiceDirection.Up,
-            "向下滚动" or "向下滚动列表" or "向下滚动一下" or "scroll down" => VoiceDirection.Down,
+            "向上滚动" or "向上滚动列表" or "向上滚动一下" or "scroll up" => ScrollDirection.Up,
+            "向下滚动" or "向下滚动列表" or "向下滚动一下" or "scroll down" => ScrollDirection.Down,
             _ => null
         };
+
+    internal static string Describe(ScrollResult result) => result.Status switch
+    {
+        ScrollStatus.Verified => $"已滚动列表（{result.Before:0.##}% → {result.After:0.##}%）。",
+        ScrollStatus.Unchanged => "列表位置没有变化，不重试。",
+        ScrollStatus.Unverified => "无法核实列表是否移动，不重试。",
+        ScrollStatus.Rejected => $"未执行滚动。{result.Detail}",
+        _ => throw new ArgumentOutOfRangeException(nameof(result))
+    };
 }

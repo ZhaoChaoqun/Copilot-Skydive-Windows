@@ -101,8 +101,7 @@ public partial class AssistantPane
                 _capturing = frame;
                 _watch.Start();
                 if (grant.AllowListScroll)
-                    _voiceControl = VoiceAccess.Connect?.Invoke(grant.Target, run.Token)
-                        ?? throw new AssistantException("未连接列表滚动执行器，未执行操作。");
+                    _voiceControl = new VoiceScrollSession(grant.Target, grant.AllowListScroll, run.Token);
             }
             VoiceFrameSource? screen = grant?.ShareWindow == true && frame != null
                 ? new VoiceFrameSource(token => WindowLocator.PreviewAsync(frame, token), frame.RequireCurrent)
@@ -161,7 +160,7 @@ public partial class AssistantPane
     }
 
     private async Task AnswerVoiceAsync(string final, WindowFrame? frame, VoiceFrameSource? screen,
-        IVoiceControl? control, CancellationTokenSource run)
+        VoiceScrollSession? control, CancellationTokenSource run)
     {
         using var frameEnded = CancellationTokenSource.CreateLinkedTokenSource(run.Token);
         using var turn = CancellationTokenSource.CreateLinkedTokenSource(frameEnded.Token);
@@ -175,12 +174,20 @@ public partial class AssistantPane
             ActiveQuestion.Text = final;
             Answer.Clear();
             Feed.ScrollToEnd();
-            VoiceScroll? ticket = null;
+            ScrollTicket? ticket = null;
+            string notExecuted = "未授权控制，未执行。";
             if (control?.UserTookOver == true) throw new LocatorException("用户已接管，未执行。");
             if (direction != null && control != null && frame != null)
-                ticket = await control.BindAsync(frame, ++_frameId, frameEnded.Token);
+            {
+                try { ticket = await control.BindFrameAsync(frame, ++_frameId, frameEnded.Token); }
+                catch (LocatorException error)
+                {
+                    notExecuted = $"本轮只读，未执行滚动。{error.Message}";
+                }
+            }
             token.ThrowIfCancellationRequested();
             frame?.RequireCurrent(token);
+            if (control?.UserTookOver == true) throw new LocatorException("用户已接管，未执行。");
             var progress = new Progress<string>(text =>
             {
                 if (_operation != run || token.IsCancellationRequested || direction != null) return;
@@ -196,10 +203,7 @@ public partial class AssistantPane
             {
                 if (control?.UserTookOver == true) throw new LocatorException("用户已接管，未执行。");
                 // Never display an unverified model claim as the result of a local action.
-                answer = ticket == null
-                    ? control != null ? "没有可滚动的聚焦列表，未执行。" :
-                        VoiceAccess.Connect == null ? "未连接列表滚动执行器，未执行。" : "未授权控制，未执行。"
-                    : await ticket(requested, token);
+                answer = ticket == null ? notExecuted : VoiceAccess.Describe(await ticket.ExecuteAsync(requested, token));
                 token.ThrowIfCancellationRequested();
             }
             if (_operation != run) return;

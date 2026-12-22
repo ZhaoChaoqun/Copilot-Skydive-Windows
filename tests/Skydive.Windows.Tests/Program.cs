@@ -29,8 +29,8 @@ internal static class Program
             try
             {
                 await CheckHudAsync();
-                await ExerciseLookupAsync(app, args.Length == 2);
                 await CheckExternalWindowAsync(capture: args.Length == 2);
+                await ExerciseLookupAsync(app, args.Length == 2);
                 app.Shutdown(0);
             }
             catch (Exception error)
@@ -172,13 +172,24 @@ internal static class Program
     private static int ShowSample()
     {
         var app = new Application();
+        var list = new ListBox { ItemsSource = Enumerable.Range(1, 40).Select(n => $"Row {n}"), Margin = new Thickness(16) };
+        var button = new Button { Content = "Synthetic sample", FontSize = 22, Margin = new Thickness(30) };
+        DockPanel.SetDock(button, Dock.Top);
         var sample = new Window
         {
-            Title = "Skydive WGC fixture", Width = 350, Height = 200,
-            Content = new Button { Content = "Synthetic sample", FontSize = 22, Margin = new Thickness(30) }
+            Title = "Skydive WGC fixture", Width = 350, Height = 360,
+            Content = new DockPanel { Children = { button, list } }
         };
-        sample.ContentRendered += (_, _) => Console.WriteLine(new WindowInteropHelper(sample).Handle);
-        var expiry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+        sample.ContentRendered += (_, _) =>
+        {
+            ((ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(2)).Focus();
+            Console.WriteLine(new WindowInteropHelper(sample).Handle);
+            list.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler((_, e) =>
+            {
+                if (e.VerticalChange != 0) Console.WriteLine(e.VerticalChange > 0 ? "down" : "up");
+            }));
+        };
+        var expiry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
         expiry.Tick += (_, _) => sample.Close();
         expiry.Start();
         return app.Run(sample);
@@ -193,7 +204,7 @@ internal static class Program
         }) ?? throw new InvalidOperationException("Could not start test window");
         try
         {
-            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
             string? line = await process.StandardOutput.ReadLineAsync(limit.Token);
             if (!nint.TryParse(line, out var handle) || WindowAccess.ExternalWindow(handle) is not { } target ||
                 target.ProcessId != process.Id || target.Title != "Skydive WGC fixture")
@@ -203,6 +214,7 @@ internal static class Program
             var result = await WindowLocator.FindAsync(frame, "Synthetic sample", false, limit.Token);
             Check(result.Match.Kind == MatchKind.Found && WindowAccess.IsUncovered(frame, result.Match.Bounds),
                 "Located the button in a different process without enumerating other apps");
+            await AssistantChecks.CheckScrollAsync(target, process.StandardOutput, limit.Token);
             await AssistantChecks.RunAsync(capture ? frame : null, limit.Token);
         }
         finally
