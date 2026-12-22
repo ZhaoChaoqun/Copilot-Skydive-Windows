@@ -1,0 +1,417 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Automation;
+using Microsoft.Win32.SafeHandles;
+using Skydive.Core;
+
+namespace Skydive.Windows;
+
+public readonly record struct GateDecision(bool Allowed, string Code, string Message)
+{
+    public static GateDecision Allow { get; } = new(true, "ok", string.Empty);
+
+    public static GateDecision Deny(string code, string message) => new(false, code, message);
+}
+
+public sealed class ActionGate
+{
+    private const int PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const int TOKEN_QUERY = 0x0008;
+    private const int TokenElevation = 20;
+    private const int ERROR_ACCESS_DENIED = 5;
+    private const uint GA_ROOT = 2;
+    private const int GWL_STYLE = -16;
+    private const int ES_PASSWORD = 0x0020;
+    private const int SM_XVIRTUALSCREEN = 76;
+    private const int SM_YVIRTUALSCREEN = 77;
+    private const int SM_CXVIRTUALSCREEN = 78;
+    private const int SM_CYVIRTUALSCREEN = 79;
+    private const int UiaFocusTimeoutMs = 300;
+
+    // Sensitive authentication, OS security/lock screens, and password managers only.
+    // Normal user apps (Edge, Chrome, VS Code, Notepad, Office, Calculator, Explorer, Terminal) are allowed.
+    private static readonly HashSet<string> ForbiddenProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "LogonUI",
+        "LockApp",
+        "CredentialUIBroker",
+        "consent",
+        "SecurityHealthSystray",
+        "1Password",
+        "Bitwarden",
+        "KeePass",
+        "KeePassXC",
+        "LastPass",
+        "Dashlane",
+        "ProtonPass",
+        "NordPass",
+        "RoboForm",
+        "Enpass"
+    };
+
+    private static readonly bool SelfElevated = QueryTokenElevated(Environment.ProcessId) == ElevationState.Elevated;
+    private readonly SemaphoreSlim _uiaGate = new(1, 1);
+
+    private enum ElevationState
+    {
+        Standard,
+        Elevated,
+        AccessDenied,
+        Unavailable
+    }
+
+    public static bool IsProcessForbidden(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName))
+            return false;
+
+        string normalized = processName.Trim();
+        int slash = normalized.LastIndexOfAny(['\\', '/']);
+        if (slash >= 0 && slash + 1 < normalized.Length)
+            normalized = normalized[(slash + 1)..];
+
+        if (normalized.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            normalized = normalized[..^4];
+
+        return ForbiddenProcesses.Contains(normalized);
+    }
+
+    public bool IsWindowCaptureAllowed(nint hwnd)
+    {
+        if (hwnd == 0)
+            return true;
+
+        if (!IsWindow(hwnd))
+            return false;
+
+        if (GetWindowThreadProcessId(hwnd, out int outerPid) == 0 || outerPid <= 0)
+            return false;
+
+        if (outerPid == Environment.ProcessId)
+            return false;
+
+        string outerName = ExternalAppTracker.ResolveProcessName(outerPid);
+        if (IsProcessForbidden(outerName))
+            return false;
+
+        var (effectivePid, effectiveName) = ExternalAppTracker.ResolveEffectiveApp(hwnd, outerPid);
+        if (effectivePid == Environment.ProcessId || IsProcessForbidden(effectiveName))
+            return false;
+
+        return true;
+    }
+
+    public GateDecision VerifyWindowAllowed(nint hwnd)
+    {
+        if (hwnd == 0 || !IsWindow(hwnd))
+            return GateDecision.Deny("target.unavailable", "Target window is no longer available.");
+
+        if (GetWindowThreadProcessId(hwnd, out int outerPid) == 0 || outerPid <= 0)
+            return GateDecision.Deny("target.unavailable", "Could not resolve target window process.");
+
+        var outerDecision = VerifyProcessAllowed(outerPid);
+        if (!outerDecision.Allowed)
+            return outerDecision;
+
+        var (effectivePid, effectiveName) = ExternalAppTracker.ResolveEffectiveApp(hwnd, outerPid);
+        if (effectivePid != outerPid)
+        {
+            var innerDecision = VerifyProcessAllowed(effectivePid, effectiveName);
+            if (!innerDecision.Allowed)
+                return innerDecision;
+        }
+
+        return GateDecision.Allow;
+    }
+
+    public GateDecision VerifyTargetAtPoint(DesktopPixel pixel)
+    {
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+        if (vw <= 0 || vh <= 0 ||
+            pixel.X < vx || pixel.X >= vx + vw ||
+            pixel.Y < vy || pixel.Y >= vy + vh)
+        {
+            return GateDecision.Deny(
+                "target.out_of_bounds",
+                $"Target pixel ({pixel.X}, {pixel.Y}) is outside virtual desktop bounds.");
+        }
+
+        nint hwnd = WindowFromPoint(new NativePoint(pixel.X, pixel.Y));
+        if (hwnd == 0)
+            return GateDecision.Deny("target.unavailable", "No window found at target coordinate.");
+
+        var childDecision = VerifyWindowAllowed(hwnd);
+        if (!childDecision.Allowed)
+            return childDecision;
+
+        nint root = GetAncestor(hwnd, GA_ROOT);
+        if (root != 0 && root != hwnd)
+        {
+            var rootDecision = VerifyWindowAllowed(root);
+            if (!rootDecision.Allowed)
+                return rootDecision;
+        }
+
+        return GateDecision.Allow;
+    }
+
+    public GateDecision VerifyTextInputAllowed()
+    {
+        nint fg = GetForegroundWindow();
+        if (fg != 0)
+        {
+            var fgDecision = VerifyWindowAllowed(fg);
+            if (!fgDecision.Allowed)
+                return fgDecision;
+
+            // Fast Win32 pre-check for classic Edit/RichEdit password fields.
+            uint threadId = GetWindowThreadProcessId(fg, out _);
+            if (threadId != 0 && IsWin32PasswordFocus(threadId))
+            {
+                return GateDecision.Deny(
+                    "target.password_field",
+                    "Typing into a password field is blocked for security.");
+            }
+        }
+
+        // Bounded UIA focus check on MTA thread so a slow UIA provider never hangs input.
+        return CheckUiaFocusedElementBounded();
+    }
+
+    public bool IsTargetElevatedBlocked(int pid)
+    {
+        if (SelfElevated || pid <= 0 || pid == Environment.ProcessId)
+            return false;
+
+        var state = QueryTokenElevated(pid);
+        return state is ElevationState.Elevated or ElevationState.AccessDenied;
+    }
+
+    private GateDecision VerifyProcessAllowed(int pid, string? knownProcessName = null)
+    {
+        if (pid <= 0)
+            return GateDecision.Deny("target.unavailable", "Target process ID is invalid.");
+
+        if (pid == Environment.ProcessId)
+            return GateDecision.Deny("target.self", "Cannot control Skydive's own window.");
+
+        string name = string.IsNullOrEmpty(knownProcessName)
+            ? ExternalAppTracker.ResolveProcessName(pid)
+            : knownProcessName;
+
+        if (IsProcessForbidden(name))
+        {
+            return GateDecision.Deny(
+                "target.forbidden_process",
+                $"Control of sensitive process '{name}' is blocked for security.");
+        }
+
+        if (IsTargetElevatedBlocked(pid))
+        {
+            string label = string.IsNullOrEmpty(name) ? $"PID {pid}" : name;
+            return GateDecision.Deny(
+                "target.elevated",
+                $"Target process '{label}' is elevated (UIPI). Run Skydive elevated or choose a standard app.");
+        }
+
+        return GateDecision.Allow;
+    }
+
+    private GateDecision CheckUiaFocusedElementBounded()
+    {
+        if (!_uiaGate.Wait(0))
+        {
+            if (!_uiaGate.Wait(80))
+                return GateDecision.Allow;
+        }
+
+        var task = Task.Run(() =>
+        {
+            try
+            {
+                return InspectUiaFocusedElement();
+            }
+            finally
+            {
+                _uiaGate.Release();
+            }
+        });
+
+        try
+        {
+            if (task.Wait(UiaFocusTimeoutMs))
+                return task.Result;
+        }
+        catch (AggregateException)
+        {
+            // Transient UIA provider failures on already-verified non-forbidden apps do not block normal input.
+        }
+
+        return GateDecision.Allow;
+    }
+
+    private GateDecision InspectUiaFocusedElement()
+    {
+        try
+        {
+            var focused = AutomationElement.FocusedElement;
+            if (focused is null)
+                return GateDecision.Allow;
+
+            var current = focused.Current;
+            if (current.IsPassword)
+            {
+                return GateDecision.Deny(
+                    "target.password_field",
+                    "Typing into a password field is blocked for security.");
+            }
+
+            int focusedPid = current.ProcessId;
+            if (focusedPid > 0)
+            {
+                var procDecision = VerifyProcessAllowed(focusedPid);
+                if (!procDecision.Allowed)
+                    return procDecision;
+            }
+
+            return GateDecision.Allow;
+        }
+        catch (Exception ex) when (
+            ex is ElementNotAvailableException
+                or COMException
+                or InvalidOperationException
+                or Win32Exception
+                or UnauthorizedAccessException)
+        {
+            return GateDecision.Allow;
+        }
+    }
+
+    private static bool IsWin32PasswordFocus(uint threadId)
+    {
+        var info = new GUITHREADINFO { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
+        if (!GetGUIThreadInfo(threadId, ref info) || info.hwndFocus == 0)
+            return false;
+
+        var className = new StringBuilder(64);
+        int len = GetClassNameW(info.hwndFocus, className, className.Capacity);
+        if (len <= 0)
+            return false;
+
+        string cls = className.ToString(0, len);
+        bool isEditClass =
+            cls.Equals("Edit", StringComparison.OrdinalIgnoreCase) ||
+            cls.Contains("RichEdit", StringComparison.OrdinalIgnoreCase);
+
+        if (!isEditClass)
+            return false;
+
+        int style = GetWindowLongW(info.hwndFocus, GWL_STYLE);
+        return (style & ES_PASSWORD) != 0;
+    }
+
+    private static ElevationState QueryTokenElevated(int pid)
+    {
+        if (pid <= 0)
+            return ElevationState.Unavailable;
+
+        using var process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (process.IsInvalid)
+        {
+            int err = Marshal.GetLastWin32Error();
+            return err == ERROR_ACCESS_DENIED ? ElevationState.AccessDenied : ElevationState.Unavailable;
+        }
+
+        if (!OpenProcessToken(process, TOKEN_QUERY, out var token))
+        {
+            int err = Marshal.GetLastWin32Error();
+            return err == ERROR_ACCESS_DENIED ? ElevationState.AccessDenied : ElevationState.Unavailable;
+        }
+
+        using (token)
+        {
+            if (!GetTokenInformation(token, TokenElevation, out int elevated, sizeof(int), out int returned) ||
+                returned != sizeof(int))
+            {
+                return ElevationState.Unavailable;
+            }
+
+            return elevated != 0 ? ElevationState.Elevated : ElevationState.Standard;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct NativePoint(int X, int Y);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GUITHREADINFO
+    {
+        public uint cbSize;
+        public uint flags;
+        public nint hwndActive;
+        public nint hwndFocus;
+        public nint hwndCapture;
+        public nint hwndMenuOwner;
+        public nint hwndMoveSize;
+        public nint hwndCaret;
+        public NativeRect rcCaret;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern nint WindowFromPoint(NativePoint point);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetAncestor(nint hwnd, uint gaFlags);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetClassNameW(nint hwnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetWindowLongW(nint hwnd, int nIndex);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(int dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(
+        SafeProcessHandle processHandle,
+        int desiredAccess,
+        out SafeAccessTokenHandle tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(
+        SafeAccessTokenHandle tokenHandle,
+        int tokenInformationClass,
+        out int tokenInformation,
+        int tokenInformationLength,
+        out int returnLength);
+}

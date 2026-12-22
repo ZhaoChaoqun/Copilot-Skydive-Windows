@@ -1,0 +1,313 @@
+using System.Text.Json;
+
+namespace Skydive.Core;
+
+public sealed record CapturedFrame(
+    long FrameId,
+    DateTimeOffset CapturedAtUtc,
+    byte[] Jpeg,
+    int ImageWidth,
+    int ImageHeight,
+    PixelRect DesktopBounds,
+    nint MonitorHandle,
+    nint WindowHandle,
+    string ActiveApp,
+    string ActiveWindowTitle,
+    bool IsZoomed = false,
+    PixelRect? ZoomRegionInFullImage = null,
+    int FullImageWidth = 0,
+    int FullImageHeight = 0,
+    byte[]? LumaThumbnail = null)
+{
+    public int EffectiveFullWidth => FullImageWidth > 0 ? FullImageWidth : ImageWidth;
+    public int EffectiveFullHeight => FullImageHeight > 0 ? FullImageHeight : ImageHeight;
+
+    public ScreenshotMap ToScreenshotMap() =>
+        new(ImageWidth, ImageHeight, DesktopBounds.Left, DesktopBounds.Top, DesktopBounds.Width, DesktopBounds.Height);
+}
+
+public sealed record FrameAttachment(byte[] Jpeg, int Width, int Height, string Caption);
+
+public sealed record WindowDescriptor(
+    nint Handle,
+    int ProcessId,
+    string App,
+    string Title,
+    PixelRect Bounds,
+    bool IsMinimized,
+    bool IsForeground);
+
+public sealed record ArchivedFrameInfo(
+    int Seq,
+    DateTimeOffset Timestamp,
+    string TimeString,
+    int ElapsedSeconds,
+    string App,
+    string WindowTitle,
+    string Action,
+    string Hint,
+    string FilePath)
+{
+    public string CatalogLine =>
+        string.IsNullOrWhiteSpace(Hint)
+            ? $"#{Seq} | {TimeString} | {App} | {(string.IsNullOrWhiteSpace(WindowTitle) ? "-" : WindowTitle)} | {Action}"
+            : $"#{Seq} | {TimeString} | {App} | {(string.IsNullOrWhiteSpace(WindowTitle) ? "-" : WindowTitle)} | {Action} | {Hint}";
+}
+
+// Strongly typed Skydive-Wire v1 command payloads aligned with macOS HEAD (a09e158 + 1e46cd8 + cd380d0).
+public abstract record WireAction;
+
+public sealed record MoveAction(double X, double Y, bool RelativeX, bool RelativeY, bool Normalized, double? Speed = null) : WireAction;
+public sealed record ClickAction(string Button = "left") : WireAction;
+public sealed record HoldAction(string Target, double? X = null, double? Y = null, bool RelativeX = false, bool RelativeY = false) : WireAction;
+public sealed record ReleaseAction() : WireAction;
+public sealed record TextAction(string Literal) : WireAction;
+public sealed record PressKeysAction(string Key, int Repeat = 1) : WireAction;
+public sealed record HotkeyAction(string Chord) : WireAction;
+public sealed record ScrollAction(int Dy, int Dx = 0, double? AtX = null, double? AtY = null) : WireAction;
+public sealed record OpenAppAction(string AppName) : WireAction;
+public sealed record OpenUrlAction(string Url) : WireAction;
+public sealed record ListWindowsAction() : WireAction;
+public sealed record FocusWindowAction(string AppName, string? TitleFilter = null, int? Index = null) : WireAction;
+public sealed record SeeScreenAction(bool HighDetail = false) : WireAction;
+public sealed record ZoomAction(double X1, double Y1, double X2, double Y2) : WireAction;
+public sealed record RecallScreenAction(
+    string Mode,
+    string? Filter = null,
+    IReadOnlyList<int>? FrameNumbers = null,
+    int? LastSeconds = null,
+    string? StartTime = null,
+    string? EndTime = null) : WireAction;
+public sealed record WaitAction(int Milliseconds) : WireAction;
+public sealed record ReadClipboardAction() : WireAction;
+public sealed record WriteClipboardAction(string Text) : WireAction;
+public sealed record ReadMemoryAction(string? FileName = null) : WireAction;
+public sealed record PatchMemoryAction(string FileName, string Content, string Mode = "append") : WireAction;
+
+public sealed record SayAction(
+    string Text,
+    double? AtX = null,
+    double? AtY = null,
+    string? Color = null,
+    double? Size = null,
+    bool Bold = false,
+    string? Background = null) : WireAction;
+public sealed record DoneAction() : WireAction;
+
+public sealed record ShowCardAction(string Title, string Body, string? Badge = null, string? Id = null) : WireAction;
+public sealed record ClearCardsAction() : WireAction;
+public sealed record HighlightAction(double X1, double Y1, double X2, double Y2, string? Label = null, string? Color = null, string? Id = null) : WireAction;
+public sealed record ClearHighlightsAction() : WireAction;
+public sealed record LabelAction(
+    double X,
+    double Y,
+    string Text,
+    string? Color = null,
+    string? Style = null,
+    double? Size = null,
+    bool Emphasized = false,
+    string? Background = null,
+    string? Id = null,
+    string? CanvasId = null) : WireAction;
+public sealed record ClearLabelsAction() : WireAction;
+public sealed record DrawShapeAction(
+    string Kind,
+    IReadOnlyList<(double X, double Y)> Points,
+    double? Radius = null,
+    double? StartAngle = null,
+    double? EndAngle = null,
+    string? Color = null,
+    string? Fill = null,
+    double StrokeWidth = 3.0,
+    string? Id = null,
+    string? Group = null,
+    string? CanvasId = null) : WireAction;
+public sealed record EraserAction(
+    IReadOnlyList<(double X, double Y)> Points,
+    double Width = 18.0,
+    string? TargetIdOrGroup = null,
+    string? CanvasId = null) : WireAction;
+public sealed record PlatterAction(
+    double X1,
+    double Y1,
+    double X2,
+    double Y2,
+    string? Tint = null,
+    double CornerRadius = 16.0,
+    string? Id = null,
+    string? CanvasId = null) : WireAction;
+public sealed record CanvasAction(
+    string Operation,
+    string? Id = null,
+    string? Title = null,
+    double? X = null,
+    double? Y = null,
+    double? Width = null,
+    double? Height = null) : WireAction;
+public sealed record MoveShapesAction(double Dx, double Dy, string? Group = null) : WireAction;
+public sealed record ScaleShapesAction(double Factor, double? Dx = null, double? Dy = null, string? Group = null) : WireAction;
+public sealed record CopyShapesAction(string? Group = null) : WireAction;
+public sealed record PasteShapesAction(double? X = null, double? Y = null) : WireAction;
+public sealed record UndoShapeAction() : WireAction;
+public sealed record ClearOverlayAction(string Scope = "all") : WireAction;
+public sealed record StyleAnswerAction(string? Color = null, double? Size = null, double? Scale = null, bool? Bold = null, bool Reset = false) : WireAction;
+
+public sealed record WireCommand(int LineIndex, string RawLine, string ToolName, WireAction Action);
+
+public sealed record WireLineResult(string RawLine, string ToolName, bool Ok, string SummaryJson);
+
+public sealed record ToolExecutionResult(
+    bool Ok,
+    string Code,
+    string SummaryJson,
+    bool VisualChange = false,
+    bool MutatesDesktop = false,
+    DesktopPixel? LandedPixel = null,
+    (double X, double Y)? LandedImagePoint = null,
+    CapturedFrame? ExplicitFrame = null,
+    IReadOnlyList<FrameAttachment>? RecalledFrames = null)
+{
+    public static ToolExecutionResult Success(
+        string summaryObjectOrJson,
+        bool visualChange = false,
+        bool mutatesDesktop = false,
+        DesktopPixel? landedPixel = null,
+        (double X, double Y)? landedImagePoint = null,
+        CapturedFrame? explicitFrame = null,
+        IReadOnlyList<FrameAttachment>? recalledFrames = null) =>
+        new(true, "ok", summaryObjectOrJson, visualChange, mutatesDesktop, landedPixel, landedImagePoint, explicitFrame, recalledFrames);
+
+    public static ToolExecutionResult Failure(string code, string message) =>
+        new(false, code, JsonSerializer.Serialize(new { ok = false, code, error = message }));
+}
+
+public sealed record ModelTurnRequest(
+    string Instructions,
+    string UserText,
+    IReadOnlyList<FrameAttachment> Images,
+    bool IsContinuation = false,
+    string? ReasoningEffort = null);
+
+public sealed record ModelTurnOutcome(
+    string FullText,
+    string? ResponseId,
+    string Status,
+    bool CompletedCleanly);
+
+public enum AgentSessionState
+{
+    Idle,
+    Listening,
+    Thinking,
+    Executing,
+    Observing,
+    Interrupted,
+    Error
+}
+
+public sealed record AgentHudSnapshot(
+    AgentSessionState State,
+    string StatusText,
+    string LiveSayText,
+    string LiveTranscript,
+    int TurnId,
+    int StepCount,
+    IReadOnlyList<string> HeldInputs,
+    bool VoiceActive,
+    bool DesktopControlEnabled,
+    bool ScreenAccessEnabled);
+
+public interface IDesktopEnvironment
+{
+    string ActiveAppName { get; }
+    string ActiveWindowTitle { get; }
+    IReadOnlyList<string> HeldInputs { get; }
+    uint GetLastInputTick();
+    Task<bool> RestoreExternalFocusAsync(CancellationToken ct);
+    Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct);
+    Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct);
+    Task<ToolExecutionResult> ExecuteDesktopActionAsync(
+        WireCommand command,
+        CapturedFrame activeFrame,
+        DesktopPixel? anchoredPixel,
+        (double X, double Y)? anchoredImagePoint,
+        CancellationToken ct);
+    Task<int> ReleaseAllHeldInputsAsync();
+    Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct);
+}
+
+public interface IOverlayPresenter
+{
+    Task<ToolExecutionResult> ApplyOverlayAsync(WireCommand command, CapturedFrame? activeFrame, CancellationToken ct);
+    Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct);
+    Task HideAgentCursorAsync(CancellationToken ct);
+    string DescribeVisibleOverlays();
+}
+
+public interface ITelemetrySink
+{
+    string? TelemetryDirectory { get; }
+    void RecordEvent(string eventType, int turn, IReadOnlyDictionary<string, object?>? fields = null);
+    string? SaveFrame(int turn, int step, string tag, byte[] jpeg);
+    string? GenerateHtmlReport();
+}
+
+public interface IScreenArchive
+{
+    int RecordFrame(byte[] jpeg, int width, int height, string app, string windowTitle, string action, string hint);
+    IReadOnlyList<ArchivedFrameInfo> QueryList(string? filter = null);
+    IReadOnlyList<FrameAttachment> RecallFrames(RecallScreenAction query);
+}
+
+public interface IMemoryStore
+{
+    string ReadMemory(string? fileName = null);
+    string PatchMemory(string fileName, string content, string mode);
+}
+
+public interface IAgentModelClient
+{
+    Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct);
+    void ResetConversation();
+}
+
+public interface IWireStreamParser
+{
+    IReadOnlyList<WireCommand> Feed(string delta);
+    IReadOnlyList<WireCommand> Finish();
+}
+
+public interface IWireProtocol
+{
+    IReadOnlySet<string> SupportedToolNames { get; }
+    IWireStreamParser CreateStreamParser();
+    string BuildSystemPrompt(IReadOnlyCollection<string> enabledTools, int imageWidth, int imageHeight, string? visibleOverlaysSummary = null);
+    string FormatWireResults(
+        IReadOnlyList<WireLineResult> results,
+        bool hasScreenshot,
+        string? screenshotCaption = null,
+        int screenshotCount = 1,
+        bool recalledOnly = false,
+        IReadOnlyList<string>? heldInputs = null);
+    bool RequiresPostActionObservation(string toolName);
+    bool IsOverlayTool(string toolName);
+    bool IsTerminalDoneAllowedInBatch(IReadOnlyList<WireCommand> executedCommands, bool anyFailed, bool batchTruncated);
+}
+
+public interface IAcousticTurnDetector
+{
+    void Reset();
+    /// <summary>Feed a 20ms mono PCM16 frame (960 bytes @ 24kHz). Returns transition event.</summary>
+    AcousticFrameDecision ProcessFrame(ReadOnlySpan<byte> pcm16Frame);
+}
+
+public enum AcousticState
+{
+    Silence,
+    SpeechStarted,
+    Speaking,
+    TurnEnded
+}
+
+public readonly record struct AcousticFrameDecision(AcousticState State, double Rms, bool IsVoiced);
+

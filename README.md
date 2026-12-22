@@ -1,125 +1,63 @@
 # Copilot Skydive for Windows
 
-[**迁移设计与上游差异**](docs/Skydive-Windows-Migration.md) · [指针协议 `a09e158`](https://github.com/ZhaoChaoqun/Copilot-Skydive/commit/a09e158) · [文字协议 `1e46cd8`](https://github.com/ZhaoChaoqun/Copilot-Skydive/commit/1e46cd8)
+[**迁移设计与上游差异**](docs/Skydive-Windows-Migration.md) · [macOS 原版协议基准 `a09e158` / `1e46cd8` / `cd380d0`](https://github.com/ZhaoChaoqun/Copilot-Skydive/commit/a09e158)
 
-**M2.3 预览：悬浮助手、级联语音与离线演练。** Skydive 是 Windows 11 原生 WPF 应用，启动时只显示顶部悬浮条（HUD）。云端功能使用 Azure CLI 当前账号，无需填写端点、部署名或密钥。**本地定位、窗口预览和离线演练无需登录。** 程序不会替你点击或向其他应用输入文字，也不提供 MCP 控制入口。
+**Windows 11 原生全功能桌面视觉与语音 Agent（.NET 10 + WPF + WinRT/Win32）。** 启动时默认只显示屏幕顶部的紧凑悬浮条（HUD）与系统托盘图标；云端推理（`gpt-6.1-terra` Responses API）与流式语音转写（`mai-transcribe-2-streaming` Voice Live v1）均复用本机 Azure CLI 的 Entra ID 登录凭据，免配置密钥。
 
-## 助手对话
+---
 
-1. 解压对应架构的预览包，运行 `Skydive.Windows.exe`。需要 Windows 11 24H2 或更新版本和对应架构的 [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0)。
-2. 点击悬浮条上的 **Skydive** 输入问题，`Enter` 发送、`Shift+Enter` 换行。回答显示在下方。`Esc` 收起并保留草稿，若正在处理则先停止。拖动左侧彩球可移动悬浮条。
-3. 点 **…** 打开完整面板、附加窗口画面、本地定位、新对话或退出。完整面板内用 `Ctrl+Enter` 发送，点 **收起为悬浮条** 返回；返回时保留文字草稿和对话历史，清除图片、窗口选择及本次授权。
+## 核心能力（对齐 macOS 原版）
 
-**为什么使用 Azure CLI？** 两个云端模型都需要 Microsoft Entra 身份。应用复用 [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli-windows) 当前账号的访问令牌，不保存 API 密钥。已登录且有权访问 `voice-live-tip-resource` 时无需操作。未登录或凭据过期时，点 **… → 完整面板 → 重新登录** 或在终端运行 `az login`。按钮会清空本地会话并启动 CLI 登录；若在终端切换账号，请先清空对话。登录不授予麦克风权限。
-
-### 连续语音对话
-
-启动时不开麦。点悬浮条的麦克风或完整面板的 **语音对话**，看到 **监听中** 再说。短暂停顿不会提交；停顿约 0.8 秒或本轮音频达到 60 秒时自动结束。MAI 返回有效终稿后直接请求 Terra。转写收尾和回答期间麦克风关闭；回答结束后自动回到监听，不支持插话。文字草稿始终独立，开启语音会清除待分享的图片和勾选。
-
-**窗口权限默认关闭。** 语音开启后点 **窗口权限**，旧轮立即取消、麦克风关闭。选择一个窗口，勾选 **允许看屏**，再点 **授权并开启语音**。这会切换到所选窗口，此后每个有效问题都会自动发送一张新画面，不再逐张确认。状态栏显示范围，悬停可核对窗口标题。窗口中可能出现隐私内容时请勿授权。看屏不等于控制。
-
-**可选列表控制。** 在同一授权窗口另行勾选 **允许控制**。仅此项不会截屏。针对聚焦的普通列表，说“向上滚动”或“向下滚动”可请求一次小幅滚动，不再逐次确认。手动键鼠接管会撤权；没有可用列表或结果未核实均不宣称成功、不重试。
-
-重新点麦克风、点 **停止** 或 **撤销并停止** 都会关闭语音并撤销权限。离页、最小化、锁屏、休眠、退出或故障也会停止，不自动重启。授权窗口失焦、身份或边界变化、无法确认安全时停止，不会改抓其他窗口。停止无法撤回已发送的内容。
-
-**语音不可用时：** 应用在连接语音服务前先查询默认输入设备，不会为此录音。`0x80070490` 表示 Windows 找不到默认麦克风，请检查 **设置 → 系统 → 声音 → 输入** 或连接 USB 麦克风。`0x80070005` 才表示访问被拒绝，请检查 **设置 → 隐私和安全性 → 麦克风 → 允许桌面应用访问麦克风**。
-
-### 问“应该点哪里”
-
-点 **… → 附加窗口画面 → 列出窗口** → 选一个普通应用 → **截取并预览**。程序会将目标切到前台，只在内存里生成一张 JPEG。先用 **查看大图** 确认画面中没有敏感内容，再勾选本次授权并点 **发送图文**。例如：“请指出右侧的设置按钮在哪里”。如果模型返回合法位置，助手只在预览图上标注，不会移动真实鼠标。
-
-手动图文问答中的红圈标出最后一个位置，下方依次列出移动和点击建议。两次点击会显示两项。旧的带坐标点击、`click double`、缺少同图起点的点击或相对移动、越界位置和未知指令都会使本次标注失效。图片标注不能触发语音会话的列表滚动。
-
-### 哪些内容会发给 Azure
-
-| 操作 | 发给 Azure 的内容 |
+| 模块 | 实现能力 |
 |---|---|
-| 本地定位、列出窗口、截取预览、离线演练 | 无。没有后台截屏或录音 |
-| 语音对话 | 本地判定开口后，将发话片段及短预卷仅发给 `mai-transcribe-2-streaming`；有效终稿和最近最多 4 轮纯文字问答发给 `gpt-6.1-terra`，不自动重试 |
-| 语音且已授权看屏 | MAI 只收音频；Terra 只收本轮终稿和获准窗口的新画面，图文轮次不进入后续历史 |
-| 发送文字 | 当前问题和最近最多 4 轮成功的纯文字问答，不读取屏幕 |
-| 发送图文 | 仅本次问题和已确认的这一张图；不带历史，不自动重试，图片和该轮回答不纳入后续请求 |
+| **多步 Agent 闭环** (`AgentSession`) | 流式解析完整 `Skydive-Wire v1`（34+ 指令）→ 串行 FIFO 执行 → 动作后自动 WGC 截屏与画面趋稳判断（32×20 亮度差分）→ 红十字落点校准 → `[WIRE_RESULTS]` 自动续答（最多 40 步），内置防提前 `say`/`done` 规则与步数耗尽总结 |
+| **高速看屏捕获** (`ScreenCaptureService`) | 常驻 WGC + D3D11 热帧池（支持整屏与单窗模式），`WDA_EXCLUDEFROMCAPTURE` 自动排除自身 HUD 与画布，支持 1280px 标准图 / 1600px 详图 / 非叠加 `zoom` ROI 局部放大，覆盖多显示器负坐标与混合 DPI |
+| **实机桌面控制** (`DesktopActions` + `ActionGate`) | 虚拟桌面归一化鼠标 `move`/`click`/`hold`/`release` + 8 段插值拖拽、严格持键表与队列外强制释放；Unicode `text` 直输（保护 Windows 路径反斜杠、双空格、中英文与 emoji，不碰剪贴板）；`press`/`hotkey`（含 `show_desktop`/`task_view`/`desktop_left`/`desktop_right`/`search`）；滚轮 `scroll`、`open_app`/`open_url`、`list_windows`/`focus_window`、STA 剪贴板读写。<br>**定向安全护栏**：允许 Edge/Chrome/VS Code/记事本/计算器/Office 等日常应用，自动拦截密码框（`ES_PASSWORD` + UIA `IsPassword`）、密码管理器（1Password/Bitwarden/KeePass 等）、UAC/锁屏/提权窗与自身进程；检测用户键鼠接管即刻中止并释放全部按键 |
+| **全双工级联语音** (`AudioCaptureEngine` + `AcousticTurnDetector` + `PersistentVoiceClient`) | 任意设备原生格式 WASAPI 采集 → 多声道安全下混 + 重采样至 24kHz 单声道 40ms PCM16；自适应环境噪声底 + 敲键瞬态抑制 VAD；持久 WebSocket 空闲休眠与静默复连；500ms 预卷防截首音；**支持开口预取屏幕帧与中途插话（barge-in）** |
+| **多轮上下文与水位裁剪** (`TerraResponsesClient`) | `store: true` + `previous_response_id` 增量续链（失效自动 1 次重放回退）；40→15→12 图片水位自动裁剪，仅替换最旧图片部分，绝不丢失用户文字问题 |
+| **穿透桌面画布与光标** (`DesktopCanvasWindow` + `AgentCursorWindow`) | 全虚拟桌面点击穿透、不抢焦点、捕获排除的 WPF 浮层：支持高亮 `highlight`、玻璃卡片 `show_card`、多样式标签 `label`、自由画笔 `pen`/`polyline`、图形 `rect`/`box`/`fill`/`circle`/`arc`/`line`/`arrow`、毛玻璃底板 `platter`、白板 `canvas open/close/list`、橡皮擦 `eraser`、移动/缩放/复制/粘贴/撤销/清除与发光蓝色代理光标 |
+| **全局热键与系统托盘** (`GlobalHotKeyManager` + `TrayController`) | 全局热键：`Ctrl+Alt+Space`（开关语音）、`Ctrl+Alt+K`（快速提问）、`Ctrl+Alt+Escape`（全局急停，冲突自动回退 `Ctrl+Alt+Backspace`）；原生 Win32 托盘常驻与 8 项快捷菜单 |
+| **完整日志、历史回溯与 VFS 记忆** (`TelemetryLogger` + `ScreenHistoryArchive` + `VFSMemoryStore`) | 异步 JSONL 6 时钟遥测日志 + 每步截图存档 + **自包含暗色 HTML 会话回放报告**（`%LOCALAPPDATA%\CopilotSkydive\telemetry`）；`recall_screen` 历史画面检索（`list`/`#n`/`last`/`HH:MM:SS`）；沙箱 Markdown 长期记忆（`%LOCALAPPDATA%\CopilotSkydive\memory`） |
+| **自动化评测套件** (`EvalRunner` + `evals/windows_core_cases.json`) | 6 大 Windows 核心场景回归（计算器鼠标运算、记事本 Unicode/路径输入、屏幕画圆与标签、切窗与滚动、记忆与回溯、密码框安全拦截），强制隔离临时目录，禁止触碰生产数据 |
 
-文字和图文问答使用 `gpt-6.1-terra`，每次 Responses 请求都设置 `store: false`，不使用 `previous_response_id`。这不等于承诺云服务没有合规留存；停止或清除不能撤回已发送的音频、文字或图片。图片预览闲置 2 分钟、切换到本地定位、停止或清除时会失效。应用不主动将图片、音频、对话或令牌写盘，登录缓存由 Azure CLI 管理。
+---
 
-**分享限制：** 捕获前后都通过 UI Automation 检查窗口。遇到密码标记、编辑区、文档区、跨进程子树或遍历不完整时拒绝分享，因此浏览器、编辑器等窗口可能不可用。该检查不能识别所有自绘敏感内容，仍须人工核对。捕获失败不会改抓整个显示器。
+## 快速上手
 
-## 离线演练（无需登录）
+1. 需要 **Windows 11 24H2+** 与对应架构的 [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0)（ARM64 或 x64），并提前通过 `az login` 登录有权访问 `voice-live-tip-resource` 的 Microsoft Entra 账号。
+2. 解压发布包（`dist\Skydive-v1.0-win-arm64.zip` 或 `dist\Skydive-v1.0-win-x64.zip`），运行 `Skydive.Windows.exe`。
+3. 常用操作：
+   - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
+   - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
+   - 按 **`Ctrl+Alt+Escape`** 或 `Esc` 立即紧急停止并释放所有按键。
+   - 右键系统托盘图标或点击 HUD 上的 **`…`**：切换「桌面 Agent 模式（看屏+控制）」、一键清除桌面标注、**打开日志与 HTML 回放报告**、或打开完整面板（含只读本地 UIA/OCR 定位与离线输入演练）。
 
-点 **… → 完整面板 → 离线演练**。点 **检查计划**，再逐次点 **下一步**。这里只在 `960 × 720` 合成画面上模拟，既不读取模型回答，也不控制桌面、访问剪贴板或发送内容。每次最多 16 步；有一行无效就拒绝整组。
+---
 
-```text
-move 120,90 2
-click
-click
-move 180 160
-hold left
-move +80,+40
-release
-text C:\new\tools  你好 🚀
-press return
-```
+## 本地构建与测试
 
-前两次点击都落在 `(120, 90)`，模拟拖动结束于 `(260, 200)`。把 `click` 改成 `click right` 或 `click middle` 可试其他按键。`move X,Y [速度]` 也可写作 `move X Y [速度]`；带正负号的轴相对上一次移动，速度必须是至少 1 的有限数。
-
-`text` 后的文字按原样保留，不能超过 4096 个 UTF-16 单元。它不会发送回车。仅允许在文字后以一条 `press return` 收尾，需点 **单独确认回车**，也可直接停止。编辑指令、切页、失焦或停止会撤销剩余步骤，并释放本轮模拟按住的左键；回到页面需重新检查。
-
-## 本地定位（无需云服务）
-
-1. 在 **本地定位** 页点击 **打开练习窗口**。程序会准备两个同名按钮，并填入“高亮右侧的设置”。
-2. 点击 **允许本次定位并高亮**。目标窗口会切到前台，蓝框显示约 3 秒，不会替你按下按钮。
-3. 试试只输入 `设置`（有歧义，不标记）或 `21`（不匹配 `121` 和 `10:21`）。切换、移动、缩放或关闭目标会使本次定位失效。**停止并清除**会撤销当前请求并清掉窗口列表、选择和查询。
-
-要在其他应用中使用，点击 **列出窗口**，再从下拉框选择一个窗口。列出时只查询顶层窗口的标题、进程和可用性等元数据，不读控件。每次查找仍须单独确认；同名窗口之间不转移授权。
-
-**前台限制：** 定位或截图时只请求一次窗口切换。如果 Windows 拒绝自动切换，请在提示后的 5 秒内手动切到所选窗口；超时或取消就不会读取控件或画面。已经开始读取后切换窗口会使本次授权失效。
-
-### 能找到什么
-
-- 默认只通过 **UI Automation** 读取所选窗口内可见、可用的按钮、复选框、单选框、选项卡、菜单项、链接、列表项和树节点等控件的名称与位置。不读取输入框的值。名称按完整文本匹配，可用 `左侧的`、`右侧的`、`上方的`、`下方的` 限定半区。
-- 目标最小化、窗口身份不符、已知受限进程、控件歧义、读取超时或无法确认位置时不高亮。程序会检查目标区域的中心和四角是否被其他窗口挡住；这不是对所有像素的遮挡证明。自绘控件、跨进程子树和无法提供辅助功能信息的应用可能找不到。
-- **未打包版本的本地定位只使用 UI Automation。** 有包身份和本地 OCR 语言包时，可单次勾选 OCR。仅当 UIA 完整查找无匹配且未发现敏感或无法核实的区域时，才使用 Windows Graphics Capture 读取该窗口一帧，在内存中识别词或整行。这不影响独立的图文预览；本地 OCR 授权不等于云端分享授权。
-
-## 本地运行
-
-从源码构建需要 .NET 10 SDK。首次构建需还原 Windows SDK 投影。在仓库根目录执行：
+需要 .NET 10 SDK：
 
 ```powershell
+# 编译 Release
 dotnet build .\Skydive.slnx -c Release
+
+# 运行全部离线单元测试 + 6 场景 Eval 干跑回归（530 项断言）
 dotnet run --project .\tests\Skydive.Core.Tests -c Release --no-build
+
+# 运行 Windows 平台专项测试
+dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --scroll-offline
+dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --voice-ui
+dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --desktop-agent
+dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --interactive
+
+# 启动应用
 dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ```
 
-第二条命令回放合成 PCM、Voice Live、Responses SSE 和几何数据。第三条命令启动应用。以下**可选**检查需要普通权限的交互桌面。`--voice-ui` 只打开测试 HUD 和面板，检查连续两轮、草稿隔离、撤销和迟到事件。`--interactive` 还验证定位及自建窗口内的 UIA 列表上下滚动；请勿同时使用键鼠、切换窗口或并行运行其他桌面测试。附加 `--capture-sample` 才会用 WGC 捕获仅含合成内容的测试窗。音源和传输使用进程内替身，不需要 Azure 登录、真实麦克风或云端请求。
+### 发布便携包（ARM64 / x64）
 
 ```powershell
-dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --voice-ui
-dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --interactive
-dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --interactive --capture-sample
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --no-self-contained -o .\dist\Skydive-v1.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --no-self-contained -o .\dist\Skydive-v1.0-win-x64
 ```
-
-### 会话控制接口
-
-`dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --scroll-offline` 使用进程内替身检查授权、单次许可和滚动结果，不打开窗口或操作本机应用。
-
-`VoiceScrollSession` 仅用于用户另行授权的普通应用窗口。会话宿主创建一次实例，传入明确的列表滚动许可和可撤销的会话令牌。完整语音终稿明确要求上下滚动时，在等待模型前调用 `BindFrameAsync(frame, frameId, frameEnded)`；正整数代次严格递增，失焦、换帧或用户接管时取消本帧令牌。无可用列表时保持只读。截图授权、模型回复或静态位置标注都不产生控制许可。
-
-`ScrollTicket.ExecuteAsync(direction, turn)` 每帧只能调用一次，15 秒内有效，不逐步弹窗。只支持聚焦的 UIA 列表小幅上滚或下滚；不切换窗口，不注入键鼠，不按住任何键，不支持点击、输入、提交、执行脚本或提权。只有同一列表垂直滚动百分比按预期变化才返回 `Verified`；`Rejected`、`Unchanged`、`Unverified` 均不得自动重放。取消不能撤回已发给应用的 UIA 请求。
-
-## 离线坐标预览
-
-**为什么先做坐标。** 模型看到的是缩小后的图像，不是 Windows 的物理桌面。副屏可以处在主屏的左侧或上方，产生负坐标，而且两个轴的缩放不一定相等。离线示例将 `960 × 720` 图像映射到左上角为 `(-1920, -240)` 的 `1920 × 1080` 区域：
-
-| 输入 | 预期 |
-|---|---|
-| `480, 360` | `(-960, 300)`，两个轴分别缩放 |
-| `0, 0` | `(-1920, -240)`，保留负原点 |
-| `960, 0` | 拒绝越界，不自动夹到边缘 |
-
-## 工程与迁移路线
-
-- [`Skydive.Core`](src/Skydive.Core)：Responses 流式客户端、只读 Wire 子集、坐标映射、名称和方位匹配。
-- [`Skydive.Windows`](src/Skydive.Windows)：对话、单次分享确认、选窗与身份确认、限时 UIA 遍历、可选单窗 OCR、非激活穿透浮层和练习窗。
-- [`Skydive.Core.Tests`](tests/Skydive.Core.Tests/Program.cs) 和 [`Skydive.Windows.Tests`](tests/Skydive.Windows.Tests/Program.cs)：分别覆盖离线规则与显式启用的 Windows 交互检查。
-
-尚待实机验收：真实麦克风及设备切换、已签名 MSIX 的 OCR 和混合 DPI 多屏。后续控制仍须经过 Windows 自己的授权与目标复核；旧 Python 的 7 个 MCP 工具仅作可选兼容目标。

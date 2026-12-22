@@ -1,0 +1,674 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.ServerSentEvents;
+using System.Text;
+using System.Text.Json;
+
+namespace Skydive.Core;
+
+public sealed record TerraClientOptions(
+    bool EnableChaining = true,
+    string Model = AzureConnection.ChatModel,
+    int MaxOutputTokens = 4096,
+    int ImageHighWatermark = 40,
+    int ImageTargetAfterPrune = 15,
+    int ImageEmergencyTarget = 12,
+    TimeSpan? RequestTimeout = null,
+    string? DefaultReasoningEffort = null);
+
+public sealed record ConversationMessageSnapshot(
+    string Role,
+    IReadOnlyList<string> TextParts,
+    int ImageCount,
+    bool IsContinuation);
+
+public sealed class TerraConversationWindow
+{
+    public const string PrunedImagePlaceholder = "[earlier image pruned]";
+
+    private abstract record ContentPart;
+    private sealed record TextPart(string Text) : ContentPart;
+    private sealed record ImagePart(byte[] Jpeg, int Width, int Height) : ContentPart;
+
+    private sealed class MessageItem(string role, List<ContentPart> parts, bool isContinuation)
+    {
+        public string Role { get; } = role;
+        public List<ContentPart> Parts { get; } = parts;
+        public bool IsContinuation { get; } = isContinuation;
+    }
+
+    private readonly record struct PrunedImageBackup(int ItemIndex, int PartIndex, ImagePart OriginalImage);
+
+    private sealed class PendingTurnCheckpoint(
+        int startIndex,
+        string? previousResponseId,
+        bool chainInvalidated)
+    {
+        public int StartIndex { get; } = startIndex;
+        public string? PreviousResponseId { get; } = previousResponseId;
+        public bool ChainInvalidated { get; } = chainInvalidated;
+        public List<PrunedImageBackup> PrunedBackups { get; } = [];
+    }
+
+    private readonly List<MessageItem> _items = [];
+    private PendingTurnCheckpoint? _pendingTurn;
+
+    public TerraConversationWindow(int highWatermark = 40, int targetAfterPrune = 15)
+    {
+        if (highWatermark < 1)
+            throw new ArgumentOutOfRangeException(nameof(highWatermark), "High watermark must be >= 1.");
+        if (targetAfterPrune < 0 || targetAfterPrune > highWatermark)
+            throw new ArgumentOutOfRangeException(nameof(targetAfterPrune), "Target after prune must be between 0 and highWatermark.");
+
+        HighWatermark = highWatermark;
+        TargetAfterPrune = targetAfterPrune;
+    }
+
+    public int HighWatermark { get; }
+    public int TargetAfterPrune { get; }
+    public int ItemCount => _items.Count;
+    public int ImageCount => CountImages();
+    public string? PreviousResponseId { get; private set; }
+    public bool ChainInvalidated { get; private set; }
+    public bool HasPendingTurn => _pendingTurn is not null;
+
+    public bool AppendUserTurn(string userText, IReadOnlyList<FrameAttachment>? images = null, bool isContinuation = false)
+    {
+        var checkpoint = new PendingTurnCheckpoint(_items.Count, PreviousResponseId, ChainInvalidated);
+        var parts = new List<ContentPart>();
+
+        if (!string.IsNullOrEmpty(userText))
+            parts.Add(new TextPart(userText));
+
+        if (images is { Count: > 0 })
+        {
+            foreach (var img in images)
+            {
+                if (!string.IsNullOrWhiteSpace(img.Caption))
+                    parts.Add(new TextPart(img.Caption));
+                parts.Add(new ImagePart(img.Jpeg, img.Width, img.Height));
+            }
+        }
+
+        if (parts.Count == 0)
+            parts.Add(new TextPart(string.Empty));
+
+        _items.Add(new MessageItem("user", parts, isContinuation));
+        _pendingTurn = checkpoint;
+
+        return PruneIfNeededCore(checkpoint);
+    }
+
+    public void CommitAssistantTurn(string assistantText, string? responseId)
+    {
+        _items.Add(new MessageItem("assistant", [new TextPart(assistantText ?? string.Empty)], isContinuation: false));
+        _pendingTurn = null;
+        PreviousResponseId = string.IsNullOrWhiteSpace(responseId) ? null : responseId;
+        ChainInvalidated = false;
+    }
+
+    public bool RollbackIncompleteTurn()
+    {
+        if (_pendingTurn is not { } checkpoint)
+            return false;
+
+        if (checkpoint.StartIndex < _items.Count)
+            _items.RemoveRange(checkpoint.StartIndex, _items.Count - checkpoint.StartIndex);
+
+        for (int i = checkpoint.PrunedBackups.Count - 1; i >= 0; i--)
+        {
+            var backup = checkpoint.PrunedBackups[i];
+            if (backup.ItemIndex < _items.Count && backup.PartIndex < _items[backup.ItemIndex].Parts.Count)
+                _items[backup.ItemIndex].Parts[backup.PartIndex] = backup.OriginalImage;
+        }
+
+        PreviousResponseId = checkpoint.PreviousResponseId;
+        ChainInvalidated = checkpoint.ChainInvalidated;
+        _pendingTurn = null;
+        return true;
+    }
+
+    public bool PruneIfNeeded() => PruneIfNeededCore(_pendingTurn);
+
+    public int EmergencyPrune(int target = 12)
+    {
+        if (target < 0)
+            throw new ArgumentOutOfRangeException(nameof(target), "Target image count cannot be negative.");
+
+        int pruned = PruneOldestImagesTo(target, _pendingTurn);
+        InvalidateChain();
+        return pruned;
+    }
+
+    public void InvalidateChain()
+    {
+        PreviousResponseId = null;
+        ChainInvalidated = true;
+    }
+
+    public void Clear()
+    {
+        _items.Clear();
+        _pendingTurn = null;
+        PreviousResponseId = null;
+        ChainInvalidated = false;
+    }
+
+    public IReadOnlyList<ConversationMessageSnapshot> GetMessages()
+    {
+        var snapshots = new List<ConversationMessageSnapshot>(_items.Count);
+        foreach (var item in _items)
+        {
+            var texts = new List<string>();
+            int images = 0;
+            foreach (var part in item.Parts)
+            {
+                if (part is TextPart tp)
+                    texts.Add(tp.Text);
+                else if (part is ImagePart)
+                    images++;
+            }
+            snapshots.Add(new ConversationMessageSnapshot(item.Role, texts, images, item.IsContinuation));
+        }
+        return snapshots;
+    }
+
+    internal List<object> BuildPayloadInput(bool deltaOnly)
+    {
+        int startIndex = deltaOnly && _pendingTurn is not null ? _pendingTurn.StartIndex : 0;
+        var input = new List<object>(Math.Max(1, _items.Count - startIndex));
+
+        for (int i = startIndex; i < _items.Count; i++)
+        {
+            var item = _items[i];
+            if (item.Role == "assistant")
+            {
+                string text = string.Join("\n", item.Parts.OfType<TextPart>().Select(static p => p.Text));
+                input.Add(new { role = "assistant", content = text });
+                continue;
+            }
+
+            if (item.Parts.Count == 1 && item.Parts[0] is TextPart singleText)
+            {
+                input.Add(new { role = "user", content = singleText.Text });
+                continue;
+            }
+
+            var content = new object[item.Parts.Count];
+            for (int p = 0; p < item.Parts.Count; p++)
+            {
+                content[p] = item.Parts[p] switch
+                {
+                    TextPart tp => (object)new { type = "input_text", text = tp.Text },
+                    ImagePart ip => new { type = "input_image", image_url = "data:image/jpeg;base64," + Convert.ToBase64String(ip.Jpeg) },
+                    _ => throw new InvalidOperationException("Unsupported conversation content part.")
+                };
+            }
+            input.Add(new { role = "user", content });
+        }
+
+        return input;
+    }
+
+    private bool PruneIfNeededCore(PendingTurnCheckpoint? checkpoint)
+    {
+        if (CountImages() < HighWatermark)
+            return false;
+
+        int pruned = PruneOldestImagesTo(TargetAfterPrune, checkpoint);
+        if (pruned > 0)
+            InvalidateChain();
+        return pruned > 0;
+    }
+
+    private int PruneOldestImagesTo(int target, PendingTurnCheckpoint? checkpoint)
+    {
+        int current = CountImages();
+        int toPrune = current - target;
+        if (toPrune <= 0)
+            return 0;
+
+        int pruned = 0;
+        for (int i = 0; i < _items.Count && pruned < toPrune; i++)
+        {
+            var parts = _items[i].Parts;
+            for (int p = 0; p < parts.Count && pruned < toPrune; p++)
+            {
+                if (parts[p] is not ImagePart img)
+                    continue;
+
+                if (checkpoint is not null && i < checkpoint.StartIndex)
+                    checkpoint.PrunedBackups.Add(new PrunedImageBackup(i, p, img));
+
+                parts[p] = new TextPart(PrunedImagePlaceholder);
+                pruned++;
+            }
+        }
+
+        return pruned;
+    }
+
+    private int CountImages()
+    {
+        int count = 0;
+        foreach (var item in _items)
+        {
+            foreach (var part in item.Parts)
+            {
+                if (part is ImagePart)
+                    count++;
+            }
+        }
+        return count;
+    }
+}
+
+public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
+{
+    private const int MaxOutputChars = 131_072;
+    private const int MaxSseEvents = 25_000;
+    private const int MaxSseEventChars = 1_048_576;
+    private const int MaxImageBytes = 10_485_760;
+
+    private readonly AzureConnection _connection;
+    private readonly TerraClientOptions _options;
+    private readonly HttpClient _client;
+    private readonly TerraConversationWindow _window;
+
+    public TerraResponsesClient(AzureConnection connection, TerraClientOptions? options = null)
+        : this(connection, AzureConnection.CreateHandler(), options)
+    {
+    }
+
+    internal TerraResponsesClient(AzureConnection connection, HttpMessageHandler handler, TerraClientOptions? options = null)
+    {
+        _connection = connection ?? throw new ArgumentNullException(nameof(connection));
+        ArgumentNullException.ThrowIfNull(handler);
+        _options = options ?? new TerraClientOptions();
+        _window = new TerraConversationWindow(_options.ImageHighWatermark, _options.ImageTargetAfterPrune);
+        _client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+    }
+
+    public TerraClientOptions Options => _options;
+    public TerraConversationWindow Window => _window;
+
+    public void Dispose() => _client.Dispose();
+
+    public void ResetConversation() => _window.Clear();
+
+    public async Task<ModelTurnOutcome> StreamTurnAsync(
+        ModelTurnRequest request,
+        Action<string> onTextDelta,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(onTextDelta);
+        ct.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(request.UserText) && (request.Images is null || request.Images.Count == 0))
+            throw new AssistantException("Model turn requires user text or at least one image attachment.");
+
+        if (request.Images is { Count: > 0 })
+        {
+            foreach (var img in request.Images)
+                ValidateAttachment(img);
+        }
+
+        string? reasoningEffort = NormalizeReasoningEffort(request.ReasoningEffort ?? _options.DefaultReasoningEffort);
+        var authorization = await _connection.AuthorizeAsync(ct).ConfigureAwait(false);
+
+        _window.AppendUserTurn(request.UserText ?? string.Empty, request.Images, request.IsContinuation);
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(_options.RequestTimeout ?? TimeSpan.FromSeconds(90));
+        var token = deadline.Token;
+
+        bool receivedFirstSseEvent = false;
+        bool retriedTransport = false;
+        bool retriedStaleChain = false;
+        bool retriedImageLimit = false;
+
+        try
+        {
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+
+                bool useDeltaChain = _options.EnableChaining &&
+                                     !string.IsNullOrEmpty(_window.PreviousResponseId) &&
+                                     !_window.ChainInvalidated;
+
+                byte[] body = BuildRequestBody(request.Instructions ?? string.Empty, useDeltaChain, reasoningEffort);
+
+                using var httpRequest = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
+                httpRequest.Headers.Authorization = authorization;
+                httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+                httpRequest.Content = new ByteArrayContent(body);
+                httpRequest.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+
+                try
+                {
+                    using var response = await _client.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, token)
+                        .ConfigureAwait(false);
+
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        string errorBody = await ReadBoundedStringAsync(response.Content, 4096, token).ConfigureAwait(false);
+
+                        if (useDeltaChain && !retriedStaleChain &&
+                            response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound &&
+                            IsStalePreviousResponseError(errorBody))
+                        {
+                            retriedStaleChain = true;
+                            _window.InvalidateChain();
+                            continue;
+                        }
+
+                        if (!retriedImageLimit &&
+                            response.StatusCode == HttpStatusCode.BadRequest &&
+                            IsImageLimitError(errorBody) &&
+                            (_window.ImageCount > _options.ImageEmergencyTarget || !string.IsNullOrEmpty(_window.PreviousResponseId)))
+                        {
+                            retriedImageLimit = true;
+                            _window.EmergencyPrune(_options.ImageEmergencyTarget);
+                            continue;
+                        }
+
+                        throw ServiceError(response.StatusCode, _options.Model);
+                    }
+
+                    if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream",
+                        StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new AssistantException("Azure Responses did not return a text/event-stream payload.");
+                    }
+
+                    await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+                    var decoder = new TerraSseDecoder(onTextDelta);
+
+                    await foreach (var item in SseParser.Create(stream).EnumerateAsync(token).ConfigureAwait(false))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        receivedFirstSseEvent = true;
+
+                        if (item.Data == "[DONE]")
+                            break;
+
+                        if (decoder.Read(item.Data) is { } outcome)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (outcome.CompletedCleanly)
+                            {
+                                _window.CommitAssistantTurn(
+                                    outcome.FullText,
+                                    _options.EnableChaining ? outcome.ResponseId : null);
+                            }
+                            else
+                            {
+                                _window.RollbackIncompleteTurn();
+                            }
+                            return outcome;
+                        }
+                    }
+
+                    throw new AssistantException("Azure Responses stream ended before a terminal event was received.");
+                }
+                catch (HttpRequestException ex) when (!retriedTransport && !receivedFirstSseEvent &&
+                    !token.IsCancellationRequested &&
+                    ex.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.ResponseEnded)
+                {
+                    retriedTransport = true;
+                    continue;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            _window.RollbackIncompleteTurn();
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            _window.RollbackIncompleteTurn();
+            throw new AssistantException("Azure Responses request timed out.");
+        }
+        catch (AssistantException)
+        {
+            _window.RollbackIncompleteTurn();
+            throw;
+        }
+        catch (JsonException)
+        {
+            _window.RollbackIncompleteTurn();
+            throw new AssistantException("Failed to decode an event from Azure Responses.");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException)
+        {
+            _window.RollbackIncompleteTurn();
+            throw new AssistantException("Unable to complete Azure Responses request. Check network connectivity and retry.");
+        }
+    }
+
+    private byte[] BuildRequestBody(string instructions, bool useDeltaChain, string? reasoningEffort)
+    {
+        var payload = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["model"] = _options.Model,
+            ["instructions"] = instructions,
+            ["input"] = _window.BuildPayloadInput(deltaOnly: useDeltaChain),
+            ["stream"] = true,
+            ["store"] = _options.EnableChaining,
+            ["max_output_tokens"] = _options.MaxOutputTokens
+        };
+
+        if (useDeltaChain && !string.IsNullOrEmpty(_window.PreviousResponseId))
+            payload["previous_response_id"] = _window.PreviousResponseId;
+
+        if (reasoningEffort is not null)
+            payload["reasoning"] = new { effort = reasoningEffort };
+
+        return JsonSerializer.SerializeToUtf8Bytes(payload);
+    }
+
+    private static void ValidateAttachment(FrameAttachment attachment)
+    {
+        if (attachment is null || attachment.Width < 1 || attachment.Height < 1 ||
+            attachment.Jpeg is null || attachment.Jpeg.Length is 0 or > MaxImageBytes)
+        {
+            throw new AssistantException("Image attachment is empty or exceeds size bounds.");
+        }
+    }
+
+    private static string? NormalizeReasoningEffort(string? effort)
+    {
+        if (string.IsNullOrWhiteSpace(effort))
+            return null;
+
+        string normalized = effort.Trim().ToLowerInvariant();
+        return normalized switch
+        {
+            "none" or "low" or "medium" or "high" => normalized,
+            _ => throw new AssistantException($"Unsupported reasoning effort '{effort}'; expected none, low, medium, or high.")
+        };
+    }
+
+    private static bool IsStalePreviousResponseError(string body) =>
+        body.Contains("previous_response_id", StringComparison.OrdinalIgnoreCase) ||
+        body.Contains("previous response", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsImageLimitError(string body) =>
+        body.Contains("max_images", StringComparison.OrdinalIgnoreCase) ||
+        (body.Contains("image", StringComparison.OrdinalIgnoreCase) &&
+         (body.Contains("limit", StringComparison.OrdinalIgnoreCase) ||
+          body.Contains("maximum", StringComparison.OrdinalIgnoreCase) ||
+          body.Contains("too many", StringComparison.OrdinalIgnoreCase) ||
+          body.Contains("exceed", StringComparison.OrdinalIgnoreCase)));
+
+    private static async Task<string> ReadBoundedStringAsync(HttpContent content, int maxChars, CancellationToken ct)
+    {
+        try
+        {
+            await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: false);
+            var buffer = new char[maxChars];
+            int total = 0;
+            while (total < maxChars)
+            {
+                int read = await reader.ReadAsync(buffer.AsMemory(total, maxChars - total), ct).ConfigureAwait(false);
+                if (read == 0)
+                    break;
+                total += read;
+            }
+            return new string(buffer, 0, total);
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException)
+        {
+            return string.Empty;
+        }
+    }
+
+    private static AssistantException ServiceError(HttpStatusCode status, string model) => new(status switch
+    {
+        HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => AzureConnection.AccessDenied,
+        HttpStatusCode.NotFound => $"Model deployment '{model}' was not found on the configured Azure resource.",
+        HttpStatusCode.TooManyRequests => "Azure Responses quota or rate limit exceeded. Please try again later.",
+        HttpStatusCode.BadRequest => "Azure Responses rejected the request.",
+        _ => $"Azure Responses request failed (HTTP {(int)status})."
+    });
+
+    private sealed class TerraSseDecoder(Action<string> onTextDelta)
+    {
+        private readonly StringBuilder _text = new();
+        private string? _responseId;
+        private int _events;
+        private bool _textComplete;
+
+        public ModelTurnOutcome? Read(string data)
+        {
+            if (++_events > MaxSseEvents || data.Length > MaxSseEventChars)
+                throw new AssistantException("Azure Responses stream exceeded event or payload size limit.");
+
+            using var doc = JsonDocument.Parse(data);
+            var root = doc.RootElement;
+            string type = Field(root, "type") ?? throw InvalidEvent("Missing SSE event type.");
+
+            var response = root.TryGetProperty("response", out var respProp) ? respProp : default;
+            string? id = Field(response, "id") ?? Field(root, "response_id");
+            if (id is not null)
+            {
+                if (_responseId is null)
+                    _responseId = id;
+                else if (!string.Equals(_responseId, id, StringComparison.Ordinal))
+                    throw InvalidEvent("Inconsistent response ID across SSE events.");
+            }
+
+            switch (type)
+            {
+                case "response.output_text.delta":
+                    if (_textComplete)
+                        throw InvalidEvent("Received output_text.delta after output_text.done.");
+                    AppendDelta(Field(root, "delta") ?? throw InvalidEvent("Missing delta field."));
+                    return null;
+
+                case "response.output_text.done":
+                    AcceptFullText(Field(root, "text") ?? throw InvalidEvent("Missing text field in output_text.done."));
+                    return null;
+
+                case "response.completed":
+                {
+                    string? status = Field(response, "status");
+                    if (status is not null && !string.Equals(status, "completed", StringComparison.Ordinal))
+                        throw InvalidEvent($"response.completed carried unexpected status '{status}'.");
+
+                    if (response.ValueKind == JsonValueKind.Object &&
+                        response.TryGetProperty("output", out var output) &&
+                        output.ValueKind == JsonValueKind.Array)
+                    {
+                        var combined = new StringBuilder();
+                        bool sawOutputText = false;
+                        foreach (var item in output.EnumerateArray())
+                        {
+                            string? itemType = Field(item, "type");
+                            if (itemType == "reasoning")
+                                continue;
+                            if (itemType != "message" ||
+                                !item.TryGetProperty("content", out var parts) ||
+                                parts.ValueKind != JsonValueKind.Array)
+                            {
+                                throw InvalidEvent("Unexpected output item inside response.completed.");
+                            }
+
+                            foreach (var part in parts.EnumerateArray())
+                            {
+                                string? partType = Field(part, "type");
+                                if (partType == "refusal")
+                                    throw new AssistantException("Model refused the request.");
+                                if (partType != "output_text")
+                                    throw InvalidEvent($"Unexpected content part '{partType}' in response.completed.");
+                                combined.Append(Field(part, "text") ?? throw InvalidEvent("Missing output_text content."));
+                                sawOutputText = true;
+                            }
+                        }
+
+                        if (sawOutputText)
+                            AcceptFullText(combined.ToString());
+                    }
+
+                    string finalText = _text.ToString();
+                    if (string.IsNullOrWhiteSpace(finalText))
+                        throw InvalidEvent("response.completed contained empty output text.");
+
+                    return new ModelTurnOutcome(finalText, _responseId, "completed", CompletedCleanly: true);
+                }
+
+                case "response.failed":
+                    return new ModelTurnOutcome(_text.ToString(), _responseId, "failed", CompletedCleanly: false);
+
+                case "response.incomplete":
+                    return new ModelTurnOutcome(_text.ToString(), _responseId, "incomplete", CompletedCleanly: false);
+
+                case "response.cancelled":
+                    return new ModelTurnOutcome(_text.ToString(), _responseId, "cancelled", CompletedCleanly: false);
+
+                case "response.refusal.delta":
+                case "response.refusal.done":
+                    throw new AssistantException("Model refused the request.");
+
+                case "error":
+                    throw new AssistantException("Azure Responses stream returned an error event.");
+
+                default:
+                    return null;
+            }
+        }
+
+        private void AcceptFullText(string text)
+        {
+            if (_text.Length == 0)
+                AppendDelta(text);
+            else if (!_text.Equals(text.AsSpan()))
+                throw InvalidEvent("Final output text did not match streamed deltas.");
+            _textComplete = true;
+        }
+
+        private void AppendDelta(string delta)
+        {
+            if (_text.Length + delta.Length > MaxOutputChars)
+                throw new AssistantException("Azure Responses output exceeded maximum length.");
+            if (delta.Length == 0)
+                return;
+            _text.Append(delta);
+            onTextDelta(delta);
+        }
+
+        private static string? Field(JsonElement item, string name) =>
+            item.ValueKind == JsonValueKind.Object &&
+            item.TryGetProperty(name, out var field) &&
+            field.ValueKind == JsonValueKind.String
+                ? field.GetString()
+                : null;
+
+        private static AssistantException InvalidEvent(string reason) =>
+            new($"Invalid Azure Responses stream: {reason}");
+    }
+}

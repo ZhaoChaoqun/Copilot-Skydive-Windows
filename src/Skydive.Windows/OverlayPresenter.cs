@@ -1,0 +1,579 @@
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Threading;
+using Skydive.Core;
+
+namespace Skydive.Windows;
+
+/// <summary>
+/// Coordinates DesktopCanvasWindow and AgentCursorWindow on the WPF Dispatcher, translating
+/// screenshot-space overlay WireCommands (including ROI-zoomed frames) into physical desktop pixels.
+/// </summary>
+public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
+{
+    private readonly Dispatcher _dispatcher;
+    private volatile DesktopCanvasWindow? _canvas;
+    private volatile AgentCursorWindow? _cursor;
+    private bool _disposed;
+
+    public event Action<StyleAnswerAction>? AnswerStyleChanged;
+
+    public OverlayPresenter(Dispatcher? dispatcher = null)
+    {
+        _dispatcher = dispatcher ?? Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
+    }
+
+    public async Task<ToolExecutionResult> ApplyOverlayAsync(
+        WireCommand command,
+        CapturedFrame? activeFrame,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ct.ThrowIfCancellationRequested();
+
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return ToolExecutionResult.Failure("overlay_disposed", "Overlay presenter is no longer active.");
+
+        ScreenshotMap? map = ResolveScreenshotMap(activeFrame);
+
+        return await InvokeOnUiAsync(() => ApplyOverlayOnUi(command, map), ct).ConfigureAwait(false);
+    }
+
+    public async Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        await InvokeOnUiAsync(() =>
+        {
+            if (_disposed)
+                return;
+            var cursor = EnsureCursorOnUi();
+            cursor.MoveToPixel(pixel, clickPulse);
+        }, ct).ConfigureAwait(false);
+    }
+
+    public async Task HideAgentCursorAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        await InvokeOnUiAsync(() =>
+        {
+            _cursor?.HideCursor();
+        }, ct).ConfigureAwait(false);
+    }
+
+    public string DescribeVisibleOverlays() => _canvas?.DescribeVisibleOverlays() ?? string.Empty;
+
+    public void ClearAll()
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        void ExecuteClear()
+        {
+            _canvas?.ClearAll();
+            _cursor?.HideCursor();
+        }
+
+        if (_dispatcher.CheckAccess())
+            ExecuteClear();
+        else
+            _dispatcher.Invoke(ExecuteClear);
+    }
+
+    public async Task ClearAllAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        await InvokeOnUiAsync(() =>
+        {
+            _canvas?.ClearAll();
+            _cursor?.HideCursor();
+        }, ct).ConfigureAwait(false);
+    }
+
+    private ToolExecutionResult ApplyOverlayOnUi(WireCommand command, ScreenshotMap? map)
+    {
+        if (_disposed)
+            return ToolExecutionResult.Failure("overlay_disposed", "Overlay presenter is disposed.");
+
+        switch (command.Action)
+        {
+            case HighlightAction highlight:
+            {
+                var p1 = MapPoint(highlight.X1, highlight.Y1, map);
+                var p2 = MapPoint(highlight.X2, highlight.Y2, map);
+                var translated = highlight with { X1 = p1.X, Y1 = p1.Y, X2 = p2.X, Y2 = p2.Y };
+                string id = EnsureCanvasOnUi().AddHighlight(translated);
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    tool = "highlight",
+                    id,
+                    x1 = p1.X,
+                    y1 = p1.Y,
+                    x2 = p2.X,
+                    y2 = p2.Y
+                }));
+            }
+
+            case ClearHighlightsAction:
+            {
+                int removed = _canvas?.ClearHighlights() ?? 0;
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "clear_highlights", removed }));
+            }
+
+            case ShowCardAction card:
+            {
+                string id = EnsureCanvasOnUi().ShowCard(card);
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "show_card", id }));
+            }
+
+            case ClearCardsAction:
+            {
+                int removed = _canvas?.ClearCards() ?? 0;
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "clear_cards", removed }));
+            }
+
+            case LabelAction label:
+            {
+                var pos = MapPoint(label.X, label.Y, map);
+                var translated = label with { X = pos.X, Y = pos.Y };
+                string id = EnsureCanvasOnUi().AddLabel(translated);
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "label", id, x = pos.X, y = pos.Y }));
+            }
+
+            case ClearLabelsAction:
+            {
+                int removed = _canvas?.ClearLabels() ?? 0;
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "clear_labels", removed }));
+            }
+
+            case DrawShapeAction shape:
+            {
+                var mappedPoints = new List<(double X, double Y)>(shape.Points.Count);
+                foreach (var pt in shape.Points)
+                    mappedPoints.Add(MapPoint(pt.X, pt.Y, map));
+
+                double? mappedRadius = shape.Radius.HasValue ? MapScalarLength(shape.Radius.Value, map) : null;
+                var translated = shape with { Points = mappedPoints, Radius = mappedRadius };
+                string id = EnsureCanvasOnUi().DrawShape(translated);
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    tool = "draw_shape",
+                    id,
+                    kind = shape.Kind,
+                    group = shape.Group,
+                    points = mappedPoints.Count
+                }));
+            }
+
+            case EraserAction eraser:
+            {
+                var mappedPoints = new List<(double X, double Y)>(eraser.Points.Count);
+                foreach (var pt in eraser.Points)
+                    mappedPoints.Add(MapPoint(pt.X, pt.Y, map));
+
+                double mappedWidth = MapScalarLength(eraser.Width, map);
+                var translated = eraser with { Points = mappedPoints, Width = mappedWidth };
+                int erased = _canvas?.Erase(translated) ?? 0;
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "eraser", erased }));
+            }
+
+            case PlatterAction platter:
+            {
+                var p1 = MapPoint(platter.X1, platter.Y1, map);
+                var p2 = MapPoint(platter.X2, platter.Y2, map);
+                var translated = platter with { X1 = p1.X, Y1 = p1.Y, X2 = p2.X, Y2 = p2.Y };
+                string id = EnsureCanvasOnUi().AddPlatter(translated);
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "platter", id }));
+            }
+
+            case CanvasAction canvas:
+            {
+                double? mappedX = null;
+                double? mappedY = null;
+                if (canvas.X.HasValue && canvas.Y.HasValue)
+                {
+                    var origin = MapPoint(canvas.X.Value, canvas.Y.Value, map);
+                    mappedX = origin.X;
+                    mappedY = origin.Y;
+                }
+                else if (canvas.X.HasValue)
+                {
+                    mappedX = MapPoint(canvas.X.Value, 0, map).X;
+                }
+                else if (canvas.Y.HasValue)
+                {
+                    mappedY = MapPoint(0, canvas.Y.Value, map).Y;
+                }
+
+                double? mappedW = null;
+                double? mappedH = null;
+                if (canvas.Width.HasValue || canvas.Height.HasValue)
+                {
+                    var size = MapDelta(canvas.Width ?? 0, canvas.Height ?? 0, map);
+                    if (canvas.Width.HasValue) mappedW = size.Dx;
+                    if (canvas.Height.HasValue) mappedH = size.Dy;
+                }
+
+                var translated = canvas with { X = mappedX, Y = mappedY, Width = mappedW, Height = mappedH };
+                var result = EnsureCanvasOnUi().HandleCanvas(translated);
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    tool = "canvas",
+                    operation = result.Operation,
+                    id = result.CanvasId,
+                    canvases = result.Canvases.Select(c => new { id = c.Id, title = c.Title })
+                }));
+            }
+
+            case MoveShapesAction move:
+            {
+                var delta = MapDelta(move.Dx, move.Dy, map);
+                int moved = _canvas?.MoveShapes(delta.Dx, delta.Dy, move.Group) ?? 0;
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "move_shapes", moved }));
+            }
+
+            case ScaleShapesAction scale:
+            {
+                double? dx = null;
+                double? dy = null;
+                if (scale.Dx.HasValue || scale.Dy.HasValue)
+                {
+                    var delta = MapDelta(scale.Dx ?? 0, scale.Dy ?? 0, map);
+                    if (scale.Dx.HasValue) dx = delta.Dx;
+                    if (scale.Dy.HasValue) dy = delta.Dy;
+                }
+
+                int scaled = _canvas?.ScaleShapes(scale.Factor, dx, dy, scale.Group) ?? 0;
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "scale_shapes", scaled }));
+            }
+
+            case CopyShapesAction copy:
+            {
+                int copied = _canvas?.CopyShapes(copy.Group) ?? 0;
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "copy_shapes", copied }));
+            }
+
+            case PasteShapesAction paste:
+            {
+                double? px = null;
+                double? py = null;
+                if (paste.X.HasValue && paste.Y.HasValue)
+                {
+                    var pt = MapPoint(paste.X.Value, paste.Y.Value, map);
+                    px = pt.X;
+                    py = pt.Y;
+                }
+
+                int pasted = EnsureCanvasOnUi().PasteShapes(px, py);
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "paste_shapes", pasted }));
+            }
+
+            case UndoShapeAction:
+            {
+                bool undone = _canvas?.UndoShape() ?? false;
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "undo_shape", undone }));
+            }
+
+            case ClearOverlayAction clear:
+            {
+                int removed = _canvas?.ClearOverlay(clear.Scope) ?? 0;
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    tool = "clear_overlay",
+                    scope = clear.Scope,
+                    removed
+                }));
+            }
+
+            case StyleAnswerAction styleAnswer:
+            {
+                AnswerStyleChanged?.Invoke(styleAnswer);
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    tool = "style_answer",
+                    color = styleAnswer.Color,
+                    size = styleAnswer.Size,
+                    scale = styleAnswer.Scale,
+                    bold = styleAnswer.Bold,
+                    reset = styleAnswer.Reset
+                }));
+            }
+
+            case SayAction say when say.AtX.HasValue && say.AtY.HasValue:
+            {
+                var pos = MapPoint(say.AtX.Value, say.AtY.Value, map);
+                var label = new LabelAction(
+                    X: pos.X,
+                    Y: pos.Y,
+                    Text: say.Text,
+                    Color: say.Color,
+                    Size: say.Size,
+                    Emphasized: say.Bold,
+                    Background: say.Background);
+                string id = EnsureCanvasOnUi().AddLabel(label);
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    tool = "say",
+                    id,
+                    x = pos.X,
+                    y = pos.Y
+                }));
+            }
+
+            default:
+                return ToolExecutionResult.Failure(
+                    "unsupported_overlay",
+                    $"Unsupported overlay command: {command.ToolName}");
+        }
+    }
+
+    private DesktopCanvasWindow EnsureCanvasOnUi()
+    {
+        var canvas = _canvas;
+        if (canvas == null)
+        {
+            canvas = new DesktopCanvasWindow();
+            _canvas = canvas;
+        }
+        return canvas;
+    }
+
+    private AgentCursorWindow EnsureCursorOnUi()
+    {
+        var cursor = _cursor;
+        if (cursor == null)
+        {
+            cursor = new AgentCursorWindow();
+            _cursor = cursor;
+        }
+        return cursor;
+    }
+
+    /// <summary>
+    /// Resolves the active frame's ScreenshotMap, respecting ROI zoom whether DesktopBounds was
+    /// pre-cropped to the zoomed region or still carries full-monitor bounds.
+    /// </summary>
+    private static ScreenshotMap? ResolveScreenshotMap(CapturedFrame? activeFrame)
+    {
+        if (activeFrame == null || activeFrame.ImageWidth <= 0 || activeFrame.ImageHeight <= 0 || !activeFrame.DesktopBounds.IsValid)
+            return null;
+
+        if (activeFrame.IsZoomed &&
+            activeFrame.ZoomRegionInFullImage is { IsValid: true } roi &&
+            activeFrame.FullImageWidth > 0 &&
+            activeFrame.FullImageHeight > 0 &&
+            (roi.Left > 0 || roi.Top > 0 || roi.Width < activeFrame.FullImageWidth || roi.Height < activeFrame.FullImageHeight) &&
+            activeFrame.MonitorHandle != nint.Zero &&
+            TryGetMonitorBounds(activeFrame.MonitorHandle, out var monitorRect) &&
+            activeFrame.DesktopBounds == monitorRect)
+        {
+            var fullMap = new ScreenshotMap(
+                activeFrame.FullImageWidth,
+                activeFrame.FullImageHeight,
+                monitorRect.Left,
+                monitorRect.Top,
+                monitorRect.Width,
+                monitorRect.Height);
+
+            if (fullMap.TryMapRegion(roi, out var zoomedDesktop))
+            {
+                return new ScreenshotMap(
+                    activeFrame.ImageWidth,
+                    activeFrame.ImageHeight,
+                    zoomedDesktop.Left,
+                    zoomedDesktop.Top,
+                    zoomedDesktop.Width,
+                    zoomedDesktop.Height);
+            }
+        }
+
+        return activeFrame.ToScreenshotMap();
+    }
+
+    private static (double X, double Y) MapPoint(double x, double y, ScreenshotMap? map)
+    {
+        if (!double.IsFinite(x) || !double.IsFinite(y))
+            return (0, 0);
+
+        if (map is { ImageWidth: > 0, ImageHeight: > 0, DesktopWidth: > 0, DesktopHeight: > 0 } m)
+        {
+            double ix = x;
+            double iy = y;
+            if (m.ImageWidth > 1 && m.ImageHeight > 1 &&
+                ix >= 0 && ix <= 1 && iy >= 0 && iy <= 1 &&
+                (ix is > 0 and < 1 || iy is > 0 and < 1))
+            {
+                ix *= m.ImageWidth;
+                iy *= m.ImageHeight;
+            }
+
+            if (m.TryMap(ix, iy, out var exactPixel))
+                return (exactPixel.X, exactPixel.Y);
+
+            double physX = m.DesktopLeft + ix * m.DesktopWidth / m.ImageWidth;
+            double physY = m.DesktopTop + iy * m.DesktopHeight / m.ImageHeight;
+            return (Math.Round(physX), Math.Round(physY));
+        }
+
+        if (x >= 0 && x <= 1 && y >= 0 && y <= 1 && (x is > 0 and < 1 || y is > 0 and < 1))
+        {
+            int screenW = GetSystemMetrics(SM_CXSCREEN);
+            int screenH = GetSystemMetrics(SM_CYSCREEN);
+            if (screenW <= 0) screenW = 1920;
+            if (screenH <= 0) screenH = 1080;
+            return (Math.Round(x * screenW), Math.Round(y * screenH));
+        }
+
+        return (x, y);
+    }
+
+    private static (double Dx, double Dy) MapDelta(double dx, double dy, ScreenshotMap? map)
+    {
+        if (!double.IsFinite(dx)) dx = 0;
+        if (!double.IsFinite(dy)) dy = 0;
+
+        if (map is { ImageWidth: > 0, ImageHeight: > 0, DesktopWidth: > 0, DesktopHeight: > 0 } m)
+        {
+            double scaleX = (double)m.DesktopWidth / m.ImageWidth;
+            double scaleY = (double)m.DesktopHeight / m.ImageHeight;
+            return (dx * scaleX, dy * scaleY);
+        }
+
+        return (dx, dy);
+    }
+
+    private static double MapScalarLength(double length, ScreenshotMap? map)
+    {
+        if (!double.IsFinite(length) || length <= 0)
+            return length;
+
+        if (map is { ImageWidth: > 0, ImageHeight: > 0, DesktopWidth: > 0, DesktopHeight: > 0 } m)
+        {
+            double scaleX = (double)m.DesktopWidth / m.ImageWidth;
+            double scaleY = (double)m.DesktopHeight / m.ImageHeight;
+            return length * ((scaleX + scaleY) * 0.5);
+        }
+
+        return length;
+    }
+
+    private static bool TryGetMonitorBounds(nint monitorHandle, out PixelRect bounds)
+    {
+        bounds = default;
+        var emptyRect = new NativeRect { Left = 0, Top = 0, Right = 0, Bottom = 0 };
+        var info = new MONITORINFO
+        {
+            cbSize = (uint)Marshal.SizeOf<MONITORINFO>(),
+            rcMonitor = emptyRect,
+            rcWork = emptyRect,
+            dwFlags = 0
+        };
+
+        if (!GetMonitorInfoW(monitorHandle, ref info))
+            return false;
+
+        return PixelRect.TryEnclose(
+            info.rcMonitor.Left,
+            info.rcMonitor.Top,
+            info.rcMonitor.Right,
+            info.rcMonitor.Bottom,
+            out bounds);
+    }
+
+    private async Task<T> InvokeOnUiAsync<T>(Func<T> func, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_dispatcher.CheckAccess())
+            return func();
+        return await _dispatcher.InvokeAsync(func, DispatcherPriority.Normal, ct).Task.ConfigureAwait(false);
+    }
+
+    private async Task InvokeOnUiAsync(Action action, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_dispatcher.CheckAccess())
+        {
+            action();
+            return;
+        }
+        await _dispatcher.InvokeAsync(action, DispatcherPriority.Normal, ct).Task.ConfigureAwait(false);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+
+        void CloseWindows()
+        {
+            var canvas = _canvas;
+            _canvas = null;
+            if (canvas != null)
+            {
+                try { canvas.Close(); } catch { }
+            }
+
+            var cursor = _cursor;
+            _cursor = null;
+            if (cursor != null)
+            {
+                try { cursor.Close(); } catch { }
+            }
+        }
+
+        if (_dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        if (_dispatcher.CheckAccess())
+        {
+            CloseWindows();
+        }
+        else
+        {
+            try { _dispatcher.Invoke(CloseWindows); } catch { }
+        }
+    }
+
+    private const int SM_CXSCREEN = 0;
+    private const int SM_CYSCREEN = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public uint cbSize;
+        public NativeRect rcMonitor;
+        public NativeRect rcWork;
+        public uint dwFlags;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern bool GetMonitorInfoW(nint hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+}

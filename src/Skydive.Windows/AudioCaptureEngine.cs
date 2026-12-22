@@ -1,0 +1,313 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading.Channels;
+using NAudio.CoreAudioApi;
+using NAudio.Wave;
+using Skydive.Core;
+
+namespace Skydive.Windows;
+
+public sealed class AudioCaptureEngine
+{
+    public const int TargetSampleRate = VoiceLive.SampleRate;
+    public const int ChunkMs = 40;
+    public const int ChunkBytes = TargetSampleRate * 2 * ChunkMs / 1000; // 1,920 bytes @ 24kHz mono PCM16
+
+    private const uint AudclntEDeviceInvalidated = 0x88890004;
+    private const int MaxHotPlugRetries = 1;
+    private const int HotPlugRetryDelayMs = 250;
+    private const int StableSessionChunkThreshold = 75; // ~3 seconds of healthy 40ms chunks resets retry budget
+
+    private static readonly Guid KsDataFormatSubtypeIeeeFloat = new("00000003-0000-0010-8000-00aa00389b71");
+    private static readonly Guid KsDataFormatSubtypePcm = new("00000001-0000-0010-8000-00aa00389b71");
+
+    public string? ActiveDeviceName { get; private set; }
+    public string? NativeFormatSummary { get; private set; }
+
+    /// <summary>Raised once per 40ms chunk with normalized (Rms, Peak) in [0.0, 1.0] for HUD orb reactivity.</summary>
+    public event Action<double, double>? LevelChanged;
+
+    /// <summary>Raised on non-fatal audio diagnostics such as hot-plug recovery or silent downmix anomalies.</summary>
+    public event Action<string>? DiagnosticMessage;
+
+    public static void RequireInputDevice()
+    {
+        try
+        {
+            using var devices = new MMDeviceEnumerator();
+            using var input = devices.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console);
+        }
+        catch (Exception error) when (error is COMException or UnauthorizedAccessException)
+        {
+            throw DeviceError(error.HResult);
+        }
+    }
+
+    public static AssistantException DeviceError(int code) => new((unchecked((uint)code) switch
+    {
+        0x80070490 => "Windows 找不到默认麦克风。请在“设置 → 系统 → 声音 → 输入”选择设备，或接入 USB 麦克风。",
+        0x80070005 => "Windows 拒绝访问麦克风。请在“隐私和安全性 → 麦克风”中允许桌面应用访问。",
+        0x88890004 => "麦克风已断开或默认设备发生变化。请重新选择输入设备。",
+        0x88890008 => "麦克风不支持所需的音频格式，请尝试其他输入设备。",
+        0x8889000A => "麦克风正被其他应用独占，请关闭占用它的应用后重试。",
+        0x88890010 => "Windows 音频服务未运行，请检查系统声音设置。",
+        _ => "麦克风初始化或录音失败，请检查输入设备和音频驱动。"
+    }) + $" (0x{code:X8})");
+
+    /// <summary>
+    /// Continuously captures audio from the default Windows capture endpoint in shared mode using
+    /// the device's native WaveFormat, safely downmixes and resamples to 24kHz mono PCM16, and yields
+    /// exact 40ms (1,920-byte) chunks for PersistentVoiceClient.
+    /// </summary>
+    public async IAsyncEnumerable<byte[]> Capture40msChunksAsync(
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        int hotPlugRetries = 0;
+
+        while (!ct.IsCancellationRequested)
+        {
+            MMDevice device;
+            WasapiCapture capture;
+
+            try
+            {
+                (device, capture) = OpenDefaultSharedCapture();
+            }
+            catch (COMException ex) when (unchecked((uint)ex.HResult) == AudclntEDeviceInvalidated &&
+                                          hotPlugRetries < MaxHotPlugRetries && !ct.IsCancellationRequested)
+            {
+                hotPlugRetries++;
+                DiagnosticMessage?.Invoke("麦克风设备发生变化，正在重新连接到默认输入设备。");
+                await Task.Delay(HotPlugRetryDelayMs, ct).ConfigureAwait(false);
+                continue;
+            }
+            catch (Exception ex) when (ex is COMException or UnauthorizedAccessException)
+            {
+                throw DeviceError(ex.HResult);
+            }
+
+            WaveFormat nativeFormat = capture.WaveFormat;
+            int sourceSampleRate = nativeFormat.SampleRate;
+            int sourceChannels = nativeFormat.Channels;
+            int sourceBitsPerSample = nativeFormat.BitsPerSample;
+            bool sourceIsFloat = IsIeeeFloatFormat(nativeFormat);
+
+            NativeFormatSummary =
+                $"{sourceSampleRate}Hz {sourceChannels}ch {sourceBitsPerSample}-bit {(sourceIsFloat ? "float" : "PCM")}";
+
+            var channel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(64)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.DropOldest
+            });
+
+            var accumulator = new byte[ChunkBytes];
+            int filled = 0;
+            int closing = 0;
+            int anomalyReported = 0;
+            SessionFailure? failure = null;
+
+            void RecordFailure(int? hresult, AssistantException exception)
+            {
+                Interlocked.CompareExchange(ref failure, new SessionFailure(hresult, exception), null);
+                channel.Writer.TryComplete();
+            }
+
+            capture.DataAvailable += (_, data) =>
+            {
+                if (ct.IsCancellationRequested || Volatile.Read(ref closing) != 0 || data.BytesRecorded <= 0)
+                    return;
+
+                try
+                {
+                    PcmResampleResult converted = PcmResampler.ConvertTo24kMonoPcm16(
+                        data.Buffer.AsSpan(0, data.BytesRecorded),
+                        sourceSampleRate,
+                        sourceChannels,
+                        sourceBitsPerSample,
+                        sourceIsFloat);
+
+                    if (converted.SilentDownmixAnomaly && Interlocked.Exchange(ref anomalyReported, 1) == 0)
+                        DiagnosticMessage?.Invoke("检测到多声道混音输出异常静音，请检查麦克风通道配置。");
+
+                    byte[] pcm = converted.Pcm16;
+                    for (int offset = 0; offset < pcm.Length;)
+                    {
+                        int take = Math.Min(ChunkBytes - filled, pcm.Length - offset);
+                        Buffer.BlockCopy(pcm, offset, accumulator, filled, take);
+                        filled += take;
+                        offset += take;
+
+                        if (filled == ChunkBytes)
+                        {
+                            var chunk = new byte[ChunkBytes];
+                            Buffer.BlockCopy(accumulator, 0, chunk, 0, ChunkBytes);
+                            filled = 0;
+                            channel.Writer.TryWrite(chunk);
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is NotSupportedException or ArgumentException)
+                {
+                    RecordFailure(null, new AssistantException($"不支持的麦克风音频格式：{NativeFormatSummary}。"));
+                    try { capture.StopRecording(); } catch { /* ignore */ }
+                }
+            };
+
+            capture.RecordingStopped += (_, args) =>
+            {
+                if (ct.IsCancellationRequested || Volatile.Read(ref closing) != 0)
+                {
+                    channel.Writer.TryComplete();
+                    return;
+                }
+
+                if (args.Exception != null)
+                {
+                    int hr = args.Exception.HResult;
+                    RecordFailure(hr, DeviceError(hr));
+                }
+                else
+                {
+                    RecordFailure(null, new AssistantException("麦克风连接中断，已停止语音。"));
+                }
+            };
+
+            bool startFailedHotPlug = false;
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                capture.StartRecording();
+            }
+            catch (COMException ex) when (unchecked((uint)ex.HResult) == AudclntEDeviceInvalidated &&
+                                          hotPlugRetries < MaxHotPlugRetries && !ct.IsCancellationRequested)
+            {
+                startFailedHotPlug = true;
+            }
+            catch (Exception ex) when (ex is COMException or UnauthorizedAccessException)
+            {
+                SafeDisposeCapture(capture, device);
+                throw DeviceError(ex.HResult);
+            }
+            catch
+            {
+                SafeDisposeCapture(capture, device);
+                throw;
+            }
+
+            if (startFailedHotPlug)
+            {
+                SafeDisposeCapture(capture, device);
+                hotPlugRetries++;
+                DiagnosticMessage?.Invoke("麦克风设备发生变化，正在重新连接到默认输入设备。");
+                await Task.Delay(HotPlugRetryDelayMs, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            int chunksInSession = 0;
+            CancellationTokenRegistration cancelReg = ct.Register(() =>
+            {
+                Interlocked.Exchange(ref closing, 1);
+                try { capture.StopRecording(); } catch { /* ignore */ }
+                channel.Writer.TryComplete();
+            });
+
+            try
+            {
+                while (await channel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+                {
+                    while (channel.Reader.TryRead(out byte[]? chunk))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        chunksInSession++;
+                        if (chunksInSession >= StableSessionChunkThreshold)
+                            hotPlugRetries = 0;
+
+                        (double rms, double peak) = PcmResampler.ComputeRmsAndPeak(chunk);
+                        LevelChanged?.Invoke(rms, peak);
+                        yield return chunk;
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref closing, 1);
+                cancelReg.Dispose();
+                SafeDisposeCapture(capture, device);
+                channel.Writer.TryComplete();
+                LevelChanged?.Invoke(0, 0);
+            }
+
+            if (ct.IsCancellationRequested)
+                yield break;
+
+            SessionFailure? exitFailure = Volatile.Read(ref failure);
+            bool isDeviceInvalidated = exitFailure?.HResult is int code &&
+                                       unchecked((uint)code) == AudclntEDeviceInvalidated;
+
+            if (isDeviceInvalidated && hotPlugRetries < MaxHotPlugRetries)
+            {
+                hotPlugRetries++;
+                DiagnosticMessage?.Invoke("麦克风设备已断开或切换，正在重试默认输入设备。");
+                await Task.Delay(HotPlugRetryDelayMs, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            throw exitFailure?.Exception ?? new AssistantException("麦克风连接中断，已停止语音。");
+        }
+    }
+
+    private (MMDevice Device, WasapiCapture Capture) OpenDefaultSharedCapture()
+    {
+        using var enumerator = new MMDeviceEnumerator();
+        MMDevice device = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console);
+        try
+        {
+            try { ActiveDeviceName = device.FriendlyName; }
+            catch { ActiveDeviceName = null; }
+
+            // Shared mode at the device's native WaveFormat avoids 0x88890008 on 48kHz / multi-channel mics.
+            var capture = new WasapiCapture(device, useEventSync: true, audioBufferMillisecondsLength: ChunkMs)
+            {
+                ShareMode = AudioClientShareMode.Shared
+            };
+            return (device, capture);
+        }
+        catch
+        {
+            device.Dispose();
+            throw;
+        }
+    }
+
+    private static bool IsIeeeFloatFormat(WaveFormat format)
+    {
+        if (format.Encoding == WaveFormatEncoding.IeeeFloat)
+            return true;
+        if (format.Encoding == WaveFormatEncoding.Pcm)
+            return false;
+
+        if (format is WaveFormatExtensible extensible)
+        {
+            if (extensible.SubFormat == KsDataFormatSubtypeIeeeFloat)
+                return true;
+            if (extensible.SubFormat == KsDataFormatSubtypePcm)
+                return false;
+        }
+
+        // WASAPI shared-mode extensible mix format is 32-bit IEEE float by Windows convention.
+        return format.Encoding == WaveFormatEncoding.Extensible && format.BitsPerSample == 32;
+    }
+
+    private static void SafeDisposeCapture(WasapiCapture capture, MMDevice device)
+    {
+        try { capture.StopRecording(); } catch { /* ignore */ }
+        try { capture.Dispose(); } catch { /* ignore */ }
+        try { device.Dispose(); } catch { /* ignore */ }
+    }
+
+    private sealed record SessionFailure(int? HResult, AssistantException Exception);
+}

@@ -1,0 +1,438 @@
+using System.ComponentModel;
+using System.Text.Json;
+using Skydive.Core;
+
+namespace Skydive.Windows;
+
+public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
+{
+    private readonly bool _ownsServices;
+    private int _disposed;
+
+    public ExternalAppTracker AppTracker { get; }
+    public ActionGate ActionGate { get; }
+    public ScreenCaptureService CaptureService { get; }
+    public DesktopActions Actions { get; }
+
+    public DesktopEnvironmentAdapter()
+    {
+        AppTracker = new ExternalAppTracker();
+        ActionGate = new ActionGate();
+        CaptureService = new ScreenCaptureService(ActionGate, AppTracker);
+        Actions = new DesktopActions(ActionGate, AppTracker);
+        _ownsServices = true;
+    }
+
+    public DesktopEnvironmentAdapter(
+        ScreenCaptureService captureService,
+        DesktopActions actions,
+        ActionGate actionGate,
+        ExternalAppTracker appTracker,
+        bool ownsServices = false)
+    {
+        CaptureService = captureService ?? throw new ArgumentNullException(nameof(captureService));
+        Actions = actions ?? throw new ArgumentNullException(nameof(actions));
+        ActionGate = actionGate ?? throw new ArgumentNullException(nameof(actionGate));
+        AppTracker = appTracker ?? throw new ArgumentNullException(nameof(appTracker));
+        _ownsServices = ownsServices;
+    }
+
+    public string ActiveAppName => AppTracker.GetCurrentForegroundInfo().App;
+
+    public string ActiveWindowTitle => AppTracker.GetCurrentForegroundInfo().Title;
+
+    public IReadOnlyList<string> HeldInputs => Actions.HeldInputs;
+
+    public uint GetLastInputTick() => Actions.GetLastInputTick();
+
+    public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) =>
+        AppTracker.RestoreExternalFocusAsync(ct);
+
+    public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct) =>
+        CaptureService.CaptureScreenAsync(highDetail, roiOnFullImage, ct);
+
+    public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(
+        CapturedFrame baseline,
+        int maxWaitMs,
+        CancellationToken ct) =>
+        CaptureService.WaitForSettleAsync(baseline, maxWaitMs, ct);
+
+    public Task<int> ReleaseAllHeldInputsAsync() => Actions.ReleaseAllHeldInputsAsync();
+
+    public Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(Actions.ListWindows());
+    }
+
+    public async Task<ToolExecutionResult> ExecuteDesktopActionAsync(
+        WireCommand command,
+        CapturedFrame activeFrame,
+        DesktopPixel? anchoredPixel,
+        (double X, double Y)? anchoredImagePoint,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(activeFrame);
+        ct.ThrowIfCancellationRequested();
+
+        try
+        {
+            switch (command.Action)
+            {
+                case MoveAction move:
+                {
+                    if (!TryMapImagePointToDesktop(
+                            activeFrame,
+                            move.X,
+                            move.Y,
+                            move.RelativeX,
+                            move.RelativeY,
+                            move.Normalized,
+                            anchoredImagePoint,
+                            out var pixel,
+                            out var imgPoint,
+                            out var errCode,
+                            out var errMsg))
+                    {
+                        return ToolExecutionResult.Failure(errCode, errMsg);
+                    }
+
+                    var res = await Actions.MoveMouseAsync(pixel, move.Speed, ct).ConfigureAwait(false);
+                    return res.Ok
+                        ? res with { LandedPixel = pixel, LandedImagePoint = imgPoint }
+                        : res;
+                }
+
+                case ClickAction click:
+                {
+                    DesktopPixel targetPixel;
+                    (double X, double Y)? targetImgPoint = anchoredImagePoint;
+
+                    if (anchoredPixel is { } existingPixel)
+                    {
+                        targetPixel = existingPixel;
+                    }
+                    else if (anchoredImagePoint is { } anchorImg)
+                    {
+                        if (!TryMapImagePointToDesktop(
+                                activeFrame,
+                                anchorImg.X,
+                                anchorImg.Y,
+                                relativeX: false,
+                                relativeY: false,
+                                normalized: false,
+                                anchoredImagePoint: null,
+                                out targetPixel,
+                                out var resolvedImg,
+                                out var errCode,
+                                out var errMsg))
+                        {
+                            return ToolExecutionResult.Failure(errCode, errMsg);
+                        }
+                        targetImgPoint = resolvedImg;
+                    }
+                    else
+                    {
+                        return ToolExecutionResult.Failure(
+                            "click.missing_anchor",
+                            "Must move to a coordinate on the active frame before clicking.");
+                    }
+
+                    var res = await Actions.ClickAsync(targetPixel, click.Button, ct).ConfigureAwait(false);
+                    return res.Ok
+                        ? res with { LandedPixel = targetPixel, LandedImagePoint = targetImgPoint }
+                        : res;
+                }
+
+                case HoldAction hold:
+                {
+                    DesktopPixel? targetPixel = null;
+                    (double X, double Y)? targetImgPoint = anchoredImagePoint;
+
+                    if (hold.X.HasValue && hold.Y.HasValue)
+                    {
+                        bool inferredNormalized =
+                            !hold.RelativeX && !hold.RelativeY &&
+                            IsImplicitNormalized(hold.X.Value, hold.Y.Value);
+
+                        if (!TryMapImagePointToDesktop(
+                                activeFrame,
+                                hold.X.Value,
+                                hold.Y.Value,
+                                hold.RelativeX,
+                                hold.RelativeY,
+                                inferredNormalized,
+                                anchoredImagePoint,
+                                out var resolvedPixel,
+                                out var resolvedImg,
+                                out var errCode,
+                                out var errMsg))
+                        {
+                            return ToolExecutionResult.Failure(errCode, errMsg);
+                        }
+
+                        targetPixel = resolvedPixel;
+                        targetImgPoint = resolvedImg;
+                    }
+                    else if (IsMouseHoldTarget(hold.Target))
+                    {
+                        targetPixel = anchoredPixel;
+                    }
+
+                    var res = await Actions.HoldAsync(hold.Target, targetPixel, ct).ConfigureAwait(false);
+                    if (!res.Ok)
+                        return res;
+
+                    return targetPixel.HasValue || IsMouseHoldTarget(hold.Target)
+                        ? res with { LandedPixel = res.LandedPixel ?? targetPixel, LandedImagePoint = targetImgPoint }
+                        : res;
+                }
+
+                case ReleaseAction:
+                    return await Actions.ReleaseAsync(ct).ConfigureAwait(false);
+
+                case TextAction text:
+                    return await Actions.TypeTextAsync(text.Literal, ct).ConfigureAwait(false);
+
+                case PressKeysAction press:
+                    return await Actions.PressKeyAsync(press.Key, press.Repeat, ct).ConfigureAwait(false);
+
+                case HotkeyAction hotkey:
+                    return await Actions.HotkeyAsync(hotkey.Chord, ct).ConfigureAwait(false);
+
+                case ScrollAction scroll:
+                {
+                    DesktopPixel? atPixel = anchoredPixel;
+                    (double X, double Y)? atImgPoint = anchoredImagePoint;
+
+                    if (scroll.AtX.HasValue && scroll.AtY.HasValue)
+                    {
+                        bool inferredNormalized = IsImplicitNormalized(scroll.AtX.Value, scroll.AtY.Value);
+                        if (!TryMapImagePointToDesktop(
+                                activeFrame,
+                                scroll.AtX.Value,
+                                scroll.AtY.Value,
+                                relativeX: false,
+                                relativeY: false,
+                                normalized: inferredNormalized,
+                                anchoredImagePoint,
+                                out var resolvedPixel,
+                                out var resolvedImg,
+                                out var errCode,
+                                out var errMsg))
+                        {
+                            return ToolExecutionResult.Failure(errCode, errMsg);
+                        }
+
+                        atPixel = resolvedPixel;
+                        atImgPoint = resolvedImg;
+                    }
+
+                    var res = await Actions.ScrollAsync(scroll.Dy, scroll.Dx, atPixel, ct).ConfigureAwait(false);
+                    return res.Ok && (scroll.AtX.HasValue || atPixel.HasValue)
+                        ? res with { LandedPixel = res.LandedPixel ?? atPixel, LandedImagePoint = atImgPoint }
+                        : res;
+                }
+
+                case OpenAppAction openApp:
+                    return await Actions.OpenAppAsync(openApp.AppName, ct).ConfigureAwait(false);
+
+                case OpenUrlAction openUrl:
+                    return await Actions.OpenUrlAsync(openUrl.Url, ct).ConfigureAwait(false);
+
+                case ListWindowsAction:
+                {
+                    var windows = Actions.ListWindows();
+                    var summary = windows.Select((w, i) => new
+                    {
+                        index = i,
+                        app = w.App,
+                        title = w.Title,
+                        minimized = w.IsMinimized,
+                        foreground = w.IsForeground,
+                        bounds = new { left = w.Bounds.Left, top = w.Bounds.Top, width = w.Bounds.Width, height = w.Bounds.Height }
+                    });
+                    return ToolExecutionResult.Success(
+                        JsonSerializer.Serialize(new { ok = true, count = windows.Count, windows = summary }),
+                        visualChange: false,
+                        mutatesDesktop: false);
+                }
+
+                case FocusWindowAction focus:
+                    return await Actions.FocusWindowAsync(focus.AppName, focus.TitleFilter, focus.Index, ct)
+                        .ConfigureAwait(false);
+
+                case ReadClipboardAction:
+                    return await Actions.ReadClipboardAsync(ct).ConfigureAwait(false);
+
+                case WriteClipboardAction writeClip:
+                    return await Actions.WriteClipboardAsync(writeClip.Text, ct).ConfigureAwait(false);
+
+                default:
+                    return ToolExecutionResult.Failure(
+                        "action.unsupported",
+                        $"DesktopEnvironmentAdapter does not handle command '{command.ToolName}'.");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            return ToolExecutionResult.Failure("desktop.action_failed", ex.Message);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        try
+        {
+            _ = Actions.ReleaseAllHeldInputsAsync().GetAwaiter().GetResult();
+        }
+        catch
+        {
+            // Best-effort cleanup of held inputs on shutdown.
+        }
+
+        if (_ownsServices)
+        {
+            CaptureService.Dispose();
+            AppTracker.Dispose();
+        }
+    }
+
+    internal static bool TryMapImagePointToDesktop(
+        CapturedFrame frame,
+        double x,
+        double y,
+        bool relativeX,
+        bool relativeY,
+        bool normalized,
+        (double X, double Y)? anchoredImagePoint,
+        out DesktopPixel desktopPixel,
+        out (double X, double Y) resolvedImagePoint,
+        out string errorCode,
+        out string errorMessage)
+    {
+        desktopPixel = default;
+        resolvedImagePoint = default;
+        errorCode = string.Empty;
+        errorMessage = string.Empty;
+
+        if (!double.IsFinite(x) || !double.IsFinite(y))
+        {
+            errorCode = "coordinate.invalid";
+            errorMessage = "Coordinates must be finite numbers.";
+            return false;
+        }
+
+        if (frame.ImageWidth <= 0 || frame.ImageHeight <= 0 || !frame.DesktopBounds.IsValid)
+        {
+            errorCode = "frame.invalid";
+            errorMessage = "Active frame has invalid dimensions or desktop bounds.";
+            return false;
+        }
+
+        double imgX;
+        double imgY;
+
+        if (relativeX || relativeY)
+        {
+            if (anchoredImagePoint is not { } anchor)
+            {
+                errorCode = "coordinate.missing_anchor";
+                errorMessage = "Relative coordinates require a previous move anchor on the active frame.";
+                return false;
+            }
+
+            imgX = relativeX ? anchor.X + x : (normalized ? x * frame.ImageWidth : x);
+            imgY = relativeY ? anchor.Y + y : (normalized ? y * frame.ImageHeight : y);
+        }
+        else if (normalized)
+        {
+            if (x < 0 || x > 1 || y < 0 || y > 1)
+            {
+                errorCode = "coordinate.out_of_bounds";
+                errorMessage = $"Normalized coordinate ({x}, {y}) must be within [0, 1].";
+                return false;
+            }
+
+            imgX = x * frame.ImageWidth;
+            imgY = y * frame.ImageHeight;
+        }
+        else
+        {
+            imgX = x;
+            imgY = y;
+        }
+
+        if (!double.IsFinite(imgX) || !double.IsFinite(imgY) ||
+            imgX < 0 || imgX > frame.ImageWidth ||
+            imgY < 0 || imgY > frame.ImageHeight)
+        {
+            errorCode = "coordinate.out_of_bounds";
+            errorMessage = $"Image coordinate ({imgX:F1}, {imgY:F1}) is outside frame bounds ({frame.ImageWidth}x{frame.ImageHeight}).";
+            return false;
+        }
+
+        double clampedX = imgX >= frame.ImageWidth ? Math.BitDecrement(frame.ImageWidth) : imgX;
+        double clampedY = imgY >= frame.ImageHeight ? Math.BitDecrement(frame.ImageHeight) : imgY;
+
+        if (frame.IsZoomed && frame.ZoomRegionInFullImage is { } roi && roi.IsValid)
+        {
+            int fullW = frame.EffectiveFullWidth;
+            int fullH = frame.EffectiveFullHeight;
+            double fullX = roi.Left + (clampedX / frame.ImageWidth) * roi.Width;
+            double fullY = roi.Top + (clampedY / frame.ImageHeight) * roi.Height;
+
+            if (fullX >= fullW && fullX <= fullW + 1e-6)
+                fullX = Math.BitDecrement(fullW);
+            if (fullY >= fullH && fullY <= fullH + 1e-6)
+                fullY = Math.BitDecrement(fullH);
+
+            var fullMap = new ScreenshotMap(
+                fullW,
+                fullH,
+                frame.DesktopBounds.Left,
+                frame.DesktopBounds.Top,
+                frame.DesktopBounds.Width,
+                frame.DesktopBounds.Height);
+
+            if (!fullMap.TryMap(fullX, fullY, out desktopPixel))
+            {
+                errorCode = "coordinate.mapping_failed";
+                errorMessage = $"Could not map zoomed coordinate ({clampedX:F1}, {clampedY:F1}) onto desktop.";
+                return false;
+            }
+        }
+        else
+        {
+            var map = frame.ToScreenshotMap();
+            if (!map.TryMap(clampedX, clampedY, out desktopPixel))
+            {
+                errorCode = "coordinate.mapping_failed";
+                errorMessage = $"Could not map image coordinate ({clampedX:F1}, {clampedY:F1}) onto desktop.";
+                return false;
+            }
+        }
+
+        resolvedImagePoint = (clampedX, clampedY);
+        return true;
+    }
+
+    private static bool IsImplicitNormalized(double x, double y) =>
+        x is >= 0 and <= 1 && y is >= 0 and <= 1 && ((x > 0 && x < 1) || (y > 0 && y < 1));
+
+    private static bool IsMouseHoldTarget(string? target)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+            return false;
+
+        return target.Trim().ToLowerInvariant() is "left" or "right" or "middle" or "primary" or "secondary" or "lmb" or "rmb" or "mmb";
+    }
+}

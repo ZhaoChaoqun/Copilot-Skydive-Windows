@@ -18,9 +18,9 @@ internal static class Program
             ScrollChecks.RunAsync().GetAwaiter().GetResult();
             return 0;
         }
-        if (args is not ["--interactive"] and not ["--interactive", "--capture-sample"] and not ["--voice-ui"])
+        if (args is not ["--interactive"] and not ["--interactive", "--capture-sample"] and not ["--voice-ui"] and not ["--desktop-agent"])
         {
-            Console.Error.WriteLine("Use --scroll-offline, --voice-ui or --interactive [--capture-sample].");
+            Console.Error.WriteLine("Use --scroll-offline, --voice-ui, --desktop-agent or --interactive [--capture-sample].");
             return 2;
         }
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -32,6 +32,11 @@ internal static class Program
                 {
                     using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
                     await AssistantChecks.RunAsync(null, limit.Token);
+                }
+                else if (args is ["--desktop-agent"])
+                {
+                    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                    await DesktopAgentChecks.RunAsync(limit.Token);
                 }
                 else
                 {
