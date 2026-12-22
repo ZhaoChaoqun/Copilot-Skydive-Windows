@@ -116,6 +116,8 @@ public sealed class AudioCaptureEngine
                 channel.Writer.TryComplete();
             }
 
+            int consecutiveAnomalies = 0;
+
             capture.DataAvailable += (_, data) =>
             {
                 if (ct.IsCancellationRequested || Volatile.Read(ref closing) != 0 || data.BytesRecorded <= 0)
@@ -130,8 +132,18 @@ public sealed class AudioCaptureEngine
                         sourceBitsPerSample,
                         sourceIsFloat);
 
-                    if (converted.SilentDownmixAnomaly && Interlocked.Exchange(ref anomalyReported, 1) == 0)
-                        DiagnosticMessage?.Invoke("检测到多声道混音输出异常静音，请检查麦克风通道配置。");
+                    if (converted.SilentDownmixAnomaly)
+                    {
+                        if (Interlocked.Increment(ref consecutiveAnomalies) >= 10 &&
+                            Interlocked.Exchange(ref anomalyReported, 1) == 0)
+                        {
+                            DiagnosticMessage?.Invoke("检测到多声道混音输出异常静音，请检查麦克风通道配置。");
+                        }
+                    }
+                    else
+                    {
+                        Interlocked.Exchange(ref consecutiveAnomalies, 0);
+                    }
 
                     byte[] pcm = converted.Pcm16;
                     for (int offset = 0; offset < pcm.Length;)

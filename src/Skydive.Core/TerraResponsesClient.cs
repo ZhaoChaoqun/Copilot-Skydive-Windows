@@ -538,10 +538,17 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
     private sealed class TerraSseDecoder(Action<string> onTextDelta)
     {
+        private sealed class PartState
+        {
+            public StringBuilder Streamed { get; } = new();
+            public bool Done { get; set; }
+        }
+
         private readonly StringBuilder _text = new();
+        private readonly Dictionary<string, PartState> _parts = new(StringComparer.Ordinal);
+        private string? _activePartKey;
         private string? _responseId;
         private int _events;
-        private bool _textComplete;
 
         public ModelTurnOutcome? Read(string data)
         {
@@ -565,14 +572,48 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             switch (type)
             {
                 case "response.output_text.delta":
-                    if (_textComplete)
-                        throw InvalidEvent("Received output_text.delta after output_text.done.");
-                    AppendDelta(Field(root, "delta") ?? throw InvalidEvent("Missing delta field."));
+                {
+                    string delta = Field(root, "delta") ?? throw InvalidEvent("Missing delta field.");
+                    string partKey = ResolvePartKey(root);
+                    if (!_parts.TryGetValue(partKey, out var part))
+                    {
+                        part = new PartState();
+                        _parts[partKey] = part;
+                    }
+                    else if (part.Done)
+                    {
+                        // Azure Responses can emit multiple sequential text messages without distinct item_id/index
+                        // on some proxy paths; start a fresh synthetic part rather than aborting a valid stream.
+                        partKey = $"{partKey}#seq{_parts.Count}";
+                        part = new PartState();
+                        _parts[partKey] = part;
+                    }
+
+                    EnsurePartSeparator(partKey, delta);
+                    part.Streamed.Append(delta);
+                    AppendDelta(delta);
                     return null;
+                }
 
                 case "response.output_text.done":
-                    AcceptFullText(Field(root, "text") ?? throw InvalidEvent("Missing text field in output_text.done."));
+                {
+                    string fullPartText = Field(root, "text") ?? throw InvalidEvent("Missing text field in output_text.done.");
+                    string partKey = ResolvePartKey(root);
+                    if (!_parts.TryGetValue(partKey, out var part))
+                    {
+                        part = new PartState();
+                        _parts[partKey] = part;
+                    }
+
+                    if (part.Streamed.Length == 0 && fullPartText.Length > 0)
+                    {
+                        EnsurePartSeparator(partKey, fullPartText);
+                        part.Streamed.Append(fullPartText);
+                        AppendDelta(fullPartText);
+                    }
+                    part.Done = true;
                     return null;
+                }
 
                 case "response.completed":
                 {
@@ -595,7 +636,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                                 !item.TryGetProperty("content", out var parts) ||
                                 parts.ValueKind != JsonValueKind.Array)
                             {
-                                throw InvalidEvent("Unexpected output item inside response.completed.");
+                                continue;
                             }
 
                             foreach (var part in parts.EnumerateArray())
@@ -604,14 +645,20 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                                 if (partType == "refusal")
                                     throw new AssistantException("Model refused the request.");
                                 if (partType != "output_text")
-                                    throw InvalidEvent($"Unexpected content part '{partType}' in response.completed.");
-                                combined.Append(Field(part, "text") ?? throw InvalidEvent("Missing output_text content."));
+                                    continue;
+                                string partText = Field(part, "text") ?? string.Empty;
+                                if (combined.Length > 0 && partText.Length > 0 &&
+                                    combined[^1] != '\n' && partText[0] != '\n')
+                                {
+                                    combined.Append('\n');
+                                }
+                                combined.Append(partText);
                                 sawOutputText = true;
                             }
                         }
 
-                        if (sawOutputText)
-                            AcceptFullText(combined.ToString());
+                        if (sawOutputText && _text.Length == 0)
+                            AppendDelta(combined.ToString());
                     }
 
                     string finalText = _text.ToString();
@@ -642,14 +689,31 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             }
         }
 
-        private void AcceptFullText(string text)
+        private void EnsurePartSeparator(string partKey, string incoming)
         {
-            if (_text.Length == 0)
-                AppendDelta(text);
-            else if (!_text.Equals(text.AsSpan()))
-                throw InvalidEvent("Final output text did not match streamed deltas.");
-            _textComplete = true;
+            if (_activePartKey != null &&
+                !string.Equals(_activePartKey, partKey, StringComparison.Ordinal) &&
+                _text.Length > 0 && incoming.Length > 0 &&
+                _text[^1] != '\n' && incoming[0] != '\n')
+            {
+                AppendDelta("\n");
+            }
+            _activePartKey = partKey;
         }
+
+        private static string ResolvePartKey(JsonElement root)
+        {
+            string itemId = Field(root, "item_id") ?? string.Empty;
+            int outputIdx = IntField(root, "output_index");
+            int contentIdx = IntField(root, "content_index");
+            return $"{itemId}:{outputIdx}:{contentIdx}";
+        }
+
+        private static int IntField(JsonElement obj, string name) =>
+            obj.ValueKind == JsonValueKind.Object &&
+            obj.TryGetProperty(name, out var f) &&
+            f.ValueKind == JsonValueKind.Number &&
+            f.TryGetInt32(out int v) ? v : 0;
 
         private void AppendDelta(string delta)
         {

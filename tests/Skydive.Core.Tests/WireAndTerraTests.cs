@@ -673,6 +673,23 @@ public static class WireAndTerraTests
             }
         }
 
+        // 1b. Multi-part / multi-item Responses stream: output_text.delta after prior part's output_text.done succeeds!
+        var multiPartHandler = new FakeHandler((_, _) => SseResponse(
+            """{"type":"response.created","response":{"id":"resp_mp"}}""",
+            """{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"open_app \"Camera\""}""",
+            """{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"open_app \"Camera\""}""",
+            """{"type":"response.output_text.delta","item_id":"msg_2","output_index":1,"content_index":0,"delta":"wait 2s"}""",
+            """{"type":"response.output_text.done","item_id":"msg_2","output_index":1,"content_index":0,"text":"wait 2s"}""",
+            """{"type":"response.completed","response":{"id":"resp_mp","status":"completed"}}"""));
+
+        using (var client = new TerraResponsesClient(FakeConnection, multiPartHandler))
+        {
+            var mpDeltas = new List<string>();
+            var mpOut = await client.StreamTurnAsync(new ModelTurnRequest("inst", "Open camera", []), d => mpDeltas.Add(d), default);
+            check(mpOut.CompletedCleanly && mpOut.FullText == "open_app \"Camera\"\nwait 2s",
+                "TerraResponsesClient supports multiple output_text parts without rejecting delta after prior done");
+        }
+
         // 2. Stale previous_response_id HTTP 400 -> automatic 1-shot fallback to full window replay
         var staleHandler = new FakeHandler((attempt, _) => attempt switch
         {
