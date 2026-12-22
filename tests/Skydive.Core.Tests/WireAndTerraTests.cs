@@ -234,13 +234,49 @@ public static class WireAndTerraTests
         var penBare = (DrawShapeAction)SkydiveWireProtocol.ParseLine("pen color red w 5 1,2 3,4").Action;
         var penMacStyle = (DrawShapeAction)SkydiveWireProtocol.ParseLine("pen hotpink 4 line smooth closed group=flower 640,360 660,330 680,360").Action;
         var penLineAttr = (DrawShapeAction)SkydiveWireProtocol.ParseLine("pen stroke_color=forestgreen line_width=5 line=5 fill_opacity=0.6 shape_id=stem canvas_id=c1 points=640,420;640,560").Action;
+        var penLiveBug = (DrawShapeAction)SkydiveWireProtocol.ParseLine("pen color=forestgreen w=8 polyline 895,452 895,650").Action;
+        var penInk = (DrawShapeAction)SkydiveWireProtocol.ParseLine("ink pen down pink 4 @500 100,200 120,210 140,200").Action;
         check(pen is { Kind: "pen3", Color: "#3366ff", StrokeWidth: 4, Group: "g1", Id: "s1", CanvasId: "cv1" } &&
               pen.Points.Count == 3 && penBare is { Kind: "pen", Color: "red", StrokeWidth: 5 } && penBare.Points.Count == 2 &&
               penMacStyle is { Kind: "pen", Color: "hotpink", StrokeWidth: 4, Group: "flower" } &&
               penMacStyle.Points.Count == 4 && penMacStyle.Points[0] == penMacStyle.Points[^1] &&
               penLineAttr is { Kind: "pen", Color: "forestgreen", StrokeWidth: 5, Id: "stem", CanvasId: "c1" } &&
-              penLineAttr.Points.Count == 2,
-            "wire pen/pen3 kv, bare color/width, line/line_width, closed, and macOS attribute aliases");
+              penLineAttr.Points.Count == 2 &&
+              penLiveBug is { Kind: "pen", Color: "forestgreen", StrokeWidth: 8 } && penLiveBug.Points.Count == 2 &&
+              penInk is { Kind: "pen", Color: "pink", StrokeWidth: 4 } && penInk.Points.Count == 3,
+            "wire pen/pen3 kv, bare color/width, live 'pen ... polyline' tolerance, ink prefix, and macOS attribute aliases");
+
+        // Compact prefixes, sleep, inspect, annotations.clear, resilient stream parser & Tier-2 Turn Header (macOS 3430ada/58397de)
+        var compactMove = (MoveAction)SkydiveWireProtocol.ParseLine("move640,420 500").Action;
+        var compactScroll = (ScrollAction)SkydiveWireProtocol.ParseLine("scroll400,-50").Action;
+        var compactSleep = (WaitAction)SkydiveWireProtocol.ParseLine("sleep250").Action;
+        var inspectCmd = SkydiveWireProtocol.ParseLine("inspect");
+        var clearAnno = (ClearOverlayAction)SkydiveWireProtocol.ParseLine("annotations.clear").Action;
+        check(compactMove is { X: 640, Y: 420, Speed: 500 } &&
+              compactScroll is { Dy: 400, Dx: -50 } &&
+              compactSleep is { Milliseconds: 250 } &&
+              inspectCmd.Action is InspectAction &&
+              clearAnno.Scope == "all",
+            "compact prefixes (move640,420 / scroll400,-50 / sleep250), inspect, and annotations.clear");
+
+        var resilient = SkydiveWireProtocol.Default.CreateResilientStreamParser();
+        var rCmds = new List<WireCommand>();
+        rCmds.AddRange(resilient.Feed("```wire\n- `move 100,200`\n2. click\nbogus_verb foo\npen color=forestgreen w=8 polyline 895,452 895,650\n```"));
+        rCmds.AddRange(resilient.Finish());
+        check(rCmds.Count == 4 &&
+              rCmds[0].Action is MoveAction { X: 100, Y: 200 } &&
+              rCmds[1].Action is ClickAction { Button: "left" } &&
+              rCmds[2].Action is InvalidCommandAction inv && inv.UsageHint.StartsWith("Use ", StringComparison.Ordinal) &&
+              rCmds[3].Action is DrawShapeAction { Kind: "pen", Color: "forestgreen" },
+            "resilient stream parser strips fences/backticks/bullets and converts bad lines into self-correctable InvalidCommandAction");
+
+        string header = SkydiveWireProtocol.Default.BuildTurnHeader(
+            DateTimeOffset.UtcNow, 12.345, 1.85, 1280, 853, ["shift"], "App: Notepad | Focused: Edit");
+        check(header.Contains("Picture: 1280x853 px") &&
+              header.Contains("Round-trip time: 1.850s") &&
+              header.Contains("Held inputs: shift") &&
+              header.Contains("Focused UI:") && header.Contains("App: Notepad"),
+            "Tier-2 BuildTurnHeader formats picture, RTT, held inputs, and focused UI summary");
 
         var erPts = (EraserAction)SkydiveWireProtocol.ParseLine("eraser w=24 10,20 30,40").Action;
         var erGrp = (EraserAction)SkydiveWireProtocol.ParseLine("eraser g1").Action;

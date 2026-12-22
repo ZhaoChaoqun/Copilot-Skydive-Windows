@@ -535,8 +535,6 @@ public sealed class DesktopCanvasWindow : Window
         switch (normalized)
         {
             case "all":
-                if (_shapes.Count > 0)
-                    PushShapeUndoSnapshotOnUi();
                 removed = _highlights.Count + _cards.Count + _labels.Count + _shapes.Count + _platters.Count + _canvases.Count;
                 _highlights.Clear();
                 _cards.Clear();
@@ -544,6 +542,8 @@ public sealed class DesktopCanvasWindow : Window
                 _shapes.Clear();
                 _platters.Clear();
                 _canvases.Clear();
+                _shapeUndoStack.Clear();
+                _shapeClipboard.Clear();
                 break;
 
             case "shapes":
@@ -1388,9 +1388,23 @@ public sealed class DesktopCanvasWindow : Window
         }
     }
 
+    internal const double CanvasTitleBarTopInset = 34.0;
+
     private void RenderLabel(LabelSceneItem item, double m11, double m22)
     {
         var pos = ToCanvasDip(item.X, item.Y, m11, m22);
+        // Inset labels inside floating whiteboard canvases below the 34pt title bar (macOS 966ab77).
+        if (!string.IsNullOrWhiteSpace(item.CanvasId))
+        {
+            var canvas = _canvases.FirstOrDefault(c => c.Id.Equals(item.CanvasId, StringComparison.OrdinalIgnoreCase));
+            if (canvas != null)
+            {
+                var canvasOrigin = ToCanvasDip(canvas.X, canvas.Y, m11, m22);
+                double minY = canvasOrigin.Y + CanvasTitleBarTopInset;
+                if (pos.Y < minY)
+                    pos = new Point(pos.X, minY);
+            }
+        }
         var (baseSize, baseWeight) = ResolveTypography(item.Style);
         double fontSize = item.Size is > 0 && double.IsFinite(item.Size.Value)
             ? Math.Clamp(item.Size.Value, 8.0, 120.0)

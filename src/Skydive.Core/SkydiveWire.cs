@@ -56,6 +56,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         "zoom",
         "recall_screen",
         "wait",
+        "inspect",
         "read_clipboard",
         "write_clipboard",
         "read_memory",
@@ -82,7 +83,9 @@ public sealed class SkydiveWireProtocol : IWireProtocol
 
     public IReadOnlySet<string> SupportedToolNames => AllTools;
 
-    public IWireStreamParser CreateStreamParser() => new SkydiveWireStreamParser();
+    public IWireStreamParser CreateStreamParser() => new SkydiveWireStreamParser(resilient: false);
+
+    public IWireStreamParser CreateResilientStreamParser() => new SkydiveWireStreamParser(resilient: true);
 
     public bool IsOverlayTool(string toolName) => OverlayTools.Contains(toolName);
 
@@ -154,7 +157,9 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (enabled.Contains("recall_screen"))
             sb.AppendLine("- recall_screen list [filter] | #<n> [#<m>...] | last <n>m|<n>s [filter] | HH:MM:SS-HH:MM:SS [filter]");
         if (enabled.Contains("wait"))
-            sb.AppendLine("- wait <ms> | wait <n>s  (1..30000 ms)");
+            sb.AppendLine("- wait <ms>|<n>s | sleep <ms>|<n>s  (1..30000 ms; exits early when UI settles)");
+        if (enabled.Contains("inspect"))
+            sb.AppendLine("- inspect  (return fresh focused Windows UI Automation control tree summary)");
         if (enabled.Contains("read_clipboard"))
             sb.AppendLine("- read_clipboard");
         if (enabled.Contains("write_clipboard"))
@@ -176,7 +181,10 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (enabled.Contains("clear_labels"))
             sb.AppendLine("- clear_labels");
         if (enabled.Contains("draw_shape"))
-            sb.AppendLine("- pen|pen2..pen7 [color=...] [w=...] [group=...] [id=...] [canvas=...] x1,y1 x2,y2 ... | rect|box|fill x1,y1,x2,y2 | circle cx cy r | arc cx cy r start end | line|arrow x1 y1 x2 y2 | polyline x1,y1 ...");
+        {
+            sb.AppendLine("- UI callouts & shapes: rect|box|fill x1,y1,x2,y2 [color fill w id group canvas] | circle cx cy r [color fill w id group] | arc cx cy r start end | line|arrow x1 y1 x2 y2 | polyline x1,y1 x2,y2 ...");
+            sb.AppendLine("- Freehand sketching (flowers, doodles, handwriting): pen|pen2..pen7 [color=...] [w=...] [group=...] [id=...] [canvas=...] x1,y1 x2,y2 ... (NEVER mix 'pen' with 'polyline' or 'line' on the same line)");
+        }
         if (enabled.Contains("eraser"))
             sb.AppendLine("- eraser [w=N] x1,y1 ... | eraser <id|group>");
         if (enabled.Contains("platter"))
@@ -193,10 +201,12 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         sb.AppendLine("- say \"JSON string\" [at=x,y color=... size=N bold bg=dark|glass|off]");
         sb.AppendLine("- done");
         sb.AppendLine();
-        sb.AppendLine("Execution rules:");
-        sb.AppendLine("1. After desktop, capture, app, clipboard, or memory commands, stop the batch WITHOUT done and wait for [WIRE_RESULTS] + fresh observation.");
+        sb.AppendLine("Execution rules & examples:");
+        sb.AppendLine("1. After desktop, capture, app, inspect, clipboard, or memory commands, stop the batch WITHOUT done and wait for [WIRE_RESULTS] + fresh observation.");
         sb.AppendLine("2. Only emit done after verifying completion or for pure say/overlay responses.");
-        sb.AppendLine("3. Always use JSON string escaping inside say \"...\".");
+        sb.AppendLine("3. Always use JSON string escaping inside say \"...\". Never wrap commands in backticks or code fences.");
+        sb.AppendLine("4. Example click+type: move 640,90 / click / text hello / press return");
+        sb.AppendLine("5. Example freehand flower stroke: pen color=forestgreen w=5 group=flower 640,460 640,620");
 
         if (!string.IsNullOrWhiteSpace(visibleOverlaysSummary))
         {
@@ -205,6 +215,35 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             sb.AppendLine(visibleOverlaysSummary.Trim());
         }
 
+        return sb.ToString().TrimEnd();
+    }
+
+    public string BuildTurnHeader(
+        DateTimeOffset nowUtc,
+        double monotonicSeconds,
+        double? lastRoundTripSeconds,
+        int imageWidth,
+        int imageHeight,
+        IReadOnlyList<string>? heldInputs = null,
+        string? focusedUiSummary = null)
+    {
+        var local = nowUtc.ToLocalTime();
+        var sb = new StringBuilder(256);
+        sb.AppendLine($"Date: {local:yyyy-MM-dd}");
+        sb.AppendLine($"Time: {local:HH:mm:ss}");
+        sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Monotonic time: {0:0.000}s", Math.Max(0, monotonicSeconds)));
+        if (imageWidth > 0 && imageHeight > 0)
+            sb.AppendLine($"Picture: {imageWidth}x{imageHeight} px");
+        if (lastRoundTripSeconds is { } rtt && double.IsFinite(rtt) && rtt >= 0)
+            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Round-trip time: {0:0.000}s", rtt));
+        sb.AppendLine(heldInputs is { Count: > 0 }
+            ? $"Held inputs: {string.Join(", ", heldInputs)}"
+            : "Held inputs: none");
+        if (!string.IsNullOrWhiteSpace(focusedUiSummary))
+        {
+            sb.AppendLine("Focused UI:");
+            sb.AppendLine(focusedUiSummary.Trim());
+        }
         return sb.ToString().TrimEnd();
     }
 
@@ -283,6 +322,11 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             throw new AssistantException("text command must be followed by a single space and literal text without control characters.");
 
         string line = trimmedStart.TrimEnd();
+
+        // Compact prefix forms aligned with macOS 33-command syntax (move640,420 / scroll400 / sleep250)
+        if (TryExpandCompactPrefix(line, out string expanded))
+            line = expanded;
+
         int firstSpace = FindFirstWhitespace(line);
         string verb = firstSpace < 0 ? line : line[..firstSpace];
         string rest = firstSpace < 0 ? string.Empty : line[(firstSpace + 1)..].TrimStart();
@@ -306,7 +350,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             "see_screen" => new WireCommand(lineIndex, line, "see_screen", ParseSeeScreen(line)),
             "zoom" => new WireCommand(lineIndex, line, "zoom", ParseZoom(line)),
             "recall_screen" => new WireCommand(lineIndex, line, "recall_screen", ParseRecallScreen(rest)),
-            "wait" => new WireCommand(lineIndex, line, "wait", ParseWait(line)),
+            "wait" or "sleep" => new WireCommand(lineIndex, line, "wait", ParseWait(line)),
+            "inspect" => new WireCommand(lineIndex, line, "inspect", ParseNoArgs(line, "inspect", static () => new InspectAction())),
             "read_clipboard" => new WireCommand(lineIndex, line, "read_clipboard", ParseNoArgs(line, "read_clipboard", static () => new ReadClipboardAction())),
             "write_clipboard" => new WireCommand(lineIndex, line, "write_clipboard", ParseWriteClipboard(rest)),
             "read_memory" => new WireCommand(lineIndex, line, "read_memory", ParseReadMemory(rest)),
@@ -329,9 +374,11 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             "paste_shapes" => new WireCommand(lineIndex, line, "paste_shapes", ParsePasteShapes(rest)),
             "undo_shape" => new WireCommand(lineIndex, line, "undo_shape", ParseNoArgs(line, "undo_shape", static () => new UndoShapeAction())),
             "clear" => new WireCommand(lineIndex, line, "clear", ParseClear(line)),
+            "annotations.clear" => new WireCommand(lineIndex, line, "clear", ParseNoArgs(line, "annotations.clear", static () => new ClearOverlayAction("all"))),
             "clear_annotations" => new WireCommand(lineIndex, line, "clear_annotations", ParseNoArgs(line, "clear_annotations", static () => new ClearOverlayAction("annotations"))),
             "clear_shapes" => new WireCommand(lineIndex, line, "clear_shapes", ParseNoArgs(line, "clear_shapes", static () => new ClearOverlayAction("shapes"))),
             "style_answer" => new WireCommand(lineIndex, line, "style_answer", ParseStyleAnswer(rest)),
+            "ink" => ParseInkPrefixed(lineIndex, line, rest),
             "rect" or "box" or "fill" => new WireCommand(lineIndex, line, "draw_shape", ParseBoxShape(verb, rest)),
             "circle" => new WireCommand(lineIndex, line, "draw_shape", ParseCircle(rest)),
             "arc" => new WireCommand(lineIndex, line, "draw_shape", ParseArc(rest)),
@@ -339,6 +386,76 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             "polyline" => new WireCommand(lineIndex, line, "draw_shape", ParsePolyline(rest)),
             _ when PenVerbs.Contains(verb) => new WireCommand(lineIndex, line, "draw_shape", ParsePen(verb, rest)),
             _ => throw new AssistantException($"Unknown or unsupported Skydive-Wire v1 verb: '{verb}'.")
+        };
+    }
+
+    private static bool TryExpandCompactPrefix(string line, out string expanded)
+    {
+        expanded = line;
+        if (line.StartsWith("move", StringComparison.Ordinal) && line.Length > 4 &&
+            (char.IsDigit(line[4]) || line[4] is '+' or '-'))
+        {
+            expanded = "move " + line[4..];
+            return true;
+        }
+        if (line.StartsWith("scroll", StringComparison.Ordinal) && line.Length > 6 &&
+            (char.IsDigit(line[6]) || line[6] is '+' or '-'))
+        {
+            string arg = line[6..];
+            if (arg.Contains(','))
+            {
+                string[] parts = arg.Split(',', 2);
+                expanded = $"scroll dy={parts[0]} dx={parts[1]}";
+            }
+            else
+            {
+                expanded = "scroll " + arg;
+            }
+            return true;
+        }
+        if (line.StartsWith("sleep", StringComparison.Ordinal) && line.Length > 5 && char.IsDigit(line[5]))
+        {
+            expanded = "sleep " + line[5..];
+            return true;
+        }
+        return false;
+    }
+
+    private static WireCommand ParseInkPrefixed(int lineIndex, string rawLine, string rest)
+    {
+        if (string.IsNullOrWhiteSpace(rest))
+            throw new AssistantException("ink requires a tool name (e.g. pen, eraser, text1).");
+        int space = FindFirstWhitespace(rest);
+        string subVerb = space < 0 ? rest : rest[..space];
+        string subRest = space < 0 ? string.Empty : rest[(space + 1)..].TrimStart();
+        if (PenVerbs.Contains(subVerb))
+            return new WireCommand(lineIndex, rawLine, "draw_shape", ParsePen(subVerb, subRest));
+        if (subVerb is "eraser" or "erase")
+            return new WireCommand(lineIndex, rawLine, "eraser", ParseEraser(subRest));
+        if (subVerb == "text1")
+            return new WireCommand(lineIndex, rawLine, "label", ParseLabel(subRest.Replace(":", " : ", StringComparison.Ordinal)));
+        throw new AssistantException($"Unsupported ink tool '{subVerb}'.");
+    }
+
+    internal static string BuildUsageHint(string rawLine)
+    {
+        string trimmed = rawLine.Trim();
+        int sp = FindFirstWhitespace(trimmed);
+        string verb = (sp < 0 ? trimmed : trimmed[..sp]).ToLowerInvariant();
+        return verb switch
+        {
+            "pen" or "pen2" or "pen3" or "pen4" or "pen5" or "pen6" or "pen7" =>
+                "Use pen [color=C] [w=N] [group=G] x1,y1 x2,y2 ... (do not include other verbs like polyline).",
+            "polyline" => "Use polyline x1,y1 x2,y2 ... [color=C] [w=N] [group=G].",
+            "move" => "Use move X,Y [SPEED] or move X Y [SPEED].",
+            "click" => "Use move X,Y first, then click [left|right|middle] with NO coordinates.",
+            "text" => "Use text <literal> (non-empty UTF-16 <= 4096 chars, no control chars).",
+            "label" => "Use label X,Y [color] [size N] [bg=dark|glass|off] : TEXT.",
+            "circle" => "Use circle cx cy r [color=C] [fill=C] [w=N].",
+            "rect" or "box" or "fill" => "Use rect x1,y1,x2,y2 [color=C] [fill=C] [w=N].",
+            "open_app" => "Use open_app \"AppName\".",
+            "say" => "Use say \"JSON-escaped text\".",
+            _ => "Use valid Skydive-Wire v1 syntax, one command per line, with no Markdown fences or backticks."
         };
     }
 
@@ -1134,6 +1251,15 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         return -1;
     }
 
+    private static readonly HashSet<string> KnownShapeAttributeKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "color", "stroke_color", "fill", "fill_color", "stroke",
+        "w", "width", "line_width", "stroke_width", "thickness", "size", "line",
+        "id", "shape_id", "group", "group_id", "canvas", "canvas_id",
+        "closed", "points", "smooth", "fill_opacity", "opacity", "alpha",
+        "label", "style", "cap", "join", "dash"
+    };
+
     private static DrawShapeAction ParsePen(string verb, string rest)
     {
         if (string.IsNullOrWhiteSpace(rest))
@@ -1158,9 +1284,16 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tok, points.Count == 0, ref color, ref strokeWidth, ref closed))
                 continue;
 
-            var (key, val, nextIndex) = ReadAttribute(tokens, i, verb);
-            i = nextIndex;
-            ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, points);
+            if (IsKnownShapeAttributeToken(tokens, i))
+            {
+                var (key, val, nextIndex) = ReadAttribute(tokens, i, verb);
+                i = nextIndex;
+                ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, points);
+                continue;
+            }
+
+            // Permissive macOS parsePen behavior: ignore filler/tool tokens like "polyline", "down", "move", "@500"
+            // so valid coordinate points on the same line are never dropped or aborted.
         }
 
         if (points.Count == 0)
@@ -1170,6 +1303,21 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             points.Add(points[0]);
 
         return new DrawShapeAction(verb, points, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId);
+    }
+
+    private static bool IsKnownShapeAttributeToken(List<ParsedToken> tokens, int index)
+    {
+        string tok = tokens[index].Text;
+        int eq = tok.IndexOf('=');
+        if (eq > 0)
+            return KnownShapeAttributeKeys.Contains(tok[..eq]);
+        if (!KnownShapeAttributeKeys.Contains(tok) || index + 1 >= tokens.Count)
+            return false;
+        // Never treat a keyword like "line" as consuming a following coordinate pair (e.g. "line 895,452").
+        string next = tokens[index + 1].Text;
+        if (!tokens[index + 1].WasQuoted && (TryParseCoordinatePair(next, out _) || next.Contains(';')))
+            return false;
+        return true;
     }
 
     private static EraserAction ParseEraser(string rest)
@@ -1447,9 +1595,13 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tok, points.Count == 0, ref color, ref strokeWidth, ref closed))
                 continue;
 
-            var (key, val, nextIndex) = ReadAttribute(tokens, i, "polyline");
-            i = nextIndex;
-            ApplyShapeAttribute("polyline", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, points);
+            if (IsKnownShapeAttributeToken(tokens, i))
+            {
+                var (key, val, nextIndex) = ReadAttribute(tokens, i, "polyline");
+                i = nextIndex;
+                ApplyShapeAttribute("polyline", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, points);
+                continue;
+            }
         }
 
         if (points.Count < 2)
@@ -2307,7 +2459,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
 }
 
-public sealed class SkydiveWireStreamParser : IWireStreamParser
+public sealed class SkydiveWireStreamParser(bool resilient = false) : IWireStreamParser
 {
     private readonly StringBuilder _buffer = new();
     private bool _pendingCr;
@@ -2368,14 +2520,71 @@ public sealed class SkydiveWireStreamParser : IWireStreamParser
         if (string.IsNullOrWhiteSpace(raw))
             return;
 
+        if (resilient)
+        {
+            string cleaned = NormalizeResilientLine(raw);
+            if (string.IsNullOrWhiteSpace(cleaned))
+                return;
+
+            if (_doneSeen)
+                return;
+
+            WireCommand cmd;
+            try
+            {
+                cmd = SkydiveWireProtocol.ParseLine(cleaned, _lineIndex++);
+            }
+            catch (AssistantException ex)
+            {
+                cmd = new WireCommand(_lineIndex - 1, cleaned, "parse_error",
+                    new InvalidCommandAction(ex.Message, SkydiveWireProtocol.BuildUsageHint(cleaned)));
+            }
+
+            if (cmd.Action is DoneAction)
+                _doneSeen = true;
+
+            emitted ??= [];
+            emitted.Add(cmd);
+            return;
+        }
+
         if (_doneSeen)
             throw new AssistantException("Unexpected Wire command after 'done'.");
 
-        var cmd = SkydiveWireProtocol.ParseLine(raw, _lineIndex++);
-        if (cmd.Action is DoneAction)
+        var strictCmd = SkydiveWireProtocol.ParseLine(raw, _lineIndex++);
+        if (strictCmd.Action is DoneAction)
             _doneSeen = true;
 
         emitted ??= [];
-        emitted.Add(cmd);
+        emitted.Add(strictCmd);
+    }
+
+    private static string NormalizeResilientLine(string raw)
+    {
+        string s = raw.Trim();
+        // Skip markdown code fences (``` or ```wire / ```text)
+        if (s.StartsWith("```", StringComparison.Ordinal))
+            return string.Empty;
+
+        // Strip leading bullet markers (- / * / •) or numbered list prefixes (1. / 2) )
+        if ((s.StartsWith("- ", StringComparison.Ordinal) ||
+             s.StartsWith("* ", StringComparison.Ordinal) ||
+             s.StartsWith("• ", StringComparison.Ordinal)) && s.Length > 2)
+        {
+            s = s[2..].TrimStart();
+        }
+        else if (s.Length > 3 && char.IsDigit(s[0]))
+        {
+            int idx = 0;
+            while (idx < s.Length && char.IsDigit(s[idx])) idx++;
+            if (idx > 0 && idx + 1 < s.Length && s[idx] is '.' or ')' && s[idx + 1] == ' ')
+                s = s[(idx + 2)..].TrimStart();
+        }
+
+        // Strip matching surrounding inline backticks (`move 10,20`)
+        if (s.Length >= 2 && s[0] == '`' && s[^1] == '`')
+            s = s[1..^1].Trim();
+
+        return s;
     }
 }

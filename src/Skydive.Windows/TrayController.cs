@@ -39,6 +39,9 @@ public sealed class TrayController : IDisposable
     private readonly MenuItem _voiceMenuItem;
     private readonly MenuItem _composeMenuItem;
     private readonly MenuItem _agentModeMenuItem;
+    private readonly MenuItem _speedFastItem;
+    private readonly MenuItem _speedBalancedItem;
+    private readonly MenuItem _speedDeliberateItem;
 
     private nint _hIcon;
     private bool _ownsIcon;
@@ -50,6 +53,7 @@ public sealed class TrayController : IDisposable
     public event Action? VoiceToggleRequested;
     public event Action? QuickComposeRequested;
     public event Action<bool>? DesktopAgentModeToggled;
+    public event Action<Skydive.Core.CursorSpeedPreset>? CursorSpeedSelected;
     public event Action? EmergencyStopRequested;
     public event Action? ClearOverlaysRequested;
     public event Action? OpenLogsRequested;
@@ -93,6 +97,17 @@ public sealed class TrayController : IDisposable
         var emergencyStopItem = new MenuItem { Header = "紧急停止" };
         emergencyStopItem.Click += (_, _) => EmergencyStopRequested?.Invoke();
 
+        var speedMenu = new MenuItem { Header = "光标速度" };
+        _speedFastItem = new MenuItem { Header = "极速 (Fast)", IsCheckable = true };
+        _speedBalancedItem = new MenuItem { Header = "均衡 (Balanced)", IsCheckable = true, IsChecked = true };
+        _speedDeliberateItem = new MenuItem { Header = "稳健 (Deliberate)", IsCheckable = true };
+        _speedFastItem.Click += (_, _) => SelectSpeed(Skydive.Core.CursorSpeedPreset.Fast);
+        _speedBalancedItem.Click += (_, _) => SelectSpeed(Skydive.Core.CursorSpeedPreset.Balanced);
+        _speedDeliberateItem.Click += (_, _) => SelectSpeed(Skydive.Core.CursorSpeedPreset.Deliberate);
+        speedMenu.Items.Add(_speedFastItem);
+        speedMenu.Items.Add(_speedBalancedItem);
+        speedMenu.Items.Add(_speedDeliberateItem);
+
         var clearOverlaysItem = new MenuItem { Header = "清除桌面标注" };
         clearOverlaysItem.Click += (_, _) => ClearOverlaysRequested?.Invoke();
 
@@ -113,6 +128,7 @@ public sealed class TrayController : IDisposable
         _contextMenu.Items.Add(_composeMenuItem);
         _contextMenu.Items.Add(new Separator());
         _contextMenu.Items.Add(_agentModeMenuItem);
+        _contextMenu.Items.Add(speedMenu);
         _contextMenu.Items.Add(emergencyStopItem);
         _contextMenu.Items.Add(clearOverlaysItem);
         _contextMenu.Items.Add(new Separator());
@@ -135,6 +151,22 @@ public sealed class TrayController : IDisposable
     {
         get => RunOnUi(() => _agentModeMenuItem.IsChecked);
         set => RunOnUi(() => _agentModeMenuItem.IsChecked = value);
+    }
+
+    public void SetCursorSpeedPreset(Skydive.Core.CursorSpeedPreset preset)
+    {
+        RunOnUi(() =>
+        {
+            _speedFastItem.IsChecked = preset == Skydive.Core.CursorSpeedPreset.Fast;
+            _speedBalancedItem.IsChecked = preset == Skydive.Core.CursorSpeedPreset.Balanced;
+            _speedDeliberateItem.IsChecked = preset == Skydive.Core.CursorSpeedPreset.Deliberate;
+        });
+    }
+
+    private void SelectSpeed(Skydive.Core.CursorSpeedPreset preset)
+    {
+        SetCursorSpeedPreset(preset);
+        CursorSpeedSelected?.Invoke(preset);
     }
 
     /// <summary>

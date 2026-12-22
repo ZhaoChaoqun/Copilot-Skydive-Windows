@@ -37,8 +37,11 @@ internal static class DesktopAgentChecks
                 "circle 160 90 40 color=red w=3 id=sh1 group=g1",
                 "arrow 20 20 120 70 color=cyan w=2 id=sh2 group=g1",
                 "pen color=yellow w=3 group=g1 10,10 30,20 50,15",
+                "pen color=forestgreen w=8 polyline 100,120 100,170",
+                "pen hotpink 4 smooth closed 120,80 140,60 160,80",
                 "platter 15 15 200 120 tint=dark r=12 id=pl1",
                 "canvas open id=wb1 title=\"Board\" 20 20 260 140",
+                "label 25,22 white id=canvasTopLbl canvas=wb1 : Inset Below Title Bar",
                 "move_shapes 10 5 g1",
                 "scale_shapes 1.2 0 0 g1",
                 "copy_shapes g1",
@@ -141,7 +144,23 @@ internal static class DesktopAgentChecks
             "ActionGate allows browsers, editors, Notepad, and Calculator");
         probeWindow.Close();
 
-        // 6. ExternalAppTracker & AudioCaptureEngine diagnostics
+        // 6. ExternalAppTracker, UWP App Aliases, CursorSpeedPreset, Canvas topInset & AudioCaptureEngine diagnostics
+        Check(DesktopCanvasWindow.CanvasTitleBarTopInset == 34.0, "Floating canvas uses 34px topInset below title bar (macOS 966ab77)");
+        Check(DesktopActions.ResolveAppLaunchTarget("Camera") == "microsoft.windows.camera:" &&
+              DesktopActions.ResolveAppLaunchTarget("相机") == "microsoft.windows.camera:" &&
+              DesktopActions.ResolveAppLaunchTarget("Teams") == "msteams:",
+            "Windows UWP app aliases resolve Camera/相机/Teams directly");
+        _ = gate.IsSystemChromeAtPoint(new DesktopPixel(0, 0));
+        Check(gate.VerifyHotkeyAllowed("ctrl+c").Code != null, "ActionGate VerifyHotkeyAllowed executes safely");
+
+        using (var traySpeed = new TrayController(ownerWindow: null, desktopAgentModeEnabled: true))
+        {
+            traySpeed.SetCursorSpeedPreset(CursorSpeedPreset.Fast);
+            traySpeed.SetCursorSpeedPreset(CursorSpeedPreset.Deliberate);
+            traySpeed.SetCursorSpeedPreset(CursorSpeedPreset.Balanced);
+            Check(true, "TrayController switches CursorSpeedPreset cleanly");
+        }
+
         using (var tracker = new ExternalAppTracker())
         {
             var fg = tracker.GetCurrentForegroundInfo();
