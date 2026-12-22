@@ -36,8 +36,8 @@ namespace Skydive.Windows;
 
 public sealed class ScreenCaptureService : IDisposable
 {
-    public const int StandardMaxWidth = 1280;
-    public const float StandardJpegQuality = 0.72f;
+    public const int StandardMaxWidth = 1024;
+    public const float StandardJpegQuality = 0.65f;
     public const int HighDetailMaxWidth = 1600;
     public const float HighDetailJpegQuality = 0.82f;
     public const int LumaWidth = 32;

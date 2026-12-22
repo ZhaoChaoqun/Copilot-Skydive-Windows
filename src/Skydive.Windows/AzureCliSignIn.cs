@@ -10,6 +10,13 @@ namespace Skydive.Windows;
 internal static class AzureCliSignIn
 {
     private static readonly TokenRequestContext Scope = new(["https://ai.azure.com/.default"]);
+    private static readonly SemaphoreSlim TokenGate = new(1, 1);
+    private static AccessToken? _cachedToken;
+
+    public static void ClearCachedToken()
+    {
+        _cachedToken = null;
+    }
 
     public static AzureConnection Connect()
     {
@@ -17,21 +24,35 @@ internal static class AzureCliSignIn
         var credential = new AzureCliCredential(new AzureCliCredentialOptions { ProcessTimeout = TimeSpan.FromSeconds(30) });
         return new AzureConnection(async cancellation =>
         {
+            if (_cachedToken is { } fast && fast.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
+                return fast.Token;
+
+            await TokenGate.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
+                if (_cachedToken is { } hit && hit.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
+                    return hit.Token;
+
                 var access = await credential.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
+                _cachedToken = access;
                 return access.Token;
             }
             catch (AuthenticationFailedException)
             {
+                _cachedToken = null;
                 cancellation.ThrowIfCancellationRequested();
                 throw new AssistantException("Azure CLI 未能取得登录凭据。请在完整面板点“重新登录”，登录后重试。");
+            }
+            finally
+            {
+                TokenGate.Release();
             }
         });
     }
 
     public static async Task LoginAsync(CancellationToken cancellation)
     {
+        ClearCachedToken();
         EnsureCli();
         var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
             "/d /c az login --only-show-errors --output none")
