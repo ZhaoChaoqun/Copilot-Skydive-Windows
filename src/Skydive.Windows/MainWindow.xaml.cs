@@ -58,6 +58,16 @@ public partial class MainWindow : Window
             Dispatcher.InvokeAsync(Assistant.StopDictation);
     }
 
+    internal void HideTools()
+    {
+        Assistant.LeavePage();
+        ClearSelection();
+        _practice?.Close();
+        Pages.SelectedIndex = 0;
+        Assistant.AttachmentPicker.IsExpanded = false;
+        Hide();
+    }
+
     private void PageChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!IsLoaded || e.OriginalSource != Pages) return;
@@ -208,7 +218,9 @@ public partial class MainWindow : Window
         return 0;
     }
 
-    private void Clear(object sender, RoutedEventArgs e)
+    private void Clear(object sender, RoutedEventArgs e) => ClearSelection();
+
+    private void ClearSelection()
     {
         Stop("已停止并清除窗口选择和查询。");
         Targets.ItemsSource = null;

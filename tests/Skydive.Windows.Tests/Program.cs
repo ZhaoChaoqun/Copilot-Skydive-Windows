@@ -23,6 +23,7 @@ internal static class Program
         {
             try
             {
+                await CheckHudAsync();
                 await ExerciseLookupAsync(app, args.Length == 2);
                 await CheckExternalWindowAsync(capture: args.Length == 2);
                 app.Shutdown(0);
@@ -34,6 +35,46 @@ internal static class Program
             }
         };
         return app.Run();
+    }
+
+    private static async Task CheckHudAsync()
+    {
+        var hud = new HudWindow();
+        hud.Show();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(hud.Topmost && hud.ActualWidth < 260 && hud.ActualHeight < 100 &&
+              !hud.Editor.IsVisible && !hud.Card.IsVisible && !hud.Panel.IsVisible,
+            "Startup shows only a compact floating bar");
+        double center = hud.Left + hud.ActualWidth / 2;
+        hud.ComposeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        hud.Draft.AppendText("draft");
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(hud.Editor.IsVisible && hud.SendButton.IsVisible && hud.Panel.Assistant.Question.Text == "draft" &&
+              Math.Abs(hud.Left + hud.ActualWidth / 2 - center) < 1,
+            "HUD expands around the same center and shares the editable draft");
+        hud.OpenPanel(attach: true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var assistant = hud.Panel.Assistant;
+        Check(!hud.IsVisible && hud.Panel.IsVisible && assistant.AttachmentPicker.IsExpanded &&
+              assistant.Picture.Source == null && assistant.ConfirmPicture.IsChecked == false,
+            "Opening attachment tools neither captures nor approves an image");
+        assistant.Question.Text = "edited";
+        hud.Panel.ReturnButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(hud.IsVisible && !hud.Panel.IsVisible && hud.Draft.Text == "edited" &&
+              !assistant.AttachmentPicker.IsExpanded, "Return keeps edits, not attachment state");
+        hud.OpenPanel(locate: true);
+        Check(hud.Panel.Pages.SelectedIndex == 1, "Local lookup remains available from the HUD");
+        bool closed = false;
+        hud.Closed += (_, _) => closed = true;
+        hud.Panel.Close();
+        Check(closed && !Application.Current.Windows.Cast<Window>().Contains(hud),
+            "Closing the full panel also closes the HUD");
+
+        Check(Microphone.DeviceError(unchecked((int)0x80070490)).Message.Contains("找不到默认麦克风") &&
+              Microphone.DeviceError(unchecked((int)0x80070005)).Message.Contains("拒绝访问") &&
+              Microphone.DeviceError(unchecked((int)0x88890008)).Message.Contains("音频格式"),
+            "Missing endpoint, access denial and unsupported format have distinct actions");
     }
 
     private static async Task ExerciseLookupAsync(Application app, bool checkCapture)

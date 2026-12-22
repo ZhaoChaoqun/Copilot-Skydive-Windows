@@ -1,0 +1,135 @@
+<Window x:Class="Skydive.Windows.HudWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Skydive" Language="zh-CN" FontFamily="Microsoft YaHei UI" FontSize="14"
+        WindowStyle="None" ResizeMode="NoResize" AllowsTransparency="True" Background="Transparent"
+        Topmost="True" ShowActivated="False" SizeToContent="WidthAndHeight"
+        WindowStartupLocation="Manual" PreviewKeyDown="OnKey" SizeChanged="PlaceHud">
+    <Window.Resources>
+        <BooleanToVisibilityConverter x:Key="VisibleWhenTrue" />
+        <DropShadowEffect x:Key="Shadow" BlurRadius="16" ShadowDepth="4" Opacity="0.24" Color="#12223D" />
+        <Style TargetType="Button">
+            <Setter Property="MinWidth" Value="32" />
+            <Setter Property="Height" Value="32" />
+            <Setter Property="Padding" Value="6,0" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="#23344D" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" Background="{TemplateBinding Background}" CornerRadius="16"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#DDE8FC" />
+                                <Setter Property="Foreground" Value="#174692" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Surface" Property="BorderBrush" Value="#356CDE" />
+                                <Setter TargetName="Surface" Property="BorderThickness" Value="1" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Surface" Property="Opacity" Value="0.4" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+    <StackPanel Margin="14,10,14,16">
+        <Border x:Name="Bar" HorizontalAlignment="Center" Padding="8,7" CornerRadius="25"
+                BorderBrush="#DCFFFFFF" BorderThickness="1" Background="#FCF6F9FF" Effect="{StaticResource Shadow}">
+            <StackPanel Orientation="Horizontal">
+                <Grid Width="32" Height="32" Cursor="SizeAll" ToolTip="拖动悬浮条" MouseLeftButtonDown="DragOrb">
+                    <Ellipse>
+                        <Ellipse.Fill>
+                            <LinearGradientBrush StartPoint="0.1,0" EndPoint="0.8,1">
+                                <GradientStop Color="#72F2E9" Offset="0" />
+                                <GradientStop Color="#378DF3" Offset="0.46" />
+                                <GradientStop Color="#6942D9" Offset="0.84" />
+                                <GradientStop Color="#BD97FF" Offset="1" />
+                            </LinearGradientBrush>
+                        </Ellipse.Fill>
+                    </Ellipse>
+                    <Path Data="M 5,18 C 12,8 16,27 27,12 C 21,30 11,14 5,18" Fill="#CFFFFFFF" />
+                    <Ellipse Margin="6,4,12,20" Fill="#84FFFFFF" />
+                </Grid>
+                <Button x:Name="ComposeButton" Click="Compose" Margin="3,0" Content="Skydive" FontFamily="Segoe UI"
+                        FontWeight="SemiBold" FontSize="15" ToolTip="输入问题" AutomationProperties.Name="输入问题" />
+                <Grid x:Name="Editor" Width="252" Margin="10,0,6,0" Visibility="Collapsed">
+                    <TextBox x:Name="Draft" Background="Transparent" Foreground="#172D44" BorderThickness="0"
+                             Padding="1,5" VerticalContentAlignment="Center" MaxLength="4000" MaxHeight="94"
+                             TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
+                             IsUndoEnabled="False" AutomationProperties.Name="问题" IsEnabled="{Binding IsEnabled}" />
+                    <TextBlock IsHitTestVisible="False" Margin="3,0" VerticalAlignment="Center"
+                               Text="问点什么…" Foreground="#5E7089">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Text, ElementName=Draft}" Value="">
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                </Grid>
+                <Border Height="18" Width="1" Background="#C9D5E6" Margin="3,0,5,0" />
+                <Button x:Name="Mic" Click="Speak" IsEnabled="{Binding IsEnabled}"
+                        ToolTip="语音输入 · 实时发送音频给 MAI，仅生成草稿" AutomationProperties.Name="{Binding Content}">
+                    <Path Stroke="#244367" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round">
+                        <Path.Style>
+                            <Style TargetType="Path">
+                                <Setter Property="Data" Value="M 5,4 A 3,3 0 0 1 11,4 L 11,10 A 3,3 0 0 1 5,10 Z M 1.5,9 A 6.5,6.5 0 0 0 14.5,9 M 8,16 L 8,19" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Content}" Value="完成听写">
+                                        <Setter Property="Data" Value="M 1,10 L 7,15 L 17,3" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Path.Style>
+                    </Path>
+                </Button>
+                <Button x:Name="SendButton" Click="Send" Visibility="Collapsed" ToolTip="发送 (Enter)"
+                        Background="#255BD3" Foreground="White" AutomationProperties.Name="发送文字">
+                    <Path Data="M 1,8 L 8,1 L 15,8 M 8,1 L 8,16" StrokeThickness="2" StrokeLineJoin="Round"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                </Button>
+                <Button x:Name="StopButton" Click="Stop" ToolTip="停止 (Esc)" AutomationProperties.Name="停止"
+                        Visibility="{Binding IsEnabled, Converter={StaticResource VisibleWhenTrue}}">
+                    <Rectangle Width="13" Height="13" RadiusX="3" RadiusY="3" Fill="#CB3749" />
+                </Button>
+                <Button x:Name="More" Click="ShowMenu" ToolTip="更多" AutomationProperties.Name="更多">
+                    <Path Fill="#344866" Data="M 1,1 h3 v3 h-3 Z M 7,1 h3 v3 h-3 Z M 13,1 h3 v3 h-3 Z" />
+                    <Button.ContextMenu>
+                        <ContextMenu Placement="Bottom">
+                            <MenuItem Header="完整面板" Click="ShowPanel" />
+                            <MenuItem Header="附加窗口画面" Click="Attach" />
+                            <MenuItem Header="本地定位" Click="Locate" />
+                            <Separator />
+                            <MenuItem Header="新对话" Click="Reset" />
+                            <MenuItem Header="收起" Click="Collapse" InputGestureText="Esc" />
+                            <MenuItem Header="退出 Skydive" Click="Exit" />
+                        </ContextMenu>
+                    </Button.ContextMenu>
+                </Button>
+            </StackPanel>
+        </Border>
+        <Border x:Name="Card" Width="436" HorizontalAlignment="Center" Margin="0,9,0,0" Padding="15,12,8,12"
+                CornerRadius="17" Background="#FCFAFCFF" Effect="{StaticResource Shadow}" Visibility="Collapsed">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" VerticalAlignment="Top" Click="Collapse" Content="×" FontSize="18"
+                        ToolTip="收起 (Esc)" AutomationProperties.Name="收起" />
+                <TextBox x:Name="Reply" Foreground="#1D3656" Background="Transparent" IsReadOnly="True"
+                         BorderThickness="0" IsUndoEnabled="False" TextWrapping="Wrap" MaxHeight="220"
+                         VerticalContentAlignment="Center" VerticalScrollBarVisibility="Auto"
+                         AutomationProperties.Name="Skydive 消息" AutomationProperties.LiveSetting="Polite" />
+            </DockPanel>
+        </Border>
+    </StackPanel>
+</Window>

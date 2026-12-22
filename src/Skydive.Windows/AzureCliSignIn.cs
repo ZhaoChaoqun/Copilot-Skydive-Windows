@@ -25,7 +25,7 @@ internal static class AzureCliSignIn
             catch (AuthenticationFailedException)
             {
                 cancellation.ThrowIfCancellationRequested();
-                throw new AssistantException("Azure CLI 未能取得登录凭据。请点“登录 Azure CLI”，登录后重试。");
+                throw new AssistantException("Azure CLI 未能取得登录凭据。请在完整面板点“重新登录”，登录后重试。");
             }
         });
     }

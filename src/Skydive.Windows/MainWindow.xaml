@@ -48,6 +48,7 @@
             <Setter Property="FontSize" Value="16" />
         </Style>
     </Window.Resources>
+    <Grid>
     <TabControl x:Name="Pages" SelectionChanged="PageChanged" BorderThickness="0" Background="#F2F5FA" Padding="0">
         <TabItem Header="助手对话" Padding="20,9">
             <local:AssistantPane x:Name="Assistant" />
@@ -123,4 +124,7 @@
             </ScrollViewer>
         </TabItem>
     </TabControl>
+    <Button x:Name="ReturnButton" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Top"
+            Margin="0,3,10,0" Padding="12,5" Content="收起为悬浮条" />
+    </Grid>
 </Window>

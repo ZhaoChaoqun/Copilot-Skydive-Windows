@@ -2,7 +2,7 @@
 
 **设计基线：** 2026-12-22 · [原始双栈版本 `836b813`][base] · [当前对照版本 `3109744`][current] · [Windows 运行说明](../README.md)
 
-**当前交付：M2.1 只读助手预览。** 文字会话、单次图文问答和语音听写共用 Azure CLI 已登录的账号，无需配置 Azure 资源。听写只生成草稿，图文标注只显示在预览图上。未登录也可在本地定位控件和预览窗口。不自动操作桌面、归档截图或后台上传。
+**当前交付：M2.2 悬浮助手预览。** [HUD](../src/Skydive.Windows/HudWindow.xaml.cs) 是唯一默认可见的窗口。它与按需显示的完整面板共用文字草稿、会话和停止逻辑。窗口预览与授权只在完整面板内进行，收起时撤销。文字、图文和听写复用 Azure CLI 账号；听写只生成草稿，图文标注只显示在预览图上。本地定位和预览无需登录。
 
 **上游变化：** 在 [78 个提交的增量][delta] 中，macOS 删除了 Python、旧 `RealtimeClient` 和 AX 定位器，改为[独立语音转写与 Responses][transport]、[Wire 分行命令][wire]及[34 个执行器工具][registry]。因此 M2 不再围绕旧函数调用协议实现。Windows 保留本地 UIA、OCR、窗口检查和独立授权，不照搬简化后的[输入守卫][gate]、截图归档或提前切窗。
 
@@ -228,7 +228,7 @@ sequenceDiagram
 | 麦克风 | 默认关闭。点 **语音输入** 后单次听写最多 60 秒。**完成听写** 只生成草稿，不自动请求 GPT 或上传图片 | 停止或离页取消听写、释放设备并丢弃迟到结果，不能撤回已发送的音频 |
 | 诊断 | 默认不记录正文、画面或音频。用户启用后仅写白名单事件名、匿名会话号、用时、计数和错误码至 `%LOCALAPPDATA%\CopilotSkydive\Logs` | 按天轮转，建议保留 7 天，可一键清除。异常原文、请求头、窗口标题和工具参数也不入日志 |
 
-**身份与登录。** 两个部署都固定使用 `voice-live-tip-resource`。应用通过 [AzureCliCredential](../src/Skydive.Windows/AzureCliSignIn.cs) 使用 Azure CLI 当前账号，按 `https://ai.azure.com/.default` 请求 Microsoft Entra 访问令牌，分别在 HTTPS 请求和 WebSocket 握手中使用 Bearer 认证。未登录时可点 **登录 Azure CLI** 或运行 `az login`；账号须有相应部署的访问权限。应用不提供 Azure 设置或 API 密钥入口，不导入端点环境变量，也不直接回退到 Windows Web Account Manager。两路均禁止重定向。本地定位不请求令牌。
+**身份与登录。** 两个部署都固定使用 `voice-live-tip-resource`。应用通过 [AzureCliCredential](../src/Skydive.Windows/AzureCliSignIn.cs) 使用 Azure CLI 当前账号，按 `https://ai.azure.com/.default` 请求 Microsoft Entra 访问令牌，分别在 HTTPS 请求和 WebSocket 握手中使用 Bearer 认证。未登录时可在完整面板点 **重新登录** 或运行 `az login`；账号须有相应部署的访问权限。应用不提供 Azure 设置或 API 密钥入口，不导入端点环境变量，也不直接回退到 Windows Web Account Manager。两路均禁止重定向。本地定位不请求令牌。[听写预检](../src/Skydive.Windows/Microphone.cs) 在请求令牌前检查默认输入端点；缺少设备、访问被拒、独占和格式错误分别提示，只有服务确认设置后才开始录音。
 
 <a id="delivery"></a>
 ## 7. 交付计划与验收
