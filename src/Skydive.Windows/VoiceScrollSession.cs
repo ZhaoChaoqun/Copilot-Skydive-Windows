@@ -118,7 +118,10 @@ internal sealed class VoiceScrollSession
                     RequireCurrent(token);
                     var after = await _surface.ObserveAsync(frame, token).ConfigureAwait(false);
                     RequireCurrent(token);
-                    if (!ValidPercent(after.Percent) || after != (original with { Percent = after.Percent }))
+                    // WPF can move focus from the item to its owning list when UIA scrolls it.
+                    if (!ValidPercent(after.Percent) || after.Frame != original.Frame ||
+                        after.ListId != original.ListId || after.Bounds != original.Bounds ||
+                        (after.FocusId != original.FocusId && after.FocusId != original.ListId))
                         throw new LocatorException("动作后无法确认同一个列表。");
                     if (after.Percent == original.Percent) continue;
                     bool expected = direction == ScrollDirection.Down
