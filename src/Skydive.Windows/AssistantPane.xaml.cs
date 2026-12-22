@@ -25,7 +25,7 @@ public partial class AssistantPane : UserControl, IDisposable
     private AzureConnection? _connection;
     private CancellationTokenSource? _operation;
     private VoiceConsent? _consent;
-    private IVoiceControl? _voiceControl;
+    private VoiceScrollSession? _voiceControl;
     private long _frameId;
     internal bool VoiceActive { get; private set; }
     private WindowImage? _queued;

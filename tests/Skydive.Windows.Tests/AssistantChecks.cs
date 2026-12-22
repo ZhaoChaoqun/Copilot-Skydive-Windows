@@ -1,3 +1,4 @@
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -11,8 +12,48 @@ using Skydive.Windows;
 
 internal static class AssistantChecks
 {
+    public static async Task CheckScrollAsync(WindowTarget target, StreamReader fixture, CancellationToken limit)
+    {
+        var handler = new LocalReplay();
+        int logins = 0;
+        var account = new AzureConnection(_ => ValueTask.FromResult($"offline-{++logins}"));
+        var sources = Channel.CreateUnbounded<Source>();
+        using var pane = new AssistantPane(new AzureResponses(handler), account, (_, progress, token) =>
+        {
+            var source = new Source(progress, token);
+            sources.Writer.TryWrite(source);
+            return source.Final.Task;
+        });
+        var pending = pane.StartVoiceAsync(new VoiceGrant(target, false, true));
+        var current = await sources.Reader.ReadAsync(limit);
+        foreach (var (prompt, expected) in new[] { ("向下滚动。", "down"), ("向上滚动。", "up") })
+        {
+            current.Final.SetResult(prompt);
+            current = await sources.Reader.ReadAsync(limit);
+            Check(pane.Answer.Text.StartsWith("已滚动列表", StringComparison.Ordinal),
+                $"Voice UIA {expected} verified: {pane.Answer.Text}");
+            Check(await fixture.ReadLineAsync(limit) == expected && !handler.Bodies[^1].Contains("input_image"),
+                "Only control consent: fixture confirmed movement and no image was sent");
+        }
+        handler.HoldNext = true;
+        current.Final.SetResult("向下滚动");
+        await handler.VoicePending.Task.WaitAsync(limit);
+        pane.StopCurrent();
+        handler.FinishVoice.TrySetResult();
+        await pending.WaitAsync(limit);
+        Check(current.Token.IsCancellationRequested && handler.Bodies.Count == 3 && !pane.VoiceActive &&
+              !sources.Reader.TryPeek(out _), "Stop during model wait revokes a bound scroll ticket");
+    }
+
     public static async Task RunAsync(WindowFrame? sample, CancellationToken limit)
     {
+        foreach (var status in Enum.GetValues<ScrollStatus>())
+        {
+            string feedback = VoiceAccess.Describe(new ScrollResult(status, 25, 35, "fixture"));
+            Check(feedback.StartsWith("已滚动列表", StringComparison.Ordinal) == (status == ScrollStatus.Verified),
+                "Only a verified single-use ticket can report scroll success");
+        }
+
         var handler = new LocalReplay();
         int logins = 0, recordings = 0;
         var account = new AzureConnection(_ => ValueTask.FromResult($"offline-{++logins}"));
@@ -174,9 +215,9 @@ internal static class AssistantChecks
             var restarted = await Next();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(hud.Reply.Text.Contains("未执行") && !hud.Reply.Text.Contains("text response") &&
-                  VoiceAccess.Direction("不要向下滚动") == null && VoiceAccess.Direction("向上滚动。") == VoiceDirection.Up &&
-                  VoiceAccess.Direction("scroll down") == VoiceDirection.Down,
-                "No executor or no control grant: model text cannot report scroll success");
+                  VoiceAccess.Direction("不要向下滚动") == null && VoiceAccess.Direction("向上滚动。") == ScrollDirection.Up &&
+                  VoiceAccess.Direction("scroll down") == ScrollDirection.Down,
+                "Without control consent model text cannot report scroll success");
             Press(hud.Mic);
             restarted.Final.SetResult("late-hud");
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
@@ -216,6 +257,7 @@ internal static class AssistantChecks
         public TaskCompletionSource Continue { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource VoicePending { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource FinishVoice { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool HoldNext { get; set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
@@ -224,8 +266,9 @@ internal static class AssistantChecks
             if (request.Headers.Authorization?.ToString() != $"Bearer offline-{Bodies.Count}" ||
                 request.Headers.Contains("api-key"))
                 throw new InvalidOperationException("The credential must be consulted for each new request");
-            if (body.Contains("voice-cancel"))
+            if (HoldNext || body.Contains("voice-cancel"))
             {
+                HoldNext = false;
                 VoicePending.SetResult();
                 await FinishVoice.Task;
             }

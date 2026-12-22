@@ -13,7 +13,7 @@
             <TextBlock TextWrapping="Wrap" Width="384"
                        Text="允许看屏：每轮自动截取此窗口的新画面，随语音终稿发送给 Azure Terra，不再逐张确认。" />
         </CheckBox>
-        <CheckBox x:Name="ControlList" Click="Changed" Content="允许控制：按明确口令小幅滚动聚焦列表，不授予看屏" />
+        <CheckBox x:Name="ControlList" Click="Changed" Content="允许控制：按明确口令小幅滚动聚焦列表，单选此项不截屏" />
         <TextBlock x:Name="Notice" TextWrapping="Wrap" Margin="0,10" Foreground="#75420E" />
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
             <Button IsCancel="True" Padding="12,6" Content="取消并停止" />
