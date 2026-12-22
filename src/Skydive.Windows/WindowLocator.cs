@@ -35,7 +35,7 @@ internal static class WindowLocator
             return await WindowOcr.EncodePreviewAsync(bitmap, token);
         });
 
-    private static async Task<T> RunReaderAsync<T>(
+    internal static async Task<T> RunReaderAsync<T>(
         WindowFrame frame, CancellationToken cancellation, Func<CancellationToken, Task<T>> read)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -71,7 +71,7 @@ internal static class WindowLocator
         }
     }
 
-    private static (ControlMatch Match, bool SafeForPixels) ReadControls(
+    internal static (ControlMatch Match, bool SafeForPixels) ReadControls(
         WindowFrame frame, string? query, CancellationToken cancellation)
     {
         var root = AutomationElement.FromHandle(frame.Target.Handle);
