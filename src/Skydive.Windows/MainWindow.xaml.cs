@@ -21,9 +21,15 @@ public partial class MainWindow : Window
     private HighlightWindow? _highlight;
     private PixelRect? _marked;
 
-    public MainWindow()
+    internal AssistantPane Assistant { get; }
+
+    public MainWindow() : this(new AssistantPane()) { }
+
+    internal MainWindow(AssistantPane assistant)
     {
+        Assistant = assistant;
         InitializeComponent();
+        AssistantTab.Content = assistant;
         Height = Math.Clamp(SystemParameters.WorkArea.Height - 20, MinHeight, Height);
         if (!WindowOcr.HasPackageIdentity)
         {
@@ -34,7 +40,7 @@ public partial class MainWindow : Window
         SourceInitialized += (_, _) => HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(WindowMessage);
         StateChanged += (_, _) =>
         {
-            if (WindowState == WindowState.Minimized) Assistant.StopDictation();
+            if (WindowState == WindowState.Minimized) Assistant.StopVoice();
         };
         SystemEvents.SessionSwitch += OnSessionSwitch;
         Closed += (_, _) =>
@@ -55,7 +61,7 @@ public partial class MainWindow : Window
     {
         if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionLogoff
             or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
-            Dispatcher.InvokeAsync(Assistant.StopDictation);
+            Dispatcher.InvokeAsync(Assistant.StopVoice, DispatcherPriority.Send);
     }
 
     internal void HideTools()

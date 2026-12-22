@@ -5,7 +5,8 @@ using System.Text.Json;
 
 namespace Skydive.Core;
 
-public readonly record struct DictationUpdate(string Text, bool Finishing = false);
+public enum VoicePhase { Listening, Speaking, Recognizing }
+public readonly record struct VoiceUpdate(VoicePhase Phase, string Text = "");
 
 public sealed class VoiceLive : IDisposable
 {
@@ -18,7 +19,7 @@ public sealed class VoiceLive : IDisposable
     public void Dispose() => _transport.Dispose();
 
     public async Task<string> TranscribeAsync(AzureConnection connection, IAsyncEnumerable<byte[]> audio,
-        IProgress<DictationUpdate> progress, CancellationToken cancellation)
+        IProgress<VoiceUpdate> progress, CancellationToken cancellation)
     {
         var authorization = await connection.AuthorizeAsync(cancellation).ConfigureAwait(false);
         using var socket = new ClientWebSocket();
@@ -33,7 +34,7 @@ public sealed class VoiceLive : IDisposable
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
-            throw new AssistantException("听写连接或识别超时，已停止。");
+            throw new AssistantException("语音连接或识别超时，已停止。");
         }
         catch (JsonException)
         {
@@ -46,13 +47,13 @@ public sealed class VoiceLive : IDisposable
             {
                 HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => AzureConnection.AccessDenied,
                 HttpStatusCode.TooManyRequests => "语音服务已达到速率限制，请稍后再试。",
-                _ => "未能完成 Voice Live 听写，已停止录音。请检查网络后重试。"
+                _ => "未能完成 Voice Live 转写，已停止录音。请检查网络后重试。"
             });
         }
     }
 
     internal static async Task<string> RunSessionAsync(WebSocket socket, IAsyncEnumerable<byte[]> audio,
-        IProgress<DictationUpdate> progress, CancellationTokenSource session)
+        IProgress<VoiceUpdate> progress, CancellationTokenSource session)
     {
         var token = session.Token;
         var buffer = new byte[65_536];
@@ -60,7 +61,7 @@ public sealed class VoiceLive : IDisposable
 
         // The microphone is a lazy stream: don't enumerate it before the server acknowledges the session.
         token.ThrowIfCancellationRequested();
-        session.CancelAfter(TimeSpan.FromSeconds(75));
+        session.CancelAfter(Timeout.InfiniteTimeSpan);
         var committing = new TaskCompletionSource();
         var receive = ReceiveTranscriptAsync(socket, buffer, committing.Task, progress, token);
         if (receive.IsCompleted) return await receive.ConfigureAwait(false);
@@ -74,19 +75,17 @@ public sealed class VoiceLive : IDisposable
         async Task UploadAsync()
         {
             bool started = false;
-            await foreach (var pcm in audio.WithCancellation(token).ConfigureAwait(false))
+            await foreach (var pcm in VoiceActivity.OneTurnAsync(audio, progress, token).ConfigureAwait(false))
             {
                 token.ThrowIfCancellationRequested();
-                if (pcm.Length is 0 or > SampleRate * 2 || pcm.Length % 2 != 0)
-                    throw new AssistantException("麦克风返回了无效的 PCM16 音频。");
-                if (!started) progress.Report(new DictationUpdate(""));
+                if (!started) session.CancelAfter(TimeSpan.FromSeconds(75));
                 started = true;
                 await SendAsync(socket, new { type = "input_audio_buffer.append", audio = pcm }, token)
                     .ConfigureAwait(false);
             }
             token.ThrowIfCancellationRequested();
             if (!started) throw new AssistantException("未收到麦克风音频，请检查输入设备。");
-            progress.Report(new DictationUpdate("", Finishing: true));
+            progress.Report(new VoiceUpdate(VoicePhase.Recognizing));
             session.CancelAfter(TimeSpan.FromSeconds(15));
             committing.SetResult();
             await SendAsync(socket, new { type = "input_audio_buffer.commit" }, token).ConfigureAwait(false);
@@ -125,11 +124,11 @@ public sealed class VoiceLive : IDisposable
             Text(format, "type") != "audio/pcm" || rate.ValueKind != JsonValueKind.Number ||
             !rate.TryGetInt32(out var hz) || hz != SampleRate ||
             Field(input, "turn_detection").ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))
-            throw new AssistantException("语音服务未确认本次听写设置，未开启麦克风。");
+            throw new AssistantException("语音服务未确认本次转写设置，未开启麦克风。");
     }
 
     private static async Task<string> ReceiveTranscriptAsync(WebSocket socket, byte[] buffer, Task committing,
-        IProgress<DictationUpdate> progress, CancellationToken token)
+        IProgress<VoiceUpdate> progress, CancellationToken token)
     {
         var confirmed = new StringBuilder();
         string? item = null;
@@ -140,11 +139,14 @@ public sealed class VoiceLive : IDisposable
             var type = Text(message, "type") ?? throw InvalidEvent();
             if (type != "input_audio_buffer.committed" && !type.StartsWith(Transcript, StringComparison.Ordinal))
                 continue;
-            if (Text(message, "item_id") is { } id && (item ??= id) != id) throw InvalidEvent();
+            string? id = Text(message, "item_id");
+            if (id != null && (string.IsNullOrWhiteSpace(id) || (item ??= id) != id)) throw InvalidEvent();
+            if (Field(message, "error").ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))
+                throw InvalidEvent();
             switch (type)
             {
                 case "input_audio_buffer.committed":
-                    if (!committing.IsCompleted || committed) throw InvalidEvent();
+                    if (!committing.IsCompleted || committed || id == null) throw InvalidEvent();
                     committed = true;
                     break;
                 case Transcript + "delta":
@@ -156,18 +158,22 @@ public sealed class VoiceLive : IDisposable
                     Report(confirmed.ToString() + (Text(message, "intermediate") ?? throw InvalidEvent()));
                     break;
                 case Transcript + "completed":
-                    if (!committed) throw InvalidEvent();
+                    if (!committed || id == null ||
+                        (Field(message, "status").ValueKind != JsonValueKind.Undefined &&
+                         Text(message, "status") != "completed")) throw InvalidEvent();
                     string text = Text(message, "transcript") ?? throw InvalidEvent();
-                    if (string.IsNullOrWhiteSpace(text)) throw new AssistantException("没有听清，请再试一次。");
                     if (text.Length > 4000) throw TooLong();
-                    return text;
+                    return text.Trim();
+                default:
+                    // Unknown terminal states, including cancellation, cannot precede a usable final.
+                    throw InvalidEvent();
             }
         }
 
         void Report(string text)
         {
             if (text.Length > 4000) throw TooLong();
-            progress.Report(new DictationUpdate(text, committing.IsCompleted));
+            progress.Report(new VoiceUpdate(committing.IsCompleted ? VoicePhase.Recognizing : VoicePhase.Speaking, text));
         }
     }
 
@@ -188,8 +194,9 @@ public sealed class VoiceLive : IDisposable
         }
         using var doc = JsonDocument.Parse(buffer.AsMemory(0, size));
         var root = doc.RootElement;
-        if (Text(root, "type") is "error" or Transcript + "failed" or "session.closed")
-            throw new AssistantException("语音服务未能完成本次听写，已丢弃临时转写。");
+        if (Text(root, "type") is "error" or Transcript + "failed" or "session.closed"
+            or "session.cancelled" or "input_audio_buffer.cleared")
+            throw new AssistantException("语音服务未能完成本次转写，已丢弃临时结果。");
         return root.Clone();
     }
 
@@ -199,6 +206,6 @@ public sealed class VoiceLive : IDisposable
     private static string? Text(JsonElement element, string name) =>
         Field(element, name) is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
 
-    private static AssistantException InvalidEvent() => new("听写事件不完整或顺序异常，未写入问题。");
-    private static AssistantException TooLong() => new("听写超过 4000 字，请分段输入。");
+    private static AssistantException InvalidEvent() => new("语音事件不完整或顺序异常，本轮未发送。");
+    private static AssistantException TooLong() => new("转写超过 4000 字，请分段提问。");
 }

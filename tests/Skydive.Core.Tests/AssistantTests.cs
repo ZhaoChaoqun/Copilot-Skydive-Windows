@@ -11,6 +11,7 @@ internal static class AssistantTests
 
     public static async Task RunAsync(Action<bool, string> check)
     {
+        await VoiceRequestsAsync(check);
         var blocked = new TestHandler((_, _) => throw new InvalidOperationException("Unexpected request"));
         using (var service = new AzureResponses(blocked))
         {
@@ -136,6 +137,75 @@ internal static class AssistantTests
             }
             catch (OperationCanceledException) { check(transport.Count == 1, "no retry on cancellation"); }
         }
+    }
+
+    private static async Task VoiceRequestsAsync(Action<bool, string> check)
+    {
+        var failed = new TestHandler((_, _) => throw new HttpRequestException(HttpRequestError.ConnectionError));
+        using (var once = new AzureResponses(failed))
+        {
+            try
+            {
+                await once.AskVoiceAsync(Profile, "once", [], null, new Recorder(), default);
+                check(false, "connection failure must surface");
+            }
+            catch (AssistantException) { check(failed.Count == 1, "a voice final is never retried"); }
+        }
+
+        int captures = 0;
+        var transport = new TestHandler((_, _) => StreamOf(Delta("say \"answer\"\ndone"), End));
+        using var service = new AzureResponses(transport);
+        var screen = new VoiceFrameSource(token =>
+        {
+            token.ThrowIfCancellationRequested();
+            return Task.FromResult(new WindowImage([0xff, (byte)++captures], 16, 16));
+        }, token => token.ThrowIfCancellationRequested());
+        for (int n = 1; n <= 2; n++)
+        {
+            await service.AskVoiceAsync(Profile, "current", [new("old", "private")], screen, new Recorder(), default);
+            using var body = JsonDocument.Parse(transport.LastBody);
+            var input = body.RootElement.GetProperty("input");
+            var parts = input[0].GetProperty("content");
+            check(captures == n && transport.Count == n && input.GetArrayLength() == 1 &&
+                parts[0].GetProperty("text").GetString() == "current" &&
+                parts[1].GetProperty("image_url").GetString() ==
+                    "data:image/jpeg;base64," + Convert.ToBase64String(new byte[] { 0xff, (byte)n }),
+                "one fresh authorized image per voice turn, isolated from history");
+        }
+
+        using var revoked = new CancellationTokenSource();
+        var delayed = new TaskCompletionSource<WindowImage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = service.AskVoiceAsync(Profile, "blocked", [], screen with
+        {
+            CaptureAsync = _ => { waiting.TrySetResult(); return delayed.Task; }
+        }, new Recorder(), revoked.Token);
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        revoked.Cancel();
+        delayed.SetResult(Picture);
+        try { await pending; check(false, "late capture sent"); }
+        catch (OperationCanceledException) { check(transport.Count == 2, "revoked while capturing: no POST"); }
+
+        int checks = 0;
+        var invalid = screen with
+        {
+            RequireCurrent = _ =>
+            {
+                if (++checks == 2) throw new AssistantException("changed");
+            }
+        };
+        try
+        {
+            await service.AskVoiceAsync(Profile, "changed", [], invalid, new Recorder(), default);
+            check(false, "stale screen sent");
+        }
+        catch (AssistantException) { check(checks == 2 && transport.Count == 2, "recheck after capture, before POST"); }
+        try
+        {
+            await service.AskVoiceAsync(Profile, "removed", [], screen, new Recorder(), revoked.Token);
+            check(false, "revoked screen used");
+        }
+        catch (OperationCanceledException) { check(captures == 3 && transport.Count == 2, "no capture after stop"); }
     }
 
     private static async Task RejectAsync(HttpResponseMessage response, WindowImage? image,

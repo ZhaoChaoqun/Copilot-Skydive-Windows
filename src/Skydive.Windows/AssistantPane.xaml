@@ -104,18 +104,24 @@
                          AutomationProperties.Name="问题" PreviewKeyDown="OnQuestionKeyDown" />
                 <TextBox x:Name="Interim" Visibility="Collapsed" IsReadOnly="True" IsUndoEnabled="False"
                          TextWrapping="Wrap" MaxHeight="72" Background="#F2F7FF" BorderThickness="0"
-                         AutomationProperties.Name="临时听写" VerticalScrollBarVisibility="Auto" />
+                         AutomationProperties.Name="临时转写" VerticalScrollBarVisibility="Auto" />
+                <DockPanel x:Name="VoiceStrip" Visibility="Collapsed" Margin="0,6,0,0">
+                    <Button x:Name="Permissions" DockPanel.Dock="Right" Click="ChooseVoiceWindow"
+                            Padding="8,4" Content="窗口权限" />
+                    <TextBlock x:Name="VoiceState" VerticalAlignment="Center" Foreground="#A71B35"
+                               FontWeight="SemiBold" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                </DockPanel>
                 <DockPanel Margin="0,10,0,4">
                     <Button x:Name="SendButton" DockPanel.Dock="Right" Content="发送文字" Background="#1356A5"
                             BorderBrush="#1356A5" Foreground="White" Click="Send" />
                     <Button x:Name="StopButton" DockPanel.Dock="Right" Content="停止" Margin="0,0,8,0"
                             IsEnabled="False" Click="Stop" />
-                    <Button x:Name="VoiceButton" DockPanel.Dock="Right" Content="语音输入" Margin="0,0,8,0"
-                            Click="ToggleDictation" />
+                    <Button x:Name="VoiceButton" DockPanel.Dock="Right" Content="语音对话" Margin="0,0,8,0"
+                            ClickMode="Press" Click="ToggleVoice" />
                     <TextBlock x:Name="Scope" VerticalAlignment="Center" FontSize="12" Foreground="#425C71"
                                TextWrapping="Wrap" Text="Ctrl+Enter 发送 · 附最近 4 轮纯文字" />
                 </DockPanel>
-                <TextBlock Text="语音输入会把麦克风音频实时发送给 MAI 转写，只生成草稿。"
+                <TextBlock Text="语音片段发给 MAI，终稿自动发给 Terra。默认不看屏、不控制；再次点麦克风停止并撤销权限。"
                            FontSize="12" Foreground="#526A82" TextWrapping="Wrap" Margin="0,3,0,0" />
                 <TextBlock x:Name="Status" TextWrapping="Wrap" FontSize="13" Foreground="#315C7A"
                            AutomationProperties.LiveSetting="Polite" Margin="0,6,0,0"

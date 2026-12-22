@@ -2,7 +2,7 @@
 
 **设计基线：** 2026-12-22 · [原始双栈版本 `836b813`][base] · [当前对照版本 `3109744`][current] · [Windows 运行说明](../README.md)
 
-**当前交付：M2.2 悬浮助手预览。** [HUD](../src/Skydive.Windows/HudWindow.xaml.cs) 是唯一默认可见的窗口。它与按需显示的完整面板共用文字草稿、会话和停止逻辑。窗口预览与授权只在完整面板内进行，收起时撤销。文字、图文和听写复用 Azure CLI 账号；听写只生成草稿，图文标注只显示在预览图上。本地定位和预览无需登录。
+**当前交付：M2.2 悬浮助手与级联语音。** [HUD](../src/Skydive.Windows/HudWindow.xaml.cs) 与完整面板共用[语音会话](../src/Skydive.Windows/AssistantPane.Voice.cs)，默认不开麦。语音终稿自动送入 Responses，独立于文字草稿。手动图文仍须逐张确认；语音看屏另按本次会话、单个前台窗口授权。各云端请求复用 Azure CLI 身份，本地定位和预览无需登录。
 
 **上游变化：** 在 [78 个提交的增量][delta] 中，macOS 删除了 Python、旧 `RealtimeClient` 和 AX 定位器，改为[独立语音转写与 Responses][transport]、[Wire 分行命令][wire]及[34 个执行器工具][registry]。因此 M2 不再围绕旧函数调用协议实现。Windows 保留本地 UIA、OCR、窗口检查和独立授权，不照搬简化后的[输入守卫][gate]、截图归档或提前切窗。
 
@@ -90,7 +90,7 @@ flowchart LR
 <a id="session"></a>
 ## 3. 会话与协议：先确定什么时候绝不能执行
 
-**本版可运行路径。** [AssistantPane](../src/Skydive.Windows/AssistantPane.xaml.cs) 为每个操作创建独立取消源；清空、离页、断开和停止都会令旧回调失效。[AzureResponses](../src/Skydive.Core/AzureResponses.cs) 使用 .NET SSE 解析器，按响应 ID 核对事件，区分增量、全文及终态。纯文字按增量展示，最多带最近 4 轮已完成文字；图片只随单次确认发送，图文不带历史也不写回历史。`store` 固定为 `false`，不续接服务端会话。
+**本版可运行路径。** [AssistantPane](../src/Skydive.Windows/AssistantPane.xaml.cs) 为操作创建独立取消源；清空、离页、断开和停止都会令旧回调失效。[AzureResponses](../src/Skydive.Core/AzureResponses.cs) 按响应 ID 核对 SSE 增量、全文与终态。纯文字最多带最近 4 轮成功问答；手动确认的图片或语音会话授权的新帧只随当前问题发送，不带历史也不写回历史。`store` 固定为 `false`，不续接服务端会话。
 
 **图文输出。** [WirePreview](../src/Skydive.Core/WirePreview.cs) 接收 `say "JSON 字符串"`、`done` 以及可选的 `move x y`、`click x y` 加 `left`、`right`、`middle` 或 `double`。位置必须在图内；相对位移必须有同图内的前序锚点，不读真实鼠标位置。收到完整成功终态且正文、结束标记有效后，最多显示最后一个位置；没有任何命令被转发给桌面。纯文字回答按普通文本呈现，绝不作为指令解释。
 
@@ -104,7 +104,7 @@ sequenceDiagram
     participant S as 会话
     participant W as Windows
     participant R as Responses 服务
-    U->>S: 提交文字或确认发送听写草稿
+    U->>S: 提交文字或由语音终稿自动起轮
     opt 需要桌面且已单独授权
         S->>W: 验证窗口与可分享范围
         W-->>S: 目标身份和经授权的画面
@@ -123,7 +123,8 @@ sequenceDiagram
 ```
 
 - **文字与图片。** 纯文字不用开麦或截屏。当前不跨请求保留图片。将来如引入多图观察，按独立授权及总预算限制帧数；裁图只替换图片部分并使旧服务端链失效，不删除原问题。默认不请求服务端留存，不把模型窗口淘汰当成历史删除。
-- **后续连续语音。** 用户明确开启后才申请麦克风。先按上游 40 ms（1,920 字节）分包验证。开口时先停旧轮；临时转写仅显示，不激活应用。用发话 ID 区分迟到、重复和新发话，只有用户确认的终稿能触发一次推理。静音清缓存，手动停止不能自动重连。
+- **级联语音。** 采用半双工轮次。每轮独立握手，客户端按 20 ms 帧分析去直流能量与过零次数；300 ms 内至少 240 ms 有声才上传，保留最多 500 ms 含起音的预卷。连续 800 ms 静音或含预卷 60 秒封口，释放设备并提交一次。空终稿继续监听；故障停会话。生成回答时不开麦，成功后才重新协商下一轮。不按文本去重。
+- **语音窗口授权。** 旧轮先取消，窗口、看屏、控制默认均未选择。会话限定单个前台目标，换窗、失焦、边界或 DPI 变化即撤权。获准看屏时在终稿和认证后才走 `WindowLocator.PreviewAsync`，UIA 前后检查，发送前再验证帧及取消令牌；不预取、不沿用手动图。控制需另行授权，只有完整方向口令才可尝试绑定当前帧，模型回答及图片不产生授权。没有执行器时明确未执行。
 - **工具。** SSE 按完整事件解码，Wire 再按行解析，处理 UTF-8 分片、转义、拆开的 CRLF 和末行。未知命令或无效参数拒绝，不自动补坐标。可流式显示无副作用的文本，但动作等 `response.completed`、当前授权和窗口复核都通过才放行。`response.failed`、`response.incomplete`、取消或无终态断流不得触发写入。
 - **闭环。** 观察、界面变化、失败或截断后压制过早的 `say` / `done`，等队列排空再送一次 `[WIRE_RESULTS]`；纯标注无需反复续答。切换窗口后废弃旧坐标及输入，`type_submit` 不绕过确认。达到预算时只允许总结，不接受新动作。
 - **预算与故障。** 每轮最多 16 次工具调用，包含观察；达到上限后不再调工具，明确返回未完成。对连接、识别、工具和整轮分别设超时；重连只恢复经用户允许的文字上下文，不重放动作、陈旧帧或待发音频。内容过滤、权限拒绝、未知终态都应明确提示，不能换后端或重发相同内容规避。
@@ -133,8 +134,8 @@ sequenceDiagram
 
 | 接口 | 固定部署与 Windows 约束 |
 |---|---|
-| Azure OpenAI Responses | 文字和图文向 `https://your-resource.openai.azure.com/openai/v1/responses` 发送 POST 请求，部署为 `gpt-4.1`，以 SSE（`text/event-stream`）读取。纯文字仅在首个事件前特定连接错误时最多重试一次；收到事件后不自动重试。图文不自动重发。当前不使用 `previous_response_id` |
-| Azure Voice Live 转写 | [VoiceLive](../src/Skydive.Core/VoiceLive.cs) 单独连接 `wss://your-resource.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription`，在 `session.update` 中指定 `azure-streaming-asr`。收到 `session.updated` 确认后才用 WASAPI 采集并实时发送 24 kHz 单声道 PCM16 音频。`delta` 累加，`intermediate` 替换临时后缀，客户端显式提交，只有同一条目的 `completed` 可写入草稿 |
+| Azure OpenAI Responses | 向 `https://your-resource.openai.azure.com/openai/v1/responses` 发送 POST，部署为 `gpt-4.1`，以 SSE 读取。仅键入的纯文字可在首个事件前特定连接错误时重试一次；语音和图文均不重发。不使用 `previous_response_id` |
+| Azure Voice Live 转写 | [VoiceLive](../src/Skydive.Core/VoiceLive.cs) 单独连接 `wss://your-resource.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription`，指定 `azure-streaming-asr` 和 `turn_detection: null`。确认设置后才采集 24 kHz 单声道 PCM16。[本地 VAD](../src/Skydive.Core/VoiceActivity.cs) 判定端点；`delta`、`intermediate` 只展示。仅接受本连接确认提交后同一条目首个 `completed`，非空才起轮 |
 | 历史 Realtime / 云定位 | 不作为 M2 主路径。独立云定位请求须另获许可，不能沿用本地 OCR 的勾选，也不能绕过窗口限制 |
 
 上游[图片水位策略][watermark]在未显式限量时满 40 张裁至 15，遇到特定图片限制错误再降至 12 并重建链。Windows 当前每次仅允许一张预览图，不保存截图历史。模型、部署名、版本、图像和转写能力以实际服务契约和经授权的试验结果为准。无配置时仍可使用本地定位。
@@ -225,22 +226,22 @@ sequenceDiagram
 | 读窗口 / UIA / 本地 OCR | 用户选择明确窗口；过滤自身、密码管理器、登录和系统认证界面。`IsPassword`、遮罩不明、受保护内容均按敏感处理 | 失焦、锁屏、窗口重建或撤销后丢弃帧、控件 ID 和待处理观察 |
 | 发送给模型 | 明示服务、目标与数据类型。文字、屏幕像素、OCR/控件文本、音频分别授权；默认不上传桌面。先遮盖，再缩放、编码或记录；不能可靠脱敏则拒发 | 授权变化时清空待发送内容；UI 标明已发送的数据不能从本地撤回 |
 | 控制桌面 | 默认只读。用户对本轮、该窗口和动作类型明确授权；屏幕内容和模型输出不能扩大授权。密码、系统授权、终端执行、支付、对外发送和破坏性操作首版交还用户 | 目标身份不一致、权限未知或用户接管立刻停；不切到其他程序继续 |
-| 麦克风 | 默认关闭。点 **语音输入** 后单次听写最多 60 秒。**完成听写** 只生成草稿，不自动请求 GPT 或上传图片 | 停止或离页取消听写、释放设备并丢弃迟到结果，不能撤回已发送的音频 |
+| 麦克风 | 默认关闭。点 **语音对话** 后连续分轮，终稿自动提问，窗口权限另授 | 停止或离页释放设备、撤权并丢弃迟到结果，不能撤回已发送的数据 |
 | 诊断 | 默认不记录正文、画面或音频。用户启用后仅写白名单事件名、匿名会话号、用时、计数和错误码至 `%LOCALAPPDATA%\CopilotSkydive\Logs` | 按天轮转，建议保留 7 天，可一键清除。异常原文、请求头、窗口标题和工具参数也不入日志 |
 
-**身份与登录。** 两个部署都固定使用 `your-resource`。应用通过 [AzureCliCredential](../src/Skydive.Windows/AzureCliSignIn.cs) 使用 Azure CLI 当前账号，按 `https://ai.azure.com/.default` 请求 Microsoft Entra 访问令牌，分别在 HTTPS 请求和 WebSocket 握手中使用 Bearer 认证。未登录时可在完整面板点 **重新登录** 或运行 `az login`；账号须有相应部署的访问权限。应用不提供 Azure 设置或 API 密钥入口，不导入端点环境变量，也不直接回退到 Windows Web Account Manager。两路均禁止重定向。本地定位不请求令牌。[听写预检](../src/Skydive.Windows/Microphone.cs) 在请求令牌前检查默认输入端点；缺少设备、访问被拒、独占和格式错误分别提示，只有服务确认设置后才开始录音。
+**身份与登录。** 两个部署都固定使用 `your-resource`。应用通过 [AzureCliCredential](../src/Skydive.Windows/AzureCliSignIn.cs) 使用 Azure CLI 当前账号，按 `https://ai.azure.com/.default` 请求 Microsoft Entra 访问令牌，分别在 HTTPS 请求和 WebSocket 握手中使用 Bearer 认证。未登录时可在完整面板点 **重新登录** 或运行 `az login`；账号须有相应部署的访问权限。应用不提供 Azure 设置或 API 密钥入口，不导入端点环境变量，也不直接回退到 Windows Web Account Manager。两路均禁止重定向。本地定位不请求令牌。[语音预检](../src/Skydive.Windows/Microphone.cs) 在请求令牌前检查默认输入端点；缺少设备、访问被拒、独占和格式错误分别提示，只有服务确认设置后才开始录音。
 
 <a id="delivery"></a>
 ## 7. 交付计划与验收
 
-**顺序：M0 → M1 → M2 → M2.1 → M3/M4 → M5。** M2.1 的单次听写不等于语音控制。M3 与 M4 可分别开发；只有两条线同时通过取消与授权测试，才能开启语音控制。下表为单名熟悉 Windows 桌面开发的工程师的初估，不含外部部署审批、企业签名与设备采购。
+**顺序：M0 → M1 → M2 → M2.2 → M3/M4 → M5。** 级联语音不等于桌面控制。M3 与 M4 可分别开发；只有两条线同时通过取消与授权测试，才能开启语音控制。下表为单名熟悉 Windows 桌面开发的工程师的初估，不含外部部署审批、企业签名与设备采购。
 
 | 里程碑 | 交付切片 | 退出条件 | 预估人日 |
 |---|---|---|---|
 | M0 工程基线 | WPF 离线起点、几何核心、合成数据；与云和桌面权限隔离 | 无凭据可启动；负原点、独立缩放和越界拒绝可重复 | 1–2 |
 | M1 只读定位 | 授权目标、WGC、UIA、OCR 包身份验证、非激活高亮、DPI 失效 | 在自建测试窗用文字定位指定控件；切到同名窗、高 DPI 副屏或撤权时不误标、不上传、不点击 | 5–8 |
 | M2 文字会话 | Responses SSE 与 Wire、流式回答、单次图文问答与预览图标注 | 纯文字不启动麦克风；图文单次授权，不带历史；取消或断流后不标注 | 4–6 |
-| M2.1 单次听写 | Azure CLI 身份、固定部署、WASAPI 与 Voice Live 转写 | 握手前不开麦，听写只生成草稿，停止或离页后不回填、不发起推理 | — |
+| M2.2 级联语音 | HUD 与面板、Azure CLI、WASAPI、本地端点与 Voice Live | 握手前不开麦；连续两轮各发一次；停止后不再发送；窗口权限独立、可撤销 | — |
 | M3 受控动作 | 输入许可、语义操作、指针与键盘、观察及失败归因、急停 | 隔离测试用户下只用鼠标点击计算器的 `123 × 45 =`，独立读回 `5535`；记事本输入中文和多行文本不提交；切窗、受保护框、接管后无新增动作 | 5–8 |
 | M4 连续语音 | VAD、静音、插话与设备变更 | 固定音频只起一轮；启动中停止不再开麦；插话后旧调用不投递，设备丢失可转文字 | 3–5 |
 | M5 兼容与分发 | 7 个 MCP 工具、CLI、诊断、热键、可访问性、签名 MSIX、x64/ARM64 | CLI/MCP 与 UI 走同一策略；干净机器安装、升级、卸载和回退均可复现，旧授权不被静默扩大 | 4–7 |
@@ -269,7 +270,7 @@ sequenceDiagram
 
 **M1 仍需实机验收：** 运行已签名 MSIX，在装有相应语言包的设备测试 OCR；把练习窗移到左侧与上方的不同缩放屏，验证取消后重新定位。当前不缓存跨请求的控件 ID，不提供任意区域、整屏抓取或自动操作。正式接入多步执行前，还要引入可跨请求追踪的帧 ID 和裁剪变换。
 
-**M2 / M2.1 验收边界：** [对话回放](../tests/Skydive.Core.Tests/AssistantTests.cs)和[听写回放](../tests/Skydive.Core.Tests/VoiceTests.cs)覆盖分片、握手、终态、音源释放和请求隔离；[应用检查](../tests/Skydive.Windows.Tests/AssistantChecks.cs)使用进程内替身、合成窗口验证本地预览、一次授权、标注、听写草稿和旧回调失效。这些检查不能替代真实 Azure 部署和麦克风联调，也不代表多步工具编排、连续语音或桌面控制已完成。
+**M2 / M2.2 验收边界：** [对话回放](../tests/Skydive.Core.Tests/AssistantTests.cs)和[语音回放](../tests/Skydive.Core.Tests/VoiceTests.cs)覆盖合成 PCM、预卷、噪声、停顿、上限、握手、终态、音源释放、窗口撤权和禁止重发；[应用检查](../tests/Skydive.Windows.Tests/AssistantChecks.cs)用替身与自建窗口覆盖 HUD、两轮级联、草稿与单图隔离、失败、停止和旧回调。不能替代真实 Azure 部署、麦克风和输入执行器联调。
 
 ### 7.3 上游持续变化时的判断规则
 

@@ -80,21 +80,18 @@
                     </TextBlock>
                 </Grid>
                 <Border Height="18" Width="1" Background="#C9D5E6" Margin="3,0,5,0" />
-                <Button x:Name="Mic" Click="Speak" IsEnabled="{Binding IsEnabled}"
-                        ToolTip="语音输入 · 实时发送音频给 MAI，仅生成草稿" AutomationProperties.Name="{Binding Content}">
-                    <Path Stroke="#244367" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round">
-                        <Path.Style>
-                            <Style TargetType="Path">
-                                <Setter Property="Data" Value="M 5,4 A 3,3 0 0 1 11,4 L 11,10 A 3,3 0 0 1 5,10 Z M 1.5,9 A 6.5,6.5 0 0 0 14.5,9 M 8,16 L 8,19" />
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding Content}" Value="完成听写">
-                                        <Setter Property="Data" Value="M 1,10 L 7,15 L 17,3" />
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </Path.Style>
-                    </Path>
+                <Button x:Name="Mic" Click="Speak" ClickMode="Press" IsEnabled="{Binding IsEnabled}"
+                        ToolTip="{Binding ToolTip}" AutomationProperties.Name="{Binding Content}">
+                    <Path Stroke="#244367" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                          Data="M 5,4 A 3,3 0 0 1 11,4 L 11,10 A 3,3 0 0 1 5,10 Z M 1.5,9 A 6.5,6.5 0 0 0 14.5,9 M 8,16 L 8,19" />
                 </Button>
+                <StackPanel x:Name="VoiceBar" Orientation="Horizontal" Visibility="{Binding Visibility}">
+                    <TextBlock x:Name="VoiceBadge" Text="{Binding Text}" ToolTip="{Binding ToolTip}"
+                               MaxWidth="310" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                               Foreground="#A71B35" FontWeight="SemiBold" AutomationProperties.LiveSetting="Polite" />
+                    <Button x:Name="WindowPermission" Click="VoiceWindow" Content="{Binding Content}"
+                            ToolTip="为本次语音单独授权一个窗口，停止即撤销" />
+                </StackPanel>
                 <Button x:Name="SendButton" Click="Send" Visibility="Collapsed" ToolTip="发送 (Enter)"
                         Background="#255BD3" Foreground="White" AutomationProperties.Name="发送文字">
                     <Path Data="M 1,8 L 8,1 L 15,8 M 8,1 L 8,16" StrokeThickness="2" StrokeLineJoin="Round"
