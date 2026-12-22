@@ -63,5 +63,42 @@ Check(ControlLocator.Find(" ２１ ", window, [new("21", left), new("21", new(-1
 await AssistantTests.RunAsync(Check);
 InputRehearsalTests.Run(Check);
 await VoiceTests.RunAsync(Check);
+await Skydive.Core.Tests.WireAndTerraTests.RunAsync(Check);
+await Skydive.Core.Tests.AgentLoopAndStorageTests.RunAsync(Check);
+await Skydive.Core.Tests.FullDuplexVoiceTests.RunAsync(Check);
+
+// Eval suite dry-run & storage isolation verification
+{
+    string prodRoot = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "CopilotSkydive", "telemetry");
+    bool refusedProd = false;
+    try { EvalRunner.AssertIsolatedStorage(prodRoot); }
+    catch (InvalidOperationException) { refusedProd = true; }
+    Check(refusedProd, "EvalRunner refuses production CopilotSkydive storage directory");
+
+    string? evalJson = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "evals", "windows_core_cases.json"));
+    if (!File.Exists(evalJson))
+        evalJson = Path.GetFullPath(Path.Combine(Environment.CurrentDirectory, "evals", "windows_core_cases.json"));
+    Check(File.Exists(evalJson), $"Windows eval suite JSON exists ({evalJson})");
+    if (File.Exists(evalJson))
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"skydive-eval-test-{Guid.NewGuid():N}");
+        try
+        {
+            var suite = EvalRunner.LoadSuite(evalJson);
+            var evalReport = await EvalRunner.RunDryRunAsync(suite, SkydiveWireProtocol.Default, tempRoot);
+            Check(evalReport.IsolatedStorageVerified && evalReport.TotalCases == 6,
+                $"Eval dry-run executed all 6 core scenarios (ran {evalReport.TotalCases})");
+            foreach (var r in evalReport.Results)
+                Check(r.Passed, $"Eval case [{r.Id}] ({r.Name}): {(r.Passed ? "PASS" : string.Join("; ", r.Failures))}");
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+}
+
 Console.WriteLine($"{total - failures}/{total} passed");
 return failures == 0 ? 0 : 1;

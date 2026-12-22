@@ -1,0 +1,371 @@
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using System.Windows.Threading;
+using Skydive.Core;
+
+namespace Skydive.Windows;
+
+/// <summary>
+/// Full macOS-parity Windows Desktop Agent runtime host.
+/// Orchestrates multi-step AgentSession (TerraResponsesClient + SkydiveWire v1 + DesktopEnvironmentAdapter +
+/// OverlayPresenter + TelemetryLogger/HTML Replay + ScreenHistoryArchive + VFSMemoryStore) together with
+/// full-duplex barge-in cascaded voice (AudioCaptureEngine + AcousticTurnDetector + PersistentVoiceClient).
+/// Lazy on construction: never touches microphone, screen, or Azure until user initiates an action.
+/// </summary>
+public sealed class DesktopAgentHost : IDisposable
+{
+    private readonly Dispatcher _dispatcher;
+    private readonly object _sync = new();
+    private readonly bool _telemetryEnabled;
+
+    private AzureConnection? _connection;
+    private TerraResponsesClient? _model;
+    private DesktopEnvironmentAdapter? _desktop;
+    private OverlayPresenter? _overlay;
+    private TelemetryLogger? _telemetry;
+    private ScreenHistoryArchive? _archive;
+    private VFSMemoryStore? _memory;
+    private AgentSession? _session;
+
+    private AudioCaptureEngine? _audioEngine;
+    private PersistentVoiceClient? _voiceClient;
+    private CancellationTokenSource? _voiceCts;
+
+    private bool _desktopAgentMode = true;
+    private bool _screenAccessEnabled = true;
+    private bool _desktopControlEnabled = true;
+    private bool _voiceActive;
+    private bool _disposed;
+
+    public event Action<AgentHudSnapshot>? SnapshotChanged;
+    public event Action<string>? LiveMessageChanged;
+    public event Action<double, double>? AudioLevelChanged;
+    public event Action<StyleAnswerAction>? AnswerStyleChanged;
+
+    public DesktopAgentHost(Dispatcher? dispatcher = null, bool telemetryEnabled = true)
+    {
+        _dispatcher = dispatcher ?? Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
+        _telemetryEnabled = telemetryEnabled;
+    }
+
+    public bool DesktopAgentMode
+    {
+        get => _desktopAgentMode;
+        set
+        {
+            _desktopAgentMode = value;
+            _screenAccessEnabled = value;
+            _desktopControlEnabled = value;
+            if (_session != null)
+            {
+                _session.ScreenAccessEnabled = value;
+                _session.DesktopControlEnabled = value;
+            }
+            RaiseSnapshot(value ? "桌面 Agent 模式已开启（看屏+控制）" : "已切换为仅对话模式");
+        }
+    }
+
+    public bool VoiceActive => _voiceActive;
+
+    public bool IsBusy
+    {
+        get
+        {
+            var state = _session?.Snapshot.State ?? AgentSessionState.Idle;
+            return _voiceActive || state is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
+        }
+    }
+
+    public string TelemetryDirectory =>
+        _telemetry?.TelemetryDirectory ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "CopilotSkydive", "telemetry");
+
+    public void RememberExternalForeground() => _desktop?.AppTracker.RememberCurrentForeground();
+
+    public async Task<AgentTurnReport> SubmitTextAsync(string prompt, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var session = EnsureSession();
+        session.ScreenAccessEnabled = _screenAccessEnabled;
+        session.DesktopControlEnabled = _desktopControlEnabled;
+
+        var report = await session.SubmitTurnAsync(prompt, fromVoice: false, ct).ConfigureAwait(false);
+        TryFlushHtmlReplay();
+        return report;
+    }
+
+    public Task ToggleVoiceAsync()
+    {
+        if (_voiceActive)
+            return StopVoiceAsync();
+        return StartVoiceAsync();
+    }
+
+    public Task StartVoiceAsync()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_voiceActive) return Task.CompletedTask;
+
+        AudioCaptureEngine.RequireInputDevice();
+        var session = EnsureSession();
+        session.ScreenAccessEnabled = _screenAccessEnabled;
+        session.DesktopControlEnabled = _desktopControlEnabled;
+
+        var audio = new AudioCaptureEngine();
+        audio.LevelChanged += (rms, peak) => AudioLevelChanged?.Invoke(rms, peak);
+        audio.DiagnosticMessage += msg => DispatchMessage(msg);
+
+        var voice = new PersistentVoiceClient(_connection!, connectOnStart: false);
+        voice.SpeechStarted += utteranceId =>
+        {
+            // Full-duplex barge-in: immediately interrupt any running turn and pre-fetch fresh screen frame!
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await session.InterruptAsync("voice_barge_in").ConfigureAwait(false);
+                    if (_screenAccessEnabled)
+                        await session.PreFetchVoiceFrameAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort prefetch; errors surface if turn actually runs.
+                }
+            });
+            RaiseSnapshot("正在聆听…（支持随时打断）");
+        };
+
+        voice.TranscriptReceived += ev =>
+        {
+            if (!ev.IsFinal)
+            {
+                if (!string.IsNullOrWhiteSpace(ev.Text))
+                    DispatchMessage(ev.Text);
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(ev.Text))
+                return;
+
+            string finalTranscript = ev.Text.Trim();
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var report = await session.SubmitTurnAsync(finalTranscript, fromVoice: true).ConfigureAwait(false);
+                    TryFlushHtmlReplay();
+                    if (!string.IsNullOrWhiteSpace(report.FinalSay))
+                        DispatchMessage(report.FinalSay);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    DispatchMessage($"执行失败：{ex.Message}");
+                }
+            });
+        };
+
+        voice.Faulted += ex =>
+        {
+            DispatchMessage(ex is AssistantException ? ex.Message : $"语音连接异常：{ex.Message}");
+            _ = StopVoiceAsync();
+        };
+
+        var cts = new CancellationTokenSource();
+        lock (_sync)
+        {
+            _audioEngine = audio;
+            _voiceClient = voice;
+            _voiceCts = cts;
+            _voiceActive = true;
+        }
+
+        voice.Start(audio.Capture40msChunksAsync(cts.Token), cts.Token);
+        RaiseSnapshot("全双工语音监听中 · 可随时开口或打断");
+        return Task.CompletedTask;
+    }
+
+    public async Task StopVoiceAsync()
+    {
+        PersistentVoiceClient? voice;
+        CancellationTokenSource? cts;
+        lock (_sync)
+        {
+            voice = _voiceClient;
+            cts = _voiceCts;
+            _voiceClient = null;
+            _voiceCts = null;
+            _audioEngine = null;
+            _voiceActive = false;
+        }
+
+        try { cts?.Cancel(); } catch { }
+        if (voice != null)
+        {
+            try { await voice.StopAsync().ConfigureAwait(false); } catch { }
+            voice.Dispose();
+        }
+        cts?.Dispose();
+        RaiseSnapshot("语音已关闭");
+    }
+
+    public async Task EmergencyStopAsync(string reason = "user_emergency_stop")
+    {
+        await StopVoiceAsync().ConfigureAwait(false);
+        if (_session != null)
+            await _session.InterruptAsync(reason).ConfigureAwait(false);
+        if (_desktop != null)
+            await _desktop.ReleaseAllHeldInputsAsync().ConfigureAwait(false);
+        TryFlushHtmlReplay();
+        RaiseSnapshot("已紧急停止，所有按住的键位已释放");
+    }
+
+    public Task ClearOverlaysAsync()
+    {
+        if (_overlay == null) return Task.CompletedTask;
+        return _overlay.ClearAllAsync();
+    }
+
+    public void ResetConversation()
+    {
+        _session?.ResetSession();
+        RaiseSnapshot("已开启新对话");
+    }
+
+    public string? OpenLogsAndReplayFolder()
+    {
+        string? reportPath = TryFlushHtmlReplay();
+        string dir = TelemetryDirectory;
+        Directory.CreateDirectory(dir);
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = reportPath != null && File.Exists(reportPath) ? reportPath : dir,
+                UseShellExecute = true
+            });
+        }
+        catch
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
+            }
+            catch { }
+        }
+        return reportPath ?? dir;
+    }
+
+    private AgentSession EnsureSession()
+    {
+        lock (_sync)
+        {
+            if (_session != null) return _session;
+
+            _connection ??= AzureCliSignIn.Connect();
+            _model ??= new TerraResponsesClient(_connection, new TerraClientOptions(
+                EnableChaining: true,
+                ImageHighWatermark: 40,
+                ImageTargetAfterPrune: 15,
+                ImageEmergencyTarget: 12));
+            _desktop ??= new DesktopEnvironmentAdapter();
+            _overlay ??= new OverlayPresenter(_dispatcher);
+            _overlay.AnswerStyleChanged += style => AnswerStyleChanged?.Invoke(style);
+
+            string telemetryDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "CopilotSkydive", "telemetry");
+            string memoryDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "CopilotSkydive", "memory");
+
+            _telemetry ??= _telemetryEnabled
+                ? new TelemetryLogger(telemetryDir, saveFrames: true)
+                : null;
+            ITelemetrySink sink = _telemetry != null ? _telemetry : NullTelemetrySink.Instance;
+            _archive ??= new ScreenHistoryArchive(Path.Combine(telemetryDir, "archive"));
+            _memory ??= new VFSMemoryStore(memoryDir);
+
+            _session = new AgentSession(
+                _model,
+                SkydiveWireProtocol.Default,
+                _desktop,
+                _overlay,
+                sink,
+                _archive,
+                _memory,
+                new AgentSessionOptions
+                {
+                    MaxStepsPerTurn = 40,
+                    MaxContinuationScreenshots = 5,
+                    SettleMaxWaitMs = 900,
+                    AllowDesktopControl = _desktopControlEnabled,
+                    EnableAutoCaptureOnTurnStart = true
+                },
+                crosshairAnnotator: ScreenCaptureService.DrawCrosshairOnJpeg);
+
+            _session.ScreenAccessEnabled = _screenAccessEnabled;
+            _session.DesktopControlEnabled = _desktopControlEnabled;
+            _session.SnapshotChanged += snap =>
+            {
+                var merged = snap with { VoiceActive = _voiceActive };
+                SnapshotChanged?.Invoke(merged);
+            };
+            _session.SayUpdated += text => DispatchMessage(text);
+            return _session;
+        }
+    }
+
+    private string? TryFlushHtmlReplay()
+    {
+        try { return _telemetry?.GenerateHtmlReport(); }
+        catch { return null; }
+    }
+
+    private void DispatchMessage(string message) =>
+        LiveMessageChanged?.Invoke(message);
+
+    private void RaiseSnapshot(string statusText)
+    {
+        var current = _session?.Snapshot;
+        var snap = current != null
+            ? current with
+            {
+                StatusText = statusText,
+                VoiceActive = _voiceActive,
+                DesktopControlEnabled = _desktopControlEnabled,
+                ScreenAccessEnabled = _screenAccessEnabled
+            }
+            : new AgentHudSnapshot(
+                _voiceActive ? AgentSessionState.Listening : AgentSessionState.Idle,
+                statusText,
+                string.Empty,
+                string.Empty,
+                0,
+                0,
+                Array.Empty<string>(),
+                _voiceActive,
+                _desktopControlEnabled,
+                _screenAccessEnabled);
+        SnapshotChanged?.Invoke(snap);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        try { _voiceCts?.Cancel(); } catch { }
+        try { _voiceClient?.Dispose(); } catch { }
+        try { _voiceCts?.Dispose(); } catch { }
+        try { _session?.Dispose(); } catch { }
+        try { _desktop?.ReleaseAllHeldInputsAsync().GetAwaiter().GetResult(); } catch { }
+        try { _desktop?.Dispose(); } catch { }
+        try { _overlay?.Dispose(); } catch { }
+        try { _model?.Dispose(); } catch { }
+        try { _telemetry?.GenerateHtmlReport(); } catch { }
+        try { _telemetry?.Dispose(); } catch { }
+    }
+}

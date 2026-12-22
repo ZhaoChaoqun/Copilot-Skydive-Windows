@@ -105,6 +105,11 @@
                     <Path Fill="#344866" Data="M 1,1 h3 v3 h-3 Z M 7,1 h3 v3 h-3 Z M 13,1 h3 v3 h-3 Z" />
                     <Button.ContextMenu>
                         <ContextMenu Placement="Bottom">
+                            <MenuItem x:Name="AgentModeMenuItem" Header="桌面 Agent 模式（看屏+控制）" IsCheckable="True"
+                                      IsChecked="True" Click="ToggleAgentMode" />
+                            <MenuItem Header="清除桌面标注" Click="ClearOverlays" />
+                            <MenuItem Header="打开日志与回放" Click="OpenLogs" />
+                            <Separator />
                             <MenuItem Header="完整面板" Click="ShowPanel" />
                             <MenuItem Header="附加窗口画面" Click="Attach" />
                             <MenuItem Header="本地定位" Click="Locate" />

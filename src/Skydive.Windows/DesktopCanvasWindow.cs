@@ -1,0 +1,2077 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Shapes;
+using Skydive.Core;
+using WpfPath = System.Windows.Shapes.Path;
+
+namespace Skydive.Windows;
+
+/// <summary>
+/// Full-desktop click-through, non-activating, capture-excluded WPF overlay canvas.
+/// All scene items are stored in physical desktop pixels and projected into WPF DIPs at render time.
+/// </summary>
+public sealed class DesktopCanvasWindow : Window
+{
+    private const int MaxHighlights = 12;
+    private const int MaxCards = 4;
+    private const int MaxUndoSnapshots = 50;
+
+    private static readonly Color DefaultAccentColor = Color.FromRgb(0x38, 0xBD, 0xF8);
+
+    private readonly Grid _rootGrid;
+    private readonly Canvas _canvasLayer;
+    private readonly Canvas _platterLayer;
+    private readonly Canvas _shapeLayer;
+    private readonly Canvas _highlightLayer;
+    private readonly Canvas _labelLayer;
+    private readonly Canvas _cardLayer;
+
+    private readonly List<HighlightSceneItem> _highlights = [];
+    private readonly List<CardSceneItem> _cards = [];
+    private readonly List<LabelSceneItem> _labels = [];
+    private readonly List<ShapeSceneItem> _shapes = [];
+    private readonly List<PlatterSceneItem> _platters = [];
+    private readonly List<CanvasSceneItem> _canvases = [];
+
+    private readonly Stack<List<ShapeSceneItem>> _shapeUndoStack = new();
+    private List<ShapeSceneItem> _shapeClipboard = [];
+
+    private int _nextHighlightSeq = 1;
+    private int _nextCardSeq = 1;
+    private int _nextLabelSeq = 1;
+    private int _nextShapeSeq = 1;
+    private int _nextPlatterSeq = 1;
+    private int _nextCanvasSeq = 1;
+
+    private bool _hwndConfigured;
+    private bool _isDisposed;
+    private int _surfaceOriginPhysX;
+    private int _surfaceOriginPhysY;
+
+    private volatile string _cachedVisibleSummary = string.Empty;
+
+    public DesktopCanvasWindow()
+    {
+        ShowActivated = false;
+        ShowInTaskbar = false;
+        Focusable = false;
+        IsHitTestVisible = false;
+        Topmost = true;
+        ResizeMode = ResizeMode.NoResize;
+        WindowStyle = WindowStyle.None;
+        AllowsTransparency = true;
+        Background = Brushes.Transparent;
+
+        _canvasLayer = CreateLayerCanvas();
+        _platterLayer = CreateLayerCanvas();
+        _shapeLayer = CreateLayerCanvas();
+        _highlightLayer = CreateLayerCanvas();
+        _labelLayer = CreateLayerCanvas();
+        _cardLayer = CreateLayerCanvas();
+
+        _rootGrid = new Grid
+        {
+            IsHitTestVisible = false,
+            Background = Brushes.Transparent,
+            ClipToBounds = true
+        };
+        _rootGrid.Children.Add(_canvasLayer);
+        _rootGrid.Children.Add(_platterLayer);
+        _rootGrid.Children.Add(_shapeLayer);
+        _rootGrid.Children.Add(_highlightLayer);
+        _rootGrid.Children.Add(_labelLayer);
+        _rootGrid.Children.Add(_cardLayer);
+
+        Content = _rootGrid;
+    }
+
+    private static Canvas CreateLayerCanvas() => new()
+    {
+        IsHitTestVisible = false,
+        Background = Brushes.Transparent,
+        HorizontalAlignment = HorizontalAlignment.Stretch,
+        VerticalAlignment = VerticalAlignment.Stretch
+    };
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (!_isDisposed && HasAnyVisibleItems())
+        {
+            SyncSurfaceBoundsOnUi();
+            RenderSceneOnUi();
+        }
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _isDisposed = true;
+        base.OnClosed(e);
+    }
+
+    private T RunOnUi<T>(Func<T> func)
+    {
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished || _isDisposed)
+            return default!;
+        if (Dispatcher.CheckAccess())
+            return func();
+        return Dispatcher.Invoke(func);
+    }
+
+    private void RunOnUi(Action action)
+    {
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished || _isDisposed)
+            return;
+        if (Dispatcher.CheckAccess())
+            action();
+        else
+            Dispatcher.Invoke(action);
+    }
+
+    public string AddHighlight(HighlightAction action) => RunOnUi(() =>
+    {
+        double x1 = Math.Min(action.X1, action.X2);
+        double y1 = Math.Min(action.Y1, action.Y2);
+        double x2 = Math.Max(action.X1, action.X2);
+        double y2 = Math.Max(action.Y1, action.Y2);
+
+        string id = string.IsNullOrWhiteSpace(action.Id) ? $"hl-{_nextHighlightSeq++}" : action.Id.Trim();
+        var item = new HighlightSceneItem(id, x1, y1, x2, y2, action.Label, action.Color);
+
+        int existingIndex = _highlights.FindIndex(h => string.Equals(h.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (existingIndex >= 0)
+            _highlights[existingIndex] = item;
+        else
+        {
+            _highlights.Add(item);
+            while (_highlights.Count > MaxHighlights)
+                _highlights.RemoveAt(0);
+        }
+
+        CommitSceneChangeOnUi();
+        return id;
+    });
+
+    public int ClearHighlights() => RunOnUi(() =>
+    {
+        int removed = _highlights.Count;
+        if (removed == 0) return 0;
+        _highlights.Clear();
+        CommitSceneChangeOnUi();
+        return removed;
+    });
+
+    public string ShowCard(ShowCardAction action) => RunOnUi(() =>
+    {
+        string id = string.IsNullOrWhiteSpace(action.Id) ? $"card-{_nextCardSeq++}" : action.Id.Trim();
+        var item = new CardSceneItem(id, action.Title ?? string.Empty, action.Body ?? string.Empty, action.Badge);
+
+        int existingIndex = _cards.FindIndex(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (existingIndex >= 0)
+            _cards[existingIndex] = item;
+        else
+        {
+            _cards.Add(item);
+            while (_cards.Count > MaxCards)
+                _cards.RemoveAt(0);
+        }
+
+        CommitSceneChangeOnUi();
+        return id;
+    });
+
+    public int ClearCards() => RunOnUi(() =>
+    {
+        int removed = _cards.Count;
+        if (removed == 0) return 0;
+        _cards.Clear();
+        CommitSceneChangeOnUi();
+        return removed;
+    });
+
+    public string AddLabel(LabelAction action) => RunOnUi(() =>
+    {
+        string id = string.IsNullOrWhiteSpace(action.Id) ? $"label-{_nextLabelSeq++}" : action.Id.Trim();
+        var item = new LabelSceneItem(
+            id,
+            action.X,
+            action.Y,
+            action.Text ?? string.Empty,
+            action.Color,
+            action.Style,
+            action.Size,
+            action.Emphasized,
+            action.Background,
+            action.CanvasId);
+
+        int existingIndex = _labels.FindIndex(l => string.Equals(l.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (existingIndex >= 0)
+            _labels[existingIndex] = item;
+        else
+            _labels.Add(item);
+
+        CommitSceneChangeOnUi();
+        return id;
+    });
+
+    public int ClearLabels() => RunOnUi(() =>
+    {
+        int removed = _labels.Count;
+        if (removed == 0) return 0;
+        _labels.Clear();
+        CommitSceneChangeOnUi();
+        return removed;
+    });
+
+    public string DrawShape(DrawShapeAction action) => RunOnUi(() =>
+    {
+        PushShapeUndoSnapshotOnUi();
+
+        string id = string.IsNullOrWhiteSpace(action.Id) ? $"shape-{_nextShapeSeq++}" : action.Id.Trim();
+        string kind = string.IsNullOrWhiteSpace(action.Kind) ? "line" : action.Kind.Trim().ToLowerInvariant();
+        var pts = action.Points is { Count: > 0 } ? new List<(double X, double Y)>(action.Points) : new List<(double X, double Y)>();
+
+        var item = new ShapeSceneItem(
+            id,
+            kind,
+            pts,
+            action.Radius,
+            action.StartAngle,
+            action.EndAngle,
+            action.Color,
+            action.Fill,
+            action.StrokeWidth > 0 && double.IsFinite(action.StrokeWidth) ? action.StrokeWidth : 3.0,
+            string.IsNullOrWhiteSpace(action.Group) ? null : action.Group.Trim(),
+            string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim());
+
+        int existingIndex = _shapes.FindIndex(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (existingIndex >= 0)
+            _shapes[existingIndex] = item;
+        else
+            _shapes.Add(item);
+
+        CommitSceneChangeOnUi();
+        return id;
+    });
+
+    public string AddPlatter(PlatterAction action) => RunOnUi(() =>
+    {
+        double x1 = Math.Min(action.X1, action.X2);
+        double y1 = Math.Min(action.Y1, action.Y2);
+        double x2 = Math.Max(action.X1, action.X2);
+        double y2 = Math.Max(action.Y1, action.Y2);
+        string id = string.IsNullOrWhiteSpace(action.Id) ? $"platter-{_nextPlatterSeq++}" : action.Id.Trim();
+        double corner = double.IsFinite(action.CornerRadius) && action.CornerRadius >= 0 ? action.CornerRadius : 16.0;
+
+        var item = new PlatterSceneItem(
+            id,
+            x1,
+            y1,
+            x2,
+            y2,
+            action.Tint,
+            corner,
+            string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim());
+
+        int existingIndex = _platters.FindIndex(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (existingIndex >= 0)
+            _platters[existingIndex] = item;
+        else
+            _platters.Add(item);
+
+        CommitSceneChangeOnUi();
+        return id;
+    });
+
+    public CanvasOperationResult HandleCanvas(CanvasAction action) => RunOnUi(() =>
+    {
+        string op = string.IsNullOrWhiteSpace(action.Operation) ? "list" : action.Operation.Trim().ToLowerInvariant();
+        switch (op)
+        {
+            case "open":
+            case "create":
+            case "show":
+            {
+                var work = GetPrimaryWorkAreaPhysical();
+                double defaultW = Math.Max(480, Math.Round(work.Width * 0.60));
+                double defaultH = Math.Max(360, Math.Round(work.Height * 0.65));
+                double w = action.Width is > 40 ? action.Width.Value : defaultW;
+                double h = action.Height is > 40 ? action.Height.Value : defaultH;
+                double x = action.X.HasValue && double.IsFinite(action.X.Value)
+                    ? action.X.Value
+                    : work.Left + Math.Round((work.Width - w) / 2.0);
+                double y = action.Y.HasValue && double.IsFinite(action.Y.Value)
+                    ? action.Y.Value
+                    : work.Top + Math.Round((work.Height - h) / 2.0);
+
+                string id = string.IsNullOrWhiteSpace(action.Id) ? $"canvas-{_nextCanvasSeq++}" : action.Id.Trim();
+                string title = string.IsNullOrWhiteSpace(action.Title) ? "Whiteboard" : action.Title.Trim();
+                var item = new CanvasSceneItem(id, title, x, y, w, h);
+
+                int existing = _canvases.FindIndex(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
+                if (existing >= 0)
+                    _canvases[existing] = item;
+                else
+                    _canvases.Add(item);
+
+                CommitSceneChangeOnUi();
+                return new CanvasOperationResult("open", id, GetCanvasDescriptorsOnUi());
+            }
+
+            case "close":
+            case "remove":
+            case "delete":
+            {
+                string? targetId = string.IsNullOrWhiteSpace(action.Id) ? null : action.Id.Trim();
+                if (string.Equals(targetId, "all", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_shapes.Any(s => s.CanvasId != null))
+                        PushShapeUndoSnapshotOnUi();
+                    _canvases.Clear();
+                    _shapes.RemoveAll(s => s.CanvasId != null);
+                    _labels.RemoveAll(l => l.CanvasId != null);
+                    _platters.RemoveAll(p => p.CanvasId != null);
+                    CommitSceneChangeOnUi();
+                    return new CanvasOperationResult("close", "all", GetCanvasDescriptorsOnUi());
+                }
+
+                CanvasSceneItem? target = targetId != null
+                    ? _canvases.FirstOrDefault(c => string.Equals(c.Id, targetId, StringComparison.OrdinalIgnoreCase))
+                    : _canvases.LastOrDefault();
+
+                if (target != null)
+                {
+                    if (_shapes.Any(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
+                        PushShapeUndoSnapshotOnUi();
+                    _canvases.Remove(target);
+                    _shapes.RemoveAll(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
+                    _labels.RemoveAll(l => string.Equals(l.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
+                    _platters.RemoveAll(p => string.Equals(p.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
+                    CommitSceneChangeOnUi();
+                    return new CanvasOperationResult("close", target.Id, GetCanvasDescriptorsOnUi());
+                }
+
+                return new CanvasOperationResult("close", targetId, GetCanvasDescriptorsOnUi());
+            }
+
+            default:
+                return new CanvasOperationResult("list", null, GetCanvasDescriptorsOnUi());
+        }
+    });
+
+    public int Erase(EraserAction action) => RunOnUi(() =>
+    {
+        int removed = 0;
+
+        if (!string.IsNullOrWhiteSpace(action.TargetIdOrGroup))
+        {
+            string target = action.TargetIdOrGroup.Trim();
+            bool hasMatchingShapes = _shapes.Any(s => MatchesTarget(s, target));
+            if (hasMatchingShapes)
+            {
+                PushShapeUndoSnapshotOnUi();
+                removed += _shapes.RemoveAll(s => MatchesTarget(s, target));
+            }
+
+            if (removed == 0)
+            {
+                removed += _labels.RemoveAll(l => string.Equals(l.Id, target, StringComparison.OrdinalIgnoreCase));
+                removed += _platters.RemoveAll(p => string.Equals(p.Id, target, StringComparison.OrdinalIgnoreCase));
+                removed += _highlights.RemoveAll(h => string.Equals(h.Id, target, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (removed > 0)
+                CommitSceneChangeOnUi();
+            return removed;
+        }
+
+        if (action.Points is not { Count: > 0 })
+            return 0;
+
+        double radius = action.Width > 0 && double.IsFinite(action.Width) ? action.Width * 0.5 : 9.0;
+        string? canvasFilter = string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim();
+
+        var toRemove = new List<ShapeSceneItem>();
+        foreach (var shape in _shapes)
+        {
+            if (canvasFilter != null && !string.Equals(shape.CanvasId, canvasFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (IntersectsEraserStroke(shape, action.Points, radius))
+                toRemove.Add(shape);
+        }
+
+        if (toRemove.Count > 0)
+        {
+            PushShapeUndoSnapshotOnUi();
+            foreach (var item in toRemove)
+                _shapes.Remove(item);
+            removed = toRemove.Count;
+            CommitSceneChangeOnUi();
+        }
+
+        return removed;
+    });
+
+    public int MoveShapes(double dx, double dy, string? group) => RunOnUi(() =>
+    {
+        if (!double.IsFinite(dx) || !double.IsFinite(dy))
+            return 0;
+
+        var selected = SelectShapesOnUi(group);
+        if (selected.Count == 0)
+            return 0;
+
+        PushShapeUndoSnapshotOnUi();
+        foreach (var shape in selected)
+        {
+            for (int i = 0; i < shape.Points.Count; i++)
+            {
+                var p = shape.Points[i];
+                shape.Points[i] = (p.X + dx, p.Y + dy);
+            }
+        }
+
+        CommitSceneChangeOnUi();
+        return selected.Count;
+    });
+
+    public int ScaleShapes(double factor, double? dx, double? dy, string? group) => RunOnUi(() =>
+    {
+        if (!double.IsFinite(factor) || factor <= 0)
+            return 0;
+
+        double clampedFactor = Math.Clamp(factor, 0.05, 20.0);
+        double offsetX = dx.HasValue && double.IsFinite(dx.Value) ? dx.Value : 0.0;
+        double offsetY = dy.HasValue && double.IsFinite(dy.Value) ? dy.Value : 0.0;
+
+        var selected = SelectShapesOnUi(group);
+        if (selected.Count == 0)
+            return 0;
+
+        if (!TryComputeCentroid(selected, out double cx, out double cy))
+            return 0;
+
+        PushShapeUndoSnapshotOnUi();
+        foreach (var shape in selected)
+        {
+            for (int i = 0; i < shape.Points.Count; i++)
+            {
+                var p = shape.Points[i];
+                shape.Points[i] = (
+                    cx + (p.X - cx) * clampedFactor + offsetX,
+                    cy + (p.Y - cy) * clampedFactor + offsetY);
+            }
+
+            if (shape.Radius.HasValue)
+                shape.Radius = shape.Radius.Value * clampedFactor;
+        }
+
+        CommitSceneChangeOnUi();
+        return selected.Count;
+    });
+
+    public int CopyShapes(string? group) => RunOnUi(() =>
+    {
+        var selected = SelectShapesOnUi(group);
+        _shapeClipboard = selected.Select(s => s.Clone()).ToList();
+        return _shapeClipboard.Count;
+    });
+
+    public int PasteShapes(double? targetX, double? targetY) => RunOnUi(() =>
+    {
+        if (_shapeClipboard.Count == 0)
+            return 0;
+
+        double dx = 24.0;
+        double dy = 24.0;
+        if (targetX.HasValue && targetY.HasValue &&
+            double.IsFinite(targetX.Value) && double.IsFinite(targetY.Value) &&
+            TryComputeCentroid(_shapeClipboard, out double cx, out double cy))
+        {
+            dx = targetX.Value - cx;
+            dy = targetY.Value - cy;
+        }
+
+        PushShapeUndoSnapshotOnUi();
+        int pasted = 0;
+        foreach (var template in _shapeClipboard)
+        {
+            var copy = template.CloneWithId($"shape-{_nextShapeSeq++}");
+            for (int i = 0; i < copy.Points.Count; i++)
+            {
+                var p = copy.Points[i];
+                copy.Points[i] = (p.X + dx, p.Y + dy);
+            }
+            _shapes.Add(copy);
+            pasted++;
+        }
+
+        CommitSceneChangeOnUi();
+        return pasted;
+    });
+
+    public bool UndoShape() => RunOnUi(() =>
+    {
+        if (_shapeUndoStack.Count == 0)
+            return false;
+
+        var snapshot = _shapeUndoStack.Pop();
+        _shapes.Clear();
+        _shapes.AddRange(snapshot);
+        CommitSceneChangeOnUi();
+        return true;
+    });
+
+    public int ClearOverlay(string? scope) => RunOnUi(() =>
+    {
+        string normalized = string.IsNullOrWhiteSpace(scope) ? "all" : scope.Trim().ToLowerInvariant();
+        int removed = 0;
+
+        switch (normalized)
+        {
+            case "all":
+                if (_shapes.Count > 0)
+                    PushShapeUndoSnapshotOnUi();
+                removed = _highlights.Count + _cards.Count + _labels.Count + _shapes.Count + _platters.Count + _canvases.Count;
+                _highlights.Clear();
+                _cards.Clear();
+                _labels.Clear();
+                _shapes.Clear();
+                _platters.Clear();
+                _canvases.Clear();
+                break;
+
+            case "shapes":
+            case "drawings":
+            case "draw":
+                if (_shapes.Count > 0)
+                    PushShapeUndoSnapshotOnUi();
+                removed = _shapes.Count;
+                _shapes.Clear();
+                break;
+
+            case "labels":
+            case "text":
+                removed = _labels.Count;
+                _labels.Clear();
+                break;
+
+            case "platters":
+            case "panels":
+                removed = _platters.Count;
+                _platters.Clear();
+                break;
+
+            case "canvases":
+            case "whiteboards":
+            case "canvas":
+                if (_shapes.Any(s => s.CanvasId != null))
+                    PushShapeUndoSnapshotOnUi();
+                removed = _canvases.Count;
+                _canvases.Clear();
+                removed += _shapes.RemoveAll(s => s.CanvasId != null);
+                removed += _labels.RemoveAll(l => l.CanvasId != null);
+                removed += _platters.RemoveAll(p => p.CanvasId != null);
+                break;
+
+            case "cards":
+                removed = _cards.Count;
+                _cards.Clear();
+                break;
+
+            case "highlights":
+            case "boxes":
+                removed = _highlights.Count;
+                _highlights.Clear();
+                break;
+
+            default:
+                string target = scope!.Trim();
+                if (_shapes.Any(s => MatchesTarget(s, target) || string.Equals(s.CanvasId, target, StringComparison.OrdinalIgnoreCase)))
+                    PushShapeUndoSnapshotOnUi();
+
+                removed += _shapes.RemoveAll(s => MatchesTarget(s, target) || string.Equals(s.CanvasId, target, StringComparison.OrdinalIgnoreCase));
+                removed += _labels.RemoveAll(l => string.Equals(l.Id, target, StringComparison.OrdinalIgnoreCase) || string.Equals(l.CanvasId, target, StringComparison.OrdinalIgnoreCase));
+                removed += _platters.RemoveAll(p => string.Equals(p.Id, target, StringComparison.OrdinalIgnoreCase) || string.Equals(p.CanvasId, target, StringComparison.OrdinalIgnoreCase));
+                removed += _canvases.RemoveAll(c => string.Equals(c.Id, target, StringComparison.OrdinalIgnoreCase));
+                removed += _highlights.RemoveAll(h => string.Equals(h.Id, target, StringComparison.OrdinalIgnoreCase));
+                removed += _cards.RemoveAll(c => string.Equals(c.Id, target, StringComparison.OrdinalIgnoreCase));
+                break;
+        }
+
+        if (removed > 0 || normalized == "all")
+            CommitSceneChangeOnUi();
+        return removed;
+    });
+
+    public void ClearAll() => ClearOverlay("all");
+
+    /// <summary>
+    /// Thread-safe summary of currently visible overlay items for model system prompt context.
+    /// </summary>
+    public string DescribeVisibleOverlays() => _cachedVisibleSummary;
+
+    public static Color ParseOverlayColor(string? colorToken, Color? fallback = null)
+    {
+        Color defaultColor = fallback ?? DefaultAccentColor;
+        if (string.IsNullOrWhiteSpace(colorToken))
+            return defaultColor;
+
+        string token = colorToken.Trim().ToLowerInvariant();
+        switch (token)
+        {
+            case "red": return Color.FromRgb(0xEF, 0x44, 0x44);
+            case "blue": return Color.FromRgb(0x3B, 0x82, 0xF6);
+            case "sky": return DefaultAccentColor;
+            case "green": return Color.FromRgb(0x22, 0xC5, 0x5E);
+            case "yellow": return Color.FromRgb(0xFA, 0xCC, 0x15);
+            case "orange": return Color.FromRgb(0xF9, 0x73, 0x16);
+            case "amber": return Color.FromRgb(0xF5, 0x9E, 0x0B);
+            case "purple": return Color.FromRgb(0xA8, 0x55, 0xF7);
+            case "violet": return Color.FromRgb(0x8B, 0x5C, 0xF6);
+            case "indigo": return Color.FromRgb(0x63, 0x66, 0xF1);
+            case "pink":
+            case "magenta": return Color.FromRgb(0xEC, 0x48, 0x99);
+            case "cyan": return Color.FromRgb(0x06, 0xB6, 0xD4);
+            case "teal":
+            case "mint": return Color.FromRgb(0x14, 0xB8, 0xA6);
+            case "lime": return Color.FromRgb(0x84, 0xCC, 0x16);
+            case "white": return Colors.White;
+            case "black": return Color.FromRgb(0x0F, 0x17, 0x2A);
+            case "gray":
+            case "grey": return Color.FromRgb(0x94, 0xA3, 0xB8);
+            case "transparent":
+            case "none": return Colors.Transparent;
+        }
+
+        if (token.StartsWith('#'))
+        {
+            string hex = token[1..];
+            if (hex.Length == 3 &&
+                TryHexNibble(hex[0], out byte r3) &&
+                TryHexNibble(hex[1], out byte g3) &&
+                TryHexNibble(hex[2], out byte b3))
+            {
+                return Color.FromRgb((byte)(r3 * 17), (byte)(g3 * 17), (byte)(b3 * 17));
+            }
+            if (hex.Length == 6 &&
+                byte.TryParse(hex.AsSpan(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte r6) &&
+                byte.TryParse(hex.AsSpan(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte g6) &&
+                byte.TryParse(hex.AsSpan(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte b6))
+            {
+                return Color.FromRgb(r6, g6, b6);
+            }
+            if (hex.Length == 8 &&
+                byte.TryParse(hex.AsSpan(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte a8) &&
+                byte.TryParse(hex.AsSpan(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte r8) &&
+                byte.TryParse(hex.AsSpan(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte g8) &&
+                byte.TryParse(hex.AsSpan(6, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte b8))
+            {
+                return Color.FromArgb(a8, r8, g8, b8);
+            }
+        }
+
+        if (token.StartsWith("rgb(", StringComparison.Ordinal) || token.StartsWith("rgba(", StringComparison.Ordinal))
+        {
+            int open = token.IndexOf('(');
+            int close = token.IndexOf(')');
+            if (open >= 0 && close > open)
+            {
+                string[] parts = token[(open + 1)..close].Split(',', StringSplitOptions.TrimEntries);
+                if (parts.Length is 3 or 4 &&
+                    byte.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out byte r) &&
+                    byte.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out byte g) &&
+                    byte.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out byte b))
+                {
+                    byte a = 255;
+                    if (parts.Length == 4 && double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double af) && double.IsFinite(af))
+                        a = af <= 1.0 ? (byte)Math.Clamp(Math.Round(af * 255.0), 0, 255) : (byte)Math.Clamp(Math.Round(af), 0, 255);
+                    return Color.FromArgb(a, r, g, b);
+                }
+            }
+        }
+
+        try
+        {
+            if (ColorConverter.ConvertFromString(colorToken.Trim()) is Color parsed)
+                return parsed;
+        }
+        catch
+        {
+            // Fall through to default luminous sky blue.
+        }
+
+        return defaultColor;
+    }
+
+    private static bool TryHexNibble(char ch, out byte value)
+    {
+        if (ch is >= '0' and <= '9') { value = (byte)(ch - '0'); return true; }
+        if (ch is >= 'a' and <= 'f') { value = (byte)(ch - 'a' + 10); return true; }
+        if (ch is >= 'A' and <= 'F') { value = (byte)(ch - 'A' + 10); return true; }
+        value = 0;
+        return false;
+    }
+
+    private bool HasAnyVisibleItems() =>
+        _highlights.Count > 0 || _cards.Count > 0 || _labels.Count > 0 ||
+        _shapes.Count > 0 || _platters.Count > 0 || _canvases.Count > 0;
+
+    private void CommitSceneChangeOnUi()
+    {
+        RebuildSummaryCacheOnUi();
+
+        if (!HasAnyVisibleItems())
+        {
+            ClearVisualLayersOnUi();
+            if (IsVisible)
+                Hide();
+            return;
+        }
+
+        EnsureOverlayWindowReadyOnUi();
+        SyncSurfaceBoundsOnUi();
+        RenderSceneOnUi();
+    }
+
+    private void EnsureOverlayWindowReadyOnUi()
+    {
+        var hwnd = new WindowInteropHelper(this).EnsureHandle();
+        if (!_hwndConfigured)
+        {
+            if (HwndSource.FromHwnd(hwnd) is { } source)
+                source.AddHook(WndProc);
+
+            int style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW);
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            _hwndConfigured = true;
+        }
+
+        if (!IsVisible)
+        {
+            Show();
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
+
+    private void SyncSurfaceBoundsOnUi()
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == nint.Zero)
+            return;
+
+        int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vWidth <= 0 || vHeight <= 0)
+        {
+            vLeft = 0;
+            vTop = 0;
+            vWidth = 1920;
+            vHeight = 1080;
+        }
+
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            vLeft,
+            vTop,
+            vWidth,
+            vHeight,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+
+        if (GetWindowRect(hwnd, out var rect))
+        {
+            _surfaceOriginPhysX = rect.Left;
+            _surfaceOriginPhysY = rect.Top;
+        }
+        else
+        {
+            _surfaceOriginPhysX = vLeft;
+            _surfaceOriginPhysY = vTop;
+        }
+    }
+
+    private (double M11, double M22) GetDeviceToDipScaleOnUi()
+    {
+        var source = PresentationSource.FromVisual(this);
+        if (source?.CompositionTarget is { } target)
+        {
+            var m = target.TransformFromDevice;
+            if (m.M11 > 0 && m.M22 > 0)
+                return (m.M11, m.M22);
+        }
+
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double m11 = dpi.DpiScaleX > 0 ? 1.0 / dpi.DpiScaleX : 1.0;
+        double m22 = dpi.DpiScaleY > 0 ? 1.0 / dpi.DpiScaleY : 1.0;
+        return (m11, m22);
+    }
+
+    private Point ToCanvasDip(double physX, double physY, double m11, double m22) =>
+        new((physX - _surfaceOriginPhysX) * m11, (physY - _surfaceOriginPhysY) * m22);
+
+    private static double ToDipLength(double physLength, double m11, double m22) =>
+        physLength * ((m11 + m22) * 0.5);
+
+    private void ClearVisualLayersOnUi()
+    {
+        _canvasLayer.Children.Clear();
+        _platterLayer.Children.Clear();
+        _shapeLayer.Children.Clear();
+        _highlightLayer.Children.Clear();
+        _labelLayer.Children.Clear();
+        _cardLayer.Children.Clear();
+    }
+
+    private void RenderSceneOnUi()
+    {
+        ClearVisualLayersOnUi();
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
+
+        foreach (var canvas in _canvases)
+            RenderWhiteboardCanvas(canvas, m11, m22);
+
+        foreach (var platter in _platters)
+            RenderPlatter(platter, m11, m22);
+
+        foreach (var shape in _shapes)
+            RenderShape(shape, m11, m22);
+
+        foreach (var hl in _highlights)
+            RenderHighlight(hl, m11, m22);
+
+        foreach (var label in _labels)
+            RenderLabel(label, m11, m22);
+
+        if (_cards.Count > 0)
+            RenderCardStack(m11, m22);
+    }
+
+    private void RenderWhiteboardCanvas(CanvasSceneItem item, double m11, double m22)
+    {
+        var origin = ToCanvasDip(item.X, item.Y, m11, m22);
+        double w = Math.Max(120, item.Width * m11);
+        double h = Math.Max(90, item.Height * m22);
+
+        var outer = new Border
+        {
+            Width = w,
+            Height = h,
+            CornerRadius = new CornerRadius(18),
+            Background = new SolidColorBrush(Color.FromArgb(0xEC, 0xFA, 0xFC, 0xFF)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0xCC, 0xCB, 0xD5, 0xE1)),
+            BorderThickness = new Thickness(1.2),
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                Opacity = 0.24,
+                BlurRadius = 28,
+                ShadowDepth = 8,
+                Direction = 270
+            }
+        };
+
+        var layout = new DockPanel { LastChildFill = true };
+
+        var header = new Border
+        {
+            Height = 38,
+            CornerRadius = new CornerRadius(17, 17, 0, 0),
+            Background = new SolidColorBrush(Color.FromArgb(0xF2, 0xF1, 0xF5, 0xF9)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x88, 0xCB, 0xD5, 0xE1)),
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(14, 0, 14, 0)
+        };
+        DockPanel.SetDock(header, Dock.Top);
+
+        var headerRow = new DockPanel { VerticalAlignment = VerticalAlignment.Center };
+        var idPill = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            Background = new SolidColorBrush(Color.FromArgb(0x1F, 0x3B, 0x82, 0xF6)),
+            Padding = new Thickness(7, 2, 7, 2),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = item.Id,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x25, 0x63, 0xEB))
+            }
+        };
+        DockPanel.SetDock(idPill, Dock.Right);
+        headerRow.Children.Add(idPill);
+
+        var titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        titleStack.Children.Add(new Ellipse
+        {
+            Width = 9,
+            Height = 9,
+            Fill = new SolidColorBrush(DefaultAccentColor),
+            Margin = new Thickness(0, 0, 9, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        titleStack.Children.Add(new TextBlock
+        {
+            Text = item.Title,
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Color.FromRgb(0x0F, 0x17, 0x2A)),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        headerRow.Children.Add(titleStack);
+
+        header.Child = headerRow;
+        layout.Children.Add(header);
+        outer.Child = layout;
+
+        Canvas.SetLeft(outer, origin.X);
+        Canvas.SetTop(outer, origin.Y);
+        _canvasLayer.Children.Add(outer);
+    }
+
+    private void RenderPlatter(PlatterSceneItem item, double m11, double m22)
+    {
+        var topLeft = ToCanvasDip(item.X1, item.Y1, m11, m22);
+        var bottomRight = ToCanvasDip(item.X2, item.Y2, m11, m22);
+        double w = Math.Max(4, bottomRight.X - topLeft.X);
+        double h = Math.Max(4, bottomRight.Y - topLeft.Y);
+
+        Color fillColor;
+        Color borderColor;
+        string tint = item.Tint?.Trim().ToLowerInvariant() ?? string.Empty;
+        if (string.IsNullOrEmpty(tint) || tint == "dark")
+        {
+            fillColor = Color.FromArgb(0xCC, 0x0F, 0x17, 0x2A);
+            borderColor = Color.FromArgb(0x45, 0x94, 0xA3, 0xB8);
+        }
+        else if (tint == "glass")
+        {
+            fillColor = Color.FromArgb(0xB8, 0x1E, 0x29, 0x3B);
+            borderColor = Color.FromArgb(0x55, 0xE2, 0xE8, 0xF0);
+        }
+        else if (tint is "light" or "white")
+        {
+            fillColor = Color.FromArgb(0xE0, 0xFF, 0xFF, 0xFF);
+            borderColor = Color.FromArgb(0x99, 0xCB, 0xD5, 0xE1);
+        }
+        else
+        {
+            var baseColor = ParseOverlayColor(item.Tint);
+            byte alpha = baseColor.A == 255 ? (byte)0x5C : baseColor.A;
+            fillColor = Color.FromArgb(alpha, baseColor.R, baseColor.G, baseColor.B);
+            borderColor = Color.FromArgb(0x99, baseColor.R, baseColor.G, baseColor.B);
+        }
+
+        double cornerDip = Math.Clamp(item.CornerRadius, 0, Math.Min(w, h) * 0.5);
+        var border = new Border
+        {
+            Width = w,
+            Height = h,
+            CornerRadius = new CornerRadius(cornerDip),
+            Background = new SolidColorBrush(fillColor),
+            BorderBrush = new SolidColorBrush(borderColor),
+            BorderThickness = new Thickness(1.2),
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                Opacity = 0.25,
+                BlurRadius = 18,
+                ShadowDepth = 4,
+                Direction = 270
+            }
+        };
+
+        Canvas.SetLeft(border, topLeft.X);
+        Canvas.SetTop(border, topLeft.Y);
+        _platterLayer.Children.Add(border);
+    }
+
+    private void RenderShape(ShapeSceneItem item, double m11, double m22)
+    {
+        if (item.Points.Count == 0)
+            return;
+
+        Color strokeColor = ParseOverlayColor(item.Color);
+        Brush strokeBrush = new SolidColorBrush(strokeColor);
+        Brush? fillBrush = ResolveFillBrush(item.Kind, item.Fill, strokeColor);
+        double strokeDip = Math.Clamp(item.StrokeWidth, 1.0, 48.0);
+
+        var pts = new List<Point>(item.Points.Count);
+        foreach (var p in item.Points)
+            pts.Add(ToCanvasDip(p.X, p.Y, m11, m22));
+
+        switch (item.Kind)
+        {
+            case "rect":
+            case "box":
+            case "rectangle":
+            case "fill":
+            {
+                if (item.Kind == "fill" && pts.Count >= 3)
+                {
+                    var poly = new Polygon
+                    {
+                        Points = new PointCollection(pts),
+                        Fill = fillBrush ?? new SolidColorBrush(Color.FromArgb(0x55, strokeColor.R, strokeColor.G, strokeColor.B)),
+                        Stroke = string.IsNullOrWhiteSpace(item.Color) ? null : strokeBrush,
+                        StrokeThickness = strokeDip,
+                        StrokeLineJoin = PenLineJoin.Round
+                    };
+                    _shapeLayer.Children.Add(poly);
+                    break;
+                }
+
+                var rect = ComputeBoundingRect(pts);
+                var shape = new Rectangle
+                {
+                    Width = Math.Max(2, rect.Width),
+                    Height = Math.Max(2, rect.Height),
+                    Stroke = item.Kind == "fill" && string.IsNullOrWhiteSpace(item.Color) ? null : strokeBrush,
+                    StrokeThickness = item.Kind == "fill" && string.IsNullOrWhiteSpace(item.Color) ? 0 : strokeDip,
+                    Fill = fillBrush,
+                    RadiusX = item.Kind == "box" ? 6 : 2,
+                    RadiusY = item.Kind == "box" ? 6 : 2
+                };
+                Canvas.SetLeft(shape, rect.Left);
+                Canvas.SetTop(shape, rect.Top);
+                _shapeLayer.Children.Add(shape);
+                break;
+            }
+
+            case "circle":
+            case "ellipse":
+            case "oval":
+            {
+                double left, top, width, height;
+                if (item.Radius is > 0)
+                {
+                    double rDip = ToDipLength(item.Radius.Value, m11, m22);
+                    left = pts[0].X - rDip;
+                    top = pts[0].Y - rDip;
+                    width = rDip * 2;
+                    height = rDip * 2;
+                }
+                else if (pts.Count >= 2)
+                {
+                    var rect = ComputeBoundingRect(pts);
+                    left = rect.Left;
+                    top = rect.Top;
+                    width = Math.Max(4, rect.Width);
+                    height = Math.Max(4, rect.Height);
+                }
+                else
+                {
+                    double rDip = 24;
+                    left = pts[0].X - rDip;
+                    top = pts[0].Y - rDip;
+                    width = rDip * 2;
+                    height = rDip * 2;
+                }
+
+                var ellipse = new Ellipse
+                {
+                    Width = width,
+                    Height = height,
+                    Stroke = strokeBrush,
+                    StrokeThickness = strokeDip,
+                    Fill = fillBrush
+                };
+                Canvas.SetLeft(ellipse, left);
+                Canvas.SetTop(ellipse, top);
+                _shapeLayer.Children.Add(ellipse);
+                break;
+            }
+
+            case "arc":
+            {
+                Point center = pts[0];
+                double rDip;
+                if (item.Radius is > 0)
+                    rDip = ToDipLength(item.Radius.Value, m11, m22);
+                else if (pts.Count >= 2)
+                    rDip = Math.Max(6, (pts[1] - pts[0]).Length);
+                else
+                    rDip = 40;
+
+                double startDeg = item.StartAngle ?? 0.0;
+                double endDeg = item.EndAngle ?? 180.0;
+                double sweep = endDeg - startDeg;
+
+                if (Math.Abs(sweep) >= 359.99)
+                {
+                    var full = new Ellipse
+                    {
+                        Width = rDip * 2,
+                        Height = rDip * 2,
+                        Stroke = strokeBrush,
+                        StrokeThickness = strokeDip,
+                        Fill = fillBrush
+                    };
+                    Canvas.SetLeft(full, center.X - rDip);
+                    Canvas.SetTop(full, center.Y - rDip);
+                    _shapeLayer.Children.Add(full);
+                    break;
+                }
+
+                double startRad = startDeg * Math.PI / 180.0;
+                double endRad = endDeg * Math.PI / 180.0;
+                var startPt = new Point(center.X + rDip * Math.Cos(startRad), center.Y + rDip * Math.Sin(startRad));
+                var endPt = new Point(center.X + rDip * Math.Cos(endRad), center.Y + rDip * Math.Sin(endRad));
+
+                var figure = new PathFigure { StartPoint = startPt, IsClosed = false };
+                figure.Segments.Add(new ArcSegment(
+                    endPt,
+                    new Size(rDip, rDip),
+                    rotationAngle: 0,
+                    isLargeArc: Math.Abs(sweep) > 180.0,
+                    sweepDirection: sweep >= 0 ? SweepDirection.Clockwise : SweepDirection.Counterclockwise,
+                    isStroked: true));
+
+                var path = new WpfPath
+                {
+                    Data = new PathGeometry { Figures = { figure } },
+                    Stroke = strokeBrush,
+                    StrokeThickness = strokeDip,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    Fill = fillBrush
+                };
+                _shapeLayer.Children.Add(path);
+                break;
+            }
+
+            case "arrow":
+            {
+                if (pts.Count < 2)
+                {
+                    RenderSingleDot(pts[0], strokeDip, strokeBrush);
+                    break;
+                }
+
+                Point tip = pts[^1];
+                Point prev = pts[^2];
+                for (int i = pts.Count - 2; i >= 0; i--)
+                {
+                    if ((tip - pts[i]).Length > 0.5)
+                    {
+                        prev = pts[i];
+                        break;
+                    }
+                }
+
+                double dx = tip.X - prev.X;
+                double dy = tip.Y - prev.Y;
+                double segLen = Math.Sqrt(dx * dx + dy * dy);
+                double headLen = Math.Clamp(strokeDip * 4.2, 12.0, 28.0);
+                double angle = segLen > 1e-4 ? Math.Atan2(dy, dx) : 0.0;
+
+                var shaftPts = new PointCollection(pts);
+                if (segLen > headLen * 0.7)
+                {
+                    double ux = dx / segLen;
+                    double uy = dy / segLen;
+                    shaftPts[^1] = new Point(tip.X - ux * headLen * 0.65, tip.Y - uy * headLen * 0.65);
+                }
+
+                var shaft = new Polyline
+                {
+                    Points = shaftPts,
+                    Stroke = strokeBrush,
+                    StrokeThickness = strokeDip,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Flat,
+                    StrokeLineJoin = PenLineJoin.Round
+                };
+                _shapeLayer.Children.Add(shaft);
+
+                const double headSpread = 26.0 * Math.PI / 180.0;
+                var wingLeft = new Point(
+                    tip.X - headLen * Math.Cos(angle - headSpread),
+                    tip.Y - headLen * Math.Sin(angle - headSpread));
+                var wingRight = new Point(
+                    tip.X - headLen * Math.Cos(angle + headSpread),
+                    tip.Y - headLen * Math.Sin(angle + headSpread));
+
+                var head = new Polygon
+                {
+                    Points = new PointCollection { tip, wingLeft, wingRight },
+                    Fill = strokeBrush
+                };
+                _shapeLayer.Children.Add(head);
+                break;
+            }
+
+            case "pen":
+            case "freehand":
+            case "stroke":
+            {
+                if (pts.Count == 1)
+                {
+                    RenderSingleDot(pts[0], strokeDip, strokeBrush);
+                    break;
+                }
+
+                var figure = new PathFigure { StartPoint = pts[0], IsClosed = false };
+                if (pts.Count == 2)
+                {
+                    figure.Segments.Add(new LineSegment(pts[1], isStroked: true));
+                }
+                else
+                {
+                    var firstMid = Midpoint(pts[0], pts[1]);
+                    figure.Segments.Add(new LineSegment(firstMid, isStroked: true));
+                    for (int i = 1; i < pts.Count - 1; i++)
+                    {
+                        var nextMid = Midpoint(pts[i], pts[i + 1]);
+                        figure.Segments.Add(new QuadraticBezierSegment(pts[i], nextMid, isStroked: true));
+                    }
+                    figure.Segments.Add(new LineSegment(pts[^1], isStroked: true));
+                }
+
+                var penPath = new WpfPath
+                {
+                    Data = new PathGeometry { Figures = { figure } },
+                    Stroke = strokeBrush,
+                    StrokeThickness = strokeDip,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    StrokeLineJoin = PenLineJoin.Round
+                };
+                _shapeLayer.Children.Add(penPath);
+                break;
+            }
+
+            case "polygon":
+            {
+                var polygon = new Polygon
+                {
+                    Points = new PointCollection(pts),
+                    Stroke = strokeBrush,
+                    StrokeThickness = strokeDip,
+                    StrokeLineJoin = PenLineJoin.Round,
+                    Fill = fillBrush
+                };
+                _shapeLayer.Children.Add(polygon);
+                break;
+            }
+
+            case "line":
+            case "polyline":
+            default:
+            {
+                if (pts.Count == 1)
+                {
+                    RenderSingleDot(pts[0], strokeDip, strokeBrush);
+                    break;
+                }
+
+                var polyline = new Polyline
+                {
+                    Points = new PointCollection(pts),
+                    Stroke = strokeBrush,
+                    StrokeThickness = strokeDip,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    StrokeLineJoin = PenLineJoin.Round,
+                    Fill = fillBrush
+                };
+                _shapeLayer.Children.Add(polyline);
+                break;
+            }
+        }
+    }
+
+    private void RenderSingleDot(Point center, double strokeDip, Brush brush)
+    {
+        double d = Math.Max(4.0, strokeDip);
+        var dot = new Ellipse { Width = d, Height = d, Fill = brush };
+        Canvas.SetLeft(dot, center.X - d * 0.5);
+        Canvas.SetTop(dot, center.Y - d * 0.5);
+        _shapeLayer.Children.Add(dot);
+    }
+
+    private static Brush? ResolveFillBrush(string kind, string? fillToken, Color strokeColor)
+    {
+        if (!string.IsNullOrWhiteSpace(fillToken))
+        {
+            string trimmed = fillToken.Trim().ToLowerInvariant();
+            if (trimmed is "none" or "transparent" or "off")
+                return null;
+            if (trimmed is "true" or "solid" or "auto")
+                return new SolidColorBrush(Color.FromArgb(0x55, strokeColor.R, strokeColor.G, strokeColor.B));
+
+            var fillColor = ParseOverlayColor(fillToken, strokeColor);
+            if (fillColor.A == 255 && kind == "fill")
+                fillColor = Color.FromArgb(0x66, fillColor.R, fillColor.G, fillColor.B);
+            return new SolidColorBrush(fillColor);
+        }
+
+        if (kind == "fill")
+            return new SolidColorBrush(Color.FromArgb(0x55, strokeColor.R, strokeColor.G, strokeColor.B));
+
+        return null;
+    }
+
+    private void RenderHighlight(HighlightSceneItem item, double m11, double m22)
+    {
+        var topLeft = ToCanvasDip(item.X1, item.Y1, m11, m22);
+        var bottomRight = ToCanvasDip(item.X2, item.Y2, m11, m22);
+        double w = Math.Max(8, bottomRight.X - topLeft.X);
+        double h = Math.Max(8, bottomRight.Y - topLeft.Y);
+
+        Color accent = ParseOverlayColor(item.Color);
+        var box = new Border
+        {
+            Width = w,
+            Height = h,
+            CornerRadius = new CornerRadius(8),
+            BorderBrush = new SolidColorBrush(accent),
+            BorderThickness = new Thickness(2.5),
+            Background = new SolidColorBrush(Color.FromArgb(0x1E, accent.R, accent.G, accent.B)),
+            Effect = new DropShadowEffect
+            {
+                Color = accent,
+                Opacity = 0.85,
+                BlurRadius = 14,
+                ShadowDepth = 0
+            },
+            Child = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF)),
+                BorderThickness = new Thickness(0.8)
+            }
+        };
+
+        Canvas.SetLeft(box, topLeft.X);
+        Canvas.SetTop(box, topLeft.Y);
+        _highlightLayer.Children.Add(box);
+
+        if (!string.IsNullOrWhiteSpace(item.Label))
+        {
+            var pill = new Border
+            {
+                CornerRadius = new CornerRadius(7),
+                Background = new SolidColorBrush(Color.FromArgb(0xE0, 0x0F, 0x17, 0x2A)),
+                BorderBrush = new SolidColorBrush(accent),
+                BorderThickness = new Thickness(1.2),
+                Padding = new Thickness(8, 3, 8, 3),
+                Effect = new DropShadowEffect
+                {
+                    Color = Colors.Black,
+                    Opacity = 0.35,
+                    BlurRadius = 10,
+                    ShadowDepth = 2
+                },
+                Child = new TextBlock
+                {
+                    Text = item.Label,
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = Brushes.White
+                }
+            };
+
+            double pillTop = topLeft.Y >= 30 ? topLeft.Y - 28 : topLeft.Y + 6;
+            Canvas.SetLeft(pill, topLeft.X);
+            Canvas.SetTop(pill, pillTop);
+            _highlightLayer.Children.Add(pill);
+        }
+    }
+
+    private void RenderLabel(LabelSceneItem item, double m11, double m22)
+    {
+        var pos = ToCanvasDip(item.X, item.Y, m11, m22);
+        var (baseSize, baseWeight) = ResolveTypography(item.Style);
+        double fontSize = item.Size is > 0 && double.IsFinite(item.Size.Value)
+            ? Math.Clamp(item.Size.Value, 8.0, 120.0)
+            : baseSize;
+        FontWeight fontWeight = item.Emphasized ? FontWeights.Bold : baseWeight;
+
+        string bgMode = string.IsNullOrWhiteSpace(item.Background) ? "glass" : item.Background.Trim().ToLowerInvariant();
+        Color defaultTextColor = bgMode == "light" ? Color.FromRgb(0x0F, 0x17, 0x2A) : Color.FromRgb(0xF8, 0xFA, 0xFC);
+        Color textColor = string.IsNullOrWhiteSpace(item.Color)
+            ? defaultTextColor
+            : ParseOverlayColor(item.Color, defaultTextColor);
+
+        var textBlock = new TextBlock
+        {
+            Text = item.Text,
+            FontSize = fontSize,
+            FontWeight = fontWeight,
+            Foreground = new SolidColorBrush(textColor),
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 520
+        };
+
+        UIElement visual;
+        if (bgMode is "off" or "none" or "transparent")
+        {
+            textBlock.Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                Opacity = 0.78,
+                BlurRadius = 6,
+                ShadowDepth = 1
+            };
+            visual = textBlock;
+        }
+        else
+        {
+            Color bgFill;
+            Color borderColor;
+            if (bgMode == "dark")
+            {
+                bgFill = Color.FromArgb(0xEE, 0x0B, 0x11, 0x20);
+                borderColor = Color.FromArgb(0x55, textColor.R, textColor.G, textColor.B);
+            }
+            else if (bgMode == "light")
+            {
+                bgFill = Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF);
+                borderColor = Color.FromArgb(0x88, 0xCB, 0xD5, 0xE1);
+            }
+            else
+            {
+                bgFill = Color.FromArgb(0xCC, 0x11, 0x18, 0x27);
+                borderColor = Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF);
+            }
+
+            visual = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = new SolidColorBrush(bgFill),
+                BorderBrush = new SolidColorBrush(borderColor),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 5, 10, 5),
+                Effect = new DropShadowEffect
+                {
+                    Color = Colors.Black,
+                    Opacity = 0.35,
+                    BlurRadius = 12,
+                    ShadowDepth = 3
+                },
+                Child = textBlock
+            };
+        }
+
+        Canvas.SetLeft(visual, pos.X);
+        Canvas.SetTop(visual, pos.Y);
+        _labelLayer.Children.Add(visual);
+    }
+
+    private void RenderCardStack(double m11, double m22)
+    {
+        var work = GetPrimaryWorkAreaPhysical();
+        var topRightDip = ToCanvasDip(work.Right, work.Top, m11, m22);
+
+        const double cardWidth = 340.0;
+        const double rightMargin = 24.0;
+        const double topMargin = 24.0;
+
+        var stack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Width = cardWidth,
+            IsHitTestVisible = false
+        };
+
+        foreach (var card in _cards)
+        {
+            var container = new Border
+            {
+                CornerRadius = new CornerRadius(14),
+                Background = new SolidColorBrush(Color.FromArgb(0xE8, 0x0F, 0x17, 0x2A)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x40, 0x94, 0xA3, 0xB8)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14, 12, 14, 12),
+                Margin = new Thickness(0, 0, 0, 10),
+                Effect = new DropShadowEffect
+                {
+                    Color = Colors.Black,
+                    Opacity = 0.42,
+                    BlurRadius = 20,
+                    ShadowDepth = 6,
+                    Direction = 270
+                }
+            };
+
+            var content = new StackPanel { Orientation = Orientation.Vertical };
+            var header = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 6) };
+
+            if (!string.IsNullOrWhiteSpace(card.Badge))
+            {
+                var badgePill = new Border
+                {
+                    CornerRadius = new CornerRadius(999),
+                    Background = new SolidColorBrush(Color.FromArgb(0x2E, 0x38, 0xBD, 0xF8)),
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(0x66, 0x38, 0xBD, 0xF8)),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(8, 2, 8, 2),
+                    Margin = new Thickness(8, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock
+                    {
+                        Text = card.Badge,
+                        FontSize = 11,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = new SolidColorBrush(Color.FromRgb(0x7D, 0xD3, 0xFC))
+                    }
+                };
+                DockPanel.SetDock(badgePill, Dock.Right);
+                header.Children.Add(badgePill);
+            }
+
+            header.Children.Add(new TextBlock
+            {
+                Text = card.Title,
+                FontSize = 14.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Color.FromRgb(0xF8, 0xFA, 0xFC)),
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            content.Children.Add(header);
+
+            if (!string.IsNullOrWhiteSpace(card.Body))
+            {
+                content.Children.Add(new TextBlock
+                {
+                    Text = card.Body,
+                    FontSize = 13,
+                    LineHeight = 19,
+                    Foreground = new SolidColorBrush(Color.FromRgb(0xCB, 0xD5, 0xE1)),
+                    TextWrapping = TextWrapping.Wrap
+                });
+            }
+
+            container.Child = content;
+            stack.Children.Add(container);
+        }
+
+        double leftDip = Math.Max(12.0, topRightDip.X - cardWidth - rightMargin);
+        double topDip = Math.Max(12.0, topRightDip.Y + topMargin);
+        Canvas.SetLeft(stack, leftDip);
+        Canvas.SetTop(stack, topDip);
+        _cardLayer.Children.Add(stack);
+    }
+
+    private static (double Size, FontWeight Weight) ResolveTypography(string? style) =>
+        (style?.Trim().ToLowerInvariant()) switch
+        {
+            "largetitle" => (34.0, FontWeights.Bold),
+            "title1" => (28.0, FontWeights.Bold),
+            "title2" => (22.0, FontWeights.SemiBold),
+            "title3" => (20.0, FontWeights.SemiBold),
+            "headline" => (17.0, FontWeights.SemiBold),
+            "callout" => (16.0, FontWeights.Normal),
+            "body" => (15.0, FontWeights.Normal),
+            "subheadline" => (14.0, FontWeights.Normal),
+            "footnote" => (13.0, FontWeights.Normal),
+            "caption1" => (12.0, FontWeights.Medium),
+            "caption2" => (11.0, FontWeights.Medium),
+            _ => (15.0, FontWeights.Medium)
+        };
+
+    private List<ShapeSceneItem> SelectShapesOnUi(string? group)
+    {
+        if (string.IsNullOrWhiteSpace(group))
+            return [.. _shapes];
+
+        string target = group.Trim();
+        return _shapes.Where(s => MatchesTarget(s, target)).ToList();
+    }
+
+    private static bool MatchesTarget(ShapeSceneItem shape, string target) =>
+        string.Equals(shape.Id, target, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(shape.Group, target, StringComparison.OrdinalIgnoreCase);
+
+    private void PushShapeUndoSnapshotOnUi()
+    {
+        var snapshot = _shapes.Select(s => s.Clone()).ToList();
+        _shapeUndoStack.Push(snapshot);
+        if (_shapeUndoStack.Count > MaxUndoSnapshots)
+        {
+            var kept = _shapeUndoStack.Take(MaxUndoSnapshots).Reverse().ToList();
+            _shapeUndoStack.Clear();
+            foreach (var item in kept)
+                _shapeUndoStack.Push(item);
+        }
+    }
+
+    private IReadOnlyList<CanvasDescriptor> GetCanvasDescriptorsOnUi() =>
+        _canvases.Select(c => new CanvasDescriptor(c.Id, c.Title, c.X, c.Y, c.Width, c.Height)).ToArray();
+
+    private void RebuildSummaryCacheOnUi()
+    {
+        if (!HasAnyVisibleItems())
+        {
+            _cachedVisibleSummary = string.Empty;
+            return;
+        }
+
+        var parts = new List<string>(6);
+        if (_canvases.Count > 0)
+            parts.Add($"canvases=[{string.Join(", ", _canvases.Select(c => $"{c.Id}:\"{c.Title}\""))}]");
+
+        if (_platters.Count > 0)
+            parts.Add($"platters=[{string.Join(", ", _platters.Select(p => p.Id))}]");
+
+        if (_shapes.Count > 0)
+        {
+            var groups = _shapes.Select(s => s.Group).Where(g => !string.IsNullOrWhiteSpace(g)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var ids = _shapes.Select(s => s.Id).Take(12).ToList();
+            string idSuffix = _shapes.Count > 12 ? $",+{_shapes.Count - 12}" : string.Empty;
+            string groupInfo = groups.Count > 0 ? $" groups=[{string.Join(",", groups)}]" : string.Empty;
+            parts.Add($"shapes={_shapes.Count}({string.Join(",", ids)}{idSuffix}){groupInfo}");
+        }
+
+        if (_labels.Count > 0)
+            parts.Add($"labels=[{string.Join(", ", _labels.Take(10).Select(l => l.Id))}{(_labels.Count > 10 ? $",+{_labels.Count - 10}" : string.Empty)}]");
+
+        if (_highlights.Count > 0)
+            parts.Add($"highlights=[{string.Join(", ", _highlights.Select(h => h.Id))}]");
+
+        if (_cards.Count > 0)
+            parts.Add($"cards=[{string.Join(", ", _cards.Select(c => c.Id))}]");
+
+        _cachedVisibleSummary = $"[Visible overlays: {string.Join("; ", parts)}]";
+    }
+
+    private static bool TryComputeCentroid(IReadOnlyList<ShapeSceneItem> shapes, out double cx, out double cy)
+    {
+        double sumX = 0, sumY = 0;
+        int count = 0;
+        foreach (var s in shapes)
+        {
+            foreach (var p in s.Points)
+            {
+                sumX += p.X;
+                sumY += p.Y;
+                count++;
+            }
+        }
+
+        if (count == 0)
+        {
+            cx = 0;
+            cy = 0;
+            return false;
+        }
+
+        cx = sumX / count;
+        cy = sumY / count;
+        return true;
+    }
+
+    private static bool IntersectsEraserStroke(
+        ShapeSceneItem shape,
+        IReadOnlyList<(double X, double Y)> eraserPts,
+        double eraserRadius)
+    {
+        if (shape.Points.Count == 0 || eraserPts.Count == 0)
+            return false;
+
+        double threshold = Math.Max(6.0, eraserRadius) + shape.StrokeWidth * 0.5;
+        var shapeSegments = ExtractShapeSegments(shape);
+
+        if (shape.Kind is "rect" or "box" or "rectangle" or "fill" && shape.Points.Count >= 2)
+        {
+            double minX = shape.Points.Min(p => p.X);
+            double maxX = shape.Points.Max(p => p.X);
+            double minY = shape.Points.Min(p => p.Y);
+            double maxY = shape.Points.Max(p => p.Y);
+            if (!string.IsNullOrWhiteSpace(shape.Fill) || shape.Kind == "fill")
+            {
+                foreach (var ep in eraserPts)
+                {
+                    if (ep.X >= minX - threshold && ep.X <= maxX + threshold &&
+                        ep.Y >= minY - threshold && ep.Y <= maxY + threshold)
+                        return true;
+                }
+            }
+        }
+
+        if (shapeSegments.Count == 0)
+        {
+            var pt = shape.Points[0];
+            foreach (var ep in eraserPts)
+            {
+                double dx = ep.X - pt.X;
+                double dy = ep.Y - pt.Y;
+                if (dx * dx + dy * dy <= threshold * threshold)
+                    return true;
+            }
+            return false;
+        }
+
+        if (eraserPts.Count == 1)
+        {
+            var ep = eraserPts[0];
+            foreach (var (a, b) in shapeSegments)
+            {
+                if (DistancePointToSegment(ep.X, ep.Y, a.X, a.Y, b.X, b.Y) <= threshold)
+                    return true;
+            }
+            return false;
+        }
+
+        for (int i = 0; i < eraserPts.Count - 1; i++)
+        {
+            var e1 = eraserPts[i];
+            var e2 = eraserPts[i + 1];
+            foreach (var (s1, s2) in shapeSegments)
+            {
+                if (DistanceSegmentToSegment(e1.X, e1.Y, e2.X, e2.Y, s1.X, s1.Y, s2.X, s2.Y) <= threshold)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static List<((double X, double Y) A, (double X, double Y) B)> ExtractShapeSegments(ShapeSceneItem shape)
+    {
+        var segs = new List<((double X, double Y), (double X, double Y))>();
+        var pts = shape.Points;
+        if (pts.Count == 0)
+            return segs;
+
+        switch (shape.Kind)
+        {
+            case "rect":
+            case "box":
+            case "rectangle":
+            case "fill":
+            {
+                if (pts.Count >= 2)
+                {
+                    double minX = pts.Min(p => p.X);
+                    double maxX = pts.Max(p => p.X);
+                    double minY = pts.Min(p => p.Y);
+                    double maxY = pts.Max(p => p.Y);
+                    segs.Add(((minX, minY), (maxX, minY)));
+                    segs.Add(((maxX, minY), (maxX, maxY)));
+                    segs.Add(((maxX, maxY), (minX, maxY)));
+                    segs.Add(((minX, maxY), (minX, minY)));
+                }
+                break;
+            }
+
+            case "circle":
+            case "ellipse":
+            case "oval":
+            {
+                double cx, cy, rx, ry;
+                if (shape.Radius is > 0)
+                {
+                    cx = pts[0].X;
+                    cy = pts[0].Y;
+                    rx = shape.Radius.Value;
+                    ry = shape.Radius.Value;
+                }
+                else if (pts.Count >= 2)
+                {
+                    double minX = pts.Min(p => p.X), maxX = pts.Max(p => p.X);
+                    double minY = pts.Min(p => p.Y), maxY = pts.Max(p => p.Y);
+                    cx = (minX + maxX) * 0.5;
+                    cy = (minY + maxY) * 0.5;
+                    rx = Math.Max(2, (maxX - minX) * 0.5);
+                    ry = Math.Max(2, (maxY - minY) * 0.5);
+                }
+                else
+                {
+                    cx = pts[0].X;
+                    cy = pts[0].Y;
+                    rx = 24;
+                    ry = 24;
+                }
+
+                const int steps = 24;
+                for (int i = 0; i < steps; i++)
+                {
+                    double a0 = 2.0 * Math.PI * i / steps;
+                    double a1 = 2.0 * Math.PI * (i + 1) / steps;
+                    segs.Add(((cx + rx * Math.Cos(a0), cy + ry * Math.Sin(a0)),
+                              (cx + rx * Math.Cos(a1), cy + ry * Math.Sin(a1))));
+                }
+                break;
+            }
+
+            case "arc":
+            {
+                double cx = pts[0].X;
+                double cy = pts[0].Y;
+                double r = shape.Radius is > 0
+                    ? shape.Radius.Value
+                    : (pts.Count >= 2 ? Hypot(pts[1].X - cx, pts[1].Y - cy) : 40.0);
+                double start = (shape.StartAngle ?? 0.0) * Math.PI / 180.0;
+                double end = (shape.EndAngle ?? 180.0) * Math.PI / 180.0;
+                const int steps = 24;
+                for (int i = 0; i < steps; i++)
+                {
+                    double a0 = start + (end - start) * i / steps;
+                    double a1 = start + (end - start) * (i + 1) / steps;
+                    segs.Add(((cx + r * Math.Cos(a0), cy + r * Math.Sin(a0)),
+                              (cx + r * Math.Cos(a1), cy + r * Math.Sin(a1))));
+                }
+                break;
+            }
+
+            case "polygon":
+            {
+                for (int i = 0; i < pts.Count; i++)
+                    segs.Add((pts[i], pts[(i + 1) % pts.Count]));
+                break;
+            }
+
+            default:
+            {
+                for (int i = 0; i < pts.Count - 1; i++)
+                    segs.Add((pts[i], pts[i + 1]));
+                break;
+            }
+        }
+
+        return segs;
+    }
+
+    private static double Hypot(double dx, double dy) => Math.Sqrt(dx * dx + dy * dy);
+
+    private static double DistancePointToSegment(double px, double py, double ax, double ay, double bx, double by)
+    {
+        double vx = bx - ax;
+        double vy = by - ay;
+        double wx = px - ax;
+        double wy = py - ay;
+        double lenSq = vx * vx + vy * vy;
+        if (lenSq <= 1e-9)
+            return Hypot(px - ax, py - ay);
+
+        double t = Math.Clamp((wx * vx + wy * vy) / lenSq, 0.0, 1.0);
+        double projX = ax + t * vx;
+        double projY = ay + t * vy;
+        return Hypot(px - projX, py - projY);
+    }
+
+    private static double DistanceSegmentToSegment(
+        double a1x, double a1y, double a2x, double a2y,
+        double b1x, double b1y, double b2x, double b2y)
+    {
+        if (SegmentsIntersect(a1x, a1y, a2x, a2y, b1x, b1y, b2x, b2y))
+            return 0.0;
+
+        double d1 = DistancePointToSegment(a1x, a1y, b1x, b1y, b2x, b2y);
+        double d2 = DistancePointToSegment(a2x, a2y, b1x, b1y, b2x, b2y);
+        double d3 = DistancePointToSegment(b1x, b1y, a1x, a1y, a2x, a2y);
+        double d4 = DistancePointToSegment(b2x, b2y, a1x, a1y, a2x, a2y);
+        return Math.Min(Math.Min(d1, d2), Math.Min(d3, d4));
+    }
+
+    private static bool SegmentsIntersect(
+        double ax, double ay, double bx, double by,
+        double cx, double cy, double dx, double dy)
+    {
+        static int Orient(double px, double py, double qx, double qy, double rx, double ry)
+        {
+            double val = (qy - py) * (rx - qx) - (qx - px) * (ry - qy);
+            if (Math.Abs(val) < 1e-9) return 0;
+            return val > 0 ? 1 : 2;
+        }
+
+        static bool OnSegment(double px, double py, double qx, double qy, double rx, double ry) =>
+            qx <= Math.Max(px, rx) + 1e-9 && qx >= Math.Min(px, rx) - 1e-9 &&
+            qy <= Math.Max(py, ry) + 1e-9 && qy >= Math.Min(py, ry) - 1e-9;
+
+        int o1 = Orient(ax, ay, bx, by, cx, cy);
+        int o2 = Orient(ax, ay, bx, by, dx, dy);
+        int o3 = Orient(cx, cy, dx, dy, ax, ay);
+        int o4 = Orient(cx, cy, dx, dy, bx, by);
+
+        if (o1 != o2 && o3 != o4) return true;
+        if (o1 == 0 && OnSegment(ax, ay, cx, cy, bx, by)) return true;
+        if (o2 == 0 && OnSegment(ax, ay, dx, dy, bx, by)) return true;
+        if (o3 == 0 && OnSegment(cx, cy, ax, ay, dx, dy)) return true;
+        if (o4 == 0 && OnSegment(cx, cy, bx, by, dx, dy)) return true;
+        return false;
+    }
+
+    private static Rect ComputeBoundingRect(IReadOnlyList<Point> pts)
+    {
+        double minX = double.PositiveInfinity, minY = double.PositiveInfinity;
+        double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity;
+        foreach (var p in pts)
+        {
+            if (p.X < minX) minX = p.X;
+            if (p.Y < minY) minY = p.Y;
+            if (p.X > maxX) maxX = p.X;
+            if (p.Y > maxY) maxY = p.Y;
+        }
+        return new Rect(minX, minY, Math.Max(0, maxX - minX), Math.Max(0, maxY - minY));
+    }
+
+    private static Point Midpoint(Point a, Point b) =>
+        new((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5);
+
+    private static PixelRect GetPrimaryWorkAreaPhysical()
+    {
+        if (SystemParametersInfoW(SPI_GETWORKAREA, 0, out NativeRect rc, 0) &&
+            rc.Right > rc.Left && rc.Bottom > rc.Top)
+        {
+            return new PixelRect(rc.Left, rc.Top, rc.Right - rc.Left, rc.Bottom - rc.Top);
+        }
+
+        int w = GetSystemMetrics(SM_CXSCREEN);
+        int h = GetSystemMetrics(SM_CYSCREEN);
+        return new PixelRect(0, 0, w > 0 ? w : 1920, h > 0 ? h : 1080);
+    }
+
+    private static nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
+    {
+        if (msg == WM_MOUSEACTIVATE)
+        {
+            handled = true;
+            return MA_NOACTIVATE;
+        }
+
+        if (msg == WM_NCHITTEST)
+        {
+            handled = true;
+            return HTTRANSPARENT;
+        }
+
+        return nint.Zero;
+    }
+
+    public sealed record CanvasDescriptor(string Id, string Title, double X, double Y, double Width, double Height);
+
+    public sealed record CanvasOperationResult(string Operation, string? CanvasId, IReadOnlyList<CanvasDescriptor> Canvases);
+
+    private sealed record HighlightSceneItem(string Id, double X1, double Y1, double X2, double Y2, string? Label, string? Color);
+
+    private sealed record CardSceneItem(string Id, string Title, string Body, string? Badge);
+
+    private sealed record LabelSceneItem(
+        string Id,
+        double X,
+        double Y,
+        string Text,
+        string? Color,
+        string? Style,
+        double? Size,
+        bool Emphasized,
+        string? Background,
+        string? CanvasId);
+
+    private sealed record PlatterSceneItem(
+        string Id,
+        double X1,
+        double Y1,
+        double X2,
+        double Y2,
+        string? Tint,
+        double CornerRadius,
+        string? CanvasId);
+
+    private sealed record CanvasSceneItem(string Id, string Title, double X, double Y, double Width, double Height);
+
+    private sealed class ShapeSceneItem(
+        string id,
+        string kind,
+        List<(double X, double Y)> points,
+        double? radius,
+        double? startAngle,
+        double? endAngle,
+        string? color,
+        string? fill,
+        double strokeWidth,
+        string? group,
+        string? canvasId)
+    {
+        public string Id { get; } = id;
+        public string Kind { get; } = kind;
+        public List<(double X, double Y)> Points { get; } = points;
+        public double? Radius { get; set; } = radius;
+        public double? StartAngle { get; } = startAngle;
+        public double? EndAngle { get; } = endAngle;
+        public string? Color { get; } = color;
+        public string? Fill { get; } = fill;
+        public double StrokeWidth { get; } = strokeWidth;
+        public string? Group { get; } = group;
+        public string? CanvasId { get; } = canvasId;
+
+        public ShapeSceneItem Clone() => CloneWithId(Id);
+
+        public ShapeSceneItem CloneWithId(string newId) => new(
+            newId,
+            Kind,
+            new List<(double X, double Y)>(Points),
+            Radius,
+            StartAngle,
+            EndAngle,
+            Color,
+            Fill,
+            StrokeWidth,
+            Group,
+            CanvasId);
+    }
+
+    private const int GWL_EXSTYLE = -20;
+    private const int WS_EX_TRANSPARENT = 0x00000020;
+    private const int WS_EX_TOOLWINDOW = 0x00000080;
+    private const int WS_EX_NOACTIVATE = 0x08000000;
+    private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+    private const uint SWP_NOACTIVATE = 0x0010;
+    private const uint SWP_FRAMECHANGED = 0x0020;
+    private const uint SWP_NOOWNERZORDER = 0x0200;
+    private const int SM_CXSCREEN = 0;
+    private const int SM_CYSCREEN = 1;
+    private const int SM_XVIRTUALSCREEN = 76;
+    private const int SM_YVIRTUALSCREEN = 77;
+    private const int SM_CXVIRTUALSCREEN = 78;
+    private const int SM_CYVIRTUALSCREEN = 79;
+    private const uint SPI_GETWORKAREA = 0x0030;
+    private const int WM_MOUSEACTIVATE = 0x0021;
+    private const int WM_NCHITTEST = 0x0084;
+    private static readonly nint HWND_TOPMOST = new(-1);
+    private static readonly nint MA_NOACTIVATE = new(3);
+    private static readonly nint HTTRANSPARENT = new(-1);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern int GetWindowLongW(nint hwnd, int index);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern int SetWindowLongW(nint hwnd, int index, int value);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowDisplayAffinity(nint hwnd, uint dwAffinity);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(nint hwnd, out NativeRect lpRect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, out NativeRect pvParam, uint fWinIni);
+}

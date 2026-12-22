@@ -8,3 +8,5 @@ obj/
 !.env.example
 *.pfx
 *.p12
+dist/
+

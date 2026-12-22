@@ -1,0 +1,377 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+using Skydive.Core;
+
+namespace Skydive.Windows;
+
+public sealed class ExternalAppTracker : IDisposable
+{
+    private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+    private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+    private const int SW_RESTORE = 9;
+    private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+    private const int PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+    private readonly object _gate = new();
+    private readonly WinEventDelegate _winEventCallback;
+    private nint _winEventHook;
+    private int _disposed;
+
+    private TrackedWindow? _lastExternal;
+
+    private sealed record TrackedWindow(nint Hwnd, int Pid, string App, string Title, PixelRect Bounds);
+
+    public ExternalAppTracker()
+    {
+        _winEventCallback = OnForegroundChanged;
+        _winEventHook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            0,
+            _winEventCallback,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+        RememberCurrentForeground();
+    }
+
+    public bool IsSelfForeground()
+    {
+        nint fg = GetForegroundWindow();
+        if (fg == 0) return false;
+        _ = GetWindowThreadProcessId(fg, out int pid);
+        return pid == Environment.ProcessId;
+    }
+
+    public void RememberCurrentForeground()
+    {
+        nint fg = GetForegroundWindow();
+        if (fg != 0)
+            RememberWindow(fg);
+    }
+
+    public void RememberWindow(nint hwnd)
+    {
+        if (hwnd == 0 || !IsWindow(hwnd))
+            return;
+
+        if (!TryDescribeWindow(hwnd, out var info))
+            return;
+
+        if (info.Pid <= 0 || info.Pid == Environment.ProcessId)
+            return;
+
+        lock (_gate)
+        {
+            _lastExternal = new TrackedWindow(info.Hwnd, info.Pid, info.App, info.Title, info.Bounds);
+        }
+    }
+
+    public (nint Hwnd, int Pid, string App, string Title, PixelRect Bounds) GetCurrentForegroundInfo()
+    {
+        nint fg = GetForegroundWindow();
+        if (fg != 0 && TryDescribeWindow(fg, out var live) && live.Pid > 0 && live.Pid != Environment.ProcessId)
+        {
+            lock (_gate)
+            {
+                _lastExternal = new TrackedWindow(live.Hwnd, live.Pid, live.App, live.Title, live.Bounds);
+            }
+            return live;
+        }
+
+        TrackedWindow? remembered;
+        lock (_gate)
+        {
+            remembered = _lastExternal;
+        }
+
+        if (remembered is not null && IsWindow(remembered.Hwnd) && IsWindowVisible(remembered.Hwnd))
+        {
+            _ = GetWindowThreadProcessId(remembered.Hwnd, out int currentPid);
+            if (currentPid == remembered.Pid && TryDescribeWindow(remembered.Hwnd, out var refreshed))
+            {
+                lock (_gate)
+                {
+                    _lastExternal = new TrackedWindow(
+                        refreshed.Hwnd, refreshed.Pid, refreshed.App, refreshed.Title, refreshed.Bounds);
+                }
+                return refreshed;
+            }
+        }
+
+        return (0, 0, string.Empty, string.Empty, default);
+    }
+
+    public async Task<bool> RestoreExternalFocusAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        nint currentFg = GetForegroundWindow();
+        if (currentFg != 0)
+        {
+            _ = GetWindowThreadProcessId(currentFg, out int fgPid);
+            if (fgPid > 0 && fgPid != Environment.ProcessId)
+            {
+                RememberWindow(currentFg);
+                return true;
+            }
+        }
+
+        TrackedWindow? target;
+        lock (_gate)
+        {
+            target = _lastExternal;
+        }
+
+        if (target is null || target.Hwnd == 0 || !IsWindow(target.Hwnd) || !IsWindowVisible(target.Hwnd))
+            return false;
+
+        _ = GetWindowThreadProcessId(target.Hwnd, out int livePid);
+        if (livePid <= 0 || livePid == Environment.ProcessId || livePid != target.Pid)
+            return false;
+
+        if (IsIconic(target.Hwnd))
+            ShowWindow(target.Hwnd, SW_RESTORE);
+
+        // Request foreground directly via Win32 without simulating fake keystrokes.
+        _ = SetForegroundWindow(target.Hwnd);
+
+        long start = Stopwatch.GetTimestamp();
+        var timeout = TimeSpan.FromMilliseconds(250);
+        while (true)
+        {
+            nint fg = GetForegroundWindow();
+            if (fg == target.Hwnd)
+                return true;
+
+            if (fg != 0)
+            {
+                _ = GetWindowThreadProcessId(fg, out int fgPid);
+                if (fgPid == target.Pid && fgPid != Environment.ProcessId)
+                    return true;
+            }
+
+            if (Stopwatch.GetElapsedTime(start) >= timeout)
+                return false;
+
+            await Task.Delay(15, ct).ConfigureAwait(false);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        nint hook = Interlocked.Exchange(ref _winEventHook, 0);
+        if (hook != 0)
+            _ = UnhookWinEvent(hook);
+    }
+
+    private void OnForegroundChanged(
+        nint hWinEventHook,
+        uint eventType,
+        nint hwnd,
+        int idObject,
+        int idChild,
+        uint idEventThread,
+        uint dwmsEventTime)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || hwnd == 0)
+            return;
+
+        RememberWindow(hwnd);
+    }
+
+    internal static bool TryDescribeWindow(
+        nint hwnd,
+        out (nint Hwnd, int Pid, string App, string Title, PixelRect Bounds) info)
+    {
+        info = default;
+        if (hwnd == 0 || !IsWindow(hwnd))
+            return false;
+
+        if (GetWindowThreadProcessId(hwnd, out int outerPid) == 0 || outerPid <= 0)
+            return false;
+
+        var (_, app) = ResolveEffectiveApp(hwnd, outerPid);
+        string title = GetWindowTitle(hwnd);
+        PixelRect bounds = GetWindowBounds(hwnd);
+
+        info = (hwnd, outerPid, app, title, bounds);
+        return true;
+    }
+
+    internal static (int EffectivePid, string AppName) ResolveEffectiveApp(nint hwnd, int outerPid)
+    {
+        string outerName = ResolveProcessName(outerPid);
+        if (!string.Equals(outerName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+            return (outerPid, outerName);
+
+        int childPid = FindHostedUwpProcessId(hwnd, outerPid);
+        if (childPid > 0 && childPid != outerPid)
+        {
+            string childName = ResolveProcessName(childPid);
+            if (!string.IsNullOrEmpty(childName))
+                return (childPid, childName);
+        }
+
+        return (outerPid, outerName);
+    }
+
+    internal static int FindHostedUwpProcessId(nint parentHwnd, int outerPid)
+    {
+        int foundPid = 0;
+        _ = EnumChildWindows(parentHwnd, (child, _) =>
+        {
+            if (GetWindowThreadProcessId(child, out int pid) != 0 && pid > 0 && pid != outerPid)
+            {
+                foundPid = pid;
+                return false;
+            }
+            return true;
+        }, 0);
+        return foundPid;
+    }
+
+    internal static string ResolveProcessName(int pid)
+    {
+        if (pid <= 0) return string.Empty;
+
+        using var handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (!handle.IsInvalid)
+        {
+            var sb = new StringBuilder(512);
+            int capacity = sb.Capacity;
+            if (QueryFullProcessImageNameW(handle, 0, sb, ref capacity) && capacity > 0)
+            {
+                string path = sb.ToString(0, capacity);
+                string fileName = Path.GetFileNameWithoutExtension(path);
+                if (!string.IsNullOrEmpty(fileName))
+                    return fileName;
+            }
+        }
+
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            return proc.ProcessName;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception)
+        {
+            return string.Empty;
+        }
+    }
+
+    internal static string GetWindowTitle(nint hwnd)
+    {
+        int length = GetWindowTextLengthW(hwnd);
+        if (length <= 0) return string.Empty;
+        int cap = Math.Min(length + 1, 1024);
+        var sb = new StringBuilder(cap);
+        int copied = GetWindowTextW(hwnd, sb, sb.Capacity);
+        return copied > 0 ? sb.ToString(0, copied) : string.Empty;
+    }
+
+    internal static PixelRect GetWindowBounds(nint hwnd)
+    {
+        if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out NativeRect dwmRect, 16) == 0 &&
+            PixelRect.TryEnclose(dwmRect.Left, dwmRect.Top, dwmRect.Right, dwmRect.Bottom, out var dwmBounds))
+        {
+            return dwmBounds;
+        }
+
+        if (GetWindowRect(hwnd, out NativeRect winRect) &&
+            PixelRect.TryEnclose(winRect.Left, winRect.Top, winRect.Right, winRect.Bottom, out var winBounds))
+        {
+            return winBounds;
+        }
+
+        return default;
+    }
+
+    private delegate void WinEventDelegate(
+        nint hWinEventHook,
+        uint eventType,
+        nint hwnd,
+        int idObject,
+        int idChild,
+        uint idEventThread,
+        uint dwmsEventTime);
+
+    private delegate bool EnumChildCallback(nint hwnd, nint lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern nint SetWinEventHook(
+        uint eventMin,
+        uint eventMax,
+        nint hmodWinEventProc,
+        WinEventDelegate lpfnWinEventProc,
+        uint idProcess,
+        uint idThread,
+        uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWinEvent(nint hWinEventHook);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(nint hwnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetWindowTextLengthW(nint hwnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetWindowTextW(nint hwnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(nint hwnd, out NativeRect lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumChildWindows(nint hwndParent, EnumChildCallback lpEnumFunc, nint lParam);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(nint hwnd, int dwAttribute, out NativeRect pvAttribute, int cbAttribute);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(int dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool QueryFullProcessImageNameW(
+        SafeProcessHandle hProcess,
+        int dwFlags,
+        StringBuilder lpExeName,
+        ref int lpdwSize);
+}

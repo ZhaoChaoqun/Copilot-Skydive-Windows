@@ -1,0 +1,1559 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using Skydive.Core;
+using WpfClipboard = System.Windows.Clipboard;
+
+namespace Skydive.Windows;
+
+public sealed class DesktopActions
+{
+    private const uint INPUT_MOUSE = 0;
+    private const uint INPUT_KEYBOARD = 1;
+
+    private const uint MOUSEEVENTF_MOVE = 0x0001;
+    private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    private const uint MOUSEEVENTF_LEFTUP = 0x0004;
+    private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+    private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+    private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+    private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+    private const uint MOUSEEVENTF_WHEEL = 0x0800;
+    private const uint MOUSEEVENTF_HWHEEL = 0x01000;
+    private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
+    private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    private const uint KEYEVENTF_KEYUP = 0x0002;
+    private const uint KEYEVENTF_UNICODE = 0x0004;
+
+    private const int SM_XVIRTUALSCREEN = 76;
+    private const int SM_YVIRTUALSCREEN = 77;
+    private const int SM_CXVIRTUALSCREEN = 78;
+    private const int SM_CYVIRTUALSCREEN = 79;
+
+    private const int GWL_EXSTYLE = -20;
+    private const int WS_EX_TOOLWINDOW = 0x00000080;
+    private const int WS_EX_APPWINDOW = 0x00040000;
+    private const int DWMWA_CLOAKED = 14;
+    private const int SW_RESTORE = 9;
+    private const uint MAPVK_VK_TO_VSC = 0;
+
+    private const int DragInterpolationSteps = 8;
+    private const int MaxTypeTextLength = 4096;
+    private const int MaxClipboardReadLength = 32_768;
+    private const int MaxClipboardWriteLength = 65_536;
+
+    private static readonly char[] ForbiddenShellChars =
+        ['&', '|', ';', '<', '>', '`', '$', '(', ')', '{', '}', '\r', '\n', '\0', '"', '\'', '*', '?', '^', '%', '!'];
+
+    private readonly ActionGate _actionGate;
+    private readonly ExternalAppTracker _appTracker;
+    private readonly object _heldLock = new();
+    private readonly List<HeldKeyEntry> _heldKeys = [];
+    private string? _heldMouseButton;
+
+    private readonly record struct HeldKeyEntry(string CanonicalName, ushort VirtualKey, bool IsExtended);
+    private readonly record struct KeySpec(string CanonicalName, ushort VirtualKey, bool IsExtended);
+    private sealed record AppAlias(string LaunchTarget, string[] ProcessNames);
+
+    private static readonly Dictionary<string, AppAlias> FriendlyApps = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["calculator"] = new("calc.exe", ["CalculatorApp", "calc"]),
+        ["calc"] = new("calc.exe", ["CalculatorApp", "calc"]),
+        ["计算器"] = new("calc.exe", ["CalculatorApp", "calc"]),
+
+        ["notepad"] = new("notepad.exe", ["Notepad", "notepad"]),
+        ["记事本"] = new("notepad.exe", ["Notepad", "notepad"]),
+
+        ["edge"] = new("msedge", ["msedge"]),
+        ["microsoft edge"] = new("msedge", ["msedge"]),
+        ["msedge"] = new("msedge", ["msedge"]),
+
+        ["chrome"] = new("chrome", ["chrome"]),
+        ["google chrome"] = new("chrome", ["chrome"]),
+
+        ["firefox"] = new("firefox", ["firefox"]),
+        ["mozilla firefox"] = new("firefox", ["firefox"]),
+
+        ["explorer"] = new("explorer.exe", ["explorer"]),
+        ["file explorer"] = new("explorer.exe", ["explorer"]),
+        ["文件资源管理器"] = new("explorer.exe", ["explorer"]),
+        ["资源管理器"] = new("explorer.exe", ["explorer"]),
+
+        ["paint"] = new("mspaint.exe", ["mspaint"]),
+        ["mspaint"] = new("mspaint.exe", ["mspaint"]),
+        ["画图"] = new("mspaint.exe", ["mspaint"]),
+
+        ["settings"] = new("ms-settings:", ["SystemSettings"]),
+        ["windows settings"] = new("ms-settings:", ["SystemSettings"]),
+        ["设置"] = new("ms-settings:", ["SystemSettings"]),
+
+        ["vs code"] = new("code", ["Code"]),
+        ["vscode"] = new("code", ["Code"]),
+        ["visual studio code"] = new("code", ["Code"]),
+        ["code"] = new("code", ["Code"]),
+
+        ["word"] = new("winword", ["WINWORD"]),
+        ["microsoft word"] = new("winword", ["WINWORD"]),
+        ["excel"] = new("excel", ["EXCEL"]),
+        ["microsoft excel"] = new("excel", ["EXCEL"]),
+        ["powerpoint"] = new("powerpnt", ["POWERPNT"]),
+        ["microsoft powerpoint"] = new("powerpnt", ["POWERPNT"]),
+        ["outlook"] = new("outlook", ["OUTLOOK", "olk"]),
+        ["microsoft outlook"] = new("outlook", ["OUTLOOK", "olk"]),
+
+        ["teams"] = new("ms-teams", ["ms-teams", "Teams"]),
+        ["microsoft teams"] = new("ms-teams", ["ms-teams", "Teams"]),
+
+        ["terminal"] = new("wt.exe", ["WindowsTerminal"]),
+        ["windows terminal"] = new("wt.exe", ["WindowsTerminal"]),
+        ["终端"] = new("wt.exe", ["WindowsTerminal"]),
+
+        ["snipping tool"] = new("ms-screenclip:", ["SnippingTool"]),
+        ["截图工具"] = new("ms-screenclip:", ["SnippingTool"]),
+
+        ["photos"] = new("ms-photos:", ["Photos"]),
+        ["照片"] = new("ms-photos:", ["Photos"]),
+
+        ["clock"] = new("ms-clock:", ["Time"]),
+        ["时钟"] = new("ms-clock:", ["Time"]),
+
+        ["store"] = new("ms-windows-store:", ["WinStore.App"]),
+        ["microsoft store"] = new("ms-windows-store:", ["WinStore.App"]),
+        ["应用商店"] = new("ms-windows-store:", ["WinStore.App"]),
+
+        ["task manager"] = new("taskmgr.exe", ["Taskmgr"]),
+        ["任务管理器"] = new("taskmgr.exe", ["Taskmgr"])
+    };
+
+    private static readonly Dictionary<string, string> SymbolicShortcuts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["show_desktop"] = "win+d",
+        ["task_view"] = "win+tab",
+        ["desktop_left"] = "ctrl+win+left",
+        ["desktop_right"] = "ctrl+win+right",
+        ["search"] = "win+s"
+    };
+
+    public DesktopActions(ActionGate? actionGate = null, ExternalAppTracker? appTracker = null)
+    {
+        _actionGate = actionGate ?? new ActionGate();
+        _appTracker = appTracker ?? new ExternalAppTracker();
+    }
+
+    public IReadOnlyList<string> HeldInputs
+    {
+        get
+        {
+            lock (_heldLock)
+            {
+                if (_heldMouseButton is null && _heldKeys.Count == 0)
+                    return Array.Empty<string>();
+
+                var list = new List<string>(_heldKeys.Count + (_heldMouseButton is null ? 0 : 1));
+                if (_heldMouseButton is not null)
+                    list.Add(_heldMouseButton);
+                foreach (var k in _heldKeys)
+                    list.Add(k.CanonicalName);
+                return list;
+            }
+        }
+    }
+
+    public uint GetLastInputTick()
+    {
+        var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+        return GetLastInputInfo(ref info) ? info.dwTime : 0;
+    }
+
+    public async Task<ToolExecutionResult> MoveMouseAsync(DesktopPixel target, double? speed, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        bool isDragging;
+        lock (_heldLock)
+        {
+            isDragging = _heldMouseButton is not null;
+        }
+
+        if (isDragging)
+        {
+            var start = GetCurrentCursorPixel();
+            for (int step = 1; step <= DragInterpolationSteps; step++)
+            {
+                ct.ThrowIfCancellationRequested();
+                double t = step / (double)DragInterpolationSteps;
+                int ix = (int)Math.Round(start.X + (target.X - start.X) * t);
+                int iy = (int)Math.Round(start.Y + (target.Y - start.Y) * t);
+                SendAbsoluteMouseMove(ix, iy);
+                if (step < DragInterpolationSteps)
+                    await Task.Delay(12, ct).ConfigureAwait(false);
+            }
+        }
+        else if (speed is > 1.0 && double.IsFinite(speed.Value))
+        {
+            var start = GetCurrentCursorPixel();
+            int steps = Math.Clamp((int)Math.Round(speed.Value * 3.0), 2, 24);
+            for (int step = 1; step <= steps; step++)
+            {
+                ct.ThrowIfCancellationRequested();
+                double t = step / (double)steps;
+                int ix = (int)Math.Round(start.X + (target.X - start.X) * t);
+                int iy = (int)Math.Round(start.Y + (target.Y - start.Y) * t);
+                SendAbsoluteMouseMove(ix, iy);
+                if (step < steps)
+                    await Task.Delay(10, ct).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            SendAbsoluteMouseMove(target.X, target.Y);
+        }
+
+        return ToolExecutionResult.Success(
+            JsonSerializer.Serialize(new { ok = true, x = target.X, y = target.Y, dragging = isDragging }),
+            visualChange: isDragging,
+            mutatesDesktop: isDragging,
+            landedPixel: target);
+    }
+
+    public async Task<ToolExecutionResult> ClickAsync(DesktopPixel at, string button, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        string normalizedButton = NormalizeMouseButton(button);
+        if (string.IsNullOrEmpty(normalizedButton))
+            return ToolExecutionResult.Failure("input.invalid_button", $"Unsupported mouse button '{button}'.");
+
+        lock (_heldLock)
+        {
+            if (_heldMouseButton is not null)
+            {
+                return ToolExecutionResult.Failure(
+                    "input.mouse_already_held",
+                    $"Cannot click while mouse button '{_heldMouseButton}' is held. Call release first.");
+            }
+        }
+
+        var gate = _actionGate.VerifyTargetAtPoint(at);
+        if (!gate.Allowed)
+            return ToolExecutionResult.Failure(gate.Code, gate.Message);
+
+        SendAbsoluteMouseMove(at.X, at.Y);
+        await Task.Delay(10, ct).ConfigureAwait(false);
+
+        var (downFlag, upFlag) = GetMouseButtonFlags(normalizedButton);
+        SendMouseButtons(downFlag, upFlag);
+
+        _appTracker.RememberCurrentForeground();
+        return ToolExecutionResult.Success(
+            JsonSerializer.Serialize(new { ok = true, button = normalizedButton, x = at.X, y = at.Y }),
+            visualChange: true,
+            mutatesDesktop: true,
+            landedPixel: at);
+    }
+
+    public async Task<ToolExecutionResult> HoldAsync(string target, DesktopPixel? at, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(target))
+            return ToolExecutionResult.Failure("input.invalid_target", "Hold target cannot be empty.");
+
+        string normalizedButton = NormalizeMouseButton(target);
+        if (!string.IsNullOrEmpty(normalizedButton))
+        {
+            var pixel = at ?? GetCurrentCursorPixel();
+            var gate = _actionGate.VerifyTargetAtPoint(pixel);
+            if (!gate.Allowed)
+                return ToolExecutionResult.Failure(gate.Code, gate.Message);
+
+            lock (_heldLock)
+            {
+                if (_heldMouseButton is not null)
+                {
+                    return ToolExecutionResult.Failure(
+                        "input.mouse_already_held",
+                        $"Mouse button '{_heldMouseButton}' is already held. Cannot hold '{normalizedButton}' simultaneously.");
+                }
+            }
+
+            if (at.HasValue)
+            {
+                SendAbsoluteMouseMove(pixel.X, pixel.Y);
+                await Task.Delay(10, ct).ConfigureAwait(false);
+            }
+
+            var (downFlag, _) = GetMouseButtonFlags(normalizedButton);
+            SendMouseFlag(downFlag);
+
+            lock (_heldLock)
+            {
+                _heldMouseButton = normalizedButton;
+            }
+
+            return ToolExecutionResult.Success(
+                JsonSerializer.Serialize(new { ok = true, held = normalizedButton, x = pixel.X, y = pixel.Y }),
+                visualChange: true,
+                mutatesDesktop: true,
+                landedPixel: pixel);
+        }
+
+        if (!TryMapKey(target, out var keySpec))
+            return ToolExecutionResult.Failure("input.unknown_key", $"Unknown hold target '{target}'.");
+
+        var textGate = _actionGate.VerifyTextInputAllowed();
+        if (!textGate.Allowed)
+            return ToolExecutionResult.Failure(textGate.Code, textGate.Message);
+
+        lock (_heldLock)
+        {
+            if (_heldKeys.Any(k => k.VirtualKey == keySpec.VirtualKey))
+            {
+                return ToolExecutionResult.Failure(
+                    "input.already_held",
+                    $"Key '{keySpec.CanonicalName}' is already held.");
+            }
+        }
+
+        SendKeyEvent(keySpec.VirtualKey, keyUp: false, keySpec.IsExtended);
+
+        lock (_heldLock)
+        {
+            _heldKeys.Add(new HeldKeyEntry(keySpec.CanonicalName, keySpec.VirtualKey, keySpec.IsExtended));
+        }
+
+        return ToolExecutionResult.Success(
+            JsonSerializer.Serialize(new { ok = true, held = keySpec.CanonicalName }),
+            visualChange: false,
+            mutatesDesktop: true);
+    }
+
+    public async Task<ToolExecutionResult> ReleaseAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        int released = await ReleaseAllHeldInputsAsync().ConfigureAwait(false);
+        return ToolExecutionResult.Success(
+            JsonSerializer.Serialize(new { ok = true, releasedCount = released }),
+            visualChange: released > 0,
+            mutatesDesktop: released > 0);
+    }
+
+    public Task<int> ReleaseAllHeldInputsAsync()
+    {
+        string? mouseButton;
+        List<HeldKeyEntry> keys;
+        lock (_heldLock)
+        {
+            mouseButton = _heldMouseButton;
+            _heldMouseButton = null;
+            keys = [.. _heldKeys];
+            _heldKeys.Clear();
+        }
+
+        int released = 0;
+
+        if (mouseButton is not null)
+        {
+            try
+            {
+                var (_, upFlag) = GetMouseButtonFlags(mouseButton);
+                SendMouseFlag(upFlag);
+            }
+            catch
+            {
+                // Always continue releasing remaining held inputs.
+            }
+            released++;
+        }
+
+        for (int i = keys.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                SendKeyEvent(keys[i].VirtualKey, keyUp: true, keys[i].IsExtended);
+            }
+            catch
+            {
+                // Always continue releasing remaining held inputs.
+            }
+            released++;
+        }
+
+        return Task.FromResult(released);
+    }
+
+    public async Task<ToolExecutionResult> TypeTextAsync(string literal, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrEmpty(literal))
+            return ToolExecutionResult.Failure("input.invalid_text", "Text literal cannot be empty.");
+
+        if (literal.Length > MaxTypeTextLength)
+        {
+            return ToolExecutionResult.Failure(
+                "input.invalid_text",
+                $"Text exceeds maximum length of {MaxTypeTextLength} UTF-16 code units.");
+        }
+
+        for (int i = 0; i < literal.Length; i++)
+        {
+            char c = literal[i];
+            if (char.IsControl(c) || c is '\u2028' or '\u2029')
+            {
+                return ToolExecutionResult.Failure(
+                    "input.invalid_text",
+                    "Text cannot contain control characters or line separators. Use press return/tab instead.");
+            }
+
+            if (char.IsSurrogate(c))
+            {
+                if (!char.IsSurrogatePair(literal, i))
+                    return ToolExecutionResult.Failure("input.invalid_text", "Text contains an unpaired UTF-16 surrogate.");
+                i++;
+            }
+        }
+
+        var gate = _actionGate.VerifyTextInputAllowed();
+        if (!gate.Allowed)
+            return ToolExecutionResult.Failure(gate.Code, gate.Message);
+
+        // Send UTF-16 code units via SendInput(KEYEVENTF_UNICODE) with zero clipboard usage.
+        const int maxUnitsPerChunk = 32;
+        var batch = new List<INPUT>(maxUnitsPerChunk * 2);
+        int iPos = 0;
+        while (iPos < literal.Length)
+        {
+            ct.ThrowIfCancellationRequested();
+            batch.Clear();
+
+            while (iPos < literal.Length && batch.Count < maxUnitsPerChunk * 2)
+            {
+                if (char.IsSurrogatePair(literal, iPos))
+                {
+                    // Keep both halves of a surrogate pair together in the same SendInput call.
+                    if (batch.Count + 4 > maxUnitsPerChunk * 2 && batch.Count > 0)
+                        break;
+
+                    AddUnicodeChar(batch, literal[iPos]);
+                    AddUnicodeChar(batch, literal[iPos + 1]);
+                    iPos += 2;
+                }
+                else
+                {
+                    AddUnicodeChar(batch, literal[iPos]);
+                    iPos++;
+                }
+            }
+
+            SendInputs(batch.ToArray());
+
+            if (iPos < literal.Length)
+                await Task.Delay(5, ct).ConfigureAwait(false);
+        }
+
+        return ToolExecutionResult.Success(
+            JsonSerializer.Serialize(new { ok = true, length = literal.Length }),
+            visualChange: true,
+            mutatesDesktop: true);
+    }
+
+    public async Task<ToolExecutionResult> PressKeyAsync(string key, int repeat, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(key))
+            return ToolExecutionResult.Failure("input.unknown_key", "Key name cannot be empty.");
+
+        if (repeat < 1 || repeat > 50)
+            return ToolExecutionResult.Failure("input.invalid_repeat", "Key repeat count must be between 1 and 50.");
+
+        string trimmed = key.Trim();
+        if (SymbolicShortcuts.ContainsKey(trimmed))
+        {
+            ToolExecutionResult? last = null;
+            for (int r = 0; r < repeat; r++)
+            {
+                last = await HotkeyAsync(trimmed, ct).ConfigureAwait(false);
+                if (!last.Ok) return last;
+                if (r + 1 < repeat)
+                    await Task.Delay(25, ct).ConfigureAwait(false);
+            }
+            return last!;
+        }
+
+        if (!TryMapKey(trimmed, out var keySpec))
+            return ToolExecutionResult.Failure("input.unknown_key", $"Unknown key '{key}'.");
+
+        lock (_heldLock)
+        {
+            if (_heldKeys.Any(k => k.VirtualKey == keySpec.VirtualKey))
+            {
+                return ToolExecutionResult.Failure(
+                    "input.key_currently_held",
+                    $"Cannot tap key '{keySpec.CanonicalName}' while it is currently held.");
+            }
+        }
+
+        var gate = _actionGate.VerifyTextInputAllowed();
+        if (!gate.Allowed)
+            return ToolExecutionResult.Failure(gate.Code, gate.Message);
+
+        for (int i = 0; i < repeat; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            SendKeyTap(keySpec.VirtualKey, keySpec.IsExtended);
+            if (i + 1 < repeat)
+                await Task.Delay(15, ct).ConfigureAwait(false);
+        }
+
+        return ToolExecutionResult.Success(
+            JsonSerializer.Serialize(new { ok = true, key = keySpec.CanonicalName, repeat }),
+            visualChange: true,
+            mutatesDesktop: true);
+    }
+
+    public async Task<ToolExecutionResult> HotkeyAsync(string chord, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(chord))
+            return ToolExecutionResult.Failure("input.invalid_chord", "Hotkey chord cannot be empty.");
+
+        string trimmed = chord.Trim();
+        string resolvedChord = SymbolicShortcuts.TryGetValue(trimmed, out var mapped) ? mapped : trimmed;
+
+        if (!TryParseChord(resolvedChord, out var keys, out var error))
+            return ToolExecutionResult.Failure("input.unknown_key", error!);
+
+        lock (_heldLock)
+        {
+            foreach (var k in keys)
+            {
+                if (_heldKeys.Any(h => h.VirtualKey == k.VirtualKey))
+                {
+                    return ToolExecutionResult.Failure(
+                        "input.key_currently_held",
+                        $"Cannot execute chord '{chord}' because key '{k.CanonicalName}' is currently held.");
+                }
+            }
+        }
+
+        var gate = _actionGate.VerifyTextInputAllowed();
+        if (!gate.Allowed)
+            return ToolExecutionResult.Failure(gate.Code, gate.Message);
+
+        var pressed = new List<KeySpec>(keys.Count);
+        try
+        {
+            foreach (var k in keys)
+            {
+                ct.ThrowIfCancellationRequested();
+                SendKeyEvent(k.VirtualKey, keyUp: false, k.IsExtended);
+                pressed.Add(k);
+            }
+
+            await Task.Delay(15, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            for (int i = pressed.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    SendKeyEvent(pressed[i].VirtualKey, keyUp: true, pressed[i].IsExtended);
+                }
+                catch
+                {
+                    // Always finish releasing chord keys.
+                }
+            }
+        }
+
+        return ToolExecutionResult.Success(
+            JsonSerializer.Serialize(new { ok = true, chord = trimmed, resolved = resolvedChord }),
+            visualChange: true,
+            mutatesDesktop: true);
+    }
+
+    public async Task<ToolExecutionResult> ScrollAsync(int dy, int dx, DesktopPixel? at, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var target = at ?? GetCurrentCursorPixel();
+        var gate = _actionGate.VerifyTargetAtPoint(target);
+        if (!gate.Allowed)
+            return ToolExecutionResult.Failure(gate.Code, gate.Message);
+
+        if (at.HasValue)
+        {
+            SendAbsoluteMouseMove(target.X, target.Y);
+            await Task.Delay(10, ct).ConfigureAwait(false);
+        }
+
+        // macOS Wire convention: positive dy scrolls DOWN; Win32 MOUSEEVENTF_WHEEL negative delta scrolls DOWN.
+        int wheelDeltaY = -ScaleWheelDelta(dy);
+        int wheelDeltaX = ScaleWheelDelta(dx);
+
+        if (wheelDeltaY != 0)
+            SendMouseWheel(MOUSEEVENTF_WHEEL, wheelDeltaY);
+
+        if (wheelDeltaX != 0)
+            SendMouseWheel(MOUSEEVENTF_HWHEEL, wheelDeltaX);
+
+        return ToolExecutionResult.Success(
+            JsonSerializer.Serialize(new { ok = true, dy, dx, wheelDeltaY, wheelDeltaX, x = target.X, y = target.Y }),
+            visualChange: wheelDeltaY != 0 || wheelDeltaX != 0,
+            mutatesDesktop: wheelDeltaY != 0 || wheelDeltaX != 0,
+            landedPixel: target);
+    }
+
+    public IReadOnlyList<WindowDescriptor> ListWindows()
+    {
+        nint fg = GetForegroundWindow();
+        nint shell = GetShellWindow();
+        var windows = new List<WindowDescriptor>();
+
+        _ = EnumWindows((hwnd, _) =>
+        {
+            if (hwnd == 0 || hwnd == shell || !IsWindowVisible(hwnd))
+                return true;
+
+            int exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_TOOLWINDOW) != 0 && (exStyle & WS_EX_APPWINDOW) == 0)
+                return true;
+
+            if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+                return true;
+
+            if (GetWindowThreadProcessId(hwnd, out int outerPid) == 0 || outerPid <= 0 ||
+                outerPid == Environment.ProcessId)
+            {
+                return true;
+            }
+
+            var (effectivePid, app) = ExternalAppTracker.ResolveEffectiveApp(hwnd, outerPid);
+            if (effectivePid == Environment.ProcessId || string.IsNullOrWhiteSpace(app))
+                return true;
+
+            if (ActionGate.IsProcessForbidden(app))
+                return true;
+
+            string title = ExternalAppTracker.GetWindowTitle(hwnd);
+            if (string.IsNullOrWhiteSpace(title))
+                return true;
+
+            // Exclude desktop shell host window ("Program Manager").
+            if (string.Equals(app, "explorer", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(title, "Program Manager", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            bool isMinimized = IsIconic(hwnd);
+            var bounds = ExternalAppTracker.GetWindowBounds(hwnd);
+            if (!isMinimized && !bounds.IsValid)
+                return true;
+
+            windows.Add(new WindowDescriptor(
+                Handle: hwnd,
+                ProcessId: effectivePid,
+                App: app,
+                Title: title,
+                Bounds: bounds,
+                IsMinimized: isMinimized,
+                IsForeground: hwnd == fg));
+
+            return true;
+        }, 0);
+
+        return windows;
+    }
+
+    public async Task<ToolExecutionResult> FocusWindowAsync(
+        string appName,
+        string? titleFilter,
+        int? index,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(appName))
+            return ToolExecutionResult.Failure("window.invalid_query", "App name cannot be empty.");
+
+        var matches = FindMatchingWindows(appName.Trim(), titleFilter);
+        if (matches.Count == 0)
+        {
+            return ToolExecutionResult.Failure(
+                "window.not_found",
+                $"No visible window found matching '{appName}'" +
+                (string.IsNullOrWhiteSpace(titleFilter) ? "." : $" with title containing '{titleFilter}'."));
+        }
+
+        WindowDescriptor chosen;
+        if (index.HasValue)
+        {
+            if (index.Value < 0 || index.Value >= matches.Count)
+            {
+                return ToolExecutionResult.Failure(
+                    "window.index_out_of_range",
+                    $"Window index {index.Value} is out of range (found {matches.Count}).");
+            }
+            chosen = matches[index.Value];
+        }
+        else
+        {
+            chosen = matches.FirstOrDefault(w => !w.IsMinimized) ?? matches[0];
+        }
+
+        var gate = _actionGate.VerifyWindowAllowed(chosen.Handle);
+        if (!gate.Allowed)
+            return ToolExecutionResult.Failure(gate.Code, gate.Message);
+
+        bool focused = await FocusHwndAsync(chosen.Handle, ct).ConfigureAwait(false);
+        return ToolExecutionResult.Success(
+            JsonSerializer.Serialize(new
+            {
+                ok = true,
+                app = chosen.App,
+                title = chosen.Title,
+                focused,
+                wasMinimized = chosen.IsMinimized
+            }),
+            visualChange: true,
+            mutatesDesktop: true);
+    }
+
+    public async Task<ToolExecutionResult> OpenAppAsync(string appName, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(appName))
+            return ToolExecutionResult.Failure("app.invalid_name", "App name cannot be empty.");
+
+        string trimmed = appName.Trim();
+        if (trimmed.Length > 200)
+            return ToolExecutionResult.Failure("app.invalid_name", "App name is too long.");
+
+        if (trimmed.IndexOfAny(ForbiddenShellChars) >= 0)
+        {
+            return ToolExecutionResult.Failure(
+                "app.invalid_name",
+                "App name contains disallowed shell metacharacters.");
+        }
+
+        if (ActionGate.IsProcessForbidden(trimmed))
+        {
+            return ToolExecutionResult.Failure(
+                "target.forbidden_process",
+                $"Opening sensitive process '{trimmed}' is blocked for security.");
+        }
+
+        // Short-circuit: focus an existing running window if one is already open.
+        var existing = FindMatchingWindows(trimmed, titleFilter: null);
+        if (existing.Count > 0)
+        {
+            var chosen = existing.FirstOrDefault(w => !w.IsMinimized) ?? existing[0];
+            var gate = _actionGate.VerifyWindowAllowed(chosen.Handle);
+            if (!gate.Allowed)
+                return ToolExecutionResult.Failure(gate.Code, gate.Message);
+
+            bool focused = await FocusHwndAsync(chosen.Handle, ct).ConfigureAwait(false);
+            return ToolExecutionResult.Success(
+                JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    app = chosen.App,
+                    title = chosen.Title,
+                    alreadyRunning = true,
+                    focused
+                }),
+                visualChange: true,
+                mutatesDesktop: true);
+        }
+
+        string launchTarget = FriendlyApps.TryGetValue(trimmed, out var alias)
+            ? alias.LaunchTarget
+            : trimmed;
+
+        if (!FriendlyApps.ContainsKey(trimmed) && trimmed.Contains(':'))
+        {
+            return ToolExecutionResult.Failure(
+                "app.invalid_name",
+                "Arbitrary URI schemes or drive-qualified commands are not permitted in open_app. Use open_url for http/https URLs.");
+        }
+
+        if (ActionGate.IsProcessForbidden(launchTarget))
+        {
+            return ToolExecutionResult.Failure(
+                "target.forbidden_process",
+                $"Opening sensitive process '{launchTarget}' is blocked for security.");
+        }
+
+        try
+        {
+            using var proc = Process.Start(new ProcessStartInfo(launchTarget) { UseShellExecute = true });
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or FileNotFoundException)
+        {
+            return ToolExecutionResult.Failure("app.launch_failed", $"Could not launch '{trimmed}': {ex.Message}");
+        }
+
+        // Brief wait so the newly launched window appears before capture/next step.
+        long start = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(start) < TimeSpan.FromMilliseconds(500))
+        {
+            await Task.Delay(50, ct).ConfigureAwait(false);
+            if (FindMatchingWindows(trimmed, titleFilter: null).Count > 0)
+                break;
+        }
+
+        _appTracker.RememberCurrentForeground();
+        return ToolExecutionResult.Success(
+            JsonSerializer.Serialize(new { ok = true, app = trimmed, launched = launchTarget, alreadyRunning = false }),
+            visualChange: true,
+            mutatesDesktop: true);
+    }
+
+    public async Task<ToolExecutionResult> OpenUrlAsync(string url, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(url))
+            return ToolExecutionResult.Failure("url.invalid", "URL cannot be empty.");
+
+        string trimmed = url.Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
+            (!uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+             !uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) ||
+            string.IsNullOrWhiteSpace(uri.Host))
+        {
+            return ToolExecutionResult.Failure(
+                "url.invalid_scheme",
+                "Only valid absolute http:// or https:// URLs are allowed.");
+        }
+
+        try
+        {
+            using var proc = Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            return ToolExecutionResult.Failure("url.open_failed", $"Could not open URL: {ex.Message}");
+        }
+
+        await Task.Delay(250, ct).ConfigureAwait(false);
+        _appTracker.RememberCurrentForeground();
+
+        return ToolExecutionResult.Success(
+            JsonSerializer.Serialize(new { ok = true, url = uri.AbsoluteUri }),
+            visualChange: true,
+            mutatesDesktop: true);
+    }
+
+    public Task<ToolExecutionResult> ReadClipboardAsync(CancellationToken ct)
+    {
+        return RunOnStaAsync(() =>
+        {
+            const int maxAttempts = 6;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    uint seq = GetClipboardSequenceNumber();
+                    if (!WpfClipboard.ContainsText())
+                    {
+                        return ToolExecutionResult.Success(
+                            JsonSerializer.Serialize(new
+                            {
+                                ok = true,
+                                hasText = false,
+                                text = string.Empty,
+                                sequenceNumber = seq
+                            }),
+                            mutatesDesktop: false);
+                    }
+
+                    string fullText = WpfClipboard.GetText();
+                    bool truncated = fullText.Length > MaxClipboardReadLength;
+                    string text = truncated ? fullText[..MaxClipboardReadLength] : fullText;
+
+                    return ToolExecutionResult.Success(
+                        JsonSerializer.Serialize(new
+                        {
+                            ok = true,
+                            hasText = true,
+                            text,
+                            length = fullText.Length,
+                            truncated,
+                            sequenceNumber = seq
+                        }),
+                        mutatesDesktop: false);
+                }
+                catch (COMException) when (attempt < maxAttempts)
+                {
+                    Thread.Sleep(25);
+                }
+            }
+
+            return ToolExecutionResult.Failure("clipboard.busy", "Clipboard is locked by another application.");
+        }, ct);
+    }
+
+    public Task<ToolExecutionResult> WriteClipboardAsync(string text, CancellationToken ct)
+    {
+        if (text is null)
+            return Task.FromResult(ToolExecutionResult.Failure("clipboard.invalid", "Clipboard text cannot be null."));
+
+        if (text.Length > MaxClipboardWriteLength)
+        {
+            return Task.FromResult(ToolExecutionResult.Failure(
+                "clipboard.too_large",
+                $"Clipboard text exceeds {MaxClipboardWriteLength} characters."));
+        }
+
+        return RunOnStaAsync(() =>
+        {
+            const int maxAttempts = 6;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    uint beforeSeq = GetClipboardSequenceNumber();
+                    WpfClipboard.SetDataObject(text, copy: true);
+                    uint afterSeq = GetClipboardSequenceNumber();
+
+                    return ToolExecutionResult.Success(
+                        JsonSerializer.Serialize(new
+                        {
+                            ok = true,
+                            length = text.Length,
+                            beforeSequence = beforeSeq,
+                            afterSequence = afterSeq
+                        }),
+                        visualChange: false,
+                        mutatesDesktop: true);
+                }
+                catch (COMException) when (attempt < maxAttempts)
+                {
+                    Thread.Sleep(25);
+                }
+            }
+
+            return ToolExecutionResult.Failure("clipboard.busy", "Clipboard is locked by another application.");
+        }, ct);
+    }
+
+    internal static (int NormX, int NormY) NormalizeVirtualDesktopPoint(
+        int x, int y, int vx, int vy, int vw, int vh)
+    {
+        int clampedX = vw > 0 ? Math.Clamp(x, vx, vx + vw - 1) : x;
+        int clampedY = vh > 0 ? Math.Clamp(y, vy, vy + vh - 1) : y;
+
+        int normX = vw > 0
+            ? Math.Clamp((int)Math.Floor(((clampedX - vx + 0.5) * 65536.0) / vw), 0, 65535)
+            : 0;
+        int normY = vh > 0
+            ? Math.Clamp((int)Math.Floor(((clampedY - vy + 0.5) * 65536.0) / vh), 0, 65535)
+            : 0;
+
+        return (normX, normY);
+    }
+
+    internal static int ScaleWheelDelta(int amount)
+    {
+        if (amount == 0)
+            return 0;
+
+        int sign = Math.Sign(amount);
+        int mag = Math.Abs(amount);
+        int scaled = (int)Math.Round(mag * 120.0 / 100.0);
+        scaled = Math.Clamp(scaled, 120, 120 * 20);
+        return sign * scaled;
+    }
+
+    private List<WindowDescriptor> FindMatchingWindows(string appName, string? titleFilter)
+    {
+        var all = ListWindows();
+        string[]? aliasProcesses = FriendlyApps.TryGetValue(appName, out var alias) ? alias.ProcessNames : null;
+
+        bool MatchesApp(WindowDescriptor w)
+        {
+            if (aliasProcesses is not null)
+            {
+                foreach (var procName in aliasProcesses)
+                {
+                    if (w.App.Equals(procName, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+
+            if (w.App.Equals(appName, StringComparison.OrdinalIgnoreCase) ||
+                w.App.Contains(appName, StringComparison.OrdinalIgnoreCase) ||
+                w.Title.Contains(appName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        var results = new List<WindowDescriptor>();
+        foreach (var w in all)
+        {
+            if (!MatchesApp(w))
+                continue;
+
+            if (!string.IsNullOrWhiteSpace(titleFilter) &&
+                !w.Title.Contains(titleFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            results.Add(w);
+        }
+
+        return results;
+    }
+
+    private async Task<bool> FocusHwndAsync(nint hwnd, CancellationToken ct)
+    {
+        if (IsIconic(hwnd))
+            ShowWindow(hwnd, SW_RESTORE);
+
+        _ = SetForegroundWindow(hwnd);
+
+        long start = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(start) < TimeSpan.FromMilliseconds(400))
+        {
+            if (GetForegroundWindow() == hwnd)
+            {
+                _appTracker.RememberWindow(hwnd);
+                return true;
+            }
+
+            await Task.Delay(20, ct).ConfigureAwait(false);
+        }
+
+        _appTracker.RememberWindow(hwnd);
+        return GetForegroundWindow() == hwnd;
+    }
+
+    private static DesktopPixel GetCurrentCursorPixel()
+    {
+        return GetCursorPos(out var pt) ? new DesktopPixel(pt.X, pt.Y) : new DesktopPixel(0, 0);
+    }
+
+    private static void SendAbsoluteMouseMove(int x, int y)
+    {
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        var (normX, normY) = NormalizeVirtualDesktopPoint(x, y, vx, vy, vw, vh);
+
+        var input = new INPUT
+        {
+            Type = INPUT_MOUSE,
+            Union = new InputUnion
+            {
+                Mouse = new MOUSEINPUT
+                {
+                    Dx = normX,
+                    Dy = normY,
+                    Flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+                }
+            }
+        };
+        SendInputs([input]);
+    }
+
+    private static void SendMouseFlag(uint flag)
+    {
+        var input = new INPUT
+        {
+            Type = INPUT_MOUSE,
+            Union = new InputUnion
+            {
+                Mouse = new MOUSEINPUT { Flags = flag }
+            }
+        };
+        SendInputs([input]);
+    }
+
+    private static void SendMouseButtons(uint downFlag, uint upFlag)
+    {
+        var inputs = new INPUT[2];
+        inputs[0] = new INPUT
+        {
+            Type = INPUT_MOUSE,
+            Union = new InputUnion { Mouse = new MOUSEINPUT { Flags = downFlag } }
+        };
+        inputs[1] = new INPUT
+        {
+            Type = INPUT_MOUSE,
+            Union = new InputUnion { Mouse = new MOUSEINPUT { Flags = upFlag } }
+        };
+        SendInputs(inputs);
+    }
+
+    private static void SendMouseWheel(uint wheelFlag, int delta)
+    {
+        var input = new INPUT
+        {
+            Type = INPUT_MOUSE,
+            Union = new InputUnion
+            {
+                Mouse = new MOUSEINPUT
+                {
+                    Flags = wheelFlag,
+                    MouseData = unchecked((uint)delta)
+                }
+            }
+        };
+        SendInputs([input]);
+    }
+
+    private static void SendKeyEvent(ushort vk, bool keyUp, bool isExtended)
+    {
+        uint flags = 0;
+        if (isExtended) flags |= KEYEVENTF_EXTENDEDKEY;
+        if (keyUp) flags |= KEYEVENTF_KEYUP;
+
+        ushort scanCode = (ushort)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        var input = new INPUT
+        {
+            Type = INPUT_KEYBOARD,
+            Union = new InputUnion
+            {
+                Keyboard = new KEYBDINPUT
+                {
+                    VirtualKey = vk,
+                    ScanCode = scanCode,
+                    Flags = flags
+                }
+            }
+        };
+        SendInputs([input]);
+    }
+
+    private static void SendKeyTap(ushort vk, bool isExtended)
+    {
+        uint ext = isExtended ? KEYEVENTF_EXTENDEDKEY : 0;
+        ushort scanCode = (ushort)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        var inputs = new INPUT[2];
+        inputs[0] = new INPUT
+        {
+            Type = INPUT_KEYBOARD,
+            Union = new InputUnion
+            {
+                Keyboard = new KEYBDINPUT
+                {
+                    VirtualKey = vk,
+                    ScanCode = scanCode,
+                    Flags = ext
+                }
+            }
+        };
+        inputs[1] = new INPUT
+        {
+            Type = INPUT_KEYBOARD,
+            Union = new InputUnion
+            {
+                Keyboard = new KEYBDINPUT
+                {
+                    VirtualKey = vk,
+                    ScanCode = scanCode,
+                    Flags = ext | KEYEVENTF_KEYUP
+                }
+            }
+        };
+        SendInputs(inputs);
+    }
+
+    private static void AddUnicodeChar(List<INPUT> batch, char ch)
+    {
+        batch.Add(new INPUT
+        {
+            Type = INPUT_KEYBOARD,
+            Union = new InputUnion
+            {
+                Keyboard = new KEYBDINPUT
+                {
+                    VirtualKey = 0,
+                    ScanCode = ch,
+                    Flags = KEYEVENTF_UNICODE
+                }
+            }
+        });
+        batch.Add(new INPUT
+        {
+            Type = INPUT_KEYBOARD,
+            Union = new InputUnion
+            {
+                Keyboard = new KEYBDINPUT
+                {
+                    VirtualKey = 0,
+                    ScanCode = ch,
+                    Flags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                }
+            }
+        });
+    }
+
+    private static void SendInputs(INPUT[] inputs)
+    {
+        if (inputs.Length == 0) return;
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+        if (sent == 0)
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err != 0)
+                throw new Win32Exception(err);
+        }
+    }
+
+    private static string NormalizeMouseButton(string? button)
+    {
+        if (string.IsNullOrWhiteSpace(button))
+            return string.Empty;
+
+        return button.Trim().ToLowerInvariant() switch
+        {
+            "left" or "primary" or "lmb" => "left",
+            "right" or "secondary" or "rmb" => "right",
+            "middle" or "mmb" => "middle",
+            _ => string.Empty
+        };
+    }
+
+    private static (uint DownFlag, uint UpFlag) GetMouseButtonFlags(string normalizedButton) =>
+        normalizedButton switch
+        {
+            "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            _ => throw new ArgumentOutOfRangeException(nameof(normalizedButton))
+        };
+
+    private static bool TryParseChord(string chord, out List<KeySpec> keys, out string? error)
+    {
+        keys = [];
+        error = null;
+
+        var tokens = new List<string>();
+        int idx = 0;
+        while (idx < chord.Length)
+        {
+            int plus = chord.IndexOf('+', idx);
+            if (plus < 0)
+            {
+                tokens.Add(chord[idx..].Trim());
+                break;
+            }
+
+            if (plus == idx)
+            {
+                // Literal '+' key (e.g. "ctrl++").
+                tokens.Add("+");
+                idx = plus + 1;
+                if (idx < chord.Length && chord[idx] == '+')
+                    idx++;
+                continue;
+            }
+
+            tokens.Add(chord[idx..plus].Trim());
+            idx = plus + 1;
+            if (idx == chord.Length)
+            {
+                // Trailing '+' means literal '+' key (e.g. "ctrl++" -> ["ctrl", "+"]).
+                tokens.Add("+");
+            }
+        }
+
+        if (tokens.Count == 0)
+        {
+            error = "Hotkey chord contains no keys.";
+            return false;
+        }
+
+        var seen = new HashSet<ushort>();
+        foreach (var token in tokens)
+        {
+            if (string.IsNullOrWhiteSpace(token) || !TryMapKey(token, out var spec))
+            {
+                error = $"Unknown key '{token}' in hotkey chord '{chord}'.";
+                return false;
+            }
+
+            if (seen.Add(spec.VirtualKey))
+                keys.Add(spec);
+        }
+
+        return keys.Count > 0;
+    }
+
+    private static bool TryMapKey(string rawKey, out KeySpec spec)
+    {
+        spec = default;
+        if (string.IsNullOrWhiteSpace(rawKey))
+            return false;
+
+        string k = rawKey.Trim().ToLowerInvariant();
+
+        if (k.Length == 1)
+        {
+            char c = k[0];
+            if (c is >= 'a' and <= 'z')
+            {
+                spec = new KeySpec(k, (ushort)char.ToUpperInvariant(c), false);
+                return true;
+            }
+            if (c is >= '0' and <= '9')
+            {
+                spec = new KeySpec(k, (ushort)c, false);
+                return true;
+            }
+            return c switch
+            {
+                '-' => Set("minus", 0xBD, false, out spec),
+                '=' or '+' => Set("equal", 0xBB, false, out spec),
+                '[' => Set("lbracket", 0xDB, false, out spec),
+                ']' => Set("rbracket", 0xDD, false, out spec),
+                '\\' => Set("backslash", 0xDC, false, out spec),
+                ';' => Set("semicolon", 0xBA, false, out spec),
+                '\'' => Set("quote", 0xDE, false, out spec),
+                ',' => Set("comma", 0xBC, false, out spec),
+                '.' => Set("period", 0xBE, false, out spec),
+                '/' => Set("slash", 0xBF, false, out spec),
+                '`' => Set("grave", 0xC0, false, out spec),
+                ' ' => Set("space", 0x20, false, out spec),
+                _ => false
+            };
+        }
+
+        return k switch
+        {
+            "return" or "enter" => Set("return", 0x0D, false, out spec),
+            "tab" => Set("tab", 0x09, false, out spec),
+            "escape" or "esc" => Set("escape", 0x1B, false, out spec),
+            "backspace" or "back" => Set("backspace", 0x08, false, out spec),
+            "delete" or "del" or "forwarddelete" => Set("delete", 0x2E, true, out spec),
+            "space" or "spacebar" => Set("space", 0x20, false, out spec),
+
+            "up" or "arrowup" => Set("up", 0x26, true, out spec),
+            "down" or "arrowdown" => Set("down", 0x28, true, out spec),
+            "left" or "arrowleft" => Set("left", 0x25, true, out spec),
+            "right" or "arrowright" => Set("right", 0x27, true, out spec),
+
+            "home" => Set("home", 0x24, true, out spec),
+            "end" => Set("end", 0x23, true, out spec),
+            "pageup" or "pgup" or "page_up" => Set("pageup", 0x21, true, out spec),
+            "pagedown" or "pgdn" or "page_down" => Set("pagedown", 0x22, true, out spec),
+            "insert" or "ins" => Set("insert", 0x2D, true, out spec),
+            "capslock" or "caps_lock" => Set("capslock", 0x14, false, out spec),
+            "printscreen" or "prtsc" or "snapshot" => Set("printscreen", 0x2C, true, out spec),
+
+            "ctrl" or "control" or "lctrl" or "lcontrol" => Set("ctrl", 0xA2, false, out spec),
+            "rctrl" or "rcontrol" => Set("rctrl", 0xA3, true, out spec),
+            "shift" or "lshift" => Set("shift", 0xA0, false, out spec),
+            "rshift" => Set("rshift", 0xA1, false, out spec),
+            "alt" or "option" or "opt" or "lalt" or "menu" => Set("alt", 0xA4, false, out spec),
+            "ralt" or "roption" => Set("ralt", 0xA5, true, out spec),
+            "win" or "windows" or "cmd" or "command" or "meta" or "super" or "lwin" => Set("win", 0x5B, true, out spec),
+            "rwin" => Set("rwin", 0x5C, true, out spec),
+
+            "minus" => Set("minus", 0xBD, false, out spec),
+            "equal" or "equals" or "plus" => Set("equal", 0xBB, false, out spec),
+            "comma" => Set("comma", 0xBC, false, out spec),
+            "period" or "dot" => Set("period", 0xBE, false, out spec),
+            "slash" => Set("slash", 0xBF, false, out spec),
+            "backslash" => Set("backslash", 0xDC, false, out spec),
+            "semicolon" => Set("semicolon", 0xBA, false, out spec),
+            "quote" or "apostrophe" => Set("quote", 0xDE, false, out spec),
+            "grave" or "backtick" => Set("grave", 0xC0, false, out spec),
+            "lbracket" => Set("lbracket", 0xDB, false, out spec),
+            "rbracket" => Set("rbracket", 0xDD, false, out spec),
+
+            "f1" => Set("f1", 0x70, false, out spec),
+            "f2" => Set("f2", 0x71, false, out spec),
+            "f3" => Set("f3", 0x72, false, out spec),
+            "f4" => Set("f4", 0x73, false, out spec),
+            "f5" => Set("f5", 0x74, false, out spec),
+            "f6" => Set("f6", 0x75, false, out spec),
+            "f7" => Set("f7", 0x76, false, out spec),
+            "f8" => Set("f8", 0x77, false, out spec),
+            "f9" => Set("f9", 0x78, false, out spec),
+            "f10" => Set("f10", 0x79, false, out spec),
+            "f11" => Set("f11", 0x7A, false, out spec),
+            "f12" => Set("f12", 0x7B, false, out spec),
+            "f13" => Set("f13", 0x7C, false, out spec),
+            "f14" => Set("f14", 0x7D, false, out spec),
+            "f15" => Set("f15", 0x7E, false, out spec),
+            "f16" => Set("f16", 0x7F, false, out spec),
+            "f17" => Set("f17", 0x80, false, out spec),
+            "f18" => Set("f18", 0x81, false, out spec),
+            "f19" => Set("f19", 0x82, false, out spec),
+            "f20" => Set("f20", 0x83, false, out spec),
+            "f21" => Set("f21", 0x84, false, out spec),
+            "f22" => Set("f22", 0x85, false, out spec),
+            "f23" => Set("f23", 0x86, false, out spec),
+            "f24" => Set("f24", 0x87, false, out spec),
+
+            _ => false
+        };
+
+        static bool Set(string name, ushort vk, bool extended, out KeySpec s)
+        {
+            s = new KeySpec(name, vk, extended);
+            return true;
+        }
+    }
+
+    private static Task<T> RunOnStaAsync<T>(Func<T> work, CancellationToken ct)
+    {
+        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (ct.IsCancellationRequested)
+        {
+            tcs.TrySetCanceled(ct);
+            return tcs.Task;
+        }
+
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                tcs.TrySetResult(work());
+            }
+            catch (OperationCanceledException oce)
+            {
+                tcs.TrySetCanceled(oce.CancellationToken);
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Skydive.ClipboardSta"
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return tcs.Task;
+    }
+
+    private delegate bool EnumWindowsCallback(nint hwnd, nint lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT
+    {
+        public uint Type;
+        public InputUnion Union;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputUnion
+    {
+        [FieldOffset(0)] public MOUSEINPUT Mouse;
+        [FieldOffset(0)] public KEYBDINPUT Keyboard;
+        [FieldOffset(0)] public HARDWAREINPUT Hardware;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT
+    {
+        public int Dx;
+        public int Dy;
+        public uint MouseData;
+        public uint Flags;
+        public uint Time;
+        public nuint ExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KEYBDINPUT
+    {
+        public ushort VirtualKey;
+        public ushort ScanCode;
+        public uint Flags;
+        public uint Time;
+        public nuint ExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HARDWAREINPUT
+    {
+        public uint Msg;
+        public ushort ParamL;
+        public ushort ParamH;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint cInputs, [MarshalAs(UnmanagedType.LPArray), In] INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out NativePoint lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetClipboardSequenceNumber();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EnumWindows(EnumWindowsCallback lpEnumFunc, nint lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(nint hwnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetShellWindow();
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint hwnd);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetWindowLongW(nint hwnd, int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(nint hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+}
