@@ -18,9 +18,9 @@ internal static class Program
             ScrollChecks.RunAsync().GetAwaiter().GetResult();
             return 0;
         }
-        if (args is not ["--interactive"] and not ["--interactive", "--capture-sample"])
+        if (args is not ["--interactive"] and not ["--interactive", "--capture-sample"] and not ["--voice-ui"])
         {
-            Console.Error.WriteLine("Use --scroll-offline or --interactive [--capture-sample].");
+            Console.Error.WriteLine("Use --scroll-offline, --voice-ui or --interactive [--capture-sample].");
             return 2;
         }
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -28,9 +28,17 @@ internal static class Program
         {
             try
             {
-                await CheckHudAsync();
-                await ExerciseLookupAsync(app, args.Length == 2);
-                await CheckExternalWindowAsync(capture: args.Length == 2);
+                if (args is ["--voice-ui"])
+                {
+                    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                    await AssistantChecks.RunAsync(null, limit.Token);
+                }
+                else
+                {
+                    await CheckHudAsync();
+                    await ExerciseLookupAsync(app, args.Length == 2);
+                    await CheckExternalWindowAsync(capture: args.Length == 2);
+                }
                 app.Shutdown(0);
             }
             catch (Exception error)

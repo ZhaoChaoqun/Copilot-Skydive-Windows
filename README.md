@@ -90,9 +90,10 @@ dotnet run --project .\tests\Skydive.Core.Tests -c Release --no-build
 dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ```
 
-第二条命令回放合成 PCM、Voice Live、Responses SSE 和几何数据。第三条命令启动应用。以下**可选**检查需要普通权限的交互桌面，用自建窗验证两个语音入口、连续两轮、草稿隔离、撤销、迟到事件及 UIA 列表上下滚动；请勿同时使用键鼠、切换窗口或并行运行其他桌面测试。附加 `--capture-sample` 才会用 WGC 捕获仅含合成内容的测试窗。音源和传输使用进程内替身，不需要 Azure 登录、真实麦克风或云端请求。
+第二条命令回放合成 PCM、Voice Live、Responses SSE 和几何数据。第三条命令启动应用。以下**可选**检查需要普通权限的交互桌面。`--voice-ui` 只打开测试 HUD 和面板，检查连续两轮、草稿隔离、撤销和迟到事件。`--interactive` 还验证定位及自建窗口内的 UIA 列表上下滚动；请勿同时使用键鼠、切换窗口或并行运行其他桌面测试。附加 `--capture-sample` 才会用 WGC 捕获仅含合成内容的测试窗。音源和传输使用进程内替身，不需要 Azure 登录、真实麦克风或云端请求。
 
 ```powershell
+dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --voice-ui
 dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --interactive
 dotnet run --project .\tests\Skydive.Windows.Tests -c Release --no-build -- --interactive --capture-sample
 ```
