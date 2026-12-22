@@ -1,10 +1,12 @@
 # Copilot Skydive：macOS 源码分析与 Windows 迁移设计
 
-**设计基线：** 2026-12-22 · [原始双栈版本 `836b813`][base] · [当前对照版本 `26dfda9`][current] · [Windows 运行说明](../README.md)
+**设计基线：** 2026-12-22 · [原始双栈版本 `836b813`][base] · [当前对照版本 `3109744`][current] · [Windows 运行说明](../README.md)
 
-**当前交付：M1 只读定位预览。** Windows 先提供单次选窗授权、UI Automation 精确查找、过期结果失效和非激活高亮；保留离线几何预览。WGC 仅捕获已确认的窗口，OCR 还要求 Windows 包身份和语言包。未打包运行时禁用 OCR。暂不接云、不注入输入。
+**当前交付：M2 只读助手预览。** 在 M1 的本地定位基础上，加入 Azure Responses 文字会话、单次图文问答、预览图标注、停止和清空。未配置服务时可在本地定位控件和预览窗口。没有自动输入、语音采集、自动截图归档或后台上传。
 
 **上游变化：** 在 [78 个提交的增量][delta] 中，macOS 删除了 Python、旧 `RealtimeClient` 和 AX 定位器，改为[独立语音转写与 Responses][transport]、[Wire 分行命令][wire]及[34 个执行器工具][registry]。因此 M2 不再围绕旧函数调用协议实现。Windows 保留本地 UIA、OCR、窗口检查和独立授权，不照搬简化后的[输入守卫][gate]、截图归档或提前切窗。
+
+**后续两次协议变更：** [573aa9a][move] 统一为 `move`；[3109744][click] 改用 `click x y` 加单个后缀。Windows M2 只用它们解释已审核的静态图，不注册桌面执行器；`hover`、旧点击别名、`mod=`、`button=`、`triple` 和冲突后缀一律报错，不能意外降级成左键。以后实现 M3 时，显式持有的修饰键必须在按下和抬起两个阶段保持一致，停止时只释放本轮实际持有的输入。
 
 第 1 节为历史源码分析，用于追溯设计来源。第 2 节起为更新后的 Windows 目标，不是已交付的全部能力；当前可运行范围见[本分支 README](../README.md)。
 
@@ -77,7 +79,7 @@ flowchart LR
 
 | 边界 | 责任与依赖规则 |
 |---|---|
-| `Core` | 纯 .NET，保存回合、工具参数与结果、帧几何、权限判定、目标匹配、截图淘汰。接收不可变数据和可替换时钟；不接触 HWND、COM、网络或 WPF 控件 |
+| `Core` | 纯 .NET 的帧几何、目标匹配和 Wire 解码不依赖 HWND、COM、网络或 WPF。当前同一程序集内的 `AzureResponses` 单独负责推理传输，可注入离线 HTTP 替身 |
 | `Windows` | WPF 宿主、权限面板与平台适配器。UI 线程只做呈现/交互；UIA 用无窗口的专用 MTA，音频与捕获在各自回调线程复制必要数据后立即归还缓冲区。通过不可变快照跨线程，绝不传活的 UIA 元素 |
 | 传输 | `HttpClient` 处理 Responses SSE；另用 `ClientWebSocket` 处理转写。文字不依赖语音连接。只有经过发送策略的内容才能进入有界队列；断线后丢弃旧连接待发项 |
 | `ToolRouter` | 对所有入口执行一致的 schema 校验、能力检查、授权、单执行者、调用去重与反馈。模型和 MCP 都没有直接调用平台层的入口 |
@@ -88,7 +90,11 @@ flowchart LR
 <a id="session"></a>
 ## 3. 会话与协议：先确定什么时候绝不能执行
 
-### 3.1 状态与顺序
+**本版可运行路径。** [AssistantPane](../src/Skydive.Windows/AssistantPane.xaml.cs) 为每个操作创建独立取消源；清空、离页、断开和停止都会令旧回调失效。[AzureResponses](../src/Skydive.Core/AzureResponses.cs) 使用 .NET SSE 解析器，按响应 ID 核对事件，区分增量、全文及终态。纯文字按增量展示，最多带最近 4 轮已完成文字；图片只随单次确认发送，图文不带历史也不写回历史。`store` 固定为 `false`，不续接服务端会话。
+
+**图文输出。** [WirePreview](../src/Skydive.Core/WirePreview.cs) 接收 `say "JSON 字符串"`、`done` 以及可选的 `move x y`、`click x y` 加 `left`、`right`、`middle` 或 `double`。位置必须在图内；相对位移必须有同图内的前序锚点，不读真实鼠标位置。收到完整成功终态且正文、结束标记有效后，最多显示最后一个位置；没有任何命令被转发给桌面。纯文字回答按普通文本呈现，绝不作为指令解释。
+
+### 3.1 后续多步会话的目标状态与顺序
 
 以单读者事件循环管理状态。**转写连接**（断开、协商、就绪、休眠）、**麦克风**（关闭、启动中、监听、静音）与**推理回合**（空闲、准备、等待模型、执行、验证、已中断）彼此独立。每轮递增 `epoch`，每个请求绑定本地请求 ID 和供应商响应 ID；Wire 命令键为回合、请求和行序号。不能按命令文本去重，否则用户要求的两次相同操作会被吞掉。
 
@@ -116,7 +122,7 @@ sequenceDiagram
     S-->>U: 结果、未完成项或待接管原因
 ```
 
-- **文字与图片。** 纯文字不用开麦或截屏。内容中分开存放文字、图像与观察结果，默认只保留最近两张已同意分享的图片。裁图只替换图片部分并使旧服务端链失效，不删除原问题。默认不请求服务端留存，不把模型窗口淘汰当成历史删除。
+- **文字与图片。** 纯文字不用开麦或截屏。当前不跨请求保留图片。将来如引入多图观察，按独立授权及总预算限制帧数；裁图只替换图片部分并使旧服务端链失效，不删除原问题。默认不请求服务端留存，不把模型窗口淘汰当成历史删除。
 - **语音。** 用户明确开启后才申请麦克风。采集转为 24 kHz 单声道 PCM16，先按上游 40 ms（1,920 字节）分包验证。开口时先停旧轮；临时转写仅显示，不激活应用。用发话 ID 区分迟到、重复和新发话，只有有效终稿能触发一次推理。静音清缓存，手动停止不能自动重连。
 - **工具。** SSE 按完整事件解码，Wire 再按行解析，处理 UTF-8 分片、转义、拆开的 CRLF 和末行。未知命令或无效参数拒绝，不自动补坐标。可流式显示无副作用的文本，但动作等 `response.completed`、当前授权和窗口复核都通过才放行。`response.failed`、`response.incomplete`、取消或无终态断流不得触发写入。
 - **闭环。** 观察、界面变化、失败或截断后压制过早的 `say` / `done`，等队列排空再送一次 `[WIRE_RESULTS]`；纯标注无需反复续答。切换窗口后废弃旧坐标及输入，`type_submit` 不绕过确认。达到预算时只允许总结，不接受新动作。
@@ -127,11 +133,11 @@ sequenceDiagram
 
 | 配置档 | 源码对照与 Windows 约束 |
 |---|---|
-| Azure OpenAI Responses | M2 的推理接口：`POST /openai/v1/responses`，以 `text/event-stream` 读取。首个输出之前的瞬断最多重试一次；已有增量或结果未知时停止。`previous_response_id` 只在明确授权服务端留存、历史未裁剪且上一轮成功时启用 |
+| Azure OpenAI Responses | M2 的推理接口：`POST /openai/v1/responses`，以 `text/event-stream` 读取。纯文字仅在首个事件前特定连接错误时最多重试一次；收到事件后不自动重试。图文不自动重发。当前不使用 `previous_response_id` |
 | Azure Voice Live 转写 | M4 单独连接。握手确认 `session.updated` 之前只做有界预卷；客户端和服务端断句互斥。识别空闲断连与手动关闭，只有仍在监听且重新出现有效语音才重连 |
 | 历史 Realtime / 云定位 | 不作为 M2 主路径。独立云定位请求须另获许可，不能沿用本地 OCR 的勾选，也不能绕过窗口限制 |
 
-上游[图片水位策略][watermark]在未显式限量时满 40 张裁至 15，遇到特定图片限制错误再降至 12 并重建链。Windows 只借鉴保留文字和重建链的规则，默认小预算。模型、部署名、版本、图像和转写能力以实际服务契约和经授权的试验结果为准。无配置时仍可使用本地定位。
+上游[图片水位策略][watermark]在未显式限量时满 40 张裁至 15，遇到特定图片限制错误再降至 12 并重建链。Windows 当前每次仅允许一张预览图，不保存截图历史。模型、部署名、版本、图像和转写能力以实际服务契约和经授权的试验结果为准。无配置时仍可使用本地定位。
 
 <a id="platform"></a>
 ## 4. 平台层：从“能看到”到“能证实”
@@ -186,7 +192,7 @@ sequenceDiagram
 | `highlight`、`clear_highlights` | 在对应显示器绘制或清除标注，绝不触发点击 | M1 |
 | `show_card`、`clear_cards` | `title/body/badge`，本地安全渲染；不运行脚本，不加载远端 Markdown 图片 | M2 |
 | `wait` | 明确 `seconds`，有上限、可取消。Python 适配层的 `ms` 只在入口换算一次 | M2 |
-| `click` | 验证 ID、语义目标或与授权帧关联的坐标；冲突拒绝。区分按键、次数、修饰键；`escalate` 仅升级定位，不等于重击 | M3 |
+| `move`、`click` | M2 仅在用户已经预览的图片上画圈。M3 才可考虑实际移动和点击，必须验证当前窗口与授权帧；禁止把过期截图上的位置直接转换成输入 | M2 标注 / M3 控制 |
 | `type_text`、`press_keys` | 跨平台意图转换为应用支持的组合键；不全局替换 `cmd` 为 `ctrl`。限制重复次数，提交、粘贴与输入分别判定 | M3 |
 | `scroll`、`drag` | 外部约定正 `dy` 向下，换算 Windows 滚轮方向与单位；起终点均校验，默认不跨窗拖动 | M3 |
 | `manage_windows` | `list` 限授权范围并最小化标题；`focus` 按身份重新确认。多实例、同名窗不默认取第一个 | M3 |
@@ -222,7 +228,7 @@ sequenceDiagram
 | 麦克风 | 默认关闭，启动中有可见状态。静音停止发包并清缓冲，停止监听释放设备，文字可继续 | 撤销授权、拔设备、睡眠或连接失败后保持关闭，恢复需用户重启 |
 | 诊断 | 默认不记录正文、画面或音频。用户启用后仅写白名单事件名、匿名会话号、用时、计数和错误码至 `%LOCALAPPDATA%\CopilotSkydive\Logs` | 按天轮转，建议保留 7 天，可一键清除。异常原文、请求头、窗口标题和工具参数也不入日志 |
 
-**配置和身份。** M1 不读取云配置。后续将推理和转写的端点、部署与权限分开，显式指定开发环境变量，不遍历目录加载 `.env`。优先使用 Entra 交互身份库。令牌只可发送给用户授权的对应服务，自定义端点不继承其他主机的令牌。安装包、仓库、URL、演示数据和日志中不放密钥。
+**配置和身份。** M2 只接受用户主动填入或手动导入的 Azure 资源、部署名和 API 密钥，不遍历目录加载 `.env`。只向已确认的 Azure HTTPS 端点发请求，不跟随重定向。未接入 Entra 登录或转写服务。后续将推理和转写的端点、部署与权限分开。安装包、仓库、URL、演示数据和日志中不放密钥。
 
 <a id="delivery"></a>
 ## 7. 交付计划与验收
@@ -260,7 +266,9 @@ sequenceDiagram
 
 **M1 已落地的路径：** [窗口授权与身份](../src/Skydive.Windows/WindowAccess.cs) → [限时 UIA 查找](../src/Skydive.Windows/WindowLocator.cs) → [可选单窗口 OCR](../src/Skydive.Windows/WindowOcr.cs) → [匹配与歧义判断](../src/Skydive.Core/ControlLocator.cs) → [非激活高亮](../src/Skydive.Windows/HighlightWindow.cs)。一次请求一个可取消许可；核对句柄、进程启动时间、标题、DWM 物理矩形、DPI 与显示器。UIA 上限 1,200 个节点、深度 32，读取总时限 4 秒。高亮前检查中心及四角，显示期间每 100 ms 复核窗口，3 秒自动撤销。实际交互用例见[自建窗口检查](../tests/Skydive.Windows.Tests/Program.cs)。
 
-**M1 仍需实机验收：** 运行已签名 MSIX，在装有相应语言包的设备测试 OCR；把练习窗移到左侧与上方的不同缩放屏，验证取消后重新定位。当前不缓存跨请求的控件 ID，不提供任意区域、整屏抓取或自动操作。正式接入多轮模型之前，还要引入可跨请求追踪的帧 ID 和裁剪变换。
+**M1 仍需实机验收：** 运行已签名 MSIX，在装有相应语言包的设备测试 OCR；把练习窗移到左侧与上方的不同缩放屏，验证取消后重新定位。当前不缓存跨请求的控件 ID，不提供任意区域、整屏抓取或自动操作。正式接入多步执行前，还要引入可跨请求追踪的帧 ID 和裁剪变换。
+
+**M2 验收边界：** [核心回放](../tests/Skydive.Core.Tests/AssistantTests.cs) 覆盖 UTF-8 分片、终态冲突、旧语法拒绝、取消和请求隔离；[应用检查](../tests/Skydive.Windows.Tests/AssistantChecks.cs) 使用进程内 HTTP 替身、合成窗口，验证本地预览、一次授权、标注和旧回调失效。未使用真实 Azure 账号验证具体部署，不代表多步工具编排、语音或桌面控制已完成。
 
 ### 7.3 上游持续变化时的判断规则
 
@@ -284,7 +292,9 @@ sequenceDiagram
 - [Azure OpenAI Responses][responses] · [Voice Live 基线版本][vlold] · [Voice Live 版本化端点][vlnew] · [历史 Realtime GA WebSocket][ga]
 
 [base]: https://github.com/ZhaoChaoqun/Copilot-Skydive/tree/836b81358a80f23d4dfc578dfc1c888323f03332
-[current]: https://github.com/ZhaoChaoqun/Copilot-Skydive/tree/26dfda9cdb2d67f2902bdfe3a4bda8d3b7e3627a
+[current]: https://github.com/ZhaoChaoqun/Copilot-Skydive/tree/310974489803ec3a2b69140dca431cfe45a2db24
+[move]: https://github.com/ZhaoChaoqun/Copilot-Skydive/commit/573aa9a3ba8626b8e65d05326de80bc577a25806
+[click]: https://github.com/ZhaoChaoqun/Copilot-Skydive/commit/310974489803ec3a2b69140dca431cfe45a2db24
 [delta]: https://github.com/ZhaoChaoqun/Copilot-Skydive/compare/836b81358a80f23d4dfc578dfc1c888323f03332...26dfda9cdb2d67f2902bdfe3a4bda8d3b7e3627a
 [transport]: https://github.com/ZhaoChaoqun/Copilot-Skydive/blob/26dfda9cdb2d67f2902bdfe3a4bda8d3b7e3627a/swift/Sources/CopilotSkydive/Agent/TerraVoiceDirectTransport.swift#L114-L212
 [wire]: https://github.com/ZhaoChaoqun/Copilot-Skydive/blob/26dfda9cdb2d67f2902bdfe3a4bda8d3b7e3627a/swift/Sources/CopilotSkydive/Agent/SkydiveWire.swift#L55-L90

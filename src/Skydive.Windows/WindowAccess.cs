@@ -51,12 +51,28 @@ internal static class WindowAccess
         Describe(handle, allowPractice: true) is { } target && target.ProcessId == Environment.ProcessId
             ? target : throw new LocatorException("练习窗口已关闭或不可见。请重新打开。");
 
-    public static WindowFrame Activate(WindowTarget target)
+    public static async Task<WindowFrame> ActivateAsync(
+        WindowTarget target, CancellationToken cancellation, Action<string> showStatus)
     {
+        cancellation.ThrowIfCancellationRequested();
         if (Describe(target.Handle, target.ProcessId == Environment.ProcessId) != target)
             throw new LocatorException("所选窗口已变化或不再可用。请重新选择窗口。");
-        if (GetForegroundWindow() != target.Handle && !SetForegroundWindow(target.Handle))
-            throw new LocatorException("Windows 未允许切换到该窗口。请先手动打开它，再重试。");
+        if (!IsForeground(target))
+        {
+            // Windows may deny the request or complete cross-process activation asynchronously.
+            // Ask once and wait for the user; never simulate input to force a focus change.
+            bool requested = SetForegroundWindow(target.Handle);
+            if (!requested || !IsForeground(target))
+                showStatus("请在 5 秒内手动切换到所选窗口。未确认前不会读取控件或画面。");
+            long start = Stopwatch.GetTimestamp();
+            while (!IsForeground(target))
+            {
+                if (Stopwatch.GetElapsedTime(start) >= TimeSpan.FromSeconds(5))
+                    throw new LocatorException("目标窗口未获得焦点，本次请求已取消。");
+                await Task.Delay(50, cancellation);
+            }
+        }
+        cancellation.ThrowIfCancellationRequested();
         return Current(target) ?? throw new LocatorException("无法确认前台窗口的身份和位置，已停止读取。");
     }
 

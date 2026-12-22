@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Height = Math.Clamp(SystemParameters.WorkArea.Height - 20, MinHeight, Height);
         if (!WindowOcr.HasPackageIdentity)
         {
             AllowOcr.IsEnabled = false;
@@ -30,13 +31,24 @@ public partial class MainWindow : Window
         }
         _watch.Tick += CheckTarget;
         SourceInitialized += (_, _) => HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(WindowMessage);
-        Closed += (_, _) => Stop("已关闭。");
+        Closed += (_, _) =>
+        {
+            Stop("已关闭。");
+            Assistant.Dispose();
+        };
         FrameInfo.Text =
             $"截图 {Sample.ImageWidth} × {Sample.ImageHeight} → 桌面区域 {Sample.DesktopWidth} × {Sample.DesktopHeight}\n" +
             $"左上角 ({Sample.DesktopLeft}, {Sample.DesktopTop})，横向 {(double)Sample.DesktopWidth / Sample.ImageWidth:0.##} 倍，纵向 {(double)Sample.DesktopHeight / Sample.ImageHeight:0.##} 倍";
         XInput.TextChanged += (_, _) => UpdateResult();
         YInput.TextChanged += (_, _) => UpdateResult();
         UpdateResult();
+    }
+
+    private void PageChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded || e.OriginalSource != Pages) return;
+        if (Pages.SelectedIndex != 0) Assistant.LeavePage();
+        else if (_grant != null) Stop("已切换到对话，本次定位已停止。");
     }
 
     private void ListTargets(object sender, RoutedEventArgs e)
@@ -113,7 +125,8 @@ public partial class MainWindow : Window
         Status.Text = "正在核对所选窗口并查找可见控件…";
         try
         {
-            var frame = WindowAccess.Activate(target);
+            var frame = await WindowAccess.ActivateAsync(target, grant.Token, message => Status.Text = message);
+            grant.Token.ThrowIfCancellationRequested();
             _frame = frame;
             _watch.Start();
             var result = await WindowLocator.FindAsync(frame, Query.Text, allowOcr, grant.Token);
@@ -163,17 +176,21 @@ public partial class MainWindow : Window
 
     private void CheckTarget(object? sender, EventArgs e)
     {
-        if (_frame is { } frame && (WindowAccess.Current(frame.Target) != frame ||
-            (_marked is { } box && !WindowAccess.IsUncovered(frame, box))))
-            Stop("焦点、位置或可见性已变化，本次定位已停止。");
+        if (_frame is not { } frame) return;
+        if (WindowAccess.Current(frame.Target) != frame)
+            Stop("目标失焦、移动或不再可用，本次定位已停止。");
+        else if (_marked is { } box && !WindowAccess.IsUncovered(frame, box))
+            Stop("目标控件被遮挡，本次定位已停止。");
     }
 
     private nint WindowMessage(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
     {
         const int displayChange = 0x007E, endSession = 0x0016, powerBroadcast = 0x0218, suspend = 4;
-        if (_grant != null && (message == displayChange || message == endSession ||
-            (message == powerBroadcast && wParam == suspend)))
-            Stop("显示设置或系统会话已变化，本次定位已停止。");
+        if (message == displayChange || message == endSession || (message == powerBroadcast && wParam == suspend))
+        {
+            if (_grant != null) Stop("显示设置或系统会话已变化，本次定位已停止。");
+            Assistant.LeavePage();
+        }
         return 0;
     }
 
