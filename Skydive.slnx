@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src\Skydive.Core\Skydive.Core.csproj" />
+  <Project Path="src\Skydive.Windows\Skydive.Windows.csproj" />
+  <Project Path="tests\Skydive.Core.Tests\Skydive.Core.Tests.csproj" />
+</Solution>
