@@ -255,14 +255,14 @@ public static class EvalRunner
             string wireText = (caseId, step) switch
             {
                 ("calculator-multiply", 0) =>
-                    "open_app \"Calculator\"\nmove 400,300\nclick left\nmove 460,300\nclick left",
+                    "hotkey search\nsleep 250\ntext Calculator\npress return\nmove 400,300\nclick left\nmove 460,300\nclick left",
                 ("calculator-multiply", _) =>
-                    "say \"计算完成，Windows 计算器屏幕显示结果为 5535。\"\ndone",
+                    "task.finish\nsay \"计算完成，Windows 计算器屏幕显示结果为 5535。\"\ndone",
 
                 ("notepad-unicode-and-path", 0) =>
-                    $"open_app \"Notepad\"\ntext C:\\new\\tools  你好 🚀 {stamp}",
+                    $"hotkey search\nsleep 250\ntext Notepad\npress return\ntext C:\\new\\tools  你好 🚀 {stamp}",
                 ("notepad-unicode-and-path", _) =>
-                    $"say \"已在记事本输入 C:\\\\new\\\\tools  你好 🚀 {stamp}，未按回车提交。\"\ndone",
+                    $"task.finish\nsay \"已在记事本输入 C:\\\\new\\\\tools  你好 🚀 {stamp}，未按回车提交。\"\ndone",
 
                 ("screen-draw-red-circle-and-label", _) =>
                     "circle 640 360 90 color=red w=4 id=eval-circle\nlabel 640,250 red style title2 emphasized id=eval-lbl : Eval Circle\nsay \"已在屏幕中央绘制红色圆并标注 Eval Circle。\"\ndone",

@@ -35,7 +35,10 @@ public sealed class SkydiveWireProtocol : IWireProtocol
     private static readonly HashSet<string> NonObservingTools = new(OverlayTools, StringComparer.Ordinal)
     {
         "say",
-        "done"
+        "done",
+        "task.activate",
+        "task.dismiss",
+        "task.finish"
     };
 
     private static readonly HashSet<string> AllTools = new(NonObservingTools, StringComparer.Ordinal)
@@ -48,8 +51,6 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         "press",
         "hotkey",
         "scroll",
-        "open_app",
-        "open_url",
         "list_windows",
         "focus_window",
         "see_screen",
@@ -73,7 +74,9 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         "right_click",
         "middle_click",
         "triple_click",
-        "hover"
+        "hover",
+        "open_app",
+        "open_url"
     };
 
     private static readonly HashSet<string> PenVerbs = new(StringComparer.Ordinal)
@@ -142,10 +145,6 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             sb.AppendLine("- hotkey <chord>  (Windows chords: ctrl+c, ctrl+v, ctrl+z, alt+tab, alt+f4, win+d, win+tab, show_desktop, task_view, desktop_left, desktop_right, search)");
         if (enabled.Contains("scroll"))
             sb.AppendLine("- scroll dy=N [dx=N] [at=x,y] | scroll N  (positive dy scrolls down)");
-        if (enabled.Contains("open_app"))
-            sb.AppendLine("- open_app \"App\"");
-        if (enabled.Contains("open_url"))
-            sb.AppendLine("- open_url \"https://...\"");
         if (enabled.Contains("list_windows"))
             sb.AppendLine("- list_windows");
         if (enabled.Contains("focus_window"))
@@ -198,15 +197,19 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (enabled.Contains("style_answer"))
             sb.AppendLine("- style_answer [color=...] [size=N] [scale=N] [bold] [reset]");
 
+        if (enabled.Contains("task.activate") || enabled.Contains("task.dismiss") || enabled.Contains("task.finish"))
+            sb.AppendLine("- Tasks: task.activate ID | task.dismiss ID | task.finish [ID]  (manage active/queued tasks across multi-step or interrupted turns)");
+
         sb.AppendLine("- say \"JSON string\" [at=x,y color=... size=N bold bg=dark|glass|off]");
         sb.AppendLine("- done");
         sb.AppendLine();
         sb.AppendLine("Execution rules & examples:");
-        sb.AppendLine("1. After desktop, capture, app, inspect, clipboard, or memory commands, stop the batch WITHOUT done and wait for [WIRE_RESULTS] + fresh observation.");
-        sb.AppendLine("2. Only emit done after verifying completion or for pure say/overlay responses.");
-        sb.AppendLine("3. Always use JSON string escaping inside say \"...\". Never wrap commands in backticks or code fences.");
-        sb.AppendLine("4. Example click+type: move 640,90 / click / text hello / press return");
-        sb.AppendLine("5. Example freehand flower stroke: pen color=forestgreen w=5 group=flower 640,460 640,620");
+        sb.AppendLine("1. Operate naturally like a human: launch apps via Windows Search (hotkey search / sleep 250 / text AppName / press return) or click visible icons; open URLs via browser address bar (hotkey ctrl+l / text https://... / press return). Never emit deprecated open_app or open_url.");
+        sb.AppendLine("2. After desktop, capture, inspect, clipboard, or memory commands, stop the batch WITHOUT done and wait for [WIRE_RESULTS] + fresh observation.");
+        sb.AppendLine("3. Only emit done after verifying completion or for pure say/overlay/task responses.");
+        sb.AppendLine("4. Always use JSON string escaping inside say \"...\". Never wrap commands in backticks or code fences.");
+        sb.AppendLine("5. Example launch Camera: hotkey search / sleep 250 / text Camera / press return");
+        sb.AppendLine("6. Example freehand flower stroke: pen color=forestgreen w=5 group=flower 640,460 640,620");
 
         if (!string.IsNullOrWhiteSpace(visibleOverlaysSummary))
         {
@@ -225,7 +228,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         int imageWidth,
         int imageHeight,
         IReadOnlyList<string>? heldInputs = null,
-        string? focusedUiSummary = null)
+        string? focusedUiSummary = null,
+        string? activeTaskSummary = null)
     {
         var local = nowUtc.ToLocalTime();
         var sb = new StringBuilder(256);
@@ -239,6 +243,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         sb.AppendLine(heldInputs is { Count: > 0 }
             ? $"Held inputs: {string.Join(", ", heldInputs)}"
             : "Held inputs: none");
+        if (!string.IsNullOrWhiteSpace(activeTaskSummary))
+            sb.AppendLine($"Active task: {activeTaskSummary.Trim()}");
         if (!string.IsNullOrWhiteSpace(focusedUiSummary))
         {
             sb.AppendLine("Focused UI:");
@@ -343,8 +349,6 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             "press" => new WireCommand(lineIndex, line, "press", ParsePress(line)),
             "hotkey" => new WireCommand(lineIndex, line, "hotkey", ParseHotkey(line)),
             "scroll" => new WireCommand(lineIndex, line, "scroll", ParseScroll(line)),
-            "open_app" => new WireCommand(lineIndex, line, "open_app", ParseOpenApp(rest)),
-            "open_url" => new WireCommand(lineIndex, line, "open_url", ParseOpenUrl(rest)),
             "list_windows" => new WireCommand(lineIndex, line, "list_windows", ParseNoArgs(line, "list_windows", static () => new ListWindowsAction())),
             "focus_window" => new WireCommand(lineIndex, line, "focus_window", ParseFocusWindow(rest)),
             "see_screen" => new WireCommand(lineIndex, line, "see_screen", ParseSeeScreen(line)),
@@ -352,6 +356,9 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             "recall_screen" => new WireCommand(lineIndex, line, "recall_screen", ParseRecallScreen(rest)),
             "wait" or "sleep" => new WireCommand(lineIndex, line, "wait", ParseWait(line)),
             "inspect" => new WireCommand(lineIndex, line, "inspect", ParseNoArgs(line, "inspect", static () => new InspectAction())),
+            "task.activate" => new WireCommand(lineIndex, line, "task.activate", ParseTaskActivate(rest)),
+            "task.dismiss" => new WireCommand(lineIndex, line, "task.dismiss", ParseTaskDismiss(rest)),
+            "task.finish" => new WireCommand(lineIndex, line, "task.finish", ParseTaskFinish(rest)),
             "read_clipboard" => new WireCommand(lineIndex, line, "read_clipboard", ParseNoArgs(line, "read_clipboard", static () => new ReadClipboardAction())),
             "write_clipboard" => new WireCommand(lineIndex, line, "write_clipboard", ParseWriteClipboard(rest)),
             "read_memory" => new WireCommand(lineIndex, line, "read_memory", ParseReadMemory(rest)),
@@ -453,10 +460,40 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             "label" => "Use label X,Y [color] [size N] [bg=dark|glass|off] : TEXT.",
             "circle" => "Use circle cx cy r [color=C] [fill=C] [w=N].",
             "rect" or "box" or "fill" => "Use rect x1,y1,x2,y2 [color=C] [fill=C] [w=N].",
-            "open_app" => "Use open_app \"AppName\".",
+            "open_app" => "Use hotkey search, sleep 250, text AppName, press return to launch apps naturally.",
+            "open_url" => "Use hotkey ctrl+l, text https://..., press return in the browser address bar.",
+            "task.activate" => "Use task.activate <ID> (ID uses [a-zA-Z0-9_-]).",
+            "task.dismiss" => "Use task.dismiss <ID> (ID uses [a-zA-Z0-9_-]).",
+            "task.finish" => "Use task.finish or task.finish <ID>.",
             "say" => "Use say \"JSON-escaped text\".",
             _ => "Use valid Skydive-Wire v1 syntax, one command per line, with no Markdown fences or backticks."
         };
+    }
+
+    private static TaskActivateAction ParseTaskActivate(string rest)
+    {
+        string[] tokens = SplitWhitespace(rest);
+        if (tokens.Length != 1 || !TaskQueueState.IsValidTaskId(tokens[0]))
+            throw new AssistantException("task.activate requires a single valid task ID ([a-zA-Z0-9_-]).");
+        return new TaskActivateAction(tokens[0]);
+    }
+
+    private static TaskDismissAction ParseTaskDismiss(string rest)
+    {
+        string[] tokens = SplitWhitespace(rest);
+        if (tokens.Length != 1 || !TaskQueueState.IsValidTaskId(tokens[0]))
+            throw new AssistantException("task.dismiss requires a single valid task ID ([a-zA-Z0-9_-]).");
+        return new TaskDismissAction(tokens[0]);
+    }
+
+    private static TaskFinishAction ParseTaskFinish(string rest)
+    {
+        string[] tokens = SplitWhitespace(rest);
+        if (tokens.Length == 0)
+            return new TaskFinishAction(null);
+        if (tokens.Length != 1 || !TaskQueueState.IsValidTaskId(tokens[0]))
+            throw new AssistantException("task.finish takes either no arguments or a single valid task ID ([a-zA-Z0-9_-]).");
+        return new TaskFinishAction(tokens[0]);
     }
 
     public static bool TryParseLine(string rawLine, out WireCommand? command, out string? error, int lineIndex = 0)
