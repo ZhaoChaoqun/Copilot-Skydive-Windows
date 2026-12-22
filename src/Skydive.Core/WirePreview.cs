@@ -6,19 +6,23 @@ namespace Skydive.Core;
 
 public sealed class AssistantException(string message) : Exception(message) { }
 
-public enum HintKind { Move, LeftClick, RightClick, MiddleClick, DoubleClick }
+public enum HintKind { Move, LeftClick, RightClick, MiddleClick }
 
-public readonly record struct PictureHint(double X, double Y, HintKind Kind);
+public readonly record struct PictureHint(double X, double Y, HintKind Kind, double? Speed = null);
 
-public sealed record AssistantReply(string Text, PictureHint? Hint = null);
+public sealed record AssistantReply(string Text)
+{
+    public IReadOnlyList<PictureHint> Hints { get; init; } = [];
+    public PictureHint? Hint => Hints.Count == 0 ? null : Hints[^1];
+}
 
 // This is a decoder for suggestions on a frozen image, never an input dispatcher.
 internal sealed class WirePreview(int width, int height)
 {
     private readonly StringBuilder _line = new();
     private readonly StringBuilder _answer = new();
-    private PictureHint? _hint;
-    private int _points;
+    private readonly WirePointer _pointer = new(width, height);
+    private readonly List<PictureHint> _hints = [];
     private bool _done;
 
     public string Text => _answer.ToString();
@@ -39,7 +43,7 @@ internal sealed class WirePreview(int width, int height)
         FinishLine();
         if (!_done || string.IsNullOrWhiteSpace(Text))
             throw new AssistantException("图文回答缺少正文或结束标记，未显示位置建议。");
-        return new AssistantReply(Text, _hint);
+        return new AssistantReply(Text) { Hints = _hints.ToArray() };
     }
 
     private void FinishLine()
@@ -63,24 +67,61 @@ internal sealed class WirePreview(int width, int height)
             return;
         }
 
-        string[] tokens = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        var kind = tokens switch
-        {
-            ["move", _, _] => HintKind.Move,
-            ["click", _, _] or ["click", _, _, "left"] => HintKind.LeftClick,
-            ["click", _, _, "right"] => HintKind.RightClick,
-            ["click", _, _, "middle"] => HintKind.MiddleClick,
-            ["click", _, _, "double"] => HintKind.DoubleClick,
-            _ => throw InvalidLine()
-        };
-        if (++_points > 16)
+        if (_hints.Count >= 16)
             throw new AssistantException("本次位置建议超过上限。");
-        double x = Number(tokens[1]), y = Number(tokens[2]);
-        bool relativeX = tokens[1][0] is '+' or '-';
-        bool relativeY = tokens[2][0] is '+' or '-';
+        var point = _pointer.Read(line);
+        _hints.Add(new PictureHint(point.X, point.Y, point.Kind, point.Speed));
+    }
+
+    private static AssistantException InvalidLine() =>
+        new("图文回答包含不支持的 Wire 指令或参数。本次未执行任何桌面操作。");
+}
+
+// One parser per frozen image or local rehearsal. Never consult the desktop cursor.
+internal sealed class WirePointer(int width, int height)
+{
+    private (double X, double Y)? _anchor;
+
+    public (double X, double Y, HintKind Kind, double? Speed) Read(string line)
+    {
+        string[] tokens = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (tokens is ["click", ..])
+        {
+            var kind = tokens switch
+            {
+                ["click"] or ["click", "left"] => HintKind.LeftClick,
+                ["click", "right"] => HintKind.RightClick,
+                ["click", "middle"] => HintKind.MiddleClick,
+                _ => throw InvalidLine()
+            };
+            if (_anchor is not { } last)
+                throw new AssistantException("点击前必须先在同一张图上移动到目标。");
+            return (last.X, last.Y, kind, null);
+        }
+
+        if (tokens is not ["move", _, ..]) throw InvalidLine();
+        string horizontal, vertical;
+        double? speed;
+        if (tokens[1].Contains(','))
+        {
+            if (tokens.Length > 3 || tokens[1].Split(',') is not [var first, var second])
+                throw InvalidLine();
+            (horizontal, vertical) = (first, second);
+            speed = tokens.Length == 3 ? Number(tokens[2]) : null;
+        }
+        else
+        {
+            if (tokens.Length is not (3 or 4)) throw InvalidLine();
+            (horizontal, vertical) = (tokens[1], tokens[2]);
+            speed = tokens.Length == 4 ? Number(tokens[3]) : null;
+        }
+        if (speed is < 1) throw new AssistantException("移动速度必须是大于或等于 1 的有限数字。");
+        double x = Number(horizontal), y = Number(vertical);
+        bool relativeX = horizontal[0] is '+' or '-';
+        bool relativeY = vertical[0] is '+' or '-';
         if (relativeX || relativeY)
         {
-            if (_hint is not { } anchor)
+            if (_anchor is not { } anchor)
                 throw new AssistantException("相对位移缺少本图内的起点，不能猜测鼠标位置。");
             if (relativeX) x += anchor.X;
             if (relativeY) y += anchor.Y;
@@ -93,17 +134,19 @@ internal sealed class WirePreview(int width, int height)
 
         if (x < 0 || x >= width || y < 0 || y >= height)
             throw new AssistantException("建议位置超出了本次图片的范围。");
-        _hint = new PictureHint(x, y, kind);
+        _anchor = (x, y);
+        return (x, y, HintKind.Move, speed);
     }
 
     private static double Number(string token)
     {
         const NumberStyles style = NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint;
-        if (!double.TryParse(token, style, CultureInfo.InvariantCulture, out double value) || !double.IsFinite(value))
+        if (token.Contains('\0') || !double.TryParse(token, style, CultureInfo.InvariantCulture, out double value) ||
+            !double.IsFinite(value))
             throw InvalidLine();
         return value;
     }
 
     private static AssistantException InvalidLine() =>
-        new("图文回答包含不支持的 Wire 指令或参数。本次未执行任何桌面操作。");
+        new("不支持的指令或参数。请使用 move X,Y [速度] 或不带坐标的 click [left|right|middle]。");
 }

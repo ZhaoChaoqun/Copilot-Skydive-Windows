@@ -70,6 +70,26 @@ internal static class Program
               !assistant.AttachmentPicker.IsExpanded, "Return keeps edits, not attachment state");
         hud.OpenPanel(locate: true);
         Check(hud.Panel.Pages.SelectedIndex == 1, "Local lookup remains available from the HUD");
+        var panel = hud.Panel;
+        panel.RehearsalTab.IsSelected = true;
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        panel.PlanScript.Text = @"text C:\new\tools  🚀" + Environment.NewLine + "press return";
+        panel.PlanStart.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        panel.PlanNext.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Check(panel.PlanOutput.Text.Contains(@"C:\new\tools  🚀") && !panel.PlanNext.IsEnabled &&
+              panel.PlanConfirm.IsEnabled && assistant.Question.Text == "edited",
+            "Local text stays out of chat and requires separate return confirmation");
+        panel.PlanConfirm.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Check(!panel.PlanConfirm.IsEnabled && panel.PlanStart.IsEnabled, "Confirmation is consumed");
+        panel.PlanScript.Text = "move 1 2\nhold left\nmove 3 4\nrelease";
+        panel.PlanStart.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        panel.PlanNext.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        panel.PlanNext.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Check(panel.PlanStatus.Text.Contains("按住"), "Hold is simulated in the rehearsal tab");
+        panel.Pages.SelectedIndex = 0;
+        Check(panel.PlanStatus.Text.Contains("释放") && panel.PlanOutput.Text.Length == 0 &&
+              !panel.PlanNext.IsEnabled && !panel.PlanConfirm.IsEnabled && assistant.Picture.Source == null,
+            "Leaving rehearsal releases the synthetic button and revokes the plan");
         bool closed = false;
         hud.Closed += (_, _) => closed = true;
         hud.Panel.Close();

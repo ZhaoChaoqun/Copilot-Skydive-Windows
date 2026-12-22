@@ -20,6 +20,8 @@ public partial class MainWindow : Window
     private WindowFrame? _frame;
     private HighlightWindow? _highlight;
     private PixelRect? _marked;
+    private InputRehearsal? _plan;
+    private long _sampleId;
 
     internal AssistantPane Assistant { get; }
 
@@ -30,6 +32,11 @@ public partial class MainWindow : Window
         Assistant = assistant;
         InitializeComponent();
         AssistantTab.Content = assistant;
+        PlanScript.Text = "move 120,90 2\r\nclick\r\nclick\r\nmove 180 160\r\nhold left\r\n" +
+                          "move +80,+40\r\nrelease\r\ntext C:\\new\\tools  你好 🚀\r\npress return";
+        PlanScript.TextChanged += (_, _) => InvalidatePlan();
+        Deactivated += (_, _) => InvalidatePlan();
+        Closed += (_, _) => InvalidatePlan();
         Height = Math.Clamp(SystemParameters.WorkArea.Height - 20, MinHeight, Height);
         if (!WindowOcr.HasPackageIdentity)
         {
@@ -61,7 +68,11 @@ public partial class MainWindow : Window
     {
         if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionLogoff
             or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
-            Dispatcher.InvokeAsync(Assistant.StopVoice, DispatcherPriority.Send);
+            Dispatcher.InvokeAsync(() =>
+            {
+                InvalidatePlan();
+                Assistant.StopVoice();
+            }, DispatcherPriority.Send);
     }
 
     internal void HideTools()
@@ -78,7 +89,71 @@ public partial class MainWindow : Window
     {
         if (!IsLoaded || e.OriginalSource != Pages) return;
         if (Pages.SelectedIndex != 0) Assistant.LeavePage();
-        else if (_grant != null) Stop("已切换到对话，本次定位已停止。");
+        if (Pages.SelectedIndex != 1 && _grant != null) Stop("已切换页面，本次定位已停止。");
+        if (!RehearsalTab.IsSelected) InvalidatePlan();
+    }
+
+    private RehearsalFrame? CurrentSample() =>
+        IsActive && IsVisible && RehearsalTab.IsSelected && WindowState != WindowState.Minimized
+            ? new RehearsalFrame(new WindowInteropHelper(this).Handle, _sampleId, Sample.ImageWidth, Sample.ImageHeight)
+            : null;
+
+    private void StartPlan(object sender, RoutedEventArgs e)
+    {
+        InvalidatePlan();
+        PlanOutput.Clear();
+        _sampleId++;
+        if (CurrentSample() is not { } sample)
+        {
+            PlanStatus.Text = "请先切回离线演练页面。";
+            return;
+        }
+        try
+        {
+            _plan = new InputRehearsal(sample, PlanScript.Text);
+            PlanStart.IsEnabled = false;
+            PlanNext.IsEnabled = true;
+            PlanStatus.Text = "检查通过。点“下一步”模拟一条指令，不会向桌面输入。";
+        }
+        catch (AssistantException error)
+        {
+            PlanStatus.Text = error.Message;
+        }
+    }
+
+    private void AdvancePlan(object sender, RoutedEventArgs e)
+    {
+        if (_plan is not { } plan) return;
+        try
+        {
+            string label = plan.Advance(CurrentSample(), sender == PlanConfirm);
+            PlanOutput.AppendText(label + Environment.NewLine);
+            PlanOutput.ScrollToEnd();
+            PlanStart.IsEnabled = plan.Finished;
+            PlanNext.IsEnabled = !plan.Finished && !plan.NeedsConfirmation;
+            PlanConfirm.IsEnabled = plan.NeedsConfirmation;
+            PlanStatus.Text = plan.Finished ? "演练结束，未操作桌面。" :
+                plan.NeedsConfirmation ? "下一步是回车，请单独确认或停止演练。" :
+                plan.HoldingLeft ? "模拟按住左键，停止时会自动释放。" : "仅模拟 · 点“下一步”继续。";
+        }
+        catch (AssistantException error)
+        {
+            InvalidatePlan();
+            PlanStatus.Text = error.Message;
+        }
+    }
+
+    private void StopPlan(object sender, RoutedEventArgs e) => InvalidatePlan();
+
+    private void InvalidatePlan()
+    {
+        if (_plan is null) return;
+        bool released = _plan.Stop();
+        _plan = null;
+        PlanOutput.Clear();
+        PlanNext.IsEnabled = PlanConfirm.IsEnabled = false;
+        PlanStart.IsEnabled = true;
+        PlanStatus.Text = released ? "演练已停止，已模拟释放左键。" : "演练已结束，请重新检查计划。";
     }
 
     private void ListTargets(object sender, RoutedEventArgs e)
@@ -219,6 +294,7 @@ public partial class MainWindow : Window
         if (message == displayChange || message == endSession || (message == powerBroadcast && wParam == suspend))
         {
             if (_grant != null) Stop("显示设置或系统会话已变化，本次定位已停止。");
+            InvalidatePlan();
             Assistant.LeavePage();
         }
         return 0;
