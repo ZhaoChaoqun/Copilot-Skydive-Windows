@@ -120,6 +120,33 @@
                 </StackPanel>
             </ScrollViewer>
         </TabItem>
+        <TabItem x:Name="RehearsalTab" Header="离线演练" Padding="16,9">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="22,16,22,20">
+                    <TextBlock Text="输入计划 · 仅模拟" FontSize="24" FontWeight="Bold" />
+                    <TextBlock Margin="0,8,0,16" TextWrapping="Wrap" LineHeight="22" Foreground="#425C71"
+                               Text="使用 960 × 720 合成画面，不读取桌面、不联网、不操作键鼠。先检查整组指令，再逐步查看结果。编辑、切页或切窗会结束本轮演练。" />
+                    <Label Content="每行一条，最多 16 步" Target="{Binding ElementName=PlanScript}" />
+                    <TextBox x:Name="PlanScript" AcceptsReturn="True" IsUndoEnabled="False"
+                             MinLines="9" MaxLines="12" FontFamily="Consolas, Microsoft YaHei UI"
+                             VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" />
+                    <WrapPanel Margin="0,12,0,12">
+                        <Button x:Name="PlanStart" Click="StartPlan" Content="检查计划" Padding="12,8"
+                                Background="#1356A5" Foreground="White" BorderBrush="#1356A5" />
+                        <Button x:Name="PlanNext" Click="AdvancePlan" Content="下一步" IsEnabled="False"
+                                Padding="12,8" Margin="8,0,0,0" />
+                        <Button x:Name="PlanConfirm" Click="AdvancePlan" Content="单独确认回车" IsEnabled="False"
+                                Padding="12,8" Margin="8,0,0,0" />
+                        <Button x:Name="PlanStop" Click="StopPlan" Content="停止演练" Padding="12,8" Margin="8,0,0,0" />
+                    </WrapPanel>
+                    <TextBlock x:Name="PlanStatus" AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap"
+                               Foreground="#194D80" Text="示例中有两次点击。文字不会自动提交。" />
+                    <TextBox x:Name="PlanOutput" IsReadOnly="True" IsUndoEnabled="False" TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto" AutomationProperties.Name="本地模拟步骤"
+                             MinLines="3" MaxLines="10" Margin="0,10,0,0" />
+                </StackPanel>
+            </ScrollViewer>
+        </TabItem>
     </TabControl>
     <Button x:Name="ReturnButton" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Top"
             Margin="0,3,10,0" Padding="12,5" Content="收起为悬浮条" />

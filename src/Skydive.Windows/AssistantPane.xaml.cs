@@ -235,7 +235,7 @@ public partial class AssistantPane : UserControl, IDisposable
             else
             {
                 Answer.Text = reply.Text;
-                if (reply.Hint is { } hint) MarkPicture(hint);
+                if (reply.Hints.Count > 0) MarkPicture(reply.Hints);
                 Status.Text = "图文回答完成，不加入后续文字历史。";
                 _expiry.Start();
             }
@@ -263,21 +263,27 @@ public partial class AssistantPane : UserControl, IDisposable
         ClearActive();
     }
 
-    private void MarkPicture(PictureHint hint)
+    private void MarkPicture(IReadOnlyList<PictureHint> hints)
     {
-        string action = hint.Kind switch
+        static string Describe(PictureHint point)
         {
-            HintKind.Move => "移动至",
-            HintKind.LeftClick => "单击",
-            HintKind.RightClick => "右键",
-            HintKind.MiddleClick => "中键",
-            HintKind.DoubleClick => "双击",
-            _ => throw new ArgumentOutOfRangeException(nameof(hint))
-        };
+            string action = point.Kind switch
+            {
+                HintKind.Move => "移动至",
+                HintKind.LeftClick => "左键",
+                HintKind.RightClick => "右键",
+                HintKind.MiddleClick => "中键",
+                _ => throw new ArgumentOutOfRangeException(nameof(point))
+            };
+            string speed = point.Speed is { } value ? $" · 速度 {value}" : "";
+            return $"{action} ({point.X:0.#}, {point.Y:0.#}){speed}";
+        }
+
+        var hint = hints[^1];
         Canvas.SetLeft(Marker, hint.X - Marker.Width / 2);
         Canvas.SetTop(Marker, hint.Y - Marker.Height / 2);
         Marker.Visibility = Visibility.Visible;
-        HintLabel.Text = $"建议位置：{action} ({hint.X:0.#}, {hint.Y:0.#}) · 仅图片标注，未操作桌面";
+        HintLabel.Text = "仅图片标注，未操作桌面：" + string.Join(" → ", hints.Select(Describe));
     }
 
     private CancellationTokenSource Begin(string message)

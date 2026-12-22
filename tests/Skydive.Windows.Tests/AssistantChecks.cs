@@ -121,6 +121,8 @@ internal static class AssistantChecks
                 Check(handler.Bodies.Count == 4 && handler.Bodies[3].Contains("data:image/jpeg;base64,") &&
                       !handler.Bodies[3].Contains("text-only") && pane.Answer.Text == "这里" &&
                       pane.Marker.Visibility == Visibility.Visible &&
+                      pane.HintLabel.Text.Split("右键").Length == 3 &&
+                      Canvas.GetTop(pane.Marker) + pane.Marker.Height / 2 == 25 &&
                       Canvas.GetLeft(pane.Marker) + pane.Marker.Width / 2 == 30,
                     "Approved JPEG sent once; Wire result marks only the preview");
                 pane.Question.Text = "after-picture";
@@ -288,7 +290,7 @@ internal static class AssistantChecks
                 await Continue.Task;
             }
             string delta = body.Contains("input_image")
-                ? "move 18 18\nclick +12 +7 right\nsay \"这里\"\ndone"
+                ? "move 18,18 2\nmove +12 +7\nclick right\nclick right\nsay \"这里\"\ndone"
                 : "text response";
             string part = JsonSerializer.Serialize(new { type = "response.output_text.delta", delta });
             const string end = """{"type":"response.completed","response":{"status":"completed"}}""";

@@ -61,6 +61,7 @@ Check(ControlLocator.Find(" ２１ ", window, [new("21", left), new("21", new(-1
     == new ControlMatch(MatchKind.Found, left), "normalize fullwidth input and exclude overhanging controls");
 
 await AssistantTests.RunAsync(Check);
+InputRehearsalTests.Run(Check);
 await VoiceTests.RunAsync(Check);
 Console.WriteLine($"{total - failures}/{total} passed");
 return failures == 0 ? 0 : 1;

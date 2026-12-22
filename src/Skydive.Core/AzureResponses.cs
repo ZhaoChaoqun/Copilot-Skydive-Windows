@@ -142,9 +142,11 @@ public sealed class AzureResponses : IDisposable
             instructions = common + "\n" + $"""
                 You see one frozen {image.Width}x{image.Height} image. Return Skydive-Wire v1, one command per line.
                 Answer with say "text" using a JSON string, escaping quotes and newlines. End with a line containing done.
-                Only if asked where something is, you may add one visual hint before say:
-                move x y OR click x y [right|middle|double]. Use integer pixels from the image top left.
-                A hint only marks the preview. Never output any other commands, Markdown fences, or bare prose.
+                Only if asked where something is, you may add visual hints before say (at most 16 lines).
+                Start with move X,Y [SPEED] or move X Y [SPEED]. Use pixels from the image top left.
+                Signed offsets require a previous move on this image. Optional SPEED must be finite and >= 1.
+                At the last move, use click [left|right|middle] without coordinates. For two clicks use two click lines.
+                Hints only mark the preview. Never output double, text, press, hold, release, other commands, Markdown fences or bare prose.
                 """;
             input.Add(new
             {

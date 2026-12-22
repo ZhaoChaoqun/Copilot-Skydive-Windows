@@ -62,14 +62,22 @@ internal static class AssistantTests
                 !transport.LastBody.Contains("input_image"), "only four prior exchanges, no picture on text turns");
         }
 
+        const string hints = "move 0.5,0.5 1.5\r\nmove +10 -5 2\nclick\nclick\nsay \"看这里\\n第二行\"\ndone";
         transport = new TestHandler((_, _) => StreamOf(
-            Delta("move 0.5 0.5\r"), Delta("\nclick +10 -5 double\nsay \"看这里\\n"),
-            Delta("第二行\"\ndone"), End));
+            Delta("move 0.5,0.5 1.5\r"), Delta("\nmove +10 -5 2\ncli"), Delta("ck\nclick\nsay \"看这里\\n"),
+            Delta("第二行\"\ndone"), JsonSerializer.Serialize(new { type = "response.output_text.done", text = hints }), End));
         using (var service = new AzureResponses(transport))
         {
             var reply = await service.AskAsync(Profile, "哪里？", history, Picture, new Recorder(), default);
-            check(reply.Text == "看这里\n第二行" && reply.Hint == new PictureHint(330, 175, HintKind.DoubleClick),
-                "Wire split CRLF, relative displacement, quoted text, and final line");
+            var click = new PictureHint(330, 175, HintKind.LeftClick);
+            check(reply.Text == "看这里\n第二行" && reply.Hints.SequenceEqual([
+                new PictureHint(320, 180, HintKind.Move, 1.5), new PictureHint(330, 175, HintKind.Move, 2),
+                click, click]), "split Wire keeps two intentional clicks, not two copies of the stream");
+            using var body = JsonDocument.Parse(transport.LastBody);
+            string prompt = body.RootElement.GetProperty("instructions").GetString()!;
+            check(prompt.Contains("move X,Y [SPEED]") && prompt.Contains("move X Y [SPEED]") &&
+                prompt.Contains("click [left|right|middle]") && !prompt.Contains("click x y"),
+                "image instructions specify the new grammar despite the unchanged Wire name");
             check(!transport.LastBody.Contains("question-") && transport.LastBody.Contains("input_image") &&
                 transport.BearerOnly && !transport.LastBody.Contains("previous_response_id"),
                 "image turn uses Entra and is isolated from prior context");
@@ -78,15 +86,22 @@ internal static class AssistantTests
         foreach (var (suffix, kind) in new[]
         {
             ("", HintKind.LeftClick), (" left", HintKind.LeftClick), (" right", HintKind.RightClick),
-            (" middle", HintKind.MiddleClick), (" double", HintKind.DoubleClick)
+            (" middle", HintKind.MiddleClick)
         })
         {
             var decoder = new WirePreview(640, 360);
-            decoder.Append($"click 3 7{suffix}\nsay \"提示\"\ndone");
-            check(decoder.Complete().Hint == new PictureHint(3, 7, kind), "click suffix " + kind);
+            decoder.Append($"move 3 7\nmove +2,-3\nclick{suffix}\nsay \"提示\"\ndone");
+            check(decoder.Complete().Hint == new PictureHint(5, 4, kind), "anchored click " + kind);
         }
         foreach (var line in new[]
         {
+            "click", "click left", "click right", "move 1,2\nclick double", "move 1 2\nclick right left",
+            "move 1 2\nclick 3 4", "move 1 2\nclick 3 4 right", "move 1 2\nclick button=left",
+            "move 1,2 0.99", "move 1 2 -1", "move 1,2 Infinity", "move 1 2 NaN", "move 1,2 3 4",
+            "move ,3", "move 1,,2", "move 1,2,3", "move 640 0", "move 0 360", "move 1 2\nmove -2,+1",
+            "move 639,359\nmove +1 +0", "move 1,2\nclick\nscroll down", "move 1,2\nclick\npress return",
+            "text hello", "press return", "move 1 2\nhold left\nmove 3 4\nrelease",
+            "move 1,2\n" + string.Concat(Enumerable.Repeat("click\n", 16)),
             "hover 5 6", "double_click 4 5", "click 3 4 button=right", "click 3 4 triple",
             "click 3 4 right double", "click 3 4 mod=shift", "click 640 5", "move +2 -1", "move NaN 5",
             "open_app example", "hold shift", "done\nmove 20 30"
@@ -95,6 +110,26 @@ internal static class AssistantTests
             await RejectAsync(StreamOf(Delta(line + "\nsay \"ok\"\ndone"), End), Picture, check, "unsafe line " + line);
         }
         await RejectAsync(StreamOf(Delta("say \"not finished\""), End), Picture, check, "Wire missing done");
+        var isolated = new TestHandler((attempt, _) => StreamOf(Delta(attempt switch
+        {
+            1 => "move 639,359\nclick\nsay \"first\"\ndone",
+            2 => "click\nsay \"stale\"\ndone",
+            _ => "move 5,6\nclick"
+        }), End));
+        using (var service = new AzureResponses(isolated))
+        {
+            await service.AskAsync(Profile, "first", [], Picture, new Recorder(), default);
+            var nextFrame = new VoiceFrameSource(_ => Task.FromResult(Picture), _ => { });
+            try
+            {
+                await service.AskVoiceAsync(Profile, "second", [], nextFrame, new Recorder(), default);
+                check(false, "the previous image must not anchor a new voice frame");
+            }
+            catch (AssistantException) { check(isolated.Count == 2, "voice cannot reuse the previous image anchor"); }
+            var plain = await service.AskAsync(Profile, "third", [], null, new Recorder(), default);
+            check(plain.Text == "move 5,6\nclick" && plain.Hints.Count == 0,
+                "plain text that resembles Wire stays plain text");
+        }
         await RejectAsync(StreamOf(Delta("partial"), "[DONE]"), null, check, "missing response.completed");
         await RejectAsync(StreamOf(Delta("partial"), """{"type":"response.incomplete"}"""), null, check, "incomplete");
         await RejectAsync(StreamOf(Delta("partial"), """{"type":"response.failed"}"""), null, check, "failed");

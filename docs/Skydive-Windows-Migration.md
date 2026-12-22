@@ -1,12 +1,12 @@
 # Copilot Skydive：macOS 源码分析与 Windows 迁移设计
 
-**设计基线：** 2026-12-22 · [原始双栈版本 `836b813`][base] · [当前对照版本 `3109744`][current] · [Windows 运行说明](../README.md)
+**设计基线：** 2026-12-22 · [原始双栈版本 `836b813`][base] · [当前协议对照 `1e46cd8`][current] · [Windows 运行说明](../README.md)
 
-**当前交付：M2.2 悬浮助手与级联语音。** [HUD](../src/Skydive.Windows/HudWindow.xaml.cs) 与完整面板共用[语音会话](../src/Skydive.Windows/AssistantPane.Voice.cs)，默认不开麦。语音终稿自动送入 Responses，独立于文字草稿。手动图文仍须逐张确认；语音看屏另按本次会话、单个前台窗口授权。各云端请求复用 Azure CLI 身份，本地定位和预览无需登录。
+**当前交付：M2.3 悬浮助手、级联语音与离线演练。** [HUD](../src/Skydive.Windows/HudWindow.xaml.cs) 与完整面板共用[语音会话](../src/Skydive.Windows/AssistantPane.Voice.cs)，默认不开麦。语音终稿自动送入 Responses，独立于文字草稿。手动图文仍须逐张确认；语音看屏另按本次会话、单个前台窗口授权。各云端请求复用 Azure CLI 身份，本地定位、预览和演练无需登录。
 
 **上游变化：** 在 [78 个提交的增量][delta] 中，macOS 删除了 Python、旧 `RealtimeClient` 和 AX 定位器，改为[独立语音转写与 Responses][transport]、[Wire 分行命令][wire]及[34 个执行器工具][registry]。因此 M2 不再围绕旧函数调用协议实现。Windows 保留本地 UIA、OCR、窗口检查和独立授权，不照搬简化后的[输入守卫][gate]、截图归档或提前切窗。
 
-**后续两次协议变更：** [573aa9a][move] 统一为 `move`；[3109744][click] 改用 `click x y` 加单个后缀。Windows M2 只用它们解释已审核的静态图，不注册桌面执行器；`hover`、旧点击别名、`mod=`、`button=`、`triple` 和冲突后缀一律报错，不能意外降级成左键。以后实现 M3 时，显式持有的修饰键必须在按下和抬起两个阶段保持一致，停止时只释放本轮实际持有的输入。
+**协议演进：** [573aa9a][move] 统一为 `move`；[3109744][click] 的带坐标点击已被 [a09e158][pointer] 的移动与点击分离取代。[1e46cd8][current] 将文字与提交分开。名称仍为 Wire v1，不能据此兼容旧语法。图文协议只生成静态标注，不发放或使用列表滚动许可。
 
 第 1 节为历史源码分析，用于追溯设计来源。第 2 节起为更新后的 Windows 目标，不是已交付的全部能力；当前可运行范围见[本分支 README](../README.md)。
 
@@ -92,7 +92,9 @@ flowchart LR
 
 **本版可运行路径。** [AssistantPane](../src/Skydive.Windows/AssistantPane.xaml.cs) 为操作创建独立取消源；清空、离页、断开和停止都会令旧回调失效。[AzureResponses](../src/Skydive.Core/AzureResponses.cs) 按响应 ID 核对 SSE 增量、全文与终态。纯文字最多带最近 4 轮成功问答；手动确认的图片或语音会话授权的新帧只随当前问题发送，不带历史也不写回历史。`store` 固定为 `false`，不续接服务端会话。
 
-**图文输出。** [WirePreview](../src/Skydive.Core/WirePreview.cs) 接收 `say "JSON 字符串"`、`done` 以及可选的 `move x y`、`click x y` 加 `left`、`right`、`middle` 或 `double`。位置必须在图内；相对位移必须有同图内的前序锚点，不读真实鼠标位置。收到完整成功终态且正文、结束标记有效后，最多显示最后一个位置；没有任何命令被转发给桌面。纯文字回答按普通文本呈现，绝不作为指令解释。
+**图文输出。** [WirePreview](../src/Skydive.Core/WirePreview.cs) 只接收 `say "JSON 字符串"`、`done` 和最多 16 条位置建议。`move X,Y [SPEED]` 或 `move X Y [SPEED]` 的速度必须有限且至少为 1。带正负号的轴按同图上次移动增减，超出图像即拒绝。`click [left|right|middle]` 只用同图落点，默认左键。连续点击按行保留；带坐标的点击、`click double`、未知命令和无锚点点击均报错。手动图文问答只在完整成功回答后显示建议序列和最后的落点。纯文字回答不解析为指令。
+
+**离线演练。** [InputRehearsal](../src/Skydive.Core/InputRehearsal.cs) 只接收独立编辑框中的本地计划。它与图文路径共享指针语法，不共享锚点、图片、结果或授权。逐行预检整组，模拟时逐步核对窗口、帧和尺寸；失焦、编辑、切页、停止、取消或失败后清空队列，仅释放本轮模拟持有的左键。拖动需要 `move → hold left → move → release`，中间只可移动。不接入 `SendInput`、剪贴板、UIA 写操作或模型输出。
 
 ### 3.1 后续多步会话的目标状态与顺序
 
@@ -126,7 +128,7 @@ sequenceDiagram
 - **级联语音。** 采用半双工轮次。每轮独立握手，客户端按 20 ms 帧分析去直流能量与过零次数；300 ms 内至少 240 ms 有声才上传，保留最多 500 ms 含起音的预卷。连续 800 ms 静音或含预卷 60 秒封口，释放设备并提交一次。空终稿继续监听；故障停会话。生成回答时不开麦，成功后才重新协商下一轮。不按文本去重。
 - **语音窗口授权。** 旧轮先取消，窗口、看屏、控制默认均未选择。会话限定单个前台目标，换窗、失焦、边界或 DPI 变化即撤权。获准看屏时在终稿和认证后才走 `WindowLocator.PreviewAsync`，UIA 前后检查，发送前再验证帧及取消令牌；不预取、不沿用手动图。控制需另行授权，只有完整方向口令才可尝试绑定当前帧，模型回答及图片不产生授权。没有执行器时明确未执行。
 - **工具。** SSE 按完整事件解码，Wire 再按行解析，处理 UTF-8 分片、转义、拆开的 CRLF 和末行。未知命令或无效参数拒绝，不自动补坐标。可流式显示无副作用的文本，但动作等 `response.completed`、当前授权和窗口复核都通过才放行。`response.failed`、`response.incomplete`、取消或无终态断流不得触发写入。
-- **闭环。** 观察、界面变化、失败或截断后压制过早的 `say` / `done`，等队列排空再送一次 `[WIRE_RESULTS]`；纯标注无需反复续答。切换窗口后废弃旧坐标及输入，`type_submit` 不绕过确认。达到预算时只允许总结，不接受新动作。
+- **闭环。** 观察、界面变化、失败或截断后压制过早的 `say` / `done`，等队列排空再送一次 `[WIRE_RESULTS]`；纯标注无需反复续答。切换窗口后废弃旧坐标及输入，拒绝旧 `type_submit`。达到预算时只允许总结，不接受新动作。
 - **预算与故障。** 每轮最多 16 次工具调用，包含观察；达到上限后不再调工具，明确返回未完成。对连接、识别、工具和整轮分别设超时；重连只恢复经用户允许的文字上下文，不重放动作、陈旧帧或待发音频。内容过滤、权限拒绝、未知终态都应明确提示，不能换后端或重发相同内容规避。
 - **打断。** 停止按钮、独立急停热键、用户接管、开启新轮、断开或撤销授权，都先使执行许可失效并取消本地任务，再向服务端发送适用的取消事件。队列、定位返回后、每次输入前、回传前都检查原身份及令牌。已投递的输入无法撤回；只释放本轮按下的键和鼠标按钮，说明最后可确认的动作。停止语音还要释放设备、清音频缓冲，并使尚未完成的启动请求失效。
 
@@ -177,7 +179,7 @@ sequenceDiagram
 优先选择**语义与请求相同**的 UIA `Invoke`、`SelectionItem`、`Toggle`、`Scroll` 等 Pattern。用户指定“只用鼠标”就不能偷换成快捷键或设置控件值。物理输入走 `SendInput`，校验输入条数；UIPI 限制下不能向高完整性目标输入，失败码也不能单独证明是 UIPI。禁止自动提权或尝试跨安全桌面。
 
 - **指针。** 绝对坐标用整个虚拟桌面的物理范围归一化，包含负原点；输入前检查前台、遮挡、光标下窗口和控件身份。检测用户接管后不再移动或“恢复”指针。拖拽期间支持取消并在清理段释放本轮持有的按钮。
-- **文字。** 优先显式语义操作或 Unicode 输入；中文、代理对、IME、Tab、换行、单独的提交意图分别处理。可选剪贴板路径仅在格式可保真且获准时使用，在 STA 上有界重试；仅当序列号仍等于本次写入值时才恢复。无法判定所有权就不覆盖用户新复制的内容。
+- **文字。** 演练的 `text <literal>` 逐字保留反斜杠、内部空格和有效代理对，不做 JSON 反转义。单条限 4096 个 UTF-16 单元，拒绝空白、控制字符、不完整代理对和所有旧 `type` 系列。只有紧接文字的末行 `press return` 可在单独确认后模拟一次提交。后续真实输入也不借用剪贴板，须另行实现目标校验和授权。
 - **闭环。** 记录动作前焦点、UIA 状态和缩略图；动作后等待新帧或相关 UIA 事件，分别报告“已投递”“观察到变化”“目标已验证”。优先验证具体结果，如按钮状态、当前页或计算器显示值。动画变化不是成功，画面不变也不等于可安全重试。未经证实的写入绝不自动重放。
 
 <a id="tools"></a>
@@ -194,7 +196,7 @@ sequenceDiagram
 | `show_card`、`clear_cards` | `title/body/badge`，本地安全渲染；不运行脚本，不加载远端 Markdown 图片 | M2 |
 | `wait` | 明确 `seconds`，有上限、可取消。Python 适配层的 `ms` 只在入口换算一次 | M2 |
 | `move`、`click` | M2 仅在用户已经预览的图片上画圈。M3 才可考虑实际移动和点击，必须验证当前窗口与授权帧；禁止把过期截图上的位置直接转换成输入 | M2 标注 / M3 控制 |
-| `type_text`、`press_keys` | 跨平台意图转换为应用支持的组合键；不全局替换 `cmd` 为 `ctrl`。限制重复次数，提交、粘贴与输入分别判定 | M3 |
+| `text`、`press return`、`hold left`、`release` | 仅限本地演练，不在图文回答中开放。文字与提交分开，按住与释放配对 | M3 离线 |
 | `scroll`、`drag` | 外部约定正 `dy` 向下，换算 Windows 滚轮方向与单位；起终点均校验，默认不跨窗拖动 | M3 |
 | `manage_windows` | `list` 限授权范围并最小化标题；`focus` 按身份重新确认。多实例、同名窗不默认取第一个 | M3 |
 | `open_app`、`open_url` | 仅可解析已批准应用的标识和经校验的 HTTP(S) 目标；不接受 shell 命令、任意参数或自定义协议。新窗口不继承原窗口授权 | M3 |
@@ -234,7 +236,7 @@ sequenceDiagram
 <a id="delivery"></a>
 ## 7. 交付计划与验收
 
-**顺序：M0 → M1 → M2 → M2.2 → M3/M4 → M5。** 级联语音不等于桌面控制。M3 与 M4 可分别开发；只有两条线同时通过取消与授权测试，才能开启语音控制。下表为单名熟悉 Windows 桌面开发的工程师的初估，不含外部部署审批、企业签名与设备采购。
+**顺序：M0 → M1 → M2 → M2.2 → M2.3 → M3/M4 → M5。** 级联语音本身不授予桌面控制权。目前仅可另行授权聚焦列表小幅滚动，点击、拖动、文字与回车仍只做离线演练。下表为单名熟悉 Windows 桌面开发的工程师的初估，不含外部部署审批、企业签名与设备采购。
 
 | 里程碑 | 交付切片 | 退出条件 | 预估人日 |
 |---|---|---|---|
@@ -242,6 +244,7 @@ sequenceDiagram
 | M1 只读定位 | 授权目标、WGC、UIA、OCR 包身份验证、非激活高亮、DPI 失效 | 在自建测试窗用文字定位指定控件；切到同名窗、高 DPI 副屏或撤权时不误标、不上传、不点击 | 5–8 |
 | M2 文字会话 | Responses SSE 与 Wire、流式回答、单次图文问答与预览图标注 | 纯文字不启动麦克风；图文单次授权，不带历史；取消或断流后不标注 | 4–6 |
 | M2.2 级联语音 | HUD 与面板、Azure CLI、WASAPI、本地端点与 Voice Live | 握手前不开麦；连续两轮各发一次；停止后不再发送；窗口权限独立、可撤销 | — |
+| M2.3 输入协议 | 只读图文标注、离线演练、另行授权的语音列表滚动 | 点击不带坐标且逐行保留；演练失焦释放、回车单独确认；模型标注不触发控制 | — |
 | M3 受控动作 | 输入许可、语义操作、指针与键盘、观察及失败归因、急停 | 隔离测试用户下只用鼠标点击计算器的 `123 × 45 =`，独立读回 `5535`；记事本输入中文和多行文本不提交；切窗、受保护框、接管后无新增动作 | 5–8 |
 | M4 连续语音 | VAD、静音、插话与设备变更 | 固定音频只起一轮；启动中停止不再开麦；插话后旧调用不投递，设备丢失可转文字 | 3–5 |
 | M5 兼容与分发 | 7 个 MCP 工具、CLI、诊断、热键、可访问性、签名 MSIX、x64/ARM64 | CLI/MCP 与 UI 走同一策略；干净机器安装、升级、卸载和回退均可复现，旧授权不被静默扩大 | 4–7 |
@@ -294,7 +297,8 @@ sequenceDiagram
 - [Azure OpenAI Responses][responses] · [Voice Live 基线版本][vlold] · [Voice Live 版本化端点][vlnew] · [历史 Realtime GA WebSocket][ga]
 
 [base]: https://github.com/ZhaoChaoqun/Copilot-Skydive/tree/836b81358a80f23d4dfc578dfc1c888323f03332
-[current]: https://github.com/ZhaoChaoqun/Copilot-Skydive/tree/310974489803ec3a2b69140dca431cfe45a2db24
+[current]: https://github.com/ZhaoChaoqun/Copilot-Skydive/commit/1e46cd8
+[pointer]: https://github.com/ZhaoChaoqun/Copilot-Skydive/commit/a09e158
 [move]: https://github.com/ZhaoChaoqun/Copilot-Skydive/commit/573aa9a3ba8626b8e65d05326de80bc577a25806
 [click]: https://github.com/ZhaoChaoqun/Copilot-Skydive/commit/310974489803ec3a2b69140dca431cfe45a2db24
 [delta]: https://github.com/ZhaoChaoqun/Copilot-Skydive/compare/836b81358a80f23d4dfc578dfc1c888323f03332...26dfda9cdb2d67f2902bdfe3a4bda8d3b7e3627a
