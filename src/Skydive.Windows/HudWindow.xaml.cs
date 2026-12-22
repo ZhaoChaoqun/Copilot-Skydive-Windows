@@ -13,13 +13,15 @@ public partial class HudWindow : Window
     private double _center;
     private bool _panelClosed;
 
-    public HudWindow()
+    public HudWindow() : this(null) { }
+
+    internal HudWindow(AssistantPane? assistant)
     {
         var work = SystemParameters.WorkArea;
         _center = work.Left + work.Width / 2;
         InitializeComponent();
         Top = work.Top + 6;
-        Panel = new MainWindow();
+        Panel = assistant == null ? new MainWindow() : new MainWindow(assistant);
         // Keep the existing display/suspend hooks active even before the tools are first shown.
         new WindowInteropHelper(Panel).EnsureHandle();
         Panel.ReturnButton.Visibility = Visibility.Visible;
@@ -32,12 +34,15 @@ public partial class HudWindow : Window
             Mode = BindingMode.TwoWay, UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged
         });
         Mic.DataContext = Assistant.VoiceButton;
+        VoiceBar.DataContext = Assistant.VoiceStrip;
+        VoiceBadge.DataContext = Assistant.VoiceState;
+        WindowPermission.DataContext = Assistant.Permissions;
         StopButton.DataContext = Assistant.StopButton;
         Assistant.StopButton.IsEnabledChanged += (_, _) => UpdateActions();
         Draft.TextChanged += (_, _) => UpdateActions();
         StateChanged += (_, _) =>
         {
-            if (WindowState == WindowState.Minimized) Assistant.StopDictation();
+            if (WindowState == WindowState.Minimized) Assistant.StopVoice();
         };
     }
 
@@ -84,10 +89,12 @@ public partial class HudWindow : Window
 
     private async void Speak(object sender, RoutedEventArgs e)
     {
-        SetEditor(true);
-        await Assistant.DictateAsync();
-        if (IsVisible && Draft.IsEnabled) Draft.Focus();
+        if (!Assistant.VoiceActive) SetEditor(false);
+        await Assistant.ToggleVoiceAsync();
     }
+
+    private async void VoiceWindow(object sender, RoutedEventArgs e) =>
+        await Assistant.ChooseVoiceWindowAsync(this);
 
     private async void Send(object sender, RoutedEventArgs e) => await SubmitAsync();
 
@@ -160,6 +167,7 @@ public partial class HudWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        Assistant.StopVoice();
         Panel.Closed -= PanelClosed;
         Assistant.HudMessage -= ShowMessage;
         if (!_panelClosed) Panel.Close();

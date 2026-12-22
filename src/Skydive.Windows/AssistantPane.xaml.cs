@@ -14,17 +14,20 @@ namespace Skydive.Windows;
 
 public partial class AssistantPane : UserControl, IDisposable
 {
-    internal delegate Task<string> Dictation(AzureConnection connection, IProgress<DictationUpdate> progress,
-        CancellationToken finish, CancellationToken cancellation);
+    internal delegate Task<string> Listen(AzureConnection connection, IProgress<VoiceUpdate> progress,
+        CancellationToken cancellation);
 
     private readonly AzureResponses _service;
-    private readonly Dictation _dictate;
+    private readonly Listen _listen;
     private readonly ObservableCollection<TextExchange> _history = [];
     private readonly DispatcherTimer _watch = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private readonly DispatcherTimer _expiry = new() { Interval = TimeSpan.FromMinutes(2) };
     private AzureConnection? _connection;
     private CancellationTokenSource? _operation;
-    private CancellationTokenSource? _finishDictation;
+    private VoiceConsent? _consent;
+    private IVoiceControl? _voiceControl;
+    private long _frameId;
+    internal bool VoiceActive { get; private set; }
     private WindowImage? _queued;
     private WindowFrame? _capturing;
     private Window? _detail;
@@ -33,19 +36,22 @@ public partial class AssistantPane : UserControl, IDisposable
 
     public AssistantPane() : this(new AzureResponses()) { }
 
-    internal AssistantPane(AzureResponses service, AzureConnection? connection = null, Dictation? dictate = null)
+    internal AssistantPane(AzureResponses service, AzureConnection? connection = null, Listen? listen = null)
     {
         _service = service;
         _connection = connection;
-        _dictate = dictate ?? Microphone.DictateAsync;
+        _listen = listen ?? Microphone.ListenAsync;
         InitializeComponent();
         History.ItemsSource = _history;
         Destination.Text = $"{AzureConnection.Resource} · {AzureConnection.ChatModel} · Entra ID";
-        VoiceButton.ToolTip = $"{AzureConnection.SpeechModel} · 最多 60 秒。完成后可编辑，停止则丢弃本次听写。";
+        VoiceButton.ToolTip = "语音片段发给 MAI，终稿自动发给 Terra。再次点击停止并撤销窗口权限。";
         _watch.Tick += (_, _) =>
         {
-            if (_capturing is { } frame && WindowAccess.Current(frame.Target) != frame)
-                Cancel("窗口已变化，已取消截取。");
+            if (_capturing is { } frame && (WindowAccess.Current(frame.Target) != frame || _voiceControl?.UserTookOver == true))
+            {
+                Cancel("窗口变化、失焦或用户已接管，操作已停止，授权已撤销。");
+                HudMessage?.Invoke(Status.Text);
+            }
         };
         _expiry.Tick += (_, _) =>
         {
@@ -64,7 +70,7 @@ public partial class AssistantPane : UserControl, IDisposable
         try
         {
             await AzureCliSignIn.LoginAsync(run.Token);
-            if (_operation == run) Status.Text = "Azure CLI 已登录，可以直接提问或听写。";
+            if (_operation == run) Status.Text = "Azure CLI 已登录，可以打字或开启语音对话。";
         }
         catch (OperationCanceledException) when (run.IsCancellationRequested) { }
         catch (AssistantException error)
@@ -74,71 +80,6 @@ public partial class AssistantPane : UserControl, IDisposable
         finally
         {
             if (_operation == run) End();
-        }
-    }
-
-    private async void ToggleDictation(object sender, RoutedEventArgs e) => await DictateAsync();
-
-    internal async Task DictateAsync()
-    {
-        if (_finishDictation != null)
-        {
-            VoiceButton.IsEnabled = false;
-            Status.Text = "正在结束录音并等待转写…";
-            _finishDictation.Cancel();
-            return;
-        }
-        if (_operation != null) return;
-        if (Question.Text.Length >= Question.MaxLength)
-        {
-            Status.Text = "问题已达到字数上限，请先缩短内容。";
-            return;
-        }
-
-        ConfirmPicture.IsChecked = false;
-        using var run = Begin("正在检查麦克风并连接 MAI…");
-        using var finish = new CancellationTokenSource();
-        _finishDictation = finish;
-        var progress = new Progress<DictationUpdate>(update =>
-        {
-            if (_operation != run || run.IsCancellationRequested) return;
-            bool finishing = update.Finishing || finish.IsCancellationRequested;
-            VoiceButton.Content = "完成听写";
-            VoiceButton.IsEnabled = !finishing;
-            Status.Text = finishing ? "正在等待最终转写…" : "正在录音 · 说完后点“完成听写”，点“停止”取消。";
-            HudMessage?.Invoke(finishing ? "正在完成听写…" :
-                update.Text.Length == 0 ? "正在录音 · 音频发往 MAI，点 ✓ 完成听写" : update.Text);
-            if (update.Text.Length == 0) return;
-            Interim.Visibility = Visibility.Visible;
-            Interim.Text = update.Text;
-            Interim.ScrollToEnd();
-        });
-        try
-        {
-            var text = await _dictate(Connection, progress, finish.Token, run.Token);
-            if (_operation != run || run.IsCancellationRequested) return;
-            string draft = Question.Text.Length == 0 ? text : Question.Text + Environment.NewLine + text;
-            if (draft.Length > Question.MaxLength)
-                throw new AssistantException("加上听写后超过 4000 字，已保留原问题。请分段输入。");
-            Question.Text = draft;
-            Question.CaretIndex = draft.Length;
-            Status.Text = "听写已填入问题，可编辑后再发送。";
-            HudMessage?.Invoke("");
-        }
-        catch (OperationCanceledException) when (run.IsCancellationRequested) { }
-        catch (AssistantException error)
-        {
-            if (_operation != run) return;
-            Status.Text = error.Message;
-            HudMessage?.Invoke(error.Message);
-        }
-        finally
-        {
-            if (_operation == run)
-            {
-                End();
-                Question.Focus();
-            }
         }
     }
 
@@ -287,9 +228,7 @@ public partial class AssistantPane : UserControl, IDisposable
             Question.Clear();
             if (image is null)
             {
-                _history.Add(new TextExchange(question, reply.Text));
-                if (_history.Count > 4) _history.RemoveAt(0);
-                ClearActive();
+                Remember(question, reply.Text);
                 Status.Text = "回答完成。只有最近 4 轮纯文字会随追问发送。";
                 HudMessage?.Invoke(reply.Text);
             }
@@ -315,6 +254,13 @@ public partial class AssistantPane : UserControl, IDisposable
         {
             if (_operation == run) End();
         }
+    }
+
+    private void Remember(string question, string answer)
+    {
+        _history.Add(new TextExchange(question, answer));
+        if (_history.Count > 4) _history.RemoveAt(0);
+        ClearActive();
     }
 
     private void MarkPicture(PictureHint hint)
@@ -350,10 +296,16 @@ public partial class AssistantPane : UserControl, IDisposable
         _watch.Stop();
         _capturing = null;
         _operation = null;
-        _finishDictation = null;
+        VoiceActive = false;
+        _hasVoiceGrant = false;
+        _voiceControl = null;
+        VoiceStrip.Visibility = Visibility.Collapsed;
+        VoiceState.Text = "";
+        VoiceState.ToolTip = null;
+        Permissions.Content = "窗口权限";
         Interim.Clear();
         Interim.Visibility = Visibility.Collapsed;
-        VoiceButton.Content = "语音输入";
+        VoiceButton.Content = "语音对话";
         ConfirmPicture.IsEnabled = AttachmentPicker.IsEnabled = RemoveButton.IsEnabled = true;
         LoginButton.IsEnabled = Question.IsEnabled = SendButton.IsEnabled = VoiceButton.IsEnabled = true;
         StopButton.IsEnabled = false;
@@ -366,8 +318,10 @@ public partial class AssistantPane : UserControl, IDisposable
     private void Cancel(string message)
     {
         var run = _operation;
-        End();
+        _operation = null;
         run?.Cancel();
+        if (_consent is { IsVisible: true }) _consent.Close();
+        End();
         ClearActive();
         ClearPicture();
         Status.Text = message;
@@ -439,9 +393,9 @@ public partial class AssistantPane : UserControl, IDisposable
         Targets.ItemsSource = null;
     }
 
-    internal void StopDictation()
+    internal void StopVoice()
     {
-        if (_finishDictation != null) Cancel("已停止听写，临时转写已丢弃。");
+        if (VoiceActive || _consent != null) Cancel("已停止语音，窗口权限已撤销。");
     }
 
     public void Dispose()

@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
@@ -15,28 +16,24 @@ internal static class AssistantChecks
         var handler = new LocalReplay();
         int logins = 0, recordings = 0;
         var account = new AzureConnection(_ => ValueTask.FromResult($"offline-{++logins}"));
-        var late = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        CancellationToken recordingToken = default;
-        async Task<string> Dictate(AzureConnection connection, IProgress<DictationUpdate> progress,
-            CancellationToken finish, CancellationToken cancellation)
+        var sources = Channel.CreateUnbounded<Source>();
+        Task<string> Listen(AzureConnection connection, IProgress<VoiceUpdate> progress, CancellationToken cancellation)
         {
-            Check(connection == account, "Dictation shares the active Entra credential");
-            recordingToken = cancellation;
-            progress.Report(new DictationUpdate("临时文字"));
-            if (++recordings == 1)
-            {
-                var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                using var registration = finish.Register(() => stopped.TrySetResult());
-                await stopped.Task.WaitAsync(cancellation);
-                return "最终文字";
-            }
-            string result = await late.Task;
-            progress.Report(new DictationUpdate(result));
-            return result;
+            Check(connection == account && !cancellation.IsCancellationRequested, "Each turn uses the active account");
+            recordings++;
+            var source = new Source(progress, cancellation);
+            progress.Report(new VoiceUpdate(VoicePhase.Listening));
+            sources.Writer.TryWrite(source);
+            return source.Final.Task; // Deliberately non-cooperative to exercise late completions.
         }
-        using var pane = new AssistantPane(new AzureResponses(handler), account, Dictate);
-        var host = new Window { Content = pane, Width = 660, Height = 740, Title = "Skydive chat fixture" };
-        host.Show();
+        ValueTask<Source> Next() => sources.Reader.ReadAsync(limit);
+        var pane = new AssistantPane(new AzureResponses(handler), account, Listen);
+        var hud = new HudWindow(pane);
+        var host = hud.Panel;
+        hud.Show();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(!hud.VoiceBar.IsVisible && !pane.VoiceActive, "HUD starts with microphone and grants off");
+        hud.OpenPanel();
         try
         {
             Check(logins == 0 && recordings == 0 && handler.Bodies.Count == 0, "Launch does not sign in or listen");
@@ -44,25 +41,6 @@ internal static class AssistantChecks
             await pane.SendAsync().WaitAsync(limit);
             Check(logins == 1 && recordings == 0 && pane.History.Items.Count == 1 &&
                   !handler.Bodies[0].Contains("input_image"), "First send needs no setup, microphone or screen");
-
-            pane.Question.Text = "原稿";
-            var dictation = pane.DictateAsync();
-            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(pane.Interim.Text == "临时文字" && pane.Question.Text == "原稿" && !pane.SendButton.IsEnabled,
-                "Listening keeps tentative speech out of the draft");
-            await pane.DictateAsync();
-            await dictation.WaitAsync(limit);
-            Check(pane.Question.Text == "原稿" + Environment.NewLine + "最终文字" && pane.Interim.Text.Length == 0 &&
-                  pane.SendButton.IsEnabled && handler.Bodies.Count == 1, "Finish appends once without auto-sending");
-            var abandoned = pane.DictateAsync();
-            pane.LeavePage();
-            pane.Question.Text = "new draft";
-            late.SetResult("迟到文字");
-            await abandoned.WaitAsync(limit);
-            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(recordingToken.IsCancellationRequested && pane.Interim.Text.Length == 0 &&
-                  pane.Question.Text == "new draft" && handler.Bodies.Count == 1,
-                "Leaving cancels capture and discards late partial and final transcripts");
 
             pane.Question.Text = "cancel-me";
             var old = pane.SendAsync();
@@ -99,7 +77,120 @@ internal static class AssistantChecks
                 Check(!handler.Bodies[4].Contains("input_image") && !handler.Bodies[4].Contains("\"point\"") &&
                       pane.Picture.Source == null && pane.History.Items.Count == 3,
                     "Follow-up contains neither the image nor its exchange");
+
+                var consent = new VoiceConsent([sample.Target, sample.Target with { Title = "Another fixture" }]);
+                Check(consent.Choices.SelectedItem == null && consent.Share.IsChecked == false &&
+                    consent.ControlList.IsChecked == false && !consent.Approve.IsEnabled,
+                    "Window, view and control grants have no defaults");
+                consent.Choices.SelectedIndex = 0;
+                consent.Share.IsChecked = consent.ControlList.IsChecked = true;
+                consent.Choices.SelectedIndex = 1;
+                Check(consent.Share.IsChecked == false && consent.ControlList.IsChecked == false &&
+                      !consent.Approve.IsEnabled, "Switching targets clears both permission choices");
+                consent.Close();
+                var sharing = pane.StartVoiceAsync(new VoiceGrant(sample.Target, true, false));
+                (await Next()).Final.SetResult("fresh");
+                var afterScreen = await Next();
+                Check(handler.Bodies.Count == 6 && handler.Bodies[5].Contains("input_image") &&
+                      !handler.Bodies[5].Contains("after-picture") && pane.History.Items.Count == 3 &&
+                      pane.VoiceState.Text.Contains("只看屏"), "Voice sees only a newly authorized synthetic frame");
+                Press(pane.StopButton);
+                afterScreen.Final.SetResult("stale-share");
+                await sharing.WaitAsync(limit);
+                Check(afterScreen.Token.IsCancellationRequested && handler.Bodies.Count == 6,
+                    "Stop revoked screen access before a late final");
+                pane.Targets.ItemsSource = new[] { sample.Target };
+                pane.Targets.SelectedIndex = 0;
+                await pane.CaptureAsync().WaitAsync(limit);
+                Check(pane.Picture.Source != null, "Synthetic pending attachment prepared");
+                pane.ConfirmPicture.IsChecked = true;
             }
+            int before = handler.Bodies.Count;
+            pane.Question.Text = "private-draft";
+            var session = pane.ToggleVoiceAsync();
+            var empty = await Next();
+            empty.Progress.Report(new VoiceUpdate(VoicePhase.Speaking, "partial-only"));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(pane.Interim.Text == "partial-only" && pane.Question.Text == "private-draft" &&
+                  !pane.SendButton.IsEnabled && pane.VoiceButton.IsEnabled && pane.Picture.Source == null &&
+                  pane.ConfirmPicture.IsChecked == false && handler.Bodies.Count == before,
+                "Partial hypotheses, a pending JPEG and its approval are never submitted");
+            empty.Final.SetResult("  ");
+            var first = await Next();
+            Check(handler.Bodies.Count == before, "Blank final resumes listening without a request");
+            first.Final.SetResult("voice-one");
+            var second = await Next();
+            first.Progress.Report(new VoiceUpdate(VoicePhase.Speaking, "stale-partial"));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(pane.Interim.Text == "" && handler.Bodies.Count == before + 1 &&
+                  pane.VoiceState.Text.Contains("监听中"), "Late partial cannot overwrite the next turn");
+            second.Final.SetResult("voice-two");
+            var third = await Next();
+            Check(handler.Bodies.Count == before + 2 && handler.Bodies[before].Contains("voice-one") &&
+                  handler.Bodies[before + 1].Contains("voice-two") && handler.Bodies[before + 1].Contains("voice-one") &&
+                  handler.Bodies.Skip(before).All(body => !body.Contains("private-draft") &&
+                      !body.Contains("partial-only") && !body.Contains("input_image") && !body.Contains("fresh")),
+                "Two automatic turns send one request each with only successful text history");
+            Press(pane.VoiceButton);
+            third.Final.SetResult("late");
+            await session.WaitAsync(limit);
+            Check(third.Token.IsCancellationRequested && pane.Question.Text == "private-draft" &&
+                  pane.SendButton.IsEnabled && !pane.VoiceActive && handler.Bodies.Count == before + 2,
+                "Second mic click cancels rather than committing and keeps the draft");
+
+            var abandoned = pane.ToggleVoiceAsync();
+            var previous = await Next();
+            host.Pages.SelectedIndex = 1;
+            host.Pages.SelectedIndex = 0;
+            previous.Final.SetResult("late-final");
+            await abandoned.WaitAsync(limit);
+            Check(previous.Token.IsCancellationRequested && handler.Bodies.Count == before + 2,
+                "Leaving the page cancels and drops a late final");
+
+            var failed = pane.ToggleVoiceAsync();
+            (await Next()).Final.SetException(new AssistantException("fixture-failure"));
+            await failed.WaitAsync(limit);
+            Check(!pane.VoiceActive && pane.Status.Text.Contains("fixture-failure") &&
+                  handler.Bodies.Count == before + 2, "Transcription failure closes without sending or restarting");
+
+            var answering = pane.ToggleVoiceAsync();
+            (await Next()).Final.SetResult("voice-cancel");
+            await handler.VoicePending.Task.WaitAsync(limit);
+            Press(pane.StopButton);
+            handler.FinishVoice.TrySetResult();
+            await answering.WaitAsync(limit);
+            Check(!pane.VoiceActive && !sources.Reader.TryPeek(out _) &&
+                  !pane.History.Items.Cast<TextExchange>().Any(t => t.Question == "voice-cancel"),
+                "Stop during Responses prevents history insertion and microphone restart");
+
+            Press(host.ReturnButton);
+            Press(hud.Mic);
+            var hudTurn = await Next();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(hud.VoiceBar.IsVisible && hud.VoiceBadge.Text.Contains("不看屏") &&
+                  hud.VoiceBadge.Text.Contains("监听中") && !hud.Editor.IsVisible,
+                "HUD directly listens without opening the editor or inheriting permissions");
+            hudTurn.Final.SetResult("向下滚动。");
+            var restarted = await Next();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(hud.Reply.Text.Contains("未执行") && !hud.Reply.Text.Contains("text response") &&
+                  VoiceAccess.Direction("不要向下滚动") == null && VoiceAccess.Direction("向上滚动。") == VoiceDirection.Up &&
+                  VoiceAccess.Direction("scroll down") == VoiceDirection.Down,
+                "No executor or no control grant: model text cannot report scroll success");
+            Press(hud.Mic);
+            restarted.Final.SetResult("late-hud");
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(restarted.Token.IsCancellationRequested && !hud.VoiceBar.IsVisible &&
+                  hud.Draft.Text == "private-draft" && handler.Bodies.Count == before + 4,
+                "HUD second click stops with no extra send");
+            Press(hud.Mic);
+            var minimized = await Next();
+            hud.WindowState = WindowState.Minimized;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            minimized.Final.SetResult("late-minimized");
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(minimized.Token.IsCancellationRequested && !pane.VoiceActive && handler.Bodies.Count == before + 4,
+                "Minimizing the HUD stops record and drops the late final");
             int sent = handler.Bodies.Count;
             Press(pane.ResetButton);
             Check(pane.History.Items.Count == 0 && pane.Picture.Source == null && pane.Question.Text == "" &&
@@ -108,8 +199,14 @@ internal static class AssistantChecks
         finally
         {
             handler.Continue.TrySetResult();
+            handler.FinishVoice.TrySetResult();
             host.Close();
         }
+    }
+
+    private sealed record Source(IProgress<VoiceUpdate> Progress, CancellationToken Token)
+    {
+        public TaskCompletionSource<string> Final { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private sealed class LocalReplay : HttpMessageHandler
@@ -117,6 +214,8 @@ internal static class AssistantChecks
         public List<string> Bodies { get; } = [];
         public TaskCompletionSource Pending { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Continue { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource VoicePending { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource FinishVoice { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
@@ -125,6 +224,11 @@ internal static class AssistantChecks
             if (request.Headers.Authorization?.ToString() != $"Bearer offline-{Bodies.Count}" ||
                 request.Headers.Contains("api-key"))
                 throw new InvalidOperationException("The credential must be consulted for each new request");
+            if (body.Contains("voice-cancel"))
+            {
+                VoicePending.SetResult();
+                await FinishVoice.Task;
+            }
             if (body.Contains("cancel-me"))
             {
                 Pending.SetResult();

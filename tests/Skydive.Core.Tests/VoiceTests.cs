@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.WebSockets;
@@ -17,10 +18,12 @@ internal static class VoiceTests
     private const string Completed = """
         {"type":"conversation.item.input_audio_transcription.completed","item_id":"one","transcript":"上午好！"}
         """;
-    private static readonly byte[] Samples = [1, 0, 2, 0, 3, 0, 4, 0];
+    private static readonly byte[] Samples = Tone(12);
+    private static readonly byte[] Silence = new byte[40 * 960];
 
     public static async Task RunAsync(Action<bool, string> check)
     {
+        await CheckEndpointAsync(check);
         bool opened = false;
         var handshake = new RefuseHandshake();
         using (var voice = new VoiceLive(handshake))
@@ -53,15 +56,18 @@ internal static class VoiceTests
                   input.GetProperty("format").GetProperty("rate").GetInt32() == 24_000 &&
                   input.GetProperty("format").GetProperty("type").GetString() == "audio/pcm",
                 "MAI deployment and PCM selected in session.update before opening the source");
-            check(messages.Select(m => m.GetProperty("type").GetString()).SequenceEqual(
-                    ["session.update", "input_audio_buffer.append", "input_audio_buffer.commit"]) &&
-                  messages[1].GetProperty("audio").GetBytesFromBase64().SequenceEqual(Samples),
-                "raw PCM frame followed by a single commit");
+            check(messages[0].GetProperty("type").GetString() == "session.update" &&
+                  messages[^1].GetProperty("type").GetString() == "input_audio_buffer.commit" &&
+                  messages.Skip(1).SkipLast(1).All(m => m.GetProperty("type").GetString() == "input_audio_buffer.append") &&
+                  messages.Skip(1).SkipLast(1).SelectMany(m => m.GetProperty("audio").GetBytesFromBase64())
+                      .SequenceEqual(Samples.Concat(Silence)),
+                "one automatic commit at the endpoint, exactly the accepted PCM, duplicate finals ignored");
             check(preview.Text.SequenceEqual(["上", "上午", "上班", "上午好"]) && final == "上午好！",
                 "fragmented UTF-8, replacement hypotheses, cumulative deltas, canonical final");
         }
 
         foreach (string update in new[] { Failed, """{"type":"session.updated"}""", Updated.Replace("24000", "16000"),
+                     Updated.Replace("\"input\":{", "\"input\":{\"turn_detection\":{\"type\":\"server_vad\"},"),
                      Updated.Replace("mai-transcribe-2-streaming", "wrong-model") })
         {
             opened = false;
@@ -69,8 +75,27 @@ internal static class VoiceTests
             await RejectAsync(socket, Audio(() => opened = true), check);
             check(!opened && socket.Sent.Count == 1, "failed negotiation sends no microphone data");
         }
-        using (var socket = new Replay { Final = Completed.Replace("one", "other") })
+        foreach (string final in new[] { Completed.Replace("one", "other"), Completed.Replace("\"item_id\":\"one\",", ""),
+                     Completed.Replace("\"transcript\":", "\"status\":\"failed\",\"transcript\":"),
+                     Completed.Replace("\"transcript\":", "\"error\":{},\"transcript\":"),
+                     Completed.Replace("completed", "cancelled"), Completed.Replace("completed", "failed") })
+        {
+            using var socket = new Replay { Final = final };
             await RejectAsync(socket, Audio(() => { }), check);
+        }
+        using (var socket = new Replay { Final = Completed.Replace("上午好！", "  ") })
+        using (var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+        {
+            string empty = await VoiceLive.RunSessionAsync(socket, Audio(() => { }), new Preview(), stop);
+            check(empty.Length == 0, "empty final does not promote a provisional hypothesis");
+        }
+        using (var socket = new Replay())
+        {
+            var noise = new byte[960 * 50];
+            new Random(77).NextBytes(noise);
+            await RejectAsync(socket, Chunks([Silence, noise, Tone(11), Silence]), check);
+            check(socket.Sent.Count == 1, "silence, broadband noise and a 220 ms false start never upload or commit");
+        }
         using (var socket = new Replay { FailDuringAudio = true })
         {
             bool disposed = false;
@@ -88,7 +113,7 @@ internal static class VoiceTests
             try
             {
                 await pending.WaitAsync(TimeSpan.FromSeconds(3));
-                check(false, "cancelled dictation returned a final transcript");
+                check(false, "cancelled capture returned a final transcript");
             }
             catch (OperationCanceledException)
             {
@@ -107,6 +132,55 @@ internal static class VoiceTests
             try { await pending; check(false, "cancelled negotiation completed"); }
             catch (OperationCanceledException) { check(!opened, "cancel while connecting never opens microphone"); }
         }
+    }
+
+    private static byte[] Tone(int frames)
+    {
+        var bytes = new byte[frames * 960];
+        for (int i = 0; i < bytes.Length / 2; i++)
+            BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(2 * i), (short)(4000 * Math.Sin(i * Math.PI / 60)));
+        return bytes;
+    }
+
+    private static async IAsyncEnumerable<byte[]> Chunks(IEnumerable<byte[]> blocks)
+    {
+        await Task.Yield();
+        foreach (var block in blocks) yield return block;
+    }
+
+    private static async Task CheckEndpointAsync(Action<bool, string> check)
+    {
+        var audio = Silence.Concat(Tone(15)).Concat(new byte[39 * 960]).Concat(Tone(12))
+            .Concat(Silence).Concat(Tone(20)).ToArray();
+        var result = new List<byte>();
+        var preview = new Preview();
+        await foreach (byte[] block in VoiceActivity.OneTurnAsync(Chunks(audio.Chunk(638)), preview))
+            result.AddRange(block);
+        check(result.SequenceEqual(audio.Skip(27 * 960).Take((13 + 15 + 39 + 12 + 40) * 960)),
+            "bounded pre-roll, 780 ms pause stays in-turn, 800 ms ends once, no following speech");
+        check(preview.Phases.SequenceEqual([VoicePhase.Listening, VoicePhase.Speaking]),
+            "one listening and one voice onset despite non-frame-aligned blocks");
+
+        int total = 0;
+        var continuous = Chunks(Enumerable.Repeat(Tone(50), 62));
+        await foreach (byte[] block in VoiceActivity.OneTurnAsync(continuous, new Preview()))
+            total += block.Length;
+        check(total == 60 * 24_000 * 2, "continuous speech is capped at exactly 60 seconds including pre-roll");
+
+        using var stop = new CancellationTokenSource();
+        using var socket = new Replay();
+        var listening = new Preview();
+        var idle = VoiceLive.RunSessionAsync(socket, IdleAudio(stop.Token), listening, stop);
+        await listening.Opened.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        stop.Cancel();
+        try { await idle.WaitAsync(TimeSpan.FromSeconds(3)); check(false, "stopped silence produced a turn"); }
+        catch (OperationCanceledException) { check(socket.Sent.Count == 1, "stop in pre-roll sends no audio"); }
+    }
+
+    private static async IAsyncEnumerable<byte[]> IdleAudio([EnumeratorCancellation] CancellationToken token)
+    {
+        yield return Silence;
+        await Task.Delay(Timeout.Infinite, token);
     }
 
     private static async Task RejectAsync(Replay socket, IAsyncEnumerable<byte[]> input, Action<bool, string> check)
@@ -128,6 +202,7 @@ internal static class VoiceTests
         start();
         await Task.Yield();
         yield return Samples;
+        yield return Silence;
     }
 
     private static async IAsyncEnumerable<byte[]> WaitForStop(Action stopped,
@@ -141,12 +216,16 @@ internal static class VoiceTests
         finally { stopped(); }
     }
 
-    private sealed class Preview : IProgress<DictationUpdate>
+    private sealed class Preview : IProgress<VoiceUpdate>
     {
         public ConcurrentQueue<string> Text { get; } = new();
+        public ConcurrentQueue<VoicePhase> Phases { get; } = new();
+        public TaskCompletionSource Opened { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource FirstText { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public void Report(DictationUpdate update)
+        public void Report(VoiceUpdate update)
         {
+            Phases.Enqueue(update.Phase);
+            if (update.Phase == VoicePhase.Listening) Opened.TrySetResult();
             if (update.Text.Length == 0) return;
             Text.Enqueue(update.Text);
             FirstText.TrySetResult();
@@ -194,7 +273,7 @@ internal static class VoiceTests
                 case "input_audio_buffer.append" when FailDuringAudio:
                     _incoming.Writer.TryWrite(Failed);
                     break;
-                case "input_audio_buffer.append":
+                case "input_audio_buffer.append" when Sent.Count == 2:
                     _incoming.Writer.TryWrite("""{"type":"conversation.item.input_audio_transcription.delta","item_id":"one","delta":"上"}""");
                     _incoming.Writer.TryWrite("""{"type":"conversation.item.input_audio_transcription.intermediate","intermediate":"午"}""");
                     _incoming.Writer.TryWrite("""{"type":"conversation.item.input_audio_transcription.intermediate","intermediate":"班"}""");
@@ -203,6 +282,7 @@ internal static class VoiceTests
                 case "input_audio_buffer.commit":
                     _incoming.Writer.TryWrite(Committed);
                     _incoming.Writer.TryWrite(Final);
+                    _incoming.Writer.TryWrite(Completed);
                     break;
             }
             return Task.CompletedTask;

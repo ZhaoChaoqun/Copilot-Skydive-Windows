@@ -1,7 +1,6 @@
 <Window x:Class="Skydive.Windows.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:local="clr-namespace:Skydive.Windows"
         Title="Skydive · Windows 助手" Language="zh-CN" Width="680" Height="780"
         MinWidth="510" MinHeight="460" WindowStartupLocation="CenterScreen"
         FontFamily="Microsoft YaHei UI" FontSize="14" Background="#F2F5FA" Foreground="#172D44">
@@ -50,9 +49,7 @@
     </Window.Resources>
     <Grid>
     <TabControl x:Name="Pages" SelectionChanged="PageChanged" BorderThickness="0" Background="#F2F5FA" Padding="0">
-        <TabItem Header="助手对话" Padding="20,9">
-            <local:AssistantPane x:Name="Assistant" />
-        </TabItem>
+        <TabItem x:Name="AssistantTab" Header="助手对话" Padding="20,9" />
         <TabItem Header="本地定位" Padding="20,9">
             <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <StackPanel Margin="22,16,22,20">

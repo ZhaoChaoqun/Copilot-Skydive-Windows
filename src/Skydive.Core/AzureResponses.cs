@@ -9,6 +9,9 @@ namespace Skydive.Core;
 public sealed record TextExchange(string Question, string Answer);
 public sealed record WindowImage(byte[] Jpeg, int Width, int Height);
 
+public sealed record VoiceFrameSource(Func<CancellationToken, Task<WindowImage>> CaptureAsync,
+    Action<CancellationToken> RequireCurrent);
+
 public sealed class AzureResponses : IDisposable
 {
     private readonly HttpClient _client;
@@ -20,18 +23,35 @@ public sealed class AzureResponses : IDisposable
 
     public void Dispose() => _client.Dispose();
 
-    public async Task<AssistantReply> AskAsync(
+    public Task<AssistantReply> AskAsync(
         AzureConnection connection, string question, IReadOnlyList<TextExchange> history,
-        WindowImage? image, IProgress<string> progress, CancellationToken cancellation)
+        WindowImage? image, IProgress<string> progress, CancellationToken cancellation) =>
+        AskCoreAsync(connection, question, history, image, null, progress, cancellation, allowTextRetry: true);
+
+    public Task<AssistantReply> AskVoiceAsync(
+        AzureConnection connection, string transcript, IReadOnlyList<TextExchange> history,
+        VoiceFrameSource? screen, IProgress<string> progress, CancellationToken cancellation) =>
+        AskCoreAsync(connection, transcript, history, null, screen, progress, cancellation, allowTextRetry: false);
+
+    private async Task<AssistantReply> AskCoreAsync(
+        AzureConnection connection, string question, IReadOnlyList<TextExchange> history,
+        WindowImage? image, VoiceFrameSource? screen, IProgress<string> progress, CancellationToken cancellation,
+        bool allowTextRetry)
     {
         cancellation.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(question) || question.Length > 4000)
             throw new AssistantException("请填写 1 到 4000 个字符的问题。");
-        if (image is not null && (image.Width is < 1 or > 1280 || image.Height is < 1 or > 1280 ||
-                                  image.Jpeg.Length is 0 or > 4_194_304))
-            throw new AssistantException("图片为空或超出本次分享的大小限制。");
-
+        if (image != null) ValidateImage(image);
         var authorization = await connection.AuthorizeAsync(cancellation).ConfigureAwait(false);
+        if (screen != null)
+        {
+            screen.RequireCurrent(cancellation);
+            image = await screen.CaptureAsync(cancellation).ConfigureAwait(false)
+                ?? throw new AssistantException("未取得获准窗口的新画面，已停止语音。");
+            cancellation.ThrowIfCancellationRequested();
+            ValidateImage(image);
+        }
+
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(TimeSpan.FromSeconds(75));
         var token = deadline.Token;
@@ -46,6 +66,8 @@ public sealed class AzureResponses : IDisposable
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
             try
             {
+                screen?.RequireCurrent(token);
+                token.ThrowIfCancellationRequested();
                 using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                     .ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode) throw ServiceError(response.StatusCode);
@@ -68,7 +90,7 @@ public sealed class AzureResponses : IDisposable
                 }
                 throw new AssistantException("连接在收到完整回答前断开，本轮未加入历史。");
             }
-            catch (HttpRequestException ex) when (attempt == 0 && image is null && !receivedEvent &&
+            catch (HttpRequestException ex) when (allowTextRetry && attempt == 0 && image is null && !receivedEvent &&
                 !token.IsCancellationRequested &&
                 ex.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.ResponseEnded)
             {
@@ -88,6 +110,12 @@ public sealed class AzureResponses : IDisposable
                 throw new AssistantException("无法完成 Azure 请求。请检查网络后重试。");
             }
         }
+    }
+
+    private static void ValidateImage(WindowImage image)
+    {
+        if (image.Width is < 1 or > 1280 || image.Height is < 1 or > 1280 || image.Jpeg.Length is 0 or > 4_194_304)
+            throw new AssistantException("图片为空或超出本次分享的大小限制。");
     }
 
     private static byte[] CreateBody(string question, IReadOnlyList<TextExchange> history, WindowImage? image)

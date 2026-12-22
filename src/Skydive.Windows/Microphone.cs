@@ -9,13 +9,27 @@ namespace Skydive.Windows;
 
 internal static class Microphone
 {
-    public static async Task<string> DictateAsync(AzureConnection connection, IProgress<DictationUpdate> progress,
-        CancellationToken finish, CancellationToken cancellation)
+    private static readonly SemaphoreSlim Device = new(1, 1);
+
+    public static async Task<string> ListenAsync(AzureConnection connection, IProgress<VoiceUpdate> progress,
+        CancellationToken cancellation)
     {
-        await Task.Run(RequireInputDevice, cancellation);
-        cancellation.ThrowIfCancellationRequested();
-        using var voice = new VoiceLive();
-        return await voice.TranscribeAsync(connection, CaptureAsync(finish), progress, cancellation);
+        await Device.WaitAsync(cancellation).ConfigureAwait(false);
+        try
+        {
+            await Task.Run(RequireInputDevice, cancellation).ConfigureAwait(false);
+            cancellation.ThrowIfCancellationRequested();
+            using var voice = new VoiceLive();
+            return await voice.TranscribeAsync(connection, CaptureAsync(), progress, cancellation).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            throw new AssistantException("麦克风长时间未返回音频，已停止语音。");
+        }
+        finally
+        {
+            Device.Release();
+        }
     }
 
     internal static void RequireInputDevice()
@@ -42,44 +56,60 @@ internal static class Microphone
         _ => "麦克风初始化或录音失败，请检查输入设备和音频驱动。"
     }) + $" (0x{code:X8})");
 
-    private static async IAsyncEnumerable<byte[]> CaptureAsync(CancellationToken finish,
+    private static async IAsyncEnumerable<byte[]> CaptureAsync(
         [EnumeratorCancellation] CancellationToken cancellation = default)
     {
         cancellation.ThrowIfCancellationRequested();
         using var microphone = OpenMicrophone();
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(finish, cancellation);
         var audio = Channel.CreateBounded<byte[]>(24);
+        AssistantException? failure = null;
+        int closing = 0;
+        void Fail(AssistantException error)
+        {
+            Interlocked.CompareExchange(ref failure, error, null);
+            audio.Writer.TryComplete(error);
+        }
         microphone.DataAvailable += (_, data) =>
         {
-            if (stop.IsCancellationRequested || data.BytesRecorded == 0) return;
+            if (cancellation.IsCancellationRequested || Volatile.Read(ref closing) != 0 || data.BytesRecorded == 0) return;
             if (!audio.Writer.TryWrite(data.Buffer[..data.BytesRecorded]))
             {
-                audio.Writer.TryComplete(new AssistantException("语音上传跟不上录音速度，已停止听写。"));
+                Fail(new AssistantException("语音上传跟不上录音速度，已停止语音。"));
                 microphone.StopRecording();
             }
         };
         microphone.RecordingStopped += (_, args) =>
         {
-            if (args.Exception != null)
-                audio.Writer.TryComplete(DeviceError(args.Exception.HResult));
-            else if (!stop.IsCancellationRequested)
-                audio.Writer.TryComplete(new AssistantException("麦克风连接中断，已停止听写。"));
-            else
-                audio.Writer.TryComplete();
+            if (cancellation.IsCancellationRequested || Volatile.Read(ref closing) != 0) return;
+            Fail(args.Exception == null ? new AssistantException("麦克风连接中断，已停止语音。") :
+                DeviceError(args.Exception.HResult));
         };
-        using var registration = stop.Token.Register(microphone.StopRecording);
-        stop.Token.ThrowIfCancellationRequested();
+        cancellation.ThrowIfCancellationRequested();
         try { microphone.StartRecording(); }
         catch (Exception error) when (error is COMException or UnauthorizedAccessException)
         {
             throw DeviceError(error.HResult);
         }
-        stop.CancelAfter(TimeSpan.FromMinutes(1));
-        cancellation.ThrowIfCancellationRequested();
-        await foreach (var block in audio.Reader.ReadAllAsync(cancellation).ConfigureAwait(false))
+        using var registration = cancellation.Register(microphone.StopRecording);
+        try
         {
-            cancellation.ThrowIfCancellationRequested();
-            yield return block;
+            while (await audio.Reader.WaitToReadAsync(cancellation).AsTask()
+                       .WaitAsync(TimeSpan.FromSeconds(5), cancellation).ConfigureAwait(false))
+            {
+                while (audio.Reader.TryRead(out var block))
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    if (Volatile.Read(ref failure) is { } error) throw error;
+                    yield return block;
+                }
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref closing, 1);
+            microphone.StopRecording();
+            audio.Writer.TryComplete();
+            if (!cancellation.IsCancellationRequested && Volatile.Read(ref failure) is { } error) throw error;
         }
     }
 
