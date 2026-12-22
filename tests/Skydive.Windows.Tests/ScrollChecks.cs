@@ -53,7 +53,8 @@ internal static class ScrollChecks
         int before = list.Writes;
         foreach (var changed in new[]
         {
-            Initial with { FocusId = "other" }, Initial with { ListId = "other" }, Initial with { Percent = 52 },
+            Initial with { FocusId = "other" }, Initial with { FocusId = Initial.ListId },
+            Initial with { ListId = "other" }, Initial with { Percent = 52 },
             Initial with { Frame = Frame with { Dpi = 144 } },
             Initial with { Frame = Frame with { Target = Target with { Started = 2 } } },
             Initial with { Bounds = new PixelRect(20, 20, 200, 320) }
@@ -73,6 +74,16 @@ internal static class ScrollChecks
         Check((await Run(await Bind(), (ScrollDirection)999)).Status == ScrollStatus.Rejected && list.Writes == before,
             "Unknown intent is never treated as a default scroll");
 
+        list.AfterDispatch = () => list.State = list.State with { FocusId = Initial.ListId };
+        Check((await Run(await Bind())).Status == ScrollStatus.Verified && list.Writes == before + 1,
+            "UIA may return focus to the owning list after scrolling");
+        list.State = Initial;
+        list.AfterDispatch = () => list.State = list.State with { FocusId = "item-2" };
+        Check((await Run(await Bind())).Status == ScrollStatus.Unverified && list.Writes == before + 2,
+            "Moving focus to a different list item cannot verify the scroll");
+        list.State = Initial;
+        list.AfterDispatch = null;
+        before = list.Writes;
         list.Amount = 0;
         Check((await Run(await Bind())).Status == ScrollStatus.Unchanged && list.Writes == before + 1,
             "Unchanged position does not trigger another write");
