@@ -228,9 +228,10 @@ public sealed class DesktopCanvasWindow : Window
         return removed;
     });
 
-    public string DrawShape(DrawShapeAction action) => RunOnUi(() =>
+    public string DrawShape(DrawShapeAction action, bool pushUndo = true) => RunOnUi(() =>
     {
-        PushShapeUndoSnapshotOnUi();
+        if (pushUndo)
+            PushShapeUndoSnapshotOnUi();
 
         string id = string.IsNullOrWhiteSpace(action.Id) ? $"shape-{_nextShapeSeq++}" : action.Id.Trim();
         string kind = string.IsNullOrWhiteSpace(action.Kind) ? "line" : action.Kind.Trim().ToLowerInvariant();

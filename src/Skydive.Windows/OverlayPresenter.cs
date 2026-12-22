@@ -17,6 +17,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     private volatile AgentCursorWindow? _cursor;
     private bool _disposed;
 
+    /// <summary>When true, pen/polyline/line/arrow/circle strokes draw progressively at 60fps with cursor nib tracking.</summary>
+    public bool AnimateStrokes { get; set; } = true;
+
+    /// <summary>Physical pixels per second for progressive stroke playback (mirrors macOS InkPlayback default).</summary>
+    public double StrokeSpeedPxPerSec { get; set; } = 1200.0;
+
     public event Action<StyleAnswerAction>? AnswerStyleChanged;
 
     public OverlayPresenter(Dispatcher? dispatcher = null)
@@ -37,7 +43,180 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
         ScreenshotMap? map = ResolveScreenshotMap(activeFrame);
 
+        if (AnimateStrokes && command.Action is DrawShapeAction shape)
+            return await ApplyAnimatedShapeAsync(shape, map, ct).ConfigureAwait(false);
+
         return await InvokeOnUiAsync(() => ApplyOverlayOnUi(command, map), ct).ConfigureAwait(false);
+    }
+
+    private async Task<ToolExecutionResult> ApplyAnimatedShapeAsync(
+        DrawShapeAction shape,
+        ScreenshotMap? map,
+        CancellationToken ct)
+    {
+        var mappedPoints = new List<(double X, double Y)>(shape.Points.Count);
+        foreach (var pt in shape.Points)
+            mappedPoints.Add(MapPoint(pt.X, pt.Y, map));
+
+        double? mappedRadius = shape.Radius.HasValue ? MapScalarLength(shape.Radius.Value, map) : null;
+        var translated = shape with { Points = mappedPoints, Radius = mappedRadius };
+        string kind = (shape.Kind ?? string.Empty).Trim().ToLowerInvariant();
+
+        bool isFreehandPath = (kind.StartsWith("pen", StringComparison.Ordinal) ||
+                               kind is "polyline" or "line" or "arrow") &&
+                              mappedPoints.Count >= 2;
+        bool isCircle = kind == "circle" && mappedPoints.Count >= 1 && mappedRadius is > 4;
+
+        if (!isFreehandPath && !isCircle)
+        {
+            return await InvokeOnUiAsync(() =>
+            {
+                string id = EnsureCanvasOnUi().DrawShape(translated);
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true, tool = "draw_shape", id, kind = shape.Kind, group = shape.Group, points = mappedPoints.Count
+                }));
+            }, ct).ConfigureAwait(false);
+        }
+
+        // Build smooth progressive frames along path length (or circle circumference) at ~60fps
+        const double frameMs = 16.0;
+        double speed = Math.Clamp(StrokeSpeedPxPerSec, 200.0, 20_000.0);
+
+        if (isCircle)
+        {
+            var center = mappedPoints[0];
+            double radius = mappedRadius!.Value;
+            double circumference = 2.0 * Math.PI * radius;
+            double totalMs = Math.Clamp(circumference / speed * 1000.0, 140.0, 650.0);
+            int steps = Math.Clamp((int)Math.Round(totalMs / frameMs), 6, 36);
+            string shapeId = string.IsNullOrWhiteSpace(translated.Id) ? $"shape-anim-{Guid.NewGuid():N}"[..18] : translated.Id.Trim();
+
+            for (int step = 1; step <= steps; step++)
+            {
+                ct.ThrowIfCancellationRequested();
+                double progress = step / (double)steps;
+                double sweepDeg = 360.0 * progress;
+                double rad = (sweepDeg - 90.0) * Math.PI / 180.0;
+                var nib = new DesktopPixel(
+                    (int)Math.Round(center.X + radius * Math.Cos(rad)),
+                    (int)Math.Round(center.Y + radius * Math.Sin(rad)));
+
+                var frameAction = step == steps
+                    ? translated with { Id = shapeId }
+                    : translated with { Id = shapeId, Kind = "arc", StartAngle = -90.0, EndAngle = -90.0 + sweepDeg };
+
+                bool pushUndo = step == 1;
+                await InvokeOnUiAsync(() =>
+                {
+                    if (_disposed) return;
+                    EnsureCanvasOnUi().DrawShape(frameAction, pushUndo);
+                    EnsureCursorOnUi().MoveToPixel(nib, clickPulse: false);
+                }, ct).ConfigureAwait(false);
+
+                if (step < steps)
+                    await Task.Delay((int)frameMs, ct).ConfigureAwait(false);
+            }
+
+            return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+            {
+                ok = true, tool = "draw_shape", id = shapeId, kind = shape.Kind, group = shape.Group, points = mappedPoints.Count
+            }));
+        }
+
+        // Progressive path drawing for pen / pen2..7 / polyline / line / arrow
+        var segLengths = new double[mappedPoints.Count - 1];
+        double totalLength = 0;
+        for (int i = 0; i < segLengths.Length; i++)
+        {
+            double len = double.Hypot(
+                mappedPoints[i + 1].X - mappedPoints[i].X,
+                mappedPoints[i + 1].Y - mappedPoints[i].Y);
+            segLengths[i] = len;
+            totalLength += len;
+        }
+
+        if (totalLength < 2.0)
+        {
+            return await InvokeOnUiAsync(() =>
+            {
+                string id = EnsureCanvasOnUi().DrawShape(translated);
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true, tool = "draw_shape", id, kind = shape.Kind, group = shape.Group, points = mappedPoints.Count
+                }));
+            }, ct).ConfigureAwait(false);
+        }
+
+        double durationMs = Math.Clamp(totalLength / speed * 1000.0, 120.0, 800.0);
+        int totalSteps = Math.Clamp((int)Math.Round(durationMs / frameMs), 6, 45);
+        string assignedId = string.IsNullOrWhiteSpace(translated.Id) ? $"shape-anim-{Guid.NewGuid():N}"[..18] : translated.Id.Trim();
+
+        for (int step = 1; step <= totalSteps; step++)
+        {
+            ct.ThrowIfCancellationRequested();
+            double targetDist = totalLength * (step / (double)totalSteps);
+            var partial = SamplePathPrefix(mappedPoints, segLengths, targetDist, out var tip);
+            var partialAction = translated with { Id = assignedId, Points = partial };
+            var tipPixel = new DesktopPixel((int)Math.Round(tip.X), (int)Math.Round(tip.Y));
+            bool pushUndo = step == 1;
+
+            await InvokeOnUiAsync(() =>
+            {
+                if (_disposed) return;
+                EnsureCanvasOnUi().DrawShape(partialAction, pushUndo);
+                EnsureCursorOnUi().MoveToPixel(tipPixel, clickPulse: false);
+            }, ct).ConfigureAwait(false);
+
+            if (step < totalSteps)
+                await Task.Delay((int)frameMs, ct).ConfigureAwait(false);
+        }
+
+        return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+        {
+            ok = true,
+            tool = "draw_shape",
+            id = assignedId,
+            kind = shape.Kind,
+            group = shape.Group,
+            points = mappedPoints.Count
+        }));
+    }
+
+    private static List<(double X, double Y)> SamplePathPrefix(
+        List<(double X, double Y)> points,
+        double[] segLengths,
+        double targetDist,
+        out (double X, double Y) tip)
+    {
+        var result = new List<(double X, double Y)>(points.Count) { points[0] };
+        double accum = 0;
+        for (int i = 0; i < segLengths.Length; i++)
+        {
+            double len = segLengths[i];
+            if (accum + len <= targetDist || len <= 1e-6)
+            {
+                result.Add(points[i + 1]);
+                accum += len;
+                if (i == segLengths.Length - 1)
+                {
+                    tip = points[^1];
+                    return result;
+                }
+            }
+            else
+            {
+                double t = Math.Clamp((targetDist - accum) / len, 0.0, 1.0);
+                var interp = (
+                    X: points[i].X + (points[i + 1].X - points[i].X) * t,
+                    Y: points[i].Y + (points[i + 1].Y - points[i].Y) * t);
+                result.Add(interp);
+                tip = interp;
+                return result;
+            }
+        }
+        tip = points[^1];
+        return result;
     }
 
     public async Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct)

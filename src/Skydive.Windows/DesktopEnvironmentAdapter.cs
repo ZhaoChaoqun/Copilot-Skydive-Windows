@@ -79,7 +79,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         try
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(400));
+            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(120));
             return await Task.Run(() => ReadFocusedUiSummary(timeoutCts.Token), timeoutCts.Token)
                 .WaitAsync(timeoutCts.Token)
                 .ConfigureAwait(false);

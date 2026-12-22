@@ -429,6 +429,12 @@ public sealed class AgentSession : IDisposable
                 bool liveSayEmittedInStep = false;
                 string lastEmittedSay = string.Empty;
 
+                // Live SSE streaming FIFO dispatch for pure overlay/drawing commands (e.g. pen/circle/label),
+                // so drawing begins stroke-by-stroke the instant the first line arrives without waiting for response.completed.
+                bool liveOverlayStreamingActive = true;
+                Task liveOverlayChain = Task.CompletedTask;
+                var streamedOverlayResults = new Dictionary<int, Task<ToolExecutionResult>>();
+
                 var modelSw = Stopwatch.StartNew();
                 long stepTtfbMs = -1;
 
@@ -437,6 +443,41 @@ public sealed class AgentSession : IDisposable
                     foreach (WireCommand cmd in newlyParsed)
                     {
                         parsedCommands.Add(cmd);
+
+                        if (liveOverlayStreamingActive && _wire.IsOverlayTool(cmd.ToolName))
+                        {
+                            WireCommand overlayCmd = cmd;
+                            CapturedFrame? overlayFrame = activeFrame;
+                            var tcs = new TaskCompletionSource<ToolExecutionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                            streamedOverlayResults[overlayCmd.LineIndex] = tcs.Task;
+                            Task previous = liveOverlayChain;
+                            liveOverlayChain = Task.Run(async () =>
+                            {
+                                try
+                                {
+                                    await previous.ConfigureAwait(false);
+                                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                    {
+                                        tcs.TrySetCanceled(turnCt);
+                                        return;
+                                    }
+                                    var overlayRes = await ExecuteOverlaySafeAsync(overlayCmd, overlayFrame, turnCt).ConfigureAwait(false);
+                                    tcs.TrySetResult(overlayRes);
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    tcs.TrySetCanceled(turnCt);
+                                }
+                                catch (Exception ex)
+                                {
+                                    tcs.TrySetResult(ToolExecutionResult.Failure("overlay.error", ex.Message));
+                                }
+                            });
+                        }
+                        else if (cmd.Action is not (SayAction or DoneAction))
+                        {
+                            liveOverlayStreamingActive = false;
+                        }
 
                         if (cmd.Action is SayAction say)
                         {
@@ -634,7 +675,9 @@ public sealed class AgentSession : IDisposable
                     else if (_wire.IsOverlayTool(cmd.ToolName))
                     {
                         totalToolCalls++;
-                        result = await ExecuteOverlaySafeAsync(cmd, activeFrame, turnCt).ConfigureAwait(false);
+                        result = streamedOverlayResults.TryGetValue(cmd.LineIndex, out var preStarted)
+                            ? await preStarted.ConfigureAwait(false)
+                            : await ExecuteOverlaySafeAsync(cmd, activeFrame, turnCt).ConfigureAwait(false);
                     }
                     else if (cmd.Action is ReadMemoryAction readMem)
                     {

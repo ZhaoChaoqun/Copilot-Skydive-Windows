@@ -283,7 +283,8 @@ public sealed class DesktopAgentHost : IDisposable
                 EnableChaining: true,
                 ImageHighWatermark: 40,
                 ImageTargetAfterPrune: 15,
-                ImageEmergencyTarget: 12));
+                ImageEmergencyTarget: 12,
+                DefaultReasoningEffort: "none"));
             _desktop ??= new DesktopEnvironmentAdapter();
             _desktop.CursorSpeed = _cursorSpeed;
             _overlay ??= new OverlayPresenter(_dispatcher);
