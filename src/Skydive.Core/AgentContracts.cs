@@ -121,7 +121,8 @@ public sealed record DrawShapeAction(
     double StrokeWidth = 3.0,
     string? Id = null,
     string? Group = null,
-    string? CanvasId = null) : WireAction;
+    string? CanvasId = null,
+    double? Speed = null) : WireAction;
 public sealed record EraserAction(
     IReadOnlyList<(double X, double Y)> Points,
     double Width = 18.0,

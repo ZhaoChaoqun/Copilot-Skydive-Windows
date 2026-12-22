@@ -24,7 +24,7 @@ internal static class DesktopAgentChecks
             ActiveApp: "TestApp",
             ActiveWindowTitle: "Test Window");
 
-        using (var overlay = new OverlayPresenter { AnimateStrokes = true, StrokeSpeedPxPerSec = 15_000 })
+        using (var overlay = new OverlayPresenter { AnimateStrokes = true, DefaultStrokeSpeedPtPerSec = 10_000 })
         {
             StyleAnswerAction? receivedStyle = null;
             overlay.AnswerStyleChanged += s => receivedStyle = s;

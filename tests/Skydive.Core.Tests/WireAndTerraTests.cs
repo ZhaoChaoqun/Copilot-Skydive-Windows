@@ -242,9 +242,11 @@ public static class WireAndTerraTests
               penMacStyle.Points.Count == 4 && penMacStyle.Points[0] == penMacStyle.Points[^1] &&
               penLineAttr is { Kind: "pen", Color: "forestgreen", StrokeWidth: 5, Id: "stem", CanvasId: "c1" } &&
               penLineAttr.Points.Count == 2 &&
-              penLiveBug is { Kind: "pen", Color: "forestgreen", StrokeWidth: 8 } && penLiveBug.Points.Count == 2 &&
-              penInk is { Kind: "pen", Color: "pink", StrokeWidth: 4 } && penInk.Points.Count == 3,
-            "wire pen/pen3 kv, bare color/width, live 'pen ... polyline' tolerance, ink prefix, and macOS attribute aliases");
+              penLiveBug is { Kind: "pen", Color: "forestgreen", StrokeWidth: 8, Speed: null } && penLiveBug.Points.Count == 2 &&
+              penInk is { Kind: "pen", Color: "pink", StrokeWidth: 4, Speed: 500 } && penInk.Points.Count == 3,
+            "wire pen/pen3 kv, bare color/width, live 'pen ... polyline' tolerance, ink @SPEED prefix, and macOS attribute aliases");
+        Reject("pen red @0 10,20 30,40", check, "pen rejects @0 speed");
+        Reject("pen red @10001 10,20 30,40", check, "pen rejects @10001 speed");
 
         // Compact prefixes, sleep, inspect, annotations.clear, resilient stream parser & Tier-2 Turn Header (macOS 3430ada/58397de)
         var compactMove = (MoveAction)SkydiveWireProtocol.ParseLine("move640,420 500").Action;
