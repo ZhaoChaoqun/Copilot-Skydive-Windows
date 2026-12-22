@@ -690,6 +690,16 @@ public static class WireAndTerraTests
                 "TerraResponsesClient supports multiple output_text parts without rejecting delta after prior done");
         }
 
+        // 1c. PreWarmConnectionAsync is deduplicated and never throws on HTTP 405/network error
+        var preWarmHandler = new FakeHandler((_, _) => new HttpResponseMessage(HttpStatusCode.MethodNotAllowed));
+        using (var client = new TerraResponsesClient(FakeConnection, preWarmHandler))
+        {
+            bool w1 = await client.PreWarmConnectionAsync();
+            bool w2 = await client.PreWarmConnectionAsync();
+            check(w1 && w2 && preWarmHandler.Count == 1,
+                "TerraResponsesClient.PreWarmConnectionAsync warms once and deduplicates subsequent calls");
+        }
+
         // 2. Stale previous_response_id HTTP 400 -> automatic 1-shot fallback to full window replay
         var staleHandler = new FakeHandler((attempt, _) => attempt switch
         {

@@ -96,6 +96,40 @@ public sealed class DesktopAgentHost : IDisposable
 
     public void RememberExternalForeground() => _desktop?.AppTracker.RememberCurrentForeground();
 
+    /// <summary>
+    /// Deduplicated best-effort warm-up triggered on explicit user intent (voice start or hotkey compose):
+    /// warms Entra ID token, Azure Responses HTTPS/HTTP2 socket pool, and optionally the local D3D11/WGC frame pool.
+    /// Zero user content or model tokens are sent.
+    /// </summary>
+    public void PreWarmOnUserIntent(bool includeScreen = false)
+    {
+        if (_disposed) return;
+        _ = Task.Run(async () =>
+        {
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                EnsureSession();
+                var httpWarm = _model!.PreWarmConnectionAsync();
+                Task screenWarm = includeScreen && _screenAccessEnabled && _desktop != null
+                    ? _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, CancellationToken.None)
+                    : Task.CompletedTask;
+                await Task.WhenAll(httpWarm, screenWarm).ConfigureAwait(false);
+                sw.Stop();
+                _telemetry?.RecordEvent("session.prewarm", 0, new Dictionary<string, object?>
+                {
+                    ["http_warmed"] = httpWarm.Result,
+                    ["screen_warmed"] = includeScreen && _screenAccessEnabled,
+                    ["prewarm_ms"] = sw.ElapsedMilliseconds
+                });
+            }
+            catch
+            {
+                // Best-effort warm-up only; never disrupt user interaction.
+            }
+        });
+    }
+
     public async Task<AgentTurnReport> SubmitTextAsync(string prompt, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -129,7 +163,10 @@ public sealed class DesktopAgentHost : IDisposable
         audio.LevelChanged += (rms, peak) => AudioLevelChanged?.Invoke(rms, peak);
         audio.DiagnosticMessage += msg => DispatchMessage(msg);
 
-        var voice = new PersistentVoiceClient(_connection!, connectOnStart: false);
+        // Pre-warm Entra token, Azure Responses HTTP/2 pool, and local WGC D3D11 pool in parallel while connecting STT.
+        PreWarmOnUserIntent(includeScreen: _screenAccessEnabled);
+
+        var voice = new PersistentVoiceClient(_connection!, connectOnStart: true);
         voice.SpeechStarted += utteranceId =>
         {
             // Full-duplex barge-in: immediately interrupt any running turn and pre-fetch fresh screen frame!
