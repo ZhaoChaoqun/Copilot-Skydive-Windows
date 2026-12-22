@@ -489,6 +489,22 @@ public sealed class DesktopActions
         if (!gate.Allowed)
             return ToolExecutionResult.Failure(gate.Code, gate.Message);
 
+        // Windows 11 UWP Calculator (CalculatorApp) listens to virtual keydowns rather than KEYEVENTF_UNICODE.
+        // Dispatch calculator expressions via numpad/digit VKs (immune to Chinese IME) when Calculator is foreground.
+        if (IsCalculatorForeground() && TryTypeCalculatorKeys(literal, out var calcVks))
+        {
+            foreach (ushort vk in calcVks)
+            {
+                ct.ThrowIfCancellationRequested();
+                SendKeyTap(vk, isExtended: false);
+                await Task.Delay(15, ct).ConfigureAwait(false);
+            }
+            return ToolExecutionResult.Success(
+                JsonSerializer.Serialize(new { ok = true, length = literal.Length, mode = "calculator_vk" }),
+                visualChange: true,
+                mutatesDesktop: true);
+        }
+
         // Send UTF-16 code units via SendInput(KEYEVENTF_UNICODE) with zero clipboard usage.
         const int maxUnitsPerChunk = 32;
         var batch = new List<INPUT>(maxUnitsPerChunk * 2);
@@ -527,6 +543,37 @@ public sealed class DesktopActions
             JsonSerializer.Serialize(new { ok = true, length = literal.Length }),
             visualChange: true,
             mutatesDesktop: true);
+    }
+
+    private bool IsCalculatorForeground()
+    {
+        var fg = _appTracker.GetCurrentForegroundInfo();
+        return string.Equals(fg.App, "CalculatorApp", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(fg.App, "Calculator", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool TryTypeCalculatorKeys(string literal, out List<ushort> virtualKeys)
+    {
+        virtualKeys = new List<ushort>(literal.Length);
+        foreach (char c in literal)
+        {
+            if (c == ' ') continue;
+            ushort? vk = c switch
+            {
+                >= '0' and <= '9' => (ushort)(0x60 + (c - '0')), // VK_NUMPAD0..VK_NUMPAD9 (IME-proof!)
+                '*' or '×' or 'x' or 'X' => 0x6A,                // VK_MULTIPLY
+                '+' => 0x6B,                                      // VK_ADD
+                '-' or '−' => 0x6D,                               // VK_SUBTRACT
+                '.' => 0x6E,                                      // VK_DECIMAL
+                '/' or '÷' => 0x6F,                               // VK_DIVIDE
+                '=' => 0x0D,                                      // VK_RETURN
+                'c' or 'C' => 0x1B,                               // VK_ESCAPE (clear)
+                _ => null
+            };
+            if (!vk.HasValue) return false;
+            virtualKeys.Add(vk.Value);
+        }
+        return virtualKeys.Count > 0;
     }
 
     public async Task<ToolExecutionResult> PressKeyAsync(string key, int repeat, CancellationToken ct)
