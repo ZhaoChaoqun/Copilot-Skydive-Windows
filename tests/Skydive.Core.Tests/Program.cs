@@ -30,5 +30,35 @@ foreach (var (name, map, x, y, expected) in cases)
     Console.Error.WriteLine($"{name}: expected {expected?.ToString() ?? "rejection"}, got {actual?.ToString() ?? "rejection"}");
 }
 
-Console.WriteLine($"{cases.Length - failures}/{cases.Length} passed");
+int total = cases.Length;
+void Check(bool passed, string name)
+{
+    total++;
+    if (passed) return;
+    failures++;
+    Console.Error.WriteLine(name);
+}
+
+var window = new PixelRect(-1920, -240, 1920, 1080);
+Check(frame.TryMapRegion(new(0, 0, 960, 720), out var full) && full == window, "exclusive edges of whole frame");
+Check(frame.TryMapRegion(new(480, 1, 480, 2), out var crop) && crop == new PixelRect(-960, -239, 960, 4),
+    "crop rounds outer edges outwards");
+Check(!frame.TryMapRegion(new(959, 700, 2, 8), out _), "reject partially out-of-frame crop");
+Check(!PixelRect.TryEnclose(double.NaN, 0, 10, 10, out _), "reject invalid UIA bounds");
+Check(!PixelRect.TryEnclose(int.MinValue, 0, int.MaxValue, 50, out _), "reject oversized rectangle");
+
+var left = new PixelRect(-1800, -200, 100, 40);
+var right = new PixelRect(-200, 400, 100, 40);
+NamedRegion[] options = [new("设置", left), new("设置", right), new("设置", right)];
+Check(ControlLocator.Find("设置", window, options).Kind == MatchKind.Ambiguous, "never choose first duplicate");
+Check(ControlLocator.Find("高亮右侧的设置", window, options) == new ControlMatch(MatchKind.Found, right),
+    "right half on negative-origin display, duplicate geometry");
+Check(ControlLocator.Find("上方的设置", window, options) == new ControlMatch(MatchKind.Found, left), "upper half");
+Check(ControlLocator.Find("左侧的", window, options).Kind == MatchKind.InvalidQuery, "reject empty label");
+Check(ControlLocator.Find("21", window, [new("10:21", left), new("121", right)]).Kind == MatchKind.NotFound,
+    "short numbers require an exact label");
+Check(ControlLocator.Find(" ２１ ", window, [new("21", left), new("21", new(-10, 20, 20, 20))])
+    == new ControlMatch(MatchKind.Found, left), "normalize fullwidth input and exclude overhanging controls");
+
+Console.WriteLine($"{total - failures}/{total} passed");
 return failures == 0 ? 0 : 1;
