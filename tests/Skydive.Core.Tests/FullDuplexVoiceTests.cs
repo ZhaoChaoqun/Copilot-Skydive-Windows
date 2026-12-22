@@ -132,6 +132,18 @@ public static class FullDuplexVoiceTests
         check(!r11.HasInputEnergy && !r11.HasOutputEnergy && !r11.SilentDownmixAnomaly &&
               silRms == 0 && silPeak == 0 && toneRms > 0.3 && tonePeak > 0.45,
             "PcmResampler: pure silence reports no energy and ComputeRmsAndPeak tracks normalized levels");
+
+        // 11b. Quiet -78 dBFS multi-channel room/ADC noise must NEVER trigger SilentDownmixAnomaly
+        var quietNoise4ch = new byte[1_920 * 4 * 4];
+        for (int i = 0; i < 1_920; i++)
+        {
+            float tiny = (i % 2 == 0 ? 1f : -1f) * 0.00012f;
+            BinaryPrimitives.WriteSingleLittleEndian(quietNoise4ch.AsSpan(i * 16 + 0, 4), tiny);
+            BinaryPrimitives.WriteSingleLittleEndian(quietNoise4ch.AsSpan(i * 16 + 4, 4), -tiny);
+        }
+        PcmResampleResult r11b = PcmResampler.ConvertTo24kMonoPcm16(quietNoise4ch, 48_000, 4, 32, isIeeeFloat: true);
+        check(!r11b.SilentDownmixAnomaly,
+            "PcmResampler: quiet -78 dBFS room noise on multi-channel mic array never triggers false SilentDownmixAnomaly");
     }
 
     private static void RunAcousticTurnDetectorTests(Action<bool, string> check)

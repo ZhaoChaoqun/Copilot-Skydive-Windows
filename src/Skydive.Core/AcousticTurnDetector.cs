@@ -255,7 +255,11 @@ public readonly record struct PcmResampleResult(
     double InputPeak = 0,
     double OutputPeak = 0)
 {
-    public bool SilentDownmixAnomaly => HasInputEnergy && !HasOutputEnergy;
+    /// <summary>
+    /// True only when genuine speech-level input (>= -36 dBFS) collapses to near-silent output (< -66 dBFS),
+    /// preventing false alarms from sub-LSB room/ADC noise on quiet multi-channel microphone arrays.
+    /// </summary>
+    public bool SilentDownmixAnomaly => InputPeak >= 0.015 && OutputPeak < 0.0005;
 }
 
 public static class PcmResampler
