@@ -29,8 +29,8 @@ internal static class Program
             try
             {
                 await CheckHudAsync();
-                await CheckExternalWindowAsync(capture: args.Length == 2);
                 await ExerciseLookupAsync(app, args.Length == 2);
+                await CheckExternalWindowAsync(capture: args.Length == 2);
                 app.Shutdown(0);
             }
             catch (Exception error)
