@@ -6,13 +6,20 @@ namespace Skydive.Core;
 
 public sealed class AgentSessionOptions
 {
-    public int MaxStepsPerTurn { get; set; } = 40;
+    /// <summary>Maximum LLM continuation turns per user request (default 60; 0 = unlimited, aligned with macOS 9d392ed).</summary>
+    public int MaxStepsPerTurn { get; set; } = 60;
+    /// <summary>Per-batch command safety cap (default 100; 0 = unlimited, aligned with macOS 9d392ed &amp; 00e911e).</summary>
+    public int MaxCommandsPerBatch { get; set; } = 100;
     public int MaxContinuationScreenshots { get; set; } = 5;
     public int SettleMaxWaitMs { get; set; } = 900;
     public bool RequireScreenAccessForDesktop { get; set; } = true;
     public bool AllowDesktopControl { get; set; } = true;
     public bool EnableAutoCaptureOnTurnStart { get; set; } = true;
     public int PrefetchedFrameMaxAgeMs { get; set; } = 2000;
+    /// <summary>Inter-command transition pacing (80ms after click/hotkey, 30ms between consecutive press/text).</summary>
+    public bool EnableInterCommandPacing { get; set; } = true;
+    public int ClickOrHotkeySettleMs { get; set; } = 80;
+    public int KeystrokeSettleMs { get; set; } = 30;
 }
 
 public sealed record AgentTurnReport(
@@ -206,6 +213,35 @@ public sealed class AgentSession : IDisposable
         });
     }
 
+    /// <summary>
+    /// Handles an empty final transcript (`completed("")`) cleanly (aligned with macOS 00e911e):
+    /// logs `transcription.empty_completed`, clears stale prefetched voice frame, and restores HUD state when idle.
+    /// </summary>
+    public void HandleEmptyVoiceTranscript(int rawLength = 0, bool voiceActive = true)
+    {
+        bool hadActiveTurn;
+        lock (_turnControlGate)
+            hadActiveTurn = _activeTurn is not null;
+
+        ClearPrefetchedFrame();
+        _telemetry.RecordEvent("transcription.empty_completed", Snapshot.TurnId, new Dictionary<string, object?>
+        {
+            ["raw_length"] = rawLength,
+            ["had_active_turn"] = hadActiveTurn
+        });
+
+        if (!hadActiveTurn)
+        {
+            UpdateSnapshot(s => s with
+            {
+                State = voiceActive ? AgentSessionState.Listening : AgentSessionState.Idle,
+                StatusText = voiceActive ? "Listening" : "Ready",
+                LiveTranscript = string.Empty,
+                VoiceActive = voiceActive
+            });
+        }
+    }
+
     public async Task<AgentTurnReport> SubmitTurnAsync(
         string userInput,
         bool fromVoice,
@@ -378,7 +414,8 @@ public sealed class AgentSession : IDisposable
 
             string nextUserText = userInput;
             bool isContinuation = false;
-            int maxSteps = Math.Max(1, _options.MaxStepsPerTurn);
+            int maxSteps = _options.MaxStepsPerTurn <= 0 ? int.MaxValue : _options.MaxStepsPerTurn;
+            int maxBatchCommands = _options.MaxCommandsPerBatch <= 0 ? int.MaxValue : _options.MaxCommandsPerBatch;
             int consecutiveParseErrorSteps = 0;
             double? lastModelRttSeconds = null;
 
@@ -411,6 +448,7 @@ public sealed class AgentSession : IDisposable
                     catch { /* Best-effort UIA context; never block the turn. */ }
                 }
 
+                PixelRect? composerPictureRect = ComputeComposerPictureRect(_desktop.GetComposerExclusionRect(), activeFrame);
                 string turnHeader = _wire.BuildTurnHeader(
                     _clock(),
                     _sessionClock.Elapsed.TotalSeconds,
@@ -419,7 +457,10 @@ public sealed class AgentSession : IDisposable
                     activeFrame?.ImageHeight ?? 0,
                     _desktop.HeldInputs,
                     focusedUiSummary,
-                    _tasks.FormatSummaryLine());
+                    _tasks.FormatSummaryLine(),
+                    inputSource: fromVoice ? "voice" : "text",
+                    composerPictureRect: composerPictureRect,
+                    multiDisplaySummary: _desktop.DescribeMultiDisplayTopology());
                 string framedUserText = string.IsNullOrWhiteSpace(turnHeader)
                     ? nextUserText
                     : $"{turnHeader}\n\n{nextUserText}";
@@ -626,6 +667,8 @@ public sealed class AgentSession : IDisposable
                 bool needsPostActionSettle = false;
                 bool batchHasObservingCommand = parsedCommands.Any(c => _wire.RequiresPostActionObservation(c.ToolName));
                 bool prematureCompletionSuppressed = false;
+                bool abortedOnBatchCap = false;
+                int batchCommandsRun = 0;
                 (double X, double Y)? lastClickImagePoint = null;
 
                 for (int i = 0; i < parsedCommands.Count; i++)
@@ -634,6 +677,26 @@ public sealed class AgentSession : IDisposable
                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
                     WireCommand cmd = parsedCommands[i];
+
+                    if (batchCommandsRun >= maxBatchCommands)
+                    {
+                        anyFailed = true;
+                        batchTruncated = true;
+                        abortedOnBatchCap = true;
+                        needsPostActionSettle = false;
+                        _telemetry.RecordEvent("batch.cap_exceeded", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["step"] = step + 1,
+                            ["cap"] = maxBatchCommands,
+                            ["parsed_count"] = parsedCommands.Count
+                        });
+                        var capErr = ToolExecutionResult.Failure(
+                            "batch.cap_exceeded",
+                            $"Exceeded per-batch command cap ({maxBatchCommands}). Split large command bursts across continuation turns.");
+                        lineResults.Add(new WireLineResult(cmd.RawLine, cmd.ToolName, false, capErr.SummaryJson));
+                        break;
+                    }
+                    batchCommandsRun++;
 
                     if (cmd.Action is SayAction sayAction)
                     {
@@ -888,7 +951,7 @@ public sealed class AgentSession : IDisposable
                         else
                         {
                             if (waitMs > 0)
-                                await Task.Delay(waitMs, turnCt).ConfigureAwait(false);
+                                await SleepCheckingEpochAsync(waitMs, currentTurn.Epoch, turnCt).ConfigureAwait(false);
 
                             result = ToolExecutionResult.Success(JsonSerializer.Serialize(new
                             {
@@ -1066,6 +1129,19 @@ public sealed class AgentSession : IDisposable
                             batchTruncated = true;
                         break;
                     }
+
+                    // Inter-command transition pacing (aligned with macOS 9d392ed & 00e911e):
+                    // 80ms after click/hotkey, 30ms between consecutive press/text, 0ms for pointer chaining and waits.
+                    if (_options.EnableInterCommandPacing && i + 1 < parsedCommands.Count)
+                    {
+                        int settleMs = ComputeInterCommandPacingMs(cmd.Action, parsedCommands[i + 1].Action);
+                        if (settleMs > 0)
+                        {
+                            await SleepCheckingEpochAsync(settleMs, currentTurn.Epoch, turnCt).ConfigureAwait(false);
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        }
+                    }
                 }
 
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
@@ -1148,9 +1224,10 @@ public sealed class AgentSession : IDisposable
                     lastKnownInputTick = _desktop.GetLastInputTick();
                 }
 
-                // Wait for screen settle after desktop mutations and build continuation screenshots.
+                // Wait for screen settle after desktop mutations and build continuation screenshots
+                // (skipped when aborted on batch cap for fast continuation recovery, per macOS 00e911e).
                 FrameAttachment? settledAttachment = null;
-                if (needsPostActionSettle && ScreenAccessEnabled)
+                if (needsPostActionSettle && !abortedOnBatchCap && ScreenAccessEnabled)
                 {
                     UpdateSnapshot(s => s with
                     {
@@ -1466,6 +1543,7 @@ public sealed class AgentSession : IDisposable
             _ = SafeReleaseAllHeldInputsAsync();
 
         _ = SafeHideAgentCursorAsync();
+        _overlay.ResetInkBackground();
         _tasks.Clear();
         _model.ResetConversation();
 
@@ -1813,10 +1891,71 @@ public sealed class AgentSession : IDisposable
         return true;
     }
 
-    private void ClearPrefetchedFrame()
+    public void ClearPrefetchedFrame()
     {
         lock (_prefetchGate)
             _prefetchedFrame = null;
+    }
+
+    internal int ComputeInterCommandPacingMs(WireAction current, WireAction next)
+    {
+        if (next is WaitAction or SayAction or DoneAction or TaskActivateAction or TaskDismissAction or TaskFinishAction)
+            return 0;
+
+        if (current is ClickAction or HotkeyAction)
+            return Math.Max(0, _options.ClickOrHotkeySettleMs);
+
+        if (current is PressKeysAction or TextAction && next is PressKeysAction or TextAction)
+            return Math.Max(0, _options.KeystrokeSettleMs);
+
+        return 0;
+    }
+
+    internal async Task SleepCheckingEpochAsync(int delayMs, long epoch, CancellationToken ct)
+    {
+        if (delayMs <= 0)
+            return;
+
+        const int sliceMs = 50;
+        int remaining = delayMs;
+        while (remaining > 0)
+        {
+            if (!IsCurrentTurn(epoch, ct))
+                throw new OperationCanceledException(ct);
+            int chunk = Math.Min(sliceMs, remaining);
+            await Task.Delay(chunk, ct).ConfigureAwait(false);
+            remaining -= chunk;
+            if (!IsCurrentTurn(epoch, ct))
+                throw new OperationCanceledException(ct);
+        }
+    }
+
+    internal static PixelRect? ComputeComposerPictureRect(PixelRect? composerDesktopRect, CapturedFrame? activeFrame)
+    {
+        if (composerDesktopRect is not { IsValid: true } comp ||
+            activeFrame is null ||
+            activeFrame.ImageWidth <= 0 ||
+            activeFrame.ImageHeight <= 0 ||
+            !activeFrame.DesktopBounds.IsValid)
+        {
+            return null;
+        }
+
+        var bounds = activeFrame.DesktopBounds;
+        long ix1 = Math.Max((long)comp.Left, bounds.Left);
+        long iy1 = Math.Max((long)comp.Top, bounds.Top);
+        long ix2 = Math.Min(comp.Right, bounds.Right);
+        long iy2 = Math.Min(comp.Bottom, bounds.Bottom);
+        if (ix2 <= ix1 || iy2 <= iy1)
+            return null;
+
+        double sx = (double)activeFrame.ImageWidth / bounds.Width;
+        double sy = (double)activeFrame.ImageHeight / bounds.Height;
+        int px = Math.Clamp((int)Math.Floor((ix1 - bounds.Left) * sx), 0, activeFrame.ImageWidth - 1);
+        int py = Math.Clamp((int)Math.Floor((iy1 - bounds.Top) * sy), 0, activeFrame.ImageHeight - 1);
+        int px2 = Math.Clamp((int)Math.Ceiling((ix2 - bounds.Left) * sx), px + 1, activeFrame.ImageWidth);
+        int py2 = Math.Clamp((int)Math.Ceiling((iy2 - bounds.Top) * sy), py + 1, activeFrame.ImageHeight);
+        return new PixelRect(px, py, px2 - px, py2 - py);
     }
 
     private void EmitSay(string text)

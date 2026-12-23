@@ -180,6 +180,7 @@ public sealed class PersistentVoiceClient : IDisposable
     private int _disposed;
     private int _connectCount;
     private long _utteranceSeq;
+    private long _lastActivityUtcTicks;
 
     public PersistentVoiceClient(
         AzureConnection connection,
@@ -223,6 +224,14 @@ public sealed class PersistentVoiceClient : IDisposable
     public bool IsRunning => Volatile.Read(ref _running) != 0;
     public int ConnectCount => Volatile.Read(ref _connectCount);
 
+    /// <summary>
+    /// Proactive local idle auto-dormancy timeout (default 60s, aligned with macOS 1747721).
+    /// When connected with no active utterance or pending commits for this duration, closes the STT WebSocket
+    /// cleanly into <see cref="VoiceConnectionState.Hibernating"/> while keeping local VAD + 500ms pre-roll alive.
+    /// Set to <see cref="TimeSpan.Zero"/> or <see cref="Timeout.InfiniteTimeSpan"/> to disable.
+    /// </summary>
+    public TimeSpan IdleDormancyTimeout { get; set; } = TimeSpan.FromSeconds(60);
+
     public bool Muted
     {
         get => Volatile.Read(ref _muted) != 0;
@@ -238,6 +247,8 @@ public sealed class PersistentVoiceClient : IDisposable
     public event Action<VoiceConnectionState>? ConnectionStateChanged;
     public event Action<VoiceTranscriptEvent>? TranscriptReceived;
     public event Action<string>? SpeechStarted;
+    public event Action<int>? EmptyTranscriptCompleted;
+    public event Action<int, int>? ShortBurstDiscarded;
     public event Action<Exception>? Faulted;
 
     public void Start(IAsyncEnumerable<byte[]> audioStream, CancellationToken ct = default)
@@ -304,8 +315,10 @@ public sealed class PersistentVoiceClient : IDisposable
         }
 
         _turnDetector.Reset();
+        TouchActivity();
 
         Task outboundTask = OutboundLoopAsync(outbound.Reader, runToken);
+        Task dormancyTask = IdleDormancyMonitorAsync(runToken);
         try
         {
             await AudioLoopAsync(audioStream, outbound.Writer, runToken).ConfigureAwait(false);
@@ -334,6 +347,8 @@ public sealed class PersistentVoiceClient : IDisposable
             CancelAllUtterancesAndClearPreRoll();
 
             try { await outboundTask.ConfigureAwait(false); }
+            catch { /* expected on cancellation */ }
+            try { await dormancyTask.ConfigureAwait(false); }
             catch { /* expected on cancellation */ }
 
             await CloseAndDisposeActiveSocketAsync(VoiceConnectionState.Disconnected).ConfigureAwait(false);
@@ -527,10 +542,34 @@ public sealed class PersistentVoiceClient : IDisposable
                 switch (decision.State)
                 {
                     case AcousticState.Silence:
+                    {
+                        if (decision.DiscardedSpeechMs > 0)
+                        {
+                            if (inUtterance && activeUtteranceId != null)
+                            {
+                                string cancelledId = activeUtteranceId;
+                                inUtterance = false;
+                                activeUtteranceId = null;
+                                uploadFilled = 0;
+                                lock (_stateLock)
+                                {
+                                    if (_currentAudioUtteranceId == cancelledId)
+                                        _currentAudioUtteranceId = null;
+                                    _cancelledUtteranceIds.Add(cancelledId);
+                                }
+                                await outbound.WriteAsync(
+                                    new OutboundCommand(OutboundCommandKind.CancelUtterance, cancelledId, null),
+                                    ct).ConfigureAwait(false);
+                            }
+                            if (Volatile.Read(ref _stopped) == 0 && !ct.IsCancellationRequested)
+                                ShortBurstDiscarded?.Invoke(decision.DiscardedSpeechMs, decision.MinSpeechThresholdMs);
+                        }
                         break;
+                    }
 
                     case AcousticState.SpeechStarted:
                     {
+                        TouchActivity();
                         string utteranceId = $"utt-{Interlocked.Increment(ref _utteranceSeq)}";
                         byte[] preRollPayload;
                         lock (_stateLock)
@@ -566,6 +605,7 @@ public sealed class PersistentVoiceClient : IDisposable
                         if (!inUtterance || activeUtteranceId == null)
                             break;
 
+                        TouchActivity();
                         Buffer.BlockCopy(frameScratch, 0, uploadBatch, uploadFilled, FrameBytes20ms);
                         uploadFilled += FrameBytes20ms;
                         if (uploadFilled == ChunkBytes40ms)
@@ -609,6 +649,7 @@ public sealed class PersistentVoiceClient : IDisposable
                         await outbound.WriteAsync(
                             new OutboundCommand(OutboundCommandKind.CommitUtterance, finishedId, null),
                             ct).ConfigureAwait(false);
+                        TouchActivity();
                         break;
                     }
                 }
@@ -833,6 +874,7 @@ public sealed class PersistentVoiceClient : IDisposable
             }
 
             SetConnectionState(VoiceConnectionState.Ready);
+            TouchActivity();
             _receiveTask = Task.Run(() => ReceiveLoopAsync(socket, generation, socketCts.Token), CancellationToken.None);
             return socket;
         }
@@ -995,12 +1037,14 @@ public sealed class PersistentVoiceClient : IDisposable
         bool hasError = GetProperty(root, "error").ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null);
 
         VoiceTranscriptEvent? toEmit = null;
+        int? emptyCompletedRawLength = null;
         TaskCompletionSource? completedToSignal = null;
         lock (_stateLock)
         {
             if (Volatile.Read(ref _stopped) != 0)
                 return false;
 
+            TouchActivity();
             switch (type)
             {
                 case TranscriptPrefix + "delta":
@@ -1066,7 +1110,10 @@ public sealed class PersistentVoiceClient : IDisposable
 
                     string? transcript = GetString(root, "transcript");
                     if (string.IsNullOrWhiteSpace(transcript))
+                    {
+                        emptyCompletedRawLength = transcript?.Length ?? 0;
                         break;
+                    }
 
                     string trimmed = transcript.Trim();
                     if (trimmed.Length == 0 || trimmed.Length > MaxTranscriptChars)
@@ -1095,6 +1142,8 @@ public sealed class PersistentVoiceClient : IDisposable
 
         if (toEmit != null && Volatile.Read(ref _stopped) == 0)
             TranscriptReceived?.Invoke(toEmit);
+        else if (emptyCompletedRawLength is { } rawLen && Volatile.Read(ref _stopped) == 0)
+            EmptyTranscriptCompleted?.Invoke(rawLen);
 
         // Signal completion AFTER TranscriptReceived has been delivered so finite-stream drain never races.
         completedToSignal?.TrySetResult();
@@ -1382,6 +1431,55 @@ public sealed class PersistentVoiceClient : IDisposable
             offset += frame.Length;
         }
         return result;
+    }
+
+    private void TouchActivity() =>
+        Volatile.Write(ref _lastActivityUtcTicks, DateTimeOffset.UtcNow.Ticks);
+
+    private async Task IdleDormancyMonitorAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested && Volatile.Read(ref _stopped) == 0)
+            {
+                TimeSpan timeout = IdleDormancyTimeout;
+                if (timeout <= TimeSpan.Zero || timeout == Timeout.InfiniteTimeSpan)
+                {
+                    await Task.Delay(500, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                int pollMs = (int)Math.Clamp(timeout.TotalMilliseconds / 4.0, 20.0, 1000.0);
+                await Task.Delay(pollMs, ct).ConfigureAwait(false);
+
+                if (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
+                    return;
+
+                if (ConnectionState != VoiceConnectionState.Ready)
+                    continue;
+
+                long elapsedTicks = DateTimeOffset.UtcNow.Ticks - Volatile.Read(ref _lastActivityUtcTicks);
+                if (elapsedTicks < timeout.Ticks)
+                    continue;
+
+                bool isIdle;
+                lock (_stateLock)
+                {
+                    isIdle = _socket != null &&
+                             _activeStreamingUtterance == null &&
+                             _currentAudioUtteranceId == null &&
+                             _pendingCommitAck.Count == 0 &&
+                             _byItemId.Count == 0;
+                }
+
+                if (isIdle)
+                    await CloseAndDisposeActiveSocketAsync(VoiceConnectionState.Hibernating).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown.
+        }
     }
 
     private void SetConnectionState(VoiceConnectionState state)

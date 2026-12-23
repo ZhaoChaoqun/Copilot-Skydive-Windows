@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using Skydive.Core;
@@ -29,7 +30,12 @@ public sealed class DesktopCanvasWindow : Window
     private readonly Canvas _shapeLayer;
     private readonly Canvas _highlightLayer;
     private readonly Canvas _labelLayer;
+    private readonly Canvas _exitingLabelLayer;
     private readonly Canvas _cardLayer;
+    private readonly HashSet<string> _animatedLabelIds = new(StringComparer.OrdinalIgnoreCase);
+    private int _activeWipeExits;
+
+    public const int LeftToRightWipeExitDurationMs = 67;
 
     private readonly List<HighlightSceneItem> _highlights = [];
     private readonly List<CardSceneItem> _cards = [];
@@ -72,6 +78,7 @@ public sealed class DesktopCanvasWindow : Window
         _shapeLayer = CreateLayerCanvas();
         _highlightLayer = CreateLayerCanvas();
         _labelLayer = CreateLayerCanvas();
+        _exitingLabelLayer = CreateLayerCanvas();
         _cardLayer = CreateLayerCanvas();
 
         _rootGrid = new Grid
@@ -85,6 +92,7 @@ public sealed class DesktopCanvasWindow : Window
         _rootGrid.Children.Add(_shapeLayer);
         _rootGrid.Children.Add(_highlightLayer);
         _rootGrid.Children.Add(_labelLayer);
+        _rootGrid.Children.Add(_exitingLabelLayer);
         _rootGrid.Children.Add(_cardLayer);
 
         Content = _rootGrid;
@@ -223,7 +231,10 @@ public sealed class DesktopCanvasWindow : Window
     {
         int removed = _labels.Count;
         if (removed == 0) return 0;
+        var departing = _labels.ToList();
         _labels.Clear();
+        _animatedLabelIds.Clear();
+        StartWipeExitForLabelsOnUi(departing);
         CommitSceneChangeOnUi();
         return removed;
     });
@@ -537,9 +548,12 @@ public sealed class DesktopCanvasWindow : Window
         {
             case "all":
                 removed = _highlights.Count + _cards.Count + _labels.Count + _shapes.Count + _platters.Count + _canvases.Count;
+                if (_labels.Count > 0)
+                    StartWipeExitForLabelsOnUi(_labels.ToList());
                 _highlights.Clear();
                 _cards.Clear();
                 _labels.Clear();
+                _animatedLabelIds.Clear();
                 _shapes.Clear();
                 _platters.Clear();
                 _canvases.Clear();
@@ -559,7 +573,10 @@ public sealed class DesktopCanvasWindow : Window
             case "labels":
             case "text":
                 removed = _labels.Count;
+                if (_labels.Count > 0)
+                    StartWipeExitForLabelsOnUi(_labels.ToList());
                 _labels.Clear();
+                _animatedLabelIds.Clear();
                 break;
 
             case "platters":
@@ -730,7 +747,7 @@ public sealed class DesktopCanvasWindow : Window
         if (!HasAnyVisibleItems())
         {
             ClearVisualLayersOnUi();
-            if (IsVisible)
+            if (IsVisible && _activeWipeExits <= 0)
                 Hide();
             return;
         }
@@ -1393,6 +1410,20 @@ public sealed class DesktopCanvasWindow : Window
 
     private void RenderLabel(LabelSceneItem item, double m11, double m22)
     {
+        var (visual, pos) = BuildLabelVisual(item, m11, m22);
+        if (_animatedLabelIds.Add(item.Id))
+        {
+            visual.Opacity = 0.0;
+            visual.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, new Duration(TimeSpan.FromMilliseconds(160))));
+        }
+
+        Canvas.SetLeft(visual, pos.X);
+        Canvas.SetTop(visual, pos.Y);
+        _labelLayer.Children.Add(visual);
+    }
+
+    private (FrameworkElement Visual, Point Position) BuildLabelVisual(LabelSceneItem item, double m11, double m22)
+    {
         var pos = ToCanvasDip(item.X, item.Y, m11, m22);
         // Inset labels inside floating whiteboard canvases below the 34pt title bar (macOS 966ab77).
         if (!string.IsNullOrWhiteSpace(item.CanvasId))
@@ -1413,11 +1444,15 @@ public sealed class DesktopCanvasWindow : Window
         FontWeight fontWeight = item.Emphasized ? FontWeights.Bold : baseWeight;
 
         string bgMode = string.IsNullOrWhiteSpace(item.Background) ? "glass" : item.Background.Trim().ToLowerInvariant();
-        Color defaultTextColor = bgMode == "light" ? Color.FromRgb(0x0F, 0x17, 0x2A) : Color.FromRgb(0xF8, 0xFA, 0xFC);
+        Color defaultTextColor = bgMode is "light" or "white"
+            ? Color.FromRgb(0x0F, 0x17, 0x2A)
+            : Color.FromRgb(0xF8, 0xFA, 0xFC);
         Color textColor = string.IsNullOrWhiteSpace(item.Color)
             ? defaultTextColor
             : ParseOverlayColor(item.Color, defaultTextColor);
 
+        // Fit-content max width scales past 520pt for enlarged fonts up to 120pt (macOS 2263f1f & b14129f).
+        double maxTextWidth = Math.Max(520.0, fontSize * 8.0);
         var textBlock = new TextBlock
         {
             Text = item.Text,
@@ -1425,10 +1460,10 @@ public sealed class DesktopCanvasWindow : Window
             FontWeight = fontWeight,
             Foreground = new SolidColorBrush(textColor),
             TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 520
+            MaxWidth = maxTextWidth
         };
 
-        UIElement visual;
+        FrameworkElement visual;
         if (bgMode is "off" or "none" or "transparent")
         {
             textBlock.Effect = new DropShadowEffect
@@ -1444,43 +1479,93 @@ public sealed class DesktopCanvasWindow : Window
         {
             Color bgFill;
             Color borderColor;
-            if (bgMode == "dark")
+            if (bgMode == "white")
             {
-                bgFill = Color.FromArgb(0xEE, 0x0B, 0x11, 0x20);
-                borderColor = Color.FromArgb(0x55, textColor.R, textColor.G, textColor.B);
+                bgFill = Color.FromArgb(0xF6, 0xFF, 0xFF, 0xFF);
+                borderColor = Color.FromArgb(0x28, 0x0F, 0x17, 0x2A);
+            }
+            else if (bgMode is "black" or "dark")
+            {
+                bgFill = Color.FromArgb(0xEB, 0x0B, 0x11, 0x20);
+                borderColor = Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF);
             }
             else if (bgMode == "light")
             {
                 bgFill = Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF);
                 borderColor = Color.FromArgb(0x88, 0xCB, 0xD5, 0xE1);
             }
-            else
+            else if (bgMode == "glass")
             {
                 bgFill = Color.FromArgb(0xCC, 0x11, 0x18, 0x27);
                 borderColor = Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF);
             }
+            else
+            {
+                var custom = ParseOverlayColor(item.Background, Color.FromRgb(0x11, 0x18, 0x27));
+                bgFill = Color.FromArgb(custom.A == 255 ? (byte)0xEB : custom.A, custom.R, custom.G, custom.B);
+                borderColor = Color.FromArgb(0x55, 0xFF, 0xFF, 0xFF);
+            }
 
+            double padX = Math.Clamp(fontSize * 0.65, 10.0, 24.0);
+            double padY = Math.Clamp(fontSize * 0.30, 5.0, 12.0);
+            double corner = Math.Clamp(fontSize * 0.55, 10.0, 28.0);
             visual = new Border
             {
-                CornerRadius = new CornerRadius(8),
+                CornerRadius = new CornerRadius(corner),
                 Background = new SolidColorBrush(bgFill),
                 BorderBrush = new SolidColorBrush(borderColor),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 5, 10, 5),
+                Padding = new Thickness(padX, padY, padX, padY),
                 Effect = new DropShadowEffect
                 {
                     Color = Colors.Black,
-                    Opacity = 0.35,
-                    BlurRadius = 12,
+                    Opacity = 0.30,
+                    BlurRadius = 14,
                     ShadowDepth = 3
                 },
                 Child = textBlock
             };
         }
 
-        Canvas.SetLeft(visual, pos.X);
-        Canvas.SetTop(visual, pos.Y);
-        _labelLayer.Children.Add(visual);
+        return (visual, pos);
+    }
+
+    /// <summary>
+    /// Plays macOS c3d93d0 crisp 67ms left-to-right clip-mask wipe sweep when labels are removed or cleared.
+    /// </summary>
+    private void StartWipeExitForLabelsOnUi(List<LabelSceneItem> departing)
+    {
+        if (departing.Count == 0 || !IsVisible)
+            return;
+
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        foreach (var item in departing)
+        {
+            var (visual, pos) = BuildLabelVisual(item, m11, m22);
+            visual.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            double w = Math.Max(24.0, visual.DesiredSize.Width + 16.0);
+            double h = Math.Max(16.0, visual.DesiredSize.Height + 16.0);
+
+            var clip = new RectangleGeometry(new Rect(0, 0, w, h));
+            visual.Clip = clip;
+            Canvas.SetLeft(visual, pos.X);
+            Canvas.SetTop(visual, pos.Y);
+            _exitingLabelLayer.Children.Add(visual);
+            _activeWipeExits++;
+
+            var wipe = new RectAnimation(
+                new Rect(0, 0, w, h),
+                new Rect(w, 0, 0, h),
+                new Duration(TimeSpan.FromMilliseconds(LeftToRightWipeExitDurationMs)));
+            wipe.Completed += (_, _) =>
+            {
+                _exitingLabelLayer.Children.Remove(visual);
+                _activeWipeExits = Math.Max(0, _activeWipeExits - 1);
+                if (!_isDisposed && !HasAnyVisibleItems() && _activeWipeExits == 0 && IsVisible)
+                    Hide();
+            };
+            clip.BeginAnimation(RectangleGeometry.RectProperty, wipe);
+        }
     }
 
     private void RenderCardStack(double m11, double m22)
@@ -1593,7 +1678,7 @@ public sealed class DesktopCanvasWindow : Window
             "footnote" => (13.0, FontWeights.Normal),
             "caption1" => (12.0, FontWeights.Medium),
             "caption2" => (11.0, FontWeights.Medium),
-            _ => (15.0, FontWeights.Medium)
+            _ => (17.0, FontWeights.Medium)
         };
 
     private List<ShapeSceneItem> SelectShapesOnUi(string? group)

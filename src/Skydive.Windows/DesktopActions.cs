@@ -560,7 +560,7 @@ public sealed class DesktopActions
             if (c == ' ') continue;
             ushort? vk = c switch
             {
-                >= '0' and <= '9' => (ushort)(0x60 + (c - '0')), // VK_NUMPAD0..VK_NUMPAD9 (IME-proof!)
+                >= '0' and <= '9' => (ushort)(0x30 + (c - '0')), // Top-row '0'..'9' VKs (works even when NumLock is OFF on laptops/Surface)
                 '*' or '×' or 'x' or 'X' => 0x6A,                // VK_MULTIPLY
                 '+' => 0x6B,                                      // VK_ADD
                 '-' or '−' => 0x6D,                               // VK_SUBTRACT

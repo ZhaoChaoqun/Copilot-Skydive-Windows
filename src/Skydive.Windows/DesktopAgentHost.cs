@@ -31,12 +31,16 @@ public sealed class DesktopAgentHost : IDisposable
     private AudioCaptureEngine? _audioEngine;
     private PersistentVoiceClient? _voiceClient;
     private CancellationTokenSource? _voiceCts;
+    private NarrationCapsuleWindow? _narrationCapsule;
 
     private bool _desktopAgentMode = true;
     private bool _screenAccessEnabled = true;
     private bool _desktopControlEnabled = true;
     private CursorSpeedPreset _cursorSpeed = CursorSpeedPreset.Balanced;
+    private nint? _targetMonitorHandle;
+    private Func<PixelRect?>? _composerBoundsProvider;
     private bool _voiceActive;
+    private bool _voiceMuted;
     private bool _disposed;
 
     public event Action<AgentHudSnapshot>? SnapshotChanged;
@@ -75,6 +79,41 @@ public sealed class DesktopAgentHost : IDisposable
             _cursorSpeed = value;
             if (_desktop != null)
                 _desktop.CursorSpeed = value;
+        }
+    }
+
+    public nint? TargetMonitorHandle
+    {
+        get => _targetMonitorHandle;
+        set
+        {
+            _targetMonitorHandle = value == 0 ? null : value;
+            if (_desktop != null)
+                _desktop.TargetMonitorHandle = _targetMonitorHandle;
+            _narrationCapsule?.SetTargetMonitor(_targetMonitorHandle);
+        }
+    }
+
+    public Func<PixelRect?>? ComposerBoundsProvider
+    {
+        get => _composerBoundsProvider;
+        set
+        {
+            _composerBoundsProvider = value;
+            if (_desktop != null)
+                _desktop.ComposerBoundsProvider = value;
+        }
+    }
+
+    public bool VoiceMuted
+    {
+        get => _voiceMuted;
+        set
+        {
+            _voiceMuted = value;
+            if (_voiceClient != null)
+                _voiceClient.Muted = value;
+            RaiseSnapshot(value ? "语音已静音" : (_voiceActive ? "Listening" : "Ready"));
         }
     }
 
@@ -136,6 +175,7 @@ public sealed class DesktopAgentHost : IDisposable
         var session = EnsureSession();
         session.ScreenAccessEnabled = _screenAccessEnabled;
         session.DesktopControlEnabled = _desktopControlEnabled;
+        InterruptNarration(NarrationInterruptReason.NewTask);
 
         var report = await session.SubmitTurnAsync(prompt, fromVoice: false, ct).ConfigureAwait(false);
         TryFlushHtmlReplay();
@@ -166,9 +206,38 @@ public sealed class DesktopAgentHost : IDisposable
         // Pre-warm Entra token, Azure Responses HTTP/2 pool, and local WGC D3D11 pool in parallel while connecting STT.
         PreWarmOnUserIntent(includeScreen: _screenAccessEnabled);
 
-        var voice = new PersistentVoiceClient(_connection!, connectOnStart: true);
+        // Relaxed single-syllable VAD (minSpeechMs=120, onset=120ms) + 60s proactive local idle auto-dormancy (macOS 1747721 & f123100).
+        var voice = new PersistentVoiceClient(
+            _connection!,
+            turnOptions: new AcousticTurnOptions
+            {
+                OnsetWindowFrames = 10,
+                OnsetRequiredVoicedFrames = 6,
+                MinSpeechMs = 120
+            },
+            connectOnStart: true)
+        {
+            IdleDormancyTimeout = TimeSpan.FromSeconds(60),
+            Muted = _voiceMuted
+        };
+
+        voice.ShortBurstDiscarded += (discardedMs, thresholdMs) =>
+        {
+            _telemetry?.RecordEvent("vad.short_burst_discarded", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+            {
+                ["discarded_speech_ms"] = discardedMs,
+                ["min_speech_threshold_ms"] = thresholdMs
+            });
+        };
+
+        voice.EmptyTranscriptCompleted += rawLen =>
+        {
+            session.HandleEmptyVoiceTranscript(rawLen, voiceActive: _voiceActive);
+        };
+
         voice.SpeechStarted += utteranceId =>
         {
+            InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
             // Full-duplex barge-in: immediately interrupt any running turn and pre-fetch fresh screen frame!
             _ = Task.Run(async () =>
             {
@@ -264,6 +333,7 @@ public sealed class DesktopAgentHost : IDisposable
 
     public async Task EmergencyStopAsync(string reason = "user_emergency_stop")
     {
+        InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
         await StopVoiceAsync().ConfigureAwait(false);
         if (_session != null)
             await _session.InterruptAsync(reason).ConfigureAwait(false);
@@ -275,12 +345,14 @@ public sealed class DesktopAgentHost : IDisposable
 
     public Task ClearOverlaysAsync()
     {
+        InterruptNarration(NarrationInterruptReason.ClearCommand);
         if (_overlay == null) return Task.CompletedTask;
         return _overlay.ClearAllAsync();
     }
 
     public void ResetConversation()
     {
+        InterruptNarration(NarrationInterruptReason.ClearCommand);
         _session?.ResetSession();
         RaiseSnapshot("已开启新对话");
     }
@@ -324,6 +396,8 @@ public sealed class DesktopAgentHost : IDisposable
                 DefaultReasoningEffort: "none"));
             _desktop ??= new DesktopEnvironmentAdapter();
             _desktop.CursorSpeed = _cursorSpeed;
+            _desktop.TargetMonitorHandle = _targetMonitorHandle;
+            _desktop.ComposerBoundsProvider = _composerBoundsProvider;
             _overlay ??= new OverlayPresenter(_dispatcher);
             _overlay.AnswerStyleChanged += style => AnswerStyleChanged?.Invoke(style);
 
@@ -351,7 +425,8 @@ public sealed class DesktopAgentHost : IDisposable
                 _memory,
                 new AgentSessionOptions
                 {
-                    MaxStepsPerTurn = 40,
+                    MaxStepsPerTurn = 60,
+                    MaxCommandsPerBatch = 100,
                     MaxContinuationScreenshots = 5,
                     SettleMaxWaitMs = 900,
                     AllowDesktopControl = _desktopControlEnabled,
@@ -366,7 +441,16 @@ public sealed class DesktopAgentHost : IDisposable
                 var merged = snap with { VoiceActive = _voiceActive };
                 SnapshotChanged?.Invoke(merged);
             };
-            _session.SayUpdated += text => DispatchMessage(text);
+            _session.SayUpdated += text =>
+            {
+                DispatchMessage(text);
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
+                    bool midTask = _session.Snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
+                    ShowNarration(text, hasVisualAnswer: hasVisualOverlay, isMidTask: midTask);
+                }
+            };
             return _session;
         }
     }
@@ -405,6 +489,31 @@ public sealed class DesktopAgentHost : IDisposable
         SnapshotChanged?.Invoke(snap);
     }
 
+    private void ShowNarration(string text, bool hasVisualAnswer, bool isMidTask)
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        _ = _dispatcher.InvokeAsync(() =>
+        {
+            if (_disposed) return;
+            _narrationCapsule ??= new NarrationCapsuleWindow();
+            _narrationCapsule.ShowNarration(text, hasVisualAnswer, isMidTask, _targetMonitorHandle);
+        });
+    }
+
+    private void InterruptNarration(NarrationInterruptReason reason)
+    {
+        if (_disposed || _narrationCapsule == null || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        _ = _dispatcher.InvokeAsync(() =>
+        {
+            if (_disposed) return;
+            _narrationCapsule?.Interrupt(reason);
+        });
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -413,6 +522,7 @@ public sealed class DesktopAgentHost : IDisposable
         try { _voiceCts?.Cancel(); } catch { }
         try { _voiceClient?.Dispose(); } catch { }
         try { _voiceCts?.Dispose(); } catch { }
+        try { _narrationCapsule?.Dispose(); } catch { }
         try { _session?.Dispose(); } catch { }
         try { _desktop?.ReleaseAllHeldInputsAsync().GetAwaiter().GetResult(); } catch { }
         try { _desktop?.Dispose(); } catch { }

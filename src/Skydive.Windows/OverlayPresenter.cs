@@ -1,10 +1,135 @@
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Skydive.Core;
 
 namespace Skydive.Windows;
+
+/// <summary>
+/// Rec.709 relative luminance backdrop sampler and pill contrast resolver for desktop `ink text1` replies
+/// (aligned 1:1 with macOS c68257b BackdropContrastResolver).
+/// </summary>
+public static class BackdropContrastResolver
+{
+    public const double DarkBackdropThreshold = 0.35;
+
+    private static readonly HashSet<string> MonochromeTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "white", "black", "白", "黑", "白色", "黑色"
+    };
+
+    public static bool IsMonochromeOrDefaultColor(string? color)
+    {
+        if (string.IsNullOrWhiteSpace(color))
+            return true;
+        return MonochromeTokens.Contains(color.Trim());
+    }
+
+    public static double? SampleRelativeLuminanceBgra(
+        ReadOnlySpan<byte> bgra,
+        int width,
+        int height,
+        double normalizedX,
+        double normalizedY)
+    {
+        if (width <= 0 || height <= 0 || bgra.Length < width * height * 4 ||
+            !double.IsFinite(normalizedX) || !double.IsFinite(normalizedY))
+        {
+            return null;
+        }
+
+        double nx = Math.Clamp(normalizedX, 0.0, 1.0);
+        double ny = Math.Clamp(normalizedY, 0.0, 1.0);
+
+        int patchW = Math.Min(width, Math.Clamp((int)Math.Round(width * 0.08), 4, 120));
+        int patchH = Math.Min(height, Math.Clamp((int)Math.Round(height * 0.04), 4, 40));
+
+        int x0 = Math.Clamp((int)Math.Floor(nx * width), 0, width - 1);
+        int y0 = Math.Clamp((int)Math.Floor(ny * height), 0, height - 1);
+        int cropW = Math.Max(1, Math.Min(patchW, width - x0));
+        int cropH = Math.Max(1, Math.Min(patchH, height - y0));
+
+        int stepX = Math.Max(1, cropW / 16);
+        int stepY = Math.Max(1, cropH / 8);
+
+        double sum = 0.0;
+        int count = 0;
+        for (int y = y0; y < y0 + cropH; y += stepY)
+        {
+            int rowOffset = y * width * 4;
+            for (int x = x0; x < x0 + cropW; x += stepX)
+            {
+                int idx = rowOffset + x * 4;
+                double b = bgra[idx] / 255.0;
+                double g = bgra[idx + 1] / 255.0;
+                double r = bgra[idx + 2] / 255.0;
+                sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                count++;
+            }
+        }
+
+        return count > 0 ? Math.Clamp(sum / count, 0.0, 1.0) : null;
+    }
+
+    public static double? SampleRelativeLuminanceJpeg(byte[]? jpeg, double normalizedX, double normalizedY)
+    {
+        if (jpeg is not { Length: > 0 } || !double.IsFinite(normalizedX) || !double.IsFinite(normalizedY))
+            return null;
+
+        try
+        {
+            using var ms = new MemoryStream(jpeg, writable: false);
+            var decoder = BitmapDecoder.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            if (decoder.Frames.Count == 0)
+                return null;
+            BitmapSource frame = decoder.Frames[0];
+            if (frame.Format != PixelFormats.Bgra32 && frame.Format != PixelFormats.Pbgra32)
+                frame = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
+
+            int w = frame.PixelWidth;
+            int h = frame.PixelHeight;
+            if (w <= 0 || h <= 0)
+                return null;
+
+            byte[] bgra = new byte[w * h * 4];
+            frame.CopyPixels(bgra, w * 4, 0);
+            return SampleRelativeLuminanceBgra(bgra, w, h, normalizedX, normalizedY);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static (string? Color, string? Background) ResolvePillContrast(
+        string? entryColor,
+        string? entryBackground,
+        bool backgroundEnabled,
+        bool explicitBackground,
+        bool targetCanvasPresent,
+        byte[]? backdropJpeg,
+        double normalizedX,
+        double normalizedY)
+    {
+        if (!backgroundEnabled || explicitBackground || targetCanvasPresent ||
+            !IsMonochromeOrDefaultColor(entryColor) || backdropJpeg is not { Length: > 0 })
+        {
+            return (entryColor, entryBackground);
+        }
+
+        double? luma = SampleRelativeLuminanceJpeg(backdropJpeg, normalizedX, normalizedY);
+        if (luma is null)
+            return (entryColor, entryBackground);
+
+        return luma.Value < DarkBackdropThreshold
+            ? ("black", "white")
+            : ("white", "black");
+    }
+}
 
 /// <summary>
 /// Coordinates DesktopCanvasWindow and AgentCursorWindow on the WPF Dispatcher, translating
@@ -13,8 +138,12 @@ namespace Skydive.Windows;
 public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 {
     private readonly Dispatcher _dispatcher;
+    private readonly Dictionary<string, (string? Color, string? Background)> _pillContrastCache = new(StringComparer.OrdinalIgnoreCase);
     private volatile DesktopCanvasWindow? _canvas;
     private volatile AgentCursorWindow? _cursor;
+    private bool _inkBgOn;
+    private bool _inkBgExplicitOff;
+    private string? _inkBgColor;
     private bool _disposed;
 
     /// <summary>When true, pen/polyline/line/arrow/circle strokes draw progressively at 60fps with cursor nib tracking.</summary>
@@ -49,7 +178,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (AnimateStrokes && command.Action is DrawShapeAction shape)
             return await ApplyAnimatedShapeAsync(shape, map, ct).ConfigureAwait(false);
 
-        return await InvokeOnUiAsync(() => ApplyOverlayOnUi(command, map), ct).ConfigureAwait(false);
+        return await InvokeOnUiAsync(() => ApplyOverlayOnUi(command, map, activeFrame), ct).ConfigureAwait(false);
     }
 
     private async Task<ToolExecutionResult> ApplyAnimatedShapeAsync(
@@ -262,11 +391,20 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     public string DescribeVisibleOverlays() => _canvas?.DescribeVisibleOverlays() ?? string.Empty;
 
+    public void ResetInkBackground()
+    {
+        _inkBgOn = false;
+        _inkBgExplicitOff = false;
+        _inkBgColor = null;
+        _pillContrastCache.Clear();
+    }
+
     public void ClearAll()
     {
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 
+        ResetInkBackground();
         void ExecuteClear()
         {
             _canvas?.ClearAll();
@@ -285,6 +423,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 
+        ResetInkBackground();
         await InvokeOnUiAsync(() =>
         {
             _canvas?.ClearAll();
@@ -292,7 +431,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         }, ct).ConfigureAwait(false);
     }
 
-    private ToolExecutionResult ApplyOverlayOnUi(WireCommand command, ScreenshotMap? map)
+    private ToolExecutionResult ApplyOverlayOnUi(WireCommand command, ScreenshotMap? map, CapturedFrame? activeFrame)
     {
         if (_disposed)
             return ToolExecutionResult.Failure("overlay_disposed", "Overlay presenter is disposed.");
@@ -335,16 +474,135 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "clear_cards", removed }));
             }
 
+            case InkBackgroundAction inkBg:
+            {
+                if (inkBg.Enabled)
+                {
+                    _inkBgOn = true;
+                    _inkBgExplicitOff = false;
+                    _inkBgColor = string.IsNullOrWhiteSpace(inkBg.Color) ? null : inkBg.Color.Trim();
+                }
+                else
+                {
+                    _inkBgOn = false;
+                    _inkBgExplicitOff = true;
+                    _inkBgColor = null;
+                }
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    tool = "ink_bg",
+                    enabled = inkBg.Enabled,
+                    color = _inkBgColor
+                }));
+            }
+
             case LabelAction label:
             {
+                var canvas = EnsureCanvasOnUi();
+                var dpi = VisualTreeHelper.GetDpi(canvas);
+                double dpiScale = Math.Max(1.0, (dpi.DpiScaleX + dpi.DpiScaleY) * 0.5);
                 var pos = MapPoint(label.X, label.Y, map);
-                var translated = label with { X = pos.X, Y = pos.Y };
-                string id = EnsureCanvasOnUi().AddLabel(translated);
-                return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "label", id, x = pos.X, y = pos.Y }));
+
+                // Picture-pixel to screen-point font scaling (aligned with macOS c68257b):
+                // scale explicit numeric pixel sizes (`ink text1` / `label size N` without named style);
+                // keep bare default `label` at native 17pt and default `ink text1` baseline at 20pt.
+                double? resolvedSize = label.Size;
+                if (label.HasExplicitPixelSize && label.Size is { } rawPxSize && map is { ImageWidth: > 0, DesktopWidth: > 0 } m)
+                {
+                    double ptScale = (m.DesktopWidth / dpiScale) / m.ImageWidth;
+                    resolvedSize = Math.Clamp(rawPxSize * ptScale, 8.0, 120.0);
+                }
+                else if (label.IsInkText && !label.Size.HasValue)
+                {
+                    resolvedSize = 20.0;
+                }
+
+                string? resolvedColor = label.Color;
+                string? resolvedBg = label.Background;
+                if (label.IsInkText)
+                {
+                    bool bgEnabled;
+                    bool explicitBg;
+                    if (!string.IsNullOrWhiteSpace(label.Background))
+                    {
+                        bgEnabled = !string.Equals(label.Background, "off", StringComparison.OrdinalIgnoreCase);
+                        explicitBg = bgEnabled;
+                    }
+                    else if (_inkBgOn)
+                    {
+                        bgEnabled = true;
+                        resolvedBg = _inkBgColor ?? (string.Equals(label.Color, "black", StringComparison.OrdinalIgnoreCase) ? "white" : "black");
+                        // Bare `ink bg on` (no explicit color) keeps auto-contrast enabled (PR #8 review fix).
+                        explicitBg = _inkBgColor != null;
+                    }
+                    else if (_inkBgExplicitOff)
+                    {
+                        bgEnabled = false;
+                        resolvedBg = "off";
+                        explicitBg = false;
+                    }
+                    else
+                    {
+                        bgEnabled = true;
+                        resolvedBg = string.Equals(label.Color, "black", StringComparison.OrdinalIgnoreCase) ? "white" : "black";
+                        explicitBg = false;
+                    }
+
+                    string? cacheKey = string.IsNullOrWhiteSpace(label.Id) ? null : label.Id.Trim();
+                    if (cacheKey != null && _pillContrastCache.TryGetValue(cacheKey, out var cached) && !explicitBg && bgEnabled)
+                    {
+                        (resolvedColor, resolvedBg) = cached;
+                    }
+                    else
+                    {
+                        double nx = map is { ImageWidth: > 0 } mw
+                            ? (label.X <= 1.0 && label.X >= 0.0 && mw.ImageWidth > 1 && (label.X > 0 && label.X < 1) ? label.X : label.X / mw.ImageWidth)
+                            : 0.5;
+                        double ny = map is { ImageHeight: > 0 } mh
+                            ? (label.Y <= 1.0 && label.Y >= 0.0 && mh.ImageHeight > 1 && (label.Y > 0 && label.Y < 1) ? label.Y : label.Y / mh.ImageHeight)
+                            : 0.5;
+
+                        (resolvedColor, resolvedBg) = BackdropContrastResolver.ResolvePillContrast(
+                            resolvedColor,
+                            resolvedBg,
+                            backgroundEnabled: bgEnabled,
+                            explicitBackground: explicitBg,
+                            targetCanvasPresent: !string.IsNullOrWhiteSpace(label.CanvasId),
+                            backdropJpeg: activeFrame?.Jpeg,
+                            normalizedX: nx,
+                            normalizedY: ny);
+
+                        if (cacheKey != null && bgEnabled && !explicitBg)
+                            _pillContrastCache[cacheKey] = (resolvedColor, resolvedBg);
+                    }
+                }
+
+                var translated = label with
+                {
+                    X = pos.X,
+                    Y = pos.Y,
+                    Size = resolvedSize,
+                    Color = resolvedColor,
+                    Background = resolvedBg
+                };
+                string id = canvas.AddLabel(translated);
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    tool = "label",
+                    id,
+                    x = pos.X,
+                    y = pos.Y,
+                    color = resolvedColor,
+                    bg = resolvedBg,
+                    size = resolvedSize
+                }));
             }
 
             case ClearLabelsAction:
             {
+                _pillContrastCache.Clear();
                 int removed = _canvas?.ClearLabels() ?? 0;
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "clear_labels", removed }));
             }
@@ -481,6 +739,17 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
             case ClearOverlayAction clear:
             {
+                string norm = clear.Scope?.Trim().ToLowerInvariant() ?? "all";
+                if (norm is "all" or "labels" or "text")
+                {
+                    _pillContrastCache.Clear();
+                    if (norm == "all")
+                        ResetInkBackground();
+                }
+                else if (!string.IsNullOrWhiteSpace(clear.Scope))
+                {
+                    _pillContrastCache.Remove(clear.Scope.Trim());
+                }
                 int removed = _canvas?.ClearOverlay(clear.Scope) ?? 0;
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                 {

@@ -10,6 +10,7 @@ public sealed class AcousticTurnOptions
     public int OnsetRequiredVoicedFrames { get; set; } = 8;
     public int ShortPauseGraceMs { get; set; } = 450;
     public int EndSilenceMs { get; set; } = 700;
+    public int MinSpeechMs { get; set; } = 120;
     public int MaxUtteranceMs { get; set; } = 60_000;
     public double MinSpeechRms { get; set; } = 320.0;
     public double NoiseFloorMultiplier { get; set; } = 2.6;
@@ -41,6 +42,7 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
     private int _onsetVoicedCount;
     private bool _inSpeech;
     private int _utteranceFrames;
+    private int _voicedFramesInUtterance;
     private int _trailingSilenceFrames;
     private int _resumeVoicedStreak;
     private double _noiseFloorRms;
@@ -118,6 +120,7 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
                 _onsetVoicedCount = 0;
                 _inSpeech = true;
                 _utteranceFrames = _requiredOnsetFrames;
+                _voicedFramesInUtterance = _requiredOnsetFrames;
                 _trailingSilenceFrames = 0;
                 _resumeVoicedStreak = 0;
                 return new AcousticFrameDecision(AcousticState.SpeechStarted, rms, isVoiced);
@@ -129,6 +132,7 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
         _utteranceFrames++;
         if (isVoiced)
         {
+            _voicedFramesInUtterance++;
             if (_trailingSilenceFrames <= _shortPauseGraceFrames)
             {
                 _trailingSilenceFrames = 0;
@@ -152,7 +156,17 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
 
         if (_trailingSilenceFrames >= _endSilenceFrames || _utteranceFrames >= _maxUtteranceFrames)
         {
+            int voicedMs = _voicedFramesInUtterance * Math.Max(1, _options.FrameMs);
             ResetTurnState();
+            if (_options.MinSpeechMs > 0 && voicedMs < _options.MinSpeechMs)
+            {
+                return new AcousticFrameDecision(
+                    AcousticState.Silence,
+                    rms,
+                    isVoiced,
+                    DiscardedSpeechMs: voicedMs,
+                    MinSpeechThresholdMs: _options.MinSpeechMs);
+            }
             return new AcousticFrameDecision(AcousticState.TurnEnded, rms, isVoiced);
         }
 
@@ -166,6 +180,7 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
         _onsetVoicedCount = 0;
         _inSpeech = false;
         _utteranceFrames = 0;
+        _voicedFramesInUtterance = 0;
         _trailingSilenceFrames = 0;
         _resumeVoicedStreak = 0;
     }

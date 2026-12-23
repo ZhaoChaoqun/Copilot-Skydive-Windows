@@ -151,10 +151,10 @@ internal static class DesktopAgentChecks
               DesktopActions.ResolveAppLaunchTarget("Teams") == "msteams:",
             "Windows UWP app aliases resolve Camera/相机/Teams directly");
         Check(DesktopActions.TryTypeCalculatorKeys("123*45=", out var calcKeys) &&
-              calcKeys.SequenceEqual(new ushort[] { 0x61, 0x62, 0x63, 0x6A, 0x64, 0x65, 0x0D }) &&
+              calcKeys.SequenceEqual(new ushort[] { 0x31, 0x32, 0x33, 0x6A, 0x34, 0x35, 0x0D }) &&
               !DesktopActions.TryTypeCalculatorKeys("你好", out _) &&
               !DesktopActions.TryTypeCalculatorKeys(@"C:\new\tools", out _),
-            "Calculator VK mapping translates 123*45= to IME-proof numpad keys while keeping Unicode path/CJK on KEYEVENTF_UNICODE");
+            "Calculator VK mapping translates 123*45= to NumLock-independent digit + operator keys while keeping Unicode path/CJK on KEYEVENTF_UNICODE");
         _ = gate.IsSystemChromeAtPoint(new DesktopPixel(0, 0));
         Check(gate.VerifyHotkeyAllowed("ctrl+c").Code != null, "ActionGate VerifyHotkeyAllowed executes safely");
 
@@ -175,14 +175,105 @@ internal static class DesktopAgentChecks
               AudioCaptureEngine.DeviceError(unchecked((int)0x88890008)).Message.Contains("音频格式") &&
               AudioCaptureEngine.DeviceError(unchecked((int)0x88890004)).Message.Contains("断开"),
             "AudioCaptureEngine exposes distinct Windows error diagnostics");
+
+        // 7. Scheme B1 2-state crystal orb PNG assets + SkydiveAudioLevelEma (macOS 1fa7bdf)
+        var listeningOrb = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/skydive_listening.png", UriKind.Absolute));
+        var respondingOrb = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/skydive_responding.png", UriKind.Absolute));
+        Check(listeningOrb.PixelWidth == 512 && listeningOrb.PixelHeight == 512 &&
+              respondingOrb.PixelWidth == 512 && respondingOrb.PixelHeight == 512,
+            "Scheme B1 pure-alpha 512x512 crystal orb PNGs (skydive_listening & skydive_responding) load from assembly resources");
+
+        var ema = new SkydiveAudioLevelEma(alpha: 0.25);
+        double s1 = ema.Step(1.0);
+        double s2 = ema.Step(1.0);
+        ema.Reset();
+        Check(Math.Abs(s1 - 0.25) < 1e-6 && s2 > s1 && ema.Smoothed == 0.0,
+            "SkydiveAudioLevelEma smoothly filters audio RMS and resets cleanly");
+
+        // 8. BackdropContrastResolver + ink bg on/off + pill contrast caching + 67ms wipe exit (macOS c68257b, b14129f, c3d93d0)
+        byte[] darkJpeg = CreateSolidJpeg(320, 180, r: 18, g: 22, b: 30);
+        byte[] lightJpeg = CreateSolidJpeg(320, 180, r: 245, g: 248, b: 252);
+        var darkContrast = BackdropContrastResolver.ResolvePillContrast(
+            entryColor: null, entryBackground: "black", backgroundEnabled: true,
+            explicitBackground: false, targetCanvasPresent: false, backdropJpeg: darkJpeg, normalizedX: 0.5, normalizedY: 0.5);
+        var lightContrast = BackdropContrastResolver.ResolvePillContrast(
+            entryColor: "white", entryBackground: "black", backgroundEnabled: true,
+            explicitBackground: false, targetCanvasPresent: false, backdropJpeg: lightJpeg, normalizedX: 0.5, normalizedY: 0.5);
+        var chromaticKept = BackdropContrastResolver.ResolvePillContrast(
+            entryColor: "cyan", entryBackground: "black", backgroundEnabled: true,
+            explicitBackground: false, targetCanvasPresent: false, backdropJpeg: darkJpeg, normalizedX: 0.5, normalizedY: 0.5);
+        var explicitBgKept = BackdropContrastResolver.ResolvePillContrast(
+            entryColor: "white", entryBackground: "navy", backgroundEnabled: true,
+            explicitBackground: true, targetCanvasPresent: false, backdropJpeg: darkJpeg, normalizedX: 0.5, normalizedY: 0.5);
+        Check(darkContrast == ("black", "white") &&
+              lightContrast == ("white", "black") &&
+              chromaticKept == ("cyan", "black") &&
+              explicitBgKept == ("white", "navy") &&
+              DesktopCanvasWindow.LeftToRightWipeExitDurationMs == 67,
+            "BackdropContrastResolver resolves Rec.709 dark/light auto-contrast, preserves chromatic/explicit tints, and 67ms wipe exit is configured");
+
+        // Verify OverlayPresenter ink bg on/off & per-label contrast caching end-to-end
+        using (var inkOverlay = new OverlayPresenter { AnimateStrokes = false })
+        {
+            var darkFrame = sampleFrame with { Jpeg = darkJpeg };
+            var lightFrame = sampleFrame with { Jpeg = lightJpeg };
+            var rBgOn = await inkOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink bg on"), darkFrame, ct);
+            var rText1Dark = await inkOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 id=p1 160,90:On Dark"), darkFrame, ct);
+            // Re-emitting same id on light frame must keep cached contrast until cleared (PR #8 review fix)
+            var rText1Cached = await inkOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 id=p1 160,90:Still Cached"), lightFrame, ct);
+            var rBgOff = await inkOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink bg off"), lightFrame, ct);
+            var rText1NoBg = await inkOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 id=p2 160,120:No Pill"), lightFrame, ct);
+            Check(rBgOn.Ok && rText1Dark.SummaryJson.Contains("\"bg\":\"white\"", StringComparison.Ordinal) &&
+                  rText1Cached.SummaryJson.Contains("\"bg\":\"white\"", StringComparison.Ordinal) &&
+                  rBgOff.Ok && rText1NoBg.SummaryJson.Contains("\"bg\":\"off\"", StringComparison.Ordinal),
+                "OverlayPresenter: bare ink bg on preserves auto-contrast, caches contrast per ID, and ink bg off disables pill");
+            await inkOverlay.ClearAllAsync(ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        }
+
+        // 9. Multi-display enumeration, TrayController multi-display menu, and live cursor projection (macOS 097d991, 163d924, 903fbb3)
+        var displays = ScreenCaptureService.EnumerateDisplays();
+        Check(displays.Count >= 1 && displays.Any(d => d.IsPrimary) && displays.All(d => d.Bounds.IsValid),
+            $"ScreenCaptureService.EnumerateDisplays discovered {displays.Count} display(s) with valid primary bounds");
+        using (var trayDisplays = new TrayController(ownerWindow: null, desktopAgentModeEnabled: true))
+        {
+            trayDisplays.RefreshDisplayMenu();
+            Check(trayDisplays.DisplayMenuItemCount >= 3,
+                $"TrayController exposes dynamic multi-display submenu ({trayDisplays.DisplayMenuItemCount} items)");
+        }
+        bool projected = DesktopEnvironmentAdapter.TryProjectDesktopPixelToImagePoint(sampleFrame, 640, 360, out var projImg);
+        bool outsideRejected = !DesktopEnvironmentAdapter.TryProjectDesktopPixelToImagePoint(sampleFrame, -50, 100, out _);
+        Check(projected && Math.Abs(projImg.X - 160.0) < 1e-6 && Math.Abs(projImg.Y - 90.0) < 1e-6 && outsideRejected,
+            "DesktopEnvironmentAdapter projects live OS cursor coordinates cleanly onto active frame bounds");
+
+        // 10. Bottom NarrationCapsuleWindow lifecycle + dual-mode exit (macOS 93bea0a PR #13)
+        using (var narration = new NarrationCapsuleWindow())
+        {
+            narration.ShowNarration("正在打开计算器…", hasVisualAnswer: false, isMidTask: true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(narration.CurrentPhase == NarrationPhase.Visible && narration.IsVisible,
+                "NarrationCapsuleWindow displays bottom-center narration capsule on live WPF Dispatcher");
+
+            narration.ShowNarration("计算完成：5535", hasVisualAnswer: true, isMidTask: false);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            narration.Interrupt(NarrationInterruptReason.NewVoiceTurn);
+            Check(narration.LastExitKind == NarrationExitKind.ActiveInterrupt &&
+                  narration.LastInterruptReason == NarrationInterruptReason.NewVoiceTurn,
+                "NarrationCapsuleWindow executes active-interrupt 67ms wipe exit on NewVoiceTurn");
+            await Task.Delay(95, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        }
     }
 
-    private static byte[] CreateSyntheticJpeg(int width, int height)
+    private static byte[] CreateSyntheticJpeg(int width, int height) =>
+        CreateSolidJpeg(width, height, r: 250, g: 245, b: 240);
+
+    private static byte[] CreateSolidJpeg(int width, int height, byte r, byte g, byte b)
     {
         byte[] pixels = new byte[width * height * 4];
         for (int i = 0; i < pixels.Length; i += 4)
         {
-            pixels[i] = 240; pixels[i + 1] = 245; pixels[i + 2] = 250; pixels[i + 3] = 255;
+            pixels[i] = b; pixels[i + 1] = g; pixels[i + 2] = r; pixels[i + 3] = 255;
         }
         var wb = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
         var encoder = new JpegBitmapEncoder { QualityLevel = 80 };

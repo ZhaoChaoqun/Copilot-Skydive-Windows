@@ -192,36 +192,89 @@
             </StackPanel>
         </Border>
 
-        <!-- State C (Listening Cloud Orb) & State D (Working Cloud Orb) + Overlapping Dark Status/Stop Micro-Pill -->
-        <StackPanel x:Name="ActiveOrbHost" HorizontalAlignment="Center" Visibility="Collapsed">
-            <!-- 68px Translucent macOS Cloud+Cursor Orb with Audio-Reactive Halo -->
-            <Grid Width="76" Height="76" HorizontalAlignment="Center" Cursor="Hand"
-                  ToolTip="点击键入指令 · 拖拽移动 · 右键菜单"
-                  MouseLeftButtonDown="OrbMouseDown" MouseLeftButtonUp="OrbMouseUp">
-                <Ellipse x:Name="OrbHalo" Width="74" Height="74" StrokeThickness="2.2" Opacity="0.72">
+        <!-- State C/D: 2-State Scheme B1 Pure-Alpha Crystal Orb (Listening / Muted / Working) + Dark Status/Stop Micro-Pill -->
+        <StackPanel x:Name="ActiveOrbHost" HorizontalAlignment="Center" Margin="0,16,0,0" Visibility="Collapsed">
+            <!-- 68pt Crystal Orb inside 96pt Halo Frame (total 24pt top safe padding so peak RMS + hover halo never clips) -->
+            <Grid x:Name="OrbStage" Width="96" Height="96" HorizontalAlignment="Center" Cursor="Hand"
+                  ToolTip="点击停止语音 · 拖拽移动 · 右键菜单"
+                  MouseLeftButtonDown="OrbMouseDown" MouseLeftButtonUp="OrbMouseUp"
+                  MouseEnter="OrbMouseEnter" MouseLeave="OrbMouseLeave">
+                <Grid.RenderTransform>
+                    <ScaleTransform x:Name="OrbStageScale" CenterX="48" CenterY="48" ScaleX="1" ScaleY="1" />
+                </Grid.RenderTransform>
+
+                <!-- 1. Ambient Radial Halo (cyan while Listening, blue-violet while Working, slate while Muted) -->
+                <Ellipse x:Name="OrbHalo" Width="96" Height="96" IsHitTestVisible="False" Opacity="0.30">
+                    <Ellipse.Fill>
+                        <RadialGradientBrush>
+                            <GradientStop x:Name="OrbHaloInner" Color="#29C7FF" Offset="0.18" />
+                            <GradientStop Color="#0029C7FF" Offset="1.0" />
+                        </RadialGradientBrush>
+                    </Ellipse.Fill>
+                    <Ellipse.RenderTransform>
+                        <ScaleTransform x:Name="OrbHaloScale" CenterX="48" CenterY="48" ScaleX="1" ScaleY="1" />
+                    </Ellipse.RenderTransform>
+                </Ellipse>
+
+                <!-- 2. Translucent Cyan-Blue Acoustic Ripple Ring (expands with EMA-smoothed mic RMS while Listening) -->
+                <Ellipse x:Name="OrbRippleRing" Width="72" Height="72" StrokeThickness="1.2" IsHitTestVisible="False" Opacity="0.35">
                     <Ellipse.Stroke>
                         <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                            <GradientStop Color="#38BDF8" Offset="0" />
-                            <GradientStop Color="#3B82F6" Offset="0.5" />
-                            <GradientStop Color="#818CF8" Offset="1" />
+                            <GradientStop Color="#A861E6FF" Offset="0" />
+                            <GradientStop Color="#4D85A3FF" Offset="1" />
                         </LinearGradientBrush>
                     </Ellipse.Stroke>
                     <Ellipse.RenderTransform>
-                        <ScaleTransform x:Name="OrbHaloScale" CenterX="37" CenterY="37" ScaleX="1" ScaleY="1" />
+                        <ScaleTransform x:Name="OrbRippleScale" CenterX="36" CenterY="36" ScaleX="1" ScaleY="1" />
                     </Ellipse.RenderTransform>
                 </Ellipse>
-                <Image x:Name="ActiveOrbImage" Width="68" Height="68"
-                       Source="pack://application:,,,/Skydive.Windows;component/Assets/brand_mark.png"
-                       RenderOptions.BitmapScalingMode="HighQuality" Stretch="Uniform"
-                       Effect="{StaticResource OrbShadow}">
-                    <Image.RenderTransform>
-                        <ScaleTransform x:Name="OrbImageScale" CenterX="34" CenterY="34" ScaleX="1" ScaleY="1" />
-                    </Image.RenderTransform>
-                </Image>
+
+                <!-- 3. Stacked Pure-Alpha 512x512 Crystal Orb PNGs (structural identity preserved for 0.30s crossfade) -->
+                <Grid Width="76" Height="76" HorizontalAlignment="Center" VerticalAlignment="Center" Effect="{StaticResource OrbShadow}">
+                    <Grid.RenderTransform>
+                        <ScaleTransform x:Name="OrbImageScale" CenterX="38" CenterY="38" ScaleX="1" ScaleY="1" />
+                    </Grid.RenderTransform>
+
+                    <!-- Layer A: Listening Crystal Orb -->
+                    <Image x:Name="ListeningOrbImage" Width="76" Height="76"
+                           Source="pack://application:,,,/Skydive.Windows;component/Assets/skydive_listening.png"
+                           RenderOptions.BitmapScalingMode="HighQuality" Stretch="Uniform" Opacity="1">
+                        <Image.RenderTransform>
+                            <ScaleTransform x:Name="ListeningOrbScale" CenterX="38" CenterY="38" ScaleX="1" ScaleY="1" />
+                        </Image.RenderTransform>
+                    </Image>
+
+                    <!-- Layer B: Working Ribbon Crystal Orb (rotates smoothly at ~9.5s/rev only while Working) -->
+                    <Image x:Name="WorkingOrbImage" Width="74" Height="74"
+                           Source="pack://application:,,,/Skydive.Windows;component/Assets/skydive_responding.png"
+                           RenderOptions.BitmapScalingMode="HighQuality" Stretch="Uniform" Opacity="0">
+                        <Image.RenderTransform>
+                            <RotateTransform x:Name="WorkingOrbRotate" CenterX="37" CenterY="37" Angle="0" />
+                        </Image.RenderTransform>
+                    </Image>
+                </Grid>
+
+                <!-- 4. Compact Hover Stop Affordance Overlay -->
+                <Border x:Name="OrbHoverOverlay" Width="36" Height="36" CornerRadius="18"
+                        Background="#3D000000" HorizontalAlignment="Center" VerticalAlignment="Center"
+                        IsHitTestVisible="False" Opacity="0">
+                    <Rectangle Width="12" Height="12" RadiusX="2.5" RadiusY="2.5" Fill="#F5FFFFFF"
+                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Border>
+
+                <!-- 5. Compact Bottom-Right Muted Corner Badge (inside safe bounds) -->
+                <Border x:Name="MutedBadge" Width="20" Height="20" CornerRadius="10"
+                        Background="#EB2E303B" BorderBrush="#D1FFFFFF" BorderThickness="1"
+                        HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,12,12"
+                        IsHitTestVisible="False" Visibility="Collapsed">
+                    <Path Stroke="#FF7A6B" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                          HorizontalAlignment="Center" VerticalAlignment="Center"
+                          Data="M 4,2.5 A 1.8,1.8 0 0 1 7.6,2.5 L 7.6,6.0 A 1.8,1.8 0 0 1 4,6.0 Z M 2,5.8 A 3.8,3.8 0 0 0 9.6,5.8 M 5.8,9.6 L 5.8,11.2 M 1.5,1.5 L 10.2,10.2" />
+                </Border>
             </Grid>
 
-            <!-- Overlapping 30px Dark Frosted Status & Stop Micro-Pill (matches macOS activeCloudOrbView) -->
-            <Border x:Name="MicroPill" HorizontalAlignment="Center" Margin="0,-10,0,0" MinHeight="30"
+            <!-- Overlapping 30px Dark Frosted Status & Stop Micro-Pill -->
+            <Border x:Name="MicroPill" HorizontalAlignment="Center" Margin="0,-12,0,0" MinHeight="30"
                     Padding="10,4,5,4" CornerRadius="15" Background="#EA111827"
                     BorderBrush="#38FFFFFF" BorderThickness="1" Effect="{StaticResource PillShadow}">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -259,9 +312,9 @@
                                FontSize="12" FontWeight="SemiBold" MaxWidth="220" TextTrimming="CharacterEllipsis"
                                Margin="0,0,7,0" Visibility="Collapsed" />
 
-                    <!-- Solid Circular Stop Button (matches macOS SkydiveStopCircleButton) -->
+                    <!-- Solid Circular Stop Button -->
                     <Button x:Name="StopButton" Click="Stop" Width="22" Height="22" Cursor="Hand"
-                            ToolTip="停止 (Esc / Ctrl+Alt+Escape)" AutomationProperties.Name="停止"
+                            ToolTip="中断当前任务 (双击 Esc / Ctrl+Alt+Escape)" AutomationProperties.Name="停止"
                             Visibility="{Binding IsEnabled, Converter={StaticResource VisibleWhenTrue}}">
                         <Button.Template>
                             <ControlTemplate TargetType="Button">
