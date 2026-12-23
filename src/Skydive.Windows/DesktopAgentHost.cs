@@ -18,6 +18,7 @@ public sealed class DesktopAgentHost : IDisposable
     private readonly Dispatcher _dispatcher;
     private readonly object _sync = new();
     private readonly bool _telemetryEnabled;
+    private readonly AudioMeterDispatchGate _audioMeterDispatchGate = new();
 
     private AzureConnection? _connection;
     private TerraResponsesClient? _model;
@@ -32,6 +33,8 @@ public sealed class DesktopAgentHost : IDisposable
     private PersistentVoiceClient? _voiceClient;
     private CancellationTokenSource? _voiceCts;
     private volatile NarrationCapsuleWindow? _narrationCapsule;
+    private string? _lastStreamingProseText;
+    private string? _lastShownNarrationText;
 
     private bool _desktopAgentMode = true;
     private bool _screenAccessEnabled = true;
@@ -48,6 +51,7 @@ public sealed class DesktopAgentHost : IDisposable
     public event Action<string>? LiveMessageChanged;
     public event Action<string>? ErrorMessageChanged;
     public event Action<double, double>? AudioLevelChanged;
+    public event Action<bool>? VoiceDormancyChanged;
     public event Action<StyleAnswerAction>? AnswerStyleChanged;
 
     public DesktopAgentHost(Dispatcher? dispatcher = null, bool telemetryEnabled = true)
@@ -198,10 +202,12 @@ public sealed class DesktopAgentHost : IDisposable
         var report = await session.SubmitTurnAsync(prompt, fromVoice: false, ct).ConfigureAwait(false);
         TryFlushHtmlReplay();
         if (!string.IsNullOrWhiteSpace(report.FinalSay) &&
-            !(report.StopReason?.StartsWith("error:", StringComparison.Ordinal) ?? false))
+            !(report.StopReason?.StartsWith("error:", StringComparison.Ordinal) ?? false) &&
+            !string.Equals(report.FinalSay.Trim(), _lastShownNarrationText, StringComparison.Ordinal))
         {
             bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
-            ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false);
+            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(session.LatestCapturedFrame?.Jpeg);
+            ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false, usesLightPill: usesLightPill, isStreaming: false);
         }
         return report;
     }
@@ -229,8 +235,15 @@ public sealed class DesktopAgentHost : IDisposable
             ["desktop_control"] = _desktopControlEnabled
         });
 
+        _audioMeterDispatchGate.Reset();
+        VoiceDormancyChanged?.Invoke(false);
+
         var audio = new AudioCaptureEngine();
-        audio.LevelChanged += (rms, peak) => AudioLevelChanged?.Invoke(rms, peak);
+        audio.LevelChanged += (rms, peak) =>
+        {
+            if (_audioMeterDispatchGate.TryFilter((float)rms, (float)peak, out float qRms, out float qPeak))
+                AudioLevelChanged?.Invoke(qRms, qPeak);
+        };
         audio.DiagnosticMessage += msg => DispatchError(msg);
 
         // Pre-warm Entra token, Azure Responses HTTP/2 pool, and local WGC D3D11 pool in parallel while connecting STT.
@@ -249,6 +262,20 @@ public sealed class DesktopAgentHost : IDisposable
         {
             IdleDormancyTimeout = TimeSpan.FromSeconds(60),
             Muted = _voiceMuted
+        };
+
+        voice.TranscriptionConnected += (model, activeVad) =>
+        {
+            _telemetry?.RecordEvent("transcription.connected", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+            {
+                ["model"] = model,
+                ["vad"] = activeVad
+            });
+        };
+
+        voice.DormancyChanged += dormant =>
+        {
+            VoiceDormancyChanged?.Invoke(dormant && _voiceActive);
         };
 
         voice.ShortBurstDiscarded += (discardedMs, thresholdMs) =>
@@ -341,7 +368,7 @@ public sealed class DesktopAgentHost : IDisposable
                     }
                 }
 
-                DispatchMessage(ev.Text);
+                // Never dispatch live partial voice transcripts to the top HUD (macOS parity: zero transcripts on top HUD).
                 return;
             }
 
@@ -375,10 +402,12 @@ public sealed class DesktopAgentHost : IDisposable
                     {
                         DispatchError($"执行失败：{reason[6..]}");
                     }
-                    else if (!string.IsNullOrWhiteSpace(report.FinalSay))
+                    else if (!string.IsNullOrWhiteSpace(report.FinalSay) &&
+                             !string.Equals(report.FinalSay.Trim(), _lastShownNarrationText, StringComparison.Ordinal))
                     {
                         bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
-                        ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false);
+                        bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(session.LatestCapturedFrame?.Jpeg);
+                        ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false, usesLightPill: usesLightPill, isStreaming: false);
                         DispatchMessage(report.FinalSay);
                     }
                 }
@@ -435,6 +464,13 @@ public sealed class DesktopAgentHost : IDisposable
             voice.Dispose();
         }
         cts?.Dispose();
+        _audioMeterDispatchGate.Reset();
+        AudioLevelChanged?.Invoke(0.0, 0.0);
+        VoiceDormancyChanged?.Invoke(false);
+
+        // PR #25: clear lingering desktop `ink text1` pills when stopping voice session (preserving canvas pills & strokes).
+        try { _overlay?.ClearDesktopInkTexts(); } catch { }
+
         RaiseSnapshot("语音已关闭");
     }
 
@@ -494,23 +530,6 @@ public sealed class DesktopAgentHost : IDisposable
         {
             if (_session != null) return _session;
 
-            _connection ??= AzureCliSignIn.Connect();
-            _model ??= new TerraResponsesClient(_connection, new TerraClientOptions(
-                EnableChaining: true,
-                ImageHighWatermark: 40,
-                ImageTargetAfterPrune: 15,
-                ImageEmergencyTarget: 12,
-                DefaultReasoningEffort: "none"));
-            _desktop ??= new DesktopEnvironmentAdapter();
-            _desktop.CursorSpeed = _cursorSpeed;
-            _desktop.TargetMonitorHandle = _targetMonitorHandle;
-            _desktop.ComposerBoundsProvider = _composerBoundsProvider;
-            _desktop.CaptureService.ExcludeFromSettleDiffProvider = () => _overlayCapturable ? _desktop.GetComposerExclusionRect() : null;
-            _desktop.CaptureService.SecondaryExcludeFromSettleDiffProvider = () => _overlayCapturable ? _narrationCapsule?.GetPhysicalBounds() : null;
-            _overlay ??= new OverlayPresenter(_dispatcher) { OverlayCapturable = _overlayCapturable };
-            _overlay.OverlayCapturable = _overlayCapturable;
-            _overlay.AnswerStyleChanged += style => AnswerStyleChanged?.Invoke(style);
-
             string telemetryDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "CopilotSkydive", "telemetry");
@@ -522,6 +541,27 @@ public sealed class DesktopAgentHost : IDisposable
                 ? new TelemetryLogger(telemetryDir, saveFrames: true)
                 : null;
             ITelemetrySink sink = _telemetry != null ? _telemetry : NullTelemetrySink.Instance;
+
+            _connection ??= AzureCliSignIn.Connect();
+            _model ??= new TerraResponsesClient(
+                _connection,
+                TerraClientOptions.FromEnvironment(
+                    enableChaining: true,
+                    defaultReasoningEffort: "none"),
+                sink);
+            _desktop ??= new DesktopEnvironmentAdapter();
+            _desktop.CursorSpeed = _cursorSpeed;
+            _desktop.TargetMonitorHandle = _targetMonitorHandle;
+            _desktop.ComposerBoundsProvider = _composerBoundsProvider;
+            _desktop.CaptureService.ExcludeFromSettleDiffProvider = () => _overlayCapturable ? _desktop.GetComposerExclusionRect() : null;
+            _desktop.CaptureService.SecondaryExcludeFromSettleDiffProvider = () => _overlayCapturable ? _narrationCapsule?.GetPhysicalBounds() : null;
+            _overlay ??= new OverlayPresenter(_dispatcher) { OverlayCapturable = _overlayCapturable };
+            _overlay.OverlayCapturable = _overlayCapturable;
+            _overlay.ExternalAppPidProvider = _desktop.AppTracker.GetActiveExternalAppPid;
+            _overlay.SetActiveExternalAppPid(_desktop.AppTracker.GetActiveExternalAppPid());
+            _desktop.AppTracker.ActiveExternalAppChanged += pid => _overlay?.SetActiveExternalAppPid(pid);
+            _overlay.AnswerStyleChanged += style => AnswerStyleChanged?.Invoke(style);
+
             _archive ??= new ScreenHistoryArchive(Path.Combine(telemetryDir, "archive"));
             _memory ??= new VFSMemoryStore(memoryDir);
 
@@ -551,17 +591,24 @@ public sealed class DesktopAgentHost : IDisposable
                 var merged = snap with { VoiceActive = _voiceActive };
                 SnapshotChanged?.Invoke(merged);
             };
+            _session.NarrationUpdated += OnSessionNarrationUpdated;
             _session.SayUpdated += text =>
             {
                 DispatchMessage(text);
                 if (!string.IsNullOrWhiteSpace(text))
                 {
-                    bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
-                    bool midTask = _session.Snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
-                    ShowNarration(text, hasVisualAnswer: hasVisualOverlay, isMidTask: midTask);
+                    string trimmedSay = text.Trim();
+                    if (!string.Equals(trimmedSay, _lastStreamingProseText, StringComparison.Ordinal))
+                    {
+                        bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
+                        bool midTask = _session.Snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
+                        bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(_session.LatestCapturedFrame?.Jpeg);
+                        ShowNarration(trimmedSay, hasVisualAnswer: hasVisualOverlay, isMidTask: midTask, usesLightPill: usesLightPill, isStreaming: false);
+                    }
                 }
                 else
                 {
+                    _lastStreamingProseText = null;
                     InterruptNarration(NarrationInterruptReason.NewTask);
                 }
             };
@@ -606,21 +653,65 @@ public sealed class DesktopAgentHost : IDisposable
         SnapshotChanged?.Invoke(snap);
     }
 
-    private void ShowNarration(string text, bool hasVisualAnswer, bool isMidTask)
+    private void OnSessionNarrationUpdated(ProseNarrationEvent ev)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(ev.Text))
+            return;
+
+        string trimmed = ev.Text.Trim();
+        if (ev.IsStreaming)
+        {
+            _lastStreamingProseText = trimmed;
+            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(ev.BackdropFrame?.Jpeg);
+            ShowNarration(trimmed, ev.HasFormalVisualAnswer, ev.IsTurnContinuing, usesLightPill, isStreaming: true);
+        }
+        else if (string.Equals(_lastStreamingProseText, trimmed, StringComparison.Ordinal))
+        {
+            CompleteNarrationStream(ev.HasFormalVisualAnswer, ev.IsTurnContinuing);
+        }
+        else
+        {
+            _lastStreamingProseText = trimmed;
+            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(ev.BackdropFrame?.Jpeg);
+            ShowNarration(trimmed, ev.HasFormalVisualAnswer, ev.IsTurnContinuing, usesLightPill, isStreaming: false);
+        }
+    }
+
+    private void ShowNarration(
+        string text,
+        bool hasVisualAnswer,
+        bool isMidTask,
+        bool usesLightPill = false,
+        bool isStreaming = false)
     {
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        _lastShownNarrationText = text.Trim();
+        _ = _dispatcher.InvokeAsync(() =>
+        {
+            if (_disposed) return;
+            _narrationCapsule ??= new NarrationCapsuleWindow { Capturable = _overlayCapturable };
+            _narrationCapsule.ShowNarration(text, hasVisualAnswer, isMidTask, _targetMonitorHandle, usesLightPill, isStreaming);
+        });
+    }
+
+    private void CompleteNarrationStream(bool hasVisualAnswer, bool isMidTask)
+    {
+        if (_disposed || _narrationCapsule == null || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 
         _ = _dispatcher.InvokeAsync(() =>
         {
             if (_disposed) return;
-            _narrationCapsule ??= new NarrationCapsuleWindow { Capturable = _overlayCapturable };
-            _narrationCapsule.ShowNarration(text, hasVisualAnswer, isMidTask, _targetMonitorHandle);
+            _narrationCapsule?.CompleteNarrationStream(hasVisualAnswer, isMidTask);
         });
     }
 
     private void InterruptNarration(NarrationInterruptReason reason)
     {
+        _lastStreamingProseText = null;
+        _lastShownNarrationText = null;
         if (_disposed || _narrationCapsule == null || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 

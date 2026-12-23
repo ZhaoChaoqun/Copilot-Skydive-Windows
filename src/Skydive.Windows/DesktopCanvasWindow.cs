@@ -60,8 +60,33 @@ public sealed class DesktopCanvasWindow : Window
     private bool _isDisposed;
     private int _surfaceOriginPhysX;
     private int _surfaceOriginPhysY;
+    private int? _activeExternalAppPid;
+
+    private LowLevelMouseProc? _mouseHookProc;
+    private nint _mouseHookHandle;
 
     private volatile string _cachedVisibleSummary = string.Empty;
+
+    /// <summary>
+    /// Current active external (non-Skydive) application PID used to scope visibility of desktop `ink text1` pills
+    /// (`null` in headless tests keeps all desktop pills visible, matching macOS PR #25).
+    /// </summary>
+    public int? ActiveExternalAppPid
+    {
+        get => _activeExternalAppPid;
+        set
+        {
+            int? normalized = value is > 0 && value != Environment.ProcessId ? value : null;
+            RunOnUi(() =>
+            {
+                if (_activeExternalAppPid == normalized)
+                    return;
+                _activeExternalAppPid = normalized;
+                if (_labels.Any(static l => l.IsInkText && string.IsNullOrWhiteSpace(l.CanvasId)))
+                    CommitSceneChangeOnUi();
+            });
+        }
+    }
 
     public bool Capturable
     {
@@ -141,6 +166,7 @@ public sealed class DesktopCanvasWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _isDisposed = true;
+        UninstallLeftClickHookOnUi();
         base.OnClosed(e);
     }
 
@@ -224,9 +250,46 @@ public sealed class DesktopCanvasWindow : Window
         return removed;
     });
 
-    public string AddLabel(LabelAction action) => RunOnUi(() =>
+    internal string? FindEnclosingCanvasId(double physX, double physY) => RunOnUi(() =>
+    {
+        for (int i = _canvases.Count - 1; i >= 0; i--)
+        {
+            var c = _canvases[i];
+            if (physX >= c.X && physX <= c.X + c.Width && physY >= c.Y && physY <= c.Y + c.Height)
+                return c.Id;
+        }
+        return null;
+    });
+
+    public string AddLabel(
+        LabelAction action,
+        int? attachedAppPid = null,
+        double? pictureX = null,
+        double? pictureY = null,
+        double? pictureWidth = null,
+        double? pictureHeight = null,
+        double? pictureFontSize = null,
+        double desktopLeft = 0,
+        double desktopTop = 0,
+        double desktopWidth = 1280,
+        double desktopHeight = 720) => RunOnUi(() =>
     {
         string id = string.IsNullOrWhiteSpace(action.Id) ? $"label-{_nextLabelSeq++}" : action.Id.Trim();
+        string? effectiveCanvasId = !string.IsNullOrWhiteSpace(action.CanvasId)
+            ? action.CanvasId.Trim()
+            : (action.IsInkText ? FindEnclosingCanvasId(action.X, action.Y) : null);
+        int? effectiveAttachedPid = effectiveCanvasId is null && attachedAppPid is > 0 && attachedAppPid != Environment.ProcessId
+            ? attachedAppPid
+            : null;
+
+        double picX = pictureX ?? action.X;
+        double picY = pictureY ?? action.Y;
+        double picW = pictureWidth is > 0 ? pictureWidth.Value : 1280.0;
+        double picH = pictureHeight is > 0 ? pictureHeight.Value : 720.0;
+        double picFont = pictureFontSize is > 0 ? pictureFontSize.Value : (action.Size ?? (action.IsInkText ? 17.0 : 17.0));
+        double deskW = desktopWidth > 0 ? desktopWidth : picW;
+        double deskH = desktopHeight > 0 ? desktopHeight : picH;
+
         var item = new LabelSceneItem(
             id,
             action.X,
@@ -237,7 +300,43 @@ public sealed class DesktopCanvasWindow : Window
             action.Size,
             action.Emphasized,
             action.Background,
-            action.CanvasId);
+            effectiveCanvasId,
+            action.IsInkText,
+            action.BackgroundEnabled,
+            effectiveAttachedPid,
+            picX,
+            picY,
+            picW,
+            picH,
+            picFont,
+            desktopLeft,
+            desktopTop,
+            deskW,
+            deskH);
+
+        // PR #25: overlap replacement for `ink text1` entries using estimated picture-space pill bounds,
+        // isolating desktop pills from canvas-scoped entries (and distinct canvases from each other).
+        if (item.IsInkText)
+        {
+            var newBounds = InkTextLayout.EstimatePictureBounds(
+                item.PictureX, item.PictureY, item.Text, item.PictureFontSize, item.BackgroundEnabled, item.PictureWidth);
+            for (int i = _labels.Count - 1; i >= 0; i--)
+            {
+                var existing = _labels[i];
+                if (!existing.IsInkText || string.Equals(existing.Id, id, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!string.Equals(existing.CanvasId, item.CanvasId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var existingBounds = InkTextLayout.EstimatePictureBounds(
+                    existing.PictureX, existing.PictureY, existing.Text, existing.PictureFontSize, existing.BackgroundEnabled, existing.PictureWidth);
+                if (existingBounds.Intersects(newBounds))
+                {
+                    _animatedLabelIds.Remove(existing.Id);
+                    _labels.RemoveAt(i);
+                }
+            }
+        }
 
         int existingIndex = _labels.FindIndex(l => string.Equals(l.Id, id, StringComparison.OrdinalIgnoreCase));
         if (existingIndex >= 0)
@@ -248,6 +347,119 @@ public sealed class DesktopCanvasWindow : Window
         CommitSceneChangeOnUi();
         return id;
     });
+
+    /// <summary>
+    /// Clears stale desktop-scoped `ink text1` entries across all displays while preserving non-text strokes,
+    /// regular labels, and canvas-scoped `ink text1` entries (PR #25). Removed desktop pills exit via 67ms wipe.
+    /// </summary>
+    public IReadOnlyList<string> ClearDesktopInkTexts() => RunOnUi(() =>
+    {
+        var departing = _labels.Where(static l => l.IsInkText && string.IsNullOrWhiteSpace(l.CanvasId)).ToList();
+        if (departing.Count == 0)
+            return (IReadOnlyList<string>)Array.Empty<string>();
+
+        var removedIds = new List<string>(departing.Count);
+        foreach (var item in departing)
+        {
+            _labels.Remove(item);
+            _animatedLabelIds.Remove(item.Id);
+            removedIds.Add(item.Id);
+        }
+
+        StartWipeExitForLabelsOnUi(departing);
+        CommitSceneChangeOnUi();
+        return (IReadOnlyList<string>)removedIds;
+    });
+
+    /// <summary>
+    /// Plain left-click hit test in picture coordinates: dismisses the topmost visible desktop `ink text1` pill
+    /// whose estimated pill bounds (expanded by <paramref name="tolerance"/>) contain (picX, picY) (PR #25).
+    /// </summary>
+    public string? DismissDesktopInkTextAtPicture(double picX, double picY, double tolerance = 8.0) => RunOnUi(() =>
+    {
+        if (!double.IsFinite(picX) || !double.IsFinite(picY))
+            return null;
+
+        for (int i = _labels.Count - 1; i >= 0; i--)
+        {
+            var entry = _labels[i];
+            if (!entry.IsInkText || !string.IsNullOrWhiteSpace(entry.CanvasId))
+                continue;
+            if (!InkTextLayout.IsAttachmentVisible(entry.AttachedAppPid, _activeExternalAppPid))
+                continue;
+
+            var hitRect = InkTextLayout.EstimatePictureBounds(
+                entry.PictureX, entry.PictureY, entry.Text, entry.PictureFontSize, entry.BackgroundEnabled, entry.PictureWidth)
+                .Inflate(tolerance, tolerance);
+            if (hitRect.Contains(picX, picY))
+            {
+                _labels.RemoveAt(i);
+                _animatedLabelIds.Remove(entry.Id);
+                StartWipeExitForLabelsOnUi([entry]);
+                CommitSceneChangeOnUi();
+                return entry.Id;
+            }
+        }
+
+        return null;
+    });
+
+    /// <summary>
+    /// Plain left-click hit test in physical desktop pixel coordinates (used by the non-blocking WH_MOUSE_LL hook):
+    /// projects the physical click point back into each desktop `ink text1` entry's picture coordinate space.
+    /// </summary>
+    public string? DismissDesktopInkTextAtPhysical(double physX, double physY, double tolerancePic = 8.0) => RunOnUi(() =>
+    {
+        if (!double.IsFinite(physX) || !double.IsFinite(physY))
+            return null;
+
+        for (int i = _labels.Count - 1; i >= 0; i--)
+        {
+            var entry = _labels[i];
+            if (!entry.IsInkText || !string.IsNullOrWhiteSpace(entry.CanvasId))
+                continue;
+            if (!InkTextLayout.IsAttachmentVisible(entry.AttachedAppPid, _activeExternalAppPid))
+                continue;
+
+            double scaleX = entry.DesktopWidth > 0 ? entry.PictureWidth / entry.DesktopWidth : 1.0;
+            double scaleY = entry.DesktopHeight > 0 ? entry.PictureHeight / entry.DesktopHeight : 1.0;
+            double picX = (physX - entry.DesktopLeft) * scaleX;
+            double picY = (physY - entry.DesktopTop) * scaleY;
+
+            var hitRect = InkTextLayout.EstimatePictureBounds(
+                entry.PictureX, entry.PictureY, entry.Text, entry.PictureFontSize, entry.BackgroundEnabled, entry.PictureWidth)
+                .Inflate(tolerancePic, tolerancePic);
+            if (hitRect.Contains(picX, picY))
+            {
+                _labels.RemoveAt(i);
+                _animatedLabelIds.Remove(entry.Id);
+                StartWipeExitForLabelsOnUi([entry]);
+                CommitSceneChangeOnUi();
+                return entry.Id;
+            }
+        }
+
+        return null;
+    });
+
+    internal IReadOnlyList<string> GetVisibleDesktopInkLabelTexts() => RunOnUi(() =>
+        _labels
+            .Where(l => l.IsInkText && string.IsNullOrWhiteSpace(l.CanvasId) &&
+                        InkTextLayout.IsAttachmentVisible(l.AttachedAppPid, _activeExternalAppPid))
+            .Select(static l => l.Text)
+            .ToArray());
+
+    internal IReadOnlyList<string> GetAllInkLabelTexts() => RunOnUi(() =>
+        _labels.Where(static l => l.IsInkText).Select(static l => l.Text).ToArray());
+
+    internal int? GetInkLabelAttachedPid(string text) => RunOnUi(() =>
+        _labels.FirstOrDefault(l => l.IsInkText && string.Equals(l.Text, text, StringComparison.Ordinal))?.AttachedAppPid);
+
+    internal IReadOnlyList<string> GetCanvasInkLabelTexts(string canvasId) => RunOnUi(() =>
+        _labels
+            .Where(l => l.IsInkText && string.Equals(l.CanvasId, canvasId, StringComparison.OrdinalIgnoreCase))
+            .Select(static l => l.Text)
+            .ToArray());
 
     public int ClearLabels() => RunOnUi(() =>
     {
@@ -759,12 +971,19 @@ public sealed class DesktopCanvasWindow : Window
     }
 
     private bool HasAnyVisibleItems() =>
-        _highlights.Count > 0 || _cards.Count > 0 || _labels.Count > 0 ||
+        _highlights.Count > 0 || _cards.Count > 0 ||
+        _labels.Any(IsLabelVisibleForActiveApp) ||
         _shapes.Count > 0 || _platters.Count > 0 || _canvases.Count > 0;
+
+    private bool IsLabelVisibleForActiveApp(LabelSceneItem label) =>
+        !label.IsInkText ||
+        !string.IsNullOrWhiteSpace(label.CanvasId) ||
+        InkTextLayout.IsAttachmentVisible(label.AttachedAppPid, _activeExternalAppPid);
 
     private void CommitSceneChangeOnUi()
     {
         RebuildSummaryCacheOnUi();
+        UpdateLeftClickHookOnUi();
 
         if (!HasAnyVisibleItems())
         {
@@ -777,6 +996,53 @@ public sealed class DesktopCanvasWindow : Window
         EnsureOverlayWindowReadyOnUi();
         SyncSurfaceBoundsOnUi();
         RenderSceneOnUi();
+    }
+
+    private void UpdateLeftClickHookOnUi()
+    {
+        bool needHook = !_isDisposed &&
+                        _labels.Any(l => l.IsInkText && string.IsNullOrWhiteSpace(l.CanvasId) &&
+                                         InkTextLayout.IsAttachmentVisible(l.AttachedAppPid, _activeExternalAppPid));
+        if (needHook)
+        {
+            if (_mouseHookHandle == nint.Zero)
+            {
+                _mouseHookProc ??= MouseHookCallback;
+                _mouseHookHandle = SetWindowsHookExW(WH_MOUSE_LL, _mouseHookProc, nint.Zero, 0);
+            }
+        }
+        else
+        {
+            UninstallLeftClickHookOnUi();
+        }
+    }
+
+    private void UninstallLeftClickHookOnUi()
+    {
+        if (_mouseHookHandle != nint.Zero)
+        {
+            UnhookWindowsHookEx(_mouseHookHandle);
+            _mouseHookHandle = nint.Zero;
+        }
+    }
+
+    private nint MouseHookCallback(int nCode, nint wParam, nint lParam)
+    {
+        if (nCode >= 0 && wParam == (nint)WM_LBUTTONDOWN && !_isDisposed)
+        {
+            var hookStruct = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+            int clickX = hookStruct.Pt.X;
+            int clickY = hookStruct.Pt.Y;
+            if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+            {
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_isDisposed)
+                        DismissDesktopInkTextAtPhysical(clickX, clickY);
+                });
+            }
+        }
+        return CallNextHookEx(_mouseHookHandle, nCode, wParam, lParam);
     }
 
     private void EnsureOverlayWindowReadyOnUi()
@@ -889,7 +1155,10 @@ public sealed class DesktopCanvasWindow : Window
             RenderHighlight(hl, m11, m22);
 
         foreach (var label in _labels)
-            RenderLabel(label, m11, m22);
+        {
+            if (IsLabelVisibleForActiveApp(label))
+                RenderLabel(label, m11, m22);
+        }
 
         if (_cards.Count > 0)
             RenderCardStack(m11, m22);
@@ -2098,7 +2367,19 @@ public sealed class DesktopCanvasWindow : Window
         double? Size,
         bool Emphasized,
         string? Background,
-        string? CanvasId);
+        string? CanvasId,
+        bool IsInkText = false,
+        bool BackgroundEnabled = true,
+        int? AttachedAppPid = null,
+        double PictureX = 0,
+        double PictureY = 0,
+        double PictureWidth = 1280,
+        double PictureHeight = 720,
+        double PictureFontSize = 17,
+        double DesktopLeft = 0,
+        double DesktopTop = 0,
+        double DesktopWidth = 1280,
+        double DesktopHeight = 720);
 
     private sealed record PlatterSceneItem(
         string Id,
@@ -2169,9 +2450,30 @@ public sealed class DesktopCanvasWindow : Window
     private const uint SPI_GETWORKAREA = 0x0030;
     private const int WM_MOUSEACTIVATE = 0x0021;
     private const int WM_NCHITTEST = 0x0084;
+    private const int WH_MOUSE_LL = 14;
+    private const int WM_LBUTTONDOWN = 0x0201;
     private static readonly nint HWND_TOPMOST = new(-1);
     private static readonly nint MA_NOACTIVATE = new(3);
     private static readonly nint HTTRANSPARENT = new(-1);
+
+    private delegate nint LowLevelMouseProc(int nCode, nint wParam, nint lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MSLLHOOKSTRUCT
+    {
+        public NativePoint Pt;
+        public uint MouseData;
+        public uint Flags;
+        public uint Time;
+        public nint DwExtraInfo;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeRect
@@ -2199,4 +2501,13 @@ public sealed class DesktopCanvasWindow : Window
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, out NativeRect pvParam, uint fWinIni);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint SetWindowsHookExW(int idHook, LowLevelMouseProc lpfn, nint hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnhookWindowsHookEx(nint hhk);
+
+    [DllImport("user32.dll")]
+    private static extern nint CallNextHookEx(nint hhk, int nCode, nint wParam, nint lParam);
 }

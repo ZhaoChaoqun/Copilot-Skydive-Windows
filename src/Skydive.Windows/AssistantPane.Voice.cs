@@ -125,7 +125,7 @@ public partial class AssistantPane
                     Interim.Visibility = Visibility.Visible;
                     Interim.Text = update.Text;
                     Interim.ScrollToEnd();
-                    HudMessage?.Invoke(update.Text);
+                    // Never emit live voice transcripts onto the top HUD (macOS parity: no transcripts on top HUD).
                 });
                 string final;
                 try { final = (await _listen(Connection, progress, run.Token)).Trim(); }

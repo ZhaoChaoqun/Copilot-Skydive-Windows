@@ -26,6 +26,9 @@ public sealed class ExternalAppTracker : IDisposable
 
     private sealed record TrackedWindow(nint Hwnd, int Pid, string App, string Title, PixelRect Bounds);
 
+    /// <summary>Raised when the active external (non-Skydive) foreground application PID changes (PR #25).</summary>
+    public event Action<int>? ActiveExternalAppChanged;
+
     public ExternalAppTracker()
     {
         _winEventCallback = OnForegroundChanged;
@@ -67,10 +70,37 @@ public sealed class ExternalAppTracker : IDisposable
         if (info.Pid <= 0 || info.Pid == Environment.ProcessId)
             return;
 
+        bool pidChanged;
         lock (_gate)
         {
+            pidChanged = _lastExternal?.Pid != info.Pid;
             _lastExternal = new TrackedWindow(info.Hwnd, info.Pid, info.App, info.Title, info.Bounds);
         }
+
+        if (pidChanged)
+            ActiveExternalAppChanged?.Invoke(info.Pid);
+    }
+
+    /// <summary>
+    /// Returns the live frontmost external (non-Skydive) process ID, falling back to the last remembered
+    /// external app PID when Skydive itself is focused, or <c>null</c> if unavailable (PR #25).
+    /// </summary>
+    public int? GetActiveExternalAppPid()
+    {
+        nint fg = GetForegroundWindow();
+        if (fg != 0 && GetWindowThreadProcessId(fg, out int fgPid) != 0 && fgPid > 0 && fgPid != Environment.ProcessId)
+        {
+            RememberWindow(fg);
+            return fgPid;
+        }
+
+        lock (_gate)
+        {
+            if (_lastExternal is { Pid: > 0 } remembered && remembered.Pid != Environment.ProcessId)
+                return remembered.Pid;
+        }
+
+        return null;
     }
 
     public (nint Hwnd, int Pid, string App, string Title, PixelRect Bounds) GetCurrentForegroundInfo()

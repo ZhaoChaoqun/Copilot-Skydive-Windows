@@ -10,13 +10,73 @@ public sealed record TerraClientOptions(
     bool EnableChaining = true,
     string Model = AzureConnection.ChatModel,
     int MaxOutputTokens = 4096,
-    int ImageHighWatermark = 40,
-    int ImageTargetAfterPrune = 15,
-    int ImageEmergencyTarget = 12,
+    int ImageHighWatermark = TerraConversationWindow.DefaultImageWatermarkThreshold,
+    int ImageTargetAfterPrune = TerraConversationWindow.DefaultImageWatermarkRetainCount,
+    int ImageEmergencyTarget = TerraConversationWindow.ImageLimitRecoveryRetainCount,
     TimeSpan? RequestTimeout = null,
     string? DefaultReasoningEffort = null,
     int ItemHighWatermark = 160,
-    int ItemTargetAfterPrune = 80);
+    int ItemTargetAfterPrune = 80,
+    int? MaxRetainedScreenshots = null)
+{
+    public const string ImageWatermarkThresholdEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD";
+    public const string ImageWatermarkRetainEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN";
+
+    /// <summary>
+    /// Resolves <see cref="TerraClientOptions"/> applying `SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD` (default 24)
+    /// and `SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN` (default 8, clamped strictly below threshold) per macOS PR #24.
+    /// </summary>
+    public static TerraClientOptions FromEnvironment(
+        Func<string, string?>? envReader = null,
+        bool enableChaining = true,
+        string model = AzureConnection.ChatModel,
+        int maxOutputTokens = 4096,
+        TimeSpan? requestTimeout = null,
+        string? defaultReasoningEffort = null,
+        int? maxRetainedScreenshots = null)
+    {
+        envReader ??= Environment.GetEnvironmentVariable;
+        int threshold = ResolveWatermarkThreshold(envReader(ImageWatermarkThresholdEnvVar));
+        int retain = ResolveWatermarkRetainCount(envReader(ImageWatermarkRetainEnvVar), threshold);
+        return new TerraClientOptions(
+            EnableChaining: enableChaining,
+            Model: model,
+            MaxOutputTokens: maxOutputTokens,
+            ImageHighWatermark: threshold,
+            ImageTargetAfterPrune: retain,
+            ImageEmergencyTarget: TerraConversationWindow.ImageLimitRecoveryRetainCount,
+            RequestTimeout: requestTimeout,
+            DefaultReasoningEffort: defaultReasoningEffort,
+            MaxRetainedScreenshots: maxRetainedScreenshots);
+    }
+
+    public static int ResolveWatermarkThreshold(string? raw)
+    {
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            int.TryParse(raw.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int v) &&
+            v >= 2)
+        {
+            return TerraConversationWindow.ClampWatermarkThreshold(v);
+        }
+        return TerraConversationWindow.DefaultImageWatermarkThreshold;
+    }
+
+    public static int ResolveWatermarkRetainCount(string? raw, int threshold)
+    {
+        int requested;
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            int.TryParse(raw.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int v) &&
+            v >= TerraConversationWindow.MinRetainedScreenshots)
+        {
+            requested = v;
+        }
+        else
+        {
+            requested = TerraConversationWindow.DefaultImageWatermarkRetainCount;
+        }
+        return TerraConversationWindow.ClampWatermarkRetainCount(requested, threshold);
+    }
+}
 
 public sealed record ConversationMessageSnapshot(
     string Role,
@@ -27,6 +87,23 @@ public sealed record ConversationMessageSnapshot(
 public sealed class TerraConversationWindow
 {
     public const string PrunedImagePlaceholder = "[earlier image pruned]";
+    public const int DefaultImageWatermarkThreshold = 24;
+    public const int DefaultImageWatermarkRetainCount = 8;
+    public const int ImageLimitRecoveryRetainCount = 12;
+    public const int MinRetainedScreenshots = 1;
+    public const int MaxAllowedRetainedScreenshots = 64;
+
+    public static int ClampScreenshotLimit(int value) =>
+        Math.Clamp(value, MinRetainedScreenshots, MaxAllowedRetainedScreenshots);
+
+    public static int ClampWatermarkThreshold(int value) =>
+        Math.Clamp(value, 2, MaxAllowedRetainedScreenshots);
+
+    public static int ClampWatermarkRetainCount(int value, int threshold)
+    {
+        int clampedThreshold = ClampWatermarkThreshold(threshold);
+        return Math.Clamp(value, MinRetainedScreenshots, clampedThreshold - 1);
+    }
 
     private abstract record ContentPart;
     private sealed record TextPart(string Text) : ContentPart;
@@ -45,12 +122,14 @@ public sealed class TerraConversationWindow
         int startIndex,
         string? previousResponseId,
         bool chainInvalidated,
-        int prunedItemCountBefore)
+        int prunedItemCountBefore,
+        int prunedScreenshotCountBefore)
     {
         public int StartIndex { get; } = startIndex;
         public string? PreviousResponseId { get; } = previousResponseId;
         public bool ChainInvalidated { get; } = chainInvalidated;
         public int PrunedItemCountBefore { get; } = prunedItemCountBefore;
+        public int PrunedScreenshotCountBefore { get; } = prunedScreenshotCountBefore;
         public List<MessageItem>? ItemsSnapshotBeforeItemPrune { get; set; }
         public List<PrunedImageBackup> PrunedBackups { get; } = [];
     }
@@ -59,28 +138,42 @@ public sealed class TerraConversationWindow
     private PendingTurnCheckpoint? _pendingTurn;
 
     public TerraConversationWindow(
-        int highWatermark = 40,
-        int targetAfterPrune = 15,
+        int highWatermark = DefaultImageWatermarkThreshold,
+        int targetAfterPrune = DefaultImageWatermarkRetainCount,
         int itemHighWatermark = 160,
-        int itemTargetAfterPrune = 80)
+        int itemTargetAfterPrune = 80,
+        int? maxRetainedScreenshots = null)
     {
         if (highWatermark < 1)
             throw new ArgumentOutOfRangeException(nameof(highWatermark), "High watermark must be >= 1.");
         if (targetAfterPrune < 0 || targetAfterPrune > highWatermark)
             throw new ArgumentOutOfRangeException(nameof(targetAfterPrune), "Target after prune must be between 0 and highWatermark.");
 
-        HighWatermark = highWatermark;
-        TargetAfterPrune = targetAfterPrune;
+        if (highWatermark >= 2 && targetAfterPrune >= MinRetainedScreenshots)
+        {
+            int clampedThreshold = ClampWatermarkThreshold(highWatermark);
+            HighWatermark = clampedThreshold;
+            TargetAfterPrune = ClampWatermarkRetainCount(targetAfterPrune, clampedThreshold);
+        }
+        else
+        {
+            HighWatermark = highWatermark;
+            TargetAfterPrune = targetAfterPrune;
+        }
+        MaxRetainedScreenshots = maxRetainedScreenshots.HasValue ? ClampScreenshotLimit(maxRetainedScreenshots.Value) : null;
         ItemHighWatermark = Math.Max(4, itemHighWatermark);
         ItemTargetAfterPrune = Math.Clamp(itemTargetAfterPrune, 1, ItemHighWatermark - 2);
     }
 
     public int HighWatermark { get; }
     public int TargetAfterPrune { get; }
+    public int? MaxRetainedScreenshots { get; }
     public int ItemHighWatermark { get; }
     public int ItemTargetAfterPrune { get; }
     public int ItemCount => _items.Count;
     public int PrunedItemCount { get; private set; }
+    public int PrunedScreenshotCount { get; private set; }
+    public int LastPrunedScreenshotCount { get; private set; }
     public int ImageCount => CountImages();
     public string? PreviousResponseId { get; private set; }
     public bool ChainInvalidated { get; private set; }
@@ -88,7 +181,8 @@ public sealed class TerraConversationWindow
 
     public bool AppendUserTurn(string userText, IReadOnlyList<FrameAttachment>? images = null, bool isContinuation = false)
     {
-        var checkpoint = new PendingTurnCheckpoint(_items.Count, PreviousResponseId, ChainInvalidated, PrunedItemCount);
+        var checkpoint = new PendingTurnCheckpoint(_items.Count, PreviousResponseId, ChainInvalidated, PrunedItemCount, PrunedScreenshotCount);
+        LastPrunedScreenshotCount = 0;
         var parts = new List<ContentPart>();
 
         if (!string.IsNullOrEmpty(userText))
@@ -147,6 +241,8 @@ public sealed class TerraConversationWindow
             }
         }
 
+        PrunedScreenshotCount = checkpoint.PrunedScreenshotCountBefore;
+        LastPrunedScreenshotCount = 0;
         PreviousResponseId = checkpoint.PreviousResponseId;
         ChainInvalidated = checkpoint.ChainInvalidated;
         _pendingTurn = null;
@@ -158,12 +254,17 @@ public sealed class TerraConversationWindow
 
     public bool PruneIfNeeded() => PruneIfNeededCore(_pendingTurn);
 
-    public int EmergencyPrune(int target = 12)
+    public int EmergencyPrune(int target = ImageLimitRecoveryRetainCount)
     {
         if (target < 0)
             throw new ArgumentOutOfRangeException(nameof(target), "Target image count cannot be negative.");
 
         int pruned = PruneOldestImagesTo(target, _pendingTurn);
+        if (pruned > 0)
+        {
+            PrunedScreenshotCount += pruned;
+            LastPrunedScreenshotCount = pruned;
+        }
         InvalidateChain();
         return pruned;
     }
@@ -179,6 +280,8 @@ public sealed class TerraConversationWindow
         _items.Clear();
         _pendingTurn = null;
         PrunedItemCount = 0;
+        PrunedScreenshotCount = 0;
+        LastPrunedScreenshotCount = 0;
         PreviousResponseId = null;
         ChainInvalidated = false;
     }
@@ -281,12 +384,30 @@ public sealed class TerraConversationWindow
 
     private bool PruneIfNeededCore(PendingTurnCheckpoint? checkpoint)
     {
+        if (MaxRetainedScreenshots is { } slidingCap)
+        {
+            if (CountImages() <= slidingCap)
+                return false;
+            int slidingPruned = PruneOldestImagesTo(slidingCap, checkpoint);
+            if (slidingPruned > 0)
+            {
+                PrunedScreenshotCount += slidingPruned;
+                LastPrunedScreenshotCount = slidingPruned;
+                InvalidateChain();
+            }
+            return slidingPruned > 0;
+        }
+
         if (CountImages() < HighWatermark)
             return false;
 
         int pruned = PruneOldestImagesTo(TargetAfterPrune, checkpoint);
         if (pruned > 0)
+        {
+            PrunedScreenshotCount += pruned;
+            LastPrunedScreenshotCount = pruned;
             InvalidateChain();
+        }
         return pruned > 0;
     }
 
@@ -341,26 +462,29 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
     private readonly AzureConnection _connection;
     private readonly TerraClientOptions _options;
+    private readonly ITelemetrySink _telemetry;
     private readonly HttpClient _client;
     private readonly TerraConversationWindow _window;
     private long _lastPreWarmUtcTicks;
     private int _preWarmInFlight;
 
-    public TerraResponsesClient(AzureConnection connection, TerraClientOptions? options = null)
-        : this(connection, AzureConnection.CreateHandler(), options)
+    public TerraResponsesClient(AzureConnection connection, TerraClientOptions? options = null, ITelemetrySink? telemetry = null)
+        : this(connection, AzureConnection.CreateHandler(), options, telemetry)
     {
     }
 
-    internal TerraResponsesClient(AzureConnection connection, HttpMessageHandler handler, TerraClientOptions? options = null)
+    internal TerraResponsesClient(AzureConnection connection, HttpMessageHandler handler, TerraClientOptions? options = null, ITelemetrySink? telemetry = null)
     {
         _connection = connection ?? throw new ArgumentNullException(nameof(connection));
         ArgumentNullException.ThrowIfNull(handler);
         _options = options ?? new TerraClientOptions();
+        _telemetry = telemetry ?? NullTelemetrySink.Instance;
         _window = new TerraConversationWindow(
             _options.ImageHighWatermark,
             _options.ImageTargetAfterPrune,
             _options.ItemHighWatermark,
-            _options.ItemTargetAfterPrune);
+            _options.ItemTargetAfterPrune,
+            _options.MaxRetainedScreenshots);
         _client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
     }
 
@@ -430,6 +554,18 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         var authorization = await _connection.AuthorizeAsync(ct).ConfigureAwait(false);
 
         _window.AppendUserTurn(request.UserText ?? string.Empty, request.Images, request.IsContinuation);
+        if (_window.LastPrunedScreenshotCount > 0)
+        {
+            _telemetry.RecordEvent("terra.image_watermark_pruned", 0, new Dictionary<string, object?>
+            {
+                ["pruned_count"] = _window.LastPrunedScreenshotCount,
+                ["retained_count"] = _window.ImageCount,
+                ["total_pruned"] = _window.PrunedScreenshotCount,
+                ["threshold"] = _window.HighWatermark,
+                ["retain_target"] = _window.TargetAfterPrune,
+                ["mode"] = _window.MaxRetainedScreenshots.HasValue ? "sliding_window" : "batch_watermark"
+            });
+        }
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(_options.RequestTimeout ?? TimeSpan.FromSeconds(90));
@@ -514,6 +650,20 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                                 _window.CommitAssistantTurn(
                                     outcome.FullText,
                                     _options.EnableChaining ? outcome.ResponseId : null);
+
+                                if (outcome.Usage is { } usage)
+                                {
+                                    _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
+                                    {
+                                        ["model"] = _options.Model,
+                                        ["reasoning_effort"] = reasoningEffort ?? "none",
+                                        ["input_tokens"] = usage.InputTokens,
+                                        ["cached_tokens"] = usage.CachedTokens,
+                                        ["output_tokens"] = usage.OutputTokens,
+                                        ["reasoning_tokens"] = usage.ReasoningTokens,
+                                        ["active_image_count"] = _window.ImageCount
+                                    });
+                                }
                             }
                             else
                             {
@@ -777,7 +927,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     if (string.IsNullOrWhiteSpace(finalText))
                         throw InvalidEvent("response.completed contained empty output text.");
 
-                    return new ModelTurnOutcome(finalText, _responseId, "completed", CompletedCleanly: true);
+                    ModelTokenUsage? usage = ParseUsage(response);
+                    return new ModelTurnOutcome(finalText, _responseId, "completed", CompletedCleanly: true, Usage: usage);
                 }
 
                 case "response.failed":
@@ -835,6 +986,26 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 return;
             _text.Append(delta);
             onTextDelta(delta);
+        }
+
+        private static ModelTokenUsage? ParseUsage(JsonElement response)
+        {
+            if (response.ValueKind != JsonValueKind.Object ||
+                !response.TryGetProperty("usage", out var usage) ||
+                usage.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            int inputTokens = IntField(usage, "input_tokens");
+            int outputTokens = IntField(usage, "output_tokens");
+            int cachedTokens = usage.TryGetProperty("input_tokens_details", out var inDetails)
+                ? IntField(inDetails, "cached_tokens")
+                : 0;
+            int reasoningTokens = usage.TryGetProperty("output_tokens_details", out var outDetails)
+                ? IntField(outDetails, "reasoning_tokens")
+                : 0;
+            return new ModelTokenUsage(inputTokens, cachedTokens, outputTokens, reasoningTokens);
         }
 
         private static string? Field(JsonElement item, string name) =>

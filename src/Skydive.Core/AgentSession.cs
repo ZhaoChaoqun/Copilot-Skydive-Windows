@@ -78,6 +78,7 @@ public sealed class AgentSession : IDisposable
 
     private TurnRunState? _activeTurn;
     private PrefetchedFrame? _prefetchedFrame;
+    private CapturedFrame? _latestCapturedFrame;
     private AgentHudSnapshot _snapshot;
     private long _turnEpoch;
     private int _turnCounter;
@@ -134,6 +135,10 @@ public sealed class AgentSession : IDisposable
     public event Action<AgentHudSnapshot>? SnapshotChanged;
 
     public event Action<string>? SayUpdated;
+
+    public event Action<ProseNarrationEvent>? NarrationUpdated;
+
+    public CapturedFrame? LatestCapturedFrame => Volatile.Read(ref _latestCapturedFrame);
 
     public bool ScreenAccessEnabled
     {
@@ -308,6 +313,10 @@ public sealed class AgentSession : IDisposable
             // Auto-register user goal into the task queue; any interrupted prior active task becomes Queued.
             string turnTaskId = _tasks.EnqueueAndActivate(userInput);
 
+            // PR #25: auto-clear stale desktop-scoped `ink text1` pills across all displays on every new turn
+            // while preserving non-text strokes and canvas-scoped `ink text1` pills.
+            try { _overlay.ClearDesktopInkTexts(); } catch { }
+
             var startFields = new Dictionary<string, object?>
             {
                 ["user_input"] = userInput,
@@ -380,6 +389,7 @@ public sealed class AgentSession : IDisposable
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
                 RecordFullFrameDimensions(activeFrame!, ref lastFullFrameWidth, ref lastFullFrameHeight);
+                Volatile.Write(ref _latestCapturedFrame, activeFrame);
 
                 int seq = _archive.RecordFrame(
                     activeFrame!.Jpeg,
@@ -428,6 +438,7 @@ public sealed class AgentSession : IDisposable
             int maxBatchCommands = _options.MaxCommandsPerBatch <= 0 ? int.MaxValue : _options.MaxCommandsPerBatch;
             int consecutiveParseErrorSteps = 0;
             double? lastModelRttSeconds = null;
+            bool turnHasFormalVisualAnswer = false;
 
             for (int step = 0; step < maxSteps; step++)
             {
@@ -483,6 +494,8 @@ public sealed class AgentSession : IDisposable
 
                 IWireStreamParser parser = _wire.CreateResilientStreamParser();
                 var parsedCommands = new List<WireCommand>();
+                var stepProseLines = new List<string>();
+                string? latestStepProse = null;
                 var liveSayBuilder = new StringBuilder();
                 bool suppressLiveSay = false;
                 bool liveSayEmittedInStep = false;
@@ -502,6 +515,26 @@ public sealed class AgentSession : IDisposable
                     foreach (WireCommand cmd in newlyParsed)
                     {
                         parsedCommands.Add(cmd);
+
+                        if (cmd.Action is ProseNarrationAction prose)
+                        {
+                            string trimmedProse = prose.Text.Trim();
+                            if (!string.IsNullOrEmpty(trimmedProse))
+                            {
+                                stepProseLines.Add(trimmedProse);
+                                latestStepProse = trimmedProse;
+                                EmitNarration(new ProseNarrationEvent(
+                                    Text: trimmedProse,
+                                    IsStreaming: true,
+                                    HasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                                    IsTurnContinuing: true,
+                                    BackdropFrame: activeFrame));
+                            }
+                            continue;
+                        }
+
+                        if (cmd.Action is LabelAction { IsInkText: true } or PlatterAction)
+                            turnHasFormalVisualAnswer = true;
 
                         if (liveOverlayStreamingActive && _wire.IsOverlayTool(cmd.ToolName))
                         {
@@ -642,15 +675,27 @@ public sealed class AgentSession : IDisposable
                     ["raw_wire"] = stepRawWire.ToString()
                 });
 
-                // Plain text reply (zero Wire commands parsed).
-                if (parsedCommands.Count == 0)
+                // Plain text / prose-only reply (zero non-prose Wire commands parsed).
+                bool hasNonProseCommands = parsedCommands.Any(static c => c.Action is not ProseNarrationAction);
+                if (!hasNonProseCommands)
                 {
                     if (_desktop.HeldInputs.Count > 0)
                         await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
 
-                    string plainText = (outcome.FullText ?? string.Empty).Trim();
-                    if (!string.IsNullOrEmpty(plainText) && plainText != lastEmittedSay)
-                        EmitSay(plainText);
+                    string plainText = stepProseLines.Count > 0
+                        ? string.Join("\n", stepProseLines)
+                        : (outcome.FullText ?? string.Empty).Trim();
+                    if (!string.IsNullOrEmpty(plainText))
+                    {
+                        EmitNarration(new ProseNarrationEvent(
+                            Text: plainText,
+                            IsStreaming: false,
+                            HasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                            IsTurnContinuing: false,
+                            BackdropFrame: activeFrame));
+                        if (plainText != lastEmittedSay)
+                            EmitSay(plainText);
+                    }
 
                     return CompleteTurn(
                         currentTurn,
@@ -687,6 +732,12 @@ public sealed class AgentSession : IDisposable
                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
                     WireCommand cmd = parsedCommands[i];
+
+                    if (cmd.Action is ProseNarrationAction)
+                    {
+                        executedCommands.Add(cmd);
+                        continue;
+                    }
 
                     if (batchCommandsRun >= maxBatchCommands)
                     {
@@ -813,6 +864,7 @@ public sealed class AgentSession : IDisposable
                             totalCaptureMs += capSw.ElapsedMilliseconds;
 
                             activeFrame = captured;
+                            Volatile.Write(ref _latestCapturedFrame, captured);
                             RecordFullFrameDimensions(captured, ref lastFullFrameWidth, ref lastFullFrameHeight);
                             InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                             needsPostActionSettle = false;
@@ -874,6 +926,7 @@ public sealed class AgentSession : IDisposable
                                 totalCaptureMs += capSw.ElapsedMilliseconds;
 
                                 activeFrame = zoomed;
+                                Volatile.Write(ref _latestCapturedFrame, zoomed);
                                 InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                                 needsPostActionSettle = false;
                                 lastClickImagePoint = null;
@@ -925,6 +978,7 @@ public sealed class AgentSession : IDisposable
                             totalCaptureMs += waitSw.ElapsedMilliseconds;
 
                             activeFrame = settledFrame;
+                            Volatile.Write(ref _latestCapturedFrame, settledFrame);
                             RecordFullFrameDimensions(settledFrame, ref lastFullFrameWidth, ref lastFullFrameHeight);
                             if (changed)
                                 InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
@@ -1031,6 +1085,18 @@ public sealed class AgentSession : IDisposable
 
                             CapturedFrame frameForAction = activeFrame ?? CreateSyntheticEmptyFrame(_desktop);
                             totalToolCalls++;
+
+                            // PR #25: plain left-click dismisses hit desktop `ink text1` pill before/alongside click.
+                            if (cmd.Action is ClickAction clickAct &&
+                                string.Equals(clickAct.Button, "left", StringComparison.OrdinalIgnoreCase) &&
+                                anchoredImagePoint is { } clickAnchorImg)
+                            {
+                                try
+                                {
+                                    _overlay.TryDismissDesktopInkTextAt(clickAnchorImg.X, clickAnchorImg.Y, activeFrame);
+                                }
+                                catch { }
+                            }
 
                             result = await _desktop.ExecuteDesktopActionAsync(
                                 cmd,
@@ -1159,7 +1225,7 @@ public sealed class AgentSession : IDisposable
 
                 // Track consecutive pure parse-error self-correction retries (cap at 2 to prevent infinite syntax loops).
                 bool onlyParseErrors = executedCommands.Count > 0 &&
-                                       executedCommands.All(static c => c.Action is InvalidCommandAction or SayAction or DoneAction) &&
+                                       executedCommands.All(static c => c.Action is InvalidCommandAction or SayAction or DoneAction or ProseNarrationAction) &&
                                        executedCommands.Any(static c => c.Action is InvalidCommandAction);
                 if (onlyParseErrors)
                 {
@@ -1202,6 +1268,16 @@ public sealed class AgentSession : IDisposable
                         ? string.Join("\n", batchSayLines)
                         : string.Empty;
 
+                    if (latestStepProse is not null && string.IsNullOrEmpty(finalSay))
+                    {
+                        EmitNarration(new ProseNarrationEvent(
+                            Text: latestStepProse,
+                            IsStreaming: false,
+                            HasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                            IsTurnContinuing: false,
+                            BackdropFrame: activeFrame));
+                    }
+
                     if (finalSay != lastEmittedSay)
                         EmitSay(finalSay);
 
@@ -1219,6 +1295,16 @@ public sealed class AgentSession : IDisposable
                         firstTtfbMs: firstTtfbMs,
                         totalToolExecMs: totalToolExecMs,
                         turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                }
+
+                if (latestStepProse is not null)
+                {
+                    EmitNarration(new ProseNarrationEvent(
+                        Text: latestStepProse,
+                        IsStreaming: false,
+                        HasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                        IsTurnContinuing: true,
+                        BackdropFrame: activeFrame));
                 }
 
                 // Continuation required: suppress / clear any premature live say from this batch.
@@ -1273,6 +1359,7 @@ public sealed class AgentSession : IDisposable
                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
                     activeFrame = settledFrame;
+                    Volatile.Write(ref _latestCapturedFrame, settledFrame);
                     RecordFullFrameDimensions(settledFrame, ref lastFullFrameWidth, ref lastFullFrameHeight);
                     InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
 
@@ -1548,6 +1635,7 @@ public sealed class AgentSession : IDisposable
             TryCancel(active.Cts);
 
         ClearPrefetchedFrame();
+        Volatile.Write(ref _latestCapturedFrame, null);
 
         if (_desktop.HeldInputs.Count > 0)
             _ = SafeReleaseAllHeldInputsAsync();
@@ -1973,6 +2061,9 @@ public sealed class AgentSession : IDisposable
         UpdateSnapshot(s => s with { LiveSayText = text });
         SayUpdated?.Invoke(text);
     }
+
+    private void EmitNarration(ProseNarrationEvent narration) =>
+        NarrationUpdated?.Invoke(narration);
 
     private void UpdateSnapshot(Func<AgentHudSnapshot, AgentHudSnapshot> transform)
     {

@@ -94,8 +94,29 @@ public sealed record NarrationAutoDismissPolicy(
 }
 
 /// <summary>
+/// Pure layout metrics for the Bottom Narration Capsule (aligned 1:1 with macOS NarrationCapsulePanel).
+/// </summary>
+public static class NarrationCapsuleLayout
+{
+    public const double FontSize = 20.0;
+    public const double HorizontalPadding = 16.0;
+    public const double VerticalPadding = 7.0;
+    public const double BottomOffsetAboveVisibleFrame = 68.0;
+    public const double MaxWidthCap = 680.0;
+    public const double HorizontalScreenInset = 160.0;
+    public const double CloseButtonSize = 24.0;
+    public const double CloseButtonHoverSlop = 4.0;
+
+    public static double MaxCapsuleWidth(double visibleWidth) =>
+        Math.Max(220.0, Math.Min(MaxWidthCap, visibleWidth - HorizontalScreenInset));
+
+    public static double MaxTextWidth(double visibleWidth) =>
+        Math.Max(120.0, MaxCapsuleWidth(visibleWidth) - HorizontalPadding * 2.0);
+}
+
+/// <summary>
 /// Deterministic state machine for the single-slot bottom narration capsule:
-/// handles in-place replacement (resetting timers without stacking), hover pause + 0.80s resume grace,
+/// handles live streaming + in-place replacement (resetting timers without stacking), hover pause + 0.80s resume grace,
 /// natural timeout dismissal (220ms blur/fade/shrink), and active interrupt dismissal (67ms wipe).
 /// </summary>
 public sealed class NarrationCapsuleStateMachine
@@ -114,6 +135,7 @@ public sealed class NarrationCapsuleStateMachine
     public NarrationPhase Phase { get; private set; } = NarrationPhase.Hidden;
     public string Text { get; private set; } = string.Empty;
     public bool IsHovered { get; private set; }
+    public bool IsStreaming { get; private set; }
     public bool HasVisualAnswer { get; private set; }
     public bool IsMidTask { get; private set; }
     public double RemainingDwellSeconds => _remainingDwellSeconds;
@@ -124,14 +146,15 @@ public sealed class NarrationCapsuleStateMachine
     /// <summary>
     /// Displays or replaces narration text in place, resetting the dwell timer cleanly without stacking capsules.
     /// </summary>
-    public double ShowOrReplace(string text, bool hasVisualAnswer = false, bool isMidTask = false)
+    public double ShowOrReplace(string text, bool hasVisualAnswer = false, bool isMidTask = false, bool isStreaming = false)
     {
-        string normalized = NormalizeSingleLine(text);
+        string normalized = NormalizeNarrationText(text);
         if (string.IsNullOrEmpty(normalized))
             return 0.0;
 
         _generation++;
         Text = normalized;
+        IsStreaming = isStreaming;
         HasVisualAnswer = hasVisualAnswer;
         IsMidTask = isMidTask;
         Phase = NarrationPhase.Visible;
@@ -140,6 +163,40 @@ public sealed class NarrationCapsuleStateMachine
         _exitElapsedMs = 0.0;
         _remainingDwellSeconds = _policy.ResolveDwellSeconds(normalized.Length, hasVisualAnswer, isMidTask);
         return _remainingDwellSeconds;
+    }
+
+    /// <summary>
+    /// Completes active streaming narration and locks in the appropriate post-stream dwell window
+    /// (visual-answer ~2.20s vs action-only 2.50..4.50s).
+    /// </summary>
+    public double CompleteStream(bool hasVisualAnswer, bool isMidTask)
+    {
+        if (Phase != NarrationPhase.Visible)
+            return 0.0;
+
+        bool wasStreaming = IsStreaming;
+        IsStreaming = false;
+        HasVisualAnswer = hasVisualAnswer;
+        IsMidTask = isMidTask;
+
+        double targetDwell = _policy.ResolveDwellSeconds(Text.Length, hasVisualAnswer, isMidTask);
+        if (wasStreaming)
+            _remainingDwellSeconds = targetDwell;
+        else
+            _remainingDwellSeconds = Math.Min(_remainingDwellSeconds, targetDwell);
+        return _remainingDwellSeconds;
+    }
+
+    public void UpdateTurnContext(bool hasVisualAnswer, bool isMidTask)
+    {
+        HasVisualAnswer = hasVisualAnswer;
+        IsMidTask = isMidTask;
+        if (Phase == NarrationPhase.Visible && !IsStreaming)
+        {
+            double target = _policy.ResolveDwellSeconds(Text.Length, hasVisualAnswer, isMidTask);
+            if (_remainingDwellSeconds > target)
+                _remainingDwellSeconds = target;
+        }
     }
 
     public void SetHovered(bool hovered)
@@ -168,6 +225,7 @@ public sealed class NarrationCapsuleStateMachine
         ActiveExitKind = NarrationExitKind.ActiveInterrupt;
         LastInterruptReason = reason;
         IsHovered = false;
+        IsStreaming = false;
         _remainingDwellSeconds = 0.0;
         _exitElapsedMs = 0.0;
         return true;
@@ -183,7 +241,7 @@ public sealed class NarrationCapsuleStateMachine
 
         if (Phase == NarrationPhase.Visible)
         {
-            if (IsHovered)
+            if (IsHovered || IsStreaming)
                 return null;
 
             _remainingDwellSeconds -= deltaSeconds;
@@ -220,15 +278,16 @@ public sealed class NarrationCapsuleStateMachine
         Text = string.Empty;
         ActiveExitKind = null;
         IsHovered = false;
+        IsStreaming = false;
         _remainingDwellSeconds = 0.0;
         _exitElapsedMs = 0.0;
     }
 
-    private static string NormalizeSingleLine(string? text)
+    private static string NormalizeNarrationText(string? text)
     {
         if (string.IsNullOrWhiteSpace(text))
             return string.Empty;
-        string collapsed = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
-        return collapsed.Length <= 220 ? collapsed : collapsed[..219] + "…";
+        string normalized = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Trim();
+        return normalized.Length <= 480 ? normalized : normalized[..479] + "…";
     }
 }
