@@ -734,6 +734,41 @@ public static class AgentLoopAndStorageTests
                   html.Contains("t001_s000_initial.jpg", StringComparison.Ordinal) &&
                   html.Contains("All done!", StringComparison.Ordinal),
                 "HTML replay report includes escaped prompt, frame thumbnails, Wire lines, [OK]/[ERR] badges, and final say");
+
+            // Verify voice_session_started / voice.speech_started / voice_session_stopped flush immediately
+            // to disk while an external read-only tail reader holds the JSONL file open without disposing the logger.
+            logger.RecordEvent("voice_session_started", 0, new Dictionary<string, object?>
+            {
+                ["screen_access"] = true,
+                ["desktop_control"] = true
+            });
+            using (var tailStream = new FileStream(logger.EventsFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var tailReader = new StreamReader(tailStream, Encoding.UTF8))
+            {
+                string initialTail = tailReader.ReadToEnd();
+                bool sawStartedImmediately = initialTail.Contains("\"event\":\"voice_session_started\"", StringComparison.Ordinal) &&
+                                             initialTail.Contains("\"screen_access\":true", StringComparison.Ordinal) &&
+                                             initialTail.Contains("\"desktop_control\":true", StringComparison.Ordinal);
+
+                logger.RecordEvent("voice.speech_started", 0, new Dictionary<string, object?>
+                {
+                    ["utterance_id"] = "utt-1"
+                });
+                logger.RecordEvent("voice_session_stopped", 0, new Dictionary<string, object?>
+                {
+                    ["reason"] = "user_stopped"
+                });
+
+                string incrementalTail = tailReader.ReadToEnd();
+                bool sawSpeechAndStopImmediately =
+                    incrementalTail.Contains("\"event\":\"voice.speech_started\"", StringComparison.Ordinal) &&
+                    incrementalTail.Contains("\"utterance_id\":\"utt-1\"", StringComparison.Ordinal) &&
+                    incrementalTail.Contains("\"event\":\"voice_session_stopped\"", StringComparison.Ordinal) &&
+                    incrementalTail.Contains("\"reason\":\"user_stopped\"", StringComparison.Ordinal);
+
+                check(sawStartedImmediately && sawSpeechAndStopImmediately,
+                    "TelemetryLogger flushes voice_session_started/voice.speech_started/voice_session_stopped immediately to concurrent tail readers without Dispose");
+            }
         }
 
         // NullTelemetrySink no-ops cleanly.

@@ -18,6 +18,7 @@ namespace Skydive.Windows;
 public sealed class NarrationCapsuleWindow : Window, IDisposable
 {
     public const double BottomWorkAreaOffsetDip = 68.0;
+    private static readonly FontFamily UiFontFamily = new("Segoe UI, Microsoft YaHei UI, Segoe UI Emoji");
 
     private readonly NarrationCapsuleStateMachine _stateMachine;
     private readonly Border _capsuleBorder;
@@ -48,6 +49,7 @@ public sealed class NarrationCapsuleWindow : Window, IDisposable
         Background = Brushes.Transparent;
         SizeToContent = SizeToContent.WidthAndHeight;
         WindowStartupLocation = WindowStartupLocation.Manual;
+        FontFamily = UiFontFamily;
 
         _capsuleScale = new ScaleTransform(1.0, 1.0);
         _capsuleBlur = new BlurEffect { Radius = 0.0, RenderingBias = RenderingBias.Performance };
@@ -55,7 +57,7 @@ public sealed class NarrationCapsuleWindow : Window, IDisposable
         _textBlock = new TextBlock
         {
             Foreground = new SolidColorBrush(Color.FromRgb(0xF8, 0xFA, 0xFC)),
-            FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI"),
+            FontFamily = UiFontFamily,
             FontSize = 13.5,
             FontWeight = FontWeights.Medium,
             TextTrimming = TextTrimming.CharacterEllipsis,

@@ -46,6 +46,7 @@ public sealed class DesktopAgentHost : IDisposable
 
     public event Action<AgentHudSnapshot>? SnapshotChanged;
     public event Action<string>? LiveMessageChanged;
+    public event Action<string>? ErrorMessageChanged;
     public event Action<double, double>? AudioLevelChanged;
     public event Action<StyleAnswerAction>? AnswerStyleChanged;
 
@@ -196,6 +197,12 @@ public sealed class DesktopAgentHost : IDisposable
 
         var report = await session.SubmitTurnAsync(prompt, fromVoice: false, ct).ConfigureAwait(false);
         TryFlushHtmlReplay();
+        if (!string.IsNullOrWhiteSpace(report.FinalSay) &&
+            !(report.StopReason?.StartsWith("error:", StringComparison.Ordinal) ?? false))
+        {
+            bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
+            ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false);
+        }
         return report;
     }
 
@@ -216,9 +223,15 @@ public sealed class DesktopAgentHost : IDisposable
         session.ScreenAccessEnabled = _screenAccessEnabled;
         session.DesktopControlEnabled = _desktopControlEnabled;
 
+        _telemetry?.RecordEvent("voice_session_started", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+        {
+            ["screen_access"] = _screenAccessEnabled,
+            ["desktop_control"] = _desktopControlEnabled
+        });
+
         var audio = new AudioCaptureEngine();
         audio.LevelChanged += (rms, peak) => AudioLevelChanged?.Invoke(rms, peak);
-        audio.DiagnosticMessage += msg => DispatchMessage(msg);
+        audio.DiagnosticMessage += msg => DispatchError(msg);
 
         // Pre-warm Entra token, Azure Responses HTTP/2 pool, and local WGC D3D11 pool in parallel while connecting STT.
         PreWarmOnUserIntent(includeScreen: _screenAccessEnabled);
@@ -257,6 +270,11 @@ public sealed class DesktopAgentHost : IDisposable
 
         voice.SpeechStarted += utteranceId =>
         {
+            _telemetry?.RecordEvent("voice.speech_started", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+            {
+                ["utterance_id"] = utteranceId
+            });
+
             bool turnActive = IsAgentTurnActive;
             if (!turnActive)
                 InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
@@ -353,22 +371,28 @@ public sealed class DesktopAgentHost : IDisposable
                 {
                     var report = await session.SubmitTurnAsync(finalTranscript, fromVoice: true).ConfigureAwait(false);
                     TryFlushHtmlReplay();
-                    if (!string.IsNullOrWhiteSpace(report.FinalSay))
+                    if (report.StopReason is { } reason && reason.StartsWith("error:", StringComparison.Ordinal))
+                    {
+                        DispatchError($"执行失败：{reason[6..]}");
+                    }
+                    else if (!string.IsNullOrWhiteSpace(report.FinalSay))
+                    {
+                        bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
+                        ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false);
                         DispatchMessage(report.FinalSay);
-                    else if (report.StopReason is { } reason && reason.StartsWith("error:", StringComparison.Ordinal))
-                        DispatchMessage($"执行失败：{reason[6..]}");
+                    }
                 }
                 catch (OperationCanceledException) { }
                 catch (Exception ex)
                 {
-                    DispatchMessage($"执行失败：{ex.Message}");
+                    DispatchError($"执行失败：{ex.Message}");
                 }
             });
         };
 
         voice.Faulted += ex =>
         {
-            DispatchMessage(ex is AssistantException ? ex.Message : $"语音连接异常：{ex.Message}");
+            DispatchError(ex is AssistantException ? ex.Message : $"语音连接异常：{ex.Message}");
             _ = StopVoiceAsync();
         };
 
@@ -403,6 +427,10 @@ public sealed class DesktopAgentHost : IDisposable
         try { cts?.Cancel(); } catch { }
         if (voice != null)
         {
+            _telemetry?.RecordEvent("voice_session_stopped", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+            {
+                ["reason"] = "user_stopped"
+            });
             try { await voice.StopAsync().ConfigureAwait(false); } catch { }
             voice.Dispose();
         }
@@ -532,6 +560,10 @@ public sealed class DesktopAgentHost : IDisposable
                     bool midTask = _session.Snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
                     ShowNarration(text, hasVisualAnswer: hasVisualOverlay, isMidTask: midTask);
                 }
+                else
+                {
+                    InterruptNarration(NarrationInterruptReason.NewTask);
+                }
             };
             return _session;
         }
@@ -545,6 +577,9 @@ public sealed class DesktopAgentHost : IDisposable
 
     private void DispatchMessage(string message) =>
         LiveMessageChanged?.Invoke(message);
+
+    private void DispatchError(string message) =>
+        ErrorMessageChanged?.Invoke(message);
 
     private void RaiseSnapshot(string statusText)
     {
@@ -600,6 +635,19 @@ public sealed class DesktopAgentHost : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+
+        bool wasVoiceActive = _voiceClient != null;
+        if (wasVoiceActive)
+        {
+            try
+            {
+                _telemetry?.RecordEvent("voice_session_stopped", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+                {
+                    ["reason"] = "disposed"
+                });
+            }
+            catch { }
+        }
 
         try { _voiceCts?.Cancel(); } catch { }
         try { _voiceClient?.Dispose(); } catch { }

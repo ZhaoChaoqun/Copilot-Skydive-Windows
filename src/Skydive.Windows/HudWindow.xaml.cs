@@ -110,7 +110,8 @@ public partial class HudWindow : Window
             _agentHost = new DesktopAgentHost(Dispatcher);
             _agentHost.ComposerBoundsProvider = GetPhysicalBounds;
             _agentHost.SnapshotChanged += OnAgentSnapshotChanged;
-            _agentHost.LiveMessageChanged += message => Dispatcher.InvokeAsync(() => ShowMessage(message));
+            _agentHost.LiveMessageChanged += message => Dispatcher.InvokeAsync(() => ShowAgentMessage(message, isError: false));
+            _agentHost.ErrorMessageChanged += message => Dispatcher.InvokeAsync(() => ShowAgentMessage(message, isError: true));
             _agentHost.AnswerStyleChanged += style => Dispatcher.InvokeAsync(() => ApplyAnswerStyle(style));
             _agentHost.AudioLevelChanged += (rms, peak) => Dispatcher.InvokeAsync(() => UpdateAudioReactivity(rms, peak));
             SourceInitialized += OnHudSourceInitialized;
@@ -202,32 +203,32 @@ public partial class HudWindow : Window
             Dispatcher.Invoke(ApplyOnUi);
     }
 
-    private void OnAgentSnapshotChanged(AgentHudSnapshot snapshot)
+    private void OnAgentSnapshotChanged(AgentHudSnapshot snapshot) =>
+        Dispatcher.InvokeAsync(() => ApplyAgentSnapshot(snapshot));
+
+    internal void ApplyAgentSnapshot(AgentHudSnapshot snapshot)
     {
-        Dispatcher.InvokeAsync(() =>
+        _agentBusy = snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
+        _agentVoiceActive = snapshot.VoiceActive;
+
+        string compactLabel = snapshot.State switch
         {
-            _agentBusy = snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
-            _agentVoiceActive = snapshot.VoiceActive;
+            AgentSessionState.Thinking => "Thinking…",
+            AgentSessionState.Executing => "Working…",
+            AgentSessionState.Observing => "Observing…",
+            _ when snapshot.VoiceActive => "Listening",
+            _ => snapshot.StatusText
+        };
 
-            string compactLabel = snapshot.State switch
-            {
-                AgentSessionState.Thinking => "Thinking…",
-                AgentSessionState.Executing => "Working…",
-                AgentSessionState.Observing => "Observing…",
-                _ when snapshot.VoiceActive => "Listening",
-                _ => snapshot.StatusText
-            };
+        AgentPillStatus.Text = compactLabel;
+        AgentPillStatus.ToolTip = snapshot.StatusText;
+        DraftPlaceholder.Text = snapshot.VoiceActive ? "Talk or type" : "Control computer";
 
-            AgentPillStatus.Text = compactLabel;
-            AgentPillStatus.ToolTip = snapshot.StatusText;
-            DraftPlaceholder.Text = snapshot.VoiceActive ? "Talk or type" : "Control computer";
+        if (!_agentVoiceActive && !_agentBusy)
+            UpdateAudioReactivity(0, 0);
 
-            if (!_agentVoiceActive && !_agentBusy)
-                UpdateAudioReactivity(0, 0);
-
-            _tray?.UpdateTooltip($"Skydive · {snapshot.StatusText}");
-            SyncHudMode();
-        });
+        _tray?.UpdateTooltip($"Skydive · {snapshot.StatusText}");
+        SyncHudMode();
     }
 
     /// <summary>
@@ -315,7 +316,9 @@ public partial class HudWindow : Window
 
         if (activeOrb)
         {
-            bool useAgentPill = (_agentVoiceActive || _agentBusy) && !legacyVoice;
+            bool pureDesktopAgentOrb = UseDesktopAgent && !legacyVoice && !legacyBusy;
+            MicroPill.Visibility = pureDesktopAgentOrb ? Visibility.Collapsed : Visibility.Visible;
+            bool useAgentPill = !pureDesktopAgentOrb && (_agentVoiceActive || _agentBusy) && !legacyVoice;
             AgentPillStatus.Visibility = useAgentPill ? Visibility.Visible : Visibility.Collapsed;
             WindowPermission.Visibility = legacyVoice ? Visibility.Visible : Visibility.Collapsed;
             StopButton.Visibility = Visibility.Visible;
@@ -325,6 +328,12 @@ public partial class HudWindow : Window
         {
             StopWorkingOrbRotation();
             _audioEma.Reset();
+            OrbHoverOverlay.BeginAnimation(OpacityProperty, null);
+            OrbHoverOverlay.Opacity = 0.0;
+            OrbStageScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            OrbStageScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            OrbStageScale.ScaleX = OrbStageScale.ScaleY = 1.0;
+            MicroPill.Visibility = Visibility.Collapsed;
             AgentPillStatus.Visibility = Visibility.Collapsed;
             Bar.BorderBrush = editing ? FocusBorderBrush : IdleBorderBrush;
             Bar.BorderThickness = editing ? new Thickness(2.0) : new Thickness(1.2);
@@ -442,12 +451,17 @@ public partial class HudWindow : Window
     private async void OrbMouseDown(object sender, MouseButtonEventArgs e)
     {
         if (e.LeftButton != MouseButtonState.Pressed) return;
+        double startLeft = Left;
+        double startTop = Top;
         _orbDownPos = PointToScreen(e.GetPosition(this));
         _orbDragged = false;
         DragMove();
         var after = PointToScreen(Mouse.GetPosition(this));
-        if (Math.Abs(after.X - _orbDownPos.X) > 4 || Math.Abs(after.Y - _orbDownPos.Y) > 4)
+        if (Math.Abs(Left - startLeft) > 2 || Math.Abs(Top - startTop) > 2 ||
+            Math.Abs(after.X - _orbDownPos.X) > 4 || Math.Abs(after.Y - _orbDownPos.Y) > 4)
+        {
             _orbDragged = true;
+        }
         _center = Left + ActualWidth / 2;
         if (!_orbDragged)
             await HandleStopAsync();
@@ -485,6 +499,31 @@ public partial class HudWindow : Window
         Reply.ScrollToEnd();
     }
 
+    internal void ShowAgentMessage(string text, bool isError = false)
+    {
+        if (!IsVisible) return;
+        bool legacyVoice = Assistant.VoiceActive || Assistant.VoiceStrip.Visibility == Visibility.Visible;
+        bool legacyBusy = Assistant.StopButton.IsEnabled;
+        bool showCard = text.Length > 0 &&
+            (!UseDesktopAgent || legacyVoice || legacyBusy || isError || IsAgentErrorMessage(text));
+        Reply.Text = text;
+        Card.Visibility = showCard ? Visibility.Visible : Visibility.Collapsed;
+        if (showCard)
+            Reply.ScrollToEnd();
+    }
+
+    internal static bool IsAgentErrorMessage(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        return text.StartsWith("执行失败", StringComparison.Ordinal) ||
+               text.StartsWith("无法启动语音", StringComparison.Ordinal) ||
+               text.StartsWith("语音连接异常", StringComparison.Ordinal) ||
+               text.StartsWith("检测到", StringComparison.Ordinal) ||
+               text.StartsWith("麦克风设备", StringComparison.Ordinal) ||
+               text.StartsWith("Error:", StringComparison.OrdinalIgnoreCase);
+    }
+
     private void Compose(object sender, RoutedEventArgs e) => SetEditor(true);
 
     private async void Speak(object sender, RoutedEventArgs e) => await HandleSpeakAsync();
@@ -500,7 +539,7 @@ public partial class HudWindow : Window
             }
             catch (Exception error)
             {
-                ShowMessage(error is AssistantException ? error.Message : $"无法启动语音：{error.Message}");
+                ShowAgentMessage(error is AssistantException ? error.Message : $"无法启动语音：{error.Message}", isError: true);
             }
             return;
         }
@@ -523,24 +562,24 @@ public partial class HudWindow : Window
             string prompt = Draft.Text.Trim();
             Draft.Clear();
             SetEditor(false);
-            ShowMessage("正在观察屏幕并规划操作…");
+            ShowAgentMessage("", isError: false);
             try
             {
                 var report = await _agentHost!.SubmitTextAsync(prompt);
-                if (!string.IsNullOrWhiteSpace(report.FinalSay))
-                    ShowMessage(report.FinalSay);
-                else if (report.StopReason is { } reason && reason.StartsWith("error:", StringComparison.Ordinal))
-                    ShowMessage($"执行失败：{reason[6..]}");
+                if (report.StopReason is { } reason && reason.StartsWith("error:", StringComparison.Ordinal))
+                    ShowAgentMessage($"执行失败：{reason[6..]}", isError: true);
+                else if (!string.IsNullOrWhiteSpace(report.FinalSay))
+                    ShowAgentMessage(report.FinalSay, isError: false);
                 else if (report.Interrupted)
-                    ShowMessage("已停止当前任务。");
+                    ShowAgentMessage("已停止当前任务。", isError: false);
             }
             catch (OperationCanceledException)
             {
-                ShowMessage("已停止当前任务。");
+                ShowAgentMessage("已停止当前任务。", isError: false);
             }
             catch (Exception error)
             {
-                ShowMessage(error is AssistantException ? error.Message : $"执行失败：{error.Message}");
+                ShowAgentMessage(error is AssistantException ? error.Message : $"执行失败：{error.Message}", isError: true);
             }
             return;
         }
@@ -624,9 +663,19 @@ public partial class HudWindow : Window
         if (_agentHost == null) return;
         _agentHost.DesktopAgentMode = enabled;
         AgentModeMenuItem.IsChecked = enabled;
-        if (Resources["HudContextMenu"] is ContextMenu ctx && ctx.Items[0] is MenuItem ctxItem)
-            ctxItem.IsChecked = enabled;
+        if (Resources["HudContextMenu"] is ContextMenu ctx)
+        {
+            foreach (var ctxItem in ctx.Items.OfType<MenuItem>())
+            {
+                if (ctxItem.Name == "CtxAgentMode")
+                {
+                    ctxItem.IsChecked = enabled;
+                    break;
+                }
+            }
+        }
         if (_tray != null) _tray.DesktopAgentModeEnabled = enabled;
+        SyncHudMode();
     }
 
     private void ClearOverlays(object sender, RoutedEventArgs e) => _ = _agentHost?.ClearOverlaysAsync();

@@ -400,6 +400,106 @@ internal static class DesktopAgentChecks
             host.OverlayCapturable = true;
             Check(host.OverlayCapturable, "DesktopAgentHost.OverlayCapturable toggles back to true cleanly");
         }
+
+        // 11. Pure Floating Scheme B1 Crystal Orb in Desktop Agent mode + Top Card error-only gating + Segoe UI Emoji font stack (v1.12)
+        using (var narrationFontCheck = new NarrationCapsuleWindow())
+        {
+            Check(narrationFontCheck.FontFamily.Source.Contains("Segoe UI Emoji", StringComparison.OrdinalIgnoreCase),
+                "NarrationCapsuleWindow configures Segoe UI Emoji in FontFamily stack");
+        }
+        var canvasFontCheck = new DesktopCanvasWindow();
+        try
+        {
+            Check(canvasFontCheck.FontFamily.Source.Contains("Segoe UI Emoji", StringComparison.OrdinalIgnoreCase),
+                "DesktopCanvasWindow configures Segoe UI Emoji in FontFamily stack");
+        }
+        finally
+        {
+            canvasFontCheck.Close();
+        }
+
+        var agentHud = new HudWindow();
+        try
+        {
+            agentHud.Show();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(agentHud.FontFamily.Source.Contains("Segoe UI Emoji", StringComparison.OrdinalIgnoreCase),
+                "HudWindow configures Segoe UI Emoji in FontFamily stack");
+
+            // Listening state in Desktop Agent mode: pure crystal orb only (MicroPill collapsed, hover stop overlay hidden at rest).
+            agentHud.ApplyAgentSnapshot(new AgentHudSnapshot(
+                AgentSessionState.Listening,
+                "全双工语音监听中 · 可随时开口或打断",
+                string.Empty,
+                string.Empty,
+                0,
+                0,
+                Array.Empty<string>(),
+                VoiceActive: true,
+                DesktopControlEnabled: true,
+                ScreenAccessEnabled: true));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(agentHud.ActiveOrbHost.Visibility == Visibility.Visible &&
+                  agentHud.Bar.Visibility == Visibility.Collapsed &&
+                  agentHud.MicroPill.Visibility == Visibility.Collapsed &&
+                  agentHud.OrbHoverOverlay.Opacity == 0.0,
+                "HudWindow Desktop Agent Listening state renders pure floating crystal orb with MicroPill collapsed");
+
+            // Normal transcript / say messages must NOT pop up legacy top white Card in Desktop Agent mode.
+            agentHud.ShowAgentMessage("请帮我画一朵花", isError: false);
+            bool transcriptCardHidden = agentHud.Card.Visibility == Visibility.Collapsed;
+            agentHud.ShowAgentMessage("送你一朵花 🌸", isError: false);
+            bool sayCardHidden = agentHud.Card.Visibility == Visibility.Collapsed;
+            Check(transcriptCardHidden && sayCardHidden,
+                "HudWindow suppresses legacy top white Card for normal Desktop Agent transcripts and say replies");
+
+            // Errors/warnings MUST still display in the top Card.
+            agentHud.ShowAgentMessage("执行失败：测试异常", isError: true);
+            bool explicitErrorShown = agentHud.Card.Visibility == Visibility.Visible;
+            agentHud.ShowAgentMessage("无法启动语音：找不到麦克风", isError: false);
+            bool heuristicErrorShown = agentHud.Card.Visibility == Visibility.Visible;
+            Check(explicitErrorShown && heuristicErrorShown,
+                "HudWindow still displays temporary top Card for Desktop Agent errors and warnings");
+
+            // Working state in Desktop Agent mode: MicroPill remains collapsed.
+            agentHud.ApplyAgentSnapshot(new AgentHudSnapshot(
+                AgentSessionState.Executing,
+                "Working…",
+                string.Empty,
+                string.Empty,
+                1,
+                1,
+                Array.Empty<string>(),
+                VoiceActive: true,
+                DesktopControlEnabled: true,
+                ScreenAccessEnabled: true));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(agentHud.ActiveOrbHost.Visibility == Visibility.Visible &&
+                  agentHud.MicroPill.Visibility == Visibility.Collapsed,
+                "HudWindow Desktop Agent Working state keeps MicroPill collapsed");
+
+            // Return to Idle capsule cleanly.
+            agentHud.ApplyAgentSnapshot(new AgentHudSnapshot(
+                AgentSessionState.Idle,
+                "Ready",
+                string.Empty,
+                string.Empty,
+                1,
+                1,
+                Array.Empty<string>(),
+                VoiceActive: false,
+                DesktopControlEnabled: true,
+                ScreenAccessEnabled: true));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(agentHud.ActiveOrbHost.Visibility == Visibility.Collapsed &&
+                  agentHud.Bar.Visibility == Visibility.Visible &&
+                  agentHud.MicroPill.Visibility == Visibility.Collapsed,
+                "HudWindow returns to Idle capsule cleanly after Desktop Agent orb session");
+        }
+        finally
+        {
+            agentHud.Close();
+        }
     }
 
     private static byte[] CreateSyntheticJpeg(int width, int height) =>

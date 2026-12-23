@@ -126,7 +126,14 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
 
             _events.Add(new TelemetryEventEntry(nowUtc, elapsedMs, turn, eventType, copiedFields));
             Directory.CreateDirectory(_telemetryDirectory);
-            File.AppendAllText(EventsFilePath, jsonLine + "\n", Utf8NoBom);
+            byte[] lineBytes = Utf8NoBom.GetBytes(jsonLine + "\n");
+            using var fs = new FileStream(
+                EventsFilePath,
+                FileMode.Append,
+                FileAccess.Write,
+                FileShare.ReadWrite | FileShare.Delete);
+            fs.Write(lineBytes, 0, lineBytes.Length);
+            fs.Flush();
         }
     }
 
