@@ -13,7 +13,7 @@ using WpfPath = System.Windows.Shapes.Path;
 namespace Skydive.Windows;
 
 /// <summary>
-/// Full-desktop click-through, non-activating, capture-excluded WPF overlay canvas.
+/// Full-desktop click-through, non-activating WPF overlay canvas with configurable screen-capture affinity.
 /// All scene items are stored in physical desktop pixels and projected into WPF DIPs at render time.
 /// </summary>
 public sealed class DesktopCanvasWindow : Window
@@ -54,12 +54,32 @@ public sealed class DesktopCanvasWindow : Window
     private int _nextPlatterSeq = 1;
     private int _nextCanvasSeq = 1;
 
+    private bool _capturable = ScreenCaptureService.DefaultOverlayCapturable;
     private bool _hwndConfigured;
     private bool _isDisposed;
     private int _surfaceOriginPhysX;
     private int _surfaceOriginPhysY;
 
     private volatile string _cachedVisibleSummary = string.Empty;
+
+    public bool Capturable
+    {
+        get => _capturable;
+        set => ApplyCaptureAffinity(value);
+    }
+
+    public void ApplyCaptureAffinity(bool capturable)
+    {
+        _capturable = capturable;
+        RunOnUi(() =>
+        {
+            if (_isDisposed)
+                return;
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != nint.Zero)
+                ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, capturable);
+        });
+    }
 
     public DesktopCanvasWindow()
     {
@@ -767,14 +787,14 @@ public sealed class DesktopCanvasWindow : Window
 
             int style = GetWindowLongW(hwnd, GWL_EXSTYLE);
             SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW);
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, _capturable);
             _hwndConfigured = true;
         }
 
         if (!IsVisible)
         {
             Show();
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, _capturable);
         }
     }
 
@@ -2128,7 +2148,6 @@ public sealed class DesktopCanvasWindow : Window
     private const int WS_EX_TRANSPARENT = 0x00000020;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
     private const int WS_EX_NOACTIVATE = 0x08000000;
-    private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_FRAMECHANGED = 0x0020;
     private const uint SWP_NOOWNERZORDER = 0x0200;
@@ -2162,9 +2181,6 @@ public sealed class DesktopCanvasWindow : Window
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SetWindowDisplayAffinity(nint hwnd, uint dwAffinity);
 
     [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int nIndex);

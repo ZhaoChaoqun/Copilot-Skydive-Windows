@@ -39,6 +39,7 @@ public sealed class TrayController : IDisposable
     private readonly MenuItem _voiceMenuItem;
     private readonly MenuItem _composeMenuItem;
     private readonly MenuItem _agentModeMenuItem;
+    private readonly MenuItem _overlayCapturableMenuItem;
     private readonly MenuItem _displaysMenuItem;
     private readonly MenuItem _speedFastItem;
     private readonly MenuItem _speedBalancedItem;
@@ -55,6 +56,7 @@ public sealed class TrayController : IDisposable
     public event Action? VoiceToggleRequested;
     public event Action? QuickComposeRequested;
     public event Action<bool>? DesktopAgentModeToggled;
+    public event Action<bool>? OverlayCapturableToggled;
     public event Action<Skydive.Core.CursorSpeedPreset>? CursorSpeedSelected;
     public event Action<nint?>? DisplaySelectionChanged;
     public event Action? EmergencyStopRequested;
@@ -63,7 +65,10 @@ public sealed class TrayController : IDisposable
     public event Action? OpenFullPanelRequested;
     public event Action? ExitRequested;
 
-    public TrayController(Window? ownerWindow = null, bool desktopAgentModeEnabled = false)
+    public TrayController(
+        Window? ownerWindow = null,
+        bool desktopAgentModeEnabled = false,
+        bool? overlayCapturable = null)
     {
         if (ownerWindow != null)
         {
@@ -96,6 +101,14 @@ public sealed class TrayController : IDisposable
             IsChecked = desktopAgentModeEnabled
         };
         _agentModeMenuItem.Click += (_, _) => DesktopAgentModeToggled?.Invoke(_agentModeMenuItem.IsChecked);
+
+        _overlayCapturableMenuItem = new MenuItem
+        {
+            Header = "录屏可见浮层（HUD/标注）",
+            IsCheckable = true,
+            IsChecked = overlayCapturable ?? ScreenCaptureService.DefaultOverlayCapturable
+        };
+        _overlayCapturableMenuItem.Click += (_, _) => OverlayCapturableToggled?.Invoke(_overlayCapturableMenuItem.IsChecked);
 
         var emergencyStopItem = new MenuItem { Header = "中断当前任务 (双击 Esc)" };
         emergencyStopItem.Click += (_, _) => EmergencyStopRequested?.Invoke();
@@ -134,6 +147,7 @@ public sealed class TrayController : IDisposable
         _contextMenu.Items.Add(_composeMenuItem);
         _contextMenu.Items.Add(new Separator());
         _contextMenu.Items.Add(_agentModeMenuItem);
+        _contextMenu.Items.Add(_overlayCapturableMenuItem);
         _contextMenu.Items.Add(_displaysMenuItem);
         _contextMenu.Items.Add(speedMenu);
         _contextMenu.Items.Add(emergencyStopItem);
@@ -214,6 +228,12 @@ public sealed class TrayController : IDisposable
     {
         get => RunOnUi(() => _agentModeMenuItem.IsChecked);
         set => RunOnUi(() => _agentModeMenuItem.IsChecked = value);
+    }
+
+    public bool OverlayCapturable
+    {
+        get => RunOnUi(() => _overlayCapturableMenuItem.IsChecked);
+        set => RunOnUi(() => _overlayCapturableMenuItem.IsChecked = value);
     }
 
     public void SetCursorSpeedPreset(Skydive.Core.CursorSpeedPreset preset)

@@ -141,6 +141,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     private readonly Dictionary<string, (string? Color, string? Background)> _pillContrastCache = new(StringComparer.OrdinalIgnoreCase);
     private volatile DesktopCanvasWindow? _canvas;
     private volatile AgentCursorWindow? _cursor;
+    private volatile bool _overlayCapturable = ScreenCaptureService.DefaultOverlayCapturable;
     private bool _inkBgOn;
     private bool _inkBgExplicitOff;
     private string? _inkBgColor;
@@ -148,6 +149,34 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     /// <summary>When true, pen/polyline/line/arrow/circle strokes draw progressively at 60fps with cursor nib tracking.</summary>
     public bool AnimateStrokes { get; set; } = true;
+
+    /// <summary>
+    /// Controls whether overlay windows (desktop canvas and agent cursor) are visible to screen capture/recording
+    /// (<c>WDA_NONE</c> when true, <c>WDA_EXCLUDEFROMCAPTURE</c> when false). Propagates immediately to live windows.
+    /// </summary>
+    public bool OverlayCapturable
+    {
+        get => _overlayCapturable;
+        set
+        {
+            _overlayCapturable = value;
+            if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+                return;
+
+            void Propagate()
+            {
+                if (_disposed)
+                    return;
+                _canvas?.ApplyCaptureAffinity(value);
+                _cursor?.ApplyCaptureAffinity(value);
+            }
+
+            if (_dispatcher.CheckAccess())
+                Propagate();
+            else
+                _dispatcher.Invoke(Propagate);
+        }
+    }
 
     /// <summary>
     /// Default stroke playback speed in DPI-independent logical points/DIPs per second (aligned 1:1 with macOS
@@ -809,7 +838,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         var canvas = _canvas;
         if (canvas == null)
         {
-            canvas = new DesktopCanvasWindow();
+            canvas = new DesktopCanvasWindow { Capturable = _overlayCapturable };
             _canvas = canvas;
         }
         return canvas;
@@ -820,7 +849,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         var cursor = _cursor;
         if (cursor == null)
         {
-            cursor = new AgentCursorWindow();
+            cursor = new AgentCursorWindow { Capturable = _overlayCapturable };
             _cursor = cursor;
         }
         return cursor;

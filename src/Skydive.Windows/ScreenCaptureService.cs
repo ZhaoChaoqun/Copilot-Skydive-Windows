@@ -46,6 +46,7 @@ public sealed class ScreenCaptureService : IDisposable
     public const double SettleStableThreshold = 0.8;
     public const int SettlePollIntervalMs = 90;
 
+    private const uint WDA_NONE = 0x00000000;
     private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
     private const uint MONITOR_DEFAULTTOPRIMARY = 1;
     private const uint MONITOR_DEFAULTTONEAREST = 2;
@@ -93,6 +94,34 @@ public sealed class ScreenCaptureService : IDisposable
     /// (aligned with macOS MultiDisplayCoordinator / MenuBarController display selector).
     /// </summary>
     public nint? TargetMonitorHandle { get; set; }
+
+    /// <summary>
+    /// Optional provider returning the physical desktop rect of a capturable animated HUD window (e.g., spinning
+    /// Scheme B1 orb) to exclude from luma MAD settle/early-exit diffs so HUD motion never causes false changes.
+    /// </summary>
+    public Func<PixelRect?>? ExcludeFromSettleDiffProvider { get; set; }
+
+    /// <summary>
+    /// Optional secondary exclusion provider (e.g., bottom narration capsule) masked alongside
+    /// <see cref="ExcludeFromSettleDiffProvider"/> during settle/early-exit MAD checks.
+    /// </summary>
+    public Func<PixelRect?>? SecondaryExcludeFromSettleDiffProvider { get; set; }
+
+    /// <summary>
+    /// Default screen-recording visibility for Skydive HUD &amp; overlay windows (aligned with macOS
+    /// <c>EnvConfig.shared.overlayCapturable</c>): defaults to <c>true</c> unless env var
+    /// <c>SKYDIVE_OVERLAY_CAPTURABLE</c> is explicitly <c>0</c>, <c>false</c>, <c>no</c>, or <c>off</c>.
+    /// </summary>
+    public static bool DefaultOverlayCapturable
+    {
+        get
+        {
+            string? raw = Environment.GetEnvironmentVariable("SKYDIVE_OVERLAY_CAPTURABLE");
+            if (string.IsNullOrWhiteSpace(raw))
+                return true;
+            return raw.Trim().ToLowerInvariant() is not ("0" or "false" or "no" or "off");
+        }
+    }
 
     public static IReadOnlyList<DisplayInfo> EnumerateDisplays()
     {
@@ -144,13 +173,16 @@ public sealed class ScreenCaptureService : IDisposable
         return 1.0;
     }
 
-    public static bool ExcludeWindowFromCapture(nint hwnd)
+    public static bool ApplyOverlayCaptureAffinity(nint hwnd, bool capturable)
     {
         if (hwnd == 0)
             return false;
 
-        return SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        return SetWindowDisplayAffinity(hwnd, capturable ? WDA_NONE : WDA_EXCLUDEFROMCAPTURE);
     }
+
+    public static bool ExcludeWindowFromCapture(nint hwnd) =>
+        ApplyOverlayCaptureAffinity(hwnd, capturable: false);
 
     public async Task<CapturedFrame> CaptureScreenAsync(
         bool highDetail,
@@ -172,13 +204,15 @@ public sealed class ScreenCaptureService : IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ct.ThrowIfCancellationRequested();
 
+        var initialExclusions = CollectSettleExclusions();
         byte[]? baseLuma = baseline.LumaThumbnail;
         if (baseLuma is null || baseLuma.Length != LumaWidth * LumaHeight || maxWaitMs <= 0)
         {
             var single = await CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct).ConfigureAwait(false);
+            var singleExclusions = CombineExclusions(initialExclusions, CollectSettleExclusions());
             bool singleChanged = baseLuma is { Length: LumaWidth * LumaHeight } &&
                                  single.LumaThumbnail is { Length: LumaWidth * LumaHeight } &&
-                                 ComputeMeanAbsDiff(baseLuma, single.LumaThumbnail) >= SettleChangeThreshold;
+                                 ComputeMeanAbsDiff(baseLuma, single.LumaThumbnail, single.DesktopBounds, singleExclusions) >= SettleChangeThreshold;
             return (single, singleChanged, false);
         }
 
@@ -204,9 +238,10 @@ public sealed class ScreenCaptureService : IDisposable
 
             latestRaw = await CaptureRawFrameAsync(fastPoll: true, ct).ConfigureAwait(false);
             byte[] currentLuma = latestRaw.LumaThumbnail;
+            var exclusions = CombineExclusions(initialExclusions, CollectSettleExclusions());
 
-            double diffFromBaseline = ComputeMeanAbsDiff(baseLuma, currentLuma);
-            double diffFromPrevious = ComputeMeanAbsDiff(previousLuma, currentLuma);
+            double diffFromBaseline = ComputeMeanAbsDiff(baseLuma, currentLuma, latestRaw.Target.DesktopBounds, exclusions);
+            double diffFromPrevious = ComputeMeanAbsDiff(previousLuma, currentLuma, latestRaw.Target.DesktopBounds, exclusions);
             previousLuma = currentLuma;
 
             if (!changed && diffFromBaseline >= SettleChangeThreshold)
@@ -249,15 +284,17 @@ public sealed class ScreenCaptureService : IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ct.ThrowIfCancellationRequested();
 
+        var initialExclusions = CollectSettleExclusions();
         int clampedMs = Math.Clamp(waitMs, 0, 30_000);
         if (clampedMs < 500)
         {
             if (clampedMs > 0)
                 await Task.Delay(clampedMs, ct).ConfigureAwait(false);
             var fresh = await CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct).ConfigureAwait(false);
+            var shortExclusions = CombineExclusions(initialExclusions, CollectSettleExclusions());
             bool shortChanged = baseline.LumaThumbnail is { Length: LumaWidth * LumaHeight } bLuma &&
                                 fresh.LumaThumbnail is { Length: LumaWidth * LumaHeight } fLuma &&
-                                ComputeMeanAbsDiff(bLuma, fLuma) >= SettleChangeThreshold;
+                                ComputeMeanAbsDiff(bLuma, fLuma, fresh.DesktopBounds, shortExclusions) >= SettleChangeThreshold;
             return (fresh, shortChanged, true);
         }
 
@@ -286,14 +323,15 @@ public sealed class ScreenCaptureService : IDisposable
 
             latestRaw = await CaptureRawFrameAsync(fastPoll: true, ct).ConfigureAwait(false);
             byte[] currentLuma = latestRaw.LumaThumbnail;
+            var exclusions = CombineExclusions(initialExclusions, CollectSettleExclusions());
 
             nint currentFg = GetForegroundWindow();
             bool fgChanged = baselineFg != 0 && currentFg != 0 && currentFg != baselineFg;
             double diffFromBaseline = baseLuma is { Length: LumaWidth * LumaHeight }
-                ? ComputeMeanAbsDiff(baseLuma, currentLuma)
+                ? ComputeMeanAbsDiff(baseLuma, currentLuma, latestRaw.Target.DesktopBounds, exclusions)
                 : 0.0;
             double diffFromPrevious = previousLuma is { Length: LumaWidth * LumaHeight }
-                ? ComputeMeanAbsDiff(previousLuma, currentLuma)
+                ? ComputeMeanAbsDiff(previousLuma, currentLuma, latestRaw.Target.DesktopBounds, exclusions)
                 : 0.0;
             previousLuma = currentLuma;
 
@@ -383,6 +421,151 @@ public sealed class ScreenCaptureService : IDisposable
         }
 
         return total / (double)a.Length;
+    }
+
+    /// <summary>
+    /// Computes mean absolute luma difference between two 32x20 thumbnails while masking out cells
+    /// overlapping <paramref name="excludedDesktopRect"/> within <paramref name="captureDesktopBounds"/>.
+    /// </summary>
+    public static double ComputeMeanAbsDiff(
+        byte[] a,
+        byte[] b,
+        PixelRect captureDesktopBounds,
+        PixelRect? excludedDesktopRect)
+    {
+        if (excludedDesktopRect is not { IsValid: true } exRect)
+            return ComputeMeanAbsDiff(a, b);
+
+        return ComputeMeanAbsDiff(a, b, captureDesktopBounds, [exRect]);
+    }
+
+    /// <summary>
+    /// Computes mean absolute luma difference between two 32x20 thumbnails while masking out all cells
+    /// overlapping any rect in <paramref name="excludedDesktopRects"/> within <paramref name="captureDesktopBounds"/>.
+    /// </summary>
+    public static double ComputeMeanAbsDiff(
+        byte[] a,
+        byte[] b,
+        PixelRect captureDesktopBounds,
+        IReadOnlyList<PixelRect>? excludedDesktopRects)
+    {
+        if (a is null || b is null)
+            return 255.0;
+        if (a.Length == 0 && b.Length == 0)
+            return 0.0;
+        if (a.Length != b.Length)
+            return 255.0;
+        if (excludedDesktopRects is null || excludedDesktopRects.Count == 0 ||
+            !captureDesktopBounds.IsValid || a.Length != LumaWidth * LumaHeight)
+        {
+            return ComputeMeanAbsDiff(a, b);
+        }
+
+        Span<(int X0, int X1, int Y0, int Y1)> maskedRanges = stackalloc (int, int, int, int)[Math.Min(excludedDesktopRects.Count, 8)];
+        int rangeCount = 0;
+        for (int i = 0; i < excludedDesktopRects.Count && rangeCount < maskedRanges.Length; i++)
+        {
+            var exRect = excludedDesktopRects[i];
+            if (!exRect.IsValid)
+                continue;
+
+            long interLeft = Math.Max(captureDesktopBounds.Left, exRect.Left);
+            long interTop = Math.Max(captureDesktopBounds.Top, exRect.Top);
+            long interRight = Math.Min(captureDesktopBounds.Right, exRect.Right);
+            long interBottom = Math.Min(captureDesktopBounds.Bottom, exRect.Bottom);
+            if (interRight <= interLeft || interBottom <= interTop)
+                continue;
+
+            long relLeft = interLeft - captureDesktopBounds.Left;
+            long relTop = interTop - captureDesktopBounds.Top;
+            long relRight = interRight - captureDesktopBounds.Left;
+            long relBottom = interBottom - captureDesktopBounds.Top;
+
+            int x0 = (int)Math.Clamp(relLeft * LumaWidth / captureDesktopBounds.Width, 0, LumaWidth);
+            int x1 = (int)Math.Clamp((relRight * LumaWidth + captureDesktopBounds.Width - 1) / captureDesktopBounds.Width, x0, LumaWidth);
+            int y0 = (int)Math.Clamp(relTop * LumaHeight / captureDesktopBounds.Height, 0, LumaHeight);
+            int y1 = (int)Math.Clamp((relBottom * LumaHeight + captureDesktopBounds.Height - 1) / captureDesktopBounds.Height, y0, LumaHeight);
+
+            if (x1 > x0 && y1 > y0)
+                maskedRanges[rangeCount++] = (x0, x1, y0, y1);
+        }
+
+        if (rangeCount == 0)
+            return ComputeMeanAbsDiff(a, b);
+
+        long total = 0;
+        int included = 0;
+        for (int cy = 0; cy < LumaHeight; cy++)
+        {
+            int rowOffset = cy * LumaWidth;
+            for (int cx = 0; cx < LumaWidth; cx++)
+            {
+                bool excluded = false;
+                for (int r = 0; r < rangeCount; r++)
+                {
+                    var range = maskedRanges[r];
+                    if (cx >= range.X0 && cx < range.X1 && cy >= range.Y0 && cy < range.Y1)
+                    {
+                        excluded = true;
+                        break;
+                    }
+                }
+                if (excluded)
+                    continue;
+
+                int idx = rowOffset + cx;
+                int d = a[idx] - b[idx];
+                total += d >= 0 ? d : -d;
+                included++;
+            }
+        }
+
+        return included > 0 ? total / (double)included : 0.0;
+    }
+
+    private List<PixelRect>? CollectSettleExclusions()
+    {
+        List<PixelRect>? rects = null;
+        TryAddExclusion(ExcludeFromSettleDiffProvider, ref rects);
+        TryAddExclusion(SecondaryExcludeFromSettleDiffProvider, ref rects);
+        return rects;
+    }
+
+    private static void TryAddExclusion(Func<PixelRect?>? provider, ref List<PixelRect>? rects)
+    {
+        if (provider is null)
+            return;
+
+        try
+        {
+            if (provider() is { IsValid: true } rect)
+            {
+                rects ??= new List<PixelRect>(2);
+                if (!rects.Contains(rect))
+                    rects.Add(rect);
+            }
+        }
+        catch
+        {
+            // Exclusion lookup is best-effort; never disrupt screen settle polling.
+        }
+    }
+
+    private static IReadOnlyList<PixelRect>? CombineExclusions(List<PixelRect>? first, List<PixelRect>? second)
+    {
+        if (first is null or { Count: 0 })
+            return second;
+        if (second is null or { Count: 0 })
+            return first;
+
+        var combined = new List<PixelRect>(first.Count + second.Count);
+        combined.AddRange(first);
+        foreach (var rect in second)
+        {
+            if (!combined.Contains(rect))
+                combined.Add(rect);
+        }
+        return combined;
     }
 
     public static byte[] DrawCrosshairOnJpeg(byte[] jpeg, int width, int height, double imgX, double imgY)
