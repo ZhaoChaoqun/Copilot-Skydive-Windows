@@ -17,6 +17,14 @@ public static class BackdropContrastResolver
 {
     public const double DarkBackdropThreshold = 0.35;
 
+    /// <summary>
+    /// Normalized top-left anchor for sampling the backdrop behind the bottom-center narration capsule
+    /// (`x = 0.46` centers the 8%-wide patch across `0.46..0.54`; `y = 0.82` samples `0.82..0.86`,
+    /// matching the pill's real position ~68 DIP above the taskbar, aligned with macOS PR #23 dc25410).
+    /// </summary>
+    public const double NarrationCapsuleAnchorX = 0.46;
+    public const double NarrationCapsuleAnchorY = 0.82;
+
     private static readonly HashSet<string> MonochromeTokens = new(StringComparer.OrdinalIgnoreCase)
     {
         "white", "black", "白", "黑", "白色", "黑色"
@@ -129,6 +137,34 @@ public static class BackdropContrastResolver
             ? ("black", "white")
             : ("white", "black");
     }
+
+    /// <summary>
+    /// Resolves whether the bottom narration capsule should render as a pure white `#FFFFFF` pill
+    /// with black text (`true`) over dark backdrops (`luma &lt; 0.35`), or as a pure black `#000000`
+    /// pill with white text (`false`) over light backdrops / when no backdrop exists (PR #23).
+    /// </summary>
+    public static bool ResolveNarrationUsesLightPill(
+        byte[]? backdropJpeg,
+        double normalizedX = NarrationCapsuleAnchorX,
+        double normalizedY = NarrationCapsuleAnchorY)
+    {
+        if (backdropJpeg is not { Length: > 0 })
+            return false;
+
+        double? luma = SampleRelativeLuminanceJpeg(backdropJpeg, normalizedX, normalizedY);
+        return luma is { } value && value < DarkBackdropThreshold;
+    }
+
+    public static bool ResolveNarrationUsesLightPillBgra(
+        ReadOnlySpan<byte> bgra,
+        int width,
+        int height,
+        double normalizedX = NarrationCapsuleAnchorX,
+        double normalizedY = NarrationCapsuleAnchorY)
+    {
+        double? luma = SampleRelativeLuminanceBgra(bgra, width, height, normalizedX, normalizedY);
+        return luma is { } value && value < DarkBackdropThreshold;
+    }
 }
 
 /// <summary>
@@ -142,10 +178,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     private volatile DesktopCanvasWindow? _canvas;
     private volatile AgentCursorWindow? _cursor;
     private volatile bool _overlayCapturable = ScreenCaptureService.DefaultOverlayCapturable;
+    private int? _activeExternalAppPid;
     private bool _inkBgOn;
     private bool _inkBgExplicitOff;
     private string? _inkBgColor;
     private bool _disposed;
+
+    /// <summary>Optional provider returning the current frontmost external app PID for desktop `ink text1` scoping (PR #25).</summary>
+    public Func<int?>? ExternalAppPidProvider { get; set; }
 
     /// <summary>When true, pen/polyline/line/arrow/circle strokes draw progressively at 60fps with cursor nib tracking.</summary>
     public bool AnimateStrokes { get; set; } = true;
@@ -420,6 +460,77 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     public string DescribeVisibleOverlays() => _canvas?.DescribeVisibleOverlays() ?? string.Empty;
 
+    internal DesktopCanvasWindow? CanvasWindowForTesting => _canvas;
+
+    public void SetActiveExternalAppPid(int? pid)
+    {
+        int? normalized = pid is > 0 && pid != Environment.ProcessId ? pid : null;
+        _activeExternalAppPid = normalized;
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        if (_canvas is { } canvas)
+            canvas.ActiveExternalAppPid = normalized;
+    }
+
+    public int ClearDesktopInkTexts()
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return 0;
+
+        int Execute()
+        {
+            if (_canvas is not { } canvas)
+                return 0;
+            var removedIds = canvas.ClearDesktopInkTexts();
+            foreach (string id in removedIds)
+                _pillContrastCache.Remove(id);
+            return removedIds.Count;
+        }
+
+        return _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
+    }
+
+    public bool TryDismissDesktopInkTextAt(double imageX, double imageY, CapturedFrame? activeFrame, double tolerance = 8.0)
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished ||
+            !double.IsFinite(imageX) || !double.IsFinite(imageY))
+        {
+            return false;
+        }
+
+        ScreenshotMap? map = ResolveScreenshotMap(activeFrame);
+        double resolvedPicX = imageX;
+        double resolvedPicY = imageY;
+        if (map is { ImageWidth: > 1, ImageHeight: > 1 } m &&
+            resolvedPicX >= 0 && resolvedPicX <= 1 && resolvedPicY >= 0 && resolvedPicY <= 1 &&
+            (resolvedPicX is > 0 and < 1 || resolvedPicY is > 0 and < 1))
+        {
+            resolvedPicX *= m.ImageWidth;
+            resolvedPicY *= m.ImageHeight;
+        }
+
+        bool Execute()
+        {
+            if (_canvas is not { } canvas)
+                return false;
+            string? dismissedId = canvas.DismissDesktopInkTextAtPicture(resolvedPicX, resolvedPicY, tolerance);
+            if (dismissedId is null && map is not null)
+            {
+                var phys = MapPoint(imageX, imageY, map);
+                dismissedId = canvas.DismissDesktopInkTextAtPhysical(phys.X, phys.Y, tolerance);
+            }
+            if (dismissedId is not null)
+            {
+                _pillContrastCache.Remove(dismissedId);
+                return true;
+            }
+            return false;
+        }
+
+        return _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
+    }
+
     public void ResetInkBackground()
     {
         _inkBgOn = false;
@@ -533,6 +644,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 double dpiScale = Math.Max(1.0, (dpi.DpiScaleX + dpi.DpiScaleY) * 0.5);
                 var pos = MapPoint(label.X, label.Y, map);
 
+                // Resolve enclosing floating canvas frame if `ink text1` has no explicit canvas ID (PR #25).
+                string? effectiveCanvasId = !string.IsNullOrWhiteSpace(label.CanvasId)
+                    ? label.CanvasId.Trim()
+                    : (label.IsInkText ? canvas.FindEnclosingCanvasId(pos.X, pos.Y) : null);
+                bool targetCanvasPresent = !string.IsNullOrWhiteSpace(effectiveCanvasId);
+
                 // Picture-pixel to screen-point font scaling (aligned with macOS c68257b):
                 // scale explicit numeric pixel sizes (`ink text1` / `label size N` without named style);
                 // keep bare default `label` at native 17pt and default `ink text1` baseline at 20pt.
@@ -549,9 +666,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
                 string? resolvedColor = label.Color;
                 string? resolvedBg = label.Background;
+                bool bgEnabled = label.BackgroundEnabled;
                 if (label.IsInkText)
                 {
-                    bool bgEnabled;
                     bool explicitBg;
                     if (!string.IsNullOrWhiteSpace(label.Background))
                     {
@@ -597,7 +714,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                             resolvedBg,
                             backgroundEnabled: bgEnabled,
                             explicitBackground: explicitBg,
-                            targetCanvasPresent: !string.IsNullOrWhiteSpace(label.CanvasId),
+                            targetCanvasPresent: targetCanvasPresent,
                             backdropJpeg: activeFrame?.Jpeg,
                             normalizedX: nx,
                             normalizedY: ny);
@@ -607,15 +724,44 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     }
                 }
 
+                // PR #25: scope desktop `ink text1` pills to creation-time frontmost external app PID
+                // (never binding canvas-scoped pills or Skydive's own PID).
+                int? attachedPid = null;
+                if (label.IsInkText && !targetCanvasPresent)
+                {
+                    int? resolvedPid = ExternalAppPidProvider?.Invoke() ?? _activeExternalAppPid;
+                    if (resolvedPid is > 0 && resolvedPid != Environment.ProcessId)
+                        attachedPid = resolvedPid;
+                }
+
+                double picW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : 1280.0;
+                double picH = map is { ImageHeight: > 0 } pmh ? pmh.ImageHeight : 720.0;
+                double picX = (label.X >= 0 && label.X <= 1 && (label.X is > 0 and < 1)) ? label.X * picW : label.X;
+                double picY = (label.Y >= 0 && label.Y <= 1 && (label.Y is > 0 and < 1)) ? label.Y * picH : label.Y;
+                double picFont = label.Size ?? (label.IsInkText ? 17.0 : 17.0);
+
                 var translated = label with
                 {
                     X = pos.X,
                     Y = pos.Y,
                     Size = resolvedSize,
                     Color = resolvedColor,
-                    Background = resolvedBg
+                    Background = resolvedBg,
+                    CanvasId = effectiveCanvasId,
+                    BackgroundEnabled = bgEnabled
                 };
-                string id = canvas.AddLabel(translated);
+                string id = canvas.AddLabel(
+                    translated,
+                    attachedAppPid: attachedPid,
+                    pictureX: picX,
+                    pictureY: picY,
+                    pictureWidth: picW,
+                    pictureHeight: picH,
+                    pictureFontSize: picFont,
+                    desktopLeft: map?.DesktopLeft ?? 0,
+                    desktopTop: map?.DesktopTop ?? 0,
+                    desktopWidth: map?.DesktopWidth ?? picW,
+                    desktopHeight: map?.DesktopHeight ?? picH);
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                 {
                     ok = true,
@@ -625,7 +771,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     y = pos.Y,
                     color = resolvedColor,
                     bg = resolvedBg,
-                    size = resolvedSize
+                    size = resolvedSize,
+                    canvas = effectiveCanvasId,
+                    attached_pid = attachedPid
                 }));
             }
 
@@ -838,7 +986,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         var canvas = _canvas;
         if (canvas == null)
         {
-            canvas = new DesktopCanvasWindow { Capturable = _overlayCapturable };
+            canvas = new DesktopCanvasWindow { Capturable = _overlayCapturable, ActiveExternalAppPid = _activeExternalAppPid };
             _canvas = canvas;
         }
         return canvas;

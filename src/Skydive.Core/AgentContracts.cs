@@ -176,7 +176,21 @@ public sealed record InspectAction() : WireAction;
 public sealed record TaskActivateAction(string TaskId) : WireAction;
 public sealed record TaskDismissAction(string TaskId) : WireAction;
 public sealed record TaskFinishAction(string? TaskId = null) : WireAction;
+public sealed record ProseNarrationAction(string Text) : WireAction;
 public sealed record InvalidCommandAction(string ErrorMessage, string UsageHint) : WireAction;
+
+public sealed record ProseNarrationEvent(
+    string Text,
+    bool IsStreaming,
+    bool HasFormalVisualAnswer,
+    bool IsTurnContinuing,
+    CapturedFrame? BackdropFrame);
+
+public sealed record ModelTokenUsage(
+    int InputTokens,
+    int CachedTokens,
+    int OutputTokens,
+    int ReasoningTokens);
 
 public sealed record WireCommand(int LineIndex, string RawLine, string ToolName, WireAction Action);
 
@@ -218,7 +232,8 @@ public sealed record ModelTurnOutcome(
     string FullText,
     string? ResponseId,
     string Status,
-    bool CompletedCleanly);
+    bool CompletedCleanly,
+    ModelTokenUsage? Usage = null);
 
 public enum AgentSessionState
 {
@@ -277,6 +292,16 @@ public interface IOverlayPresenter
     Task HideAgentCursorAsync(CancellationToken ct);
     string DescribeVisibleOverlays();
     void ResetInkBackground() { }
+    /// <summary>
+    /// Clears stale desktop-scoped `ink text1` entries across all displays while preserving non-text strokes
+    /// and canvas-scoped `ink text1` pills (PR #25).
+    /// </summary>
+    int ClearDesktopInkTexts() => 0;
+    /// <summary>
+    /// Plain left-click hit test: dismisses the topmost visible desktop `ink text1` pill covering
+    /// the projected picture-space coordinate without touching canvas-scoped pills (PR #25).
+    /// </summary>
+    bool TryDismissDesktopInkTextAt(double imageX, double imageY, CapturedFrame? activeFrame, double tolerance = 8.0) => false;
 }
 
 public interface ITelemetrySink
@@ -342,8 +367,21 @@ public interface IWireProtocol
     bool IsTerminalDoneAllowedInBatch(IReadOnlyList<WireCommand> executedCommands, bool anyFailed, bool batchTruncated);
 }
 
+public readonly record struct SpeechActivityEvaluation(float Probability, bool IsSpeech);
+
+/// <summary>
+/// Optional neural/stateful speech activity detector (e.g. Silero VAD) pluggable into <see cref="AcousticTurnDetector"/>
+/// behind the cheap linear RMS pre-gate (`0.004`, PR #26).
+/// </summary>
+public interface ISpeechActivityDetector
+{
+    SpeechActivityEvaluation? Evaluate(ReadOnlySpan<byte> pcm24kMono, float startThreshold, float stopThreshold, bool isCurrentlySpeaking);
+    void Reset();
+}
+
 public interface IAcousticTurnDetector
 {
+    string VadModeTag => "client_energy";
     void Reset();
     /// <summary>Feed a 20ms mono PCM16 frame (960 bytes @ 24kHz). Returns transition event.</summary>
     AcousticFrameDecision ProcessFrame(ReadOnlySpan<byte> pcm16Frame);

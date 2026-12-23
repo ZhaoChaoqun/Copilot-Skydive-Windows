@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -8,35 +9,10 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
+using System.Windows.Threading;
 using Skydive.Core;
 
 namespace Skydive.Windows;
-
-/// <summary>
-/// Lightweight exponential moving average (EMA) smoother for real-time mic RMS (aligned with macOS 1fa7bdf).
-/// </summary>
-public sealed class SkydiveAudioLevelEma
-{
-    public double Smoothed { get; private set; }
-    public double Alpha { get; }
-
-    public SkydiveAudioLevelEma(double initial = 0.0, double alpha = 0.25)
-    {
-        Smoothed = Math.Clamp(initial, 0.0, 1.0);
-        Alpha = Math.Clamp(alpha, 0.01, 1.0);
-    }
-
-    public double Step(double rawTarget)
-    {
-        double clamped = Math.Clamp(double.IsFinite(rawTarget) ? rawTarget : 0.0, 0.0, 1.0);
-        Smoothed += (clamped - Smoothed) * Alpha;
-        if (Math.Abs(clamped - Smoothed) < 0.001)
-            Smoothed = clamped;
-        return Smoothed;
-    }
-
-    public void Reset(double value = 0.0) => Smoothed = Math.Clamp(value, 0.0, 1.0);
-}
 
 public partial class HudWindow : Window
 {
@@ -46,11 +22,17 @@ public partial class HudWindow : Window
     private GlobalHotKeyManager? _hotKeys;
     private TrayController? _tray;
     private readonly SkydiveAudioLevelEma _audioEma = new(alpha: 0.25);
+    private readonly AudioMeterModel _audioMeter = new();
+    private readonly DispatcherTimer _orbFrameTimer;
+    private readonly Stopwatch _orbClock = Stopwatch.StartNew();
     private bool _agentBusy;
     private bool _agentVoiceActive;
     private bool _agentVoiceMuted;
+    private bool _agentVoiceDormant;
+    private bool _orbHovered;
     private bool _orbWorkingVisual;
     private bool _orbRotating;
+    private SkydiveOrbRenderCadence _currentOrbCadence = SkydiveOrbRenderCadence.Paused;
     private DateTimeOffset _lastEscUtc = DateTimeOffset.MinValue;
     private double _center;
     private bool _panelClosed;
@@ -71,6 +53,11 @@ public partial class HudWindow : Window
         var work = SystemParameters.WorkArea;
         _center = work.Left + work.Width / 2;
         InitializeComponent();
+        _orbFrameTimer = new DispatcherTimer(DispatcherPriority.Render, Dispatcher)
+        {
+            Interval = TimeSpan.FromSeconds(1.0 / SkydiveOrbRenderCadence.ActiveFps)
+        };
+        _orbFrameTimer.Tick += OnOrbFrameTick;
         Top = work.Top + 8;
         Panel = assistant == null ? new MainWindow() : new MainWindow(assistant);
         // Keep the existing display/suspend hooks active even before the tools are first shown.
@@ -114,6 +101,7 @@ public partial class HudWindow : Window
             _agentHost.ErrorMessageChanged += message => Dispatcher.InvokeAsync(() => ShowAgentMessage(message, isError: true));
             _agentHost.AnswerStyleChanged += style => Dispatcher.InvokeAsync(() => ApplyAnswerStyle(style));
             _agentHost.AudioLevelChanged += (rms, peak) => Dispatcher.InvokeAsync(() => UpdateAudioReactivity(rms, peak));
+            _agentHost.VoiceDormancyChanged += dormant => Dispatcher.InvokeAsync(() => SetVoiceDormant(dormant));
             SourceInitialized += OnHudSourceInitialized;
         }
         else
@@ -264,27 +252,138 @@ public partial class HudWindow : Window
         }
     }
 
+    internal SkydiveOrbRenderCadence CurrentOrbCadence => _currentOrbCadence;
+    internal bool IsOrbAnimationTimerRunning => _orbFrameTimer.IsEnabled;
+    internal double CurrentOrbSmoothedAudioForTesting => _audioEma.Smoothed;
+
+    internal void ApplyAudioLevelForTesting(float rms, float peak) => UpdateAudioReactivity(rms, peak);
+    internal void SetVoiceDormantForTesting(bool dormant) => SetVoiceDormant(dormant);
+    internal void SetVoiceMutedForTesting(bool muted)
+    {
+        _agentVoiceMuted = muted;
+        SyncHudMode();
+    }
+    internal void SetOrbHoveredForTesting(bool hovered)
+    {
+        _orbHovered = hovered;
+        RefreshOrbCadenceAndFrame();
+    }
+
+    private void SetVoiceDormant(bool dormant)
+    {
+        bool effective = dormant && _agentVoiceActive;
+        if (_agentVoiceDormant == effective)
+            return;
+        _agentVoiceDormant = effective;
+        RefreshOrbCadenceAndFrame();
+    }
+
     private void UpdateAudioReactivity(double rms, double peak)
     {
         if (ActiveOrbHost.Visibility != Visibility.Visible)
         {
+            _audioMeter.Reset();
             _audioEma.Reset();
+            _currentOrbCadence = SkydiveOrbRenderCadence.Paused;
+            if (_orbFrameTimer.IsEnabled)
+                _orbFrameTimer.Stop();
             return;
         }
 
-        if (_orbWorkingVisual || _agentVoiceMuted)
+        // Deadband & peak-only suppression via AudioMeterModel (PR #26):
+        // unchanged RMS or sub-0.005 room silence emits zero redundant visual invalidations.
+        if (!_audioMeter.Update((float)rms, (float)peak))
+            return;
+
+        RefreshOrbCadenceAndFrame();
+    }
+
+    private void RefreshOrbCadenceAndFrame()
+    {
+        if (ActiveOrbHost.Visibility != Visibility.Visible)
         {
-            _audioEma.Reset();
+            _currentOrbCadence = SkydiveOrbRenderCadence.Paused;
+            if (_orbFrameTimer.IsEnabled)
+                _orbFrameTimer.Stop();
+            _audioEma.Reset(0.0);
+            return;
+        }
+
+        SkydiveOrbState orbState = _orbWorkingVisual ? SkydiveOrbState.Working : SkydiveOrbState.Listening;
+        bool isMuted = !_orbWorkingVisual && _agentVoiceMuted;
+        var cadence = SkydiveOrbRenderCadence.Resolve(
+            orbState: orbState,
+            isMuted: isMuted,
+            isHovered: _orbHovered,
+            audioLevel: _audioMeter.AudioRms,
+            isDormant: _agentVoiceDormant);
+        _currentOrbCadence = cadence;
+
+        if (cadence.IsPaused)
+        {
+            if (_orbFrameTimer.IsEnabled)
+                _orbFrameTimer.Stop();
+
+            // PR #26: unconditionally reset EMA smoother to 0.0 when paused so muted/silent/dormant
+            // states never leave a frozen partial halo or acoustic ripple ring.
+            _ = SkydiveOrbRenderCadence.ResolveSmoothedAudioLevel(
+                _audioEma,
+                _audioMeter.AudioRms,
+                reactsToAudioLevel: !_orbWorkingVisual && !isMuted,
+                cadence: cadence);
+
             ListeningOrbScale.ScaleX = ListeningOrbScale.ScaleY = 1.0;
+            OrbImageScale.ScaleX = OrbImageScale.ScaleY = 1.0;
+            OrbHaloScale.ScaleX = OrbHaloScale.ScaleY = 1.0;
             OrbRippleScale.ScaleX = OrbRippleScale.ScaleY = 1.0;
+            OrbHalo.Opacity = _orbWorkingVisual ? 0.30 : (isMuted ? 0.12 : 0.24);
+            OrbRippleRing.Opacity = (_orbWorkingVisual || isMuted) ? 0.0 : 0.25;
+            Dot1Scale.ScaleY = Dot2Scale.ScaleY = Dot3Scale.ScaleY = 1.0;
+            return;
+        }
+
+        var interval = cadence.MinimumInterval ?? TimeSpan.FromSeconds(1.0 / SkydiveOrbRenderCadence.QuietBreathingFps);
+        if (_orbFrameTimer.Interval != interval)
+            _orbFrameTimer.Interval = interval;
+        if (!_orbFrameTimer.IsEnabled)
+            _orbFrameTimer.Start();
+
+        RenderOrbFrameStep(cadence);
+    }
+
+    private void OnOrbFrameTick(object? sender, EventArgs e)
+    {
+        if (ActiveOrbHost.Visibility != Visibility.Visible || _currentOrbCadence.IsPaused)
+        {
+            _orbFrameTimer.Stop();
+            return;
+        }
+
+        RenderOrbFrameStep(_currentOrbCadence);
+    }
+
+    private void RenderOrbFrameStep(SkydiveOrbRenderCadence cadence)
+    {
+        bool reactsToAudio = !_orbWorkingVisual && !_agentVoiceMuted;
+        double level = SkydiveOrbRenderCadence.ResolveSmoothedAudioLevel(
+            _audioEma,
+            _audioMeter.AudioRms,
+            reactsToAudioLevel: reactsToAudio,
+            cadence: cadence);
+
+        double t = _orbClock.Elapsed.TotalSeconds;
+        if (_orbWorkingVisual)
+        {
+            double breath = 1.0 + 0.015 * Math.Sin(t * 3.1);
+            OrbImageScale.ScaleX = OrbImageScale.ScaleY = breath;
+            OrbHaloScale.ScaleX = OrbHaloScale.ScaleY = breath;
+            OrbHalo.Opacity = 0.30;
             OrbRippleRing.Opacity = 0.0;
             Dot1Scale.ScaleY = Dot2Scale.ScaleY = Dot3Scale.ScaleY = 1.0;
             return;
         }
 
-        double raw = Math.Clamp(Math.Max(rms * 3.8, peak * 1.4), 0.0, 1.0);
-        double level = _audioEma.Step(raw);
-        double motionScale = 1.0 + level * 0.085;
+        double motionScale = 1.0 + 0.010 * Math.Sin(t * 2.2) + Math.Min(0.075, level * 0.085);
         ListeningOrbScale.ScaleX = ListeningOrbScale.ScaleY = 1.0 + level * 0.05;
         OrbImageScale.ScaleX = OrbImageScale.ScaleY = motionScale;
         OrbHaloScale.ScaleX = OrbHaloScale.ScaleY = motionScale;
@@ -309,7 +408,12 @@ public partial class HudWindow : Window
         bool editing = Editor.Visibility == Visibility.Visible;
         bool activeOrb = !editing && (_agentVoiceActive || _agentBusy || legacyVoice || legacyBusy);
         bool isWorking = _agentBusy || legacyBusy;
-        _agentVoiceMuted = _agentHost?.VoiceMuted ?? false;
+        if (_agentHost is { VoiceActive: true })
+            _agentVoiceMuted = _agentHost.VoiceMuted;
+        else if (!_agentVoiceActive)
+            _agentVoiceMuted = false;
+        if (!_agentVoiceActive)
+            _agentVoiceDormant = false;
 
         ActiveOrbHost.Visibility = activeOrb ? Visibility.Visible : Visibility.Collapsed;
         Bar.Visibility = activeOrb ? Visibility.Collapsed : Visibility.Visible;
@@ -323,11 +427,16 @@ public partial class HudWindow : Window
             WindowPermission.Visibility = legacyVoice ? Visibility.Visible : Visibility.Collapsed;
             StopButton.Visibility = Visibility.Visible;
             SyncSchemeB1OrbVisual(isWorking, isMuted: !isWorking && _agentVoiceMuted);
+            RefreshOrbCadenceAndFrame();
         }
         else
         {
             StopWorkingOrbRotation();
+            _orbFrameTimer.Stop();
+            _currentOrbCadence = SkydiveOrbRenderCadence.Paused;
+            _audioMeter.Reset();
             _audioEma.Reset();
+            _orbHovered = false;
             OrbHoverOverlay.BeginAnimation(OpacityProperty, null);
             OrbHoverOverlay.Opacity = 0.0;
             OrbStageScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
@@ -381,6 +490,7 @@ public partial class HudWindow : Window
         {
             RepeatBehavior = RepeatBehavior.Forever
         };
+        Timeline.SetDesiredFrameRate(spin, (int)SkydiveOrbRenderCadence.ActiveFps);
         WorkingOrbRotate.BeginAnimation(RotateTransform.AngleProperty, spin);
     }
 
@@ -395,18 +505,22 @@ public partial class HudWindow : Window
 
     private void OrbMouseEnter(object sender, MouseEventArgs e)
     {
+        _orbHovered = true;
         var dur = new Duration(TimeSpan.FromMilliseconds(180));
         OrbStageScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.05, dur));
         OrbStageScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.05, dur));
         OrbHoverOverlay.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, dur));
+        RefreshOrbCadenceAndFrame();
     }
 
     private void OrbMouseLeave(object sender, MouseEventArgs e)
     {
+        _orbHovered = false;
         var dur = new Duration(TimeSpan.FromMilliseconds(180));
         OrbStageScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, dur));
         OrbStageScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, dur));
         OrbHoverOverlay.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, dur));
+        RefreshOrbCadenceAndFrame();
     }
 
     private void ApplyAnswerStyle(StyleAnswerAction style)
@@ -506,7 +620,8 @@ public partial class HudWindow : Window
         bool legacyBusy = Assistant.StopButton.IsEnabled;
         bool showCard = text.Length > 0 &&
             (!UseDesktopAgent || legacyVoice || legacyBusy || isError || IsAgentErrorMessage(text));
-        Reply.Text = text;
+        // Strictly enforce zero voice transcripts or non-error text leaking into top HUD Card/Reply in Desktop Agent mode.
+        Reply.Text = showCard ? text : string.Empty;
         Card.Visibility = showCard ? Visibility.Visible : Visibility.Collapsed;
         if (showCard)
             Reply.ScrollToEnd();
@@ -720,6 +835,7 @@ public partial class HudWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _orbFrameTimer.Stop();
         Volatile.Write(ref _hwnd, nint.Zero);
         SourceInitialized -= OnHudSourceInitialized;
         _tray?.Dispose();

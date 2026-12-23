@@ -4,6 +4,12 @@ namespace Skydive.Core;
 
 public sealed class AcousticTurnOptions
 {
+    /// <summary>
+    /// Default cheap linear RMS pre-gate threshold in [0, 1] (~ -48 dBFS) applied before heavier VAD evaluation
+    /// while not speaking and no onset streak is active (aligned 1:1 with macOS PR #26 `defaultSileroRMSPreGateThreshold`).
+    /// </summary>
+    public const double DefaultRmsPreGateThreshold = 0.004;
+
     public int SampleRate { get; set; } = VoiceLive.SampleRate;
     public int FrameMs { get; set; } = 20;
     public int OnsetWindowFrames { get; set; } = 12;
@@ -15,6 +21,13 @@ public sealed class AcousticTurnOptions
     public double MinSpeechRms { get; set; } = 320.0;
     public double NoiseFloorMultiplier { get; set; } = 2.6;
     public bool RejectKeyboardTransients { get; set; } = true;
+    /// <summary>
+    /// Normalized linear RMS pre-gate threshold in [0, 1] before running heavier speech detection while idle.
+    /// Set &lt;= 0 to disable pre-gating and evaluate unconditionally on every frame.
+    /// </summary>
+    public double RmsPreGateThreshold { get; set; } = DefaultRmsPreGateThreshold;
+    public float SpeechStartProbabilityThreshold { get; set; } = 0.50f;
+    public float SpeechStopProbabilityThreshold { get; set; } = 0.35f;
 
     public int FrameSamples => Math.Max(1, SampleRate * FrameMs / 1000);
     public int FrameBytes => FrameSamples * 2;
@@ -30,6 +43,8 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
     private const double MaxTrackedNoiseFloorRms = 4_000.0;
 
     private readonly AcousticTurnOptions _options;
+    private readonly ISpeechActivityDetector? _speechDetector;
+    private readonly bool _hasTurnPredictor;
     private readonly bool[] _onsetRing;
     private readonly int _requiredOnsetFrames;
     private readonly int _minZeroCrossings;
@@ -41,6 +56,7 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
     private int _onsetIndex;
     private int _onsetVoicedCount;
     private bool _inSpeech;
+    private bool _speechDetectorDirty;
     private int _utteranceFrames;
     private int _voicedFramesInUtterance;
     private int _trailingSilenceFrames;
@@ -48,9 +64,14 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
     private double _noiseFloorRms;
     private bool _noiseFloorInitialized;
 
-    public AcousticTurnDetector(AcousticTurnOptions? options = null)
+    public AcousticTurnDetector(
+        AcousticTurnOptions? options = null,
+        ISpeechActivityDetector? speechDetector = null,
+        bool hasTurnPredictor = false)
     {
         _options = options ?? new AcousticTurnOptions();
+        _speechDetector = speechDetector;
+        _hasTurnPredictor = hasTurnPredictor;
         int windowFrames = Math.Max(1, _options.OnsetWindowFrames);
         _onsetRing = new bool[windowFrames];
         _requiredOnsetFrames = Math.Clamp(_options.OnsetRequiredVoicedFrames, 1, windowFrames);
@@ -67,12 +88,35 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
     public AcousticTurnOptions Options => _options;
     public double NoiseFloorRms => _noiseFloorRms;
     public double CurrentThresholdRms => Math.Max(_options.MinSpeechRms, _noiseFloorRms * _options.NoiseFloorMultiplier);
+    public int PreGateBypassCount { get; private set; }
+    public string VadModeTag => PersistentVoiceClient.ResolveVadModeTag("client_energy", _speechDetector is not null, _hasTurnPredictor);
+
+    /// <summary>
+    /// Pure pre-gate decision determining whether a PCM chunk should invoke heavier speech detection
+    /// (aligned 1:1 with macOS PR #26 `ClientEnergyVAD.shouldRunNeuralSpeechDetector`).
+    /// Always returns <c>true</c> while speaking or inside an active onset streak.
+    /// </summary>
+    public static bool ShouldRunHeavyDetector(
+        double normalizedRms,
+        bool isSpeaking,
+        bool hasPendingOnset = false,
+        double preGateThreshold = AcousticTurnOptions.DefaultRmsPreGateThreshold)
+    {
+        if (isSpeaking || hasPendingOnset)
+            return true;
+        if (!double.IsFinite(preGateThreshold) || preGateThreshold <= 0.0)
+            return true;
+        return double.IsFinite(normalizedRms) && normalizedRms >= preGateThreshold;
+    }
 
     public void Reset()
     {
         ResetTurnState();
         _noiseFloorRms = 0;
         _noiseFloorInitialized = false;
+        PreGateBypassCount = 0;
+        _speechDetectorDirty = false;
+        _speechDetector?.Reset();
     }
 
     /// <summary>Feed a 20ms mono PCM16 frame (960 bytes @ 24kHz). Returns transition event.</summary>
@@ -82,36 +126,51 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
         if (sampleCount == 0)
             return new AcousticFrameDecision(_inSpeech ? AcousticState.Speaking : AcousticState.Silence, 0, false);
 
-        AnalyzeFrame(pcm16Frame, sampleCount, out double rms, out double peak, out int zeroCrossings, out double quarterConcentratedRatio);
-
-        bool zcrOk = zeroCrossings >= _minZeroCrossings && zeroCrossings <= _maxZeroCrossings;
-        double onsetThreshold = CurrentThresholdRms;
-        double continuationThreshold = Math.Max(
-            _options.MinSpeechRms * 0.70,
-            _noiseFloorRms * Math.Max(1.6, _options.NoiseFloorMultiplier * 0.72));
-        double threshold = _inSpeech ? continuationThreshold : onsetThreshold;
-
-        bool isTransient = false;
-        if (_options.RejectKeyboardTransients && rms > 1e-6)
+        // PR #26 cheap linear RMS pre-gate: bypass heavier ZCR/transient/neural evaluation on idle silent frames
+        // below RmsPreGateThreshold (0.004 ~= -48 dBFS) while preserving ambient noise-floor tracking and onset ring.
+        double fastRmsInt16 = ComputeFastLinearRmsInt16(pcm16Frame, sampleCount);
+        double fastNormalizedRms = fastRmsInt16 / 32768.0;
+        if (!_inSpeech && _onsetVoicedCount == 0 &&
+            !ShouldRunHeavyDetector(fastNormalizedRms, isSpeaking: false, hasPendingOnset: false, _options.RmsPreGateThreshold))
         {
-            double crestFactor = peak / rms;
-            // Mechanical key clicks and sharp taps produce very high crest factor or energy concentrated
-            // in a single 5ms sub-frame while the remainder of the 20ms frame stays near silent.
-            isTransient = crestFactor > 7.0 || (crestFactor > 5.2 && quarterConcentratedRatio < 0.14);
+            PreGateBypassCount++;
+            ResetSpeechDetectorIfDirty();
+            UpdateNoiseFloor(fastRmsInt16);
+            AdvanceOnsetRing(isVoiced: false);
+            return new AcousticFrameDecision(AcousticState.Silence, fastRmsInt16, false);
         }
 
-        bool isVoiced = zcrOk && !isTransient && rms >= threshold;
+        double rms;
+        bool isVoiced;
+        if (_speechDetector is not null)
+        {
+            _speechDetectorDirty = true;
+            var eval = _speechDetector.Evaluate(
+                pcm16Frame,
+                _options.SpeechStartProbabilityThreshold,
+                _options.SpeechStopProbabilityThreshold,
+                _inSpeech);
+            if (eval is { } neural)
+            {
+                rms = fastRmsInt16;
+                isVoiced = neural.IsSpeech;
+            }
+            else
+            {
+                AnalyzeFrameAndClassify(pcm16Frame, sampleCount, out rms, out isVoiced);
+            }
+        }
+        else
+        {
+            AnalyzeFrameAndClassify(pcm16Frame, sampleCount, out rms, out isVoiced);
+        }
 
         if (!_inSpeech)
         {
             if (!isVoiced)
                 UpdateNoiseFloor(rms);
 
-            bool oldest = _onsetRing[_onsetIndex];
-            if (oldest) _onsetVoicedCount--;
-            _onsetRing[_onsetIndex] = isVoiced;
-            if (isVoiced) _onsetVoicedCount++;
-            _onsetIndex = (_onsetIndex + 1) % _onsetRing.Length;
+            AdvanceOnsetRing(isVoiced);
 
             if (_onsetVoicedCount >= _requiredOnsetFrames)
             {
@@ -171,6 +230,57 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
         }
 
         return new AcousticFrameDecision(AcousticState.Speaking, rms, isVoiced);
+    }
+
+    private void AnalyzeFrameAndClassify(ReadOnlySpan<byte> pcm16Frame, int sampleCount, out double rms, out bool isVoiced)
+    {
+        AnalyzeFrame(pcm16Frame, sampleCount, out rms, out double peak, out int zeroCrossings, out double quarterConcentratedRatio);
+
+        bool zcrOk = zeroCrossings >= _minZeroCrossings && zeroCrossings <= _maxZeroCrossings;
+        double onsetThreshold = CurrentThresholdRms;
+        double continuationThreshold = Math.Max(
+            _options.MinSpeechRms * 0.70,
+            _noiseFloorRms * Math.Max(1.6, _options.NoiseFloorMultiplier * 0.72));
+        double threshold = _inSpeech ? continuationThreshold : onsetThreshold;
+
+        bool isTransient = false;
+        if (_options.RejectKeyboardTransients && rms > 1e-6)
+        {
+            double crestFactor = peak / rms;
+            // Mechanical key clicks and sharp taps produce very high crest factor or energy concentrated
+            // in a single 5ms sub-frame while the remainder of the 20ms frame stays near silent.
+            isTransient = crestFactor > 7.0 || (crestFactor > 5.2 && quarterConcentratedRatio < 0.14);
+        }
+
+        isVoiced = zcrOk && !isTransient && rms >= threshold;
+    }
+
+    private void AdvanceOnsetRing(bool isVoiced)
+    {
+        bool oldest = _onsetRing[_onsetIndex];
+        if (oldest) _onsetVoicedCount--;
+        _onsetRing[_onsetIndex] = isVoiced;
+        if (isVoiced) _onsetVoicedCount++;
+        _onsetIndex = (_onsetIndex + 1) % _onsetRing.Length;
+    }
+
+    private void ResetSpeechDetectorIfDirty()
+    {
+        if (!_speechDetectorDirty)
+            return;
+        _speechDetector?.Reset();
+        _speechDetectorDirty = false;
+    }
+
+    private static double ComputeFastLinearRmsInt16(ReadOnlySpan<byte> pcm16Frame, int sampleCount)
+    {
+        double sumSq = 0;
+        for (int i = 0; i < sampleCount; i++)
+        {
+            double s = BinaryPrimitives.ReadInt16LittleEndian(pcm16Frame.Slice(i * 2, 2));
+            sumSq += s * s;
+        }
+        return Math.Sqrt(sumSq / sampleCount);
     }
 
     private void ResetTurnState()

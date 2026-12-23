@@ -445,23 +445,39 @@ internal static class DesktopAgentChecks
                   agentHud.OrbHoverOverlay.Opacity == 0.0,
                 "HudWindow Desktop Agent Listening state renders pure floating crystal orb with MicroPill collapsed");
 
-            // Normal transcript / say messages must NOT pop up legacy top white Card in Desktop Agent mode.
+            // Normal transcript / say messages must NOT pop up legacy top white Card or leak into Reply.Text in Desktop Agent mode.
             agentHud.ShowAgentMessage("请帮我画一朵花", isError: false);
-            bool transcriptCardHidden = agentHud.Card.Visibility == Visibility.Collapsed;
+            bool transcriptCardHidden = agentHud.Card.Visibility == Visibility.Collapsed && string.IsNullOrEmpty(agentHud.Reply.Text);
             agentHud.ShowAgentMessage("送你一朵花 🌸", isError: false);
-            bool sayCardHidden = agentHud.Card.Visibility == Visibility.Collapsed;
+            bool sayCardHidden = agentHud.Card.Visibility == Visibility.Collapsed && string.IsNullOrEmpty(agentHud.Reply.Text);
             Check(transcriptCardHidden && sayCardHidden,
-                "HudWindow suppresses legacy top white Card for normal Desktop Agent transcripts and say replies");
+                "HudWindow suppresses legacy top white Card and keeps Reply empty for Desktop Agent transcripts and say replies");
 
             // Errors/warnings MUST still display in the top Card.
             agentHud.ShowAgentMessage("执行失败：测试异常", isError: true);
-            bool explicitErrorShown = agentHud.Card.Visibility == Visibility.Visible;
+            bool explicitErrorShown = agentHud.Card.Visibility == Visibility.Visible && agentHud.Reply.Text.Contains("执行失败");
             agentHud.ShowAgentMessage("无法启动语音：找不到麦克风", isError: false);
             bool heuristicErrorShown = agentHud.Card.Visibility == Visibility.Visible;
             Check(explicitErrorShown && heuristicErrorShown,
                 "HudWindow still displays temporary top Card for Desktop Agent errors and warnings");
 
-            // Working state in Desktop Agent mode: MicroPill remains collapsed.
+            // PR #26: HudWindow orb cadence throttling (0fps silent/dormant/muted, 8fps quiet tail, 30fps live speech/Working)
+            agentHud.ApplyAudioLevelForTesting(0.0f, 0.0f);
+            bool silentPaused = agentHud.CurrentOrbCadence.IsPaused && !agentHud.IsOrbAnimationTimerRunning && agentHud.CurrentOrbSmoothedAudioForTesting == 0.0;
+            agentHud.ApplyAudioLevelForTesting(0.25f, 0.50f);
+            bool speechActive30 = agentHud.CurrentOrbCadence == SkydiveOrbRenderCadence.FromFps(30.0) && agentHud.IsOrbAnimationTimerRunning;
+            agentHud.ApplyAudioLevelForTesting(0.010f, 0.02f);
+            bool quietTail8 = agentHud.CurrentOrbCadence == SkydiveOrbRenderCadence.FromFps(8.0) && agentHud.IsOrbAnimationTimerRunning;
+            agentHud.SetVoiceDormantForTesting(true);
+            bool dormantPaused = agentHud.CurrentOrbCadence.IsPaused && !agentHud.IsOrbAnimationTimerRunning && agentHud.CurrentOrbSmoothedAudioForTesting == 0.0;
+            agentHud.SetVoiceDormantForTesting(false);
+            agentHud.SetVoiceMutedForTesting(true);
+            bool mutedPaused = agentHud.CurrentOrbCadence.IsPaused && !agentHud.IsOrbAnimationTimerRunning;
+            agentHud.SetVoiceMutedForTesting(false);
+            Check(silentPaused && speechActive30 && quietTail8 && dormantPaused && mutedPaused,
+                "PR26 HudWindow throttles crystal orb animation across 0fps (silent/dormant/muted), 8fps (quiet tail), and 30fps (speech)");
+
+            // Working state in Desktop Agent mode: MicroPill remains collapsed and orb runs at 30fps.
             agentHud.ApplyAgentSnapshot(new AgentHudSnapshot(
                 AgentSessionState.Executing,
                 "Working…",
@@ -475,10 +491,11 @@ internal static class DesktopAgentChecks
                 ScreenAccessEnabled: true));
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(agentHud.ActiveOrbHost.Visibility == Visibility.Visible &&
-                  agentHud.MicroPill.Visibility == Visibility.Collapsed,
-                "HudWindow Desktop Agent Working state keeps MicroPill collapsed");
+                  agentHud.MicroPill.Visibility == Visibility.Collapsed &&
+                  agentHud.CurrentOrbCadence == SkydiveOrbRenderCadence.FromFps(30.0),
+                "HudWindow Desktop Agent Working state keeps MicroPill collapsed and runs orb at 30fps");
 
-            // Return to Idle capsule cleanly.
+            // Return to Idle capsule cleanly (0fps timer stopped).
             agentHud.ApplyAgentSnapshot(new AgentHudSnapshot(
                 AgentSessionState.Idle,
                 "Ready",
@@ -493,13 +510,146 @@ internal static class DesktopAgentChecks
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(agentHud.ActiveOrbHost.Visibility == Visibility.Collapsed &&
                   agentHud.Bar.Visibility == Visibility.Visible &&
-                  agentHud.MicroPill.Visibility == Visibility.Collapsed,
-                "HudWindow returns to Idle capsule cleanly after Desktop Agent orb session");
+                  agentHud.MicroPill.Visibility == Visibility.Collapsed &&
+                  !agentHud.IsOrbAnimationTimerRunning,
+                "HudWindow returns to Idle capsule cleanly at 0fps after Desktop Agent orb session");
         }
         finally
         {
             agentHud.Close();
         }
+
+        // 12. PR #23 Bottom Narration Capsule: 20pt wrap typography + dark/light backdrop auto-contrast (y=0.82 taskbar clearance)
+        Check(Math.Abs(BackdropContrastResolver.NarrationCapsuleAnchorX - 0.46) < 1e-6 &&
+              Math.Abs(BackdropContrastResolver.NarrationCapsuleAnchorY - 0.82) < 1e-6,
+            "PR23 BackdropContrastResolver narration anchor matches (0.46, 0.82)");
+        Check(BackdropContrastResolver.ResolveNarrationUsesLightPill(darkJpeg) &&
+              !BackdropContrastResolver.ResolveNarrationUsesLightPill(lightJpeg) &&
+              !BackdropContrastResolver.ResolveNarrationUsesLightPill(null),
+            "PR23 BackdropContrastResolver selects light pill on dark backdrop, dark pill on light/missing backdrop");
+
+        // Dark window with bright bottom 10% taskbar strip (y=0.90..1.00 white, y=0.00..0.90 black) -> y=0.82..0.86 samples dark window!
+        byte[] darkWindowBrightTaskbar = new byte[200 * 100 * 4];
+        for (int y = 0; y < 100; y++)
+        {
+            byte val = y >= 90 ? (byte)255 : (byte)0;
+            for (int x = 0; x < 200; x++)
+            {
+                int idx = (y * 200 + x) * 4;
+                darkWindowBrightTaskbar[idx] = val;
+                darkWindowBrightTaskbar[idx + 1] = val;
+                darkWindowBrightTaskbar[idx + 2] = val;
+                darkWindowBrightTaskbar[idx + 3] = 255;
+            }
+        }
+        Check(BackdropContrastResolver.ResolveNarrationUsesLightPillBgra(darkWindowBrightTaskbar, 200, 100),
+            "PR23 anchor y=0.82 samples dark window above bright bottom taskbar strip");
+
+        using (var styledNarration = new NarrationCapsuleWindow())
+        {
+            styledNarration.ShowNarration("Opening Calculator on dark backdrop.", hasVisualAnswer: false, isMidTask: true, usesLightPill: true, isStreaming: true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(Math.Abs(styledNarration.CapsuleFontSize - 20.0) < 1e-6 &&
+                  styledNarration.CapsuleTextWrapping == TextWrapping.Wrap &&
+                  styledNarration.UsesLightPill &&
+                  styledNarration.PillFillColor == Colors.White &&
+                  styledNarration.PillTextColor == Colors.Black,
+                "PR23 NarrationCapsuleWindow uses 20pt wrapped text and pure white pill + black text over dark backdrops");
+
+            styledNarration.CompleteNarrationStream(hasVisualAnswer: true, isMidTask: false);
+            styledNarration.ShowNarration("Light backdrop narration.", hasVisualAnswer: false, isMidTask: false, usesLightPill: false, isStreaming: false);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(!styledNarration.UsesLightPill &&
+                  styledNarration.PillFillColor == Colors.Black &&
+                  styledNarration.PillTextColor == Colors.White,
+                "PR23 NarrationCapsuleWindow renders pure black pill + white text over light backdrops");
+        }
+
+        // 13. PR #25 Desktop `ink text1` auto-clear, overlap replacement + canvas isolation, attachedAppPID scoping & left-click dismissal
+        var pr25Frame = sampleFrame with
+        {
+            ImageWidth = 1280,
+            ImageHeight = 800,
+            DesktopBounds = new PixelRect(0, 0, 1512, 982)
+        };
+        int activePid = 4101;
+        using (var pr25Overlay = new OverlayPresenter { AnimateStrokes = false, ExternalAppPidProvider = () => activePid })
+        {
+            pr25Overlay.SetActiveExternalAppPid(activePid);
+            await pr25Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas open id=board title=\"Board\" 40 40 320 220"), pr25Frame, ct);
+            await pr25Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen red 4 500,120 620,180"), pr25Frame, ct);
+            await pr25Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 100,100:Canvas Note"), pr25Frame, ct);
+            await pr25Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 13 315,530:用方向键移动方块；相同数字相撞会合并，目标是合成 2048。"), pr25Frame, ct);
+            await pr25Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 13 450,530:好的，请说上、下、左或右。"), pr25Frame, ct);
+            await pr25Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 640,260:Other Callout"), pr25Frame, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var canvasWin = pr25Overlay.CanvasWindowForTesting!;
+            var desktopAfterOverlap = canvasWin.GetVisibleDesktopInkLabelTexts();
+            var canvasTexts = canvasWin.GetCanvasInkLabelTexts("board");
+            Check(desktopAfterOverlap.Count == 2 &&
+                  desktopAfterOverlap.Contains("好的，请说上、下、左或右。") &&
+                  desktopAfterOverlap.Contains("Other Callout") &&
+                  !desktopAfterOverlap.Contains("用方向键移动方块；相同数字相撞会合并，目标是合成 2048。") &&
+                  canvasTexts.SequenceEqual(["Canvas Note"]) &&
+                  canvasWin.GetInkLabelAttachedPid("好的，请说上、下、左或右。") == 4101 &&
+                  canvasWin.GetInkLabelAttachedPid("Canvas Note") is null,
+                "PR25 overlap replacement replaces overlapping desktop ink text1, preserves distinct callouts & canvas pills, and binds desktop attachedAppPID");
+
+            // App switch 4101 -> 4202 hides prior app desktop pills while preserving canvas pills; new 4202 pill keeps 4101 tag intact
+            activePid = 4202;
+            pr25Overlay.SetActiveExternalAppPid(4202);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            bool hiddenOnSwitch = canvasWin.GetVisibleDesktopInkLabelTexts().Count == 0 &&
+                                  canvasWin.GetCanvasInkLabelTexts("board").SequenceEqual(["Canvas Note"]);
+            await pr25Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 480,320:App B Reply"), pr25Frame, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            bool appBScoped = canvasWin.GetVisibleDesktopInkLabelTexts().SequenceEqual(["App B Reply"]) &&
+                              canvasWin.GetInkLabelAttachedPid("好的，请说上、下、左或右。") == 4101 &&
+                              canvasWin.GetInkLabelAttachedPid("App B Reply") == 4202;
+            // Headless mode (ActiveExternalAppPid = null) shows all desktop pills
+            pr25Overlay.SetActiveExternalAppPid(null);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            bool headlessVisible = canvasWin.GetVisibleDesktopInkLabelTexts().Count == 3;
+            Check(hiddenOnSwitch && appBScoped && headlessVisible,
+                "PR25 desktop ink text1 hides on app switch, preserves creation-time PIDs, and stays visible in headless mode");
+
+            // Plain left-click dismissal hits desktop pill without touching canvas pill or missed pills
+            bool hitDismissed = pr25Overlay.TryDismissDesktopInkTextAt(500, 330, pr25Frame);
+            bool canvasNotDismissed = !pr25Overlay.TryDismissDesktopInkTextAt(110, 110, pr25Frame);
+            bool missNotDismissed = !pr25Overlay.TryDismissDesktopInkTextAt(900, 700, pr25Frame);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(hitDismissed && canvasNotDismissed && missNotDismissed &&
+                  !canvasWin.GetVisibleDesktopInkLabelTexts().Contains("App B Reply") &&
+                  canvasWin.GetVisibleDesktopInkLabelTexts().Contains("Other Callout") &&
+                  canvasWin.GetCanvasInkLabelTexts("board").SequenceEqual(["Canvas Note"]),
+                "PR25 plain left-click dismisses hit desktop ink text1 pill without touching canvas or missed pills");
+
+            // Auto-clear desktop ink texts preserves strokes and canvas-scoped ink text1
+            int cleared = pr25Overlay.ClearDesktopInkTexts();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(cleared == 2 &&
+                  canvasWin.GetVisibleDesktopInkLabelTexts().Count == 0 &&
+                  canvasWin.GetCanvasInkLabelTexts("board").SequenceEqual(["Canvas Note"]) &&
+                  pr25Overlay.DescribeVisibleOverlays().Contains("shapes=1", StringComparison.Ordinal),
+                "PR25 ClearDesktopInkTexts removes stale desktop ink text1 pills while preserving canvas pills and strokes");
+        }
+
+        // 14. PR #26 AudioCaptureEngine visual level floor (0.004) & clean room-noise decay to 0.0
+        Check(MathF.Abs(AudioCaptureEngine.VisualLevelLinearRmsFloor - 0.004f) < 1e-6f &&
+              AudioCaptureEngine.ComputeVisualLevel(0.0f) == 0f &&
+              AudioCaptureEngine.ComputeVisualLevel(0.0020f) == 0f &&
+              AudioCaptureEngine.ComputeVisualLevel(0.0039f) == 0f &&
+              AudioCaptureEngine.ComputeVisualLevel(0.01f) > 0.10f &&
+              AudioCaptureEngine.ComputeVisualLevel(0.05f) > AudioCaptureEngine.ComputeVisualLevel(0.01f),
+            "PR26 AudioCaptureEngine visual level aligns 0.004 linear RMS floor with VAD pre-gate");
+
+        float decayed = AudioCaptureEngine.StepSmoothedVisualLevel(0f, 0.07f);
+        bool roseOnSpeech = decayed > 0.15f;
+        for (int i = 0; i < 30 && decayed > 0f; i++)
+            decayed = AudioCaptureEngine.StepSmoothedVisualLevel(decayed, 0.002f);
+        Check(roseOnSpeech && decayed == 0f,
+            "PR26 AudioCaptureEngine room noise (-54 dBFS) decays smoothed visual level cleanly to exact 0.0");
     }
 
     private static byte[] CreateSyntheticJpeg(int width, int height) =>

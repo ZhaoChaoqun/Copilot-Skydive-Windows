@@ -13,6 +13,41 @@ public sealed class AudioCaptureEngine
     public const int ChunkMs = 40;
     public const int ChunkBytes = TargetSampleRate * 2 * ChunkMs / 1000; // 1,920 bytes @ 24kHz mono PCM16
 
+    /// <summary>
+    /// Linear RMS floor aligned with <see cref="AcousticTurnOptions.DefaultRmsPreGateThreshold"/> (`0.004`, ~= -48 dBFS).
+    /// Room noise below this floor gates cleanly to 0.0 instead of being expanded by `pow(rms * 5.6, 0.70)` (PR #26).
+    /// </summary>
+    public const float VisualLevelLinearRmsFloor = (float)AcousticTurnOptions.DefaultRmsPreGateThreshold;
+
+    /// <summary>
+    /// Maps linear microphone RMS in [0, 1] to a compressed visual level in [0, 1],
+    /// returning 0.0 for room noise below <paramref name="linearRmsFloor"/> (0.004).
+    /// </summary>
+    public static float ComputeVisualLevel(float linearRms, float linearRmsFloor = VisualLevelLinearRmsFloor)
+    {
+        if (!float.IsFinite(linearRms) || linearRms < linearRmsFloor || linearRms <= 0f)
+            return 0f;
+        return MathF.Min(1f, MathF.Pow(linearRms * 5.6f, 0.70f));
+    }
+
+    /// <summary>
+    /// Advances smoothed visual audio level with fast attack (0.58) / gentle decay (0.24) and snaps
+    /// decayed silence cleanly to exact 0.0 below <see cref="AudioMeterModel.SilenceDeadbandThreshold"/> (0.005).
+    /// </summary>
+    public static float StepSmoothedVisualLevel(float previousSmoothed, float linearRms, bool muted = false)
+    {
+        if (muted)
+            return 0f;
+
+        float prev = float.IsFinite(previousSmoothed) ? Math.Clamp(previousSmoothed, 0f, 1f) : 0f;
+        float compressed = ComputeVisualLevel(linearRms);
+        float alpha = compressed > prev ? 0.58f : 0.24f;
+        float next = prev + (compressed - prev) * alpha;
+        if (compressed == 0f && next < AudioMeterModel.SilenceDeadbandThreshold)
+            next = 0f;
+        return Math.Clamp(next, 0f, 1f);
+    }
+
     private const uint AudclntEDeviceInvalidated = 0x88890004;
     private const int MaxHotPlugRetries = 1;
     private const int HotPlugRetryDelayMs = 250;
@@ -227,6 +262,7 @@ public sealed class AudioCaptureEngine
                 channel.Writer.TryComplete();
             });
 
+            float smoothedVisualLevel = 0f;
             try
             {
                 while (await channel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
@@ -239,7 +275,9 @@ public sealed class AudioCaptureEngine
                             hotPlugRetries = 0;
 
                         (double rms, double peak) = PcmResampler.ComputeRmsAndPeak(chunk);
-                        LevelChanged?.Invoke(rms, peak);
+                        smoothedVisualLevel = StepSmoothedVisualLevel(smoothedVisualLevel, (float)rms);
+                        double peakOut = Math.Min(1.0, peak * 1.4);
+                        LevelChanged?.Invoke(smoothedVisualLevel, peakOut);
                         yield return chunk;
                     }
                 }

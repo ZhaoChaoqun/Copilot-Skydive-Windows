@@ -223,6 +223,31 @@ public sealed class PersistentVoiceClient : IDisposable
     public VoiceConnectionState ConnectionState => (VoiceConnectionState)Volatile.Read(ref _connectionState);
     public bool IsRunning => Volatile.Read(ref _running) != 0;
     public int ConnectCount => Volatile.Read(ref _connectCount);
+    public string ActiveVadMode => _turnDetector.VadModeTag;
+
+    /// <summary>
+    /// Resolves the accurate runtime VAD telemetry tag from turn-detection mode and loaded local detectors
+    /// (aligned 1:1 with macOS PR #24 `AzureTranscriptionClient.resolveVADTag`).
+    /// </summary>
+    public static string ResolveVadModeTag(
+        string turnDetectionMode,
+        bool hasSpeechDetector,
+        bool hasTurnPredictor)
+    {
+        string normalized = (turnDetectionMode ?? string.Empty).Trim().ToLowerInvariant();
+        if (normalized is "manual" or "manual_commit")
+            return "manual";
+        if (normalized.Length > 0 && normalized is not ("client_energy" or "client_energy_vad" or "local_vad"))
+            return normalized;
+
+        return (hasSpeechDetector, hasTurnPredictor) switch
+        {
+            (true, true) => "silero_vad+smart_turn",
+            (true, false) => "silero_vad",
+            (false, true) => "client_energy+smart_turn",
+            (false, false) => "client_energy"
+        };
+    }
 
     /// <summary>
     /// Proactive local idle auto-dormancy timeout (default 60s, aligned with macOS 1747721).
@@ -245,6 +270,10 @@ public sealed class PersistentVoiceClient : IDisposable
     }
 
     public event Action<VoiceConnectionState>? ConnectionStateChanged;
+    /// <summary>Fired when transcription session completes handshake: (model, runtimeActiveVadMode) (PR #24).</summary>
+    public event Action<string, string>? TranscriptionConnected;
+    /// <summary>Lightweight callback fired on silent dormancy enter/wake transitions without noisy protocol events (PR #26).</summary>
+    public event Action<bool>? DormancyChanged;
     public event Action<VoiceTranscriptEvent>? TranscriptReceived;
     public event Action<string>? SpeechStarted;
     public event Action<int>? EmptyTranscriptCompleted;
@@ -874,6 +903,7 @@ public sealed class PersistentVoiceClient : IDisposable
             }
 
             SetConnectionState(VoiceConnectionState.Ready);
+            TranscriptionConnected?.Invoke(AzureConnection.SpeechModel, ActiveVadMode);
             TouchActivity();
             _receiveTask = Task.Run(() => ReceiveLoopAsync(socket, generation, socketCts.Token), CancellationToken.None);
             return socket;
@@ -1486,7 +1516,13 @@ public sealed class PersistentVoiceClient : IDisposable
     {
         int prev = Interlocked.Exchange(ref _connectionState, (int)state);
         if (prev != (int)state)
+        {
             ConnectionStateChanged?.Invoke(state);
+            bool wasDormant = prev == (int)VoiceConnectionState.Hibernating;
+            bool isDormant = state == VoiceConnectionState.Hibernating;
+            if (wasDormant != isDormant)
+                DormancyChanged?.Invoke(isDormant);
+        }
     }
 
     private static Task SendAudioAppendAsync(IVoiceSocketAdapter socket, byte[] pcmBytes, CancellationToken ct)

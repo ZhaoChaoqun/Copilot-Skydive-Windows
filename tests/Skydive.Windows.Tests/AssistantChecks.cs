@@ -223,6 +223,11 @@ internal static class AssistantChecks
             Check(hud.MicroPill.Visibility == Visibility.Visible && hud.VoiceBar.IsVisible && hud.VoiceBadge.Text.Contains("不看屏") &&
                   hud.VoiceBadge.Text.Contains("监听中") && !hud.Editor.IsVisible,
                 "HUD directly listens without opening the editor or inheriting permissions");
+            // Top HUD NO-TRANSCRIPT parity: partial voice transcripts must NEVER surface in HUD Card/Reply.
+            hudTurn.Progress.Report(new VoiceUpdate(VoicePhase.Speaking, "partial-hud-transcript"));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(hud.Card.Visibility == Visibility.Collapsed && !hud.Reply.Text.Contains("partial-hud-transcript"),
+                "Voice partial transcripts never render on the top HUD Card");
             hudTurn.Final.SetResult("向下滚动。");
             var restarted = await Next();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
