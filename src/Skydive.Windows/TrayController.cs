@@ -39,10 +39,12 @@ public sealed class TrayController : IDisposable
     private readonly MenuItem _voiceMenuItem;
     private readonly MenuItem _composeMenuItem;
     private readonly MenuItem _agentModeMenuItem;
+    private readonly MenuItem _displaysMenuItem;
     private readonly MenuItem _speedFastItem;
     private readonly MenuItem _speedBalancedItem;
     private readonly MenuItem _speedDeliberateItem;
 
+    private nint? _selectedMonitorHandle;
     private nint _hIcon;
     private bool _ownsIcon;
     private bool _iconAdded;
@@ -54,6 +56,7 @@ public sealed class TrayController : IDisposable
     public event Action? QuickComposeRequested;
     public event Action<bool>? DesktopAgentModeToggled;
     public event Action<Skydive.Core.CursorSpeedPreset>? CursorSpeedSelected;
+    public event Action<nint?>? DisplaySelectionChanged;
     public event Action? EmergencyStopRequested;
     public event Action? ClearOverlaysRequested;
     public event Action? OpenLogsRequested;
@@ -94,8 +97,11 @@ public sealed class TrayController : IDisposable
         };
         _agentModeMenuItem.Click += (_, _) => DesktopAgentModeToggled?.Invoke(_agentModeMenuItem.IsChecked);
 
-        var emergencyStopItem = new MenuItem { Header = "紧急停止" };
+        var emergencyStopItem = new MenuItem { Header = "中断当前任务 (双击 Esc)" };
         emergencyStopItem.Click += (_, _) => EmergencyStopRequested?.Invoke();
+
+        _displaysMenuItem = new MenuItem { Header = "多屏显示" };
+        _displaysMenuItem.SubmenuOpened += (_, _) => RefreshDisplayMenuOnUi();
 
         var speedMenu = new MenuItem { Header = "光标速度" };
         _speedFastItem = new MenuItem { Header = "极速 (Fast)", IsCheckable = true };
@@ -128,6 +134,7 @@ public sealed class TrayController : IDisposable
         _contextMenu.Items.Add(_composeMenuItem);
         _contextMenu.Items.Add(new Separator());
         _contextMenu.Items.Add(_agentModeMenuItem);
+        _contextMenu.Items.Add(_displaysMenuItem);
         _contextMenu.Items.Add(speedMenu);
         _contextMenu.Items.Add(emergencyStopItem);
         _contextMenu.Items.Add(clearOverlaysItem);
@@ -137,14 +144,70 @@ public sealed class TrayController : IDisposable
         _contextMenu.Items.Add(new Separator());
         _contextMenu.Items.Add(exitItem);
 
+        _contextMenu.Opened += (_, _) => RefreshDisplayMenuOnUi();
         _contextMenu.Closed += (_, _) =>
         {
             if (!_disposed && _hwnd != nint.Zero)
                 PostMessageW(_hwnd, WmNull, nint.Zero, nint.Zero);
         };
 
+        RefreshDisplayMenuOnUi();
         (_hIcon, _ownsIcon) = CreateOrbIconOrFallback();
         AddTrayIconOnUi();
+    }
+
+    public nint? SelectedMonitorHandle
+    {
+        get => _selectedMonitorHandle;
+        set
+        {
+            _selectedMonitorHandle = value == 0 ? null : value;
+            RunOnUi(RefreshDisplayMenuOnUi);
+        }
+    }
+
+    public int DisplayMenuItemCount => RunOnUi(() => _displaysMenuItem.Items.Count);
+
+    public void RefreshDisplayMenu() => RunOnUi(RefreshDisplayMenuOnUi);
+
+    private void RefreshDisplayMenuOnUi()
+    {
+        if (_disposed) return;
+        _displaysMenuItem.Items.Clear();
+
+        var followItem = new MenuItem
+        {
+            Header = "跟随活动屏幕",
+            IsCheckable = true,
+            IsChecked = _selectedMonitorHandle == null
+        };
+        followItem.Click += (_, _) => SelectDisplay(null);
+        _displaysMenuItem.Items.Add(followItem);
+
+        var displays = ScreenCaptureService.EnumerateDisplays();
+        if (displays.Count > 0)
+        {
+            _displaysMenuItem.Items.Add(new Separator());
+            foreach (var display in displays)
+            {
+                nint handle = display.Handle;
+                var item = new MenuItem
+                {
+                    Header = display.Name,
+                    IsCheckable = true,
+                    IsChecked = _selectedMonitorHandle == handle
+                };
+                item.Click += (_, _) => SelectDisplay(handle);
+                _displaysMenuItem.Items.Add(item);
+            }
+        }
+    }
+
+    private void SelectDisplay(nint? monitorHandle)
+    {
+        _selectedMonitorHandle = monitorHandle == 0 ? null : monitorHandle;
+        RefreshDisplayMenuOnUi();
+        DisplaySelectionChanged?.Invoke(_selectedMonitorHandle);
     }
 
     public bool DesktopAgentModeEnabled

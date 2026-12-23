@@ -11,6 +11,8 @@
   <ItemGroup>
     <Resource Include="Assets\brand_icon.png" />
     <Resource Include="Assets\brand_mark.png" />
+    <Resource Include="Assets\skydive_listening.png" />
+    <Resource Include="Assets\skydive_responding.png" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Azure.Core" Version="1.57.0" />

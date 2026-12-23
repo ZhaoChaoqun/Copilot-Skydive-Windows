@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Skydive.Core;
 
@@ -50,6 +51,19 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         get => Actions.SpeedPreset;
         set => Actions.SpeedPreset = value;
     }
+
+    public nint? TargetMonitorHandle
+    {
+        get => CaptureService.TargetMonitorHandle;
+        set => CaptureService.TargetMonitorHandle = value;
+    }
+
+    public Func<PixelRect?>? ComposerBoundsProvider { get; set; }
+
+    public PixelRect? GetComposerExclusionRect() => ComposerBoundsProvider?.Invoke();
+
+    public string? DescribeMultiDisplayTopology() =>
+        ScreenCaptureService.DescribeMultiDisplayTopology(CaptureService.TargetMonitorHandle);
 
     public uint GetLastInputTick() => Actions.GetLastInputTick();
 
@@ -217,6 +231,11 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
             {
                 case MoveAction move:
                 {
+                    // Prefer live OS cursor ahead of stale cached anchor for relative moves in live mode (macOS 903fbb3).
+                    (double X, double Y)? effectiveAnchor = anchoredImagePoint;
+                    if ((move.RelativeX || move.RelativeY) && TryGetLiveCursorImagePoint(activeFrame, out var liveCursorImg))
+                        effectiveAnchor = liveCursorImg;
+
                     if (!TryMapImagePointToDesktop(
                             activeFrame,
                             move.X,
@@ -224,7 +243,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
                             move.RelativeX,
                             move.RelativeY,
                             move.Normalized,
-                            anchoredImagePoint,
+                            effectiveAnchor,
                             out var pixel,
                             out var imgPoint,
                             out var errCode,
@@ -570,4 +589,43 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
         return target.Trim().ToLowerInvariant() is "left" or "right" or "middle" or "primary" or "secondary" or "lmb" or "rmb" or "mmb";
     }
+
+    internal static bool TryGetLiveCursorImagePoint(CapturedFrame frame, out (double X, double Y) imagePoint)
+    {
+        imagePoint = default;
+        if (frame.ImageWidth <= 0 || frame.ImageHeight <= 0 || !frame.DesktopBounds.IsValid)
+            return false;
+        if (!GetCursorPos(out var pt))
+            return false;
+        return TryProjectDesktopPixelToImagePoint(frame, pt.X, pt.Y, out imagePoint);
+    }
+
+    internal static bool TryProjectDesktopPixelToImagePoint(
+        CapturedFrame frame,
+        int desktopX,
+        int desktopY,
+        out (double X, double Y) imagePoint)
+    {
+        imagePoint = default;
+        var b = frame.DesktopBounds;
+        if (frame.ImageWidth <= 0 || frame.ImageHeight <= 0 || !b.IsValid)
+            return false;
+        if (desktopX < b.Left || desktopX >= b.Right || desktopY < b.Top || desktopY >= b.Bottom)
+            return false;
+
+        double ix = (desktopX - b.Left) * (double)frame.ImageWidth / b.Width;
+        double iy = (desktopY - b.Top) * (double)frame.ImageHeight / b.Height;
+        imagePoint = (ix, iy);
+        return true;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool GetCursorPos(out NativePoint lpPoint);
 }

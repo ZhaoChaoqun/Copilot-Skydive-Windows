@@ -14,7 +14,9 @@ public sealed record TerraClientOptions(
     int ImageTargetAfterPrune = 15,
     int ImageEmergencyTarget = 12,
     TimeSpan? RequestTimeout = null,
-    string? DefaultReasoningEffort = null);
+    string? DefaultReasoningEffort = null,
+    int ItemHighWatermark = 160,
+    int ItemTargetAfterPrune = 80);
 
 public sealed record ConversationMessageSnapshot(
     string Role,
@@ -42,18 +44,25 @@ public sealed class TerraConversationWindow
     private sealed class PendingTurnCheckpoint(
         int startIndex,
         string? previousResponseId,
-        bool chainInvalidated)
+        bool chainInvalidated,
+        int prunedItemCountBefore)
     {
         public int StartIndex { get; } = startIndex;
         public string? PreviousResponseId { get; } = previousResponseId;
         public bool ChainInvalidated { get; } = chainInvalidated;
+        public int PrunedItemCountBefore { get; } = prunedItemCountBefore;
+        public List<MessageItem>? ItemsSnapshotBeforeItemPrune { get; set; }
         public List<PrunedImageBackup> PrunedBackups { get; } = [];
     }
 
     private readonly List<MessageItem> _items = [];
     private PendingTurnCheckpoint? _pendingTurn;
 
-    public TerraConversationWindow(int highWatermark = 40, int targetAfterPrune = 15)
+    public TerraConversationWindow(
+        int highWatermark = 40,
+        int targetAfterPrune = 15,
+        int itemHighWatermark = 160,
+        int itemTargetAfterPrune = 80)
     {
         if (highWatermark < 1)
             throw new ArgumentOutOfRangeException(nameof(highWatermark), "High watermark must be >= 1.");
@@ -62,11 +71,16 @@ public sealed class TerraConversationWindow
 
         HighWatermark = highWatermark;
         TargetAfterPrune = targetAfterPrune;
+        ItemHighWatermark = Math.Max(4, itemHighWatermark);
+        ItemTargetAfterPrune = Math.Clamp(itemTargetAfterPrune, 1, ItemHighWatermark - 2);
     }
 
     public int HighWatermark { get; }
     public int TargetAfterPrune { get; }
+    public int ItemHighWatermark { get; }
+    public int ItemTargetAfterPrune { get; }
     public int ItemCount => _items.Count;
+    public int PrunedItemCount { get; private set; }
     public int ImageCount => CountImages();
     public string? PreviousResponseId { get; private set; }
     public bool ChainInvalidated { get; private set; }
@@ -74,7 +88,7 @@ public sealed class TerraConversationWindow
 
     public bool AppendUserTurn(string userText, IReadOnlyList<FrameAttachment>? images = null, bool isContinuation = false)
     {
-        var checkpoint = new PendingTurnCheckpoint(_items.Count, PreviousResponseId, ChainInvalidated);
+        var checkpoint = new PendingTurnCheckpoint(_items.Count, PreviousResponseId, ChainInvalidated, PrunedItemCount);
         var parts = new List<ContentPart>();
 
         if (!string.IsNullOrEmpty(userText))
@@ -96,7 +110,9 @@ public sealed class TerraConversationWindow
         _items.Add(new MessageItem("user", parts, isContinuation));
         _pendingTurn = checkpoint;
 
-        return PruneIfNeededCore(checkpoint);
+        bool prunedItems = PruneExcessItemsIfNeededCore(checkpoint) > 0;
+        bool prunedImages = PruneIfNeededCore(checkpoint);
+        return prunedItems || prunedImages;
     }
 
     public void CommitAssistantTurn(string assistantText, string? responseId)
@@ -112,14 +128,23 @@ public sealed class TerraConversationWindow
         if (_pendingTurn is not { } checkpoint)
             return false;
 
-        if (checkpoint.StartIndex < _items.Count)
-            _items.RemoveRange(checkpoint.StartIndex, _items.Count - checkpoint.StartIndex);
-
-        for (int i = checkpoint.PrunedBackups.Count - 1; i >= 0; i--)
+        if (checkpoint.ItemsSnapshotBeforeItemPrune is { } snapshot)
         {
-            var backup = checkpoint.PrunedBackups[i];
-            if (backup.ItemIndex < _items.Count && backup.PartIndex < _items[backup.ItemIndex].Parts.Count)
-                _items[backup.ItemIndex].Parts[backup.PartIndex] = backup.OriginalImage;
+            _items.Clear();
+            _items.AddRange(snapshot);
+            PrunedItemCount = checkpoint.PrunedItemCountBefore;
+        }
+        else
+        {
+            if (checkpoint.StartIndex < _items.Count)
+                _items.RemoveRange(checkpoint.StartIndex, _items.Count - checkpoint.StartIndex);
+
+            for (int i = checkpoint.PrunedBackups.Count - 1; i >= 0; i--)
+            {
+                var backup = checkpoint.PrunedBackups[i];
+                if (backup.ItemIndex < _items.Count && backup.PartIndex < _items[backup.ItemIndex].Parts.Count)
+                    _items[backup.ItemIndex].Parts[backup.PartIndex] = backup.OriginalImage;
+            }
         }
 
         PreviousResponseId = checkpoint.PreviousResponseId;
@@ -127,6 +152,9 @@ public sealed class TerraConversationWindow
         _pendingTurn = null;
         return true;
     }
+
+    public int PruneExcessItemsInPlace(int? threshold = null, int? retainTailCount = null) =>
+        PruneExcessItemsIfNeededCore(_pendingTurn, threshold, retainTailCount);
 
     public bool PruneIfNeeded() => PruneIfNeededCore(_pendingTurn);
 
@@ -150,6 +178,7 @@ public sealed class TerraConversationWindow
     {
         _items.Clear();
         _pendingTurn = null;
+        PrunedItemCount = 0;
         PreviousResponseId = null;
         ChainInvalidated = false;
     }
@@ -208,6 +237,46 @@ public sealed class TerraConversationWindow
         }
 
         return input;
+    }
+
+    /// <summary>
+    /// High-watermark batch pruning for conversation text items (160 -> [head, marker] + 80 tail) aligned with macOS 9d392ed:
+    /// keeps unbounded sessions within context limits while keeping the prefix immutable between watermarks for Prompt Cache warmth.
+    /// </summary>
+    private int PruneExcessItemsIfNeededCore(PendingTurnCheckpoint? checkpoint, int? thresholdOverride = null, int? retainTailOverride = null)
+    {
+        int effectiveThreshold = Math.Max(4, thresholdOverride ?? ItemHighWatermark);
+        int effectiveTail = Math.Clamp(retainTailOverride ?? ItemTargetAfterPrune, 1, effectiveThreshold - 2);
+        if (_items.Count < effectiveThreshold)
+            return 0;
+
+        int droppedCount = _items.Count - 1 - effectiveTail;
+        if (droppedCount <= 0)
+            return 0;
+
+        if (checkpoint is not null && checkpoint.ItemsSnapshotBeforeItemPrune is null)
+        {
+            // Snapshot items prior to the newly appended pending user turn for exact rollback on failure.
+            var snapshot = new List<MessageItem>(checkpoint.StartIndex);
+            for (int i = 0; i < checkpoint.StartIndex && i < _items.Count; i++)
+                snapshot.Add(new MessageItem(_items[i].Role, [.. _items[i].Parts], _items[i].IsContinuation));
+            checkpoint.ItemsSnapshotBeforeItemPrune = snapshot;
+        }
+
+        var head = _items[0];
+        var tail = _items.GetRange(_items.Count - effectiveTail, effectiveTail);
+        var summaryMarker = new MessageItem(
+            "user",
+            [new TextPart($"[earlier {droppedCount} conversation items archived to stay within context window]")],
+            isContinuation: true);
+
+        _items.Clear();
+        _items.Add(head);
+        _items.Add(summaryMarker);
+        _items.AddRange(tail);
+        PrunedItemCount += droppedCount;
+        InvalidateChain();
+        return droppedCount;
     }
 
     private bool PruneIfNeededCore(PendingTurnCheckpoint? checkpoint)
@@ -287,7 +356,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         _connection = connection ?? throw new ArgumentNullException(nameof(connection));
         ArgumentNullException.ThrowIfNull(handler);
         _options = options ?? new TerraClientOptions();
-        _window = new TerraConversationWindow(_options.ImageHighWatermark, _options.ImageTargetAfterPrune);
+        _window = new TerraConversationWindow(
+            _options.ImageHighWatermark,
+            _options.ImageTargetAfterPrune,
+            _options.ItemHighWatermark,
+            _options.ItemTargetAfterPrune);
         _client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
     }
 

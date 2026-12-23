@@ -49,6 +49,7 @@ public sealed class ScreenCaptureService : IDisposable
     private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
     private const uint MONITOR_DEFAULTTOPRIMARY = 1;
     private const uint MONITOR_DEFAULTTONEAREST = 2;
+    private const uint MONITORINFOF_PRIMARY = 0x00000001;
     private const uint SRCCOPY = 0x00CC0020;
     private const uint DIB_RGB_COLORS = 0;
     private const uint PW_RENDERFULLCONTENT = 2;
@@ -86,6 +87,62 @@ public sealed class ScreenCaptureService : IDisposable
     /// Optional single-window capture restriction. When null or 0, captures the full active monitor.
     /// </summary>
     public nint? TargetWindowHandle { get; set; }
+
+    /// <summary>
+    /// Optional pinned display monitor handle (HMONITOR). When null or 0, follows the active foreground display
+    /// (aligned with macOS MultiDisplayCoordinator / MenuBarController display selector).
+    /// </summary>
+    public nint? TargetMonitorHandle { get; set; }
+
+    public static IReadOnlyList<DisplayInfo> EnumerateDisplays()
+    {
+        var displays = new List<DisplayInfo>();
+        int index = 0;
+        EnumDisplayMonitors(nint.Zero, nint.Zero, (hMonitor, _, _, _) =>
+        {
+            var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (GetMonitorInfoW(hMonitor, ref info) &&
+                PixelRect.TryEnclose(info.rcMonitor.Left, info.rcMonitor.Top, info.rcMonitor.Right, info.rcMonitor.Bottom, out var bounds))
+            {
+                index++;
+                bool isPrimary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                double dpiScale = TryGetMonitorDpiScale(hMonitor);
+                string name = isPrimary
+                    ? $"显示器 {index} (主屏 · {bounds.Width}×{bounds.Height})"
+                    : $"显示器 {index} ({bounds.Width}×{bounds.Height})";
+                displays.Add(new DisplayInfo(hMonitor, name, bounds, isPrimary, dpiScale));
+            }
+            return true;
+        }, nint.Zero);
+        return displays;
+    }
+
+    public static string? DescribeMultiDisplayTopology(nint? pinnedMonitor = null)
+    {
+        var displays = EnumerateDisplays();
+        if (displays.Count <= 1)
+            return null;
+
+        var parts = new List<string>(displays.Count);
+        for (int i = 0; i < displays.Count; i++)
+        {
+            var d = displays[i];
+            string marker = pinnedMonitor == d.Handle ? " [pinned]" : (d.IsPrimary ? " [primary]" : string.Empty);
+            parts.Add($"#{i + 1} ({d.Bounds.Left},{d.Bounds.Top},{d.Bounds.Width}x{d.Bounds.Height}){marker}");
+        }
+        return string.Join("; ", parts);
+    }
+
+    private static double TryGetMonitorDpiScale(nint hMonitor)
+    {
+        try
+        {
+            if (GetDpiForMonitor(hMonitor, 0 /* MDT_EFFECTIVE_DPI */, out uint dpiX, out _) == 0 && dpiX >= 72)
+                return dpiX / 96.0;
+        }
+        catch { }
+        return 1.0;
+    }
 
     public static bool ExcludeWindowFromCapture(nint hwnd)
     {
@@ -481,7 +538,10 @@ public sealed class ScreenCaptureService : IDisposable
         }
 
         nint hMonitor = 0;
-        if (fgInfo.Hwnd != 0)
+        if (TargetMonitorHandle is { } pinnedMonitor && pinnedMonitor != 0 && GetMonitorBounds(pinnedMonitor).IsValid)
+            hMonitor = pinnedMonitor;
+
+        if (hMonitor == 0 && fgInfo.Hwnd != 0)
             hMonitor = MonitorFromWindow(fgInfo.Hwnd, MONITOR_DEFAULTTONEAREST);
 
         if (hMonitor == 0 && GetCursorPos(out var cursorPt))
@@ -1113,6 +1173,14 @@ public sealed class ScreenCaptureService : IDisposable
         nint CreateForWindow(nint window, [In] ref Guid iid);
         nint CreateForMonitor(nint monitor, [In] ref Guid iid);
     }
+
+    private delegate bool MonitorEnumProc(nint hMonitor, nint hdcMonitor, nint lprcMonitor, nint dwData);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool EnumDisplayMonitors(nint hdc, nint lprcClip, MonitorEnumProc lpfnEnum, nint dwData);
+
+    [DllImport("shcore.dll", ExactSpelling = true)]
+    private static extern int GetDpiForMonitor(nint hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint

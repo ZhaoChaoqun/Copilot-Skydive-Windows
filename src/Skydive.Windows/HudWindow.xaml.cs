@@ -1,14 +1,42 @@
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using Skydive.Core;
 
 namespace Skydive.Windows;
+
+/// <summary>
+/// Lightweight exponential moving average (EMA) smoother for real-time mic RMS (aligned with macOS 1fa7bdf).
+/// </summary>
+public sealed class SkydiveAudioLevelEma
+{
+    public double Smoothed { get; private set; }
+    public double Alpha { get; }
+
+    public SkydiveAudioLevelEma(double initial = 0.0, double alpha = 0.25)
+    {
+        Smoothed = Math.Clamp(initial, 0.0, 1.0);
+        Alpha = Math.Clamp(alpha, 0.01, 1.0);
+    }
+
+    public double Step(double rawTarget)
+    {
+        double clamped = Math.Clamp(double.IsFinite(rawTarget) ? rawTarget : 0.0, 0.0, 1.0);
+        Smoothed += (clamped - Smoothed) * Alpha;
+        if (Math.Abs(clamped - Smoothed) < 0.001)
+            Smoothed = clamped;
+        return Smoothed;
+    }
+
+    public void Reset(double value = 0.0) => Smoothed = Math.Clamp(value, 0.0, 1.0);
+}
 
 public partial class HudWindow : Window
 {
@@ -17,8 +45,13 @@ public partial class HudWindow : Window
     private readonly DesktopAgentHost? _agentHost;
     private GlobalHotKeyManager? _hotKeys;
     private TrayController? _tray;
+    private readonly SkydiveAudioLevelEma _audioEma = new(alpha: 0.25);
     private bool _agentBusy;
     private bool _agentVoiceActive;
+    private bool _agentVoiceMuted;
+    private bool _orbWorkingVisual;
+    private bool _orbRotating;
+    private DateTimeOffset _lastEscUtc = DateTimeOffset.MinValue;
     private double _center;
     private bool _panelClosed;
     private Point _orbDownPos;
@@ -26,6 +59,9 @@ public partial class HudWindow : Window
 
     private static readonly SolidColorBrush IdleBorderBrush = Freeze(new SolidColorBrush(Color.FromArgb(0xE8, 0xFF, 0xFF, 0xFF)));
     private static readonly SolidColorBrush FocusBorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x3B, 0x82, 0xF6)));
+    private static readonly Color ListeningHaloColor = Color.FromRgb(0x29, 0xC7, 0xFF);
+    private static readonly Color WorkingHaloColor = Color.FromRgb(0x6B, 0x80, 0xFF);
+    private static readonly Color MutedHaloColor = Color.FromRgb(0x8F, 0x99, 0xAD);
 
     public HudWindow() : this(null) { }
 
@@ -71,6 +107,7 @@ public partial class HudWindow : Window
         if (assistant == null)
         {
             _agentHost = new DesktopAgentHost(Dispatcher);
+            _agentHost.ComposerBoundsProvider = GetPhysicalBounds;
             _agentHost.SnapshotChanged += OnAgentSnapshotChanged;
             _agentHost.LiveMessageChanged += message => Dispatcher.InvokeAsync(() => ShowMessage(message));
             _agentHost.AnswerStyleChanged += style => Dispatcher.InvokeAsync(() => ApplyAnswerStyle(style));
@@ -131,6 +168,7 @@ public partial class HudWindow : Window
         });
         _tray.DesktopAgentModeToggled += enabled => Dispatcher.InvokeAsync(() => SetAgentMode(enabled));
         _tray.CursorSpeedSelected += preset => Dispatcher.InvokeAsync(() => _agentHost.CursorSpeed = preset);
+        _tray.DisplaySelectionChanged += hMonitor => Dispatcher.InvokeAsync(() => _agentHost.TargetMonitorHandle = hMonitor);
         _tray.EmergencyStopRequested += () => Dispatcher.InvokeAsync(async () => await HandleStopAsync());
         _tray.ClearOverlaysRequested += () => Dispatcher.InvokeAsync(() => _ = _agentHost.ClearOverlaysAsync());
         _tray.OpenLogsRequested += () => Dispatcher.InvokeAsync(() => _agentHost.OpenLogsAndReplayFolder());
@@ -166,25 +204,66 @@ public partial class HudWindow : Window
         });
     }
 
+    /// <summary>
+    /// Returns the live HUD window exclusion rect in physical desktop pixels (thread-safe via Win32 GetWindowRect),
+    /// injected into Tier-2 TurnHeaders so drawings/labels avoid overlapping the HUD (macOS 097d991).
+    /// </summary>
+    public PixelRect? GetPhysicalBounds()
+    {
+        try
+        {
+            nint hwnd = Dispatcher.CheckAccess()
+                ? (IsVisible ? new WindowInteropHelper(this).Handle : 0)
+                : Dispatcher.Invoke(() => IsVisible ? new WindowInteropHelper(this).Handle : 0);
+            if (hwnd == 0 || !GetWindowRect(hwnd, out var rc))
+                return null;
+            return PixelRect.TryEnclose(rc.Left, rc.Top, rc.Right, rc.Bottom, out var bounds) && bounds.IsValid
+                ? bounds
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private void UpdateAudioReactivity(double rms, double peak)
     {
-        if (ActiveOrbHost.Visibility != Visibility.Visible) return;
-        double level = Math.Clamp(Math.Max(rms * 3.8, peak * 1.4), 0.0, 1.0);
-        double haloScale = 1.0 + level * 0.12;
-        double orbScale = 1.0 + level * 0.045;
-        OrbHaloScale.ScaleX = OrbHaloScale.ScaleY = haloScale;
-        OrbImageScale.ScaleX = OrbImageScale.ScaleY = orbScale;
-        OrbHalo.Opacity = 0.55 + level * 0.45;
+        if (ActiveOrbHost.Visibility != Visibility.Visible)
+        {
+            _audioEma.Reset();
+            return;
+        }
+
+        if (_orbWorkingVisual || _agentVoiceMuted)
+        {
+            _audioEma.Reset();
+            ListeningOrbScale.ScaleX = ListeningOrbScale.ScaleY = 1.0;
+            OrbRippleScale.ScaleX = OrbRippleScale.ScaleY = 1.0;
+            OrbRippleRing.Opacity = 0.0;
+            Dot1Scale.ScaleY = Dot2Scale.ScaleY = Dot3Scale.ScaleY = 1.0;
+            return;
+        }
+
+        double raw = Math.Clamp(Math.Max(rms * 3.8, peak * 1.4), 0.0, 1.0);
+        double level = _audioEma.Step(raw);
+        double motionScale = 1.0 + level * 0.085;
+        ListeningOrbScale.ScaleX = ListeningOrbScale.ScaleY = 1.0 + level * 0.05;
+        OrbImageScale.ScaleX = OrbImageScale.ScaleY = motionScale;
+        OrbHaloScale.ScaleX = OrbHaloScale.ScaleY = motionScale;
+        OrbHalo.Opacity = 0.22 + level * 0.20;
+        OrbRippleScale.ScaleX = OrbRippleScale.ScaleY = 1.0 + level * 0.16;
+        OrbRippleRing.Opacity = 0.25 + level * 0.55;
         Dot1Scale.ScaleY = 1.0 + level * 0.9;
         Dot2Scale.ScaleY = 1.0 + level * 1.5;
         Dot3Scale.ScaleY = 1.0 + level * 1.0;
     }
 
     /// <summary>
-    /// Synchronizes the 4-state macOS Skydive HUD visual mode:
-    /// State A: Idle Compact Capsule ("Control computer" + Mic)
-    /// State B: Focused Composing Capsule (2pt Blue Focus Ring + Draft + Send)
-    /// State C/D: 68px Translucent Cloud Orb + Overlapping Dark Frosted Status/Stop Micro-Pill
+    /// Synchronizes the Hybrid Liquid Glass Capsule + 2-State Scheme B1 Crystal Orb HUD (macOS 1fa7bdf):
+    /// - Idle / Composing: Liquid Glass capsule at 0fps (no animation timers).
+    /// - Listening / Muted: `skydive_listening.png` crystal orb + EMA RMS ripple (or muted dimmed + corner badge).
+    /// - Working: `skydive_responding.png` ribbon orb crossfaded in-place (`0.30s`) with smooth `9.5s/rev` rotation.
     /// </summary>
     private void SyncHudMode()
     {
@@ -192,6 +271,8 @@ public partial class HudWindow : Window
         bool legacyBusy = Assistant.StopButton.IsEnabled;
         bool editing = Editor.Visibility == Visibility.Visible;
         bool activeOrb = !editing && (_agentVoiceActive || _agentBusy || legacyVoice || legacyBusy);
+        bool isWorking = _agentBusy || legacyBusy;
+        _agentVoiceMuted = _agentHost?.VoiceMuted ?? false;
 
         ActiveOrbHost.Visibility = activeOrb ? Visibility.Visible : Visibility.Collapsed;
         Bar.Visibility = activeOrb ? Visibility.Collapsed : Visibility.Visible;
@@ -202,9 +283,12 @@ public partial class HudWindow : Window
             AgentPillStatus.Visibility = useAgentPill ? Visibility.Visible : Visibility.Collapsed;
             WindowPermission.Visibility = legacyVoice ? Visibility.Visible : Visibility.Collapsed;
             StopButton.Visibility = Visibility.Visible;
+            SyncSchemeB1OrbVisual(isWorking, isMuted: !isWorking && _agentVoiceMuted);
         }
         else
         {
+            StopWorkingOrbRotation();
+            _audioEma.Reset();
             AgentPillStatus.Visibility = Visibility.Collapsed;
             Bar.BorderBrush = editing ? FocusBorderBrush : IdleBorderBrush;
             Bar.BorderThickness = editing ? new Thickness(2.0) : new Thickness(1.2);
@@ -212,6 +296,72 @@ public partial class HudWindow : Window
         }
 
         UpdateActions();
+    }
+
+    private void SyncSchemeB1OrbVisual(bool isWorking, bool isMuted)
+    {
+        bool stateChanged = _orbWorkingVisual != isWorking;
+        _orbWorkingVisual = isWorking;
+
+        double targetListeningOpacity = isWorking ? 0.0 : (isMuted ? 0.66 : 1.0);
+        double targetWorkingOpacity = isWorking ? 1.0 : 0.0;
+        var fadeDuration = new Duration(TimeSpan.FromSeconds(stateChanged ? 0.30 : 0.20));
+
+        ListeningOrbImage.BeginAnimation(OpacityProperty, new DoubleAnimation(targetListeningOpacity, fadeDuration));
+        WorkingOrbImage.BeginAnimation(OpacityProperty, new DoubleAnimation(targetWorkingOpacity, fadeDuration));
+
+        OrbHaloInner.Color = isWorking
+            ? WorkingHaloColor
+            : (isMuted ? MutedHaloColor : ListeningHaloColor);
+        OrbHalo.Opacity = isWorking ? 0.30 : (isMuted ? 0.12 : 0.24);
+        OrbRippleRing.Opacity = (!isWorking && !isMuted) ? 0.32 : 0.0;
+        MutedBadge.Visibility = (!isWorking && isMuted) ? Visibility.Visible : Visibility.Collapsed;
+
+        OrbStage.ToolTip = isWorking
+            ? "点击中断当前任务 (双击 Esc) · 拖拽移动"
+            : (isMuted ? "语音已静音 · 点击停止语音 · 拖拽移动" : "点击停止语音 · 拖拽移动 · 右键菜单");
+
+        if (isWorking)
+            StartWorkingOrbRotation();
+        else
+            StopWorkingOrbRotation();
+    }
+
+    private void StartWorkingOrbRotation()
+    {
+        if (_orbRotating) return;
+        _orbRotating = true;
+        double startAngle = WorkingOrbRotate.Angle % 360.0;
+        var spin = new DoubleAnimation(startAngle, startAngle + 360.0, new Duration(TimeSpan.FromSeconds(9.5)))
+        {
+            RepeatBehavior = RepeatBehavior.Forever
+        };
+        WorkingOrbRotate.BeginAnimation(RotateTransform.AngleProperty, spin);
+    }
+
+    private void StopWorkingOrbRotation()
+    {
+        if (!_orbRotating) return;
+        _orbRotating = false;
+        double currentAngle = WorkingOrbRotate.Angle % 360.0;
+        WorkingOrbRotate.BeginAnimation(RotateTransform.AngleProperty, null);
+        WorkingOrbRotate.Angle = currentAngle;
+    }
+
+    private void OrbMouseEnter(object sender, MouseEventArgs e)
+    {
+        var dur = new Duration(TimeSpan.FromMilliseconds(180));
+        OrbStageScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.05, dur));
+        OrbStageScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.05, dur));
+        OrbHoverOverlay.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, dur));
+    }
+
+    private void OrbMouseLeave(object sender, MouseEventArgs e)
+    {
+        var dur = new Duration(TimeSpan.FromMilliseconds(180));
+        OrbStageScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, dur));
+        OrbStageScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, dur));
+        OrbHoverOverlay.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, dur));
     }
 
     private void ApplyAnswerStyle(StyleAnswerAction style)
@@ -253,7 +403,7 @@ public partial class HudWindow : Window
         _center = Left + ActualWidth / 2;
     }
 
-    private void OrbMouseDown(object sender, MouseButtonEventArgs e)
+    private async void OrbMouseDown(object sender, MouseButtonEventArgs e)
     {
         if (e.LeftButton != MouseButtonState.Pressed) return;
         _orbDownPos = PointToScreen(e.GetPosition(this));
@@ -264,7 +414,7 @@ public partial class HudWindow : Window
             _orbDragged = true;
         _center = Left + ActualWidth / 2;
         if (!_orbDragged)
-            SetEditor(true);
+            await HandleStopAsync();
     }
 
     private void OrbMouseUp(object sender, MouseButtonEventArgs e) => _orbDragged = false;
@@ -387,6 +537,27 @@ public partial class HudWindow : Window
         if (e.Key == Key.Escape)
         {
             e.Handled = true;
+            // Guard composing Esc so single Esc cleanly exits editor; require double-Esc (<=600ms) while Working (macOS 1fa7bdf).
+            if (Editor.Visibility == Visibility.Visible)
+            {
+                SetEditor(false);
+                return;
+            }
+            if (_agentBusy || Assistant.StopButton.IsEnabled)
+            {
+                var now = DateTimeOffset.UtcNow;
+                if ((now - _lastEscUtc).TotalMilliseconds <= 600)
+                {
+                    _lastEscUtc = DateTimeOffset.MinValue;
+                    await HandleStopAsync();
+                }
+                else
+                {
+                    _lastEscUtc = now;
+                    AgentPillStatus.Text = "再按一次 Esc 中断";
+                }
+                return;
+            }
             Collapse(sender, e);
         }
         else if (e.Key == Key.Enter && Draft.IsKeyboardFocused &&
@@ -476,4 +647,16 @@ public partial class HudWindow : Window
         if (!_panelClosed) Panel.Close();
         base.OnClosed(e);
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(nint hwnd, out NativeRect lpRect);
 }

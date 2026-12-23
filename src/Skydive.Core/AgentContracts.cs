@@ -98,6 +98,13 @@ public sealed record ShowCardAction(string Title, string Body, string? Badge = n
 public sealed record ClearCardsAction() : WireAction;
 public sealed record HighlightAction(double X1, double Y1, double X2, double Y2, string? Label = null, string? Color = null, string? Id = null) : WireAction;
 public sealed record ClearHighlightsAction() : WireAction;
+public sealed record DisplayInfo(
+    nint Handle,
+    string Name,
+    PixelRect Bounds,
+    bool IsPrimary,
+    double DpiScale = 1.0);
+
 public sealed record LabelAction(
     double X,
     double Y,
@@ -108,7 +115,12 @@ public sealed record LabelAction(
     bool Emphasized = false,
     string? Background = null,
     string? Id = null,
-    string? CanvasId = null) : WireAction;
+    string? CanvasId = null,
+    bool HasExplicitPixelSize = false,
+    bool IsInkText = false,
+    bool BackgroundEnabled = true,
+    bool ExplicitBackground = false) : WireAction;
+public sealed record InkBackgroundAction(bool Enabled, string? Color = null) : WireAction;
 public sealed record ClearLabelsAction() : WireAction;
 public sealed record DrawShapeAction(
     string Kind,
@@ -237,6 +249,9 @@ public interface IDesktopEnvironment
     string ActiveWindowTitle { get; }
     IReadOnlyList<string> HeldInputs { get; }
     CursorSpeedPreset CursorSpeed { get => CursorSpeedPreset.Balanced; set { } }
+    nint? TargetMonitorHandle { get => null; set { } }
+    PixelRect? GetComposerExclusionRect() => null;
+    string? DescribeMultiDisplayTopology() => null;
     uint GetLastInputTick();
     Task<bool> RestoreExternalFocusAsync(CancellationToken ct);
     Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct);
@@ -260,6 +275,7 @@ public interface IOverlayPresenter
     Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct);
     Task HideAgentCursorAsync(CancellationToken ct);
     string DescribeVisibleOverlays();
+    void ResetInkBackground() { }
 }
 
 public interface ITelemetrySink
@@ -309,7 +325,10 @@ public interface IWireProtocol
         int imageHeight,
         IReadOnlyList<string>? heldInputs = null,
         string? focusedUiSummary = null,
-        string? activeTaskSummary = null) => string.Empty;
+        string? activeTaskSummary = null,
+        string? inputSource = null,
+        PixelRect? composerPictureRect = null,
+        string? multiDisplaySummary = null) => string.Empty;
     string FormatWireResults(
         IReadOnlyList<WireLineResult> results,
         bool hasScreenshot,
@@ -337,5 +356,10 @@ public enum AcousticState
     TurnEnded
 }
 
-public readonly record struct AcousticFrameDecision(AcousticState State, double Rms, bool IsVoiced);
+public readonly record struct AcousticFrameDecision(
+    AcousticState State,
+    double Rms,
+    bool IsVoiced,
+    int DiscardedSpeechMs = 0,
+    int MinSpeechThresholdMs = 0);
 

@@ -66,6 +66,7 @@ await VoiceTests.RunAsync(Check);
 await Skydive.Core.Tests.WireAndTerraTests.RunAsync(Check);
 await Skydive.Core.Tests.AgentLoopAndStorageTests.RunAsync(Check);
 await Skydive.Core.Tests.FullDuplexVoiceTests.RunAsync(Check);
+await Skydive.Core.Tests.MacOsParityV19Tests.RunAsync(Check);
 
 // Eval suite dry-run & storage isolation verification
 {
