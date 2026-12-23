@@ -31,11 +31,12 @@ public sealed class DesktopAgentHost : IDisposable
     private AudioCaptureEngine? _audioEngine;
     private PersistentVoiceClient? _voiceClient;
     private CancellationTokenSource? _voiceCts;
-    private NarrationCapsuleWindow? _narrationCapsule;
+    private volatile NarrationCapsuleWindow? _narrationCapsule;
 
     private bool _desktopAgentMode = true;
     private bool _screenAccessEnabled = true;
     private bool _desktopControlEnabled = true;
+    private volatile bool _overlayCapturable = ScreenCaptureService.DefaultOverlayCapturable;
     private CursorSpeedPreset _cursorSpeed = CursorSpeedPreset.Balanced;
     private nint? _targetMonitorHandle;
     private Func<PixelRect?>? _composerBoundsProvider;
@@ -102,6 +103,18 @@ public sealed class DesktopAgentHost : IDisposable
             _composerBoundsProvider = value;
             if (_desktop != null)
                 _desktop.ComposerBoundsProvider = value;
+        }
+    }
+
+    public bool OverlayCapturable
+    {
+        get => _overlayCapturable;
+        set
+        {
+            _overlayCapturable = value;
+            if (_overlay != null)
+                _overlay.OverlayCapturable = value;
+            _narrationCapsule?.ApplyCaptureAffinity(value);
         }
     }
 
@@ -464,7 +477,10 @@ public sealed class DesktopAgentHost : IDisposable
             _desktop.CursorSpeed = _cursorSpeed;
             _desktop.TargetMonitorHandle = _targetMonitorHandle;
             _desktop.ComposerBoundsProvider = _composerBoundsProvider;
-            _overlay ??= new OverlayPresenter(_dispatcher);
+            _desktop.CaptureService.ExcludeFromSettleDiffProvider = () => _overlayCapturable ? _desktop.GetComposerExclusionRect() : null;
+            _desktop.CaptureService.SecondaryExcludeFromSettleDiffProvider = () => _overlayCapturable ? _narrationCapsule?.GetPhysicalBounds() : null;
+            _overlay ??= new OverlayPresenter(_dispatcher) { OverlayCapturable = _overlayCapturable };
+            _overlay.OverlayCapturable = _overlayCapturable;
             _overlay.AnswerStyleChanged += style => AnswerStyleChanged?.Invoke(style);
 
             string telemetryDir = Path.Combine(
@@ -563,7 +579,7 @@ public sealed class DesktopAgentHost : IDisposable
         _ = _dispatcher.InvokeAsync(() =>
         {
             if (_disposed) return;
-            _narrationCapsule ??= new NarrationCapsuleWindow();
+            _narrationCapsule ??= new NarrationCapsuleWindow { Capturable = _overlayCapturable };
             _narrationCapsule.ShowNarration(text, hasVisualAnswer, isMidTask, _targetMonitorHandle);
         });
     }

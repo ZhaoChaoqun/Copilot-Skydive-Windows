@@ -56,6 +56,7 @@ public partial class HudWindow : Window
     private bool _panelClosed;
     private Point _orbDownPos;
     private bool _orbDragged;
+    private nint _hwnd;
 
     private static readonly SolidColorBrush IdleBorderBrush = Freeze(new SolidColorBrush(Color.FromArgb(0xE8, 0xFF, 0xFF, 0xFF)));
     private static readonly SolidColorBrush FocusBorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x3B, 0x82, 0xF6)));
@@ -132,8 +133,10 @@ public partial class HudWindow : Window
     private void OnHudSourceInitialized(object? sender, EventArgs e)
     {
         var hwnd = new WindowInteropHelper(this).Handle;
+        Volatile.Write(ref _hwnd, hwnd);
+        bool overlayCapturable = _agentHost?.OverlayCapturable ?? ScreenCaptureService.DefaultOverlayCapturable;
         if (hwnd != 0)
-            ScreenCaptureService.ExcludeWindowFromCapture(hwnd);
+            ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, overlayCapturable);
 
         if (_agentHost == null) return;
 
@@ -150,7 +153,10 @@ public partial class HudWindow : Window
         _hotKeys.EmergencyStopPressed += () => Dispatcher.InvokeAsync(async () => await HandleStopAsync());
         var report = _hotKeys.Register(this);
 
-        _tray = new TrayController(this, desktopAgentModeEnabled: _agentHost.DesktopAgentMode);
+        _tray = new TrayController(
+            this,
+            desktopAgentModeEnabled: _agentHost.DesktopAgentMode,
+            overlayCapturable: _agentHost.OverlayCapturable);
         _tray.UpdateHotKeyLabels(report.VoiceToggle.ActiveCombo, report.TextCompose.ActiveCombo);
         _tray.ToggleHudRequested += () => Dispatcher.InvokeAsync(() =>
         {
@@ -167,6 +173,7 @@ public partial class HudWindow : Window
             SetEditor(true);
         });
         _tray.DesktopAgentModeToggled += enabled => Dispatcher.InvokeAsync(() => SetAgentMode(enabled));
+        _tray.OverlayCapturableToggled += enabled => Dispatcher.InvokeAsync(() => ApplyCaptureAffinity(enabled));
         _tray.CursorSpeedSelected += preset => Dispatcher.InvokeAsync(() => _agentHost.CursorSpeed = preset);
         _tray.DisplaySelectionChanged += hMonitor => Dispatcher.InvokeAsync(() => _agentHost.TargetMonitorHandle = hMonitor);
         _tray.EmergencyStopRequested += () => Dispatcher.InvokeAsync(async () => await HandleStopAsync());
@@ -174,6 +181,25 @@ public partial class HudWindow : Window
         _tray.OpenLogsRequested += () => Dispatcher.InvokeAsync(() => _agentHost.OpenLogsAndReplayFolder());
         _tray.OpenFullPanelRequested += () => Dispatcher.InvokeAsync(() => OpenPanel());
         _tray.ExitRequested += () => Dispatcher.InvokeAsync(Close);
+    }
+
+    public void ApplyCaptureAffinity(bool capturable)
+    {
+        void ApplyOnUi()
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != 0)
+                ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, capturable);
+            if (_agentHost != null)
+                _agentHost.OverlayCapturable = capturable;
+            if (_tray != null)
+                _tray.OverlayCapturable = capturable;
+        }
+
+        if (Dispatcher.CheckAccess())
+            ApplyOnUi();
+        else if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+            Dispatcher.Invoke(ApplyOnUi);
     }
 
     private void OnAgentSnapshotChanged(AgentHudSnapshot snapshot)
@@ -212,7 +238,17 @@ public partial class HudWindow : Window
     {
         try
         {
-            nint hwnd = Dispatcher.CheckAccess()
+            nint hwnd = Volatile.Read(ref _hwnd);
+            if (hwnd != 0)
+            {
+                if (!IsWindowVisible(hwnd) || !GetWindowRect(hwnd, out var cachedRc))
+                    return null;
+                return PixelRect.TryEnclose(cachedRc.Left, cachedRc.Top, cachedRc.Right, cachedRc.Bottom, out var cachedBounds) && cachedBounds.IsValid
+                    ? cachedBounds
+                    : null;
+            }
+
+            hwnd = Dispatcher.CheckAccess()
                 ? (IsVisible ? new WindowInteropHelper(this).Handle : 0)
                 : Dispatcher.Invoke(() => IsVisible ? new WindowInteropHelper(this).Handle : 0);
             if (hwnd == 0 || !GetWindowRect(hwnd, out var rc))
@@ -635,6 +671,7 @@ public partial class HudWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        Volatile.Write(ref _hwnd, nint.Zero);
         SourceInitialized -= OnHudSourceInitialized;
         _tray?.Dispose();
         _tray = null;
@@ -656,6 +693,9 @@ public partial class HudWindow : Window
         public int Right;
         public int Bottom;
     }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool IsWindowVisible(nint hwnd);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetWindowRect(nint hwnd, out NativeRect lpRect);

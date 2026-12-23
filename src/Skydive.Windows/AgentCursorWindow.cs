@@ -13,7 +13,7 @@ using WpfPath = System.Windows.Shapes.Path;
 namespace Skydive.Windows;
 
 /// <summary>
-/// Small, click-through, non-activating, capture-excluded floating agent cursor with click-ripple feedback.
+/// Small, click-through, non-activating floating agent cursor with click-ripple feedback and configurable capture affinity.
 /// </summary>
 public sealed class AgentCursorWindow : Window
 {
@@ -27,6 +27,7 @@ public sealed class AgentCursorWindow : Window
     private readonly ScaleTransform _pointerScale;
     private readonly DispatcherTimer _autoHideTimer;
 
+    private bool _capturable = ScreenCaptureService.DefaultOverlayCapturable;
     private bool _hwndConfigured;
     private bool _isDisposed;
 
@@ -124,6 +125,33 @@ public sealed class AgentCursorWindow : Window
         _autoHideTimer.Tick += (_, _) => HideCursorOnUi();
     }
 
+    public bool Capturable
+    {
+        get => _capturable;
+        set => ApplyCaptureAffinity(value);
+    }
+
+    public void ApplyCaptureAffinity(bool capturable)
+    {
+        _capturable = capturable;
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished || _isDisposed)
+            return;
+
+        void ApplyOnUi()
+        {
+            if (_isDisposed)
+                return;
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != nint.Zero)
+                ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, capturable);
+        }
+
+        if (Dispatcher.CheckAccess())
+            ApplyOnUi();
+        else
+            Dispatcher.Invoke(ApplyOnUi);
+    }
+
     protected override void OnClosed(EventArgs e)
     {
         _isDisposed = true;
@@ -197,14 +225,14 @@ public sealed class AgentCursorWindow : Window
 
             int style = GetWindowLongW(hwnd, GWL_EXSTYLE);
             SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW);
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, _capturable);
             _hwndConfigured = true;
         }
 
         if (!IsVisible)
         {
             Show();
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, _capturable);
         }
 
         return hwnd;
@@ -314,7 +342,6 @@ public sealed class AgentCursorWindow : Window
     private const int WS_EX_TRANSPARENT = 0x00000020;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
     private const int WS_EX_NOACTIVATE = 0x08000000;
-    private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_FRAMECHANGED = 0x0020;
     private const uint SWP_NOOWNERZORDER = 0x0200;
@@ -337,9 +364,6 @@ public sealed class AgentCursorWindow : Window
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SetWindowDisplayAffinity(nint hwnd, uint dwAffinity);
 
     [DllImport("user32.dll")]
     private static extern nint MonitorFromPoint(NativePoint pt, uint dwFlags);

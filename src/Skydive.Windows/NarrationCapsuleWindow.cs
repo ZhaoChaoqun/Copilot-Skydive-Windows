@@ -11,8 +11,8 @@ using Skydive.Core;
 namespace Skydive.Windows;
 
 /// <summary>
-/// Bottom-center non-activating, permanently click-through, capture-excluded floating narration capsule
-/// with dual-mode auto-dismiss (220ms soft blur+fade+0.96x scale on NaturalTimeout vs 67ms L-to-R wipe on ActiveInterrupt),
+/// Bottom-center non-activating, permanently click-through floating narration capsule with configurable capture affinity
+/// and dual-mode auto-dismiss (220ms soft blur+fade+0.96x scale on NaturalTimeout vs 67ms L-to-R wipe on ActiveInterrupt),
 /// aligned with macOS 93bea0a PR #13.
 /// </summary>
 public sealed class NarrationCapsuleWindow : Window, IDisposable
@@ -27,6 +27,8 @@ public sealed class NarrationCapsuleWindow : Window, IDisposable
     private readonly DispatcherTimer _dwellTimer;
 
     private nint? _targetMonitorHandle;
+    private nint _hwnd;
+    private bool _capturable = ScreenCaptureService.DefaultOverlayCapturable;
     private bool _hwndConfigured;
     private bool _disposed;
     private long _activeGeneration;
@@ -98,6 +100,38 @@ public sealed class NarrationCapsuleWindow : Window, IDisposable
     public NarrationPhase CurrentPhase => _stateMachine.Phase;
     public NarrationExitKind? LastExitKind { get; private set; }
     public NarrationInterruptReason? LastInterruptReason => _stateMachine.LastInterruptReason;
+
+    public bool Capturable
+    {
+        get => _capturable;
+        set => ApplyCaptureAffinity(value);
+    }
+
+    public void ApplyCaptureAffinity(bool capturable)
+    {
+        _capturable = capturable;
+        RunOnUi(() =>
+        {
+            if (_disposed)
+                return;
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != nint.Zero)
+                ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, capturable);
+        });
+    }
+
+    /// <summary>
+    /// Returns the live physical desktop bounds of the narration capsule while visible (thread-safe via Win32).
+    /// </summary>
+    public PixelRect? GetPhysicalBounds()
+    {
+        nint hwnd = Volatile.Read(ref _hwnd);
+        if (_disposed || hwnd == nint.Zero || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd, out var rc))
+            return null;
+        return PixelRect.TryEnclose(rc.Left, rc.Top, rc.Right, rc.Bottom, out var bounds) && bounds.IsValid
+            ? bounds
+            : null;
+    }
 
     public void SetTargetMonitor(nint? monitorHandle)
     {
@@ -235,6 +269,7 @@ public sealed class NarrationCapsuleWindow : Window, IDisposable
     private void EnsureWindowReadyOnUi()
     {
         var hwnd = new WindowInteropHelper(this).EnsureHandle();
+        Volatile.Write(ref _hwnd, hwnd);
         if (!_hwndConfigured)
         {
             if (HwndSource.FromHwnd(hwnd) is { } source)
@@ -242,14 +277,14 @@ public sealed class NarrationCapsuleWindow : Window, IDisposable
 
             int style = GetWindowLongW(hwnd, GWL_EXSTYLE);
             SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW);
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, _capturable);
             _hwndConfigured = true;
         }
 
         if (!IsVisible)
         {
             Show();
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, _capturable);
         }
     }
 
@@ -323,6 +358,7 @@ public sealed class NarrationCapsuleWindow : Window, IDisposable
     protected override void OnClosed(EventArgs e)
     {
         _disposed = true;
+        Volatile.Write(ref _hwnd, nint.Zero);
         _dwellTimer.Stop();
         base.OnClosed(e);
     }
@@ -332,6 +368,7 @@ public sealed class NarrationCapsuleWindow : Window, IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        Volatile.Write(ref _hwnd, nint.Zero);
 
         void CloseSafe()
         {
@@ -366,7 +403,6 @@ public sealed class NarrationCapsuleWindow : Window, IDisposable
     private const int WS_EX_TRANSPARENT = 0x00000020;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
     private const int WS_EX_NOACTIVATE = 0x08000000;
-    private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
     private const uint MONITOR_DEFAULTTOPRIMARY = 1;
     private const uint MONITOR_DEFAULTTONEAREST = 2;
     private const int WM_MOUSEACTIVATE = 0x0021;
@@ -405,8 +441,11 @@ public sealed class NarrationCapsuleWindow : Window, IDisposable
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern int SetWindowLongW(nint hwnd, int index, int value);
 
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool IsWindowVisible(nint hwnd);
+
     [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SetWindowDisplayAffinity(nint hwnd, uint dwAffinity);
+    private static extern bool GetWindowRect(nint hwnd, out NativeRect lpRect);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool GetCursorPos(out NativePoint lpPoint);

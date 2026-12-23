@@ -66,6 +66,12 @@ internal static class DesktopAgentChecks
 
             await overlay.ShowAgentCursorAsync(new DesktopPixel(300, 200), clickPulse: true, ct);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(overlay.OverlayCapturable == ScreenCaptureService.DefaultOverlayCapturable,
+                "OverlayPresenter.OverlayCapturable initializes from ScreenCaptureService.DefaultOverlayCapturable");
+            overlay.OverlayCapturable = false;
+            Check(!overlay.OverlayCapturable, "OverlayPresenter.OverlayCapturable toggles to false cleanly on live windows");
+            overlay.OverlayCapturable = true;
+            Check(overlay.OverlayCapturable, "OverlayPresenter.OverlayCapturable toggles back to true cleanly on live windows");
             await overlay.HideAgentCursorAsync(ct);
 
             var clearCmd = SkydiveWireProtocol.ParseLine("clear all", 99);
@@ -89,25 +95,108 @@ internal static class DesktopAgentChecks
             Check(tray.DesktopAgentModeEnabled, "TrayController initialized with DesktopAgentModeEnabled=true");
             tray.DesktopAgentModeEnabled = false;
             Check(!tray.DesktopAgentModeEnabled, "TrayController toggles DesktopAgentModeEnabled cleanly");
+            Check(tray.OverlayCapturable == ScreenCaptureService.DefaultOverlayCapturable,
+                "TrayController initializes OverlayCapturable from ScreenCaptureService.DefaultOverlayCapturable");
+            tray.OverlayCapturable = false;
+            Check(!tray.OverlayCapturable, "TrayController toggles OverlayCapturable to false cleanly");
+            tray.OverlayCapturable = true;
+            Check(tray.OverlayCapturable, "TrayController toggles OverlayCapturable back to true cleanly");
             tray.UpdateTooltip("Skydive · Desktop Agent Verification " + new string('x', 200));
             tray.UpdateHotKeyLabels("Ctrl+Alt+Space", "Ctrl+Alt+K");
             Check(true, "TrayController tooltip truncation and hotkey label update succeeded");
         }
 
-        // 4. ScreenCaptureService luma diff + crosshair non-mutation + WDA_EXCLUDEFROMCAPTURE
+        // 4. ScreenCaptureService overlay capture policy + luma diff + masked settle MAD + crosshair non-mutation
+        string? savedOverlayEnv = Environment.GetEnvironmentVariable("SKYDIVE_OVERLAY_CAPTURABLE");
+        try
+        {
+            Environment.SetEnvironmentVariable("SKYDIVE_OVERLAY_CAPTURABLE", null);
+            Check(ScreenCaptureService.DefaultOverlayCapturable,
+                "ScreenCaptureService.DefaultOverlayCapturable defaults to true when env var is unset");
+            Environment.SetEnvironmentVariable("SKYDIVE_OVERLAY_CAPTURABLE", "0");
+            bool offZero = !ScreenCaptureService.DefaultOverlayCapturable;
+            Environment.SetEnvironmentVariable("SKYDIVE_OVERLAY_CAPTURABLE", "false");
+            bool offFalse = !ScreenCaptureService.DefaultOverlayCapturable;
+            Environment.SetEnvironmentVariable("SKYDIVE_OVERLAY_CAPTURABLE", "NO");
+            bool offNo = !ScreenCaptureService.DefaultOverlayCapturable;
+            Environment.SetEnvironmentVariable("SKYDIVE_OVERLAY_CAPTURABLE", "off");
+            bool offWord = !ScreenCaptureService.DefaultOverlayCapturable;
+            Environment.SetEnvironmentVariable("SKYDIVE_OVERLAY_CAPTURABLE", "1");
+            bool onOne = ScreenCaptureService.DefaultOverlayCapturable;
+            Check(offZero && offFalse && offNo && offWord && onOne,
+                "ScreenCaptureService.DefaultOverlayCapturable honors SKYDIVE_OVERLAY_CAPTURABLE=0/false/no/off/1");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SKYDIVE_OVERLAY_CAPTURABLE", savedOverlayEnv);
+        }
+
         byte[] bgraA = new byte[320 * 180 * 4];
         byte[] bgraB = new byte[320 * 180 * 4];
+        byte[] bgraHudOnly = new byte[320 * 180 * 4];
+        byte[] bgraHudAndOutside = new byte[320 * 180 * 4];
+        byte[] bgraHudAndNarration = new byte[320 * 180 * 4];
         for (int i = 0; i < bgraA.Length; i += 4)
         {
             bgraA[i] = 40; bgraA[i + 1] = 40; bgraA[i + 2] = 40; bgraA[i + 3] = 255;
             bgraB[i] = 180; bgraB[i + 1] = 180; bgraB[i + 2] = 180; bgraB[i + 3] = 255;
+            bgraHudOnly[i] = 40; bgraHudOnly[i + 1] = 40; bgraHudOnly[i + 2] = 40; bgraHudOnly[i + 3] = 255;
+            bgraHudAndOutside[i] = 40; bgraHudAndOutside[i + 1] = 40; bgraHudAndOutside[i + 2] = 40; bgraHudAndOutside[i + 3] = 255;
+            bgraHudAndNarration[i] = 40; bgraHudAndNarration[i + 1] = 40; bgraHudAndNarration[i + 2] = 40; bgraHudAndNarration[i + 3] = 255;
         }
+        // Paint synthetic spinning-orb luma churn inside top-center HUD rect (desktop 480..800, 0..144 -> image 120..200, 0..36)
+        for (int y = 0; y < 36; y++)
+        {
+            for (int x = 120; x < 200; x++)
+            {
+                int idx = (y * 320 + x) * 4;
+                bgraHudOnly[idx] = 240; bgraHudOnly[idx + 1] = 240; bgraHudOnly[idx + 2] = 240;
+                bgraHudAndOutside[idx] = 240; bgraHudAndOutside[idx + 1] = 240; bgraHudAndOutside[idx + 2] = 240;
+                bgraHudAndNarration[idx] = 240; bgraHudAndNarration[idx + 1] = 240; bgraHudAndNarration[idx + 2] = 240;
+            }
+        }
+        // Paint synthetic narration capsule change inside bottom-center rect (desktop 400..880, 612..684 -> image 100..220, 153..171)
+        for (int y = 153; y < 171; y++)
+        {
+            for (int x = 100; x < 220; x++)
+            {
+                int idx = (y * 320 + x) * 4;
+                bgraHudAndNarration[idx] = 230; bgraHudAndNarration[idx + 1] = 230; bgraHudAndNarration[idx + 2] = 230;
+            }
+        }
+        // Paint real desktop UI change outside HUD region (bottom-left quadrant image 0..160, 90..180)
+        for (int y = 90; y < 180; y++)
+        {
+            for (int x = 0; x < 160; x++)
+            {
+                int idx = (y * 320 + x) * 4;
+                bgraHudAndOutside[idx] = 210; bgraHudAndOutside[idx + 1] = 210; bgraHudAndOutside[idx + 2] = 210;
+            }
+        }
+
         var lumaA = ScreenCaptureService.ComputeLumaThumbnail(bgraA, 320, 180);
         var lumaB = ScreenCaptureService.ComputeLumaThumbnail(bgraB, 320, 180);
+        var lumaHudOnly = ScreenCaptureService.ComputeLumaThumbnail(bgraHudOnly, 320, 180);
+        var lumaHudAndOutside = ScreenCaptureService.ComputeLumaThumbnail(bgraHudAndOutside, 320, 180);
+        var lumaHudAndNarration = ScreenCaptureService.ComputeLumaThumbnail(bgraHudAndNarration, 320, 180);
         Check(lumaA.Length == 640 && ScreenCaptureService.ComputeMeanAbsDiff(lumaA, lumaA) == 0.0,
             "Luma thumbnail is 32x20 (640 bytes) with 0.0 diff on identical frames");
         Check(ScreenCaptureService.ComputeMeanAbsDiff(lumaA, lumaB) > 100.0,
             "Luma diff detects large visual change");
+
+        var desktopBounds = new PixelRect(0, 0, 1280, 720);
+        var excludedHudRect = new PixelRect(480, 0, 320, 144);
+        var excludedNarrationRect = new PixelRect(400, 612, 480, 72);
+        double unmaskedHudDiff = ScreenCaptureService.ComputeMeanAbsDiff(lumaA, lumaHudOnly);
+        double maskedHudDiff = ScreenCaptureService.ComputeMeanAbsDiff(lumaA, lumaHudOnly, desktopBounds, excludedHudRect);
+        double maskedOutsideDiff = ScreenCaptureService.ComputeMeanAbsDiff(lumaA, lumaHudAndOutside, desktopBounds, excludedHudRect);
+        double maskedBothOverlayDiff = ScreenCaptureService.ComputeMeanAbsDiff(
+            lumaA, lumaHudAndNarration, desktopBounds, [excludedHudRect, excludedNarrationRect]);
+        Check(unmaskedHudDiff >= ScreenCaptureService.SettleChangeThreshold &&
+              maskedHudDiff == 0.0 &&
+              maskedOutsideDiff >= ScreenCaptureService.SettleChangeThreshold &&
+              maskedBothOverlayDiff == 0.0,
+            $"Masked luma MAD ignores HUD/narration churn (unmasked={unmaskedHudDiff:F2}, maskedHud={maskedHudDiff:F2}, maskedBoth={maskedBothOverlayDiff:F2}) while detecting outside changes ({maskedOutsideDiff:F2})");
 
         byte[] cleanJpeg = CreateSyntheticJpeg(320, 180);
         byte[] cleanCopy = cleanJpeg.ToArray();
@@ -119,12 +208,17 @@ internal static class DesktopAgentChecks
         var probeWindow = new Window
         {
             Width = 120, Height = 80, ShowActivated = false,
-            WindowStyle = WindowStyle.None, Left = -3000, Top = -3000
+            WindowStyle = WindowStyle.None, AllowsTransparency = true,
+            Background = Brushes.Transparent, Left = -3000, Top = -3000
         };
         probeWindow.Show();
         var hwnd = new WindowInteropHelper(probeWindow).Handle;
         Check(hwnd != 0, "Synthetic probe window created");
-        ScreenCaptureService.ExcludeWindowFromCapture(hwnd);
+        Check(!ScreenCaptureService.ApplyOverlayCaptureAffinity(0, true) &&
+              ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, false) &&
+              ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, true) &&
+              ScreenCaptureService.ExcludeWindowFromCapture(hwnd),
+            "ScreenCaptureService.ApplyOverlayCaptureAffinity switches live WPF HWND between WDA_EXCLUDEFROMCAPTURE and WDA_NONE");
 
         // 5. ActionGate targeted safety: blocks self + password managers, allows normal user apps
         var gate = new ActionGate();
@@ -273,13 +367,19 @@ internal static class DesktopAgentChecks
         Check(projected && Math.Abs(projImg.X - 160.0) < 1e-6 && Math.Abs(projImg.Y - 90.0) < 1e-6 && outsideRejected,
             "DesktopEnvironmentAdapter projects live OS cursor coordinates cleanly onto active frame bounds");
 
-        // 10. Bottom NarrationCapsuleWindow lifecycle + dual-mode exit (macOS 93bea0a PR #13)
+        // 10. Bottom NarrationCapsuleWindow lifecycle + dual-mode exit + capture affinity (macOS 93bea0a PR #13)
         using (var narration = new NarrationCapsuleWindow())
         {
+            Check(narration.Capturable == ScreenCaptureService.DefaultOverlayCapturable,
+                "NarrationCapsuleWindow.Capturable initializes from DefaultOverlayCapturable");
             narration.ShowNarration("正在打开计算器…", hasVisualAnswer: false, isMidTask: true);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(narration.CurrentPhase == NarrationPhase.Visible && narration.IsVisible,
                 "NarrationCapsuleWindow displays bottom-center narration capsule on live WPF Dispatcher");
+            narration.ApplyCaptureAffinity(false);
+            narration.ApplyCaptureAffinity(true);
+            Check(narration.Capturable && narration.GetPhysicalBounds() is { IsValid: true },
+                "NarrationCapsuleWindow updates capture affinity live and reports valid physical bounds while visible");
 
             narration.ShowNarration("计算完成：5535", hasVisualAnswer: true, isMidTask: false);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
@@ -289,6 +389,16 @@ internal static class DesktopAgentChecks
                 "NarrationCapsuleWindow executes active-interrupt 67ms wipe exit on NewVoiceTurn");
             await Task.Delay(95, ct);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        }
+
+        using (var host = new DesktopAgentHost(Dispatcher.CurrentDispatcher, telemetryEnabled: false))
+        {
+            Check(host.OverlayCapturable == ScreenCaptureService.DefaultOverlayCapturable,
+                "DesktopAgentHost.OverlayCapturable initializes from DefaultOverlayCapturable");
+            host.OverlayCapturable = false;
+            Check(!host.OverlayCapturable, "DesktopAgentHost.OverlayCapturable toggles to false cleanly");
+            host.OverlayCapturable = true;
+            Check(host.OverlayCapturable, "DesktopAgentHost.OverlayCapturable toggles back to true cleanly");
         }
     }
 
