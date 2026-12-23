@@ -102,7 +102,9 @@ public sealed class ActionGate
         return true;
     }
 
-    public GateDecision VerifyWindowAllowed(nint hwnd)
+    public GateDecision VerifyWindowAllowed(nint hwnd) => VerifyWindowAllowed(hwnd, allowSelf: false);
+
+    private GateDecision VerifyWindowAllowed(nint hwnd, bool allowSelf)
     {
         if (hwnd == 0 || !IsWindow(hwnd))
             return GateDecision.Deny("target.unavailable", "Target window is no longer available.");
@@ -110,19 +112,79 @@ public sealed class ActionGate
         if (GetWindowThreadProcessId(hwnd, out int outerPid) == 0 || outerPid <= 0)
             return GateDecision.Deny("target.unavailable", "Could not resolve target window process.");
 
-        var outerDecision = VerifyProcessAllowed(outerPid);
+        var outerDecision = VerifyProcessAllowed(outerPid, allowSelf: allowSelf);
         if (!outerDecision.Allowed)
             return outerDecision;
 
         var (effectivePid, effectiveName) = ExternalAppTracker.ResolveEffectiveApp(hwnd, outerPid);
         if (effectivePid != outerPid)
         {
-            var innerDecision = VerifyProcessAllowed(effectivePid, effectiveName);
+            var innerDecision = VerifyProcessAllowed(effectivePid, effectiveName, allowSelf: allowSelf);
             if (!innerDecision.Allowed)
                 return innerDecision;
         }
 
         return GateDecision.Allow;
+    }
+
+    private static readonly HashSet<string> GlobalShellSymbolicShortcuts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "search",
+        "show_desktop",
+        "task_view",
+        "desktop_left",
+        "desktop_right"
+    };
+
+    private static readonly HashSet<string> GlobalShellCanonicalChords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "s+win",          // win+s
+        "d+win",          // win+d
+        "tab+win",        // win+tab
+        "e+win",          // win+e
+        "r+win",          // win+r
+        "alt+tab",        // alt+tab
+        "ctrl+left+win",  // win+ctrl+left / ctrl+win+left
+        "ctrl+right+win"  // win+ctrl+right / ctrl+win+right
+    };
+
+    public static bool IsGlobalShellHotkey(string? chord)
+    {
+        if (string.IsNullOrWhiteSpace(chord))
+            return false;
+
+        string trimmed = chord.Trim();
+        if (GlobalShellSymbolicShortcuts.Contains(trimmed))
+            return true;
+
+        string[] rawParts = trimmed.Split('+');
+        if (rawParts.Length < 2)
+            return false;
+
+        var normalized = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in rawParts)
+        {
+            string token = raw.Trim().ToLowerInvariant();
+            if (token.Length == 0)
+                return false;
+
+            string canonical = token switch
+            {
+                "win" or "windows" or "cmd" or "command" or "meta" or "super" or "lwin" or "rwin" => "win",
+                "ctrl" or "control" or "lctrl" or "lcontrol" or "rctrl" or "rcontrol" => "ctrl",
+                "alt" or "option" or "opt" or "lalt" or "ralt" or "roption" or "menu" => "alt",
+                "shift" or "lshift" or "rshift" => "shift",
+                "arrowleft" => "left",
+                "arrowright" => "right",
+                _ => token
+            };
+
+            if (!normalized.Add(canonical))
+                return false;
+        }
+
+        string key = string.Join('+', normalized.OrderBy(static k => k, StringComparer.Ordinal));
+        return GlobalShellCanonicalChords.Contains(key);
     }
 
     private static readonly HashSet<string> SystemChromeClasses = new(StringComparer.OrdinalIgnoreCase)
@@ -145,11 +207,44 @@ public sealed class ActionGate
         return SystemChromeClasses.Contains(cls.ToString());
     }
 
-    public GateDecision VerifyHotkeyAllowed(string chord)
+    public GateDecision VerifyHotkeyAllowed(string chord) =>
+        VerifyHotkeyAllowedCore(chord, GetForegroundWindow(), checkLiveUiaFocus: true);
+
+    public GateDecision VerifyHotkeyAllowed(string chord, nint foregroundHwnd) =>
+        VerifyHotkeyAllowedCore(chord, foregroundHwnd, checkLiveUiaFocus: false);
+
+    internal GateDecision VerifyProcessForHotkey(string chord, int pid, string? knownProcessName = null)
     {
         if (string.IsNullOrWhiteSpace(chord))
             return GateDecision.Deny("input.invalid_chord", "Hotkey chord cannot be empty.");
-        return VerifyTextInputAllowed();
+        return VerifyProcessAllowed(pid, knownProcessName, allowSelf: IsGlobalShellHotkey(chord));
+    }
+
+    private GateDecision VerifyHotkeyAllowedCore(string chord, nint foregroundHwnd, bool checkLiveUiaFocus)
+    {
+        if (string.IsNullOrWhiteSpace(chord))
+            return GateDecision.Deny("input.invalid_chord", "Hotkey chord cannot be empty.");
+
+        bool allowSelf = IsGlobalShellHotkey(chord);
+
+        if (foregroundHwnd != 0)
+        {
+            var fgDecision = VerifyWindowAllowed(foregroundHwnd, allowSelf);
+            if (!fgDecision.Allowed)
+                return fgDecision;
+
+            // Fast Win32 pre-check for classic Edit/RichEdit password fields.
+            uint threadId = GetWindowThreadProcessId(foregroundHwnd, out _);
+            if (threadId != 0 && IsWin32PasswordFocus(threadId))
+            {
+                return GateDecision.Deny(
+                    "target.password_field",
+                    "Typing into a password field is blocked for security.");
+            }
+        }
+
+        // Bounded UIA focus check on MTA thread so a slow UIA provider never hangs input.
+        return checkLiveUiaFocus ? CheckUiaFocusedElementBounded(allowSelf) : GateDecision.Allow;
     }
 
     public GateDecision VerifyTargetAtPoint(DesktopPixel pixel) => VerifyTargetAtPoint(pixel, blockSystemChrome: false);
@@ -224,13 +319,15 @@ public sealed class ActionGate
         return state is ElevationState.Elevated or ElevationState.AccessDenied;
     }
 
-    private GateDecision VerifyProcessAllowed(int pid, string? knownProcessName = null)
+    private GateDecision VerifyProcessAllowed(int pid, string? knownProcessName = null, bool allowSelf = false)
     {
         if (pid <= 0)
             return GateDecision.Deny("target.unavailable", "Target process ID is invalid.");
 
         if (pid == Environment.ProcessId)
-            return GateDecision.Deny("target.self", "Cannot control Skydive's own window.");
+            return allowSelf
+                ? GateDecision.Allow
+                : GateDecision.Deny("target.self", "Cannot control Skydive's own window.");
 
         string name = string.IsNullOrEmpty(knownProcessName)
             ? ExternalAppTracker.ResolveProcessName(pid)
@@ -254,7 +351,7 @@ public sealed class ActionGate
         return GateDecision.Allow;
     }
 
-    private GateDecision CheckUiaFocusedElementBounded()
+    private GateDecision CheckUiaFocusedElementBounded(bool allowSelf = false)
     {
         if (!_uiaGate.Wait(0))
         {
@@ -266,7 +363,7 @@ public sealed class ActionGate
         {
             try
             {
-                return InspectUiaFocusedElement();
+                return InspectUiaFocusedElement(allowSelf);
             }
             finally
             {
@@ -287,7 +384,7 @@ public sealed class ActionGate
         return GateDecision.Allow;
     }
 
-    private GateDecision InspectUiaFocusedElement()
+    private GateDecision InspectUiaFocusedElement(bool allowSelf = false)
     {
         try
         {
@@ -306,7 +403,7 @@ public sealed class ActionGate
             int focusedPid = current.ProcessId;
             if (focusedPid > 0)
             {
-                var procDecision = VerifyProcessAllowed(focusedPid);
+                var procDecision = VerifyProcessAllowed(focusedPid, allowSelf: allowSelf);
                 if (!procDecision.Allowed)
                     return procDecision;
             }

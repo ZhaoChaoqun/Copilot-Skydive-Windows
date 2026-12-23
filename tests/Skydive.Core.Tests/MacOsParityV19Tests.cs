@@ -15,6 +15,7 @@ public static class MacOsParityV19Tests
         await RunAgentSessionPacingAndCapChecksAsync(check);
         await RunVoiceDormancyAndShortBurstChecksAsync(check);
         RunNarrationPolicyAndStateMachineChecks(check);
+        await RunV110LiveFixChecksAsync(check);
     }
 
     private static void RunWireAndPromptChecks(Action<bool, string> check)
@@ -322,6 +323,66 @@ public static class MacOsParityV19Tests
             "NarrationCapsuleStateMachine: handles in-place replace, hover pause/0.8s grace, natural timeout, and active interrupt wipe");
     }
 
+    private static async Task RunV110LiveFixChecksAsync(Action<bool, string> check)
+    {
+        // 1. VoiceBargeInPolicy: reject empty/punctuation/fillers; accept real short & long commands
+        string?[] rejected = [null, "", "   ", "...", "。", "Uh.", "uh", "um", "erm", "er", "ah", "eh", "hm", "hmm", "mm", "mhm", "huh", "oh", "嗯", "呃", "啊", "哦", "唔", "额", "嗯...", " . Uh . "];
+        bool allRejected = rejected.All(t =>
+            !VoiceBargeInPolicy.ShouldInterruptActiveTurn(t, isFinal: false) &&
+            !VoiceBargeInPolicy.ShouldInterruptActiveTurn(t, isFinal: true));
+
+        string[] accepted = ["up.", "停", "stop", "说明天见吧", "much, much faster", "much faster", "wait", "Uh, stop"];
+        bool allAccepted = accepted.All(t =>
+            VoiceBargeInPolicy.ShouldInterruptActiveTurn(t, isFinal: false) &&
+            VoiceBargeInPolicy.ShouldInterruptActiveTurn(t, isFinal: true));
+
+        bool dropSemanticsOk =
+            VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript("", hasActiveTurn: false) &&
+            VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript("...", hasActiveTurn: false) &&
+            VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript("Uh.", hasActiveTurn: true) &&
+            VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript("嗯。", hasActiveTurn: true) &&
+            !VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript("嗯", hasActiveTurn: false) &&
+            !VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript("up.", hasActiveTurn: true) &&
+            !VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript("停", hasActiveTurn: true);
+
+        check(allRejected && allAccepted && dropSemanticsOk,
+            "VoiceBargeInPolicy: filters empty/punctuation/filler interjections while passing real commands");
+
+        // 2. AgentSession: restores external focus on voice turn ONLY when IsForegroundSelf == true
+        var selfFgDesktop = new FakeDesktopEnv { IsForegroundSelfValue = true };
+        using (var sessionSelfFg = new AgentSession(
+            new ScriptedModel("say \"ok\"\ndone\n"),
+            SkydiveWireProtocol.Default,
+            selfFgDesktop,
+            new FakeOverlay(),
+            NullTelemetrySink.Instance,
+            new FakeArchive(),
+            new FakeMemory()))
+        {
+            var r = await sessionSelfFg.SubmitTurnAsync("open notepad", fromVoice: true);
+            check(r.Completed && selfFgDesktop.RestoreExternalFocusCalls == 1,
+                "AgentSession: restores external focus on voice turn when IsForegroundSelf is true");
+        }
+
+        var externalFgDesktop = new FakeDesktopEnv { IsForegroundSelfValue = false };
+        using (var sessionExternalFg = new AgentSession(
+            new ScriptedModel("say \"ok\"\ndone\n", "say \"ok2\"\ndone\n"),
+            SkydiveWireProtocol.Default,
+            externalFgDesktop,
+            new FakeOverlay(),
+            NullTelemetrySink.Instance,
+            new FakeArchive(),
+            new FakeMemory()))
+        {
+            var rVoice = await sessionExternalFg.SubmitTurnAsync("scroll down", fromVoice: true);
+            int callsAfterVoice = externalFgDesktop.RestoreExternalFocusCalls;
+            var rText = await sessionExternalFg.SubmitTurnAsync("type hello", fromVoice: false);
+            int callsAfterText = externalFgDesktop.RestoreExternalFocusCalls;
+            check(rVoice.Completed && rText.Completed && callsAfterVoice == 0 && callsAfterText == 1,
+                "AgentSession: skips focus restore on voice turn when IsForegroundSelf is false, still restores on text turn");
+        }
+    }
+
     private static byte[] Make20msTone(double amplitude, double freqHz)
     {
         var buf = new byte[PersistentVoiceClient.FrameBytes20ms];
@@ -369,12 +430,19 @@ public static class MacOsParityV19Tests
     {
         public List<string> ExecutedTools { get; } = [];
         public int WaitForSettleCalls { get; private set; }
+        public int RestoreExternalFocusCalls { get; private set; }
+        public bool IsForegroundSelfValue { get; set; }
         public string ActiveAppName => "TestApp";
         public string ActiveWindowTitle => "Main";
+        public bool IsForegroundSelf => IsForegroundSelfValue;
         public IReadOnlyList<string> HeldInputs => [];
         public PixelRect? GetComposerExclusionRect() => new PixelRect(400, 10, 200, 40);
         public uint GetLastInputTick() => 1;
-        public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
+        public Task<bool> RestoreExternalFocusAsync(CancellationToken ct)
+        {
+            RestoreExternalFocusCalls++;
+            return Task.FromResult(true);
+        }
         public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct) =>
             Task.FromResult(new CapturedFrame(1, DateTimeOffset.UtcNow, [1, 2, 3], 1000, 600, new PixelRect(0, 0, 1000, 600), 1, 1, "TestApp", "Main"));
         public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct)
