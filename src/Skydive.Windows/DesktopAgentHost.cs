@@ -128,6 +128,10 @@ public sealed class DesktopAgentHost : IDisposable
         }
     }
 
+    private bool IsAgentTurnActive =>
+        _session is { HasActiveTurn: true } ||
+        _session?.Snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
+
     public string TelemetryDirectory =>
         _telemetry?.TelemetryDirectory ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -206,14 +210,14 @@ public sealed class DesktopAgentHost : IDisposable
         // Pre-warm Entra token, Azure Responses HTTP/2 pool, and local WGC D3D11 pool in parallel while connecting STT.
         PreWarmOnUserIntent(includeScreen: _screenAccessEnabled);
 
-        // Relaxed single-syllable VAD (minSpeechMs=120, onset=120ms) + 60s proactive local idle auto-dormancy (macOS 1747721 & f123100).
+        // Balanced single-word VAD (minSpeechMs=140, 7/11 voiced onset=140ms) + 60s proactive local idle auto-dormancy.
         var voice = new PersistentVoiceClient(
             _connection!,
             turnOptions: new AcousticTurnOptions
             {
-                OnsetWindowFrames = 10,
-                OnsetRequiredVoicedFrames = 6,
-                MinSpeechMs = 120
+                OnsetWindowFrames = 11,
+                OnsetRequiredVoicedFrames = 7,
+                MinSpeechMs = 140
             },
             connectOnStart: true)
         {
@@ -235,38 +239,100 @@ public sealed class DesktopAgentHost : IDisposable
             session.HandleEmptyVoiceTranscript(rawLen, voiceActive: _voiceActive);
         };
 
+        object bargeInGate = new();
+        string? bargedInUtteranceId = null;
+
         voice.SpeechStarted += utteranceId =>
         {
-            InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
-            // Full-duplex barge-in: immediately interrupt any running turn and pre-fetch fresh screen frame!
-            _ = Task.Run(async () =>
+            bool turnActive = IsAgentTurnActive;
+            if (!turnActive)
+                InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
+
+            // Keep 0ms voice frame prefetch on speech onset, but defer barge-in interruption until
+            // STT confirms real non-filler speech so breaths, clicks, empty transcripts, and "Uh." never abort a run.
+            if (_screenAccessEnabled)
             {
-                try
+                _ = Task.Run(async () =>
                 {
-                    await session.InterruptAsync("voice_barge_in").ConfigureAwait(false);
-                    if (_screenAccessEnabled)
+                    try
+                    {
                         await session.PreFetchVoiceFrameAsync().ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Best-effort prefetch; errors surface if turn actually runs.
-                }
-            });
-            RaiseSnapshot("正在聆听…（支持随时打断）");
+                    }
+                    catch
+                    {
+                        // Best-effort prefetch; errors surface if turn actually runs.
+                    }
+                });
+            }
+
+            if (!turnActive)
+                RaiseSnapshot("正在聆听…（支持随时打断）");
         };
 
         voice.TranscriptReceived += ev =>
         {
             if (!ev.IsFinal)
             {
-                if (!string.IsNullOrWhiteSpace(ev.Text))
-                    DispatchMessage(ev.Text);
+                if (string.IsNullOrWhiteSpace(ev.Text))
+                    return;
+
+                bool turnActive = IsAgentTurnActive;
+                if (turnActive)
+                {
+                    if (!VoiceBargeInPolicy.ShouldInterruptActiveTurn(ev.Text, isFinal: false))
+                        return;
+
+                    bool triggerBargeIn = false;
+                    lock (bargeInGate)
+                    {
+                        if (!string.Equals(bargedInUtteranceId, ev.UtteranceId, StringComparison.Ordinal))
+                        {
+                            bargedInUtteranceId = ev.UtteranceId;
+                            triggerBargeIn = true;
+                        }
+                    }
+
+                    if (triggerBargeIn)
+                    {
+                        InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
+                        RaiseSnapshot("正在聆听…（已打断当前任务）");
+                        _ = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                await session.InterruptAsync("voice_barge_in").ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                // Best-effort interruption; SubmitTurnAsync will also supersede on final.
+                            }
+                        });
+                    }
+                }
+
+                DispatchMessage(ev.Text);
                 return;
             }
 
             if (string.IsNullOrWhiteSpace(ev.Text))
                 return;
 
+            bool activeAtFinal = IsAgentTurnActive;
+            if (VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(ev.Text, hasActiveTurn: activeAtFinal))
+            {
+                session.ClearPrefetchedFrame();
+                _telemetry?.RecordEvent("voice.filler_ignored", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+                {
+                    ["utterance_id"] = ev.UtteranceId,
+                    ["transcript"] = ev.Text,
+                    ["turn_active"] = activeAtFinal
+                });
+                if (!activeAtFinal)
+                    session.HandleEmptyVoiceTranscript(ev.Text.Length, voiceActive: _voiceActive);
+                return;
+            }
+
+            InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
             string finalTranscript = ev.Text.Trim();
             _ = Task.Run(async () =>
             {

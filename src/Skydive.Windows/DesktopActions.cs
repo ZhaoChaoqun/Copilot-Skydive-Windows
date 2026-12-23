@@ -657,7 +657,7 @@ public sealed class DesktopActions
             }
         }
 
-        var gate = _actionGate.VerifyTextInputAllowed();
+        var gate = _actionGate.VerifyHotkeyAllowed(resolvedChord);
         if (!gate.Allowed)
             return ToolExecutionResult.Failure(gate.Code, gate.Message);
 

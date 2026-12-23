@@ -44,6 +44,8 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     public string ActiveWindowTitle => AppTracker.GetCurrentForegroundInfo().Title;
 
+    public bool IsForegroundSelf => AppTracker.IsSelfForeground();
+
     public IReadOnlyList<string> HeldInputs => Actions.HeldInputs;
 
     public CursorSpeedPreset CursorSpeed

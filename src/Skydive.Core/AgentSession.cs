@@ -183,6 +183,15 @@ public sealed class AgentSession : IDisposable
 
     public long TurnEpoch => Interlocked.Read(ref _turnEpoch);
 
+    public bool HasActiveTurn
+    {
+        get
+        {
+            lock (_turnControlGate)
+                return _activeTurn is not null;
+        }
+    }
+
     public async Task PreFetchVoiceFrameAsync(CancellationToken ct = default)
     {
         if (!ScreenAccessEnabled)
@@ -328,8 +337,9 @@ public sealed class AgentSession : IDisposable
                 HeldInputs = _desktop.HeldInputs.ToArray()
             });
 
-            // Restore external window focus when the prompt came from the text HUD.
-            if (!fromVoice)
+            // Restore external window focus when the prompt came from the text HUD,
+            // or on a voice turn if Skydive's own window still holds foreground focus (e.g. after clicking the HUD mic).
+            if (!fromVoice || _desktop.IsForegroundSelf)
             {
                 await _desktop.RestoreExternalFocusAsync(turnCt).ConfigureAwait(false);
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))

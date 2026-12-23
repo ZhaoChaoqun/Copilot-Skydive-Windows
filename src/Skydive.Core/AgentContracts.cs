@@ -247,6 +247,7 @@ public interface IDesktopEnvironment
 {
     string ActiveAppName { get; }
     string ActiveWindowTitle { get; }
+    bool IsForegroundSelf => false;
     IReadOnlyList<string> HeldInputs { get; }
     CursorSpeedPreset CursorSpeed { get => CursorSpeedPreset.Balanced; set { } }
     nint? TargetMonitorHandle { get => null; set { } }

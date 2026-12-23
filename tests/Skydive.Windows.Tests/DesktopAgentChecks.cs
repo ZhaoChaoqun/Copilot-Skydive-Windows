@@ -142,6 +142,33 @@ internal static class DesktopAgentChecks
               !ActionGate.IsProcessForbidden("notepad") &&
               !ActionGate.IsProcessForbidden("CalculatorApp"),
             "ActionGate allows browsers, editors, Notepad, and Calculator");
+
+        // 5b. ActionGate.VerifyHotkeyAllowed: OS-level global shell chords allowed on self HWND,
+        // while app-targeted chords on self HWND and forbidden processes remain blocked.
+        string[] globalShellChords =
+        [
+            "search", "win+s", "show_desktop", "win+d", "task_view", "win+tab",
+            "desktop_left", "desktop_right", "win+ctrl+left", "ctrl+win+left",
+            "win+ctrl+right", "ctrl+win+right", "alt+tab", "win+e", "win+r"
+        ];
+        bool allGlobalAllowedOnSelf = globalShellChords.All(c => gate.VerifyHotkeyAllowed(c, hwnd).Allowed);
+        var ctrlCOnSelf = gate.VerifyHotkeyAllowed("ctrl+c", hwnd);
+        var altF4OnSelf = gate.VerifyHotkeyAllowed("alt+f4", hwnd);
+        var winLOnSelf = gate.VerifyHotkeyAllowed("win+l", hwnd);
+        var emptyChord = gate.VerifyHotkeyAllowed("   ", hwnd);
+        bool forbiddenStillBlocked =
+            !gate.VerifyProcessForHotkey("win+s", 999_991, "LogonUI").Allowed &&
+            gate.VerifyProcessForHotkey("win+s", 999_991, "LogonUI").Code == "target.forbidden_process" &&
+            !gate.VerifyProcessForHotkey("search", 999_992, "consent").Allowed &&
+            !gate.VerifyProcessForHotkey("alt+tab", 999_993, "LockApp").Allowed &&
+            !gate.VerifyProcessForHotkey("win+d", 999_994, "1Password").Allowed;
+        Check(allGlobalAllowedOnSelf &&
+              !ctrlCOnSelf.Allowed && ctrlCOnSelf.Code == "target.self" &&
+              !altF4OnSelf.Allowed && altF4OnSelf.Code == "target.self" &&
+              !winLOnSelf.Allowed && winLOnSelf.Code == "target.self" &&
+              !emptyChord.Allowed && emptyChord.Code == "input.invalid_chord" &&
+              forbiddenStillBlocked,
+            "ActionGate.VerifyHotkeyAllowed allows global shell chords on self HWND while blocking app chords on self and forbidden processes");
         probeWindow.Close();
 
         // 6. ExternalAppTracker, UWP App Aliases, CursorSpeedPreset, Canvas topInset & AudioCaptureEngine diagnostics
