@@ -220,7 +220,7 @@ internal static class AssistantChecks
             Press(hud.Mic);
             var hudTurn = await Next();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(hud.VoiceBar.IsVisible && hud.VoiceBadge.Text.Contains("不看屏") &&
+            Check(hud.MicroPill.Visibility == Visibility.Visible && hud.VoiceBar.IsVisible && hud.VoiceBadge.Text.Contains("不看屏") &&
                   hud.VoiceBadge.Text.Contains("监听中") && !hud.Editor.IsVisible,
                 "HUD directly listens without opening the editor or inheriting permissions");
             hudTurn.Final.SetResult("向下滚动。");

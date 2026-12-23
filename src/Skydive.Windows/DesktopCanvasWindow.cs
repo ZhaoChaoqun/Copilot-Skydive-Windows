@@ -23,6 +23,7 @@ public sealed class DesktopCanvasWindow : Window
     private const int MaxUndoSnapshots = 50;
 
     private static readonly Color DefaultAccentColor = Color.FromRgb(0x38, 0xBD, 0xF8);
+    private static readonly FontFamily UiFontFamily = new("Segoe UI, Microsoft YaHei UI, Segoe UI Emoji");
 
     private readonly Grid _rootGrid;
     private readonly Canvas _canvasLayer;
@@ -92,6 +93,7 @@ public sealed class DesktopCanvasWindow : Window
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
         Background = Brushes.Transparent;
+        FontFamily = UiFontFamily;
 
         _canvasLayer = CreateLayerCanvas();
         _platterLayer = CreateLayerCanvas();
@@ -940,6 +942,7 @@ public sealed class DesktopCanvasWindow : Window
             Child = new TextBlock
             {
                 Text = item.Id,
+                FontFamily = UiFontFamily,
                 FontSize = 11,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = new SolidColorBrush(Color.FromRgb(0x25, 0x63, 0xEB))
@@ -960,6 +963,7 @@ public sealed class DesktopCanvasWindow : Window
         titleStack.Children.Add(new TextBlock
         {
             Text = item.Title,
+            FontFamily = UiFontFamily,
             FontSize = 13.5,
             FontWeight = FontWeights.SemiBold,
             Foreground = new SolidColorBrush(Color.FromRgb(0x0F, 0x17, 0x2A)),
@@ -1413,6 +1417,7 @@ public sealed class DesktopCanvasWindow : Window
                 Child = new TextBlock
                 {
                     Text = item.Label,
+                    FontFamily = UiFontFamily,
                     FontSize = 12.5,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = Brushes.White
@@ -1476,6 +1481,7 @@ public sealed class DesktopCanvasWindow : Window
         var textBlock = new TextBlock
         {
             Text = item.Text,
+            FontFamily = UiFontFamily,
             FontSize = fontSize,
             FontWeight = fontWeight,
             Foreground = new SolidColorBrush(textColor),
@@ -1641,6 +1647,7 @@ public sealed class DesktopCanvasWindow : Window
                     Child = new TextBlock
                     {
                         Text = card.Badge,
+                        FontFamily = UiFontFamily,
                         FontSize = 11,
                         FontWeight = FontWeights.SemiBold,
                         Foreground = new SolidColorBrush(Color.FromRgb(0x7D, 0xD3, 0xFC))
@@ -1653,6 +1660,7 @@ public sealed class DesktopCanvasWindow : Window
             header.Children.Add(new TextBlock
             {
                 Text = card.Title,
+                FontFamily = UiFontFamily,
                 FontSize = 14.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = new SolidColorBrush(Color.FromRgb(0xF8, 0xFA, 0xFC)),
@@ -1666,6 +1674,7 @@ public sealed class DesktopCanvasWindow : Window
                 content.Children.Add(new TextBlock
                 {
                     Text = card.Body,
+                    FontFamily = UiFontFamily,
                     FontSize = 13,
                     LineHeight = 19,
                     Foreground = new SolidColorBrush(Color.FromRgb(0xCB, 0xD5, 0xE1)),

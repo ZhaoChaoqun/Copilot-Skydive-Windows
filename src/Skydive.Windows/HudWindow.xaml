@@ -1,7 +1,7 @@
 <Window x:Class="Skydive.Windows.HudWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Skydive" Language="zh-CN" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13.5"
+        Title="Skydive" Language="zh-CN" FontFamily="Segoe UI, Microsoft YaHei UI, Segoe UI Emoji" FontSize="13.5"
         Icon="pack://application:,,,/Skydive.Windows;component/Assets/brand_icon.png"
         WindowStyle="None" ResizeMode="NoResize" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowActivated="False" SizeToContent="WidthAndHeight"
@@ -14,6 +14,8 @@
         <DropShadowEffect x:Key="FocusGlow" BlurRadius="18" ShadowDepth="3" Opacity="0.28" Color="#2563EB" />
 
         <ContextMenu x:Key="HudContextMenu" Placement="Bottom">
+            <MenuItem Header="文字输入" Click="Compose" InputGestureText="Ctrl+Alt+K" />
+            <Separator />
             <MenuItem x:Name="CtxAgentMode" Header="桌面 Agent 模式（看屏+控制）" IsCheckable="True"
                       IsChecked="True" Click="ToggleAgentModeFromContext" />
             <MenuItem Header="清除桌面标注" Click="ClearOverlays" />
@@ -254,11 +256,11 @@
                     </Image>
                 </Grid>
 
-                <!-- 4. Compact Hover Stop Affordance Overlay -->
+                <!-- 4. Compact Hover Stop Affordance Overlay (matches macOS SkydiveOrbView stop.fill) -->
                 <Border x:Name="OrbHoverOverlay" Width="36" Height="36" CornerRadius="18"
-                        Background="#3D000000" HorizontalAlignment="Center" VerticalAlignment="Center"
+                        Background="#48000000" HorizontalAlignment="Center" VerticalAlignment="Center"
                         IsHitTestVisible="False" Opacity="0">
-                    <Rectangle Width="12" Height="12" RadiusX="2.5" RadiusY="2.5" Fill="#F5FFFFFF"
+                    <Rectangle Width="12" Height="12" RadiusX="2.5" RadiusY="2.5" Fill="#FFFFFFFF"
                                HorizontalAlignment="Center" VerticalAlignment="Center" />
                 </Border>
 
@@ -273,10 +275,11 @@
                 </Border>
             </Grid>
 
-            <!-- Overlapping 30px Dark Frosted Status & Stop Micro-Pill -->
+            <!-- Legacy Dark Frosted Status & Stop Micro-Pill (shown only in legacy non-Desktop-Agent mode) -->
             <Border x:Name="MicroPill" HorizontalAlignment="Center" Margin="0,-12,0,0" MinHeight="30"
                     Padding="10,4,5,4" CornerRadius="15" Background="#EA111827"
-                    BorderBrush="#38FFFFFF" BorderThickness="1" Effect="{StaticResource PillShadow}">
+                    BorderBrush="#38FFFFFF" BorderThickness="1" Effect="{StaticResource PillShadow}"
+                    Visibility="Collapsed">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <!-- 3 Audio-Reactive Waveform Dots -->
                     <StackPanel x:Name="AudioDots" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,7,0">
