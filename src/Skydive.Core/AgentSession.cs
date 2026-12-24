@@ -524,7 +524,7 @@ public sealed partial class AgentSession : IDisposable
     {
         if (string.IsNullOrEmpty(skipReason))
             return false;
-        return skipReason is "cooldown" or "in_flight" or "error" or "http_429" ||
+        return skipReason is "cooldown" or "rate_limit_cooldown" or "in_flight" or "error" or "http_429" ||
                skipReason.StartsWith("http_5", StringComparison.Ordinal);
     }
 
@@ -594,7 +594,7 @@ public sealed partial class AgentSession : IDisposable
 
                     if (result.Skipped && IsRetryableConsolidationSkipReason(result.SkipReason))
                     {
-                        bool isCooldownOrInFlight = result.SkipReason is "cooldown" or "in_flight";
+                        bool isCooldownOrInFlight = result.SkipReason is "cooldown" or "rate_limit_cooldown" or "in_flight";
                         if (isCooldownOrInFlight || _consolidationRetryCount < MaxConsolidationRetries)
                         {
                             if (!isCooldownOrInFlight)
@@ -1211,6 +1211,9 @@ public sealed partial class AgentSession : IDisposable
             bool awaitingLauncherVerification = false;
             bool launcherVerificationUsesSnapshot = false;
             SearchLauncherWindowSnapshot? preHotkeyLauncherSnapshot = null;
+            // PR #62: Track last outbound screenshot snapshot to deduplicate unchanged pure-sleep continuation frames.
+            SessionCaptureCoordinator.SleepScreenSnapshot? lastSentScreenSnapshot =
+                SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
 
             for (int step = 0; step < maxSteps; step++)
             {
@@ -2845,6 +2848,46 @@ public sealed partial class AgentSession : IDisposable
                     settledAttachment,
                     Math.Max(1, _options.MaxContinuationScreenshots));
 
+                // PR #62: When an entire batch consists solely of clean `sleep` commands and the post-sleep
+                // screenshot matches the previously sent screen (max_block_mad < 2.0), omit the duplicate
+                // image attachment and annotate `[Screen unchanged after sleep]` to cut redundant vision TPM.
+                SessionCaptureCoordinator.SleepScreenSnapshot? currentScreenSnapshot =
+                    continuationImages.Count > 0 && activeFrame is not null &&
+                    ReferenceEquals(continuationImages[^1].Jpeg, activeFrame.Jpeg)
+                        ? SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame)
+                        : (continuationImages.Count > 0 && settledAttachment is not null && activeFrame is not null
+                            ? SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame)
+                            : null);
+
+                bool canOmitUnchangedSleepScreenshot =
+                    executedCommands.Count > 0 &&
+                    executedCommands.All(static c => c.Action is SleepAction) &&
+                    !anyFailed &&
+                    !batchTruncated &&
+                    !abortedOnBatchCap &&
+                    continuationImages.Count == 1 &&
+                    recalledAttachments.Count == 0 &&
+                    explicitAttachments.Count == 0;
+
+                bool omittedUnchangedSleepScreenshot = false;
+                if (canOmitUnchangedSleepScreenshot &&
+                    lastSentScreenSnapshot is { } prevSnap &&
+                    currentScreenSnapshot is { } currSnap &&
+                    prevSnap.TryUnchangedMaxBlockMad(currSnap) is { } unchangedMad)
+                {
+                    continuationImages.Clear();
+                    omittedUnchangedSleepScreenshot = true;
+                    _telemetry.RecordEvent("continuation.sleep_screenshot_deduped", currentTurn.TurnId, new Dictionary<string, object?>
+                    {
+                        ["sleep_commands"] = executedCommands.Count,
+                        ["max_block_mad"] = Math.Round(unchangedMad, 2, MidpointRounding.AwayFromZero)
+                    });
+                }
+                else if (currentScreenSnapshot is { } freshSnap)
+                {
+                    lastSentScreenSnapshot = freshSnap;
+                }
+
                 bool hasScreenshot = continuationImages.Count > 0;
                 bool recalledOnly = hasScreenshot &&
                                     recalledAttachments.Count > 0 &&
@@ -2859,6 +2902,8 @@ public sealed partial class AgentSession : IDisposable
                     screenshotCount: continuationImages.Count,
                     recalledOnly: recalledOnly,
                     heldInputs: _desktop.HeldInputs);
+                if (omittedUnchangedSleepScreenshot)
+                    nextUserText += "\n[Screen unchanged after sleep]";
                 if (prematureCompletionSuppressed)
                 {
                     nextUserText += "\n[Notice: premature say/task.finish/done from your previous action turn was suppressed. Inspect the attached fresh screenshot carefully to verify the actual screen state; if the goal is not yet achieved, emit the next action commands, and only once verified emit say + task.finish + done.]";
@@ -3339,6 +3384,7 @@ public sealed partial class AgentSession : IDisposable
             _activePromotedSpeculativeId = null;
         }
         RecordActiveTurnTrajectoryIfNonEmpty(interrupted: false);
+        _ = _model.CompactAfterCompletedTurnAsync();
         _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);
 
         _telemetry.RecordEvent("turn.done", turn.TurnId, new Dictionary<string, object?>

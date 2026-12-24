@@ -760,6 +760,8 @@ public static class MemoryClosedLoopTests
         const string okPatch = """{"memory_add":["Recovered after 429 retry"],"memory_remove":[],"preferences_add":[],"preferences_remove":[]}""";
         string okEnvelope = JsonSerializer.Serialize(new { id = "resp_retry", status = "completed", output_text = okPatch });
 
+        double gateNow = 100.0;
+        var gate = new TerraRateLimitGate(() => gateNow);
         using var consolidator = new MemoryConsolidator(
             store,
             cooldownSeconds: 0,
@@ -769,7 +771,8 @@ public static class MemoryClosedLoopTests
                 if (n == 1)
                     return Task.FromResult(("rate limited", 429));
                 return Task.FromResult((okEnvelope, 200));
-            });
+            },
+            rateLimitGate: gate);
 
         using var session = new AgentSession(
             new ScriptedModel((_, _) => Task.FromResult("say \"ok\"\ndone\n")),
@@ -784,16 +787,23 @@ public static class MemoryClosedLoopTests
         session.AddTrajectoryForTesting(new MemoryTrajectoryRecord("记住以后用英文"));
         Task? firstRun = session.ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);
         if (firstRun is not null) await firstRun;
-        bool backfilledAfter429 = session.UnconsolidatedTrajectories.Count == 1;
+        bool backfilledAfter429 = session.UnconsolidatedTrajectories.Count == 1 && gate.IsCoolingDown;
 
+        // During 35s PR #62 rate-limit cooldown, retry skips without calling HTTP and preserves backfilled trajectory
+        Task? coolingRun = session.ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);
+        if (coolingRun is not null) await coolingRun;
+        bool heldDuringCooldown = attempts == 1 && session.UnconsolidatedTrajectories.Count == 1;
+
+        // After 35s cooldown expires, scheduled retry succeeds cleanly
+        gateNow += 36.0;
         Task? secondRun = session.ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);
         if (secondRun is not null) await secondRun;
         bool recoveredOnRetry = attempts == 2 &&
                                 session.UnconsolidatedTrajectories.Count == 0 &&
                                 store.ReadEntries(VfsVirtualFile.Memory).SequenceEqual(["Recovered after 429 retry"]);
 
-        check(backfilledAfter429 && recoveredOnRetry,
-            "PR45: Retryable consolidation failures (HTTP 429/5xx) backfill trajectories and succeed on subsequent retry");
+        check(backfilledAfter429 && heldDuringCooldown && recoveredOnRetry,
+            "PR45/PR62: Retryable consolidation failures (HTTP 429/5xx) backfill trajectories, honor 35s cooldown, and succeed on subsequent retry");
     }
 
     // MARK: - Test Doubles

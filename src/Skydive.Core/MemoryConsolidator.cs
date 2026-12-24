@@ -370,6 +370,7 @@ public sealed class MemoryConsolidator : IDisposable
     private bool _disposed;
 
     public bool IsEnabled { get; }
+    public TerraRateLimitGate RateLimitGate { get; }
 
     public MemoryConsolidator(
         VFSMemoryStore store,
@@ -381,7 +382,8 @@ public sealed class MemoryConsolidator : IDisposable
         double cooldownSeconds = DefaultCooldownSeconds,
         int maxEntriesPerFile = VFSMemoryStore.DefaultMaxEntriesPerFile,
         Func<HttpRequestMessage, CancellationToken, Task<(string Body, int StatusCode)>>? httpExecutor = null,
-        Func<double>? nowSecondsProvider = null)
+        Func<double>? nowSecondsProvider = null,
+        TerraRateLimitGate? rateLimitGate = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _connection = connection;
@@ -393,6 +395,7 @@ public sealed class MemoryConsolidator : IDisposable
         _maxEntriesPerFile = Math.Max(1, maxEntriesPerFile);
         _httpExecutor = httpExecutor;
         _nowSeconds = nowSecondsProvider ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0);
+        RateLimitGate = TerraRateLimitGate.ResolveDefault(rateLimitGate);
         if (_httpExecutor is null && _connection is not null)
             _ownedHttpClient = new HttpClient(AzureConnection.CreateHandler()) { Timeout = TimeSpan.FromSeconds(25) };
     }
@@ -424,6 +427,9 @@ public sealed class MemoryConsolidator : IDisposable
         if (records is null || records.Count == 0)
             return LogAndReturn(new MemoryConsolidationResult(reason, Skipped: true, SkipReason: "empty_records"));
 
+        if (RateLimitGate.IsCoolingDown)
+            return LogAndReturn(new MemoryConsolidationResult(reason, Skipped: true, SkipReason: "rate_limit_cooldown"));
+
         lock (_stateGate)
         {
             if (_isConsolidating)
@@ -451,7 +457,14 @@ public sealed class MemoryConsolidator : IDisposable
                 reason,
                 ct).ConfigureAwait(false);
 
+            if (RateLimitGate.IsCoolingDown)
+                return LogAndReturn(new MemoryConsolidationResult(reason, Skipped: true, SkipReason: "rate_limit_cooldown"));
+
             (string responseBody, int statusCode) = await ExecuteHttpAsync(request, ct).ConfigureAwait(false);
+            if (statusCode == 429)
+            {
+                RateLimitGate.Arm(TerraRateLimitGate.ExtractRetryAfterSeconds(null, responseBody));
+            }
             if (statusCode < 200 || statusCode >= 300)
             {
                 _telemetry.RecordEvent("memory.consolidator_http_error", 0, new Dictionary<string, object?>
@@ -585,7 +598,11 @@ public sealed class MemoryConsolidator : IDisposable
             throw new InvalidOperationException("MemoryConsolidator requires either an AzureConnection or custom httpExecutor.");
 
         using var resp = await _ownedHttpClient.SendAsync(request, ct).ConfigureAwait(false);
+        if ((int)resp.StatusCode == 429)
+            RateLimitGate.Arm(TerraRateLimitGate.ExtractRetryAfterSeconds(resp));
         string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if ((int)resp.StatusCode == 429)
+            RateLimitGate.Arm(TerraRateLimitGate.ExtractRetryAfterSeconds(resp, body));
         return (body, (int)resp.StatusCode);
     }
 

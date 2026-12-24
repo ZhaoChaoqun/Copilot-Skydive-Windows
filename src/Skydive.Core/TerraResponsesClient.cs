@@ -15,7 +15,7 @@ public delegate Task<HttpResponseMessage> TerraStreamExecutor(HttpRequestMessage
 public sealed record TerraClientOptions(
     bool EnableChaining = true,
     string Model = AzureConnection.DefaultChatModel,
-    int MaxOutputTokens = 4096,
+    int MaxOutputTokens = SkydiveEnvConfig.DefaultTerraMaxOutputTokens,
     int ImageHighWatermark = TerraConversationWindow.DefaultImageWatermarkThreshold,
     int ImageTargetAfterPrune = TerraConversationWindow.DefaultImageWatermarkRetainCount,
     int ImageEmergencyTarget = TerraConversationWindow.ImageLimitRecoveryRetainCount,
@@ -32,8 +32,9 @@ public sealed record TerraClientOptions(
 
     /// <summary>
     /// Resolves <see cref="TerraClientOptions"/> applying `SKYDIVE_TERRA_MODEL`,
-    /// `SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD` (default 24),
-    /// `SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN` (default 8, clamped strictly below threshold, PR #24),
+    /// `SKYDIVE_TERRA_MAX_OUTPUT_TOKENS` (default 1024, clamped 16..16384, PR #62),
+    /// `SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD` (default 12, PR #62),
+    /// `SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN` (default 4, clamped strictly below threshold, PR #62),
     /// `SKYDIVE_IMAGE_DETAIL` (`auto`|`low`|`high`, default `auto`, PR #33), and
     /// `SKYDIVE_KV_WARMUP` (default `true`, PR #49).
     /// </summary>
@@ -41,7 +42,7 @@ public sealed record TerraClientOptions(
         Func<string, string?>? envReader = null,
         bool enableChaining = true,
         string? model = null,
-        int maxOutputTokens = 4096,
+        int? maxOutputTokens = null,
         TimeSpan? requestTimeout = null,
         string? defaultReasoningEffort = null,
         int? maxRetainedScreenshots = null)
@@ -50,6 +51,9 @@ public sealed record TerraClientOptions(
         string resolvedModel = string.IsNullOrWhiteSpace(model)
             ? SkydiveEnvConfig.ResolveTerraModel(envReader)
             : model.Trim();
+        int resolvedMaxOutputTokens = maxOutputTokens is { } explicitMax && explicitMax > 0
+            ? Math.Clamp(explicitMax, SkydiveEnvConfig.MinTerraMaxOutputTokens, SkydiveEnvConfig.MaxTerraMaxOutputTokens)
+            : SkydiveEnvConfig.ResolveTerraMaxOutputTokens(envReader);
         int threshold = ResolveWatermarkThreshold(envReader(ImageWatermarkThresholdEnvVar));
         int retain = ResolveWatermarkRetainCount(envReader(ImageWatermarkRetainEnvVar), threshold);
         TerraImageDetail imageDetail = SkydiveEnvConfig.ResolveImageDetail(envReader);
@@ -57,7 +61,7 @@ public sealed record TerraClientOptions(
         return new TerraClientOptions(
             EnableChaining: enableChaining,
             Model: resolvedModel,
-            MaxOutputTokens: maxOutputTokens,
+            MaxOutputTokens: resolvedMaxOutputTokens,
             ImageHighWatermark: threshold,
             ImageTargetAfterPrune: retain,
             ImageEmergencyTarget: TerraConversationWindow.ImageLimitRecoveryRetainCount,
@@ -105,8 +109,8 @@ public sealed record ConversationMessageSnapshot(
 public sealed class TerraConversationWindow
 {
     public const string PrunedImagePlaceholder = "[earlier image pruned]";
-    public const int DefaultImageWatermarkThreshold = 24;
-    public const int DefaultImageWatermarkRetainCount = 8;
+    public const int DefaultImageWatermarkThreshold = 12;
+    public const int DefaultImageWatermarkRetainCount = 4;
     public const int ImageLimitRecoveryRetainCount = 12;
     public const int MinRetainedScreenshots = 1;
     public const int MaxAllowedRetainedScreenshots = 64;
@@ -521,6 +525,19 @@ public sealed class TerraConversationWindow
         return pruned > 0;
     }
 
+    public int PruneScreenshotsToRetain(int targetRetain)
+    {
+        int clamped = Math.Max(MinRetainedScreenshots, targetRetain);
+        int pruned = PruneOldestImagesTo(clamped, checkpoint: null);
+        if (pruned > 0)
+        {
+            PrunedScreenshotCount += pruned;
+            LastPrunedScreenshotCount = pruned;
+            InvalidateChain();
+        }
+        return pruned;
+    }
+
     private int PruneOldestImagesTo(int target, PendingTurnCheckpoint? checkpoint)
     {
         int current = CountImages();
@@ -590,7 +607,24 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     private readonly TerraPrewarmHandler? _prewarmHandlerOverride;
     private readonly TerraKvWarmupExecutor? _kvWarmupExecutorOverride;
     private readonly Func<double> _nowProvider;
+    private readonly TerraRateLimitGate _rateLimitGate;
+    private readonly Func<double, CancellationToken, Task> _retrySleep;
     private readonly TerraConversationWindow _window;
+
+    public TerraRateLimitGate RateLimitGate => _rateLimitGate;
+
+    public string? SpeculativeSkipReason
+    {
+        get
+        {
+            if (_rateLimitGate.IsCoolingDown)
+                return "rate_limit_cooldown";
+            lock (_turnGate)
+                return _window.ImageCount >= 8 ? "image_budget" : null;
+        }
+    }
+
+    private sealed class TerraStreamRateLimitException(string message) : Exception(message);
     private readonly object _turnGate = new();
     private readonly bool _managesSystemPrompt;
     private readonly string? _userCustomInstructions;
@@ -683,7 +717,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         TerraStreamExecutor? streamExecutorOverride = null,
         TerraPrewarmHandler? prewarmHandlerOverride = null,
         TerraKvWarmupExecutor? kvWarmupExecutorOverride = null,
-        Func<double>? nowProvider = null)
+        Func<double>? nowProvider = null,
+        TerraRateLimitGate? rateLimitGate = null,
+        Func<double, CancellationToken, Task>? retrySleep = null)
         : this(
             connection,
             handler: null,
@@ -699,7 +735,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             streamExecutorOverride,
             prewarmHandlerOverride,
             kvWarmupExecutorOverride,
-            nowProvider)
+            nowProvider,
+            rateLimitGate,
+            retrySleep)
     {
     }
 
@@ -717,7 +755,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         TerraPrewarmHandler? prewarmHandlerOverride = null,
         TerraKvWarmupExecutor? kvWarmupExecutorOverride = null,
         Func<double>? nowProvider = null,
-        bool allowKvWarmupWithCustomHandler = false)
+        bool allowKvWarmupWithCustomHandler = false,
+        TerraRateLimitGate? rateLimitGate = null,
+        Func<double, CancellationToken, Task>? retrySleep = null)
         : this(
             connection,
             handler ?? throw new ArgumentNullException(nameof(handler)),
@@ -733,7 +773,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             streamExecutorOverride,
             prewarmHandlerOverride,
             kvWarmupExecutorOverride,
-            nowProvider)
+            nowProvider,
+            rateLimitGate,
+            retrySleep)
     {
     }
 
@@ -752,7 +794,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         TerraStreamExecutor? streamExecutorOverride,
         TerraPrewarmHandler? prewarmHandlerOverride,
         TerraKvWarmupExecutor? kvWarmupExecutorOverride,
-        Func<double>? nowProvider)
+        Func<double>? nowProvider,
+        TerraRateLimitGate? rateLimitGate,
+        Func<double, CancellationToken, Task>? retrySleep)
     {
         _connection = connection ?? throw new ArgumentNullException(nameof(connection));
         _injectedHandler = handler;
@@ -764,6 +808,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         _prewarmHandlerOverride = prewarmHandlerOverride;
         _kvWarmupExecutorOverride = kvWarmupExecutorOverride;
         _nowProvider = nowProvider ?? DefaultMonotonicSeconds;
+        _rateLimitGate = TerraRateLimitGate.ResolveDefault(rateLimitGate);
+        _retrySleep = retrySleep ?? ((seconds, token) => Task.Delay(TimeSpan.FromSeconds(seconds), token));
         _managesSystemPrompt = instructions is null;
         _userCustomInstructions = string.IsNullOrWhiteSpace(userCustomInstructions) ? null : userCustomInstructions.Trim();
         _reasoningEffort = NormalizeReasoningEffort(_options.DefaultReasoningEffort);
@@ -1167,6 +1213,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
         lock (_turnGate)
         {
+            if (_rateLimitGate.IsCoolingDown)
+            {
+                LogKvWarmupSkipped(TerraKvWarmupOutcome.RateLimited.ToWireReason());
+                return TerraKvWarmupOutcome.RateLimited;
+            }
             if (_isExplicitlyDisconnected || _disposed)
             {
                 LogKvWarmupSkipped("disconnected");
@@ -1306,8 +1357,15 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             request.Content = new ByteArrayContent(bodyBytes);
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
 
+            if (_rateLimitGate.IsCoolingDown)
+            {
+                LogKvWarmupSkipped(TerraKvWarmupOutcome.RateLimited.ToWireReason(), startedAt);
+                return TerraKvWarmupOutcome.RateLimited;
+            }
+
             string responseBody;
             int statusCode;
+            double? headerRetryAfter = null;
             if (_kvWarmupExecutorOverride is not null)
             {
                 (responseBody, statusCode) = await _kvWarmupExecutorOverride(request, token).ConfigureAwait(false);
@@ -1317,7 +1375,19 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 using var resp = await httpClient!.SendAsync(request, HttpCompletionOption.ResponseContentRead, token)
                     .ConfigureAwait(false);
                 statusCode = (int)resp.StatusCode;
+                if (statusCode == 429)
+                {
+                    headerRetryAfter = TerraRateLimitGate.ExtractRetryAfterSeconds(resp);
+                    _rateLimitGate.Arm(headerRetryAfter);
+                }
                 responseBody = await ReadBoundedStringAsync(resp.Content, 16_384, token).ConfigureAwait(false);
+            }
+
+            if (statusCode == 429)
+            {
+                double? bodyHint = TerraRateLimitGate.ExtractRetryAfterSeconds(null, responseBody);
+                double? combined = headerRetryAfter is { } h && bodyHint is { } b ? Math.Max(h, b) : (headerRetryAfter ?? bodyHint);
+                _rateLimitGate.Arm(combined);
             }
 
             if (TryCheckKvWarmupAbort(generation, prefixKey, checkPrefix: false, warmupToken, out TerraKvWarmupOutcome abortPostSend))
@@ -1431,7 +1501,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
     public async Task<bool> PreWarmConnectionAsync(double maxIdleSeconds, CancellationToken ct = default)
     {
-        if (ct.IsCancellationRequested)
+        if (ct.IsCancellationRequested || _rateLimitGate.IsCoolingDown)
             return false;
 
         Task<bool> taskToAwait;
@@ -1506,10 +1576,15 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             using var probe = new HttpRequestMessage(HttpMethod.Head, AzureConnection.Responses);
             ApplyAuthHeaders(probe, authHeaders);
 
+            if (_rateLimitGate.IsCoolingDown)
+                return false;
+
             int statusCode;
             if (_prewarmHandlerOverride is not null)
             {
                 statusCode = await _prewarmHandlerOverride(probe, token).ConfigureAwait(false);
+                if (statusCode == 429)
+                    _rateLimitGate.Arm();
             }
             else
             {
@@ -1526,6 +1601,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 using var resp = await httpClient.SendAsync(probe, HttpCompletionOption.ResponseHeadersRead, token)
                     .ConfigureAwait(false);
                 statusCode = (int)resp.StatusCode;
+                if (statusCode == 429)
+                    _rateLimitGate.Arm(TerraRateLimitGate.ExtractRetryAfterSeconds(resp));
             }
 
             if (prewarmToken.IsCancellationRequested)
@@ -1969,6 +2046,38 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         return lastNewline >= 0 ? text[..(lastNewline + 1)] : string.Empty;
     }
 
+    public Task CompactAfterCompletedTurnAsync(CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested)
+            return Task.CompletedTask;
+
+        int pruned = 0;
+        lock (_turnGate)
+        {
+            if (_disposed || _isPreparingResponse || _activeTurnCts is not null ||
+                _activeSpeculativeEntry is not null || _window.HasPendingTurn ||
+                _window.ImageCount < 6)
+            {
+                return Task.CompletedTask;
+            }
+
+            pruned = _window.PruneScreenshotsToRetain(2);
+            if (pruned > 0)
+                unchecked { _conversationStateVersion++; }
+        }
+
+        if (pruned > 0)
+        {
+            _telemetry.RecordEvent("terra.image_watermark_pruned", 0, new Dictionary<string, object?>
+            {
+                ["mode"] = "turn_end",
+                ["pruned_count"] = pruned,
+                ["retained_count"] = 2
+            });
+        }
+        return Task.CompletedTask;
+    }
+
     // MARK: - Isolated Partial ASR Speculative Responses (TTFT-4, PR #53)
 
     public Task<Guid?> StartSpeculativeResponseAsync(ModelTurnRequest request, CancellationToken ct = default)
@@ -1976,6 +2085,15 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         ArgumentNullException.ThrowIfNull(request);
         if (ct.IsCancellationRequested)
             return Task.FromResult<Guid?>(null);
+
+        if (SpeculativeSkipReason is { } skipReason)
+        {
+            _telemetry.RecordEvent("speculative.skipped", 0, new Dictionary<string, object?>
+            {
+                ["reason"] = skipReason
+            });
+            return Task.FromResult<Guid?>(null);
+        }
 
         if (string.IsNullOrWhiteSpace(request.UserText) && (request.Images is null || request.Images.Count == 0))
             return Task.FromResult<Guid?>(null);
@@ -2307,79 +2425,178 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             var authHeaders = await _connection.GetWebSocketAuthHeadersAsync(linkedToken).ConfigureAwait(false);
             linkedToken.ThrowIfCancellationRequested();
 
-            HttpClient? httpClient = null;
-            lock (_turnGate)
+            bool retriedRateLimit = false;
+            bool emittedOutput = false;
+
+            while (true)
             {
-                if (entry.IsDiscarded || _disposed || _isExplicitlyDisconnected)
-                    return;
-                if (entry.IsPromoted && entry.PromotedGeneration is { } gen && _activeStreamGeneration != gen)
-                    return;
-                if (_streamExecutorOverride is null)
-                    httpClient = EnsureHttpClientLocked();
-            }
-
-            using var httpRequest = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
-            ApplyAuthHeaders(httpRequest, authHeaders);
-            httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-            httpRequest.Content = new ByteArrayContent(requestBody);
-            httpRequest.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-
-            using var response = _streamExecutorOverride is not null
-                ? await _streamExecutorOverride(httpRequest, linkedToken).ConfigureAwait(false)
-                : await httpClient!.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, linkedToken)
-                    .ConfigureAwait(false);
-
-            lock (_turnGate)
-                UpdateLastConnectionActivityLocked(_nowProvider());
-
-            if (!response.IsSuccessStatusCode)
-            {
-                string detail = await ReadBoundedStringAsync(response.Content, 4096, linkedToken).ConfigureAwait(false);
-                HandleSpeculativeFailure(entry, ServiceError(response.StatusCode, _options.Model).Message, detail);
-                return;
-            }
-
-            if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream",
-                StringComparison.OrdinalIgnoreCase))
-            {
-                HandleSpeculativeFailure(entry, "Azure Responses did not return a text/event-stream payload.");
-                return;
-            }
-
-            await using var stream = await response.Content.ReadAsStreamAsync(linkedToken).ConfigureAwait(false);
-            var decoder = new TerraSseDecoder(delta => HandleSpeculativeDelta(entry, delta));
-            bool receivedTerminal = false;
-
-            await foreach (var item in SseParser.Create(stream).EnumerateAsync(linkedToken).ConfigureAwait(false))
-            {
-                linkedToken.ThrowIfCancellationRequested();
+                HttpClient? httpClient = null;
+                bool isPromotedNow;
                 lock (_turnGate)
                 {
-                    if (entry.IsDiscarded)
+                    if (entry.IsDiscarded || _disposed || _isExplicitlyDisconnected)
                         return;
-                    if (entry.IsPromoted && entry.PromotedGeneration is { } gen && _activeStreamGeneration != gen)
+                    isPromotedNow = entry.IsPromoted;
+                    if (!isPromotedNow && SpeculativeSkipReason is { } skipReason)
+                    {
+                        entry.SawError = true;
+                        entry.ErrorMessage = skipReason;
+                        _telemetry.RecordEvent("speculative.skipped", 0, new Dictionary<string, object?>
+                        {
+                            ["reason"] = skipReason
+                        });
                         return;
+                    }
+                    if (isPromotedNow && entry.PromotedGeneration is { } gen && _activeStreamGeneration != gen)
+                        return;
+                    if (_streamExecutorOverride is null)
+                        httpClient = EnsureHttpClientLocked();
                 }
 
-                if (item.Data == "[DONE]")
-                    break;
+                using var httpRequest = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
+                ApplyAuthHeaders(httpRequest, authHeaders);
+                httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+                httpRequest.Content = new ByteArrayContent(requestBody);
+                httpRequest.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
 
-                if (item.Data.Contains("\"response.created\"", StringComparison.Ordinal))
-                {
-                    lock (_turnGate)
-                        entry.ReceivedResponseCreated = true;
-                }
+                using var response = _streamExecutorOverride is not null
+                    ? await _streamExecutorOverride(httpRequest, linkedToken).ConfigureAwait(false)
+                    : await httpClient!.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, linkedToken)
+                        .ConfigureAwait(false);
 
-                if (decoder.Read(item.Data) is { } outcome)
+                lock (_turnGate)
+                    UpdateLastConnectionActivityLocked(_nowProvider());
+
+                if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                    _rateLimitGate.Arm(TerraRateLimitGate.ExtractRetryAfterSeconds(response));
+
+                if (!response.IsSuccessStatusCode)
                 {
-                    receivedTerminal = true;
-                    HandleSpeculativeTerminalOutcome(entry, outcome);
+                    string detail = await ReadBoundedStringAsync(response.Content, 4096, linkedToken).ConfigureAwait(false);
+                    if (response.StatusCode == HttpStatusCode.TooManyRequests || TerraRateLimitGate.IsRateLimitMessage(detail))
+                    {
+                        double? hinted = TerraRateLimitGate.ExtractRetryAfterSeconds(response, detail);
+                        _rateLimitGate.Arm(hinted);
+                        bool promotedForRetry;
+                        lock (_turnGate)
+                            promotedForRetry = entry.IsPromoted && entry.PromotedGeneration is { } g && _activeStreamGeneration == g;
+
+                        if (!promotedForRetry)
+                        {
+                            _telemetry.RecordEvent("terra.rate_limited", 0, new Dictionary<string, object?>
+                            {
+                                ["source"] = "speculative",
+                                ["cooldown_seconds"] = Math.Round(_rateLimitGate.RemainingSeconds, 1),
+                                ["retry_delay_ms"] = 0,
+                                ["output_started"] = emittedOutput
+                            });
+                            HandleSpeculativeFailure(entry, ServiceError(HttpStatusCode.TooManyRequests, _options.Model).Message, detail, preserveChainOnRateLimit: true);
+                            return;
+                        }
+
+                        double effectiveRetry = hinted ?? 1.0;
+                        bool canRetry = !emittedOutput && !retriedRateLimit && effectiveRetry >= 0.0 && effectiveRetry <= 10.0;
+                        double delaySec = canRetry ? Math.Max(0.5, effectiveRetry) + (Random.Shared.NextDouble() * 0.30 + 0.05) : 0.0;
+                        _telemetry.RecordEvent("terra.rate_limited", 0, new Dictionary<string, object?>
+                        {
+                            ["source"] = "http",
+                            ["cooldown_seconds"] = Math.Round(_rateLimitGate.RemainingSeconds, 1),
+                            ["retry_delay_ms"] = (int)Math.Round(delaySec * 1000.0),
+                            ["output_started"] = emittedOutput
+                        });
+                        if (canRetry)
+                        {
+                            retriedRateLimit = true;
+                            await _retrySleep(delaySec, linkedToken).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        HandleSpeculativeFailure(entry, ServiceError(HttpStatusCode.TooManyRequests, _options.Model).Message, detail, preserveChainOnRateLimit: true);
+                        return;
+                    }
+
+                    HandleSpeculativeFailure(entry, ServiceError(response.StatusCode, _options.Model).Message, detail);
                     return;
                 }
-            }
 
-            if (!receivedTerminal)
-                HandleSpeculativeFailure(entry, "Promoted speculative stream ended before completion.");
+                if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    HandleSpeculativeFailure(entry, "Azure Responses did not return a text/event-stream payload.");
+                    return;
+                }
+
+                await using var stream = await response.Content.ReadAsStreamAsync(linkedToken).ConfigureAwait(false);
+                var decoder = new TerraSseDecoder(delta =>
+                {
+                    if (!string.IsNullOrEmpty(delta))
+                        emittedOutput = true;
+                    HandleSpeculativeDelta(entry, delta);
+                });
+                bool receivedTerminal = false;
+
+                try
+                {
+                    await foreach (var item in SseParser.Create(stream).EnumerateAsync(linkedToken).ConfigureAwait(false))
+                    {
+                        linkedToken.ThrowIfCancellationRequested();
+                        lock (_turnGate)
+                        {
+                            if (entry.IsDiscarded)
+                                return;
+                            if (entry.IsPromoted && entry.PromotedGeneration is { } gen && _activeStreamGeneration != gen)
+                                return;
+                        }
+
+                        if (item.Data == "[DONE]")
+                            break;
+
+                        if (item.Data.Contains("\"response.created\"", StringComparison.Ordinal))
+                        {
+                            lock (_turnGate)
+                                entry.ReceivedResponseCreated = true;
+                        }
+
+                        if (decoder.Read(item.Data) is { } outcome)
+                        {
+                            receivedTerminal = true;
+                            HandleSpeculativeTerminalOutcome(entry, outcome);
+                            return;
+                        }
+                    }
+                }
+                catch (TerraStreamRateLimitException rateEx)
+                {
+                    double? hinted = TerraRateLimitGate.ExtractRetryAfterSeconds(response, rateEx.Message);
+                    _rateLimitGate.Arm(hinted);
+                    bool promotedForRetry;
+                    lock (_turnGate)
+                        promotedForRetry = entry.IsPromoted && entry.PromotedGeneration is { } g && _activeStreamGeneration == g;
+
+                    double effectiveRetry = hinted ?? 1.0;
+                    bool canRetry = promotedForRetry && !emittedOutput && !retriedRateLimit && effectiveRetry >= 0.0 && effectiveRetry <= 10.0;
+                    double delaySec = canRetry ? Math.Max(0.5, effectiveRetry) + (Random.Shared.NextDouble() * 0.30 + 0.05) : 0.0;
+                    _telemetry.RecordEvent("terra.rate_limited", 0, new Dictionary<string, object?>
+                    {
+                        ["source"] = promotedForRetry ? "sse" : "speculative",
+                        ["cooldown_seconds"] = Math.Round(_rateLimitGate.RemainingSeconds, 1),
+                        ["retry_delay_ms"] = (int)Math.Round(delaySec * 1000.0),
+                        ["output_started"] = emittedOutput
+                    });
+                    if (canRetry)
+                    {
+                        retriedRateLimit = true;
+                        await _retrySleep(delaySec, linkedToken).ConfigureAwait(false);
+                        continue;
+                    }
+                    HandleSpeculativeFailure(entry, rateEx.Message, preserveChainOnRateLimit: true);
+                    return;
+                }
+
+                if (!receivedTerminal)
+                    HandleSpeculativeFailure(entry, "Promoted speculative stream ended before completion.");
+                return;
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -2507,7 +2724,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         entry.CompletionTcs.TrySetResult(finalOutcome);
     }
 
-    private void HandleSpeculativeFailure(SpeculativeEntry entry, string message, string? detail = null)
+    private void HandleSpeculativeFailure(
+        SpeculativeEntry entry,
+        string message,
+        string? detail = null,
+        bool preserveChainOnRateLimit = false)
     {
         _ = detail;
         bool wasPromoted = false;
@@ -2528,7 +2749,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             {
                 if (_window.HasPendingTurn)
                     rollbackStats = RollbackPendingTurnLocked(gen);
-                _window.InvalidateChain();
+                if (!preserveChainOnRateLimit)
+                    _window.InvalidateChain();
                 if (ReferenceEquals(_activeTurnCts, entry.Cts))
                     _activeTurnCts = null;
                 if (_activePromotedSpeculativeId == entry.Id)
@@ -2615,6 +2837,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         bool retriedTransport = false;
         bool retriedStaleChain = false;
         bool retriedImageLimit = false;
+        bool retriedRateLimit = false;
+        bool emittedOutput = false;
         bool appendedCurrentTurn = false;
 
         try
@@ -2689,9 +2913,36 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         : await httpClient!.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, token)
                             .ConfigureAwait(false);
 
+                    if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                        _rateLimitGate.Arm(TerraRateLimitGate.ExtractRetryAfterSeconds(response));
+
                     if (!response.IsSuccessStatusCode)
                     {
                         string errorBody = await ReadBoundedStringAsync(response.Content, 4096, token).ConfigureAwait(false);
+
+                        if (response.StatusCode == HttpStatusCode.TooManyRequests ||
+                            TerraRateLimitGate.IsRateLimitMessage(errorBody))
+                        {
+                            double? hinted = TerraRateLimitGate.ExtractRetryAfterSeconds(response, errorBody);
+                            _rateLimitGate.Arm(hinted);
+                            double effectiveRetry = hinted ?? 1.0;
+                            bool canRetry = !emittedOutput && !retriedRateLimit && effectiveRetry >= 0.0 && effectiveRetry <= 10.0;
+                            double delaySec = canRetry ? Math.Max(0.5, effectiveRetry) + (Random.Shared.NextDouble() * 0.30 + 0.05) : 0.0;
+                            _telemetry.RecordEvent("terra.rate_limited", 0, new Dictionary<string, object?>
+                            {
+                                ["source"] = "http",
+                                ["cooldown_seconds"] = Math.Round(_rateLimitGate.RemainingSeconds, 1),
+                                ["retry_delay_ms"] = (int)Math.Round(delaySec * 1000.0),
+                                ["output_started"] = emittedOutput
+                            });
+                            if (canRetry)
+                            {
+                                retriedRateLimit = true;
+                                await _retrySleep(delaySec, token).ConfigureAwait(false);
+                                continue;
+                            }
+                            throw ServiceError(HttpStatusCode.TooManyRequests, _options.Model);
+                        }
 
                         if (useDeltaChain && !retriedStaleChain &&
                             response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound &&
@@ -2729,46 +2980,73 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                             if (_activeStreamGeneration != streamGeneration)
                                 return;
                         }
+                        if (!string.IsNullOrEmpty(delta))
+                            emittedOutput = true;
                         onTextDelta(delta);
                     });
 
-                    await foreach (var item in SseParser.Create(stream).EnumerateAsync(token).ConfigureAwait(false))
+                    try
                     {
-                        token.ThrowIfCancellationRequested();
-                        receivedFirstSseEvent = true;
-
-                        if (item.Data == "[DONE]")
-                            break;
-
-                        if (decoder.Read(item.Data) is { } outcome)
+                        await foreach (var item in SseParser.Create(stream).EnumerateAsync(token).ConfigureAwait(false))
                         {
                             token.ThrowIfCancellationRequested();
-                            ModelTokenUsage? usageToLog = null;
-                            int retainedImages = 0;
-                            TerraConversationWindow.TurnRollbackStats rollbackStats = default;
-                            lock (_turnGate)
-                            {
-                                if (_activeStreamGeneration != streamGeneration)
-                                    throw new OperationCanceledException(token);
-                                CommitTerminalOutcomeLocked(outcome, turnPrefixKey, out usageToLog, out retainedImages, out rollbackStats);
-                            }
+                            receivedFirstSseEvent = true;
 
-                            EmitRollbackTelemetry(rollbackStats);
-                            if (usageToLog is { } usage)
+                            if (item.Data == "[DONE]")
+                                break;
+
+                            if (decoder.Read(item.Data) is { } outcome)
                             {
-                                _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
+                                token.ThrowIfCancellationRequested();
+                                ModelTokenUsage? usageToLog = null;
+                                int retainedImages = 0;
+                                TerraConversationWindow.TurnRollbackStats rollbackStats = default;
+                                lock (_turnGate)
                                 {
-                                    ["model"] = _options.Model,
-                                    ["reasoning_effort"] = reasoningEffort ?? "none",
-                                    ["input_tokens"] = usage.InputTokens,
-                                    ["cached_tokens"] = usage.CachedTokens,
-                                    ["output_tokens"] = usage.OutputTokens,
-                                    ["reasoning_tokens"] = usage.ReasoningTokens,
-                                    ["active_image_count"] = retainedImages
-                                });
+                                    if (_activeStreamGeneration != streamGeneration)
+                                        throw new OperationCanceledException(token);
+                                    CommitTerminalOutcomeLocked(outcome, turnPrefixKey, out usageToLog, out retainedImages, out rollbackStats);
+                                }
+
+                                EmitRollbackTelemetry(rollbackStats);
+                                if (usageToLog is { } usage)
+                                {
+                                    _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
+                                    {
+                                        ["model"] = _options.Model,
+                                        ["reasoning_effort"] = reasoningEffort ?? "none",
+                                        ["input_tokens"] = usage.InputTokens,
+                                        ["cached_tokens"] = usage.CachedTokens,
+                                        ["output_tokens"] = usage.OutputTokens,
+                                        ["reasoning_tokens"] = usage.ReasoningTokens,
+                                        ["active_image_count"] = retainedImages
+                                    });
+                                }
+                                return outcome with { ResponseGeneration = streamGeneration };
                             }
-                            return outcome with { ResponseGeneration = streamGeneration };
                         }
+                    }
+                    catch (TerraStreamRateLimitException rateEx)
+                    {
+                        double? hinted = TerraRateLimitGate.ExtractRetryAfterSeconds(response, rateEx.Message);
+                        _rateLimitGate.Arm(hinted);
+                        double effectiveRetry = hinted ?? 1.0;
+                        bool canRetry = !emittedOutput && !retriedRateLimit && effectiveRetry >= 0.0 && effectiveRetry <= 10.0;
+                        double delaySec = canRetry ? Math.Max(0.5, effectiveRetry) + (Random.Shared.NextDouble() * 0.30 + 0.05) : 0.0;
+                        _telemetry.RecordEvent("terra.rate_limited", 0, new Dictionary<string, object?>
+                        {
+                            ["source"] = "sse",
+                            ["cooldown_seconds"] = Math.Round(_rateLimitGate.RemainingSeconds, 1),
+                            ["retry_delay_ms"] = (int)Math.Round(delaySec * 1000.0),
+                            ["output_started"] = emittedOutput
+                        });
+                        if (canRetry)
+                        {
+                            retriedRateLimit = true;
+                            await _retrySleep(delaySec, token).ConfigureAwait(false);
+                            continue;
+                        }
+                        throw new AssistantException(rateEx.Message);
                     }
 
                     throw new AssistantException("Azure Responses stream ended before a terminal event was received.");
@@ -3070,7 +3348,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 }
 
                 case "response.failed":
+                {
+                    string? failedDetail = ExtractSseErrorMessage(root, response);
+                    if (TerraRateLimitGate.IsRateLimitMessage(failedDetail))
+                        throw new TerraStreamRateLimitException(failedDetail!);
                     return new ModelTurnOutcome(_text.ToString(), _responseId, "failed", CompletedCleanly: false);
+                }
 
                 case "response.incomplete":
                     return new ModelTurnOutcome(_text.ToString(), _responseId, "incomplete", CompletedCleanly: false, Usage: ParseUsage(response));
@@ -3083,11 +3366,46 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     throw new AssistantException("Model refused the request.");
 
                 case "error":
+                {
+                    string? errDetail = ExtractSseErrorMessage(root, response);
+                    if (TerraRateLimitGate.IsRateLimitMessage(errDetail))
+                        throw new TerraStreamRateLimitException(errDetail!);
                     throw new AssistantException("Azure Responses stream returned an error event.");
+                }
 
                 default:
                     return null;
             }
+        }
+
+        private static string? ExtractSseErrorMessage(JsonElement root, JsonElement response)
+        {
+            static string? FromObject(JsonElement obj)
+            {
+                if (obj.ValueKind != JsonValueKind.Object)
+                    return null;
+                string? code = Field(obj, "code");
+                string? msg = Field(obj, "message");
+                if (!string.IsNullOrWhiteSpace(msg))
+                    return string.IsNullOrWhiteSpace(code) ? msg : $"[{code}] {msg}";
+                if (!string.IsNullOrWhiteSpace(code) && TerraRateLimitGate.IsRateLimitMessage(code))
+                    return $"[{code}] Too many requests";
+                return null;
+            }
+
+            if (response.ValueKind == JsonValueKind.Object &&
+                response.TryGetProperty("error", out var respErr) &&
+                FromObject(respErr) is { } rMsg)
+            {
+                return rMsg;
+            }
+            if (root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("error", out var rootErr) &&
+                FromObject(rootErr) is { } eMsg)
+            {
+                return eMsg;
+            }
+            return FromObject(root);
         }
 
         private void EnsurePartSeparator(string partKey, string incoming)

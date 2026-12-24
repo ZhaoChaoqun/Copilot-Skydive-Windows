@@ -755,7 +755,8 @@ public sealed class DesktopAgentHost : IDisposable
                 _memory,
                 _connection,
                 sink,
-                enabled: MemoryConsolidator.ResolveEnabledFromEnvironment());
+                enabled: MemoryConsolidator.ResolveEnabledFromEnvironment(),
+                rateLimitGate: _model.RateLimitGate);
             _desktop ??= new DesktopEnvironmentAdapter(_dispatcher);
             _desktop.CursorSpeed = _cursorSpeed;
             _desktop.TargetMonitorHandle = _targetMonitorHandle;

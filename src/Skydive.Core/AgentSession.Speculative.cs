@@ -61,11 +61,15 @@ public sealed partial class AgentSession
     private int _pendingAnonymousCancelledFinalCount;
 
     private PendingSpeculativeTurn? _pendingSpeculativeTurn;
+    private int _speculativeMismatchStreak;
+    private double? _speculativeMismatchCooldownUntil;
     private CancellationTokenSource? _speculativePromotionCts;
     private ulong _speculativePromotionTaskId;
     private bool _isPromotingSpeculative;
 
     internal bool HasPendingSpeculativeTurnForTesting { get { lock (_speculativeGate) return _pendingSpeculativeTurn is not null; } }
+    internal int SpeculativeMismatchStreakForTesting { get { lock (_speculativeGate) return _speculativeMismatchStreak; } }
+    internal double? SpeculativeMismatchCooldownUntilForTesting { get { lock (_speculativeGate) return _speculativeMismatchCooldownUntil; } }
     internal string? ActiveUtteranceIdForTesting { get { lock (_voiceStateGate) return _activeUtteranceId; } }
     internal IReadOnlySet<string> CancelledUtteranceIdsForTesting { get { lock (_voiceStateGate) return new HashSet<string>(_cancelledUtteranceIds, StringComparer.Ordinal); } }
     internal int PendingCancelledFinalCountForTesting { get { lock (_voiceStateGate) return _cancelledUtteranceIds.Count + _pendingAnonymousCancelledFinalCount; } }
@@ -207,6 +211,7 @@ public sealed partial class AgentSession
     public void OnVoiceSessionStarted()
     {
         DiscardPendingSpeculative(reason: "cancelled");
+        ResetSpeculativeMismatchBackoff();
         CancelSpeculativePromotionInFlight();
         ResetCancelledUtteranceTracking();
         lock (_voiceStateGate)
@@ -241,6 +246,7 @@ public sealed partial class AgentSession
     {
         _ = reason;
         DiscardPendingSpeculative(reason: "cancelled");
+        ResetSpeculativeMismatchBackoff();
         CancelSpeculativePromotionInFlight();
         ResetCancelledUtteranceTracking();
         lock (_voiceStateGate)
@@ -844,29 +850,90 @@ public sealed partial class AgentSession
         TryCancel(toCancel);
     }
 
+    private void ResetSpeculativeMismatchBackoff()
+    {
+        lock (_speculativeGate)
+        {
+            _speculativeMismatchStreak = 0;
+            _speculativeMismatchCooldownUntil = null;
+        }
+    }
+
+    private void RecordSpeculativeMiss(string reason)
+    {
+        double now = _monotonicNowProvider();
+        lock (_speculativeGate)
+        {
+            if (string.Equals(reason, "text_mismatch", StringComparison.Ordinal))
+            {
+                _speculativeMismatchStreak++;
+                if (_speculativeMismatchStreak >= 2)
+                    _speculativeMismatchCooldownUntil = now + TerraRateLimitGate.DefaultCooldownSeconds;
+            }
+            else
+            {
+                _speculativeMismatchStreak = 0;
+            }
+        }
+        _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId, new Dictionary<string, object?>
+        {
+            ["hit"] = false,
+            ["reason"] = reason
+        });
+    }
+
+    private bool ShouldSkipSpeculation()
+    {
+        double now = _monotonicNowProvider();
+        string? localReason = null;
+        lock (_speculativeGate)
+        {
+            if (_speculativeMismatchCooldownUntil is { } until)
+            {
+                if (now >= until)
+                {
+                    _speculativeMismatchStreak = 0;
+                    _speculativeMismatchCooldownUntil = null;
+                }
+                else
+                {
+                    localReason = "text_mismatch_cooldown";
+                }
+            }
+        }
+
+        string? reason = _model.SpeculativeSkipReason ?? localReason;
+        if (reason is null)
+            return false;
+
+        _telemetry.RecordEvent("speculative.skipped", Snapshot.TurnId, new Dictionary<string, object?>
+        {
+            ["reason"] = reason
+        });
+        return true;
+    }
+
     private void DiscardPendingSpeculative(string? reason)
     {
         PendingSpeculativeTurn? pending;
+        SpeculativeLaunchStatus status;
+        Guid? handleId;
         lock (_speculativeGate)
         {
             pending = _pendingSpeculativeTurn;
             _pendingSpeculativeTurn = null;
+            status = pending?.LaunchStatus ?? SpeculativeLaunchStatus.Skipped;
+            handleId = pending?.HandleId;
         }
         if (pending is null)
             return;
 
         TryCancel(pending.LaunchCts);
-        if (pending.LaunchStatus == SpeculativeLaunchStatus.Active && pending.HandleId is { } handleId)
-            _ = _model.DiscardSpeculativeResponseAsync(handleId);
+        if (status == SpeculativeLaunchStatus.Active && handleId is { } id)
+            _ = _model.DiscardSpeculativeResponseAsync(id);
 
-        if (reason is not null && pending.LaunchStatus != SpeculativeLaunchStatus.Skipped)
-        {
-            _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId, new Dictionary<string, object?>
-            {
-                ["hit"] = false,
-                ["reason"] = reason
-            });
-        }
+        if (reason is not null && status != SpeculativeLaunchStatus.Skipped)
+            RecordSpeculativeMiss(reason);
     }
 
     private void MaybeLaunchSpeculativeInference(
@@ -940,6 +1007,9 @@ public sealed partial class AgentSession
         }
         if (HasPendingSpeculativeTurnForTesting)
             DiscardPendingSpeculative(reason: "text_mismatch");
+
+        if (ShouldSkipSpeculation())
+            return;
 
         int frontPid = _desktop.ActiveExternalProcessId;
         nint frontWindow = CurrentFrontmostWindowHandle(frontPid);
@@ -1052,6 +1122,19 @@ public sealed partial class AgentSession
 
                 if (pending.DisplayHandle == 0)
                     pending.DisplayHandle = CurrentActiveDisplayHandle(resolvedFrame);
+            }
+
+            if (ShouldSkipSpeculation())
+            {
+                lock (_speculativeGate)
+                {
+                    if (ReferenceEquals(_pendingSpeculativeTurn, pending))
+                    {
+                        pending.LaunchStatus = SpeculativeLaunchStatus.Skipped;
+                        _pendingSpeculativeTurn = null;
+                    }
+                }
+                return;
             }
 
             var (peekedNotices, peekedNoticeCount) = PeekMemoryUpdateNotices();
@@ -1334,11 +1417,7 @@ public sealed partial class AgentSession
 
             if (resolvedStatus != SpeculativeLaunchStatus.Active || resolvedHandleId is not { } handleId)
             {
-                _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId, new Dictionary<string, object?>
-                {
-                    ["hit"] = false,
-                    ["reason"] = resolvedFailureReason ?? "speculative_failed"
-                });
+                RecordSpeculativeMiss(resolvedFailureReason ?? "speculative_failed");
                 return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
             }
 
@@ -1362,13 +1441,11 @@ public sealed partial class AgentSession
             if (!promotionResult.Promoted || promotionResult.Snapshot is not { } snapshot)
             {
                 resolvedHandleIdForCleanup = null;
-                _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId, new Dictionary<string, object?>
-                {
-                    ["hit"] = false,
-                    ["reason"] = promotionResult.FailureReason ?? "speculative_failed"
-                });
+                RecordSpeculativeMiss(promotionResult.FailureReason ?? "speculative_failed");
                 return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
             }
+
+            ResetSpeculativeMismatchBackoff();
 
             double headStartMs = Math.Round(Math.Max(0.0, (finalArrivedAtMonotonic - resolved.LaunchedAtMonotonic) * 1000.0), 1, MidpointRounding.AwayFromZero);
             _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId + 1, new Dictionary<string, object?>
