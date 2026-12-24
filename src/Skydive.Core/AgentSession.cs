@@ -67,6 +67,8 @@ public sealed class AgentSession : IDisposable
     private readonly ITelemetrySink _telemetry;
     private readonly IScreenArchive _archive;
     private readonly IMemoryStore _memory;
+    private readonly MemoryConsolidator? _memoryConsolidator;
+    private readonly string? _userCustomInstructions;
     private readonly AgentSessionOptions _options;
     private readonly Func<DateTimeOffset> _clock;
     private readonly Stopwatch _sessionClock = Stopwatch.StartNew();
@@ -80,10 +82,12 @@ public sealed class AgentSession : IDisposable
     public AdaptiveWaitController WaitController => _waitController;
     public SessionCaptureCoordinator CaptureCoordinator => _captureCoordinator;
     public DesktopOverlayProjector OverlayProjector => _overlayProjector;
+    public MemoryConsolidator? MemoryConsolidator => _memoryConsolidator;
 
     private readonly object _turnControlGate = new();
     private readonly object _snapshotGate = new();
     private readonly object _externalActionGate = new();
+    private readonly object _memoryGate = new();
     private readonly SemaphoreSlim _turnExecutionLock = new(1, 1);
 
     private TurnRunState? _activeTurn;
@@ -99,6 +103,30 @@ public sealed class AgentSession : IDisposable
     private int _lastSyncedPictureHeight;
     private double? _lastSyncedPointsPerPixel;
 
+    // PR #45: Cross-session memory read/write closed-loop + async consolidator state
+    private string? _frozenMemorySnapshot;
+    private ulong _memoryRevision;
+    private readonly List<string> _pendingMemoryUpdateNotices = [];
+    private readonly List<MemoryTrajectoryRecord> _unconsolidatedTrajectories = [];
+    private string _activeTurnUserPrompt = string.Empty;
+    private readonly List<string> _activeTurnFrontmostApps = [];
+    private readonly List<MemoryExecutedCommand> _activeTurnExecutedMemoryCommands = [];
+    private bool _activeTurnAppliedLongTermMemoryPatch;
+    private bool _activeTurnAppliedAnyVfsPatch;
+    private int _activeTurnPatchSummariesCount;
+    private Task? _memoryConsolidationTask;
+    private ulong _memoryConsolidationTaskId;
+    private int _consolidationRetryCount;
+    private const int MaxConsolidationRetries = 3;
+    private readonly Dictionary<Guid, (CancellationTokenSource Cts, Task Task)> _pendingVfsPatchTasks = [];
+
+    // PR #47: Unexecuted voice fragment coalescing state
+    private readonly UnactedVoiceFragmentBuffer _unactedVoiceBuffer = new();
+    private string? _activeTurnInputSource;
+    private string? _activeTurnRawVoicePrompt;
+    private DateTimeOffset? _activeTurnStartedAtUtc;
+    private string? _activeTurnTaskId;
+
     public AgentSession(
         IAgentModelClient model,
         IWireProtocol wire,
@@ -109,7 +137,9 @@ public sealed class AgentSession : IDisposable
         IMemoryStore memory,
         AgentSessionOptions? options = null,
         Func<byte[], int, int, double, double, byte[]>? crosshairAnnotator = null,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null,
+        MemoryConsolidator? memoryConsolidator = null,
+        string? userCustomInstructions = null)
     {
         _model = model ?? throw new ArgumentNullException(nameof(model));
         _wire = wire ?? throw new ArgumentNullException(nameof(wire));
@@ -118,11 +148,19 @@ public sealed class AgentSession : IDisposable
         _telemetry = telemetry ?? throw new ArgumentNullException(nameof(telemetry));
         _archive = archive ?? throw new ArgumentNullException(nameof(archive));
         _memory = memory ?? throw new ArgumentNullException(nameof(memory));
+        _memoryConsolidator = memoryConsolidator;
+        _userCustomInstructions = string.IsNullOrWhiteSpace(userCustomInstructions) ? null : userCustomInstructions.Trim();
         _options = options ?? new AgentSessionOptions();
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _waitController = new AdaptiveWaitController(_epochCoordinator, _desktop, _telemetry, _options);
         _captureCoordinator = new SessionCaptureCoordinator(_desktop, _overlay, _telemetry, _options, crosshairAnnotator, _clock);
         _overlayProjector = new DesktopOverlayProjector(_overlay);
+
+        if (_memory is VFSMemoryStore vfs)
+        {
+            string snap = vfs.ReadLongTermMemorySnapshotSync();
+            _frozenMemorySnapshot = string.IsNullOrWhiteSpace(snap) ? null : snap.Trim();
+        }
 
         _desktopControlEnabled = _options.AllowDesktopControl;
         _snapshot = new AgentHudSnapshot(
@@ -152,6 +190,326 @@ public sealed class AgentSession : IDisposable
     public event Action<string>? SayUpdated;
 
     public event Action<ProseNarrationEvent>? NarrationUpdated;
+
+    public event Action? MemoryStoreMutated;
+
+    public ulong MemoryRevision { get { lock (_memoryGate) return _memoryRevision; } }
+    public string? FrozenMemorySnapshot { get { lock (_memoryGate) return _frozenMemorySnapshot; } }
+    internal IReadOnlyList<string> PendingMemoryUpdateNotices { get { lock (_memoryGate) return _pendingMemoryUpdateNotices.ToArray(); } }
+    internal IReadOnlyList<MemoryTrajectoryRecord> UnconsolidatedTrajectories { get { lock (_memoryGate) return _unconsolidatedTrajectories.ToArray(); } }
+    internal int UnactedVoiceFragmentCount { get { lock (_turnControlGate) return _unactedVoiceBuffer.Count; } }
+
+    /// <summary>Queues single-line Tier-2 `[Memory updated]` notices for the next turn without mutating Tier-1.</summary>
+    public void QueueMemoryUpdateNotices(IEnumerable<string> notices)
+    {
+        if (notices is null)
+            return;
+        lock (_memoryGate)
+        {
+            foreach (string raw in notices)
+            {
+                string trimmed = (raw ?? string.Empty).Trim();
+                if (trimmed.Length == 0)
+                    continue;
+                if (_pendingMemoryUpdateNotices.Count == 0 ||
+                    !string.Equals(_pendingMemoryUpdateNotices[^1], trimmed, StringComparison.Ordinal))
+                {
+                    _pendingMemoryUpdateNotices.Add(trimmed);
+                }
+            }
+            if (_pendingMemoryUpdateNotices.Count > 12)
+                _pendingMemoryUpdateNotices.RemoveRange(0, _pendingMemoryUpdateNotices.Count - 12);
+        }
+    }
+
+    internal IReadOnlyList<string> ConsumeMemoryUpdateNotices()
+    {
+        lock (_memoryGate)
+        {
+            if (_pendingMemoryUpdateNotices.Count == 0)
+                return [];
+            var result = _pendingMemoryUpdateNotices.ToArray();
+            _pendingMemoryUpdateNotices.Clear();
+            return result;
+        }
+    }
+
+    public void OnMemoryStoreMutated(IEnumerable<string> notices)
+    {
+        QueueMemoryUpdateNotices(notices);
+        lock (_memoryGate)
+            unchecked { _memoryRevision++; }
+        MemoryStoreMutated?.Invoke();
+    }
+
+    /// <summary>
+    /// Cancels in-flight background consolidation AND pending inline VFS patch tasks so Clear-All can NEVER be
+    /// resurrected by a racing background write or inline patch (aligned 1:1 with macOS PR #45).
+    /// </summary>
+    public void OnMemoryCleared()
+    {
+        CancelMemoryConsolidation(clearBufferedTrajectories: true);
+        CancellationTokenSource[] pendingCts;
+        lock (_memoryGate)
+        {
+            pendingCts = _pendingVfsPatchTasks.Values.Select(static v => v.Cts).ToArray();
+            _pendingVfsPatchTasks.Clear();
+            unchecked { _memoryRevision++; }
+        }
+        foreach (var cts in pendingCts)
+            TryCancel(cts);
+        MemoryStoreMutated?.Invoke();
+    }
+
+    internal void CancelMemoryConsolidation(bool clearBufferedTrajectories)
+    {
+        lock (_memoryGate)
+        {
+            unchecked { _memoryConsolidationTaskId++; }
+            _memoryConsolidationTask = null;
+            _consolidationRetryCount = 0;
+            if (clearBufferedTrajectories)
+                _unconsolidatedTrajectories.Clear();
+        }
+    }
+
+    internal void AddTrajectoryForTesting(MemoryTrajectoryRecord record)
+    {
+        lock (_memoryGate)
+        {
+            _unconsolidatedTrajectories.Add(record);
+            if (_unconsolidatedTrajectories.Count > 12)
+                _unconsolidatedTrajectories.RemoveRange(0, _unconsolidatedTrajectories.Count - 12);
+        }
+    }
+
+    public void OnVoiceSessionStopped(bool triggerConsolidation = true)
+    {
+        bool hadActive;
+        lock (_turnControlGate)
+        {
+            hadActive = _activeTurn is not null;
+            _unactedVoiceBuffer.Clear();
+            _activeTurnRawVoicePrompt = null;
+            _activeTurnStartedAtUtc = null;
+        }
+
+        if (hadActive)
+            RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
+
+        if (triggerConsolidation)
+            _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: true);
+    }
+
+    internal Task ApplyVfsPatchBlockForTesting(string patchText) =>
+        ApplyVfsPatchBlock(patchText, captureEpoch: TurnEpoch, syncTurnState: true);
+
+    private Task ApplyVfsPatchBlock(string patchText, long captureEpoch, bool syncTurnState)
+    {
+        lock (_turnControlGate)
+            _unactedVoiceBuffer.Clear();
+
+        if (_memory is not VFSMemoryStore vfsStore)
+            return Task.CompletedTask;
+
+        var patchId = Guid.NewGuid();
+        var patchCts = new CancellationTokenSource();
+
+        Task task = Task.Run(async () =>
+        {
+            try
+            {
+                if (patchCts.IsCancellationRequested)
+                    return;
+
+                var summary = await ApplyPatchProcessor.ApplyAsync(patchText, vfsStore, patchCts.Token).ConfigureAwait(false);
+                if (patchCts.IsCancellationRequested)
+                    return;
+
+                if (summary.EffectiveMemoryNotices.Count > 0)
+                    QueueMemoryUpdateNotices(summary.EffectiveMemoryNotices);
+
+                lock (_memoryGate)
+                    unchecked { _memoryRevision++; }
+
+                MemoryStoreMutated?.Invoke();
+                _telemetry.RecordEvent("vfs_patch_applied", Snapshot.TurnId, new Dictionary<string, object?>
+                {
+                    ["summary"] = summary.Description
+                });
+
+                if (syncTurnState && captureEpoch == TurnEpoch)
+                {
+                    lock (_memoryGate)
+                    {
+                        _activeTurnAppliedAnyVfsPatch = true;
+                        _activeTurnPatchSummariesCount++;
+                        if (summary.MutatedLongTermMemory)
+                            _activeTurnAppliedLongTermMemoryPatch = true;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled cleanly by OnMemoryCleared() — do not resurrect cleared memories.
+            }
+            catch (Exception ex)
+            {
+                _telemetry.RecordEvent("vfs_patch_error", Snapshot.TurnId, new Dictionary<string, object?>
+                {
+                    ["error"] = ex.Message
+                });
+            }
+            finally
+            {
+                lock (_memoryGate)
+                    _pendingVfsPatchTasks.Remove(patchId);
+                patchCts.Dispose();
+            }
+        });
+
+        lock (_memoryGate)
+            _pendingVfsPatchTasks[patchId] = (patchCts, task);
+
+        return task;
+    }
+
+    private void ClearActiveTurnTrajectoryWithoutRecording()
+    {
+        lock (_memoryGate)
+        {
+            _activeTurnUserPrompt = string.Empty;
+            _activeTurnFrontmostApps.Clear();
+            _activeTurnExecutedMemoryCommands.Clear();
+            _activeTurnAppliedLongTermMemoryPatch = false;
+            _activeTurnAppliedAnyVfsPatch = false;
+            _activeTurnPatchSummariesCount = 0;
+        }
+    }
+
+    private void RecordActiveTurnTrajectoryIfNonEmpty(bool interrupted)
+    {
+        lock (_memoryGate)
+        {
+            string prompt = _activeTurnUserPrompt.Trim();
+            if (prompt.Length == 0 && _activeTurnExecutedMemoryCommands.Count == 0)
+                return;
+
+            var record = new MemoryTrajectoryRecord(
+                UserPrompt: prompt,
+                FrontmostApps: _activeTurnFrontmostApps.ToArray(),
+                ExecutedCommands: _activeTurnExecutedMemoryCommands.ToArray(),
+                Interrupted: interrupted,
+                AppliedLongTermMemoryPatch: _activeTurnAppliedLongTermMemoryPatch,
+                Timestamp: _clock());
+            _unconsolidatedTrajectories.Add(record);
+            if (_unconsolidatedTrajectories.Count > 12)
+                _unconsolidatedTrajectories.RemoveRange(0, _unconsolidatedTrajectories.Count - 12);
+
+            _activeTurnUserPrompt = string.Empty;
+            _activeTurnFrontmostApps.Clear();
+            _activeTurnExecutedMemoryCommands.Clear();
+            _activeTurnAppliedLongTermMemoryPatch = false;
+            _activeTurnAppliedAnyVfsPatch = false;
+            _activeTurnPatchSummariesCount = 0;
+        }
+    }
+
+    private static bool IsRetryableConsolidationSkipReason(string? skipReason)
+    {
+        if (string.IsNullOrEmpty(skipReason))
+            return false;
+        return skipReason is "cooldown" or "in_flight" or "error" or "http_429" ||
+               skipReason.StartsWith("http_5", StringComparison.Ordinal);
+    }
+
+    internal Task? ScheduleMemoryConsolidationIfNeeded(bool isSessionEnding)
+    {
+        if (_memoryConsolidator is null || !_memoryConsolidator.IsEnabled)
+            return null;
+
+        MemoryTrajectoryRecord[] batch;
+        MemoryConsolidationReason reason;
+        ulong taskId;
+
+        lock (_memoryGate)
+        {
+            if (_unconsolidatedTrajectories.Count == 0)
+                return null;
+
+            var evaluated = MemoryConsolidationTrigger.Evaluate(_unconsolidatedTrajectories, isSessionEnding);
+            if (evaluated is null)
+                return null;
+
+            if (_memoryConsolidationTask is not null && !_memoryConsolidationTask.IsCompleted)
+                return _memoryConsolidationTask;
+
+            reason = evaluated.Value;
+            batch = _unconsolidatedTrajectories.ToArray();
+            _unconsolidatedTrajectories.Clear();
+            unchecked { _memoryConsolidationTaskId++; }
+            taskId = _memoryConsolidationTaskId;
+        }
+
+        var consolidator = _memoryConsolidator;
+        Task task = Task.Run(async () =>
+        {
+            var result = await consolidator.ConsolidateAsync(batch, reason).ConfigureAwait(false);
+            bool shouldReschedule = false;
+            bool didMutate = false;
+
+            lock (_memoryGate)
+            {
+                if (_memoryConsolidationTaskId != taskId)
+                    return;
+                _memoryConsolidationTask = null;
+
+                if (result.Skipped && IsRetryableConsolidationSkipReason(result.SkipReason))
+                {
+                    bool isCooldownOrInFlight = result.SkipReason is "cooldown" or "in_flight";
+                    if (isCooldownOrInFlight || _consolidationRetryCount < MaxConsolidationRetries)
+                    {
+                        if (!isCooldownOrInFlight)
+                            _consolidationRetryCount++;
+                        _unconsolidatedTrajectories.InsertRange(0, batch);
+                        if (_unconsolidatedTrajectories.Count > 12)
+                            _unconsolidatedTrajectories.RemoveRange(0, _unconsolidatedTrajectories.Count - 12);
+                    }
+                    else
+                    {
+                        _consolidationRetryCount = 0;
+                    }
+                    return;
+                }
+
+                _consolidationRetryCount = 0;
+                if (result.DidMutate)
+                {
+                    didMutate = true;
+                    unchecked { _memoryRevision++; }
+                }
+                if (_unconsolidatedTrajectories.Count > 0 && !(result.Skipped && result.SkipReason == "disabled"))
+                    shouldReschedule = true;
+            }
+
+            if (didMutate)
+            {
+                QueueMemoryUpdateNotices(result.NoticeLines);
+                MemoryStoreMutated?.Invoke();
+            }
+
+            if (shouldReschedule)
+                _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);
+        });
+
+        lock (_memoryGate)
+        {
+            if (_memoryConsolidationTaskId == taskId)
+                _memoryConsolidationTask = task;
+        }
+
+        return task;
+    }
 
     public CapturedFrame? LatestCapturedFrame => _captureCoordinator.LatestCapturedFrame;
 
@@ -321,24 +679,124 @@ public sealed class AgentSession : IDisposable
         userInput ??= string.Empty;
 
         var turnStopwatch = Stopwatch.StartNew();
+        DateTimeOffset nowUtc = _clock();
+        string trimmedInput = userInput.Trim();
         TurnRunState? previousTurn;
         TurnRunState currentTurn;
         bool invalidatedPrewarmedFrame = false;
+        string effectivePrompt;
 
         lock (_turnControlGate)
         {
             previousTurn = _activeTurn;
+            bool previousWasUnactedVoiceTurn = false;
+            string? previousRawVoicePrompt = _activeTurnRawVoicePrompt;
+            DateTimeOffset? previousStartedAtUtc = _activeTurnStartedAtUtc;
+
             if (previousTurn is not null)
             {
+                bool hasExternalAction;
+                lock (_externalActionGate)
+                    hasExternalAction = _activeTurnExecutedExternalAction;
+
+                bool hasVfsMutation;
+                lock (_memoryGate)
+                {
+                    hasVfsMutation = _activeTurnPatchSummariesCount > 0 ||
+                                     _activeTurnAppliedLongTermMemoryPatch ||
+                                     _activeTurnAppliedAnyVfsPatch ||
+                                     _pendingVfsPatchTasks.Count > 0;
+                }
+
+                previousWasUnactedVoiceTurn =
+                    string.Equals(_activeTurnInputSource, "voice", StringComparison.Ordinal) &&
+                    !hasExternalAction &&
+                    !hasVfsMutation;
+
                 previousTurn.InterruptReason ??= "new_turn";
                 invalidatedPrewarmedFrame = HandleInterruptedExternalActionsIfNeeded();
+
+                if (previousWasUnactedVoiceTurn)
+                {
+                    ClearActiveTurnTrajectoryWithoutRecording();
+                    if (!string.IsNullOrEmpty(_activeTurnTaskId))
+                    {
+                        try { _tasks.Dismiss(_activeTurnTaskId); } catch { }
+                        _activeTurnTaskId = null;
+                    }
+                }
+                else
+                {
+                    RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
+                }
             }
+
+            if (fromVoice)
+            {
+                if (ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmedInput))
+                {
+                    int discardedBuffered = _unactedVoiceBuffer.ClearAndCount();
+                    int totalDiscarded = discardedBuffered + (previousWasUnactedVoiceTurn ? 1 : 0);
+                    if (totalDiscarded > 0)
+                    {
+                        _telemetry.RecordEvent("voice.unacted_discarded", Snapshot.TurnId, new Dictionary<string, object?>
+                        {
+                            ["reason"] = "explicit_cancel",
+                            ["discarded_count"] = totalDiscarded
+                        });
+                    }
+                    effectivePrompt = trimmedInput;
+                }
+                else
+                {
+                    if (previousWasUnactedVoiceTurn && !string.IsNullOrWhiteSpace(previousRawVoicePrompt))
+                    {
+                        _unactedVoiceBuffer.Record(previousRawVoicePrompt, previousStartedAtUtc ?? nowUtc, nowUtc);
+                    }
+                    else
+                    {
+                        _unactedVoiceBuffer.Clear();
+                    }
+
+                    var composed = _unactedVoiceBuffer.ComposePrompt(trimmedInput, nowUtc);
+                    effectivePrompt = composed.Prompt;
+                    if (composed.CoalescedCount > 0)
+                    {
+                        _telemetry.RecordEvent("voice.unacted_coalesced", Snapshot.TurnId, new Dictionary<string, object?>
+                        {
+                            ["fragment_count"] = composed.CoalescedCount
+                        });
+                    }
+                }
+                _activeTurnRawVoicePrompt = trimmedInput;
+            }
+            else
+            {
+                _unactedVoiceBuffer.Clear();
+                _activeTurnRawVoicePrompt = null;
+                effectivePrompt = trimmedInput;
+            }
+
+            _activeTurnInputSource = fromVoice ? "voice" : "text";
+            _activeTurnStartedAtUtc = nowUtc;
 
             long nextEpoch = _epochCoordinator.Advance();
             int nextTurnId = Interlocked.Increment(ref _turnCounter);
             var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
             currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts);
             _activeTurn = currentTurn;
+        }
+
+        lock (_memoryGate)
+        {
+            _activeTurnUserPrompt = effectivePrompt;
+            _activeTurnFrontmostApps.Clear();
+            if (!string.IsNullOrWhiteSpace(_desktop.ActiveAppName))
+                _activeTurnFrontmostApps.Add(_desktop.ActiveAppName);
+            _activeTurnExecutedMemoryCommands.Clear();
+            _activeTurnAppliedLongTermMemoryPatch = false;
+            _activeTurnAppliedAnyVfsPatch = false;
+            _activeTurnPatchSummariesCount = 0;
         }
 
         if (previousTurn is not null)
@@ -372,7 +830,9 @@ public sealed class AgentSession : IDisposable
                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
             // Auto-register user goal into the task queue; any interrupted prior active task becomes Queued.
-            string turnTaskId = _tasks.EnqueueAndActivate(userInput);
+            string turnTaskId = _tasks.EnqueueAndActivate(effectivePrompt);
+            lock (_turnControlGate)
+                _activeTurnTaskId = turnTaskId;
 
             // PR #25: auto-clear stale desktop-scoped `ink text1` pills across all displays on every new turn
             // while preserving non-text strokes and canvas-scoped `ink text1` pills.
@@ -380,7 +840,7 @@ public sealed class AgentSession : IDisposable
 
             var startFields = new Dictionary<string, object?>
             {
-                ["user_input"] = userInput,
+                ["user_input"] = effectivePrompt,
                 ["task_id"] = turnTaskId,
                 ["from_voice"] = fromVoice,
                 ["epoch"] = currentTurn.Epoch,
@@ -492,7 +952,7 @@ public sealed class AgentSession : IDisposable
             string? anchorApp = null;
             string? anchorWindowTitle = null;
 
-            string nextUserText = userInput;
+            string nextUserText = effectivePrompt;
             bool isContinuation = false;
             int maxSteps = _options.MaxStepsPerTurn <= 0 ? int.MaxValue : _options.MaxStepsPerTurn;
             int maxBatchCommands = _options.MaxCommandsPerBatch <= 0 ? int.MaxValue : _options.MaxCommandsPerBatch;
@@ -500,6 +960,10 @@ public sealed class AgentSession : IDisposable
             double? lastModelRttSeconds = null;
             bool turnHasFormalVisualAnswer = false;
             string? pendingInterruptedSummary = ConsumeInterruptedActionSummary();
+            // PR #47: Preserve search launcher verification state & pre-hotkey snapshot across continuation turns.
+            bool awaitingLauncherVerification = false;
+            bool launcherVerificationUsesSnapshot = false;
+            SearchLauncherWindowSnapshot? preHotkeyLauncherSnapshot = null;
 
             for (int step = 0; step < maxSteps; step++)
             {
@@ -516,11 +980,14 @@ public sealed class AgentSession : IDisposable
                 });
 
                 IReadOnlyList<string> enabledTools = BuildEnabledTools(summaryOnly: false);
+                string? frozenMemory = FrozenMemorySnapshot;
                 string instructions = _wire.BuildSystemPrompt(
                     enabledTools,
                     activeFrame?.ImageWidth ?? 0,
                     activeFrame?.ImageHeight ?? 0,
-                    _overlayProjector.DescribeVisibleOverlays());
+                    _overlayProjector.DescribeVisibleOverlays(),
+                    memorySnapshot: frozenMemory,
+                    userCustomInstructions: _userCustomInstructions);
 
                 string? focusedUiSummary = null;
                 if (ScreenAccessEnabled)
@@ -533,6 +1000,7 @@ public sealed class AgentSession : IDisposable
                 PixelRect? composerPictureRect = ComputeComposerPictureRect(_desktop.GetComposerExclusionRect(), activeFrame);
                 string? stepInterruptedSummary = step == 0 ? pendingInterruptedSummary : null;
                 pendingInterruptedSummary = null;
+                IReadOnlyList<string> memoryUpdateNotices = ConsumeMemoryUpdateNotices();
                 string turnHeader = _wire.BuildTurnHeader(
                     _clock(),
                     _sessionClock.Elapsed.TotalSeconds,
@@ -545,7 +1013,8 @@ public sealed class AgentSession : IDisposable
                     inputSource: fromVoice ? "voice" : "text",
                     composerPictureRect: composerPictureRect,
                     multiDisplaySummary: _desktop.DescribeMultiDisplayTopology(),
-                    interruptedActionsSummary: stepInterruptedSummary);
+                    interruptedActionsSummary: stepInterruptedSummary,
+                    memoryUpdateNotices: memoryUpdateNotices);
                 string framedUserText = string.IsNullOrWhiteSpace(turnHeader)
                     ? nextUserText
                     : $"{turnHeader}\n\n{nextUserText}";
@@ -649,7 +1118,7 @@ public sealed class AgentSession : IDisposable
                                 EmitSay(currentSay);
                             }
                         }
-                        else if (cmd.Action is not DoneAction && CommandForcesContinuation(cmd))
+                        else if (cmd.Action is not (DoneAction or ApplyPatchAction) && CommandForcesContinuation(cmd))
                         {
                             if (!suppressLiveSay)
                             {
@@ -676,6 +1145,13 @@ public sealed class AgentSession : IDisposable
                             stepTtfbMs = modelSw.ElapsedMilliseconds;
                             if (firstTtfbMs < 0)
                                 firstTtfbMs = stepTtfbMs;
+                            _telemetry.RecordEvent("protocol.timing", currentTurn.TurnId, new Dictionary<string, object?>
+                            {
+                                ["stage"] = "first_token",
+                                ["command_protocol"] = SkydiveWireProtocol.CanonicalProtocolLabel,
+                                ["latency_ms"] = stepTtfbMs,
+                                ["schema_prompt_chars"] = instructions.Length
+                            });
                         }
 
                         if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
@@ -789,7 +1265,7 @@ public sealed class AgentSession : IDisposable
                 bool batchHasObservingCommand = parsedCommands.Any(c => _wire.RequiresPostActionObservation(c.ToolName));
                 bool prematureCompletionSuppressed = false;
                 bool abortedOnBatchCap = false;
-                bool awaitingLauncherVerification = false;
+                bool loggedFirstCommandDispatch = false;
                 var rapidBurstState = new AdaptiveWaitController.RapidPressBurstBatchState();
                 int batchCommandsRun = 0;
                 (double X, double Y)? lastClickImagePoint = null;
@@ -805,6 +1281,19 @@ public sealed class AgentSession : IDisposable
                     {
                         executedCommands.Add(cmd);
                         continue;
+                    }
+
+                    if (!loggedFirstCommandDispatch)
+                    {
+                        loggedFirstCommandDispatch = true;
+                        _telemetry.RecordEvent("protocol.timing", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["stage"] = "first_command_dispatch",
+                            ["command_protocol"] = SkydiveWireProtocol.CanonicalProtocolLabel,
+                            ["latency_ms"] = modelSw.ElapsedMilliseconds,
+                            ["schema_prompt_chars"] = instructions.Length,
+                            ["tool"] = cmd.ToolName
+                        });
                     }
 
                     if (batchCommandsRun >= maxBatchCommands)
@@ -836,22 +1325,30 @@ public sealed class AgentSession : IDisposable
 
                     if (cmd.Action is DoneAction)
                     {
-                        if (awaitingLauncherVerification)
-                            awaitingLauncherVerification = false;
+                        awaitingLauncherVerification = false;
+                        launcherVerificationUsesSnapshot = false;
+                        preHotkeyLauncherSnapshot = null;
                         executedCommands.Add(cmd);
                         continue;
                     }
 
-                    // PR #32 Issue #29: Deterministic Windows Search (`hotkey search` / `win+s`) focus verification
-                    // before firing trailing keyboard/text commands in the same batch.
+                    // PR #32 Issue #29 + PR #47 Guard 2: Deterministic Windows Search (`hotkey search` / `win+s`) focus verification
+                    // before firing trailing keyboard/text commands (including across continuation turns!).
                     if (awaitingLauncherVerification && SessionCaptureCoordinator.IsLauncherGuardedFollowUp(cmd.Action))
                     {
                         bool? launcherVisible = await _captureCoordinator
-                            .VerifySearchLauncherVisibleAsync(_waitController, currentTurn.Epoch, turnCt)
+                            .VerifySearchLauncherVisibleAsync(
+                                _waitController,
+                                currentTurn.Epoch,
+                                turnCt,
+                                usePreHotkeySnapshot: launcherVerificationUsesSnapshot,
+                                preHotkeySnapshot: preHotkeyLauncherSnapshot)
                             .ConfigureAwait(false);
                         if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                         awaitingLauncherVerification = false;
+                        launcherVerificationUsesSnapshot = false;
+                        preHotkeyLauncherSnapshot = null;
                         if (launcherVisible == false)
                         {
                             int skippedCount = parsedCommands.Count - i;
@@ -875,6 +1372,8 @@ public sealed class AgentSession : IDisposable
                               (cmd.Action is HotkeyAction otherHotkey && !SessionCaptureCoordinator.IsSearchLauncherHotkey(otherHotkey))))
                     {
                         awaitingLauncherVerification = false;
+                        launcherVerificationUsesSnapshot = false;
+                        preHotkeyLauncherSnapshot = null;
                     }
 
                     // PR #36: Guarded speculative micro-batch watchdog pre-step check for rapid unmodified `press` bursts (>= 3 steps).
@@ -965,6 +1464,17 @@ public sealed class AgentSession : IDisposable
                         result = streamedOverlayResults.TryGetValue(cmd.LineIndex, out var preStarted)
                             ? await preStarted.ConfigureAwait(false)
                             : await _overlayProjector.ExecuteOverlaySafeAsync(cmd, activeFrame, turnCt).ConfigureAwait(false);
+                    }
+                    else if (cmd.Action is ApplyPatchAction applyPatch)
+                    {
+                        totalToolCalls++;
+                        Task patchTask = ApplyVfsPatchBlock(applyPatch.PatchText, currentTurn.Epoch, syncTurnState: true);
+                        await patchTask.ConfigureAwait(false);
+                        result = ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                        {
+                            ok = true,
+                            tool = "apply_patch"
+                        }));
                     }
                     else if (cmd.Action is ReadMemoryAction readMem)
                     {
@@ -1090,22 +1600,149 @@ public sealed class AgentSession : IDisposable
                             }
                         }
                     }
-                    else if (cmd.Action is WaitAction wait)
+                    else if (cmd.Action is SleepAction sleep)
                     {
                         totalToolCalls++;
-                        int waitMs = Math.Clamp(wait.Milliseconds, 0, 30_000);
-                        if (activeFrame is not null && ScreenAccessEnabled)
+                        int sleepMs = Math.Clamp(sleep.Milliseconds, 0, 60_000);
+                        SleepExecutionOutcome sleepOutcome;
+
+                        if (sleep.Hard)
                         {
                             UpdateSnapshot(s => s with
                             {
                                 State = AgentSessionState.Observing,
-                                StatusText = $"Waiting {waitMs}ms..."
+                                StatusText = $"Sleeping {sleepMs}ms (hard)..."
+                            });
+
+                            sleepOutcome = await _waitController
+                                .PerformAdaptiveSleepAsync(sleepMs, hard: true, currentTurn.Epoch, turnCt)
+                                .ConfigureAwait(false);
+                            _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
+
+                            if (sleepOutcome.ExitReason == SleepExitReason.Cancelled || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+
+                            if (activeFrame is not null && ScreenAccessEnabled)
+                            {
+                                var capSw = Stopwatch.StartNew();
+                                CapturedFrame postFrame = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
+                                capSw.Stop();
+                                totalCaptureMs += capSw.ElapsedMilliseconds;
+
+                                activeFrame = _captureCoordinator.FinalizeCapturedFrame(postFrame);
+                                SyncTransportPictureGeometryIfNeeded(activeFrame);
+                                needsPostActionSettle = false;
+
+                                int seq = _archive.RecordFrame(
+                                    activeFrame.Jpeg,
+                                    activeFrame.ImageWidth,
+                                    activeFrame.ImageHeight,
+                                    activeFrame.ActiveApp,
+                                    activeFrame.ActiveWindowTitle,
+                                    "sleep",
+                                    "hard");
+                                _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "sleep", activeFrame.Jpeg);
+
+                                explicitAttachments.Add(new FrameAttachment(
+                                    activeFrame.Jpeg,
+                                    activeFrame.ImageWidth,
+                                    activeFrame.ImageHeight,
+                                    BuildFrameCaption(activeFrame, seq, changed: true, settled: true, clickPoint: null)));
+                            }
+
+                            result = ToolExecutionResult.Success(
+                                JsonSerializer.Serialize(new
+                                {
+                                    ok = true,
+                                    slept_ms = (int)Math.Round(sleepOutcome.ActualMs),
+                                    requested_ms = sleepMs,
+                                    hard = true,
+                                    early_exited = false
+                                }),
+                                explicitFrame: activeFrame);
+                        }
+                        else if (_desktop.GetLatestStreamThumbnail() is not null || activeFrame is null || !ScreenAccessEnabled)
+                        {
+                            if (activeFrame is not null && ScreenAccessEnabled)
+                            {
+                                UpdateSnapshot(s => s with
+                                {
+                                    State = AgentSessionState.Observing,
+                                    StatusText = $"Sleeping {sleepMs}ms..."
+                                });
+                            }
+
+                            sleepOutcome = await _waitController
+                                .PerformAdaptiveSleepAsync(sleepMs, hard: false, currentTurn.Epoch, turnCt)
+                                .ConfigureAwait(false);
+                            _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
+
+                            if (sleepOutcome.ExitReason == SleepExitReason.Cancelled || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+
+                            if (activeFrame is not null && ScreenAccessEnabled)
+                            {
+                                var capSw = Stopwatch.StartNew();
+                                CapturedFrame postFrame = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
+                                capSw.Stop();
+                                totalCaptureMs += capSw.ElapsedMilliseconds;
+
+                                activeFrame = _captureCoordinator.FinalizeCapturedFrame(postFrame);
+                                SyncTransportPictureGeometryIfNeeded(activeFrame);
+                                needsPostActionSettle = false;
+
+                                int seq = _archive.RecordFrame(
+                                    activeFrame.Jpeg,
+                                    activeFrame.ImageWidth,
+                                    activeFrame.ImageHeight,
+                                    activeFrame.ActiveApp,
+                                    activeFrame.ActiveWindowTitle,
+                                    "sleep",
+                                    sleepOutcome.EarlyExited ? "early_exit" : "completed");
+                                _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "sleep", activeFrame.Jpeg);
+
+                                explicitAttachments.Add(new FrameAttachment(
+                                    activeFrame.Jpeg,
+                                    activeFrame.ImageWidth,
+                                    activeFrame.ImageHeight,
+                                    BuildFrameCaption(activeFrame, seq, changed: sleepOutcome.EarlyExited, settled: true, clickPoint: null)));
+                            }
+
+                            result = ToolExecutionResult.Success(
+                                JsonSerializer.Serialize(new
+                                {
+                                    ok = true,
+                                    slept_ms = (int)Math.Round(sleepOutcome.ActualMs),
+                                    requested_ms = sleepMs,
+                                    hard = false,
+                                    early_exited = sleepOutcome.EarlyExited
+                                }),
+                                visualChange: sleepOutcome.EarlyExited,
+                                explicitFrame: activeFrame);
+                        }
+                        else
+                        {
+                            UpdateSnapshot(s => s with
+                            {
+                                State = AgentSessionState.Observing,
+                                StatusText = $"Sleeping {sleepMs}ms..."
                             });
 
                             var waitSw = Stopwatch.StartNew();
-                            var (settledFrame, changed, settled) = await _desktop.WaitForEarlyExitAsync(activeFrame, waitMs, turnCt).ConfigureAwait(false);
+                            var (settledFrame, changed, settled) = await _desktop.WaitForEarlyExitAsync(activeFrame, sleepMs, turnCt).ConfigureAwait(false);
                             waitSw.Stop();
                             totalCaptureMs += waitSw.ElapsedMilliseconds;
+
+                            bool effectiveHard = sleepMs < EarlyExitWaitDetector.ActivationThresholdMs;
+                            bool earlyExited = !effectiveHard && settled && waitSw.Elapsed.TotalMilliseconds < sleepMs - 20.0;
+                            sleepOutcome = new SleepExecutionOutcome(
+                                RequestedMs: sleepMs,
+                                ActualMs: waitSw.Elapsed.TotalMilliseconds,
+                                RequestedHard: false,
+                                EffectiveHard: effectiveHard,
+                                EarlyExited: earlyExited,
+                                ExitReason: earlyExited ? SleepExitReason.EarlyExit : SleepExitReason.Completed);
+                            _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
 
                             activeFrame = _captureCoordinator.FinalizeCapturedFrame(settledFrame);
                             SyncTransportPictureGeometryIfNeeded(activeFrame);
@@ -1120,9 +1757,9 @@ public sealed class AgentSession : IDisposable
                                 activeFrame.ImageHeight,
                                 activeFrame.ActiveApp,
                                 activeFrame.ActiveWindowTitle,
-                                "wait",
+                                "sleep",
                                 changed ? "changed" : "unchanged");
-                            _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "wait", activeFrame.Jpeg);
+                            _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "sleep", activeFrame.Jpeg);
 
                             explicitAttachments.Add(new FrameAttachment(
                                 activeFrame.Jpeg,
@@ -1134,25 +1771,15 @@ public sealed class AgentSession : IDisposable
                                 JsonSerializer.Serialize(new
                                 {
                                     ok = true,
-                                    waited_ms = waitMs,
+                                    slept_ms = (int)Math.Round(waitSw.Elapsed.TotalMilliseconds),
+                                    requested_ms = sleepMs,
+                                    hard = false,
                                     visual_change = changed,
-                                    settled
+                                    settled,
+                                    early_exited = earlyExited
                                 }),
                                 visualChange: changed,
                                 explicitFrame: activeFrame);
-                        }
-                        else
-                        {
-                            if (waitMs > 0)
-                                await SleepCheckingEpochAsync(waitMs, currentTurn.Epoch, turnCt).ConfigureAwait(false);
-
-                            result = ToolExecutionResult.Success(JsonSerializer.Serialize(new
-                            {
-                                ok = true,
-                                waited_ms = waitMs,
-                                visual_change = false,
-                                settled = true
-                            }));
                         }
                     }
                     else if (isDesktopAction)
@@ -1223,6 +1850,15 @@ public sealed class AgentSession : IDisposable
                                 _overlayProjector.TryDismissDesktopInkTextAtSafe(clickAnchorImg.X, clickAnchorImg.Y, activeFrame);
                             }
 
+                            // PR #32 Issue #29 + PR #47 Guard 2: capture pre-hotkey launcher window snapshot BEFORE firing hotkey!
+                            bool isLauncherHotkey = cmd.Action is HotkeyAction hk && SessionCaptureCoordinator.IsSearchLauncherHotkey(hk);
+                            bool capturedSnapshotActive = false;
+                            SearchLauncherWindowSnapshot? capturedPreHotkeySnapshot = null;
+                            if (isLauncherHotkey)
+                            {
+                                (capturedSnapshotActive, capturedPreHotkeySnapshot) = _desktop.CaptureSearchLauncherSnapshot();
+                            }
+
                             // PR #32 Issue #29: track executed external OS actions & immediately invalidate prewarmed frames.
                             bool isExternalOsAction = SessionCaptureCoordinator.IsExternalOsAction(cmd.Action);
                             int? recordedExternalIdx = null;
@@ -1267,6 +1903,8 @@ public sealed class AgentSession : IDisposable
                                 if (result.Ok)
                                 {
                                     _captureCoordinator.RecordExternalOsActionExecuted();
+                                    lock (_turnControlGate)
+                                        _unactedVoiceBuffer.Clear();
                                 }
                                 else if (recordedExternalIdx is { } errIdx)
                                 {
@@ -1285,8 +1923,12 @@ public sealed class AgentSession : IDisposable
 
                             if (result.Ok)
                             {
-                                if (cmd.Action is HotkeyAction executedHotkey && SessionCaptureCoordinator.IsSearchLauncherHotkey(executedHotkey))
+                                if (isLauncherHotkey)
+                                {
                                     awaitingLauncherVerification = true;
+                                    launcherVerificationUsesSnapshot = capturedSnapshotActive;
+                                    preHotkeyLauncherSnapshot = capturedPreHotkeySnapshot;
+                                }
 
                                 if (cmd.Action is MoveAction)
                                 {
@@ -1363,6 +2005,21 @@ public sealed class AgentSession : IDisposable
 
                     executedCommands.Add(cmd);
                     lineResults.Add(new WireLineResult(cmd.RawLine, cmd.ToolName, result.Ok, result.SummaryJson));
+
+                    lock (_memoryGate)
+                    {
+                        string appAfter = _desktop.ActiveAppName;
+                        if (!string.IsNullOrWhiteSpace(appAfter) &&
+                            (_activeTurnFrontmostApps.Count == 0 || !string.Equals(_activeTurnFrontmostApps[^1], appAfter, StringComparison.Ordinal)))
+                        {
+                            _activeTurnFrontmostApps.Add(appAfter);
+                        }
+                        _activeTurnExecutedMemoryCommands.Add(new MemoryExecutedCommand(
+                            Tool: cmd.ToolName,
+                            RawLine: cmd.RawLine,
+                            Ok: result.Ok,
+                            Error: result.Ok ? null : result.SummaryJson));
+                    }
 
                     _telemetry.RecordEvent("tool.exec", currentTurn.TurnId, new Dictionary<string, object?>
                     {
@@ -1765,7 +2422,15 @@ public sealed class AgentSession : IDisposable
         }
         catch (Exception ex)
         {
+            RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
             ClearActiveTurnExternalActionState();
+            lock (_turnControlGate)
+            {
+                _unactedVoiceBuffer.Clear();
+                _activeTurnRawVoicePrompt = null;
+                _activeTurnStartedAtUtc = null;
+                _epochCoordinator.Advance();
+            }
             _telemetry.RecordEvent("turn.error", currentTurn.TurnId, new Dictionary<string, object?>
             {
                 ["error"] = ex.Message,
@@ -1773,7 +2438,7 @@ public sealed class AgentSession : IDisposable
                 ["turn_done_ms"] = turnStopwatch.ElapsedMilliseconds
             });
 
-            if (currentTurn.Epoch == TurnEpoch)
+            if (currentTurn.Epoch == TurnEpoch || !_disposed)
             {
                 UpdateSnapshot(s => s with
                 {
@@ -1821,14 +2486,18 @@ public sealed class AgentSession : IDisposable
         TurnRunState? active;
         lock (_turnControlGate)
         {
+            _unactedVoiceBuffer.Clear();
+            _activeTurnRawVoicePrompt = null;
+            _activeTurnStartedAtUtc = null;
             _ = HandleInterruptedExternalActionsIfNeeded();
-            _epochCoordinator.Advance();
             active = _activeTurn;
             if (active is not null)
             {
+                RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
                 active.InterruptReason ??= reason;
                 _activeTurn = null;
             }
+            _epochCoordinator.Advance();
         }
 
         if (active is not null)
@@ -1853,11 +2522,61 @@ public sealed class AgentSession : IDisposable
         });
     }
 
+    /// <summary>
+    /// Aborts any active turn immediately upon unrecoverable transport/response failure (PR #47):
+    /// records interrupted trajectory, bumps turnEpoch, cancels active turn CTS + model request,
+    /// clears un-acted voice buffer, releases held inputs, and updates snapshot to Error.
+    /// </summary>
+    public async Task FailActiveTurnAsync(string message)
+    {
+        TurnRunState? active;
+        lock (_turnControlGate)
+        {
+            _unactedVoiceBuffer.Clear();
+            _activeTurnRawVoicePrompt = null;
+            _activeTurnStartedAtUtc = null;
+            ClearActiveTurnExternalActionState();
+            active = _activeTurn;
+            if (active is not null)
+            {
+                RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
+                active.InterruptReason ??= $"failed:{message}";
+                _activeTurn = null;
+            }
+            _epochCoordinator.Advance();
+        }
+
+        if (active is not null)
+            TryCancel(active.Cts);
+        _model.CancelInFlightTurn();
+
+        if (_desktop.HeldInputs.Count > 0)
+            await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+
+        await SafeHideAgentCursorAsync().ConfigureAwait(false);
+
+        _telemetry.RecordEvent("turn.error", active?.TurnId ?? Snapshot.TurnId, new Dictionary<string, object?>
+        {
+            ["error"] = message
+        });
+
+        UpdateSnapshot(s => s with
+        {
+            State = AgentSessionState.Error,
+            StatusText = $"Error: {message}",
+            HeldInputs = _desktop.HeldInputs.ToArray()
+        });
+    }
+
     public void ResetSession(bool rotateCacheKey = false)
     {
         TurnRunState? active;
         lock (_turnControlGate)
         {
+            _unactedVoiceBuffer.Clear();
+            _activeTurnRawVoicePrompt = null;
+            _activeTurnStartedAtUtc = null;
+            _activeTurnInputSource = null;
             _epochCoordinator.Advance();
             active = _activeTurn;
             if (active is not null)
@@ -1876,6 +2595,18 @@ public sealed class AgentSession : IDisposable
             _activeTurnExternalActionDescriptions.Clear();
             _lastInterruptedActionSummary = null;
         }
+        lock (_memoryGate)
+        {
+            _pendingMemoryUpdateNotices.Clear();
+            if (_memory is VFSMemoryStore vfs)
+            {
+                string refreshed = vfs.ReadLongTermMemorySnapshotSync();
+                _frozenMemorySnapshot = string.IsNullOrWhiteSpace(refreshed) ? null : refreshed.Trim();
+            }
+        }
+        ClearActiveTurnTrajectoryWithoutRecording();
+        CancelMemoryConsolidation(clearBufferedTrajectories: true);
+
         _lastSyncedPictureWidth = 0;
         _lastSyncedPictureHeight = 0;
         _lastSyncedPointsPerPixel = null;
@@ -1910,9 +2641,14 @@ public sealed class AgentSession : IDisposable
             return;
 
         _disposed = true;
+        // PR #45: shutdown / dispose must NOT spawn background consolidation.
+        CancelMemoryConsolidation(clearBufferedTrajectories: false);
         TurnRunState? active;
         lock (_turnControlGate)
         {
+            _unactedVoiceBuffer.Clear();
+            _activeTurnRawVoicePrompt = null;
+            _activeTurnStartedAtUtc = null;
             _epochCoordinator.Advance();
             active = _activeTurn;
             if (active is not null)
@@ -1962,6 +2698,15 @@ public sealed class AgentSession : IDisposable
         long turnDoneMs)
     {
         ClearActiveTurnExternalActionState();
+        lock (_turnControlGate)
+        {
+            _unactedVoiceBuffer.Clear();
+            _activeTurnRawVoicePrompt = null;
+            _activeTurnStartedAtUtc = null;
+        }
+        RecordActiveTurnTrajectoryIfNonEmpty(interrupted: false);
+        _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);
+
         _telemetry.RecordEvent("turn.done", turn.TurnId, new Dictionary<string, object?>
         {
             ["completed"] = completed,
@@ -2099,7 +2844,45 @@ public sealed class AgentSession : IDisposable
     {
         try
         {
+            lock (_turnControlGate)
+                _unactedVoiceBuffer.Clear();
+
+            string? beforeLongTerm = null;
+            bool isLongTerm = string.Equals(action.FileName, "memory.md", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(action.FileName, "preferences.md", StringComparison.OrdinalIgnoreCase);
+            if (isLongTerm && _memory is VFSMemoryStore vfsBefore)
+            {
+                beforeLongTerm = vfsBefore.Read(
+                    string.Equals(action.FileName, "memory.md", StringComparison.OrdinalIgnoreCase)
+                        ? VfsVirtualFile.Memory
+                        : VfsVirtualFile.Preferences);
+            }
+
             string summary = _memory.PatchMemory(action.FileName, action.Content, action.Mode);
+
+            lock (_memoryGate)
+            {
+                _activeTurnAppliedAnyVfsPatch = true;
+                _activeTurnPatchSummariesCount++;
+                if (isLongTerm)
+                {
+                    _activeTurnAppliedLongTermMemoryPatch = true;
+                    unchecked { _memoryRevision++; }
+                }
+            }
+
+            if (isLongTerm && _memory is VFSMemoryStore vfsAfter)
+            {
+                string afterLongTerm = vfsAfter.Read(
+                    string.Equals(action.FileName, "memory.md", StringComparison.OrdinalIgnoreCase)
+                        ? VfsVirtualFile.Memory
+                        : VfsVirtualFile.Preferences);
+                var notices = ApplyPatchProcessor.DiffMemoryNotices(action.FileName.ToLowerInvariant(), beforeLongTerm ?? string.Empty, afterLongTerm);
+                if (notices.Count > 0)
+                    QueueMemoryUpdateNotices(notices);
+                MemoryStoreMutated?.Invoke();
+            }
+
             return ToolExecutionResult.Success(JsonSerializer.Serialize(new
             {
                 ok = true,
@@ -2376,7 +3159,7 @@ public sealed class AgentSession : IDisposable
             if (!DesktopControlToolNames.Contains(firstToken) &&
                 !ScreenCaptureToolNames.Contains(firstToken) &&
                 !firstToken.Equals("done", StringComparison.OrdinalIgnoreCase) &&
-                !firstToken.Equals("wait", StringComparison.OrdinalIgnoreCase) &&
+                !firstToken.Equals("sleep", StringComparison.OrdinalIgnoreCase) &&
                 !firstToken.Equals("recall_screen", StringComparison.OrdinalIgnoreCase) &&
                 !firstToken.Equals("read_memory", StringComparison.OrdinalIgnoreCase) &&
                 !firstToken.Equals("patch_memory", StringComparison.OrdinalIgnoreCase))

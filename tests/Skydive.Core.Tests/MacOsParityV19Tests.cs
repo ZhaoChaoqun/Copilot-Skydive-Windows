@@ -164,8 +164,9 @@ public static class MacOsParityV19Tests
               session.ComputeInterCommandPacingMs(new PressKeysAction("a"), new PressKeysAction("b"), heldInputs: ["ctrl"]) == 30 &&
               session.ComputeInterCommandPacingMs(new TextAction("hi"), new PressKeysAction("return")) == 30 &&
               session.ComputeInterCommandPacingMs(new MoveAction(10, 10, false, false, false), new ClickAction()) == 0 &&
-              session.ComputeInterCommandPacingMs(new ClickAction(), new WaitAction(100)) == 0,
-            "AgentSession: inter-command pacing applies 80ms after click/hotkey, 0ms rapid unmodified press, 30ms boundary/modified/text, 0ms pointer/wait");
+              session.ComputeInterCommandPacingMs(new ClickAction(), new SleepAction(100)) == 0 &&
+              session.ComputeInterCommandPacingMs(new ClickAction(), new SleepAction(1000, Hard: true)) == 0,
+            "AgentSession: inter-command pacing applies 80ms after click/hotkey, 0ms rapid unmodified press, 30ms boundary/modified/text, 0ms pointer/sleep");
 
         // Run batch cap test
         var report = await session.SubmitTurnAsync("test batch cap", fromVoice: true);

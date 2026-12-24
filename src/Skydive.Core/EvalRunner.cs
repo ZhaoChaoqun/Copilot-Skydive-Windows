@@ -76,15 +76,23 @@ public static class EvalRunner
             throw new InvalidOperationException("Eval storage root must be non-empty.");
         string fullTarget = Path.GetFullPath(storageRoot)
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        string prodRoot = Path.GetFullPath(
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CopilotSkydive"))
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string[] protectedRoots =
+        [
+            Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CopilotSkydive"))
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            VFSMemoryStore.DefaultRootDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            VFSMemoryStore.LegacyRootDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            VFSMemoryStore.LegacyDotCopilotRootDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+        ];
 
-        if (fullTarget.Equals(prodRoot, StringComparison.OrdinalIgnoreCase) ||
-            fullTarget.StartsWith(prodRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        foreach (string prodRoot in protectedRoots)
         {
-            throw new InvalidOperationException(
-                $"Eval refused: storage directory '{fullTarget}' overlaps production data root '{prodRoot}'.");
+            if (fullTarget.Equals(prodRoot, StringComparison.OrdinalIgnoreCase) ||
+                fullTarget.StartsWith(prodRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"Eval refused: storage directory '{fullTarget}' overlaps production data root '{prodRoot}'.");
+            }
         }
     }
 

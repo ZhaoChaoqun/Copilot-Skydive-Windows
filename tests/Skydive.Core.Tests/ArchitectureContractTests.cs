@@ -115,11 +115,18 @@ public static class ArchitectureContractTests
                        forbiddenTtsPhrases.All(p => !prompt.Contains(p, StringComparison.OrdinalIgnoreCase));
         bool orthogonalDsl = !SkydiveWireProtocol.Default.SupportedToolNames.Contains("open_app") &&
                              !SkydiveWireProtocol.Default.SupportedToolNames.Contains("open_url") &&
-                             !SkydiveWireProtocol.Default.SupportedToolNames.Contains("drag");
+                             !SkydiveWireProtocol.Default.SupportedToolNames.Contains("drag") &&
+                             !SkydiveWireProtocol.Default.SupportedToolNames.Contains("wait") &&
+                             SkydiveWireProtocol.Default.SupportedToolNames.Contains("sleep") &&
+                             SkydiveWireProtocol.CanonicalProtocolLabel == "skydive_31";
+        bool hasSleepHardAndAntiFalseCompletion =
+            prompt.Contains("sleep MS hard", StringComparison.Ordinal) &&
+            prompt.Contains("sleep 1000 hard", StringComparison.Ordinal) &&
+            prompt.Contains("Never claim a send, submit, or save action succeeded unless you actually executed that action", StringComparison.Ordinal);
 
         check(appAgnostic && noMagicQuotas && hasThroughputPrinciple && hasBoundaryPrinciple &&
-              hasAppBoundaryRule && hasVoiceHomophoneRule && zeroTts && orthogonalDsl,
-            "Contract 3: System prompt is app-agnostic, principle-based (zero magic quotas), zero-TTS, ASR-homophone-aware, and orthogonal DSL");
+              hasAppBoundaryRule && hasVoiceHomophoneRule && zeroTts && orthogonalDsl && hasSleepHardAndAntiFalseCompletion,
+            "Contract 3: System prompt is app-agnostic, principle-based (zero magic quotas), zero-TTS, ASR-homophone-aware, skydive_31 (wait dropped, sleep [hard] + anti-false-completion), and orthogonal DSL");
 
         // Round-trip every example line inside `Examples:` through resilient stream parser
         int examplesIdx = prompt.IndexOf("Examples:", StringComparison.Ordinal);

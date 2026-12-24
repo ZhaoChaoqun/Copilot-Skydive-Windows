@@ -29,6 +29,8 @@ public sealed class DesktopAgentHost : IDisposable
     private TelemetryLogger? _telemetry;
     private ScreenHistoryArchive? _archive;
     private VFSMemoryStore? _memory;
+    private MemoryConsolidator? _memoryConsolidator;
+    private MemoryNotesWindowController? _memoryNotesController;
     private AgentSession? _session;
 
     private AudioCaptureEngine? _audioEngine;
@@ -247,13 +249,16 @@ public sealed class DesktopAgentHost : IDisposable
         var report = await session.SubmitTurnAsync(prompt, fromVoice: false, ct).ConfigureAwait(false);
         TryFlushHtmlReplay();
         if (!string.IsNullOrWhiteSpace(report.FinalSay) &&
-            !(report.StopReason?.StartsWith("error:", StringComparison.Ordinal) ?? false) &&
-            !string.Equals(report.FinalSay.Trim(), _lastShownNarrationText, StringComparison.Ordinal))
+            !(report.StopReason?.StartsWith("error:", StringComparison.Ordinal) ?? false))
         {
-            bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
-            byte[]? backdrop = session.LatestBackdropJpeg ?? session.LatestCapturedFrame?.EffectiveBackdropJpeg;
-            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
-            ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false, usesLightPill: usesLightPill, isStreaming: false);
+            _memoryNotesController?.AppendHistory(prompt, report.FinalSay);
+            if (!string.Equals(report.FinalSay.Trim(), _lastShownNarrationText, StringComparison.Ordinal))
+            {
+                bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
+                byte[]? backdrop = session.LatestBackdropJpeg ?? session.LatestCapturedFrame?.EffectiveBackdropJpeg;
+                bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
+                ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false, usesLightPill: usesLightPill, isStreaming: false);
+            }
         }
         return report;
     }
@@ -475,14 +480,17 @@ public sealed class DesktopAgentHost : IDisposable
                     {
                         DispatchError($"执行失败：{reason[6..]}");
                     }
-                    else if (!string.IsNullOrWhiteSpace(report.FinalSay) &&
-                             !string.Equals(report.FinalSay.Trim(), _lastShownNarrationText, StringComparison.Ordinal))
+                    else if (!string.IsNullOrWhiteSpace(report.FinalSay))
                     {
-                        bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
-                        byte[]? backdrop = session.LatestBackdropJpeg ?? session.LatestCapturedFrame?.EffectiveBackdropJpeg;
-                        bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
-                        ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false, usesLightPill: usesLightPill, isStreaming: false);
-                        DispatchMessage(report.FinalSay);
+                        _memoryNotesController?.AppendHistory(finalTranscript, report.FinalSay);
+                        if (!string.Equals(report.FinalSay.Trim(), _lastShownNarrationText, StringComparison.Ordinal))
+                        {
+                            bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
+                            byte[]? backdrop = session.LatestBackdropJpeg ?? session.LatestCapturedFrame?.EffectiveBackdropJpeg;
+                            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
+                            ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false, usesLightPill: usesLightPill, isStreaming: false);
+                            DispatchMessage(report.FinalSay);
+                        }
                     }
                 }
                 catch (OperationCanceledException) { }
@@ -567,6 +575,9 @@ public sealed class DesktopAgentHost : IDisposable
         // PR #25: clear lingering desktop `ink text1` pills when stopping voice session (preserving canvas pills & strokes).
         try { _overlay?.ClearDesktopInkTexts(); } catch { }
 
+        // PR #45 + #47: clear un-acted voice fragments and allow substantive wrap-up memory consolidation.
+        try { _session?.OnVoiceSessionStopped(triggerConsolidation: !_disposed); } catch { }
+
         RaiseSnapshot("语音已关闭");
         return stopOp;
     }
@@ -595,6 +606,26 @@ public sealed class DesktopAgentHost : IDisposable
         InterruptNarration(NarrationInterruptReason.ClearCommand);
         _session?.ResetSession();
         RaiseSnapshot("已开启新对话");
+    }
+
+    public void OpenMemoryNotesWindow(NotesWindowTab initialTab = NotesWindowTab.Memory)
+    {
+        if (_disposed)
+            return;
+
+        MemoryNotesWindowController controller;
+        lock (_sync)
+        {
+            _memory ??= new VFSMemoryStore();
+            if (_memoryNotesController is null)
+            {
+                _memoryNotesController = new MemoryNotesWindowController(_memory, _dispatcher);
+                _memoryNotesController.MemoryStoreMutated += notices => _session?.OnMemoryStoreMutated(notices);
+                _memoryNotesController.MemoryCleared += () => _session?.OnMemoryCleared();
+            }
+            controller = _memoryNotesController;
+        }
+        controller.Show(initialTab);
     }
 
     public string? OpenLogsAndReplayFolder()
@@ -630,14 +661,19 @@ public sealed class DesktopAgentHost : IDisposable
             string telemetryDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "CopilotSkydive", "telemetry");
-            string memoryDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CopilotSkydive", "memory");
 
             _telemetry ??= _telemetryEnabled
                 ? new TelemetryLogger(telemetryDir, saveFrames: true)
                 : null;
             ITelemetrySink sink = _telemetry != null ? _telemetry : NullTelemetrySink.Instance;
+
+            _memory ??= new VFSMemoryStore();
+            if (_memoryNotesController is null)
+            {
+                _memoryNotesController = new MemoryNotesWindowController(_memory, _dispatcher);
+                _memoryNotesController.MemoryStoreMutated += notices => _session?.OnMemoryStoreMutated(notices);
+                _memoryNotesController.MemoryCleared += () => _session?.OnMemoryCleared();
+            }
 
             _connection ??= AzureCliSignIn.Connect();
             _model ??= new TerraResponsesClient(
@@ -645,7 +681,13 @@ public sealed class DesktopAgentHost : IDisposable
                 TerraClientOptions.FromEnvironment(
                     enableChaining: true,
                     defaultReasoningEffort: "none"),
-                sink);
+                sink,
+                vfsMemory: _memory);
+            _memoryConsolidator ??= new MemoryConsolidator(
+                _memory,
+                _connection,
+                sink,
+                enabled: MemoryConsolidator.ResolveEnabledFromEnvironment());
             _desktop ??= new DesktopEnvironmentAdapter();
             _desktop.CursorSpeed = _cursorSpeed;
             _desktop.TargetMonitorHandle = _targetMonitorHandle;
@@ -665,7 +707,6 @@ public sealed class DesktopAgentHost : IDisposable
             _overlay.AnswerStyleChanged += style => AnswerStyleChanged?.Invoke(style);
 
             _archive ??= new ScreenHistoryArchive(Path.Combine(telemetryDir, "archive"));
-            _memory ??= new VFSMemoryStore(memoryDir);
 
             _session = new AgentSession(
                 _model,
@@ -684,7 +725,10 @@ public sealed class DesktopAgentHost : IDisposable
                     AllowDesktopControl = _desktopControlEnabled,
                     EnableAutoCaptureOnTurnStart = true
                 },
-                crosshairAnnotator: ScreenCaptureService.DrawCrosshairOnJpeg);
+                crosshairAnnotator: ScreenCaptureService.DrawCrosshairOnJpeg,
+                memoryConsolidator: _memoryConsolidator);
+
+            _session.MemoryStoreMutated += () => _memoryNotesController?.RefreshMemoryFromDisk();
 
             _session.ScreenAccessEnabled = _screenAccessEnabled;
             _session.DesktopControlEnabled = _desktopControlEnabled;
@@ -849,7 +893,9 @@ public sealed class DesktopAgentHost : IDisposable
         try { _voiceClient?.Dispose(); } catch { }
         try { _voiceCts?.Dispose(); } catch { }
         try { _narrationCapsule?.Dispose(); } catch { }
+        try { _memoryNotesController?.Dispose(); } catch { }
         try { _session?.Dispose(); } catch { }
+        try { _memoryConsolidator?.Dispose(); } catch { }
         try { _desktop?.ReleaseAllHeldInputsAsync().GetAwaiter().GetResult(); } catch { }
         try { _desktop?.Dispose(); } catch { }
         try { _overlay?.Dispose(); } catch { }

@@ -12,8 +12,8 @@ public readonly record struct ActiveTurnBargeInDecision(bool ShouldAllow, string
 /// <summary>
 /// Pure, app-agnostic bilingual (EN/ZH) guard evaluated <b>only while an active turn is running</b>
 /// to prevent far-field office chatter and brief conversational filler fragments from accidentally
-/// interrupting an in-flight turn, while preserving crisp intentional barge-in and directional commands
-/// (aligned 1:1 with macOS PR #39 `ActiveTurnBargeInGuard`).
+/// interrupting an in-flight turn, while preserving crisp intentional barge-in, directional commands,
+/// and unified explicit cancel/stop detection (aligned 1:1 with macOS PR #39 + PR #47 `ActiveTurnBargeInGuard`).
 /// </summary>
 public sealed class ActiveTurnBargeInGuard
 {
@@ -21,13 +21,43 @@ public sealed class ActiveTurnBargeInGuard
     {
         // Chinese control / barge-in commands
         "停", "停停", "停停停", "停下", "停一下", "停住", "停止", "别动", "不要动",
-        "别发", "别点", "不要发", "不要点", "取消", "算了", "算了吧",
+        "别发", "别发了", "别点", "别点了", "不要", "不要了", "不要发", "不要发了", "不要点", "不要点了",
+        "取消", "算了", "算了吧", "不用了",
         "等一下", "等等", "等会", "等会儿", "暂停", "换", "换个", "换一个",
         "快点", "慢点", "更快", "更慢",
         "重来", "撤回", "撤销",
         // English control / barge-in commands
         "stop", "cancel", "wait", "pause", "abort", "faster", "slower",
         "dont", "holdon", "nevermind", "undo"
+    };
+
+    private static readonly HashSet<string> ExactCancelCommands = new(StringComparer.Ordinal)
+    {
+        // Chinese explicit stop / cancel / abort utterances (excludes speed/direction commands)
+        "停", "停停", "停停停", "停下", "停一下", "停住", "停止", "别动", "不要动",
+        "别发", "别发了", "别点", "别点了", "不要", "不要了", "不要发", "不要发了",
+        "不要点", "不要点了", "不要做", "不要执行", "取消", "取消吧", "算了", "算了吧",
+        "暂停", "撤回", "撤销", "不用", "不用了",
+        // English explicit stop / cancel / abort utterances
+        "stop", "cancel", "abort", "nevermind", "dont", "donot", "pause", "undo", "forgetit"
+    };
+
+    private static readonly string[] ShortCancelPrefixesZh =
+    [
+        "停止", "停下", "停一", "停停", "停住", "停别", "停不要",
+        "别动", "不要动", "别发", "别点", "不要发", "不要点", "不要继续",
+        "取消", "算了", "暂停", "不用了"
+    ];
+
+    private static readonly HashSet<string> ShortCancelFirstWordsEn = new(StringComparer.Ordinal)
+    {
+        "stop", "cancel", "abort", "pause"
+    };
+
+    private static readonly HashSet<string> CancelNegatedActionVerbsEn = new(StringComparer.Ordinal)
+    {
+        "send", "click", "do", "run", "type", "press", "submit", "post",
+        "delete", "touch", "move", "open", "execute", "continue"
     };
 
     private static readonly string[] ShortControlPrefixesZh =
@@ -40,7 +70,7 @@ public sealed class ActiveTurnBargeInGuard
 
     private static readonly HashSet<string> ShortControlFirstWordsEn = new(StringComparer.Ordinal)
     {
-        "stop", "cancel", "abort", "pause", "wait", "dont"
+        "stop", "cancel", "abort", "pause", "wait"
     };
 
     private static readonly string[] LeadingInterjectionPrefixesZh =
@@ -89,6 +119,21 @@ public sealed class ActiveTurnBargeInGuard
     {
         MinUtterancePeakRms = double.IsFinite(minUtterancePeakRms) ? Math.Max(0.0, minUtterancePeakRms) : 0.0;
         ActiveTurnMinPeakRms = double.IsFinite(activeTurnMinPeakRms) ? Math.Max(0.0, activeTurnMinPeakRms) : 0.0;
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> when <paramref name="transcript"/> is an explicit stop/cancel/abort utterance so any pending
+    /// un-acted voice fragments are discarded rather than executed after the user cancelled.
+    /// Does NOT match pacing/speed (<c>"慢一点"</c>, <c>"快点"</c>, <c>"faster"</c>, <c>"slower"</c>, <c>"不要太快"</c>,
+    /// <c>"don't go so fast"</c>) or directional commands (<c>"上"</c>, <c>"下"</c>, <c>"up"</c>, <c>"down"</c>).
+    /// </summary>
+    public static bool IsExplicitCancelOrStopUtterance(string? transcript)
+    {
+        List<string> segments = NormalizeSegments(transcript);
+        if (segments.Count == 0)
+            return false;
+
+        return MatchesAfterStrippingInterjections(segments, MatchesCancelCore);
     }
 
     public ActiveTurnBargeInDecision Evaluate(
@@ -188,13 +233,17 @@ public sealed class ActiveTurnBargeInGuard
             UnicodeCategory.OtherSymbol;
     }
 
-    private static bool IsExplicitControlCommand(string compact, string spaceJoined, List<string> segments)
+    private static bool MatchesAfterStrippingInterjections(
+        List<string> segments,
+        Func<string, string, List<string>, bool> matcher)
     {
-        if (MatchesControlCore(compact, spaceJoined, segments))
+        var curSegments = new List<string>(segments);
+        string curCompact = string.Concat(curSegments);
+        if (matcher(curCompact, string.Join(' ', curSegments), curSegments))
             return true;
 
-        var curSegments = new List<string>(segments);
-        string curCompact = compact;
+        // Strip up to two leading single filler/interjection prefixes (e.g. "先停一下", "oh, please stop")
+        // while never stripping an utterance down to empty.
         for (int pass = 0; pass < 2; pass++)
         {
             bool stripped = false;
@@ -228,8 +277,56 @@ public sealed class ActiveTurnBargeInGuard
             if (!stripped)
                 break;
 
-            if (MatchesControlCore(curCompact, string.Join(' ', curSegments), curSegments))
+            if (matcher(curCompact, string.Join(' ', curSegments), curSegments))
                 return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsExplicitControlCommand(string compact, string spaceJoined, List<string> segments)
+    {
+        _ = (compact, spaceJoined);
+        return MatchesAfterStrippingInterjections(segments, static (c, s, segs) =>
+            MatchesControlCore(c, s, segs) || MatchesCancelCore(c, s, segs));
+    }
+
+    private static bool MatchesCancelCore(string compact, string spaceJoined, List<string> segments)
+    {
+        if (ExactCancelCommands.Contains(compact) || ExactCancelCommands.Contains(spaceJoined))
+            return true;
+
+        if (compact.Length <= 10)
+        {
+            if (segments.Count > 0 && segments[0] == "停" && compact.Length <= 8)
+                return true;
+            foreach (string prefix in ShortCancelPrefixesZh)
+            {
+                if (compact.StartsWith(prefix, StringComparison.Ordinal))
+                    return true;
+            }
+        }
+
+        if (segments.Count is > 0 and <= 4)
+        {
+            string first = segments[0];
+            if (ShortCancelFirstWordsEn.Contains(first))
+                return true;
+            if (first == "dont" && segments.Count >= 2 && CancelNegatedActionVerbsEn.Contains(segments[1]))
+                return true;
+            if (segments.Count >= 2)
+            {
+                if ((segments[0] == "never" && segments[1] == "mind") ||
+                    (segments[0] == "forget" && segments[1] == "it"))
+                {
+                    return true;
+                }
+                if (segments[0] == "do" && segments[1] == "not" && segments.Count >= 3 &&
+                    CancelNegatedActionVerbsEn.Contains(segments[2]))
+                {
+                    return true;
+                }
+            }
         }
 
         return false;
@@ -297,5 +394,87 @@ public sealed class ActiveTurnBargeInGuard
             }
         }
         return dp[segment.Length];
+    }
+}
+
+public sealed record UnactedVoiceFragment(string Text, DateTimeOffset CapturedAtUtc);
+
+/// <summary>
+/// Captures bounded un-acted voice fragments from in-flight turns silently interrupted before
+/// executing any external action or VFS patch (e.g. rapid consecutive spoken utterances during TTFT),
+/// coalescing up to 4 fragments within 10s into `[Earlier unexecuted voice]: ... / [Latest voice]: ...`
+/// while discarding buffered fragments on explicit stop/cancel/abort utterances (aligned 1:1 with macOS PR #47).
+/// </summary>
+public sealed class UnactedVoiceFragmentBuffer
+{
+    public const int DefaultMaxFragments = 4;
+    public const double DefaultMaxWindowSeconds = 10.0;
+
+    private readonly List<UnactedVoiceFragment> _entries = [];
+
+    public int MaxFragments { get; }
+    public double MaxWindowSeconds { get; }
+
+    public UnactedVoiceFragmentBuffer(
+        int maxFragments = DefaultMaxFragments,
+        double maxWindowSeconds = DefaultMaxWindowSeconds)
+    {
+        MaxFragments = Math.Max(1, maxFragments);
+        MaxWindowSeconds = Math.Max(0.0, maxWindowSeconds);
+    }
+
+    public bool IsEmpty => _entries.Count == 0;
+    public int Count => _entries.Count;
+    public IReadOnlyList<UnactedVoiceFragment> Entries => _entries;
+
+    public void PruneExpired(DateTimeOffset nowUtc)
+    {
+        _entries.RemoveAll(e => (nowUtc - e.CapturedAtUtc).TotalSeconds > MaxWindowSeconds);
+    }
+
+    public void Record(string rawText, DateTimeOffset capturedAtUtc, DateTimeOffset nowUtc)
+    {
+        PruneExpired(nowUtc);
+        string trimmed = (rawText ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+            return;
+        if (ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmed))
+            return;
+        if ((nowUtc - capturedAtUtc).TotalSeconds > MaxWindowSeconds)
+            return;
+
+        _entries.Add(new UnactedVoiceFragment(trimmed, capturedAtUtc));
+        if (_entries.Count > MaxFragments)
+            _entries.RemoveRange(0, _entries.Count - MaxFragments);
+    }
+
+    public (string Prompt, int CoalescedCount, int DiscardedCount) ComposePrompt(
+        string rawLatestVoice,
+        DateTimeOffset nowUtc)
+    {
+        PruneExpired(nowUtc);
+        string latest = (rawLatestVoice ?? string.Empty).Trim();
+        if (ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(latest))
+        {
+            int discarded = _entries.Count;
+            _entries.Clear();
+            return (latest, 0, discarded);
+        }
+
+        if (_entries.Count == 0)
+            return (latest, 0, 0);
+
+        string earlier = string.Join(" | ", _entries.Select(static e => e.Text));
+        string prompt = $"[Earlier unexecuted voice]: {earlier}\n[Latest voice]: {latest}";
+        return (prompt, _entries.Count, 0);
+    }
+
+    public void Clear() => _entries.Clear();
+
+    public int ClearAndCount()
+    {
+        int count = _entries.Count;
+        _entries.Clear();
+        return count;
     }
 }

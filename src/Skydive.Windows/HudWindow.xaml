@@ -19,6 +19,7 @@
             <MenuItem x:Name="CtxAgentMode" Header="桌面 Agent 模式（看屏+控制）" IsCheckable="True"
                       IsChecked="True" Click="ToggleAgentModeFromContext" />
             <MenuItem Header="清除桌面标注" Click="ClearOverlays" />
+            <MenuItem Header="历史记录与长期记忆" Click="OpenMemoryNotes" />
             <MenuItem Header="打开日志与回放" Click="OpenLogs" />
             <Separator />
             <MenuItem Header="完整面板" Click="ShowPanel" />

@@ -38,6 +38,7 @@ public sealed class DesktopCanvasWindow : Window
     private int _activeWipeExits;
 
     public const int LeftToRightWipeExitDurationMs = 67;
+    public const double FloatingCanvasCornerRadius = 20.0;
 
     private readonly List<HighlightSceneItem> _highlights = [];
     private readonly List<CardSceneItem> _cards = [];
@@ -771,7 +772,9 @@ public sealed class DesktopCanvasWindow : Window
             : action.Id.Trim();
         var pts = action.Points is { Count: > 0 } ? new List<(double X, double Y)>(action.Points) : new List<(double X, double Y)>();
 
-        string? canvasId = string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim();
+        string? canvasId = !string.IsNullOrWhiteSpace(action.CanvasId)
+            ? action.CanvasId.Trim()
+            : (ShapeSceneItem.IsPenKind(kind) && pts.Count > 0 ? FindEnclosingCanvasId(pts[0].X, pts[0].Y) : null);
         var item = new ShapeSceneItem(
             id,
             kind,
@@ -1392,20 +1395,62 @@ public sealed class DesktopCanvasWindow : Window
             RenderCardStack(m11, m22);
     }
 
+    internal IReadOnlyList<(string Id, string Kind, string? CanvasId, IReadOnlyList<(double X, double Y)> Points)> GetShapeSnapshotsForTesting() => RunOnUi(() =>
+        _shapes.Where(IsShapeVisibleForActiveDisplay)
+            .Select(static s => (s.Id, s.Kind, s.CanvasId, (IReadOnlyList<(double X, double Y)>)s.Points.ToArray()))
+            .ToArray());
+
+    internal (double CornerRadius, double ClipRadiusX, double ClipRadiusY, bool HasShadow)? GetCanvasVisualMetricsForTesting(string canvasId) => RunOnUi(() =>
+    {
+        foreach (UIElement child in _canvasLayer.Children)
+        {
+            if (child is Grid host && string.Equals(host.Tag as string, canvasId, StringComparison.OrdinalIgnoreCase) &&
+                host.Children.Count >= 2 && host.Children[0] is Border shadowBorder && host.Children[1] is Border clippedSurface)
+            {
+                var clipRect = clippedSurface.Clip as RectangleGeometry;
+                return (clippedSurface.CornerRadius.TopLeft, clipRect?.RadiusX ?? 0, clipRect?.RadiusY ?? 0, shadowBorder.Effect is DropShadowEffect);
+            }
+        }
+        return ((double, double, double, bool)?)null;
+    });
+
+    internal (double CornerRadius, double ClipRadiusX, double ClipRadiusY, bool HasShadow)? GetPlatterVisualMetricsForTesting(string platterId) => RunOnUi(() =>
+    {
+        foreach (UIElement child in _platterLayer.Children)
+        {
+            if (child is Grid host && string.Equals(host.Tag as string, platterId, StringComparison.OrdinalIgnoreCase) &&
+                host.Children.Count >= 2 && host.Children[0] is Border shadowBorder && host.Children[1] is Border clippedSurface)
+            {
+                var clipRect = clippedSurface.Clip as RectangleGeometry;
+                return (clippedSurface.CornerRadius.TopLeft, clipRect?.RadiusX ?? 0, clipRect?.RadiusY ?? 0, shadowBorder.Effect is DropShadowEffect);
+            }
+        }
+        return ((double, double, double, bool)?)null;
+    });
+
     private void RenderWhiteboardCanvas(CanvasSceneItem item, double m11, double m22)
     {
         var origin = ToCanvasDip(item.X, item.Y, m11, m22);
         double w = Math.Max(120, item.Width * m11);
         double h = Math.Max(90, item.Height * m22);
+        double radius = Math.Clamp(FloatingCanvasCornerRadius, 0, Math.Min(w, h) * 0.5);
 
-        var outer = new Border
+        // PR #44: Separate rounded shadow silhouette from continuously rounded clipped surface
+        // so inner header/content never produces rectangular corner spikes while preserving soft shadow.
+        var host = new Grid
         {
             Width = w,
             Height = h,
-            CornerRadius = new CornerRadius(18),
+            Background = Brushes.Transparent,
+            Tag = item.Id
+        };
+
+        var shadowHost = new Border
+        {
+            Width = w,
+            Height = h,
+            CornerRadius = new CornerRadius(radius),
             Background = new SolidColorBrush(Color.FromArgb(0xEC, 0xFA, 0xFC, 0xFF)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0xCC, 0xCB, 0xD5, 0xE1)),
-            BorderThickness = new Thickness(1.2),
             Effect = new DropShadowEffect
             {
                 Color = Colors.Black,
@@ -1416,12 +1461,27 @@ public sealed class DesktopCanvasWindow : Window
             }
         };
 
+        var clipGeometry = new RectangleGeometry(new Rect(0, 0, w, h), radius, radius);
+        clipGeometry.Freeze();
+
+        var outer = new Border
+        {
+            Width = w,
+            Height = h,
+            CornerRadius = new CornerRadius(radius),
+            Background = new SolidColorBrush(Color.FromArgb(0xEC, 0xFA, 0xFC, 0xFF)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0xCC, 0xCB, 0xD5, 0xE1)),
+            BorderThickness = new Thickness(1.2),
+            ClipToBounds = true,
+            Clip = clipGeometry
+        };
+
         var layout = new DockPanel { LastChildFill = true };
 
         var header = new Border
         {
             Height = 38,
-            CornerRadius = new CornerRadius(17, 17, 0, 0),
+            CornerRadius = new CornerRadius(Math.Max(0, radius - 1), Math.Max(0, radius - 1), 0, 0),
             Background = new SolidColorBrush(Color.FromArgb(0xF2, 0xF1, 0xF5, 0xF9)),
             BorderBrush = new SolidColorBrush(Color.FromArgb(0x88, 0xCB, 0xD5, 0xE1)),
             BorderThickness = new Thickness(0, 0, 0, 1),
@@ -1472,9 +1532,12 @@ public sealed class DesktopCanvasWindow : Window
         layout.Children.Add(header);
         outer.Child = layout;
 
-        Canvas.SetLeft(outer, origin.X);
-        Canvas.SetTop(outer, origin.Y);
-        _canvasLayer.Children.Add(outer);
+        host.Children.Add(shadowHost);
+        host.Children.Add(outer);
+
+        Canvas.SetLeft(host, origin.X);
+        Canvas.SetTop(host, origin.Y);
+        _canvasLayer.Children.Add(host);
     }
 
     private void RenderPlatter(PlatterSceneItem item, double m11, double m22)
@@ -1511,14 +1574,20 @@ public sealed class DesktopCanvasWindow : Window
         }
 
         double cornerDip = Math.Clamp(item.CornerRadius, 0, Math.Min(w, h) * 0.5);
-        var border = new Border
+        var host = new Grid
+        {
+            Width = w,
+            Height = h,
+            Background = Brushes.Transparent,
+            Tag = item.Id
+        };
+
+        var shadowHost = new Border
         {
             Width = w,
             Height = h,
             CornerRadius = new CornerRadius(cornerDip),
             Background = new SolidColorBrush(fillColor),
-            BorderBrush = new SolidColorBrush(borderColor),
-            BorderThickness = new Thickness(1.2),
             Effect = new DropShadowEffect
             {
                 Color = Colors.Black,
@@ -1529,9 +1598,32 @@ public sealed class DesktopCanvasWindow : Window
             }
         };
 
-        Canvas.SetLeft(border, topLeft.X);
-        Canvas.SetTop(border, topLeft.Y);
-        _platterLayer.Children.Add(border);
+        Geometry? clipGeometry = null;
+        if (cornerDip > 0)
+        {
+            var rectClip = new RectangleGeometry(new Rect(0, 0, w, h), cornerDip, cornerDip);
+            rectClip.Freeze();
+            clipGeometry = rectClip;
+        }
+
+        var border = new Border
+        {
+            Width = w,
+            Height = h,
+            CornerRadius = new CornerRadius(cornerDip),
+            Background = new SolidColorBrush(fillColor),
+            BorderBrush = new SolidColorBrush(borderColor),
+            BorderThickness = new Thickness(1.2),
+            ClipToBounds = cornerDip > 0,
+            Clip = clipGeometry
+        };
+
+        host.Children.Add(shadowHost);
+        host.Children.Add(border);
+
+        Canvas.SetLeft(host, topLeft.X);
+        Canvas.SetTop(host, topLeft.Y);
+        _platterLayer.Children.Add(host);
     }
 
     private void RenderShape(ShapeSceneItem item, double m11, double m22)

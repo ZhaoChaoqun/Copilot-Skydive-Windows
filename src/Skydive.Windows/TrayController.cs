@@ -67,6 +67,7 @@ public sealed class TrayController : IDisposable
     public event Action<nint?>? DisplaySelectionChanged;
     public event Action? EmergencyStopRequested;
     public event Action? ClearOverlaysRequested;
+    public event Action? OpenMemoryNotesRequested;
     public event Action? OpenLogsRequested;
     public event Action? OpenFullPanelRequested;
     public event Action? ExitRequested;
@@ -161,6 +162,9 @@ public sealed class TrayController : IDisposable
         var clearOverlaysItem = new MenuItem { Header = "清除桌面标注" };
         clearOverlaysItem.Click += (_, _) => ClearOverlaysRequested?.Invoke();
 
+        var openMemoryNotesItem = new MenuItem { Header = "历史记录与长期记忆" };
+        openMemoryNotesItem.Click += (_, _) => OpenMemoryNotesRequested?.Invoke();
+
         var openLogsItem = new MenuItem { Header = "打开日志与回放目录" };
         openLogsItem.Click += (_, _) => OpenLogsRequested?.Invoke();
 
@@ -185,6 +189,7 @@ public sealed class TrayController : IDisposable
         _contextMenu.Items.Add(emergencyStopItem);
         _contextMenu.Items.Add(clearOverlaysItem);
         _contextMenu.Items.Add(new Separator());
+        _contextMenu.Items.Add(openMemoryNotesItem);
         _contextMenu.Items.Add(openLogsItem);
         _contextMenu.Items.Add(openPanelItem);
         _contextMenu.Items.Add(new Separator());

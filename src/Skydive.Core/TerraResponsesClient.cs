@@ -517,24 +517,76 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     private readonly HttpClient _client;
     private readonly TerraConversationWindow _window;
     private readonly object _turnGate = new();
+    private readonly bool _managesSystemPrompt;
+    private readonly string? _userCustomInstructions;
+    private readonly Func<string?>? _memorySnapshotLoader;
+    private string? _frozenMemorySnapshot;
+    private string _currentInstructions;
     private CancellationTokenSource? _activeTurnCts;
     private int _syncedPictureWidth;
     private int _syncedPictureHeight;
     private double _syncedPointsPerPixel;
+    private CursorSpeedPreset _syncedCursorSpeedPreset = CursorSpeedPreset.Balanced;
     private long _lastPreWarmUtcTicks;
     private int _preWarmInFlight;
 
-    public TerraResponsesClient(AzureConnection connection, TerraClientOptions? options = null, ITelemetrySink? telemetry = null)
-        : this(connection, AzureConnection.CreateHandler(), options, telemetry)
+    public TerraResponsesClient(
+        AzureConnection connection,
+        TerraClientOptions? options = null,
+        ITelemetrySink? telemetry = null,
+        VFSMemoryStore? vfsMemory = null,
+        string? memorySnapshot = null,
+        string? instructions = null,
+        string? userCustomInstructions = null)
+        : this(connection, AzureConnection.CreateHandler(), options, telemetry, vfsMemory, memorySnapshot, instructions, userCustomInstructions)
     {
     }
 
-    internal TerraResponsesClient(AzureConnection connection, HttpMessageHandler handler, TerraClientOptions? options = null, ITelemetrySink? telemetry = null)
+    internal TerraResponsesClient(
+        AzureConnection connection,
+        HttpMessageHandler handler,
+        TerraClientOptions? options = null,
+        ITelemetrySink? telemetry = null,
+        VFSMemoryStore? vfsMemory = null,
+        string? memorySnapshot = null,
+        string? instructions = null,
+        string? userCustomInstructions = null)
     {
         _connection = connection ?? throw new ArgumentNullException(nameof(connection));
         ArgumentNullException.ThrowIfNull(handler);
         _options = options ?? new TerraClientOptions();
         _telemetry = telemetry ?? NullTelemetrySink.Instance;
+        _managesSystemPrompt = instructions is null;
+        _userCustomInstructions = string.IsNullOrWhiteSpace(userCustomInstructions) ? null : userCustomInstructions.Trim();
+
+        if (memorySnapshot is not null)
+        {
+            _frozenMemorySnapshot = NormalizeMemorySnapshot(memorySnapshot);
+            _memorySnapshotLoader = vfsMemory is not null
+                ? () => NormalizeMemorySnapshot(vfsMemory.ReadLongTermMemorySnapshotSync())
+                : null;
+        }
+        else if (vfsMemory is not null)
+        {
+            _memorySnapshotLoader = () => NormalizeMemorySnapshot(vfsMemory.ReadLongTermMemorySnapshotSync());
+            _frozenMemorySnapshot = _memorySnapshotLoader();
+        }
+        else
+        {
+            _frozenMemorySnapshot = null;
+            _memorySnapshotLoader = null;
+        }
+
+        int defaultWidth = SkydiveEnvConfig.DefaultCaptureMaxWidth;
+        int defaultHeight = (int)Math.Round(defaultWidth * 9.0 / 16.0);
+        _currentInstructions = instructions ?? SkydiveWireProtocol.Default.BuildSystemPrompt(
+            SkydiveWireProtocol.Default.SupportedToolNames,
+            defaultWidth,
+            defaultHeight,
+            visibleOverlaysSummary: null,
+            memorySnapshot: _frozenMemorySnapshot,
+            userCustomInstructions: _userCustomInstructions);
+
         _window = new TerraConversationWindow(
             _options.ImageHighWatermark,
             _options.ImageTargetAfterPrune,
@@ -549,6 +601,14 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     public int SyncedPictureWidth => _syncedPictureWidth;
     public int SyncedPictureHeight => _syncedPictureHeight;
     public double SyncedPointsPerPixel => _syncedPointsPerPixel;
+    public string CurrentInstructions { get { lock (_turnGate) return _currentInstructions; } }
+    public string? CurrentFrozenMemorySnapshot { get { lock (_turnGate) return _frozenMemorySnapshot; } }
+
+    public void SetInstructions(string instructions)
+    {
+        lock (_turnGate)
+            _currentInstructions = instructions ?? string.Empty;
+    }
 
     public void Dispose()
     {
@@ -563,7 +623,26 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         _ = rotateCacheKey;
         CancelInFlightTurn();
         lock (_turnGate)
+        {
             _window.Clear();
+            if (_managesSystemPrompt && _memorySnapshotLoader is not null)
+            {
+                string? refreshed = _memorySnapshotLoader();
+                if (!string.Equals(refreshed, _frozenMemorySnapshot, StringComparison.Ordinal))
+                {
+                    _frozenMemorySnapshot = refreshed;
+                    int width = _syncedPictureWidth > 0 ? _syncedPictureWidth : SkydiveEnvConfig.DefaultCaptureMaxWidth;
+                    int height = _syncedPictureHeight > 0 ? _syncedPictureHeight : (int)Math.Round(width * 9.0 / 16.0);
+                    _currentInstructions = SkydiveWireProtocol.Default.BuildSystemPrompt(
+                        SkydiveWireProtocol.Default.SupportedToolNames,
+                        width,
+                        height,
+                        visibleOverlaysSummary: null,
+                        memorySnapshot: _frozenMemorySnapshot,
+                        userCustomInstructions: _userCustomInstructions);
+                }
+            }
+        }
     }
 
     public int? SyncPictureGeometry(
@@ -572,14 +651,30 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         double displayPointsPerPixel,
         CursorSpeedPreset cursorSpeedPreset)
     {
-        _ = cursorSpeedPreset;
-        _syncedPictureWidth = Math.Max(1, pictureWidth);
-        _syncedPictureHeight = Math.Max(1, pictureHeight);
-        _syncedPointsPerPixel = displayPointsPerPixel;
-        return SkydiveWireProtocol.Default.BuildSystemPrompt(
-            SkydiveWireProtocol.Default.SupportedToolNames,
-            _syncedPictureWidth,
-            _syncedPictureHeight).Length;
+        lock (_turnGate)
+        {
+            _syncedPictureWidth = Math.Max(1, pictureWidth);
+            _syncedPictureHeight = Math.Max(1, pictureHeight);
+            _syncedPointsPerPixel = displayPointsPerPixel;
+            _syncedCursorSpeedPreset = cursorSpeedPreset;
+            if (_managesSystemPrompt)
+            {
+                _currentInstructions = SkydiveWireProtocol.Default.BuildSystemPrompt(
+                    SkydiveWireProtocol.Default.SupportedToolNames,
+                    _syncedPictureWidth,
+                    _syncedPictureHeight,
+                    visibleOverlaysSummary: null,
+                    memorySnapshot: _frozenMemorySnapshot,
+                    userCustomInstructions: _userCustomInstructions);
+            }
+            return _currentInstructions.Length;
+        }
+    }
+
+    private static string? NormalizeMemorySnapshot(string? raw)
+    {
+        string trimmed = (raw ?? string.Empty).Trim();
+        return trimmed.Length == 0 ? null : trimmed;
     }
 
     public void CancelInFlightTurn()
@@ -725,7 +820,10 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                                      !string.IsNullOrEmpty(_window.PreviousResponseId) &&
                                      !_window.ChainInvalidated;
 
-                byte[] body = BuildRequestBody(request.Instructions ?? string.Empty, useDeltaChain, reasoningEffort);
+                string effectiveInstructions = string.IsNullOrEmpty(request.Instructions)
+                    ? CurrentInstructions
+                    : request.Instructions;
+                byte[] body = BuildRequestBody(effectiveInstructions, useDeltaChain, reasoningEffort);
 
                 using var httpRequest = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
                 httpRequest.Headers.Authorization = authorization;

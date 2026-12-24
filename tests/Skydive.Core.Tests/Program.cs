@@ -70,6 +70,8 @@ await Skydive.Core.Tests.MacOsParityV19Tests.RunAsync(Check);
 await Skydive.Core.Tests.MacOsParityV113Tests.RunAsync(Check);
 await Skydive.Core.Tests.MacOsParityV114Wave1Tests.RunAsync(Check);
 await Skydive.Core.Tests.MacOsParityV114Wave2Tests.RunAsync(Check);
+await Skydive.Core.Tests.MemoryClosedLoopTests.RunAsync(Check);
+await Skydive.Core.Tests.MacOsParityV115Wave1Tests.RunAsync(Check);
 await Skydive.Core.Tests.ArchitectureContractTests.RunAsync(Check);
 
 // Eval suite dry-run & storage isolation verification

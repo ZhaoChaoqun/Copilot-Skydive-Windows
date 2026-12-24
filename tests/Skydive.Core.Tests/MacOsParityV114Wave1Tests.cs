@@ -157,7 +157,7 @@ public static class MacOsParityV114Wave1Tests
         var interruptGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var firstActionDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var modelInt = new RecordingScriptedModel(
-            (_, _) => Task.FromResult("hotkey search\nwait 5000\n"),
+            (_, _) => Task.FromResult("hotkey search\nsleep 5000\n"),
             (_, _) => Task.FromResult("say \"recovered\"\ndone\n"),
             (_, _) => Task.FromResult("say \"clean\"\ndone\n"));
         var desktopInt = new ConfigurableFakeDesktop

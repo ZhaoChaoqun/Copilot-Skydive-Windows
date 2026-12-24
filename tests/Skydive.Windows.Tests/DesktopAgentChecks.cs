@@ -1082,6 +1082,213 @@ internal static class DesktopAgentChecks
             Check(initialOk && sparkOk && offOk && externalSyncOk,
                 "PR43: TrayController click-effect submenu syncs Aurora/Spark/Classic/Off checkmarks, preview trigger, and .Off disable guard");
         }
+
+        // 17a. PR #44: Multi-point `ink pen down` + `ink pen up` projects at 2.0x ptScale on Desktop & inside Floating Canvas
+        var pr44Frame = new CapturedFrame(
+            FrameId: 44,
+            CapturedAtUtc: DateTimeOffset.UtcNow,
+            Jpeg: CreateSyntheticJpeg(1280, 720),
+            ImageWidth: 1280,
+            ImageHeight: 720,
+            DesktopBounds: new PixelRect(0, 0, 2560, 1440),
+            MonitorHandle: 301,
+            WindowHandle: 10,
+            ActiveApp: "TestApp",
+            ActiveWindowTitle: "Canvas");
+
+        using (var pr44Overlay = new OverlayPresenter { AnimateStrokes = false, UseLiveWindowLookup = false })
+        {
+            pr44Overlay.SetActiveDisplay(301);
+            await pr44Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink pen down pink 5 523,216 509,197 508,177 514,160 526,154 538,162 544,180 541,200 523,216"),
+                pr44Frame, ct);
+            await pr44Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen up"), pr44Frame, ct);
+
+            await pr44Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas open id sketch title Sketch 400,100,900,600"), pr44Frame, ct);
+            await pr44Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen down pink 5 523,216 509,197 508,177"), pr44Frame, ct);
+            await pr44Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen up"), pr44Frame, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var snapshots = pr44Overlay.CanvasWindowForTesting!.GetShapeSnapshotsForTesting();
+            var desktopStroke = snapshots.FirstOrDefault(s => s.Kind == "pen" && s.CanvasId is null);
+            var canvasStroke = snapshots.FirstOrDefault(s => s.Kind == "pen" && s.CanvasId == "sketch");
+            bool desktopOk = desktopStroke.Points is { Count: 9 } &&
+                             Math.Abs(desktopStroke.Points[0].X - 523 * 2.0) < 1.0 &&
+                             Math.Abs(desktopStroke.Points[0].Y - 216 * 2.0) < 1.0 &&
+                             Math.Abs(desktopStroke.Points[1].X - 509 * 2.0) < 1.0 &&
+                             Math.Abs(desktopStroke.Points[1].Y - 197 * 2.0) < 1.0;
+            bool canvasOk = canvasStroke.Points is { Count: 3 } &&
+                            Math.Abs(canvasStroke.Points[0].X - 523 * 2.0) < 1.0 &&
+                            Math.Abs(canvasStroke.Points[2].X - 508 * 2.0) < 1.0;
+
+            Check(desktopOk && canvasOk && pr44Overlay.InkLayer.ActiveTool is null,
+                "PR44: Multi-point ink pen down/up projects all points at 2.0x ptScale on both desktop and open floating canvas");
+
+            // 17b. PR #44: Floating Canvas & Glass Platter continuous rounded clipping (no corner spikes) + shadow separation
+            await pr44Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 120 140 440 320 tint=glass r=24 id=platter44"), pr44Frame, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var canvasMetrics = pr44Overlay.CanvasWindowForTesting!.GetCanvasVisualMetricsForTesting("sketch");
+            var platterMetrics1 = pr44Overlay.CanvasWindowForTesting!.GetPlatterVisualMetricsForTesting("platter44");
+
+            // Update platter corner radius 24 -> 16 and confirm rounded clip updates cleanly
+            await pr44Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 120 140 440 320 tint=glass r=16 id=platter44"), pr44Frame, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var platterMetrics2 = pr44Overlay.CanvasWindowForTesting!.GetPlatterVisualMetricsForTesting("platter44");
+
+            Check(canvasMetrics is { CornerRadius: 20, ClipRadiusX: 20, ClipRadiusY: 20, HasShadow: true } &&
+                  platterMetrics1 is { CornerRadius: 24, ClipRadiusX: 24, ClipRadiusY: 24, HasShadow: true } &&
+                  platterMetrics2 is { CornerRadius: 16, ClipRadiusX: 16, ClipRadiusY: 16, HasShadow: true },
+                "PR44: Floating canvas (r=20) and glass platter (r=24 -> r=16) clip surfaces cleanly to rounded geometry with separated shadows");
+        }
+
+        // 17c. PR #44: HudWindow synchronous bounds expansion on WorkingOrb -> IdleCapsule (zero narrow-orb clip + top-center anchor invariant)
+        {
+            var hud44 = new HudWindow();
+            hud44.Show();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            try
+            {
+                var idleBounds = hud44.CurrentHudBoundsForTesting;
+                double initialCenterX = idleBounds.Left + idleBounds.Width / 2.0;
+                double initialTop = idleBounds.Top;
+
+                // 1. Listening orb
+                hud44.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Listening, "Listening", "", "", 1, 0, [], true, true, true));
+                var listeningBounds = hud44.CurrentHudBoundsForTesting;
+
+                // 2. Thinking -> Voice off -> Working (still WorkingOrb)
+                hud44.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Thinking, "Thinking", "", "", 1, 1, [], true, true, true));
+                hud44.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Executing, "Working", "", "", 1, 2, [], false, true, true));
+                var workingBounds = hud44.CurrentHudBoundsForTesting;
+                bool workingOrbMode = hud44.CurrentHudModeForTesting == SkydiveHudMode.WorkingOrb;
+
+                // 3. WorkingOrb -> IdleCapsule MUST expand synchronously BEFORE Dispatcher.Yield() so Bar never clips to narrow orb width!
+                hud44.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Idle, "Ready", "", "", 1, 2, [], false, true, true));
+                var syncIdleBounds = hud44.CurrentHudBoundsForTesting;
+                double syncCenterX = syncIdleBounds.Left + syncIdleBounds.Width / 2.0;
+                bool syncExpanded = hud44.CurrentHudModeForTesting == SkydiveHudMode.IdleCapsule &&
+                                    syncIdleBounds.Width > workingBounds.Width + 40.0 &&
+                                    Math.Abs(syncIdleBounds.Width - idleBounds.Width) < 1.5 &&
+                                    Math.Abs(syncCenterX - initialCenterX) < 1.0 &&
+                                    Math.Abs(syncIdleBounds.Top - initialTop) < 1.0;
+
+                // 4. Post-tick reconciliation preserves exact bounds & zero drift
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var postTickBounds = hud44.CurrentHudBoundsForTesting;
+                bool postTickStable = Math.Abs(postTickBounds.Width - idleBounds.Width) < 1.5 &&
+                                      Math.Abs((postTickBounds.Left + postTickBounds.Width / 2.0) - initialCenterX) < 1.0 &&
+                                      Math.Abs(postTickBounds.Top - initialTop) < 1.0;
+
+                // 5. Hover on orb keeps frame 100% invariant
+                hud44.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Listening, "Listening", "", "", 2, 0, [], true, true, true));
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var preHover = hud44.CurrentHudBoundsForTesting;
+                hud44.SetOrbHoveredForTesting(true);
+                var hovered = hud44.CurrentHudBoundsForTesting;
+                hud44.SetOrbHoveredForTesting(false);
+                var unhovered = hud44.CurrentHudBoundsForTesting;
+                bool hoverInvariant = Math.Abs(hovered.Width - preHover.Width) < 0.5 &&
+                                      Math.Abs(hovered.Left - preHover.Left) < 0.5 &&
+                                      Math.Abs(unhovered.Width - preHover.Width) < 0.5 &&
+                                      listeningBounds.Width < idleBounds.Width;
+
+                Check(workingOrbMode && syncExpanded && postTickStable && hoverInvariant,
+                    $"PR44: HudWindow synchronously expands WorkingOrb ({workingBounds.Width:F0}px) -> IdleCapsule ({syncIdleBounds.Width:F0}px) with exact top-center anchor & hover invariance");
+            }
+            finally
+            {
+                hud44.Close();
+            }
+        }
+
+        // 17d. PR #45: Two-Tab "历史记录与记忆" MemoryNotesWindowController round-trip + generation guard + zero retain cycle
+        {
+            string memTmp = Path.Combine(Path.GetTempPath(), $"skydive-ui-mem-test-{Guid.NewGuid():N}");
+            try
+            {
+                var vfs = new VFSMemoryStore(memTmp);
+                vfs.Write(VfsVirtualFile.Memory, "- Seeded fact from disk\n");
+
+                var noticesLog = new List<string>();
+                int clearCallbacks = 0;
+
+                var controller = new MemoryNotesWindowController(vfs);
+                controller.MemoryStoreMutated += notices => noticesLog.AddRange(notices);
+                controller.MemoryCleared += () => clearCallbacks++;
+
+                var win = controller.EnsureWindow();
+                Check(win.Title == "历史记录与记忆" &&
+                      controller.StorageDirectoryPath == vfs.RootDirectory &&
+                      controller.MemoryEntries.SequenceEqual(["Seeded fact from disk"]),
+                    "PR45: MemoryNotesWindow initializes with title '历史记录与记忆' and reads persisted disk entries");
+
+                // Add preference entry -> persists & raises notice
+                _ = controller.AddMemoryEntry("Use keyboard shortcuts first", VfsVirtualFile.Preferences);
+                bool addOk = controller.PreferenceEntries.SequenceEqual(["Use keyboard shortcuts first"]) &&
+                             noticesLog.Contains("+ Added to preferences.md: Use keyboard shortcuts first");
+
+                // Exact-entry row delete -> persists & raises removal notice
+                string? deleted = controller.DeleteMemoryEntryMatching("Seeded fact from disk", VfsVirtualFile.Memory);
+                bool delOk = deleted == "Seeded fact from disk" &&
+                             controller.MemoryEntries.Count == 0 &&
+                             noticesLog.Contains("- Removed from memory.md: Seeded fact from disk");
+
+                // Generation-guarded raw save rejects stale overwrite
+                _ = controller.AddMemoryEntry("Entry A", VfsVirtualFile.Memory);
+                var loadedRaw = controller.ReadRawContentWithGeneration(VfsVirtualFile.Memory);
+                _ = vfs.UpsertEntries(["Entry B concurrent"], VfsVirtualFile.Memory);
+                bool staleSaveRejected = !controller.SaveRawContent("- Stale overwrite\n", VfsVirtualFile.Memory, expectedGeneration: loadedRaw.Generation);
+                bool preservedAfterStale = vfs.ReadEntries(VfsVirtualFile.Memory).SequenceEqual(["Entry A", "Entry B concurrent"]);
+
+                // Tab switching & history append
+                controller.AppendHistory("打开计算器", "已打开计算器");
+                win.SelectTab(NotesWindowTab.History);
+                bool tabAndHistoryOk = win.SelectedTab == NotesWindowTab.History && controller.HistoryEntries.Count == 1;
+                win.SelectTab(NotesWindowTab.Memory);
+
+                // Clear All memory fires MemoryCleared & empties disk
+                controller.ClearAllMemory();
+                bool clearOk = clearCallbacks == 1 &&
+                               controller.MemoryEntries.Count == 0 &&
+                               controller.PreferenceEntries.Count == 0 &&
+                               vfs.Read(VfsVirtualFile.Memory) == string.Empty &&
+                               vfs.Read(VfsVirtualFile.Preferences) == string.Empty;
+
+                controller.Close();
+                controller.Dispose();
+
+                Check(addOk && delOk && staleSaveRejected && preservedAfterStale && tabAndHistoryOk && clearOk,
+                    "PR45: MemoryNotesWindowController supports two-tab Memory/History UI, exact-entry add/delete, generation-guarded raw save, and Clear All");
+            }
+            finally
+            {
+                try { Directory.Delete(memTmp, recursive: true); } catch { }
+            }
+        }
+
+        // 17e. PR #47: DesktopEnvironmentAdapter multi-display search launcher classification (Classic vs ModernOverlay + stacked displays guard)
+        {
+            PixelRect[] stackedDisplays =
+            [
+                new PixelRect(0, -1080, 1920, 1080),
+                new PixelRect(480, 0, 1440, 900)
+            ];
+            var onBottomDisplay = DesktopEnvironmentAdapter.ClassifySearchLauncherWindow(
+                1042, "SearchHost", isVisible: true, isCloaked: false, new PixelRect(700, 100, 640, 500), stackedDisplays);
+            var offAllDisplays = DesktopEnvironmentAdapter.ClassifySearchLauncherWindow(
+                1043, "SearchHost", isVisible: true, isCloaked: false, new PixelRect(3000, 100, 640, 500), stackedDisplays);
+            var classicMatch = DesktopEnvironmentAdapter.ClassifySearchLauncherWindow(
+                88, "SearchUI", isVisible: true, isCloaked: false, new PixelRect(600, 100, 640, 500), stackedDisplays);
+            var cloakedRejected = DesktopEnvironmentAdapter.ClassifySearchLauncherWindow(
+                99, "StartMenuExperienceHost", isVisible: true, isCloaked: true, new PixelRect(600, 100, 640, 500), stackedDisplays);
+
+            Check(onBottomDisplay is { Handle: 1042, Source: SearchLauncherWindowSource.ModernOverlay } &&
+                  offAllDisplays is null &&
+                  classicMatch is { Handle: 88, Source: SearchLauncherWindowSource.ClassicSearch } &&
+                  cloakedRejected is null,
+                "PR47: DesktopEnvironmentAdapter classifies ClassicSearch vs ModernOverlay and enforces multi-display bounds & cloak guards");
+        }
     }
 
     private static byte[] CreateSplitDarkLightJpeg(int width, int height)

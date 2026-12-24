@@ -215,12 +215,14 @@ public static class WireAndTerraTests
         foreach (string badRecall in new[] { "recall_screen", "recall_screen #0", "recall_screen last 0s", "recall_screen 25:00:00-26:00:00" })
             Reject(badRecall, check, badRecall);
 
-        check(((WaitAction)SkydiveWireProtocol.ParseLine("wait 500").Action).Milliseconds == 500 &&
-              ((WaitAction)SkydiveWireProtocol.ParseLine("wait 2.5s").Action).Milliseconds == 2500 &&
-              ((WaitAction)SkydiveWireProtocol.ParseLine("wait 30000").Action).Milliseconds == 30000,
-            "wire wait ms and seconds");
-        foreach (string badWait in new[] { "wait 0", "wait 30001", "wait 31s", "wait -5" })
-            Reject(badWait, check, badWait);
+        check(((SleepAction)SkydiveWireProtocol.ParseLine("sleep 500").Action) is { Milliseconds: 500, Hard: false } &&
+              ((SleepAction)SkydiveWireProtocol.ParseLine("sleep 2.5s").Action) is { Milliseconds: 2500, Hard: false } &&
+              ((SleepAction)SkydiveWireProtocol.ParseLine("sleep 60000").Action) is { Milliseconds: 60000, Hard: false } &&
+              ((SleepAction)SkydiveWireProtocol.ParseLine("sleep 1000 hard").Action) is { Milliseconds: 1000, Hard: true } &&
+              ((SleepAction)SkydiveWireProtocol.ParseLine("sleep").Action) is { Milliseconds: 0, Hard: false },
+            "wire sleep ms, seconds, bare, and hard mode (skydive_31)");
+        foreach (string badSleep in new[] { "sleep 60001", "sleep 61s", "sleep -5", "sleep hard", "sleep 1000 foo", "wait 500" })
+            Reject(badSleep, check, badSleep);
 
         // 9. clipboard & memory
         check(SkydiveWireProtocol.ParseLine("read_clipboard").Action is ReadClipboardAction, "wire read_clipboard");
@@ -271,15 +273,17 @@ public static class WireAndTerraTests
         // Compact prefixes, sleep, inspect, annotations.clear, resilient stream parser & Tier-2 Turn Header (macOS 3430ada/58397de)
         var compactMove = (MoveAction)SkydiveWireProtocol.ParseLine("move640,420 500").Action;
         var compactScroll = (ScrollAction)SkydiveWireProtocol.ParseLine("scroll400,-50").Action;
-        var compactSleep = (WaitAction)SkydiveWireProtocol.ParseLine("sleep250").Action;
+        var compactSleep = (SleepAction)SkydiveWireProtocol.ParseLine("sleep250").Action;
+        var compactHardSleep = (SleepAction)SkydiveWireProtocol.ParseLine("sleep1000 hard").Action;
         var inspectCmd = SkydiveWireProtocol.ParseLine("inspect");
         var clearAnno = (ClearOverlayAction)SkydiveWireProtocol.ParseLine("annotations.clear").Action;
         check(compactMove is { X: 640, Y: 420, Speed: 500 } &&
               compactScroll is { Dy: 400, Dx: -50 } &&
-              compactSleep is { Milliseconds: 250 } &&
+              compactSleep is { Milliseconds: 250, Hard: false } &&
+              compactHardSleep is { Milliseconds: 1000, Hard: true } &&
               inspectCmd.Action is InspectAction &&
               clearAnno.Scope == "all",
-            "compact prefixes (move640,420 / scroll400,-50 / sleep250), inspect, and annotations.clear");
+            "compact prefixes (move640,420 / scroll400,-50 / sleep250 / sleep1000 hard), inspect, and annotations.clear");
 
         var resilient = SkydiveWireProtocol.Default.CreateResilientStreamParser();
         var rCmds = new List<WireCommand>();
@@ -409,7 +413,7 @@ public static class WireAndTerraTests
         [
             "move", "click", "hold", "release", "text", "press", "hotkey", "scroll",
             "list_windows", "focus_window", "see_screen", "zoom",
-            "recall_screen", "wait", "read_clipboard", "write_clipboard", "read_memory", "patch_memory"
+            "recall_screen", "sleep", "read_clipboard", "write_clipboard", "read_memory", "patch_memory"
         ];
 
         check(overlayTools.All(t => wire.IsOverlayTool(t) && !wire.RequiresPostActionObservation(t)),
