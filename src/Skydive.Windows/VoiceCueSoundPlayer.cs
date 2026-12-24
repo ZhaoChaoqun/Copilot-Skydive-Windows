@@ -275,11 +275,9 @@ public sealed class VoiceCueSoundPlayer : IDisposable
                 output.Play();
 
                 int maxWaitMs = Math.Max(400, cue.DurationMs() + 350);
-                using var cancelReg = ct.Register(() =>
-                {
-                    try { output.Stop(); } catch { }
-                    stoppedTcs.TrySetCanceled(ct);
-                });
+                // Keep the cancellation callback strictly non-blocking so UI-thread Play()/Stop()
+                // never blocks waiting for WASAPI teardown; the worker thread performs Stop()/Dispose().
+                using var cancelReg = ct.Register(() => stoppedTcs.TrySetCanceled(ct));
 
                 bool completed = stoppedTcs.Task.Wait(maxWaitMs);
                 if (!completed || ct.IsCancellationRequested)
