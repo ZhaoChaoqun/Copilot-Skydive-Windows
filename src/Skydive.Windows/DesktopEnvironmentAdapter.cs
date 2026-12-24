@@ -380,7 +380,12 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
                     return await Actions.ReleaseAsync(ct).ConfigureAwait(false);
 
                 case TextAction text:
+                {
+                    var sandboxCheck = ActionGate.VerifyTextContentAllowed(text.Literal);
+                    if (!sandboxCheck.Allowed)
+                        return ToolExecutionResult.Failure(sandboxCheck.Code ?? "qa.sandbox_blocked", sandboxCheck.Message ?? "Blocked by QA sandbox.");
                     return await Actions.TypeTextAsync(text.Literal, ct).ConfigureAwait(false);
+                }
 
                 case PressKeysAction press:
                     return await Actions.PressKeyAsync(press.Key, press.Repeat, ct).ConfigureAwait(false);

@@ -1705,6 +1705,94 @@ internal static class DesktopAgentChecks
             Check(reduceInstant0Fps && hideHooked && reversedCleanly && tornDown0Fps,
                 "v1.18 PR61: Live WPF ComposerFlightController honors Reduce Motion 0-FPS instant settle, mid-flight reversal, and strict 0-FPS teardown");
         }
+
+        // 24. v1.19 Wave 1 (PR #69): Live Windows Named Pipe + AF_UNIX QAAudioFixtureBridge IPC round-trip, ui_snapshot, and microphone-free AudioCaptureEngine override
+        {
+            string nonce = Guid.NewGuid().ToString("N")[..8];
+            var pipeConfig = new QAAudioFixtureConfiguration($@"\\.\pipe\skydive-qa-test-{nonce}", SandboxMode: true);
+            var qaSource = new QAAudioFixtureSource(chunkPeriodSeconds: 0.005);
+            using var qaHost = new DesktopAgentHost(Dispatcher.CurrentDispatcher, telemetryEnabled: false, qaConfig: pipeConfig);
+            var qaRpcHost = new TestQARpcHost(qaHost, qaSource);
+
+            // 24a. Named Pipe round-trip (`ping` + `ui_snapshot`)
+            bool pipePingOk = false;
+            bool pipeSnapOk = false;
+            using (var pipeBridge = new QAAudioFixtureBridge(pipeConfig, qaRpcHost))
+            {
+                pipeBridge.Start();
+                await Task.Delay(30, ct);
+                using var client = new System.IO.Pipes.NamedPipeClientStream(".", pipeConfig.PipeName, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+                await client.ConnectAsync(2000, ct);
+                using var writer = new StreamWriter(client, new System.Text.UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+                using var reader = new StreamReader(client, new System.Text.UTF8Encoding(false), leaveOpen: true);
+
+                await writer.WriteLineAsync("{\"id\":\"p1\",\"cmd\":\"ping\"}");
+                string? pResp = await reader.ReadLineAsync(ct);
+                await writer.WriteLineAsync("{\"id\":\"p2\",\"cmd\":\"ui_snapshot\"}");
+                string? sResp = await reader.ReadLineAsync(ct);
+
+                pipePingOk = pResp is not null && pResp.Contains("\"ok\":true", StringComparison.Ordinal) && pResp.Contains("\"sandbox_mode\":true", StringComparison.Ordinal);
+                pipeSnapOk = sResp is not null && sResp.Contains("\"ok\":true", StringComparison.Ordinal) && sResp.Contains("\"hud_mode\":\"IdleCapsule\"", StringComparison.Ordinal);
+            }
+
+            // 24b. Windows 11 AF_UNIX round-trip (`ping`) + guaranteed socket file unlink on Dispose()
+            string sockDir = Path.Combine(Path.GetTempPath(), "skydive-qa-t");
+            string sockPath = Path.Combine(sockDir, $"s-{nonce}.sock");
+            var unixConfig = new QAAudioFixtureConfiguration(sockPath, SandboxMode: false);
+            bool unixPingOk = false;
+            using (var unixBridge = new QAAudioFixtureBridge(unixConfig, qaRpcHost))
+            {
+                unixBridge.Start();
+                using var sock = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
+                await sock.ConnectAsync(new System.Net.Sockets.UnixDomainSocketEndPoint(sockPath), ct);
+                using var ns = new System.Net.Sockets.NetworkStream(sock, ownsSocket: false);
+                using var writer = new StreamWriter(ns, new System.Text.UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+                using var reader = new StreamReader(ns, new System.Text.UTF8Encoding(false), leaveOpen: true);
+                await writer.WriteLineAsync("{\"id\":\"u1\",\"cmd\":\"ping\"}");
+                string? uResp = await reader.ReadLineAsync(ct);
+                unixPingOk = uResp is not null && uResp.Contains("\"ok\":true", StringComparison.Ordinal);
+            }
+            bool unixUnlinked = !File.Exists(sockPath);
+
+            // 24c. Microphone-free AudioCaptureEngine fixture override runs full RMS/LevelChanged pipeline
+            var fixtureEngine = new AudioCaptureEngine(qaSource.Capture40msChunksAsync);
+            int levelEvents = 0;
+            fixtureEngine.LevelChanged += (_, _) => Interlocked.Increment(ref levelEvents);
+            using var capCts = new CancellationTokenSource();
+            int gotChunks = 0;
+            await foreach (byte[] chunk in fixtureEngine.Capture40msChunksAsync(capCts.Token))
+            {
+                if (chunk.Length == AudioCaptureEngine.ChunkBytes)
+                    gotChunks++;
+                if (gotChunks >= 3)
+                {
+                    capCts.Cancel();
+                    break;
+                }
+            }
+
+            Check(pipePingOk && pipeSnapOk && unixPingOk && unixUnlinked && gotChunks == 3 && levelEvents >= 3 &&
+                  qaHost.IsolatedVfsDirectory is not null && qaHost.IsolatedVfsDirectory.Contains("skydive-qa-sandbox", StringComparison.OrdinalIgnoreCase),
+                "v1.19 PR69: Live Windows Named Pipe + AF_UNIX QAAudioFixtureBridge RPC, socket unlink, isolated VFS, and mic-free AudioCaptureEngine override");
+        }
+    }
+
+    private sealed class TestQARpcHost(DesktopAgentHost host, QAAudioFixtureSource source) : IQARpcHostActions
+    {
+        public bool SandboxMode => true;
+        public string? TelemetryEventsPath => host.TelemetryEventsPath;
+        public string? IsolatedVfsDirectory => host.IsolatedVfsDirectory;
+        public Task StartVoiceAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task StopVoiceAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task<bool> ToggleMuteAsync(CancellationToken ct) => Task.FromResult(true);
+        public Task InterruptAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task StopAllAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task ResetSessionAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task<QAUISnapshot> CaptureUISnapshotAsync(CancellationToken ct) =>
+            Task.FromResult(new QAUISnapshot("IdleCapsule", false, false, "Idle", false, "", false, false, false, "", false, "", false, "", true, QAAudioFixtureSource.MonotonicNowNs()));
+        public Task<QAPlaybackOutcome> PlayWavAsync(string wavPath, string playbackId, CancellationToken ct) =>
+            source.EnqueueWavChunks(playbackId, []);
+        public bool CancelPlayback(string playbackId) => source.CancelPlayback(playbackId);
     }
 
     private static byte[] CreateSplitDarkLightJpeg(int width, int height)
