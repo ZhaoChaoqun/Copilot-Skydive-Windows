@@ -27,6 +27,11 @@ public sealed class SubmittedInkOverlay : FrameworkElement
         _children = new VisualCollection(this) { _visual };
         IsHitTestVisible = false;
         Visibility = Visibility.Collapsed;
+        IsVisibleChanged += (_, _) =>
+        {
+            if (!IsVisible)
+                Stop();
+        };
         Unloaded += (_, _) => Stop();
     }
 

@@ -86,6 +86,7 @@
         </Style>
     </Window.Resources>
 
+    <Grid>
     <StackPanel Margin="12,8,12,14" ContextMenu="{StaticResource HudContextMenu}">
         <!-- State A (Idle Capsule) & State B (Focused Blue-Ring Growing Multi-Line Composing Capsule, PR #57/#59) -->
         <Border x:Name="Bar" HorizontalAlignment="Center" MinHeight="44" Padding="10,4,7,4" CornerRadius="22"
@@ -104,28 +105,25 @@
                            RenderOptions.BitmapScalingMode="HighQuality" Stretch="Uniform" />
                 </Grid>
 
-                <!-- State A: Idle placeholder button ("Control computer") + ephemeral submitted-ink dissolve overlay -->
-                <Grid VerticalAlignment="Center">
-                    <Button x:Name="ComposeButton" Click="Compose" Height="34" Padding="2,0,10,0"
-                            Background="Transparent" BorderThickness="0" Cursor="Hand"
-                            Foreground="#64748B" FontSize="13.5" FontWeight="Normal"
-                            ToolTip="点击输入指令 (Ctrl+Alt+K)" AutomationProperties.Name="输入问题">
-                        <Button.Template>
-                            <ControlTemplate TargetType="Button">
-                                <Border x:Name="Bg" Background="Transparent" Padding="{TemplateBinding Padding}" CornerRadius="14">
-                                    <TextBlock x:Name="Lbl" Text="Control computer" VerticalAlignment="Center"
-                                               Foreground="{TemplateBinding Foreground}" />
-                                </Border>
-                                <ControlTemplate.Triggers>
-                                    <Trigger Property="IsMouseOver" Value="True">
-                                        <Setter TargetName="Lbl" Property="Foreground" Value="#1E293B" />
-                                    </Trigger>
-                                </ControlTemplate.Triggers>
-                            </ControlTemplate>
-                        </Button.Template>
-                    </Button>
-                    <local:SubmittedInkOverlay x:Name="SubmittedInkLayer" HorizontalAlignment="Stretch" VerticalAlignment="Center" Height="34" />
-                </Grid>
+                <!-- State A: Idle placeholder button ("Control computer") -->
+                <Button x:Name="ComposeButton" Click="Compose" Height="34" Padding="2,0,10,0"
+                        Background="Transparent" BorderThickness="0" Cursor="Hand"
+                        Foreground="#64748B" FontSize="13.5" FontWeight="Normal"
+                        ToolTip="点击输入指令 (Ctrl+Alt+K)" AutomationProperties.Name="输入问题">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Bg" Background="Transparent" Padding="{TemplateBinding Padding}" CornerRadius="14">
+                                <TextBlock x:Name="Lbl" Text="Control computer" VerticalAlignment="Center"
+                                           Foreground="{TemplateBinding Foreground}" />
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Lbl" Property="Foreground" Value="#1E293B" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
 
                 <!-- State B: Inline Growing Multi-Line Text Composing Field (308..384 DIP outer / 1..4 lines + scroll + CJK IME guard) -->
                 <Grid x:Name="Editor" Width="216" Margin="2,0,6,0" Visibility="Collapsed" VerticalAlignment="Center">
@@ -201,8 +199,8 @@
 
         <!-- State C/D: Native WPF 6-Petal Blossom Continuous Surface (PR #58/#59/#65) + Minimalist Status/Stop Pill -->
         <StackPanel x:Name="ActiveOrbHost" HorizontalAlignment="Center" Margin="0,16,0,0" Visibility="Collapsed">
-            <!-- Invariant 96x96 transparent canvas envelope (prevents 200% DPI layered-window resize flicker) -->
-            <Grid x:Name="OrbStage" Width="96" Height="96" HorizontalAlignment="Center" Cursor="Hand"
+            <!-- Invariant 96x96 transparent canvas envelope; Background="Transparent" guarantees WPF hit-testing for hover/drag/stop! -->
+            <Grid x:Name="OrbStage" Width="96" Height="96" HorizontalAlignment="Center" Background="Transparent" Cursor="Hand"
                   ToolTip="点击停止语音 · 拖拽移动 · 右键菜单"
                   MouseLeftButtonDown="OrbMouseDown" MouseLeftButtonUp="OrbMouseUp"
                   MouseEnter="OrbMouseEnter" MouseLeave="OrbMouseLeave">
@@ -345,4 +343,9 @@
             </DockPanel>
         </Border>
     </StackPanel>
+
+    <!-- Independent top-level SubmittedInk overlay so 280ms upward dissolve stays visible across Bar -> Blossom transition -->
+    <local:SubmittedInkOverlay x:Name="SubmittedInkLayer" HorizontalAlignment="Center" VerticalAlignment="Top"
+                               Margin="0,16,0,0" Width="280" Height="44" />
+    </Grid>
 </Window>

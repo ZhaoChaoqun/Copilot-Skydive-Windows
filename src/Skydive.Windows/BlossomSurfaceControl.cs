@@ -83,6 +83,8 @@ public sealed class BlossomSurfaceControl : FrameworkElement
             _hasReduceMotionOverride = false;
         }
         _surfaceState = _surfaceState with { ReduceMotion = EffectiveReduceMotion };
+        if (EffectiveReduceMotion)
+            _mood = new BlossomMoodWeights(_surfaceState);
         ReconcileRenderingLoopAndRedraw();
     }
 
@@ -103,7 +105,7 @@ public sealed class BlossomSurfaceControl : FrameworkElement
             ReduceMotion = EffectiveReduceMotion
         };
 
-        if (snapMood || effectiveMuted || effectiveDormant)
+        if (snapMood || effectiveMuted || effectiveDormant || EffectiveReduceMotion)
             _mood = new BlossomMoodWeights(_surfaceState);
         if (effectiveMuted || effectiveDormant)
             _acoustic = default;
@@ -118,9 +120,8 @@ public sealed class BlossomSurfaceControl : FrameworkElement
             return;
 
         _surfaceState = _surfaceState with { VoiceLevel = clamped, ReduceMotion = EffectiveReduceMotion };
-        if (clamped <= BlossomAcousticEngine.NoiseFloor && !_surfaceState.IsWorking)
-            _acoustic = default;
-
+        // PR #58 (Claude P1): NEVER hard-reset _acoustic on brief silent gaps between spoken words;
+        // BlossomAcousticEngine.Step smoothly decays 130-340ms release tails and auto-unhooks at 0 FPS once settled.
         ReconcileRenderingLoopAndRedraw();
     }
 

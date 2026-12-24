@@ -22,6 +22,8 @@ public sealed class DesktopAgentHost : IDisposable
     private readonly VoiceForwardingGate _voiceForwardingGate = new();
     private readonly VoicePartialTranscriptTracker _partialTranscriptTracker = new();
     private readonly VoiceCueSoundPlayer _voiceCuePlayer = new();
+    private long _voiceCueGeneration;
+    private int _emergencyStopInFlight;
     private Task _stopVoiceTask = Task.CompletedTask;
 
     private AzureConnection? _connection;
@@ -578,17 +580,26 @@ public sealed class DesktopAgentHost : IDisposable
             return;
         }
 
+        long startCueGen;
         var cts = new CancellationTokenSource();
         lock (_sync)
         {
+            if (!_voiceForwardingGate.IsCurrent(generation) || _disposed)
+            {
+                cts.Dispose();
+                voice.Dispose();
+                return;
+            }
             _audioEngine = audio;
             _voiceClient = voice;
             _voiceCts = cts;
             _voiceActive = true;
+            startCueGen = Interlocked.Increment(ref _voiceCueGeneration);
         }
 
         voice.Start(audio.Capture40msChunksAsync(cts.Token), cts.Token);
-        _voiceCuePlayer.Play(VoiceCueKind.StartListening);
+        if (Volatile.Read(ref _voiceCueGeneration) == startCueGen && !_disposed)
+            _voiceCuePlayer.Play(VoiceCueKind.StartListening);
         RaiseSnapshot("全双工语音监听中 · 可随时开口或打断");
     }
 
@@ -602,6 +613,7 @@ public sealed class DesktopAgentHost : IDisposable
         CancellationTokenSource? cts;
         Task previousStop;
         bool wasVoiceActive;
+        long stopCueGen = 0;
         lock (_sync)
         {
             wasVoiceActive = _voiceActive || _voiceClient != null;
@@ -612,11 +624,13 @@ public sealed class DesktopAgentHost : IDisposable
             _audioEngine = null;
             _voiceActive = false;
             previousStop = _stopVoiceTask;
+            if (wasVoiceActive)
+                stopCueGen = Interlocked.Increment(ref _voiceCueGeneration);
         }
 
         try { cts?.Cancel(); } catch { }
 
-        if (playCue && wasVoiceActive && !_disposed)
+        if (playCue && wasVoiceActive && !_disposed && Volatile.Read(ref _voiceCueGeneration) == stopCueGen)
             _voiceCuePlayer.Play(VoiceCueKind.StopListening);
 
         Task stopOp = Task.Run(async () =>
@@ -654,29 +668,47 @@ public sealed class DesktopAgentHost : IDisposable
 
     public async Task EmergencyStopAsync(string reason = "user_emergency_stop")
     {
-        bool hadActiveTask = _session?.HasActiveTurn ?? false;
-        bool hadVoice = VoiceActive;
-
-        InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
-        _prewarmCoordinator?.CancelAllPrewarmTasks();
-        // Unified StopAll cue policy (PR #59): play at most ONE cue (.Interrupt when cancelling an active task,
-        // else .StopListening when stopping voice).
-        await StopVoiceAsync(playCue: false).ConfigureAwait(false);
-        if (_session != null)
-            await _session.InterruptAsync(reason).ConfigureAwait(false);
-        if (_desktop != null)
-            await _desktop.ReleaseAllHeldInputsAsync().ConfigureAwait(false);
-
-        if (!_disposed)
+        // Prevent duplicate concurrent Interrupt/StopListening cues and prevent a stale async teardown
+        // from firing a cue after a newer voice session has already started (Codex P1).
+        bool ownsCue = Interlocked.CompareExchange(ref _emergencyStopInFlight, 1, 0) == 0;
+        try
         {
-            if (hadActiveTask)
-                _voiceCuePlayer.Play(VoiceCueKind.Interrupt);
-            else if (hadVoice)
-                _voiceCuePlayer.Play(VoiceCueKind.StopListening);
-        }
+            bool hadActiveTask = _session?.HasActiveTurn ?? false;
+            bool hadVoice;
+            long stopCueGen;
+            lock (_sync)
+            {
+                hadVoice = _voiceActive || _voiceClient != null;
+                stopCueGen = Interlocked.Increment(ref _voiceCueGeneration);
+            }
 
-        TryFlushHtmlReplay();
-        RaiseSnapshot("已紧急停止，所有按住的键位已释放");
+            InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
+            _prewarmCoordinator?.CancelAllPrewarmTasks();
+            await StopVoiceAsync(playCue: false).ConfigureAwait(false);
+            if (_session != null)
+                await _session.InterruptAsync(reason).ConfigureAwait(false);
+            if (_desktop != null)
+                await _desktop.ReleaseAllHeldInputsAsync().ConfigureAwait(false);
+
+            // Re-verify generation + inactive voice before emitting the single unified StopAll cue
+            // (note: StopVoiceAsync incremented _voiceCueGeneration by at most 1 when hadVoice was true).
+            long expectedMaxGen = hadVoice ? stopCueGen + 1 : stopCueGen;
+            if (ownsCue && !_disposed && !_voiceActive && Volatile.Read(ref _voiceCueGeneration) <= expectedMaxGen)
+            {
+                if (hadActiveTask)
+                    _voiceCuePlayer.Play(VoiceCueKind.Interrupt);
+                else if (hadVoice)
+                    _voiceCuePlayer.Play(VoiceCueKind.StopListening);
+            }
+
+            TryFlushHtmlReplay();
+            RaiseSnapshot("已紧急停止，所有按住的键位已释放");
+        }
+        finally
+        {
+            if (ownsCue)
+                Interlocked.Exchange(ref _emergencyStopInFlight, 0);
+        }
     }
 
     public Task ClearOverlaysAsync()

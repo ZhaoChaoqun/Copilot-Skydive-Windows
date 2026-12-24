@@ -1599,16 +1599,29 @@ internal static class DesktopAgentChecks
 
                 blossomHud.SubmittedInkOverlayForTesting.Play(SubmittedInkSnapshot.Create("测试提交溶解", 240.0), reduceMotionOverride: false);
                 bool inkStarted = blossomHud.SubmittedInkOverlayForTesting.IsAnimatingForTesting;
+                blossomHud.SubmittedInkOverlayForTesting.Visibility = Visibility.Collapsed;
+                bool inkStoppedOnHide = !blossomHud.SubmittedInkOverlayForTesting.IsAnimatingForTesting;
                 blossomHud.SubmittedInkOverlayForTesting.Stop();
-                bool inkStoppedCleanly = !blossomHud.SubmittedInkOverlayForTesting.IsAnimatingForTesting;
+                bool inkStoppedCleanly = inkStoppedOnHide && !blossomHud.SubmittedInkOverlayForTesting.IsAnimatingForTesting;
 
-                // 22b. BlossomStatusPill concise command/status labels + Muted Unmute + Stop visible even on error (PR #65)
+                // 22b. BlossomStatusPill concise command/status labels + Muted Unmute + Stop visible even on error (PR #65) + live WPF hit-test
                 blossomHud.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Listening, "Listening", "", "", 1, 0, [], true, true, true));
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                bool listeningPill = blossomHud.BlossomStatusPill.Visibility == Visibility.Visible &&
+                bool orbStageHitTestable = VisualTreeHelper.HitTest(blossomHud.OrbStage, new System.Windows.Point(48, 48)) is not null;
+                bool listeningPill = orbStageHitTestable &&
+                                     blossomHud.BlossomStatusPill.Visibility == Visibility.Visible &&
                                      blossomHud.BlossomPillLabel.Text == "Listening" &&
                                      blossomHud.BlossomStopButton.Visibility == Visibility.Visible &&
                                      blossomHud.BlossomUnmuteButton.Visibility == Visibility.Collapsed;
+
+                // Reduce Motion mood snap: Working -> Listening immediately snaps mood weights without freezing on Working palette
+                blossomHud.BlossomSurfaceForTesting.SetReduceMotionOverrideForTesting(true);
+                blossomHud.BlossomSurfaceForTesting.UpdateMode(isVoiceActive: false, isWorking: true, isMuted: false, isDormant: false);
+                blossomHud.BlossomSurfaceForTesting.UpdateMode(isVoiceActive: true, isWorking: false, isMuted: false, isDormant: false);
+                bool reduceMotionMoodSnapped = blossomHud.BlossomSurfaceForTesting.CurrentMoodWeightsForTesting.Listening == 1.0 &&
+                                               blossomHud.BlossomSurfaceForTesting.CurrentMoodWeightsForTesting.Working == 0.0 &&
+                                               !blossomHud.BlossomSurfaceForTesting.IsRenderingHookedForTesting;
+                blossomHud.BlossomSurfaceForTesting.SetReduceMotionOverrideForTesting(null);
 
                 blossomHud.SetVoiceMutedForTesting(true);
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
@@ -1646,7 +1659,7 @@ internal static class DesktopAgentChecks
                 bool trayToggledTrue = trayCheck.VoiceCueSoundsEnabled;
 
                 Check(multiLineExpanded && inkStarted && inkStoppedCleanly &&
-                      listeningPill && mutedPill && workingAndErrorStop &&
+                      listeningPill && reduceMotionMoodSnapped && mutedPill && workingAndErrorStop &&
                       springHooked && springSettled0Fps &&
                       trayInitialFalse && trayToggledTrue,
                     "v1.17 Wave 2B: Live WPF 6-petal Blossom 0-FPS self-pause, spring recoil, Status+Stop pill (error-safe), Growing Composer, SubmittedInk, and Tray Voice Cue toggle");
