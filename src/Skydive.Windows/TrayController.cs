@@ -40,6 +40,7 @@ public sealed class TrayController : IDisposable
     private readonly MenuItem _composeMenuItem;
     private readonly MenuItem _agentModeMenuItem;
     private readonly MenuItem _overlayCapturableMenuItem;
+    private readonly MenuItem _voiceCueSoundsMenuItem;
     private readonly MenuItem _displaysMenuItem;
     private readonly MenuItem _speedFastItem;
     private readonly MenuItem _speedBalancedItem;
@@ -61,6 +62,7 @@ public sealed class TrayController : IDisposable
     public event Action? QuickComposeRequested;
     public event Action<bool>? DesktopAgentModeToggled;
     public event Action<bool>? OverlayCapturableToggled;
+    public event Action<bool>? VoiceCueSoundsToggled;
     public event Action<Skydive.Core.CursorSpeedPreset>? CursorSpeedSelected;
     public event Action<Skydive.Core.ClickEffectStyle>? ClickEffectStyleSelected;
     public event Action? PreviewClickEffectRequested;
@@ -76,7 +78,8 @@ public sealed class TrayController : IDisposable
         Window? ownerWindow = null,
         bool desktopAgentModeEnabled = false,
         bool? overlayCapturable = null,
-        Skydive.Core.ClickEffectStyle? clickEffectStyle = null)
+        Skydive.Core.ClickEffectStyle? clickEffectStyle = null,
+        bool? voiceCueSoundsEnabled = null)
     {
         if (ownerWindow != null)
         {
@@ -117,6 +120,14 @@ public sealed class TrayController : IDisposable
             IsChecked = overlayCapturable ?? ScreenCaptureService.DefaultOverlayCapturable
         };
         _overlayCapturableMenuItem.Click += (_, _) => OverlayCapturableToggled?.Invoke(_overlayCapturableMenuItem.IsChecked);
+
+        _voiceCueSoundsMenuItem = new MenuItem
+        {
+            Header = "语音启停提示音",
+            IsCheckable = true,
+            IsChecked = voiceCueSoundsEnabled ?? Skydive.Core.SkydiveEnvConfig.ResolveVoiceCueSoundsEnabled()
+        };
+        _voiceCueSoundsMenuItem.Click += (_, _) => VoiceCueSoundsToggled?.Invoke(_voiceCueSoundsMenuItem.IsChecked);
 
         var emergencyStopItem = new MenuItem { Header = "中断当前任务 (双击 Esc)" };
         emergencyStopItem.Click += (_, _) => EmergencyStopRequested?.Invoke();
@@ -183,6 +194,7 @@ public sealed class TrayController : IDisposable
         _contextMenu.Items.Add(new Separator());
         _contextMenu.Items.Add(_agentModeMenuItem);
         _contextMenu.Items.Add(_overlayCapturableMenuItem);
+        _contextMenu.Items.Add(_voiceCueSoundsMenuItem);
         _contextMenu.Items.Add(_displaysMenuItem);
         _contextMenu.Items.Add(speedMenu);
         _contextMenu.Items.Add(_clickEffectMenuItem);
@@ -271,6 +283,12 @@ public sealed class TrayController : IDisposable
     {
         get => RunOnUi(() => _overlayCapturableMenuItem.IsChecked);
         set => RunOnUi(() => _overlayCapturableMenuItem.IsChecked = value);
+    }
+
+    public bool VoiceCueSoundsEnabled
+    {
+        get => RunOnUi(() => _voiceCueSoundsMenuItem.IsChecked);
+        set => RunOnUi(() => _voiceCueSoundsMenuItem.IsChecked = value);
     }
 
     public void SetCursorSpeedPreset(Skydive.Core.CursorSpeedPreset preset)

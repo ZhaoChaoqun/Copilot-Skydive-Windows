@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -34,15 +35,15 @@ public partial class HudWindow : Window
     private bool _isLayoutTransitioning;
     private readonly SkydiveAudioLevelEma _audioEma = new(alpha: 0.25);
     private readonly AudioMeterModel _audioMeter = new();
-    private readonly DispatcherTimer _orbFrameTimer;
-    private readonly Stopwatch _orbClock = Stopwatch.StartNew();
+    private readonly BlossomStatusPillModel _statusPillModel = new();
     private bool _agentBusy;
     private bool _agentVoiceActive;
     private bool _agentVoiceMuted;
     private bool _agentVoiceDormant;
     private bool _orbHovered;
     private bool _orbWorkingVisual;
-    private bool _orbRotating;
+    private bool _isImeComposing;
+    private string _voiceHotkeyLabel = "Ctrl+Alt+Space";
     private SkydiveOrbRenderCadence _currentOrbCadence = SkydiveOrbRenderCadence.Paused;
     private DateTimeOffset _lastEscUtc = DateTimeOffset.MinValue;
     private double _center;
@@ -55,9 +56,6 @@ public partial class HudWindow : Window
 
     private static readonly SolidColorBrush IdleBorderBrush = Freeze(new SolidColorBrush(Color.FromArgb(0xE8, 0xFF, 0xFF, 0xFF)));
     private static readonly SolidColorBrush FocusBorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x3B, 0x82, 0xF6)));
-    private static readonly Color ListeningHaloColor = Color.FromRgb(0x29, 0xC7, 0xFF);
-    private static readonly Color WorkingHaloColor = Color.FromRgb(0x6B, 0x80, 0xFF);
-    private static readonly Color MutedHaloColor = Color.FromRgb(0x8F, 0x99, 0xAD);
 
     public HudWindow() : this(null) { }
 
@@ -66,11 +64,6 @@ public partial class HudWindow : Window
         var work = SystemParameters.WorkArea;
         _center = work.Left + work.Width / 2;
         InitializeComponent();
-        _orbFrameTimer = new DispatcherTimer(DispatcherPriority.Render, Dispatcher)
-        {
-            Interval = TimeSpan.FromSeconds(1.0 / SkydiveOrbRenderCadence.ActiveFps)
-        };
-        _orbFrameTimer.Tick += OnOrbFrameTick;
         _anchorTop = work.Top + 8;
         Top = _anchorTop;
         Panel = assistant == null ? new MainWindow() : new MainWindow(assistant);
@@ -93,7 +86,16 @@ public partial class HudWindow : Window
         Assistant.StopButton.IsEnabledChanged += (_, _) => SyncHudMode();
         DependencyPropertyDescriptor.FromProperty(VisibilityProperty, typeof(UIElement))
             ?.AddValueChanged(Assistant.VoiceStrip, (_, _) => SyncHudMode());
-        Draft.TextChanged += (_, _) => UpdateActions();
+        Draft.TextChanged += (_, _) =>
+        {
+            UpdateGrowingComposerLayout();
+            UpdateActions();
+        };
+        // PR #57 CJK IME guard: track active IME composition so Return/Esc pass through to candidate selection.
+        TextCompositionManager.AddPreviewTextInputStartHandler(Draft, (_, _) => _isImeComposing = true);
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(Draft, (_, e) => _isImeComposing = !string.IsNullOrEmpty(e.TextComposition?.CompositionText));
+        TextCompositionManager.AddPreviewTextInputHandler(Draft, (_, _) => _isImeComposing = false);
+        Draft.LostKeyboardFocus += (_, _) => _isImeComposing = false;
         StateChanged += (_, _) =>
         {
             if (WindowState == WindowState.Minimized)
@@ -161,7 +163,11 @@ public partial class HudWindow : Window
             this,
             desktopAgentModeEnabled: _agentHost.DesktopAgentMode,
             overlayCapturable: _agentHost.OverlayCapturable,
-            clickEffectStyle: _agentHost.ClickEffectStyle);
+            clickEffectStyle: _agentHost.ClickEffectStyle,
+            voiceCueSoundsEnabled: _agentHost.VoiceCueSoundsEnabled);
+        _voiceHotkeyLabel = string.IsNullOrWhiteSpace(report.VoiceToggle.ActiveCombo)
+            ? "Ctrl+Alt+Space"
+            : report.VoiceToggle.ActiveCombo;
         _tray.UpdateHotKeyLabels(report.VoiceToggle.ActiveCombo, report.TextCompose.ActiveCombo);
         _tray.ToggleHudRequested += () => Dispatcher.InvokeAsync(() =>
         {
@@ -179,6 +185,7 @@ public partial class HudWindow : Window
         });
         _tray.DesktopAgentModeToggled += enabled => Dispatcher.InvokeAsync(() => SetAgentMode(enabled));
         _tray.OverlayCapturableToggled += enabled => Dispatcher.InvokeAsync(() => ApplyCaptureAffinity(enabled));
+        _tray.VoiceCueSoundsToggled += enabled => Dispatcher.InvokeAsync(() => _agentHost.VoiceCueSoundsEnabled = enabled);
         _tray.CursorSpeedSelected += preset => Dispatcher.InvokeAsync(() => _agentHost.CursorSpeed = preset);
         _tray.ClickEffectStyleSelected += style => Dispatcher.InvokeAsync(() => _agentHost.SetClickEffectStyle(style, persist: true));
         _tray.PreviewClickEffectRequested += () => Dispatcher.InvokeAsync(() => _agentHost.PreviewClickEffect());
@@ -216,8 +223,29 @@ public partial class HudWindow : Window
 
     internal void ApplyAgentSnapshot(AgentHudSnapshot snapshot)
     {
+        bool wasBusy = _agentBusy;
         _agentBusy = snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
         _agentVoiceActive = snapshot.VoiceActive;
+
+        // PR #59 + #65: Status Pill shows ONLY concise status/command labels, NEVER assistant prose narration.
+        if (_agentBusy)
+        {
+            if (!wasBusy)
+                _statusPillModel.BeginResponseTurn();
+
+            string conciseLabel = snapshot.State switch
+            {
+                AgentSessionState.Thinking => "Thinking…",
+                AgentSessionState.Observing => "Observing…",
+                AgentSessionState.Executing => FormatConciseWorkingLabel(snapshot.StatusText),
+                _ => "Working"
+            };
+            _statusPillModel.SetTaskTitle(conciseLabel);
+        }
+        else
+        {
+            _statusPillModel.ClearTaskTitle();
+        }
 
         string compactLabel = snapshot.State switch
         {
@@ -237,6 +265,33 @@ public partial class HudWindow : Window
 
         _tray?.UpdateTooltip($"Skydive · {snapshot.StatusText}");
         SyncHudMode();
+    }
+
+    private static string FormatConciseWorkingLabel(string? statusText)
+    {
+        if (string.IsNullOrWhiteSpace(statusText))
+            return "Working";
+        string trimmed = statusText.Trim();
+        if (trimmed.StartsWith("Running ", StringComparison.OrdinalIgnoreCase))
+        {
+            string tool = trimmed["Running ".Length..].TrimEnd('.', '…', ' ');
+            return tool.ToLowerInvariant() switch
+            {
+                "move" => "Moving pointer",
+                "click" => "Clicking",
+                "scroll" => "Scrolling",
+                "text" => "Typing",
+                "press" => "Pressing key",
+                "hotkey" => "Pressing hotkey",
+                "hold" => "Holding input",
+                "release" => "Releasing input",
+                "see_screen" or "zoom" or "recall_screen" or "inspect" => "Inspecting screen",
+                "draw_shape" or "label" or "platter" or "canvas" or "highlight" or "show_card" or "eraser" => "Annotating",
+                "clear" or "clear_annotations" or "clear_shapes" => "Clearing annotations",
+                _ => "Working"
+            };
+        }
+        return BlossomStatusPillModel.FormatTaskTitle(trimmed);
     }
 
     /// <summary>
@@ -273,8 +328,12 @@ public partial class HudWindow : Window
     }
 
     internal SkydiveOrbRenderCadence CurrentOrbCadence => _currentOrbCadence;
-    internal bool IsOrbAnimationTimerRunning => _orbFrameTimer.IsEnabled;
+    internal bool IsOrbAnimationTimerRunning => BlossomSurface.IsRenderingHookedForTesting;
     internal double CurrentOrbSmoothedAudioForTesting => _audioEma.Smoothed;
+    internal BlossomSurfaceControl BlossomSurfaceForTesting => BlossomSurface;
+    internal SubmittedInkOverlay SubmittedInkOverlayForTesting => SubmittedInkLayer;
+    internal BlossomStatusPillModel StatusPillModelForTesting => _statusPillModel;
+    internal bool IsImeComposingForTesting { get => _isImeComposing; set => _isImeComposing = value; }
     internal Rect CurrentHudBoundsForTesting => new(Left, Top, ActualWidth, ActualHeight);
     internal double AnchorCenterXForTesting => _center;
     internal double AnchorTopYForTesting => _anchorTop;
@@ -326,12 +385,11 @@ public partial class HudWindow : Window
             _audioMeter.Reset();
             _audioEma.Reset();
             _currentOrbCadence = SkydiveOrbRenderCadence.Paused;
-            if (_orbFrameTimer.IsEnabled)
-                _orbFrameTimer.Stop();
+            BlossomSurface.ResetToRest();
             return;
         }
 
-        // Deadband & peak-only suppression via AudioMeterModel (PR #26):
+        // Deadband & peak-only suppression via AudioMeterModel (PR #26 + #58):
         // unchanged RMS or sub-0.005 room silence emits zero redundant visual invalidations.
         if (!_audioMeter.Update((float)rms, (float)peak))
             return;
@@ -344,103 +402,53 @@ public partial class HudWindow : Window
         if (ActiveOrbHost.Visibility != Visibility.Visible)
         {
             _currentOrbCadence = SkydiveOrbRenderCadence.Paused;
-            if (_orbFrameTimer.IsEnabled)
-                _orbFrameTimer.Stop();
             _audioEma.Reset(0.0);
+            BlossomSurface.ResetToRest();
             return;
         }
 
-        SkydiveOrbState orbState = _orbWorkingVisual ? SkydiveOrbState.Working : SkydiveOrbState.Listening;
         bool isMuted = !_orbWorkingVisual && _agentVoiceMuted;
-        var cadence = SkydiveOrbRenderCadence.Resolve(
-            orbState: orbState,
+        bool isDormant = !_orbWorkingVisual && _agentVoiceDormant;
+        BlossomSurface.SetHovered(_orbHovered);
+        BlossomSurface.UpdateMode(
+            isVoiceActive: !_orbWorkingVisual,
+            isWorking: _orbWorkingVisual,
             isMuted: isMuted,
-            isHovered: _orbHovered,
-            audioLevel: _audioMeter.AudioRms,
-            isDormant: _agentVoiceDormant);
-        _currentOrbCadence = cadence;
+            isDormant: isDormant,
+            snapMood: isMuted || isDormant);
+        BlossomSurface.UpdateAudioLevel(_audioMeter.AudioRms);
 
-        if (cadence.IsPaused)
+        BlossomFrameCadence blossomCadence = BlossomSurface.CurrentCadence;
+        _currentOrbCadence = blossomCadence switch
         {
-            if (_orbFrameTimer.IsEnabled)
-                _orbFrameTimer.Stop();
+            BlossomFrameCadence.Paused => SkydiveOrbRenderCadence.Paused,
+            BlossomFrameCadence.Tail => SkydiveOrbRenderCadence.FromFps(SkydiveOrbRenderCadence.QuietBreathingFps),
+            _ => SkydiveOrbRenderCadence.FromFps(SkydiveOrbRenderCadence.ActiveFps)
+        };
 
-            // PR #26: unconditionally reset EMA smoother to 0.0 when paused so muted/silent/dormant
-            // states never leave a frozen partial halo or acoustic ripple ring.
-            _ = SkydiveOrbRenderCadence.ResolveSmoothedAudioLevel(
-                _audioEma,
-                _audioMeter.AudioRms,
-                reactsToAudioLevel: !_orbWorkingVisual && !isMuted,
-                cadence: cadence);
-
-            ListeningOrbScale.ScaleX = ListeningOrbScale.ScaleY = 1.0;
-            OrbImageScale.ScaleX = OrbImageScale.ScaleY = 1.0;
-            OrbHaloScale.ScaleX = OrbHaloScale.ScaleY = 1.0;
-            OrbRippleScale.ScaleX = OrbRippleScale.ScaleY = 1.0;
-            OrbHalo.Opacity = _orbWorkingVisual ? 0.30 : (isMuted ? 0.12 : 0.24);
-            OrbRippleRing.Opacity = (_orbWorkingVisual || isMuted) ? 0.0 : 0.25;
-            Dot1Scale.ScaleY = Dot2Scale.ScaleY = Dot3Scale.ScaleY = 1.0;
-            return;
-        }
-
-        var interval = cadence.MinimumInterval ?? TimeSpan.FromSeconds(1.0 / SkydiveOrbRenderCadence.QuietBreathingFps);
-        if (_orbFrameTimer.Interval != interval)
-            _orbFrameTimer.Interval = interval;
-        if (!_orbFrameTimer.IsEnabled)
-            _orbFrameTimer.Start();
-
-        RenderOrbFrameStep(cadence);
-    }
-
-    private void OnOrbFrameTick(object? sender, EventArgs e)
-    {
-        if (ActiveOrbHost.Visibility != Visibility.Visible || _currentOrbCadence.IsPaused)
-        {
-            _orbFrameTimer.Stop();
-            return;
-        }
-
-        RenderOrbFrameStep(_currentOrbCadence);
-    }
-
-    private void RenderOrbFrameStep(SkydiveOrbRenderCadence cadence)
-    {
-        bool reactsToAudio = !_orbWorkingVisual && !_agentVoiceMuted;
         double level = SkydiveOrbRenderCadence.ResolveSmoothedAudioLevel(
             _audioEma,
             _audioMeter.AudioRms,
-            reactsToAudioLevel: reactsToAudio,
-            cadence: cadence);
+            reactsToAudioLevel: !_orbWorkingVisual && !isMuted && !isDormant,
+            cadence: _currentOrbCadence);
 
-        double t = _orbClock.Elapsed.TotalSeconds;
-        if (_orbWorkingVisual)
+        if (_currentOrbCadence.IsPaused || _orbWorkingVisual)
         {
-            double breath = 1.0 + 0.015 * Math.Sin(t * 3.1);
-            OrbImageScale.ScaleX = OrbImageScale.ScaleY = breath;
-            OrbHaloScale.ScaleX = OrbHaloScale.ScaleY = breath;
-            OrbHalo.Opacity = 0.30;
-            OrbRippleRing.Opacity = 0.0;
             Dot1Scale.ScaleY = Dot2Scale.ScaleY = Dot3Scale.ScaleY = 1.0;
-            return;
         }
-
-        double motionScale = 1.0 + 0.010 * Math.Sin(t * 2.2) + Math.Min(0.075, level * 0.085);
-        ListeningOrbScale.ScaleX = ListeningOrbScale.ScaleY = 1.0 + level * 0.05;
-        OrbImageScale.ScaleX = OrbImageScale.ScaleY = motionScale;
-        OrbHaloScale.ScaleX = OrbHaloScale.ScaleY = motionScale;
-        OrbHalo.Opacity = 0.22 + level * 0.20;
-        OrbRippleScale.ScaleX = OrbRippleScale.ScaleY = 1.0 + level * 0.16;
-        OrbRippleRing.Opacity = 0.25 + level * 0.55;
-        Dot1Scale.ScaleY = 1.0 + level * 0.9;
-        Dot2Scale.ScaleY = 1.0 + level * 1.5;
-        Dot3Scale.ScaleY = 1.0 + level * 1.0;
+        else
+        {
+            Dot1Scale.ScaleY = 1.0 + level * 0.9;
+            Dot2Scale.ScaleY = 1.0 + level * 1.5;
+            Dot3Scale.ScaleY = 1.0 + level * 1.0;
+        }
     }
 
     /// <summary>
-    /// Synchronizes the Hybrid Liquid Glass Capsule + 2-State Scheme B1 Crystal Orb HUD (macOS 1fa7bdf):
-    /// - Idle / Composing: Liquid Glass capsule at 0fps (no animation timers).
-    /// - Listening / Muted: `skydive_listening.png` crystal orb + EMA RMS ripple (or muted dimmed + corner badge).
-    /// - Working: `skydive_responding.png` ribbon orb crossfaded in-place (`0.30s`) with smooth `9.5s/rev` rotation.
+    /// Synchronizes the Hybrid Liquid Glass Capsule + Native WPF 6-Petal Blossom HUD (PR #58/#59/#65):
+    /// - Idle / Composing: Liquid Glass growing capsule at 0fps (no animation timers).
+    /// - Listening / Muted: 6-petal Blossom surface in luminous cyan / calm slate + minimalist Status/Stop pill.
+    /// - Working: 6-petal Blossom surface in iridescent violet-blue + concise command label + Stop pill.
     /// </summary>
     private void SyncHudMode()
     {
@@ -467,13 +475,13 @@ public partial class HudWindow : Window
             AgentPillStatus.Visibility = useAgentPill ? Visibility.Visible : Visibility.Collapsed;
             WindowPermission.Visibility = legacyVoice ? Visibility.Visible : Visibility.Collapsed;
             StopButton.Visibility = Visibility.Visible;
-            SyncSchemeB1OrbVisual(isWorking, isMuted: !isWorking && _agentVoiceMuted);
+            SyncBlossomOrbAndStatusPill(isWorking, isMuted: !isWorking && _agentVoiceMuted, pureDesktopAgentOrb);
             RefreshOrbCadenceAndFrame();
         }
         else
         {
-            StopWorkingOrbRotation();
-            _orbFrameTimer.Stop();
+            BlossomStatusPill.Visibility = Visibility.Collapsed;
+            BlossomSurface.ResetToRest();
             _currentOrbCadence = SkydiveOrbRenderCadence.Paused;
             _audioMeter.Reset();
             _audioEma.Reset();
@@ -492,6 +500,110 @@ public partial class HudWindow : Window
 
         UpdateActions();
         ReconcileHudLayoutSynchronously();
+    }
+
+    private void SyncBlossomOrbAndStatusPill(bool isWorking, bool isMuted, bool pureDesktopAgentOrb)
+    {
+        _orbWorkingVisual = isWorking;
+        MutedBadge.Visibility = (!isWorking && isMuted) ? Visibility.Visible : Visibility.Collapsed;
+        OrbStage.ToolTip = isWorking
+            ? "点击中断当前任务 (双击 Esc) · 拖拽移动"
+            : (isMuted ? "语音已静音 · 点击停止语音 · 拖拽移动" : "点击停止语音 · 拖拽移动 · 右键菜单");
+
+        bool hasError = Card.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(Reply.Text);
+        var hudMode = isWorking ? BlossomHudSurfaceMode.WorkingBlossom : BlossomHudSurfaceMode.ListeningBlossom;
+        var presentation = BlossomStatusPillPresentation.Resolve(
+            hudMode: hudMode,
+            isMuted: isMuted,
+            taskTitle: _statusPillModel.TaskTitle,
+            hasError: hasError,
+            hotkeyLabel: _voiceHotkeyLabel);
+
+        bool showBlossomPill = pureDesktopAgentOrb && presentation.IsVisible;
+        BlossomStatusPill.Visibility = showBlossomPill ? Visibility.Visible : Visibility.Collapsed;
+        if (showBlossomPill)
+        {
+            BlossomPillLabel.Text = presentation.Label;
+            BlossomUnmuteButton.Visibility = presentation.ShowsUnmuteButton ? Visibility.Visible : Visibility.Collapsed;
+            if (!string.IsNullOrEmpty(presentation.UnmuteHelpText))
+                BlossomUnmuteButton.ToolTip = presentation.UnmuteHelpText;
+            BlossomStopButton.Visibility = presentation.ShowsStopButton ? Visibility.Visible : Visibility.Collapsed;
+            BlossomStopButton.ToolTip = presentation.StopHelpText;
+        }
+    }
+
+    private void UnmuteFromBlossomPill(object sender, RoutedEventArgs e)
+    {
+        if (_agentHost != null)
+            _agentHost.VoiceMuted = false;
+        _agentVoiceMuted = false;
+        SyncHudMode();
+    }
+
+    private void UpdateGrowingComposerLayout()
+    {
+        string text = Draft.Text ?? string.Empty;
+        bool isEmpty = text.Length == 0;
+        double dpiScale = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        if (!double.IsFinite(dpiScale) || dpiScale <= 0)
+            dpiScale = 1.0;
+
+        var typeface = new Typeface(Draft.FontFamily, Draft.FontStyle, Draft.FontWeight, Draft.FontStretch);
+        double fontSize = Draft.FontSize > 0 ? Draft.FontSize : 13.5;
+
+        double longestUnwrappedWidth = 0.0;
+        double lineHeight = Math.Ceiling(fontSize * 1.38);
+        int lineCount = 1;
+
+        if (!isEmpty)
+        {
+            string normalized = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+            foreach (string rawLine in normalized.Split('\n'))
+            {
+                var lineFt = new FormattedText(
+                    rawLine.Length == 0 ? " " : rawLine,
+                    CultureInfo.CurrentUICulture,
+                    FlowDirection.LeftToRight,
+                    typeface,
+                    fontSize,
+                    Brushes.Black,
+                    dpiScale);
+                if (lineFt.WidthIncludingTrailingWhitespace > longestUnwrappedWidth)
+                    longestUnwrappedWidth = lineFt.WidthIncludingTrailingWhitespace;
+                if (lineFt.Height > lineHeight)
+                    lineHeight = lineFt.Height;
+            }
+
+            double probeEditorWidth = Math.Clamp(
+                longestUnwrappedWidth + GrowingComposerPolicy.DefaultCaretBreathingMarginDip,
+                216.0,
+                292.0);
+            var wrappedFt = new FormattedText(
+                normalized.EndsWith('\n') ? normalized + " " : normalized,
+                CultureInfo.CurrentUICulture,
+                FlowDirection.LeftToRight,
+                typeface,
+                fontSize,
+                Brushes.Black,
+                dpiScale)
+            {
+                MaxTextWidth = probeEditorWidth
+            };
+            lineCount = Math.Max(1, (int)Math.Ceiling(wrappedFt.Height / Math.Max(12.0, lineHeight)));
+        }
+
+        var layout = GrowingComposerPolicy.ComputeLayoutFromMeasurements(
+            isEmpty: isEmpty,
+            longestUnwrappedLineWidthDip: longestUnwrappedWidth,
+            measuredLineCount: lineCount,
+            lineHeightDip: lineHeight);
+
+        // Map outer capsule width (308..384 DIP) to inner Editor width (216..292 DIP).
+        double innerEditorWidth = Math.Clamp(layout.WidthDip - 92.0, 216.0, 292.0);
+        if (Math.Abs(Editor.Width - innerEditorWidth) > 0.5)
+            Editor.Width = innerEditorWidth;
+        Draft.VerticalScrollBarVisibility = layout.IsScrollable ? ScrollBarVisibility.Auto : ScrollBarVisibility.Hidden;
+        Bar.CornerRadius = new CornerRadius(layout.IsMultiline ? 18.0 : 22.0);
     }
 
     /// <summary>
@@ -585,57 +697,6 @@ public partial class HudWindow : Window
             Left = clampedLeft;
         if (double.IsFinite(_anchorTop) && Math.Abs(Top - _anchorTop) > 0.25)
             Top = _anchorTop;
-    }
-
-    private void SyncSchemeB1OrbVisual(bool isWorking, bool isMuted)
-    {
-        bool stateChanged = _orbWorkingVisual != isWorking;
-        _orbWorkingVisual = isWorking;
-
-        double targetListeningOpacity = isWorking ? 0.0 : (isMuted ? 0.66 : 1.0);
-        double targetWorkingOpacity = isWorking ? 1.0 : 0.0;
-        var fadeDuration = new Duration(TimeSpan.FromSeconds(stateChanged ? 0.30 : 0.20));
-
-        ListeningOrbImage.BeginAnimation(OpacityProperty, new DoubleAnimation(targetListeningOpacity, fadeDuration));
-        WorkingOrbImage.BeginAnimation(OpacityProperty, new DoubleAnimation(targetWorkingOpacity, fadeDuration));
-
-        OrbHaloInner.Color = isWorking
-            ? WorkingHaloColor
-            : (isMuted ? MutedHaloColor : ListeningHaloColor);
-        OrbHalo.Opacity = isWorking ? 0.30 : (isMuted ? 0.12 : 0.24);
-        OrbRippleRing.Opacity = (!isWorking && !isMuted) ? 0.32 : 0.0;
-        MutedBadge.Visibility = (!isWorking && isMuted) ? Visibility.Visible : Visibility.Collapsed;
-
-        OrbStage.ToolTip = isWorking
-            ? "点击中断当前任务 (双击 Esc) · 拖拽移动"
-            : (isMuted ? "语音已静音 · 点击停止语音 · 拖拽移动" : "点击停止语音 · 拖拽移动 · 右键菜单");
-
-        if (isWorking)
-            StartWorkingOrbRotation();
-        else
-            StopWorkingOrbRotation();
-    }
-
-    private void StartWorkingOrbRotation()
-    {
-        if (_orbRotating) return;
-        _orbRotating = true;
-        double startAngle = WorkingOrbRotate.Angle % 360.0;
-        var spin = new DoubleAnimation(startAngle, startAngle + 360.0, new Duration(TimeSpan.FromSeconds(9.5)))
-        {
-            RepeatBehavior = RepeatBehavior.Forever
-        };
-        Timeline.SetDesiredFrameRate(spin, (int)SkydiveOrbRenderCadence.ActiveFps);
-        WorkingOrbRotate.BeginAnimation(RotateTransform.AngleProperty, spin);
-    }
-
-    private void StopWorkingOrbRotation()
-    {
-        if (!_orbRotating) return;
-        _orbRotating = false;
-        double currentAngle = WorkingOrbRotate.Angle % 360.0;
-        WorkingOrbRotate.BeginAnimation(RotateTransform.AngleProperty, null);
-        WorkingOrbRotate.Angle = currentAngle;
     }
 
     private void OrbMouseEnter(object sender, MouseEventArgs e)
@@ -766,6 +827,9 @@ public partial class HudWindow : Window
         Card.Visibility = showCard ? Visibility.Visible : Visibility.Collapsed;
         if (showCard)
             Reply.ScrollToEnd();
+        // PR #65: keep BlossomStatusPill Stop/Unmute accessible even when an error card appears!
+        if (ActiveOrbHost.Visibility == Visibility.Visible)
+            SyncBlossomOrbAndStatusPill(_orbWorkingVisual, isMuted: !_orbWorkingVisual && _agentVoiceMuted, pureDesktopAgentOrb: UseDesktopAgent && !legacyVoice && !legacyBusy);
         SyncTranscriptFeedbackWindow();
     }
 
@@ -817,8 +881,11 @@ public partial class HudWindow : Window
         if (UseDesktopAgent)
         {
             string prompt = Draft.Text.Trim();
+            double sourceWidth = Editor.ActualWidth > 0 ? Editor.ActualWidth : Editor.Width;
             Draft.Clear();
             SetEditor(false);
+            // PR #57/#59: trigger 280ms upward ink-flow dissolve (or 120ms Reduce Motion fade) on submit.
+            SubmittedInkLayer.Play(SubmittedInkSnapshot.Create(prompt, sourceWidth));
             ShowAgentMessage("", isError: false);
             try
             {
@@ -866,10 +933,37 @@ public partial class HudWindow : Window
 
     private async void OnKey(object sender, KeyEventArgs e)
     {
+        // PR #57 CJK IME guard: let active IME composition consume Return/Escape cleanly.
+        if (Editor.Visibility == Visibility.Visible && Draft.IsKeyboardFocused)
+        {
+            bool isReturn = e.Key is Key.Return or Key.Enter;
+            bool isEscape = e.Key == Key.Escape;
+            if (isReturn || isEscape)
+            {
+                bool hasMod = (Keyboard.Modifiers & (ModifierKeys.Shift | ModifierKeys.Alt | ModifierKeys.Control)) != ModifierKeys.None;
+                var action = GrowingComposerPolicy.ResolveKeyAction(isReturn, isEscape, hasMod, _isImeComposing);
+                switch (action)
+                {
+                    case GrowingComposerKeyAction.PassThroughToIme:
+                        return;
+                    case GrowingComposerKeyAction.Submit:
+                        e.Handled = true;
+                        await SubmitAsync();
+                        return;
+                    case GrowingComposerKeyAction.InsertNewline:
+                        // Let TextBox (AcceptsReturn=True) insert the newline naturally.
+                        return;
+                    case GrowingComposerKeyAction.DismissPreservingDraft:
+                        e.Handled = true;
+                        SetEditor(false);
+                        return;
+                }
+            }
+        }
+
         if (e.Key == Key.Escape)
         {
             e.Handled = true;
-            // Guard composing Esc so single Esc cleanly exits editor; require double-Esc (<=600ms) while Working (macOS 1fa7bdf).
             if (Editor.Visibility == Visibility.Visible)
             {
                 SetEditor(false);
@@ -887,16 +981,11 @@ public partial class HudWindow : Window
                 {
                     _lastEscUtc = now;
                     AgentPillStatus.Text = "再按一次 Esc 中断";
+                    BlossomPillLabel.Text = "再按一次 Esc 中断";
                 }
                 return;
             }
             Collapse(sender, e);
-        }
-        else if (e.Key == Key.Enter && Draft.IsKeyboardFocused &&
-                 Keyboard.Modifiers is ModifierKeys.None or ModifierKeys.Control)
-        {
-            e.Handled = true;
-            await SubmitAsync();
         }
     }
 
@@ -979,7 +1068,8 @@ public partial class HudWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
-        _orbFrameTimer.Stop();
+        BlossomSurface.ResetToRest();
+        SubmittedInkLayer.Stop();
         Volatile.Write(ref _hwnd, nint.Zero);
         SourceInitialized -= OnHudSourceInitialized;
         _transcriptFeedbackWindow?.Dispose();

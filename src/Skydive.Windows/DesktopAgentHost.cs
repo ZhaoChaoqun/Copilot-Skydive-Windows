@@ -21,6 +21,7 @@ public sealed class DesktopAgentHost : IDisposable
     private readonly AudioMeterDispatchGate _audioMeterDispatchGate = new();
     private readonly VoiceForwardingGate _voiceForwardingGate = new();
     private readonly VoicePartialTranscriptTracker _partialTranscriptTracker = new();
+    private readonly VoiceCueSoundPlayer _voiceCuePlayer = new();
     private Task _stopVoiceTask = Task.CompletedTask;
 
     private AzureConnection? _connection;
@@ -201,6 +202,14 @@ public sealed class DesktopAgentHost : IDisposable
         }
     }
 
+    public bool VoiceCueSoundsEnabled
+    {
+        get => _voiceCuePlayer.IsEnabled;
+        set => _voiceCuePlayer.IsEnabled = value;
+    }
+
+    internal bool IsWithinVisualMeterGuardWindowForTesting => _voiceCuePlayer.IsWithinVisualMeterGuardWindow;
+
     public bool VoiceActive => _voiceActive;
 
     public bool IsBusy
@@ -328,6 +337,14 @@ public sealed class DesktopAgentHost : IDisposable
         {
             if (!_voiceForwardingGate.IsEnabled(generation))
                 return;
+            // PR #59: During the short tactile cue chime window, suppress ONLY visual audio meters (0, 0)
+            // without ever dropping raw PCM16 uplink audio frames sent to ASR/VAD!
+            if (_voiceCuePlayer.IsWithinVisualMeterGuardWindow)
+            {
+                if (_audioMeterDispatchGate.TryFilter(0f, 0f, out float zeroRms, out float zeroPeak))
+                    AudioLevelChanged?.Invoke(zeroRms, zeroPeak);
+                return;
+            }
             if (_audioMeterDispatchGate.TryFilter((float)rms, (float)peak, out float qRms, out float qPeak))
                 AudioLevelChanged?.Invoke(qRms, qPeak);
         };
@@ -552,7 +569,7 @@ public sealed class DesktopAgentHost : IDisposable
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             DispatchError(ex is AssistantException ? ex.Message : $"语音连接异常：{ex.Message}");
-            _ = StopVoiceAsync();
+            _ = StopVoiceAsync(playCue: false);
         };
 
         if (!_voiceForwardingGate.EnableIfMatching(generation))
@@ -571,10 +588,11 @@ public sealed class DesktopAgentHost : IDisposable
         }
 
         voice.Start(audio.Capture40msChunksAsync(cts.Token), cts.Token);
+        _voiceCuePlayer.Play(VoiceCueKind.StartListening);
         RaiseSnapshot("全双工语音监听中 · 可随时开口或打断");
     }
 
-    public Task StopVoiceAsync()
+    public Task StopVoiceAsync(bool playCue = true)
     {
         // PR #33 Issue #28: synchronously disable audio forwarding and advance generation BEFORE stopping capture/WS,
         // serialize teardown with any subsequent StartVoiceAsync, and NEVER disconnect or reset TerraResponsesClient.
@@ -583,8 +601,10 @@ public sealed class DesktopAgentHost : IDisposable
         PersistentVoiceClient? voice;
         CancellationTokenSource? cts;
         Task previousStop;
+        bool wasVoiceActive;
         lock (_sync)
         {
+            wasVoiceActive = _voiceActive || _voiceClient != null;
             voice = _voiceClient;
             cts = _voiceCts;
             _voiceClient = null;
@@ -595,6 +615,9 @@ public sealed class DesktopAgentHost : IDisposable
         }
 
         try { cts?.Cancel(); } catch { }
+
+        if (playCue && wasVoiceActive && !_disposed)
+            _voiceCuePlayer.Play(VoiceCueKind.StopListening);
 
         Task stopOp = Task.Run(async () =>
         {
@@ -631,13 +654,27 @@ public sealed class DesktopAgentHost : IDisposable
 
     public async Task EmergencyStopAsync(string reason = "user_emergency_stop")
     {
+        bool hadActiveTask = _session?.HasActiveTurn ?? false;
+        bool hadVoice = VoiceActive;
+
         InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
         _prewarmCoordinator?.CancelAllPrewarmTasks();
-        await StopVoiceAsync().ConfigureAwait(false);
+        // Unified StopAll cue policy (PR #59): play at most ONE cue (.Interrupt when cancelling an active task,
+        // else .StopListening when stopping voice).
+        await StopVoiceAsync(playCue: false).ConfigureAwait(false);
         if (_session != null)
             await _session.InterruptAsync(reason).ConfigureAwait(false);
         if (_desktop != null)
             await _desktop.ReleaseAllHeldInputsAsync().ConfigureAwait(false);
+
+        if (!_disposed)
+        {
+            if (hadActiveTask)
+                _voiceCuePlayer.Play(VoiceCueKind.Interrupt);
+            else if (hadVoice)
+                _voiceCuePlayer.Play(VoiceCueKind.StopListening);
+        }
+
         TryFlushHtmlReplay();
         RaiseSnapshot("已紧急停止，所有按住的键位已释放");
     }
@@ -986,6 +1023,7 @@ public sealed class DesktopAgentHost : IDisposable
         try { _voiceCts?.Cancel(); } catch { }
         try { _voiceClient?.Dispose(); } catch { }
         try { _voiceCts?.Dispose(); } catch { }
+        try { _voiceCuePlayer.Dispose(); } catch { }
         _partialTranscriptTracker.Reset(clearSpeechActive: true);
         try { _prewarmCoordinator?.Disconnect(); } catch { }
         try { _prewarmCoordinator?.Dispose(); } catch { }

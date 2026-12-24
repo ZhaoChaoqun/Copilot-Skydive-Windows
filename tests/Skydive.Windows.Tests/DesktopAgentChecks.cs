@@ -1573,6 +1573,89 @@ internal static class DesktopAgentChecks
             Check(hasFocusedAndBounds && cv1ClearedOnly && literalAllClosedOnly && repeatExplicitPreservedSiblings && hiDpiBoundsInPictureSpace,
                 "v1.17 PR66: Live WPF canvas clear isolates target, repeated `close id all` preserves siblings, and default hi-DPI open reports picture bounds");
         }
+
+        // 22. v1.17 Wave 2B (PR #57/#58/#59/#65): Live WPF 6-petal Blossom surface, Status+Stop pill, Growing Composer, SubmittedInkOverlay, and Tray Voice Cue toggle
+        {
+            var blossomHud = new HudWindow();
+            try
+            {
+                blossomHud.Show();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+                // 22a. Growing multi-line composer width/scroll expansion + SubmittedInkOverlay start/stop unhooking
+                blossomHud.SetEditorForTesting(true);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                double emptyEditorW = blossomHud.Editor.Width;
+                blossomHud.Draft.Text = "请帮我检查一下当前窗口右上角设置菜单里的所有可用配置项并整理成简要清单";
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                double grownEditorW = blossomHud.Editor.Width;
+                blossomHud.Draft.Text = "第一行\n第二行\n第三行\n第四行\n第五行超出四行开启滚动";
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                bool multiLineExpanded = grownEditorW > emptyEditorW &&
+                                         grownEditorW <= 292.5 &&
+                                         blossomHud.Draft.VerticalScrollBarVisibility == System.Windows.Controls.ScrollBarVisibility.Auto;
+                blossomHud.Draft.Clear();
+                blossomHud.SetEditorForTesting(false);
+
+                blossomHud.SubmittedInkOverlayForTesting.Play(SubmittedInkSnapshot.Create("测试提交溶解", 240.0), reduceMotionOverride: false);
+                bool inkStarted = blossomHud.SubmittedInkOverlayForTesting.IsAnimatingForTesting;
+                blossomHud.SubmittedInkOverlayForTesting.Stop();
+                bool inkStoppedCleanly = !blossomHud.SubmittedInkOverlayForTesting.IsAnimatingForTesting;
+
+                // 22b. BlossomStatusPill concise command/status labels + Muted Unmute + Stop visible even on error (PR #65)
+                blossomHud.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Listening, "Listening", "", "", 1, 0, [], true, true, true));
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                bool listeningPill = blossomHud.BlossomStatusPill.Visibility == Visibility.Visible &&
+                                     blossomHud.BlossomPillLabel.Text == "Listening" &&
+                                     blossomHud.BlossomStopButton.Visibility == Visibility.Visible &&
+                                     blossomHud.BlossomUnmuteButton.Visibility == Visibility.Collapsed;
+
+                blossomHud.SetVoiceMutedForTesting(true);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                bool mutedPill = blossomHud.BlossomPillLabel.Text == "Muted" &&
+                                 blossomHud.BlossomUnmuteButton.Visibility == Visibility.Visible &&
+                                 blossomHud.BlossomStopButton.Visibility == Visibility.Visible &&
+                                 !blossomHud.BlossomSurfaceForTesting.IsRenderingHookedForTesting;
+                blossomHud.SetVoiceMutedForTesting(false);
+
+                blossomHud.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Executing, "Running click...", "", "", 1, 1, [], true, true, true));
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                blossomHud.ShowAgentMessage("执行失败：测试错误", isError: true);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                bool workingAndErrorStop = blossomHud.BlossomStatusPill.Visibility == Visibility.Visible &&
+                                           blossomHud.BlossomPillLabel.Text == "Clicking" &&
+                                           blossomHud.BlossomStopButton.Visibility == Visibility.Visible &&
+                                           blossomHud.Card.Visibility == Visibility.Visible;
+
+                // 22c. Elastic flex spring recoil hooks 60fps Interactive and self-pauses strictly back to 0fps Paused!
+                blossomHud.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Listening, "Listening", "", "", 1, 1, [], true, true, true));
+                blossomHud.ApplyAudioLevelForTesting(0.0f, 0.0f);
+                blossomHud.BlossomSurfaceForTesting.UpdateMode(isVoiceActive: true, isWorking: false, isMuted: false, isDormant: false, snapMood: true);
+                blossomHud.BlossomSurfaceForTesting.ApplyPillBounceImpulse(2.5, -1.5, 0.4, 0.0);
+                bool springHooked = blossomHud.BlossomSurfaceForTesting.CurrentCadence == BlossomFrameCadence.Interactive &&
+                                    blossomHud.BlossomSurfaceForTesting.IsRenderingHookedForTesting;
+                for (int step = 0; step < 80; step++)
+                    blossomHud.BlossomSurfaceForTesting.AdvanceSimulationForTesting(1.0 / 60.0);
+                bool springSettled0Fps = blossomHud.BlossomSurfaceForTesting.CurrentCadence == BlossomFrameCadence.Paused &&
+                                         !blossomHud.BlossomSurfaceForTesting.IsRenderingHookedForTesting &&
+                                         blossomHud.BlossomSurfaceForTesting.CurrentFlexStateForTesting.IsZero;
+
+                using var trayCheck = new TrayController(ownerWindow: null, voiceCueSoundsEnabled: false);
+                bool trayInitialFalse = !trayCheck.VoiceCueSoundsEnabled;
+                trayCheck.VoiceCueSoundsEnabled = true;
+                bool trayToggledTrue = trayCheck.VoiceCueSoundsEnabled;
+
+                Check(multiLineExpanded && inkStarted && inkStoppedCleanly &&
+                      listeningPill && mutedPill && workingAndErrorStop &&
+                      springHooked && springSettled0Fps &&
+                      trayInitialFalse && trayToggledTrue,
+                    "v1.17 Wave 2B: Live WPF 6-petal Blossom 0-FPS self-pause, spring recoil, Status+Stop pill (error-safe), Growing Composer, SubmittedInk, and Tray Voice Cue toggle");
+            }
+            finally
+            {
+                blossomHud.Close();
+            }
+        }
     }
 
     private static byte[] CreateSplitDarkLightJpeg(int width, int height)
