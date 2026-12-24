@@ -1244,7 +1244,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     pictureX: canvas.X,
                     pictureY: canvas.Y,
                     pictureWidth: canvas.Width,
-                    pictureHeight: canvas.Height);
+                    pictureHeight: canvas.Height,
+                    physicalToPictureRect: (px, py, pw, ph) => UnmapPhysicalRect(px, py, pw, ph, map));
 
                 if (string.Equals(result.Operation, "clear", StringComparison.OrdinalIgnoreCase) &&
                     !string.IsNullOrWhiteSpace(result.CanvasId))
@@ -1253,20 +1254,35 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 }
                 else if (string.Equals(result.Operation, "close", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (string.Equals(result.CanvasId, "all", StringComparison.OrdinalIgnoreCase) && result.Canvases.Count == 0)
+                    if (result.ClosedAll)
                     {
-                        var canvasStrokeIds = _inkLayer.Strokes
-                            .Where(static s => !string.IsNullOrWhiteSpace(s.CanvasId))
-                            .Select(static s => s.Id)
-                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                        if (canvasStrokeIds.Count > 0)
-                            _inkLayer.RemoveStrokesById(canvasStrokeIds);
-                        _inkLayer.ClearTexts(shouldKeep: static t => string.IsNullOrWhiteSpace(t.CanvasId), allDisplays: true);
+                        _inkLayer.ClearAllCanvasInk();
                     }
-                    else if (!string.IsNullOrWhiteSpace(result.CanvasId))
+                    else if (result.PreviousCanvas is not null && !string.IsNullOrWhiteSpace(result.CanvasId))
                     {
                         _inkLayer.ClearCanvasInk(result.CanvasId);
                     }
+                }
+                else if ((string.Equals(result.Operation, "move", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(result.Operation, "resize", StringComparison.OrdinalIgnoreCase)) &&
+                         result.PreviousCanvas is { } prevCanvas &&
+                         result.UpdatedCanvas is { } nextCanvas)
+                {
+                    var fromFrame = new OverlayRect(
+                        prevCanvas.PictureX ?? prevCanvas.X,
+                        prevCanvas.PictureY ?? prevCanvas.Y,
+                        prevCanvas.PictureWidth ?? prevCanvas.Width,
+                        prevCanvas.PictureHeight ?? prevCanvas.Height);
+                    var toFrame = new OverlayRect(
+                        nextCanvas.PictureX ?? nextCanvas.X,
+                        nextCanvas.PictureY ?? nextCanvas.Y,
+                        nextCanvas.PictureWidth ?? nextCanvas.Width,
+                        nextCanvas.PictureHeight ?? nextCanvas.Height);
+                    _inkLayer.MigrateCanvasInk(
+                        nextCanvas.Id,
+                        fromFrame,
+                        toFrame,
+                        nextCanvas.DisplayHandle ?? _inkLayer.ActiveDisplayHandle);
                 }
 
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
@@ -1664,6 +1680,27 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         }
 
         return (x, y);
+    }
+
+    private static (double X, double Y, double W, double H) UnmapPhysicalRect(
+        double physX,
+        double physY,
+        double physW,
+        double physH,
+        ScreenshotMap? map)
+    {
+        if (map is { ImageWidth: > 0, ImageHeight: > 0, DesktopWidth: > 0, DesktopHeight: > 0 } m)
+        {
+            double sx = (double)m.ImageWidth / m.DesktopWidth;
+            double sy = (double)m.ImageHeight / m.DesktopHeight;
+            return (
+                (physX - m.DesktopLeft) * sx,
+                (physY - m.DesktopTop) * sy,
+                physW * sx,
+                physH * sy);
+        }
+
+        return (physX, physY, physW, physH);
     }
 
     private static (double Dx, double Dy) MapDelta(double dx, double dy, ScreenshotMap? map)

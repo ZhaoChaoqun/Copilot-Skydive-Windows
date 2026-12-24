@@ -207,7 +207,8 @@ public sealed record CanvasAction(
     double? X = null,
     double? Y = null,
     double? Width = null,
-    double? Height = null) : WireAction;
+    double? Height = null,
+    bool ExplicitId = false) : WireAction;
 public sealed record MoveShapesAction(double Dx, double Dy, string? Group = null) : WireAction;
 public sealed record ScaleShapesAction(double Factor, double? Dx = null, double? Dy = null, string? Group = null) : WireAction;
 public sealed record CopyShapesAction(string? Group = null) : WireAction;

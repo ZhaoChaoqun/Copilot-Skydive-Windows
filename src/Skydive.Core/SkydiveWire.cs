@@ -2526,13 +2526,17 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             if (tokens.Count == 2)
             {
                 string id = tokens[1].Text;
+                bool explicitId = tokens[1].WasQuoted;
                 if (!tokens[1].WasQuoted && id.StartsWith("id=", StringComparison.OrdinalIgnoreCase))
+                {
                     id = UnquoteValueIfNeeded(id[3..]);
-                return new WireCommand(lineIndex, line, "canvas", new CanvasAction(op, Id: RequireNonEmpty(id, "canvas id")));
+                    explicitId = true;
+                }
+                return new WireCommand(lineIndex, line, "canvas", new CanvasAction(op, Id: RequireNonEmpty(id, "canvas id"), ExplicitId: explicitId));
             }
             if (tokens.Count == 3 && tokens[1].Text.Equals("id", StringComparison.OrdinalIgnoreCase))
             {
-                return new WireCommand(lineIndex, line, "canvas", new CanvasAction(op, Id: RequireNonEmpty(tokens[2].Text, "canvas id")));
+                return new WireCommand(lineIndex, line, "canvas", new CanvasAction(op, Id: RequireNonEmpty(tokens[2].Text, "canvas id"), ExplicitId: true));
             }
             throw new AssistantException($"canvas {op} accepts at most one id argument.");
         }
