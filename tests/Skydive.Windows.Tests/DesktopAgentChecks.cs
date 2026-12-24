@@ -1451,17 +1451,21 @@ internal static class DesktopAgentChecks
                 "PR50: Live WPF OverlayPresenter streams ink text1 from ':', stashes/restores overlapping formal pill on cancel, and finalizes in-place with stable ID");
         }
 
-        // 20. v1.17 Wave 1 (PR #57 + #59): VoiceCueSoundPlayer synchronous visual-meter pre-arm, disable cancel, and failure rollback
+        // 20. v1.17 Wave 1 (PR #57 + #59): VoiceCueSoundPlayer synchronous visual-meter pre-arm, cold-init refresh, disable cancel, and failure rollback
         {
             double nowSec = 50.0;
             bool shouldSucceed = true;
+            double simulatedInitDelaySec = 0.0;
             var playedCues = new System.Collections.Concurrent.ConcurrentQueue<VoiceCueKind>();
             var playSignal = new ManualResetEventSlim(false);
             using var player = new VoiceCueSoundPlayer(
                 enabledOverride: true,
                 clock: () => nowSec,
-                backendPlayerOverride: (cue, wav, _, _) =>
+                backendPlayerOverride: (cue, wav, _, onPlaybackStarted, _) =>
                 {
+                    if (simulatedInitDelaySec > 0.0)
+                        nowSec += simulatedInitDelaySec;
+                    onPlaybackStarted();
                     playedCues.Enqueue(cue);
                     playSignal.Set();
                     return shouldSucceed && wav.Length > VoiceCueSynthesizer.WavHeaderSize;
@@ -1471,6 +1475,16 @@ internal static class DesktopAgentChecks
             bool ran = playSignal.Wait(TimeSpan.FromSeconds(2));
             nowSec += 0.100; // past 90ms visual meter guard
             bool expiredGuard = !player.IsWithinVisualMeterGuardWindow;
+
+            // Bluetooth/WASAPI cold-init >200ms refreshes guard deadline upon actual playback start
+            simulatedInitDelaySec = 0.250;
+            playSignal.Reset();
+            player.Play(VoiceCueKind.StartListening);
+            bool ranColdInit = playSignal.Wait(TimeSpan.FromSeconds(2));
+            bool refreshedAfterColdInit = player.IsWithinVisualMeterGuardWindow;
+            nowSec += 0.100;
+            bool expiredAfterRefresh = !player.IsWithinVisualMeterGuardWindow;
+            simulatedInitDelaySec = 0.0;
 
             // Backend failure rolls back visual meter guard cleanly
             shouldSucceed = false;
@@ -1486,8 +1500,9 @@ internal static class DesktopAgentChecks
             player.IsEnabled = false;
             bool disabledBlocks = !player.IsWithinVisualMeterGuardWindow && !player.Play(VoiceCueKind.StartListening);
 
-            Check(preArmed && ran && expiredGuard && ranFail && rolledBackOnFailure && disabledBlocks && playedCues.Count >= 2,
-                "v1.17 PR57/59: VoiceCueSoundPlayer synchronously pre-arms visual meter guard, rolls back on failure, and honors disable toggle");
+            Check(preArmed && ran && expiredGuard && ranColdInit && refreshedAfterColdInit && expiredAfterRefresh &&
+                  ranFail && rolledBackOnFailure && disabledBlocks && playedCues.Count >= 3,
+                "v1.17 PR57/59: VoiceCueSoundPlayer pre-arms guard, refreshes on cold-init playback start, rolls back on failure, and honors disable toggle");
         }
     }
 

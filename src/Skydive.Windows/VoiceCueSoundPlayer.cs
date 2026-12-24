@@ -3,6 +3,7 @@ using System.IO;
 using System.Threading.Channels;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
+using NAudio.Wave.SampleProviders;
 using Skydive.Core;
 
 namespace Skydive.Windows;
@@ -14,7 +15,12 @@ namespace Skydive.Windows;
 /// </summary>
 public sealed class VoiceCueSoundPlayer : IDisposable
 {
-    public delegate bool CueBackendPlayDelegate(VoiceCueKind cue, byte[] wavData, float volume, CancellationToken ct);
+    public delegate bool CueBackendPlayDelegate(
+        VoiceCueKind cue,
+        byte[] wavData,
+        float volume,
+        Action onPlaybackStarted,
+        CancellationToken ct);
 
     private readonly object _gate = new();
     private readonly Func<double> _clock;
@@ -117,13 +123,12 @@ public sealed class VoiceCueSoundPlayer : IDisposable
     }
 
     /// <summary>
-    /// Synchronously pre-arms the visual meter guard window and schedules latest-wins off-UI playback.
+    /// Synchronously pre-arms the visual meter guard window and atomically schedules latest-wins off-UI playback.
     /// Rolls back the guard if playback fails or is disabled/superseded before starting.
     /// </summary>
     public bool Play(VoiceCueKind cue)
     {
-        ulong gen;
-        float vol;
+        bool queued;
         CancellationTokenSource? prevCts;
         double now = _clock();
 
@@ -132,16 +137,19 @@ public sealed class VoiceCueSoundPlayer : IDisposable
             if (_disposed || !_isEnabled)
                 return false;
             unchecked { _playbackGeneration++; }
-            gen = _playbackGeneration;
-            vol = _volume;
+            ulong gen = _playbackGeneration;
+            float vol = _volume;
             prevCts = _activePlayCts;
             _activePlayCts = null;
             _visualMeterGuardUntil = Math.Max(_visualMeterGuardUntil, now + cue.VisualMeterGuardSeconds());
             _echoGuardUntil = Math.Max(_echoGuardUntil, now + cue.EchoGuardWindowSeconds());
+            // Enqueue inside _gate (DropOldest bounded channel TryWrite is O(1) non-blocking) so concurrent Play()
+            // calls can never enqueue an older generation after a newer generation.
+            queued = _channel.Writer.TryWrite((cue, gen, vol));
         }
 
         TryCancel(prevCts);
-        return _channel.Writer.TryWrite((cue, gen, vol));
+        return queued;
     }
 
     public void Stop()
@@ -156,6 +164,18 @@ public sealed class VoiceCueSoundPlayer : IDisposable
             _activePlayCts = null;
         }
         TryCancel(toCancel);
+    }
+
+    private void RefreshGuardWindowForActiveGeneration(VoiceCueKind cue, ulong gen)
+    {
+        double now = _clock();
+        lock (_gate)
+        {
+            if (_disposed || !_isEnabled || _playbackGeneration != gen)
+                return;
+            _visualMeterGuardUntil = Math.Max(_visualMeterGuardUntil, now + cue.VisualMeterGuardSeconds());
+            _echoGuardUntil = Math.Max(_echoGuardUntil, now + cue.EchoGuardWindowSeconds());
+        }
     }
 
     private async Task WorkerLoopAsync()
@@ -177,7 +197,12 @@ public sealed class VoiceCueSoundPlayer : IDisposable
                 try
                 {
                     byte[] wav = _wavCache[cue];
-                    played = _backendPlayer(cue, wav, vol, playCts.Token);
+                    played = _backendPlayer(
+                        cue,
+                        wav,
+                        vol,
+                        () => RefreshGuardWindowForActiveGeneration(cue, gen),
+                        playCts.Token);
                 }
                 catch
                 {
@@ -208,8 +233,15 @@ public sealed class VoiceCueSoundPlayer : IDisposable
     /// <summary>
     /// Short-lived shared-mode WASAPI render session resolved against the live default audio endpoint
     /// (tolerates Bluetooth A2DP/HFP switches and immediately releases the session upon cue completion).
+    /// Scales sample gain strictly in software via <see cref="VolumeSampleProvider"/> — NEVER writes
+    /// <see cref="WasapiOut.Volume"/>, which in NAudio mutates the Windows global endpoint master volume!
     /// </summary>
-    private static bool PlayViaShortLivedWasapi(VoiceCueKind cue, byte[] wavData, float volume, CancellationToken ct)
+    private static bool PlayViaShortLivedWasapi(
+        VoiceCueKind cue,
+        byte[] wavData,
+        float volume,
+        Action onPlaybackStarted,
+        CancellationToken ct)
     {
         if (ct.IsCancellationRequested || wavData.Length <= VoiceCueSynthesizer.WavHeaderSize)
             return false;
@@ -218,29 +250,60 @@ public sealed class VoiceCueSoundPlayer : IDisposable
         {
             using var ms = new MemoryStream(wavData, writable: false);
             using var reader = new WaveFileReader(ms);
+            var scaled = new VolumeSampleProvider(reader.ToSampleProvider())
+            {
+                Volume = Math.Clamp(volume, 0.0f, 1.0f)
+            };
+
             using var enumerator = new MMDeviceEnumerator();
             using var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
             using var output = new WasapiOut(device, AudioClientShareMode.Shared, useEventSync: true, latency: 30);
-            output.Volume = Math.Clamp(volume, 0.0f, 1.0f);
 
-            using var finished = new ManualResetEventSlim(false);
-            output.PlaybackStopped += (_, _) => finished.Set();
-            output.Init(reader);
-            if (ct.IsCancellationRequested)
-                return false;
+            var stoppedTcs = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnPlaybackStopped(object? _, StoppedEventArgs e) => stoppedTcs.TrySetResult(e.Exception);
 
-            output.Play();
-            int maxWaitMs = Math.Max(400, cue.DurationMs() + 350);
+            output.PlaybackStopped += OnPlaybackStopped;
             try
             {
-                _ = finished.Wait(maxWaitMs, ct);
+                output.Init(scaled);
+                if (ct.IsCancellationRequested)
+                    return false;
+
+                // Refresh guard window right as sound begins so >200ms WASAPI/Bluetooth cold-init
+                // never lets the visual-meter guard expire before the chime actually plays.
+                onPlaybackStarted();
+                output.Play();
+
+                int maxWaitMs = Math.Max(400, cue.DurationMs() + 350);
+                using var cancelReg = ct.Register(() =>
+                {
+                    try { output.Stop(); } catch { }
+                    stoppedTcs.TrySetCanceled(ct);
+                });
+
+                bool completed = stoppedTcs.Task.Wait(maxWaitMs);
+                if (!completed || ct.IsCancellationRequested)
+                {
+                    try { output.Stop(); } catch { }
+                    return false;
+                }
+
+                return stoppedTcs.Task.IsCompletedSuccessfully && stoppedTcs.Task.Result is null;
+            }
+            catch (AggregateException)
+            {
+                try { output.Stop(); } catch { }
+                return false;
             }
             catch (OperationCanceledException)
             {
                 try { output.Stop(); } catch { }
                 return false;
             }
-            return true;
+            finally
+            {
+                output.PlaybackStopped -= OnPlaybackStopped;
+            }
         }
         catch
         {

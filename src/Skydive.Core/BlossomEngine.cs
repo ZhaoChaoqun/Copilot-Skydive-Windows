@@ -370,6 +370,11 @@ public readonly record struct BlossomContour
 
     public double FitScale(double viewportWidth, double viewportHeight, BlossomPoint[]? cachedOutline = null)
     {
+        if (!double.IsFinite(viewportWidth) || !double.IsFinite(viewportHeight) ||
+            viewportWidth <= 0.0 || viewportHeight <= 0.0)
+        {
+            return 0.0;
+        }
         var extents = ComputeBoundingHalfExtents(cachedOutline);
         double sx = (0.5 * viewportWidth) / Math.Max(extents.X * OuterAaSkirt, 1.0);
         double sy = (0.5 * viewportHeight) / Math.Max(extents.Y * OuterAaSkirt, 1.0);
@@ -428,9 +433,12 @@ public readonly record struct BlossomContour
         BlossomFlexState flex,
         int segments = Segments)
     {
-        double halfW = Math.Max(1.0, width * 0.5);
-        double halfH = Math.Max(1.0, height * 0.5);
-        double r = Math.Min(Math.Max(1.0, cornerRadius), Math.Min(halfW, halfH));
+        double safeW = double.IsFinite(width) ? width : 2.0;
+        double safeH = double.IsFinite(height) ? height : 2.0;
+        double safeR = double.IsFinite(cornerRadius) ? cornerRadius : 1.0;
+        double halfW = Math.Max(1.0, safeW * 0.5);
+        double halfH = Math.Max(1.0, safeH * 0.5);
+        double r = Math.Min(Math.Max(1.0, safeR), Math.Min(halfW, halfH));
         double hx = Math.Max(0.0, halfW - r);
         double hy = Math.Max(0.0, halfH - r);
         double arc = r * Math.PI * 0.5;
