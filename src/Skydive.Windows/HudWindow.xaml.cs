@@ -140,6 +140,10 @@ public partial class HudWindow : Window
     {
         var hwnd = new WindowInteropHelper(this).Handle;
         Volatile.Write(ref _hwnd, hwnd);
+        // Hook Win32 WM_IME_STARTCOMPOSITION / WM_IME_ENDCOMPOSITION so CJK IME cancel (Esc/Backspace)
+        // reliably resets _isImeComposing even when WPF never fires PreviewTextInput (Claude P1).
+        if (HwndSource.FromHwnd(hwnd) is { } hwndSource)
+            hwndSource.AddHook(HudWndProc);
         bool overlayCapturable = _agentHost?.OverlayCapturable ?? ScreenCaptureService.DefaultOverlayCapturable;
         if (hwnd != 0)
             ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, overlayCapturable);
@@ -592,16 +596,19 @@ public partial class HudWindow : Window
             lineCount = Math.Max(1, (int)Math.Ceiling(wrappedFt.Height / Math.Max(12.0, lineHeight)));
         }
 
+        const double chromeInsetDip = 92.0;
         var layout = GrowingComposerPolicy.ComputeLayoutFromMeasurements(
             isEmpty: isEmpty,
             longestUnwrappedLineWidthDip: longestUnwrappedWidth,
             measuredLineCount: lineCount,
-            lineHeightDip: lineHeight);
+            lineHeightDip: lineHeight,
+            chromeHorizontalInsetDip: chromeInsetDip);
 
-        // Map outer capsule width (308..384 DIP) to inner Editor width (216..292 DIP).
-        double innerEditorWidth = Math.Clamp(layout.WidthDip - 92.0, 216.0, 292.0);
+        // Map outer capsule width (308..384 DIP) to inner Editor width (216..292 DIP) using exact chrome budget.
+        double innerEditorWidth = Math.Clamp(layout.WidthDip - chromeInsetDip, 216.0, 292.0);
         if (Math.Abs(Editor.Width - innerEditorWidth) > 0.5)
             Editor.Width = innerEditorWidth;
+        Draft.MaxHeight = Math.Max(40.0, layout.VisibleLineCount * layout.LineHeightDip + 12.0);
         Draft.VerticalScrollBarVisibility = layout.IsScrollable ? ScrollBarVisibility.Auto : ScrollBarVisibility.Hidden;
         Bar.CornerRadius = new CornerRadius(layout.IsMultiline ? 18.0 : 22.0);
     }
@@ -933,14 +940,18 @@ public partial class HudWindow : Window
 
     private async void OnKey(object sender, KeyEventArgs e)
     {
-        // PR #57 CJK IME guard: let active IME composition consume Return/Escape cleanly.
+        // PR #57 CJK IME guard (Claude P1): let active IME composition or Key.ImeProcessed consume keys cleanly,
+        // and explicitly insert newline for Alt/Ctrl+Enter since WPF TextBox only handles Shift+Enter natively.
         if (Editor.Visibility == Visibility.Visible && Draft.IsKeyboardFocused)
         {
+            if (e.Key == Key.ImeProcessed)
+                return;
             bool isReturn = e.Key is Key.Return or Key.Enter;
             bool isEscape = e.Key == Key.Escape;
             if (isReturn || isEscape)
             {
-                bool hasMod = (Keyboard.Modifiers & (ModifierKeys.Shift | ModifierKeys.Alt | ModifierKeys.Control)) != ModifierKeys.None;
+                ModifierKeys mods = Keyboard.Modifiers;
+                bool hasMod = (mods & (ModifierKeys.Shift | ModifierKeys.Alt | ModifierKeys.Control)) != ModifierKeys.None;
                 var action = GrowingComposerPolicy.ResolveKeyAction(isReturn, isEscape, hasMod, _isImeComposing);
                 switch (action)
                 {
@@ -951,7 +962,14 @@ public partial class HudWindow : Window
                         await SubmitAsync();
                         return;
                     case GrowingComposerKeyAction.InsertNewline:
-                        // Let TextBox (AcceptsReturn=True) insert the newline naturally.
+                        if ((mods & (ModifierKeys.Alt | ModifierKeys.Control)) != ModifierKeys.None)
+                        {
+                            e.Handled = true;
+                            int caret = Draft.CaretIndex;
+                            string current = Draft.Text ?? string.Empty;
+                            Draft.Text = current.Insert(caret, Environment.NewLine);
+                            Draft.CaretIndex = caret + Environment.NewLine.Length;
+                        }
                         return;
                     case GrowingComposerKeyAction.DismissPreservingDraft:
                         e.Handled = true;
@@ -1068,6 +1086,9 @@ public partial class HudWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        nint existingHwnd = Volatile.Read(ref _hwnd);
+        if (existingHwnd != nint.Zero && HwndSource.FromHwnd(existingHwnd) is { } hwndSource)
+            hwndSource.RemoveHook(HudWndProc);
         BlossomSurface.ResetToRest();
         SubmittedInkLayer.Stop();
         Volatile.Write(ref _hwnd, nint.Zero);
@@ -1084,6 +1105,18 @@ public partial class HudWindow : Window
         Assistant.HudMessage -= ShowMessage;
         if (!_panelClosed) Panel.Close();
         base.OnClosed(e);
+    }
+
+    private const int WmImeStartComposition = 0x010D;
+    private const int WmImeEndComposition = 0x010E;
+
+    private nint HudWndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
+    {
+        if (msg == WmImeStartComposition)
+            _isImeComposing = true;
+        else if (msg == WmImeEndComposition)
+            _isImeComposing = false;
+        return nint.Zero;
     }
 
     [StructLayout(LayoutKind.Sequential)]
