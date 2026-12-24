@@ -1372,7 +1372,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             }
             else
             {
-                using var resp = await httpClient!.SendAsync(request, HttpCompletionOption.ResponseContentRead, token)
+                using var resp = await httpClient!.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                     .ConfigureAwait(false);
                 statusCode = (int)resp.StatusCode;
                 if (statusCode == 429)
@@ -1927,8 +1927,13 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         CancellationTokenSource? toCancel;
         CancellationTokenSource? specToCancel;
         List<SpeculativeEntry>? promotedToCancel = null;
+        TerraConversationWindow.TurnRollbackStats rollbackStats = default;
         lock (_turnGate)
         {
+            // PR #62 (Codex P1 #1): Roll back any pending turn BEFORE advancing _activeStreamGeneration so
+            // pre-prune 12->4 state and previous_response_id are immediately restored when cancelling during 429 backoff.
+            if (_window.HasPendingTurn)
+                rollbackStats = RollbackPendingTurnLocked();
             _activeStreamGeneration = NextGeneration();
             _isPreparingResponse = false;
             _activePromotedSpeculativeId = null;
@@ -1941,6 +1946,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 _promotedEntries.Clear();
             }
         }
+        EmitRollbackTelemetry(rollbackStats);
         TryCancel(specToCancel);
         TryCancel(toCancel);
         if (promotedToCancel is not null)
@@ -2420,6 +2426,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         deadline.CancelAfter(_options.RequestTimeout ?? TimeSpan.FromSeconds(60));
         var linkedToken = deadline.Token;
 
+        bool sawRateLimitInAttempt = false;
         try
         {
             var authHeaders = await _connection.GetWebSocketAuthHeadersAsync(linkedToken).ConfigureAwait(false);
@@ -2430,6 +2437,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
             while (true)
             {
+                sawRateLimitInAttempt = false;
                 HttpClient? httpClient = null;
                 bool isPromotedNow;
                 lock (_turnGate)
@@ -2468,13 +2476,17 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     UpdateLastConnectionActivityLocked(_nowProvider());
 
                 if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                {
+                    sawRateLimitInAttempt = true;
                     _rateLimitGate.Arm(TerraRateLimitGate.ExtractRetryAfterSeconds(response));
+                }
 
                 if (!response.IsSuccessStatusCode)
                 {
                     string detail = await ReadBoundedStringAsync(response.Content, 4096, linkedToken).ConfigureAwait(false);
                     if (response.StatusCode == HttpStatusCode.TooManyRequests || TerraRateLimitGate.IsRateLimitMessage(detail))
                     {
+                        sawRateLimitInAttempt = true;
                         double? hinted = TerraRateLimitGate.ExtractRetryAfterSeconds(response, detail);
                         _rateLimitGate.Arm(hinted);
                         bool promotedForRetry;
@@ -2567,6 +2579,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 }
                 catch (TerraStreamRateLimitException rateEx)
                 {
+                    sawRateLimitInAttempt = true;
                     double? hinted = TerraRateLimitGate.ExtractRetryAfterSeconds(response, rateEx.Message);
                     _rateLimitGate.Arm(hinted);
                     bool promotedForRetry;
@@ -2604,11 +2617,14 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         }
         catch (OperationCanceledException)
         {
-            HandleSpeculativeFailure(entry, "Azure Responses request timed out.");
+            HandleSpeculativeFailure(entry, "Azure Responses request timed out.", preserveChainOnRateLimit: sawRateLimitInAttempt);
         }
         catch (Exception ex)
         {
-            HandleSpeculativeFailure(entry, ex is AssistantException ? ex.Message : $"Speculative stream error: {ex.Message}");
+            HandleSpeculativeFailure(
+                entry,
+                ex is AssistantException ? ex.Message : $"Speculative stream error: {ex.Message}",
+                preserveChainOnRateLimit: sawRateLimitInAttempt);
         }
         finally
         {
