@@ -213,6 +213,13 @@ public sealed class BlossomSurfaceControl : FrameworkElement
 
     private void ReconcileRenderingLoopAndRedraw()
     {
+        if (!IsVisible)
+        {
+            UnhookRendering();
+            _currentCadence = BlossomFrameCadence.Paused;
+            return;
+        }
+
         var cadence = ResolveCurrentCadence();
         _currentCadence = cadence;
 
