@@ -39,6 +39,7 @@ public sealed class DesktopAgentHost : IDisposable
     private PersistentVoiceClient? _voiceClient;
     private CancellationTokenSource? _voiceCts;
     private volatile NarrationCapsuleWindow? _narrationCapsule;
+    private volatile bool _narrationIsStreaming;
     private string? _lastStreamingProseText;
     private string? _lastShownNarrationText;
     private byte[]? _lastNarrationBackdropRef;
@@ -802,9 +803,9 @@ public sealed class DesktopAgentHost : IDisposable
             _session.SnapshotChanged += snap =>
             {
                 // Ensure any open streaming narration capsule exits streaming mode (stopping its 60ms hover timer)
-                // when a turn ends via Error / Interrupted / Idle without emitting a final non-streaming narration event.
-                if (_lastStreamingProseText is not null &&
-                    snap.State is AgentSessionState.Error or AgentSessionState.Idle or AgentSessionState.Listening)
+                // when a turn ends via Error / Interrupted / Idle / Listening without finalizing the stream.
+                if (_narrationIsStreaming &&
+                    snap.State is AgentSessionState.Error or AgentSessionState.Interrupted or AgentSessionState.Idle or AgentSessionState.Listening)
                 {
                     InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
                 }
@@ -924,6 +925,7 @@ public sealed class DesktopAgentHost : IDisposable
             return;
 
         _lastShownNarrationText = text.Trim();
+        _narrationIsStreaming = isStreaming;
         _ = _dispatcher.InvokeAsync(() =>
         {
             if (_disposed) return;
@@ -934,6 +936,7 @@ public sealed class DesktopAgentHost : IDisposable
 
     private void CompleteNarrationStream(bool hasVisualAnswer, bool isMidTask)
     {
+        _narrationIsStreaming = false;
         _lastStreamingProseText = null;
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
@@ -947,6 +950,7 @@ public sealed class DesktopAgentHost : IDisposable
 
     private void InterruptNarration(NarrationInterruptReason reason)
     {
+        _narrationIsStreaming = false;
         _lastStreamingProseText = null;
         _lastShownNarrationText = null;
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
