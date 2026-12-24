@@ -1123,9 +1123,11 @@ public sealed class DesktopCanvasWindow : Window
                     double dx = action.X.Value - target.X;
                     double dy = action.Y.Value - target.Y;
                     nint? destDisplay = activeDisplay ?? target.DisplayHandle;
+                    // Recompute destination picture-space width/height via physicalToPictureRect so moving across
+                    // displays with different screenshot scale factors stays aligned with InkLayerEngine (Codex P1).
                     var (picX, picY, picW, picH) = ResolvePictureBounds(
                         action.X.Value, action.Y.Value, target.Width, target.Height,
-                        pictureX, pictureY, target.PictureWidth, target.PictureHeight);
+                        pictureX, pictureY, null, null);
                     var updated = target with
                     {
                         X = action.X.Value,
@@ -1175,7 +1177,8 @@ public sealed class DesktopCanvasWindow : Window
                 {
                     double sx = target.Width > 0 ? action.Width.Value / target.Width : 1.0;
                     double sy = target.Height > 0 ? action.Height.Value / target.Height : 1.0;
-                    nint? destDisplay = activeDisplay ?? target.DisplayHandle;
+                    // Preserve target canvas's original display ownership on in-place resize by ID (Codex P1).
+                    nint? destDisplay = target.DisplayHandle ?? activeDisplay;
                     var (picX, picY, picW, picH) = ResolvePictureBounds(
                         target.X, target.Y, action.Width.Value, action.Height.Value,
                         target.PictureX, target.PictureY, pictureWidth, pictureHeight);
