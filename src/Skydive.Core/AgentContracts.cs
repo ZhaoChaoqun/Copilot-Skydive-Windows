@@ -524,6 +524,10 @@ public interface IOverlayPresenter
     bool CancelStreamingInkText1(Guid streamingId) => false;
     /// <summary>Cancels all unfinalized streaming `ink text1` previews across all displays and restores stashed formal labels (PR #50).</summary>
     int CancelAllStreamingInkTexts() => 0;
+    /// <summary>True when an unclosed interactive ink tool gesture (e.g. pen down without pen up) is still active (PR #66).</summary>
+    bool HasActiveInkTool => false;
+    /// <summary>Cancels any dangling unclosed ink tool gestures on turn interrupt/completion/failure without disturbing committed strokes (PR #66).</summary>
+    void CancelActiveInkTools() { }
 }
 
 public interface ITelemetrySink

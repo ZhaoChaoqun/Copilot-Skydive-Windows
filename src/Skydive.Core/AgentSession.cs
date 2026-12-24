@@ -736,6 +736,7 @@ public sealed partial class AgentSession : IDisposable
             hadActiveTurn = _activeTurn is not null;
 
         DiscardPendingSpeculative(reason: "empty_final");
+        CancelSpeechStoppedWatchdog();
         ClearPrefetchedFrame();
         lock (_voiceStateGate)
         {
@@ -1293,6 +1294,9 @@ public sealed partial class AgentSession : IDisposable
                 // with strict FIFO barrier across ALL overlay commands so incremental `ink text1` previews never
                 // overtake queued prior strokes, clears, or overlapping pills (PR #50).
                 bool liveOverlayStreamingActive = true;
+                // PR #66 P1-1: once `done`/`stop`/`hangup` is queued in the stream, lock out all trailing
+                // same-delta & late-delta commands, patch blocks, prose, errors, and streaming previews.
+                bool terminationQueued = false;
                 int pendingOverlayChainCount = 0;
                 Task liveOverlayChain = Task.CompletedTask;
                 var streamedOverlayResults = new Dictionary<int, Task<ToolExecutionResult>>();
@@ -1300,7 +1304,7 @@ public sealed partial class AgentSession : IDisposable
 
                 bool CanStreamInkText1PreviewNow()
                 {
-                    if (!liveOverlayStreamingActive)
+                    if (!liveOverlayStreamingActive || terminationQueued)
                         return false;
                     lock (overlayChainGate)
                     {
@@ -1312,7 +1316,7 @@ public sealed partial class AgentSession : IDisposable
 
                 void UpdatePartialLineStreamingPreview()
                 {
-                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || terminationQueued)
                         return;
 
                     PartialLinePreview preview = parser.GetCurrentPartialPreview(stepPictureBounds);
@@ -1398,6 +1402,12 @@ public sealed partial class AgentSession : IDisposable
                 {
                     foreach (WireCommand cmd in newlyParsed)
                     {
+                        if (terminationQueued)
+                        {
+                            CancelActiveStreamingInkPreviewIfAny();
+                            continue;
+                        }
+
                         if (cmd.Action is ProseNarrationAction prose)
                         {
                             string? previouslyStreamed;
@@ -1473,6 +1483,14 @@ public sealed partial class AgentSession : IDisposable
                             CancelActiveStreamingInkPreviewIfAny();
 
                         parsedCommands.Add(cmd);
+
+                        if (cmd.Action is DoneAction)
+                        {
+                            terminationQueued = true;
+                            liveOverlayStreamingActive = false;
+                            CancelActiveStreamingInkPreviewIfAny();
+                            continue;
+                        }
 
                         if (cmd.Action is LabelAction { IsInkText: true } or PlatterAction)
                             turnHasFormalVisualAnswer = true;
@@ -1865,7 +1883,9 @@ public sealed partial class AgentSession : IDisposable
                         launcherVerificationUsesSnapshot = false;
                         preHotkeyLauncherSnapshot = null;
                         executedCommands.Add(cmd);
-                        continue;
+                        ResetStreamingPreviewState();
+                        _overlayProjector.CancelAllStreamingInkTextsSafe();
+                        break;
                     }
 
                     // PR #32 Issue #29 + PR #47 Guard 2: Deterministic Windows Search (`hotkey search` / `win+s`) focus verification
@@ -2664,10 +2684,15 @@ public sealed partial class AgentSession : IDisposable
                     consecutiveParseErrorSteps = 0;
                 }
 
-                // Anti-premature-stop rule (26dfda9).
-                bool terminalAllowed = !anyFailed &&
-                                       !batchTruncated &&
-                                       _wire.IsTerminalDoneAllowedInBatch(executedCommands, anyFailed, batchTruncated);
+                // Canonical 8-level post-response continuation priority rules (PR #66 + anti-premature-stop 26dfda9).
+                bool shouldContinue = ShouldContinueAfterResponse(
+                    executedCommands: executedCommands,
+                    wire: _wire,
+                    anyFailed: anyFailed,
+                    batchTruncated: batchTruncated,
+                    hasActiveTask: _tasks.ActiveTask is not null,
+                    hasActiveInkTool: _overlayProjector.HasActiveInkTool);
+                bool terminalAllowed = !shouldContinue;
 
                 if (terminalAllowed)
                 {
@@ -3099,7 +3124,9 @@ public sealed partial class AgentSession : IDisposable
             if (orphanedPromotedId is { } orphanId)
                 await _model.CancelPromotedSpeculativeResponseAsync(orphanId).ConfigureAwait(false);
 
-            // Out-of-queue held-input safety (cb87e0a): ALWAYS release held inputs on turn exit.
+            // Out-of-queue held-input safety (cb87e0a) + active ink tool cleanup (PR #66 P2):
+            // ALWAYS release held inputs and dangling unclosed pen gestures on turn exit.
+            _overlayProjector.CancelActiveInkToolsSafe();
             if (lockAcquired)
             {
                 if (_desktop.HeldInputs.Count > 0)
@@ -3147,8 +3174,10 @@ public sealed partial class AgentSession : IDisposable
 
         DiscardPendingSpeculative(reason: "cancelled");
         CancelSpeculativePromotionInFlight();
+        CancelSpeechStoppedWatchdog();
         ResetStreamingPreviewState();
         _overlayProjector.CancelAllStreamingInkTextsSafe();
+        _overlayProjector.CancelActiveInkToolsSafe();
         ResetTurnLatencyMilestones();
         ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: !wasActive);
 
@@ -3360,6 +3389,7 @@ public sealed partial class AgentSession : IDisposable
 
         if (active is not null)
             TryCancel(active.Cts);
+        CancelSpeechStoppedWatchdog();
         DiscardPendingSpeculative(reason: null);
         CancelSpeculativePromotionInFlight();
         _overlayProjector.StreamingInkTextDismissed -= HandleStreamingInkTextDismissed;
@@ -3502,6 +3532,165 @@ public sealed partial class AgentSession : IDisposable
 
     private bool CommandForcesContinuation(WireCommand cmd) =>
         _wire.RequiresPostActionObservation(cmd.ToolName) || !_wire.IsOverlayTool(cmd.ToolName);
+
+    /// <summary>
+    /// Pure, unit-testable post-response continuation decision implementing the canonical 8-level priority
+    /// contract (aligned with macOS PR #66 <c>DesktopSession.shouldContinueAfterResponse</c> + anti-premature-stop):
+    /// 1. Error recovery (<paramref name="anyFailed"/> or <paramref name="batchTruncated"/>) -&gt; <see langword="true"/>.
+    /// 2. External OS action / observation (<see cref="IWireProtocol.RequiresPostActionObservation"/>) -&gt; <see langword="true"/>
+    ///    (anti-premature-stop: even if <c>done</c>/<c>stop</c> appeared in the same batch).
+    /// 3. Explicit termination (<see cref="DoneAction"/>: <c>done</c>/<c>stop</c>/<c>hangup</c>) -&gt; <see langword="false"/>.
+    /// 4. Pure prose / memory-patch reply (0 non-prose/non-patch commands) -&gt; <see langword="false"/>.
+    /// 5. <c>task.finish</c>: <see langword="true"/> when another queued task is now active, else <see langword="false"/>.
+    /// 6. Unclosed interactive ink gesture (<paramref name="hasActiveInkTool"/> or unclosed <c>down</c>/<c>move</c>) -&gt; <see langword="true"/>.
+    /// 7. <c>canvas close</c>-only cleanup -&gt; <see langword="false"/>.
+    /// 8. Formal visual answer (<c>say</c>, <c>ink text1</c>, <c>label</c>, <c>platter</c>, <c>show_card</c>, <c>highlight</c>)
+    ///    with no trailing non-terminal prep command -&gt; <see langword="false"/>; otherwise non-terminal prep/drawing/canvas
+    ///    commands (<c>canvas open/clear/focus/move/resize/rename</c>, <c>clear*</c>, <c>task.activate</c>, <c>task.dismiss</c>,
+    ///    ink strokes/bg/eraser/selection) without explicit <c>done</c>/<c>stop</c> -&gt; <see langword="true"/> even with prose.
+    /// </summary>
+    public static bool ShouldContinueAfterResponse(
+        IReadOnlyList<WireCommand> executedCommands,
+        IWireProtocol wire,
+        bool anyFailed,
+        bool batchTruncated,
+        bool hasActiveTask = false,
+        bool hasActiveInkTool = false)
+    {
+        ArgumentNullException.ThrowIfNull(executedCommands);
+        ArgumentNullException.ThrowIfNull(wire);
+
+        if (anyFailed || batchTruncated)
+            return true;
+
+        bool hasObservation = false;
+        bool hasExplicitDone = false;
+        bool hasTaskFinish = false;
+        var substantive = new List<WireCommand>(executedCommands.Count);
+
+        foreach (var cmd in executedCommands)
+        {
+            if (cmd.Action is InvalidCommandAction)
+                return true;
+            if (wire.RequiresPostActionObservation(cmd.ToolName))
+                hasObservation = true;
+            if (cmd.Action is DoneAction)
+                hasExplicitDone = true;
+            if (cmd.Action is TaskFinishAction)
+                hasTaskFinish = true;
+            if (cmd.Action is not (ProseNarrationAction or ApplyPatchAction or DoneAction))
+                substantive.Add(cmd);
+        }
+
+        if (hasObservation)
+            return true;
+        if (hasExplicitDone)
+            return false;
+        if (substantive.Count == 0)
+            return false;
+        if (hasTaskFinish)
+            return hasActiveTask;
+        if (hasActiveInkTool || HasUnclosedInkGesture(substantive))
+            return true;
+        if (substantive.All(static c => c.Action is CanvasAction ca &&
+                                        string.Equals(ca.Operation, "close", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        int lastVisualIdx = -1;
+        for (int i = substantive.Count - 1; i >= 0; i--)
+        {
+            if (IsTerminalVisualAnswerCommand(substantive[i]))
+            {
+                lastVisualIdx = i;
+                break;
+            }
+        }
+
+        if (lastVisualIdx >= 0)
+        {
+            for (int i = lastVisualIdx + 1; i < substantive.Count; i++)
+            {
+                if (IsNonTerminalPrepCommand(substantive[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsTerminalVisualAnswerCommand(WireCommand command) => command.Action switch
+    {
+        SayAction say => !string.IsNullOrWhiteSpace(say.Text),
+        LabelAction lbl => !string.IsNullOrWhiteSpace(lbl.Text),
+        ShowCardAction card => !string.IsNullOrWhiteSpace(card.Title) || !string.IsNullOrWhiteSpace(card.Body),
+        PlatterAction => true,
+        HighlightAction => true,
+        _ => false
+    };
+
+    private static bool IsNonTerminalPrepCommand(WireCommand command) => command.Action switch
+    {
+        CanvasAction canvas => !string.Equals(canvas.Operation, "close", StringComparison.OrdinalIgnoreCase),
+        ClearOverlayAction => true,
+        ClearHighlightsAction => true,
+        ClearCardsAction => true,
+        ClearLabelsAction => true,
+        TaskActivateAction => true,
+        TaskDismissAction => true,
+        InkBackgroundAction => true,
+        InkSelectionAction => true,
+        EraserAction => true,
+        DrawShapeAction draw => draw.Gesture is InkGestureKind.Down or InkGestureKind.Move,
+        _ => false
+    };
+
+    private static bool HasUnclosedInkGesture(IReadOnlyList<WireCommand> commands)
+    {
+        InkToolKind? openTool = null;
+        foreach (var cmd in commands)
+        {
+            if (cmd.Action is ClearOverlayAction clear &&
+                string.Equals(clear.Scope, "all", StringComparison.OrdinalIgnoreCase))
+            {
+                openTool = null;
+                continue;
+            }
+
+            if (cmd.Action is DrawShapeAction draw && draw.Gesture is { } drawGesture)
+            {
+                var tool = Enum.TryParse<InkToolKind>(draw.Kind, ignoreCase: true, out var parsed) ? parsed : InkToolKind.Pen;
+                if (drawGesture is InkGestureKind.Down or InkGestureKind.Move)
+                    openTool = tool;
+                else if (drawGesture == InkGestureKind.Up && openTool == tool)
+                    openTool = null;
+            }
+            else if (cmd.Action is EraserAction eraser && eraser.Gesture is { } eraserGesture)
+            {
+                if (eraserGesture is InkGestureKind.Down or InkGestureKind.Move)
+                    openTool = InkToolKind.Eraser;
+                else if (eraserGesture == InkGestureKind.Up && openTool == InkToolKind.Eraser)
+                    openTool = null;
+            }
+            else if (cmd.Action is InkSelectionAction sel)
+            {
+                if (sel.Gesture is InkGestureKind.Down or InkGestureKind.Move)
+                    openTool = InkToolKind.Selection;
+                else if (sel.Gesture == InkGestureKind.Up && openTool == InkToolKind.Selection)
+                    openTool = null;
+            }
+            else if (cmd.Action is InkBackgroundAction bg)
+            {
+                if (bg.Gesture == InkGestureKind.Down)
+                    openTool = InkToolKind.Bg;
+                else if (bg.Gesture == InkGestureKind.Up && openTool == InkToolKind.Bg)
+                    openTool = null;
+            }
+        }
+        return openTool.HasValue;
+    }
 
     private IReadOnlyList<string> BuildEnabledTools(bool summaryOnly)
     {

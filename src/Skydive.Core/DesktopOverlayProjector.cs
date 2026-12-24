@@ -57,6 +57,21 @@ public sealed class DesktopOverlayProjector
         catch { return 0; }
     }
 
+    public bool HasActiveInkTool
+    {
+        get
+        {
+            try { return _overlay.HasActiveInkTool; }
+            catch { return false; }
+        }
+    }
+
+    public void CancelActiveInkToolsSafe()
+    {
+        try { _overlay.CancelActiveInkTools(); }
+        catch { }
+    }
+
     public async Task<ToolExecutionResult> ExecuteOverlaySafeAsync(
         WireCommand cmd,
         CapturedFrame? activeFrame,

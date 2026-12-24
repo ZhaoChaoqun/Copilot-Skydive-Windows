@@ -1504,6 +1504,58 @@ internal static class DesktopAgentChecks
                   ranFail && rolledBackOnFailure && disabledBlocks && playedCues.Count >= 3,
                 "v1.17 PR57/59: VoiceCueSoundPlayer pre-arms guard, refreshes on cold-init playback start, rolls back on failure, and honors disable toggle");
         }
+
+        // 21. v1.17 Wave 2A (PR #66): Live WPF OverlayPresenter canvas clear isolation, literal "all" close collision fix, and [focused] bounds summary
+        {
+            using var canvasOverlay = new OverlayPresenter { AnimateStrokes = false, UseLiveWindowLookup = false };
+            canvasOverlay.SetActiveDisplay(101);
+            var canvasFrame = new CapturedFrame(
+                99,
+                DateTimeOffset.UtcNow,
+                CreateSolidJpeg(1280, 720, 20, 24, 30),
+                1280, 720,
+                new PixelRect(0, 0, 1280, 720),
+                101,
+                2001,
+                "Notepad",
+                "Board");
+
+            await canvasOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas open cv1 \"Alpha\" 100 80 400 300"), canvasFrame, ct);
+            await canvasOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas open cv2 \"Beta\" 550 80 400 300"), canvasFrame, ct);
+            await canvasOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas open all \"LiteralAll\" 100 400 300 200"), canvasFrame, ct);
+            await canvasOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 18 160,120 canvas=cv1:AlphaText"), canvasFrame, ct);
+            await canvasOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 18 600,120 canvas=cv2:BetaText"), canvasFrame, ct);
+            await canvasOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 18 40,40:DesktopText"), canvasFrame, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            string summaryBefore = canvasOverlay.DescribeVisibleOverlays();
+            bool hasFocusedAndBounds = summaryBefore.Contains("all [focused]:\"LiteralAll\" (100,400,400,600; 300x200)", StringComparison.Ordinal) &&
+                                       summaryBefore.Contains("cv1:\"Alpha\" (100,80,500,380; 400x300)", StringComparison.Ordinal);
+
+            var win = canvasOverlay.CanvasWindowForTesting!;
+            int labelsBeforeClear = win.GetVisibleLabelIds().Count;
+
+            // Clear ONLY cv1 -> AlphaText gone (label count 3 -> 2), BetaText & DesktopText & all 3 canvases remain
+            await canvasOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas clear id cv1"), canvasFrame, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            int labelsAfterClear = win.GetVisibleLabelIds().Count;
+            bool cv1ClearedOnly = labelsBeforeClear == 3 &&
+                                  labelsAfterClear == 2 &&
+                                  win.GetVisibleDesktopInkLabelTexts().SequenceEqual(["DesktopText"]) &&
+                                  canvasOverlay.DescribeVisibleOverlays().Contains("cv1:\"Alpha\"", StringComparison.Ordinal) &&
+                                  canvasOverlay.DescribeVisibleOverlays().Contains("cv2:\"Beta\"", StringComparison.Ordinal);
+
+            // Close literal canvas "all" -> ONLY "all" closes; cv1 stays open and cv2 becomes [focused]!
+            await canvasOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas close id all"), canvasFrame, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            string summaryAfterCloseAll = canvasOverlay.DescribeVisibleOverlays();
+            bool literalAllClosedOnly = !summaryAfterCloseAll.Contains("LiteralAll", StringComparison.Ordinal) &&
+                                        summaryAfterCloseAll.Contains("cv1:\"Alpha\"", StringComparison.Ordinal) &&
+                                        summaryAfterCloseAll.Contains("cv2 [focused]:\"Beta\"", StringComparison.Ordinal);
+
+            Check(hasFocusedAndBounds && cv1ClearedOnly && literalAllClosedOnly,
+                "v1.17 PR66: Live WPF canvas clear isolates target canvas, literal 'all' close preserves siblings, and summary reports [focused] bounds");
+        }
     }
 
     private static byte[] CreateSplitDarkLightJpeg(int width, int height)
