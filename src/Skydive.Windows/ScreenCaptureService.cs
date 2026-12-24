@@ -36,9 +36,10 @@ namespace Skydive.Windows;
 
 public sealed class ScreenCaptureService : IDisposable
 {
-    public const int StandardMaxWidth = 1024;
+    /// <summary>Phase 0 benchmark sweet spot (`1056px`, aligned with macOS PR #33 `EnvConfig.defaultCaptureMaxWidth`).</summary>
+    public const int StandardMaxWidth = SkydiveEnvConfig.DefaultCaptureMaxWidth;
     public const float StandardJpegQuality = 0.65f;
-    public const int HighDetailMaxWidth = 1600;
+    public const int HighDetailMaxWidth = SkydiveEnvConfig.MaxCaptureMaxWidth;
     public const float HighDetailJpegQuality = 0.82f;
     public const int LumaWidth = 32;
     public const int LumaHeight = 20;
@@ -74,9 +75,19 @@ public sealed class ScreenCaptureService : IDisposable
     private byte[]? _cachedBgra;
     private int _cachedWidth;
     private int _cachedHeight;
+    private readonly StreamThumbnailBuffer _thumbnailBuffer = new(capacity: 8);
+    private long _jpegEncodeCount;
 
     private long _nextFrameId;
     private int _disposed;
+
+    public long JpegEncodeCount => Interlocked.Read(ref _jpegEncodeCount);
+
+    public StreamThumbnailSample? GetLatestStreamThumbnailSample(nint? targetMonitorHandle = null, double maxAgeSeconds = 2.0) =>
+        _thumbnailBuffer.GetLatestSample(targetMonitorHandle, maxAgeSeconds: maxAgeSeconds);
+
+    public static double ComputeMaxBlockMad(byte[] a, byte[] b) =>
+        LumaThumbnailMetrics.ComputeMaxBlockMad(a, b, LumaWidth, LumaHeight, LumaThumbnailMetrics.DefaultBlockSize);
 
     public ScreenCaptureService(ActionGate? actionGate = null, ExternalAppTracker? appTracker = null)
     {
@@ -112,16 +123,7 @@ public sealed class ScreenCaptureService : IDisposable
     /// <c>EnvConfig.shared.overlayCapturable</c>): defaults to <c>true</c> unless env var
     /// <c>SKYDIVE_OVERLAY_CAPTURABLE</c> is explicitly <c>0</c>, <c>false</c>, <c>no</c>, or <c>off</c>.
     /// </summary>
-    public static bool DefaultOverlayCapturable
-    {
-        get
-        {
-            string? raw = Environment.GetEnvironmentVariable("SKYDIVE_OVERLAY_CAPTURABLE");
-            if (string.IsNullOrWhiteSpace(raw))
-                return true;
-            return raw.Trim().ToLowerInvariant() is not ("0" or "false" or "no" or "off");
-        }
-    }
+    public static bool DefaultOverlayCapturable => SkydiveEnvConfig.ResolveOverlayCapturable();
 
     public static IReadOnlyList<DisplayInfo> EnumerateDisplays()
     {
@@ -193,7 +195,24 @@ public sealed class ScreenCaptureService : IDisposable
         ct.ThrowIfCancellationRequested();
 
         var raw = await CaptureRawFrameAsync(fastPoll: false, ct).ConfigureAwait(false);
-        return await BuildCapturedFrameAsync(raw, highDetail, roiOnFullImage, ct).ConfigureAwait(false);
+        return await BuildCapturedFrameAsync(raw, highDetail, roiOnFullImage, encodeJpeg: true, ct).ConfigureAwait(false);
+    }
+
+    internal async Task<CapturedFrame> BuildFrameFromRawBgraAsync(
+        byte[] bgra,
+        int width,
+        int height,
+        PixelRect desktopBounds,
+        nint monitorHandle,
+        bool highDetail,
+        PixelRect? roiOnFullImage,
+        bool encodeJpeg,
+        CancellationToken ct)
+    {
+        byte[] luma = ComputeLumaThumbnail(bgra, width, height);
+        var target = new CaptureTargetInfo(true, monitorHandle, monitorHandle, 0, desktopBounds, "Synthetic", "Frame");
+        var raw = new RawCaptureResult(bgra, width, height, luma, target, DateTimeOffset.UtcNow);
+        return await BuildCapturedFrameAsync(raw, highDetail, roiOnFullImage, encodeJpeg, ct).ConfigureAwait(false);
     }
 
     public async Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(
@@ -266,7 +285,7 @@ public sealed class ScreenCaptureService : IDisposable
         }
 
         latestRaw ??= await CaptureRawFrameAsync(fastPoll: false, ct).ConfigureAwait(false);
-        var finalFrame = await BuildCapturedFrameAsync(latestRaw, highDetail: false, roiOnFullImage: null, ct)
+        var finalFrame = await BuildCapturedFrameAsync(latestRaw, highDetail: false, roiOnFullImage: null, encodeJpeg: true, ct)
             .ConfigureAwait(false);
         return (finalFrame, changed, settled);
     }
@@ -356,7 +375,7 @@ public sealed class ScreenCaptureService : IDisposable
         }
 
         latestRaw ??= await CaptureRawFrameAsync(fastPoll: false, ct).ConfigureAwait(false);
-        var finalFrame = await BuildCapturedFrameAsync(latestRaw, highDetail: false, roiOnFullImage: null, ct)
+        var finalFrame = await BuildCapturedFrameAsync(latestRaw, highDetail: false, roiOnFullImage: null, encodeJpeg: true, ct)
             .ConfigureAwait(false);
         return (finalFrame, changed, settled);
     }
@@ -672,6 +691,10 @@ public sealed class ScreenCaptureService : IDisposable
             pixels ??= CaptureViaGdiFallback(target);
 
             byte[] luma = ComputeLumaThumbnail(pixels.Value.bgra, pixels.Value.width, pixels.Value.height);
+            if (!_thumbnailBuffer.IsRunning || _thumbnailBuffer.DisplayHandle != target.MonitorHandle)
+                _thumbnailBuffer.Start(target.MonitorHandle, excludedSelf: true);
+            _thumbnailBuffer.RecordFrame(luma);
+
             return new RawCaptureResult(
                 pixels.Value.bgra,
                 pixels.Value.width,
@@ -821,7 +844,10 @@ public sealed class ScreenCaptureService : IDisposable
             if (newestFrame is null)
             {
                 if (_cachedBgra is not null && _cachedWidth > 0 && _cachedHeight > 0 && !needsReset)
+                {
+                    _thumbnailBuffer.RecordIdleHeartbeat();
                     return (_cachedBgra, _cachedWidth, _cachedHeight);
+                }
 
                 throw new InvalidOperationException("WGC capture pool did not produce an initial frame.");
             }
@@ -914,6 +940,7 @@ public sealed class ScreenCaptureService : IDisposable
         _activeTargetHandle = 0;
         _poolSize = default;
         _sessionClosed = false;
+        _thumbnailBuffer.Reset();
 
         lock (_signalLock)
         {
@@ -1076,6 +1103,7 @@ public sealed class ScreenCaptureService : IDisposable
         RawCaptureResult raw,
         bool highDetail,
         PixelRect? roiOnFullImage,
+        bool encodeJpeg,
         CancellationToken ct)
     {
         byte[] encodeBgra = raw.Bgra;
@@ -1100,15 +1128,20 @@ public sealed class ScreenCaptureService : IDisposable
             isZoomed = true;
         }
 
-        int maxDimension = (highDetail || isZoomed) ? HighDetailMaxWidth : StandardMaxWidth;
+        int standardMaxWidth = SkydiveEnvConfig.ResolveCaptureMaxWidth();
+        int maxDimension = (highDetail || isZoomed) ? HighDetailMaxWidth : standardMaxWidth;
         float quality = (highDetail || isZoomed) ? HighDetailJpegQuality : StandardJpegQuality;
 
         double scale = Math.Min(1.0, (double)maxDimension / Math.Max(srcWidth, srcHeight));
         int outWidth = Math.Max(1, (int)Math.Round(srcWidth * scale));
         int outHeight = Math.Max(1, (int)Math.Round(srcHeight * scale));
 
-        byte[] jpeg = await EncodeBgraToJpegAsync(encodeBgra, srcWidth, srcHeight, outWidth, outHeight, quality, ct)
-            .ConfigureAwait(false);
+        // PR #33 Issue #31: Single-encode vision slimming — skip intermediate JPEG encoding when caller requests
+        // raw/deferred encoding (e.g. multi-display composition), and otherwise encode once at target resolution.
+        byte[] jpeg = encodeJpeg
+            ? await EncodeBgraToJpegTrackedAsync(encodeBgra, srcWidth, srcHeight, outWidth, outHeight, quality, ct)
+                .ConfigureAwait(false)
+            : Array.Empty<byte>();
 
         long frameId = Interlocked.Increment(ref _nextFrameId);
         return new CapturedFrame(
@@ -1126,7 +1159,22 @@ public sealed class ScreenCaptureService : IDisposable
             ZoomRegionInFullImage: clampedRoi,
             FullImageWidth: raw.Width,
             FullImageHeight: raw.Height,
-            LumaThumbnail: raw.LumaThumbnail);
+            LumaThumbnail: raw.LumaThumbnail,
+            BackdropJpeg: jpeg.Length > 0 ? jpeg : null);
+    }
+
+    private async Task<byte[]> EncodeBgraToJpegTrackedAsync(
+        byte[] bgra,
+        int srcWidth,
+        int srcHeight,
+        int outWidth,
+        int outHeight,
+        float quality,
+        CancellationToken ct)
+    {
+        Interlocked.Increment(ref _jpegEncodeCount);
+        return await EncodeBgraToJpegAsync(bgra, srcWidth, srcHeight, outWidth, outHeight, quality, ct)
+            .ConfigureAwait(false);
     }
 
     private static byte[] CropBgra(byte[] fullBgra, int fullWidth, PixelRect roi)

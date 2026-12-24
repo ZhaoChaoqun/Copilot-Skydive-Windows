@@ -1,0 +1,104 @@
+namespace Skydive.Core;
+
+/// <summary>
+/// Focused unidirectional overlay, desktop `ink text1`, shape-group dismissal, and prose narration
+/// backdrop-contrast projector extracted from <see cref="AgentSession"/>
+/// (aligned with macOS PR #41 `DesktopOverlayProjector`, plus PR #40 `shapeGroup` dismissal seam for Wave 2).
+/// </summary>
+public sealed class DesktopOverlayProjector
+{
+    private readonly IOverlayPresenter _overlay;
+
+    public DesktopOverlayProjector(IOverlayPresenter overlay)
+    {
+        _overlay = overlay ?? throw new ArgumentNullException(nameof(overlay));
+    }
+
+    public IOverlayPresenter Overlay => _overlay;
+
+    public async Task<ToolExecutionResult> ExecuteOverlaySafeAsync(
+        WireCommand cmd,
+        CapturedFrame? activeFrame,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await _overlay.ApplyOverlayAsync(cmd, activeFrame, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return ToolExecutionResult.Failure("overlay.error", ex.Message);
+        }
+    }
+
+    public int ClearDesktopInkTextsSafe()
+    {
+        try { return _overlay.ClearDesktopInkTexts(); }
+        catch { return 0; }
+    }
+
+    public bool TryDismissDesktopInkTextAtSafe(double imageX, double imageY, CapturedFrame? activeFrame, double tolerance = 8.0)
+    {
+        try { return _overlay.TryDismissDesktopInkTextAt(imageX, imageY, activeFrame, tolerance); }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// Removes a dismissed group of shape/pen IDs from the canonical overlay store and immediately re-projects
+    /// overlay state (seam prepared for Wave 2 PR #40 `onShapeGroupDismissed`).
+    /// </summary>
+    public bool HandleShapeGroupDismissed(IReadOnlySet<string> shapeIds)
+    {
+        if (shapeIds is null || shapeIds.Count == 0)
+            return false;
+
+        bool removed = _overlay.RemoveShapeGroup(shapeIds);
+        if (removed)
+            _overlay.SyncOverlayState();
+        return removed;
+    }
+
+    public void ResetInkBackground()
+    {
+        try { _overlay.ResetInkBackground(); }
+        catch { }
+    }
+
+    public string DescribeVisibleOverlays()
+    {
+        try { return _overlay.DescribeVisibleOverlays(); }
+        catch { return string.Empty; }
+    }
+
+    /// <summary>
+    /// Builds a <see cref="ProseNarrationEvent"/> guaranteeing the attached <c>BackdropFrame</c> preserves
+    /// the uncomposed primary backdrop JPEG (Issue #27 / PR #32) for accurate dark/light capsule contrast.
+    /// </summary>
+    public static ProseNarrationEvent BuildProseNarrationEvent(
+        string text,
+        bool isStreaming,
+        bool hasFormalVisualAnswer,
+        bool isTurnContinuing,
+        CapturedFrame? activeFrame,
+        byte[]? uncomposedBackdropJpeg)
+    {
+        CapturedFrame? backdropFrame = activeFrame;
+        if (backdropFrame is not null &&
+            uncomposedBackdropJpeg is { Length: > 0 } &&
+            backdropFrame.BackdropJpeg is not { Length: > 0 })
+        {
+            backdropFrame = backdropFrame with { BackdropJpeg = uncomposedBackdropJpeg };
+        }
+
+        return new ProseNarrationEvent(
+            Text: text,
+            IsStreaming: isStreaming,
+            HasFormalVisualAnswer: hasFormalVisualAnswer,
+            IsTurnContinuing: isTurnContinuing,
+            BackdropFrame: backdropFrame);
+    }
+}

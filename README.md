@@ -1,8 +1,8 @@
 # Copilot Skydive for Windows
 
-[**迁移设计与上游差异**](docs/Skydive-Windows-Migration.md) · [macOS 原版协议基准 `a09e158` / `1e46cd8` / `cd380d0`](https://github.com/ZhaoChaoqun/Copilot-Skydive/commit/a09e158)
+[**迁移设计与上游差异**](docs/Skydive-Windows-Migration.md) · [macOS 原版同步基准 `v1.14` (PR #32–#42)](https://github.com/ZhaoChaoqun/Copilot-Skydive)
 
-**Windows 11 原生全功能桌面视觉与语音 Agent（.NET 10 + WPF + WinRT/Win32）。** 启动时默认只显示屏幕顶部的紧凑悬浮条（HUD）与系统托盘图标；云端推理（`gpt-6.1-terra` Responses API）与流式语音转写（`mai-transcribe-2-streaming` Voice Live v1）均复用本机 Azure CLI 的 Entra ID 登录凭据，免配置密钥。
+**Windows 11 原生全功能桌面视觉与语音 Agent（.NET 10 + WPF + WinRT/Win32）。** 启动时默认只显示屏幕顶部的纯悬浮晶体球 / 紧凑悬浮条（HUD）与系统托盘图标；云端推理（`gpt-6.1-terra` Responses API）与流式语音转写（`mai-transcribe-2-streaming` Voice Live v1）均复用本机 Azure CLI 的 Entra ID 登录凭据，免配置密钥。
 
 ---
 
@@ -10,15 +10,16 @@
 
 | 模块 | 实现能力 |
 |---|---|
-| **多步 Agent 闭环** (`AgentSession`) | 流式解析完整 `Skydive-Wire v1`（34+ 指令）→ 串行 FIFO 执行 → 动作后自动 WGC 截屏与画面趋稳判断（32×20 亮度差分）→ 红十字落点校准 → `[WIRE_RESULTS]` 自动续答（最多 40 步），内置防提前 `say`/`done` 规则与步数耗尽总结 |
-| **高速看屏捕获** (`ScreenCaptureService`) | 常驻 WGC + D3D11 热帧池（支持整屏与单窗模式），`WDA_EXCLUDEFROMCAPTURE` 自动排除自身 HUD 与画布，支持 1280px 标准图 / 1600px 详图 / 非叠加 `zoom` ROI 局部放大，覆盖多显示器负坐标与混合 DPI |
-| **实机桌面控制** (`DesktopActions` + `ActionGate`) | 虚拟桌面归一化鼠标 `move`/`click`/`hold`/`release` + 8 段插值拖拽、严格持键表与队列外强制释放；Unicode `text` 直输（保护 Windows 路径反斜杠、双空格、中英文与 emoji，不碰剪贴板）；`press`/`hotkey`（含 `show_desktop`/`task_view`/`desktop_left`/`desktop_right`/`search`）；滚轮 `scroll`、`open_app`/`open_url`、`list_windows`/`focus_window`、STA 剪贴板读写。<br>**定向安全护栏**：允许 Edge/Chrome/VS Code/记事本/计算器/Office 等日常应用，自动拦截密码框（`ES_PASSWORD` + UIA `IsPassword`）、密码管理器（1Password/Bitwarden/KeePass 等）、UAC/锁屏/提权窗与自身进程；检测用户键鼠接管即刻中止并释放全部按键 |
-| **全双工级联语音** (`AudioCaptureEngine` + `AcousticTurnDetector` + `PersistentVoiceClient`) | 任意设备原生格式 WASAPI 采集 → 多声道安全下混 + 重采样至 24kHz 单声道 40ms PCM16；自适应环境噪声底 + 敲键瞬态抑制 VAD；持久 WebSocket 空闲休眠与静默复连；500ms 预卷防截首音；**支持开口预取屏幕帧与中途插话（barge-in）** |
-| **多轮上下文与水位裁剪** (`TerraResponsesClient`) | `store: true` + `previous_response_id` 增量续链（失效自动 1 次重放回退）；40→15→12 图片水位自动裁剪，仅替换最旧图片部分，绝不丢失用户文字问题 |
-| **穿透桌面画布与光标** (`DesktopCanvasWindow` + `AgentCursorWindow`) | 全虚拟桌面点击穿透、不抢焦点、捕获排除的 WPF 浮层：支持高亮 `highlight`、玻璃卡片 `show_card`、多样式标签 `label`、自由画笔 `pen`/`polyline`、图形 `rect`/`box`/`fill`/`circle`/`arc`/`line`/`arrow`、毛玻璃底板 `platter`、白板 `canvas open/close/list`、橡皮擦 `eraser`、移动/缩放/复制/粘贴/撤销/清除与发光蓝色代理光标 |
-| **全局热键与系统托盘** (`GlobalHotKeyManager` + `TrayController`) | 全局热键：`Ctrl+Alt+Space`（开关语音）、`Ctrl+Alt+K`（快速提问）、`Ctrl+Alt+Escape`（全局急停，冲突自动回退 `Ctrl+Alt+Backspace`）；原生 Win32 托盘常驻与 8 项快捷菜单 |
-| **完整日志、历史回溯与 VFS 记忆** (`TelemetryLogger` + `ScreenHistoryArchive` + `VFSMemoryStore`) | 异步 JSONL 6 时钟遥测日志 + 每步截图存档 + **自包含暗色 HTML 会话回放报告**（`%LOCALAPPDATA%\CopilotSkydive\telemetry`）；`recall_screen` 历史画面检索（`list`/`#n`/`last`/`HH:MM:SS`）；沙箱 Markdown 长期记忆（`%LOCALAPPDATA%\CopilotSkydive\memory`） |
-| **自动化评测套件** (`EvalRunner` + `evals/windows_core_cases.json`) | 6 大 Windows 核心场景回归（计算器鼠标运算、记事本 Unicode/路径输入、屏幕画圆与标签、切窗与滚动、记忆与回溯、密码框安全拦截），强制隔离临时目录，禁止触碰生产数据 |
+| **多步 Agent 闭环** (`AgentSession` + `SessionCaptureCoordinator` + `AdaptiveWaitController` + `DesktopOverlayProjector`) | 流式解析完整 `Skydive-Wire v1` 正交指令集（已退役 `open_app`/`open_url`/`drag`）→ 串行 FIFO 执行 → 动作后自动 WGC 截屏与序列感知 32×20 运动趋稳捕获 → 红十字落点校准（`SKYDIVE_POINTER_MARKER` 默认 `1`）→ `[WIRE_RESULTS]` 自动续答（最多 60 步 / 单批 100 步安全上限），内置防提前 `say`/`done`、被中断外部动作摘要回注与 Windows 搜索焦点校验（`Win+S`） |
+| **高速连续控制引擎** (`RapidPressBurstWatchdog` + `MotionStabilizationDetector` + `DesktopActions`) | 连续无修饰常规按键去重节拍 ~25ms/键（10ms 按下 + 15ms 回稳），保留边界键（`return`/`tab`/`escape`）与组合热键安全节拍；3 步以上连续按键微批次双层看门狗（前台 PID 切换 1 步即停 + 4×4 局部最大块亮度差连续 2 次无变化即停） |
+| **高速看屏捕获** (`ScreenCaptureService`) | 常驻 WGC + D3D11 热帧池（支持整屏、单窗与多显示器切换原子同步），默认标准图宽 `1056px`（`SKYDIVE_CAPTURE_MAX_WIDTH` 640–1600 可调）与单次 JPEG 编码瘦身、未合成主屏底图保留（暗/亮背景自适应对比度），支持 `1600px` 详图与 ROI 局部放大，覆盖多显示器负坐标与混合 DPI |
+| **实机桌面控制** (`DesktopActions` + `ActionGate`) | 虚拟桌面归一化鼠标 `move`/`click`/`hold`/`release` + 8 段插值拖拽、严格持键表与队列外强制释放；Unicode `text` 直输（保护 Windows 路径反斜杠、双空格、中英文与 emoji，不碰剪贴板）；`press`/`hotkey`（含 `show_desktop`/`task_view`/`desktop_left`/`desktop_right`/`search`）；滚轮 `scroll`、`list_windows`/`focus_window`、STA 剪贴板读写。<br>**定向安全护栏**：允许日常应用，自动拦截密码框（`ES_PASSWORD` + UIA `IsPassword`）、密码管理器（1Password/Bitwarden/KeePass 等）、UAC/锁屏/提权窗与自身进程；检测用户键鼠接管即刻中止并释放全部按键 |
+| **全双工级联语音与远场防护** (`AudioCaptureEngine` + `HybridVoiceActivityDetector` + `AcousticTurnDetector` + `ActiveTurnBargeInGuard` + `PersistentVoiceClient`) | 任意设备原生格式 WASAPI 采集 → 多声道安全下混 + 重采样至 24kHz 单声道 PCM16；0.004 线性 RMS 预门控 + 远场人声峰值 RMS 过滤（`SKYDIVE_VAD_MIN_UTTERANCE_PEAK_RMS=0.015`）+ 活跃轮次中英文打断守卫（`SKYDIVE_VAD_ACTIVE_TURN_MIN_PEAK_RMS=0.024`）；停止语音即刻关闭转写 WebSocket（不影响推理上下文）；60s 空闲静默休眠与 500ms 预卷防截首音 |
+| **多轮上下文与水位裁剪** (`TerraResponsesClient`) | `store: true` + `previous_response_id` 增量续链（失效自动 1 次重放回退）；24→8 批量图片水位裁剪（`SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD`/`RETAIN`）+ `SKYDIVE_IMAGE_DETAIL`（`auto|low|high`）；中断轮次孤儿帧回滚且保持 Prompt Cache 链不失效 |
+| **穿透桌面画布、旁白胶囊与光标** (`DesktopCanvasWindow` + `NarrationCapsuleWindow` + `AgentCursorWindow`) | 全虚拟桌面点击穿透、不抢焦点、可配置捕获可见性（`SKYDIVE_OVERLAY_CAPTURABLE` 默认 `1`，托盘可实时切换）的 WPF 浮层：按显示器隔离与零复活投影、高亮 `highlight`、标签 `label` / `ink text1` 自动对比度胶囊、自由画笔 `pen`/`polyline`、图形与毛玻璃底板 `platter`、白板 `canvas`、底部流式旁白胶囊与发光代理光标 |
+| **全局热键与系统托盘** (`GlobalHotKeyManager` + `TrayController`) | 全局热键：`Ctrl+Alt+Space`（开关语音）、`Ctrl+Alt+K`（快速提问）、`Ctrl+Alt+Escape`（全局急停，冲突自动回退 `Ctrl+Alt+Backspace`）；原生 Win32 托盘常驻、多显示器切换与光标速度预设 |
+| **完整日志、历史回溯与 VFS 记忆** (`TelemetryLogger` + `ScreenHistoryArchive` + `VFSMemoryStore`) | 异步 JSONL 遥测日志 + 每步截图存档 + **自包含暗色 HTML 会话回放报告**（`%LOCALAPPDATA%\CopilotSkydive\telemetry`）；`recall_screen` 历史画面检索；沙箱 Markdown 长期记忆（`%LOCALAPPDATA%\CopilotSkydive\memory`） |
+| **自动化评测与架构契约套件** (`EvalRunner` + `ArchitectureContractTests`) | 6 大 Windows 核心场景回归 + 5 大架构契约锁定（浮层穿透/捕获策略、多屏零复活、Prompt 原则化批处理/零 TTS、2x DPI 缩放与 0.002 麦底噪 VAD、显示器切换原子同步与零 Terra 强转） |
 
 ---
 

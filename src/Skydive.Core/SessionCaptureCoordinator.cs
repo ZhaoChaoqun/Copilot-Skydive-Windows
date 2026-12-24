@@ -1,0 +1,455 @@
+using System.Diagnostics;
+
+namespace Skydive.Core;
+
+/// <summary>
+/// Focused coordinator for frame capture, atomic Issue #35 display-switch synchronization,
+/// uncomposed backdrop preservation (#27), prewarmed voice frame staleness/race protection (#29),
+/// Windows Search launcher (`Win+S` / `search`) focus verification (#29), multi-display continuation strip
+/// cadence (#31), and batch screenshot selection (aligned with macOS PR #41 `SessionCaptureCoordinator`).
+/// </summary>
+public sealed class SessionCaptureCoordinator
+{
+    public const int ContinuationMultiDisplayStripRefreshInterval = 6;
+    public const string SearchLauncherVerificationFailureDiagnostic =
+        "Windows Search overlay did not appear; aborted trailing text/key commands to avoid typing into the foreground app.";
+
+    private static readonly HashSet<string> SearchLauncherChords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "search", "win+s", "windows+s", "super+s", "meta+s", "spotlight"
+    };
+
+    private sealed record PrefetchedFrame(CapturedFrame Frame, DateTimeOffset CapturedAtUtc);
+
+    private readonly IDesktopEnvironment _desktop;
+    private readonly IOverlayPresenter _overlay;
+    private readonly ITelemetrySink _telemetry;
+    private readonly AgentSessionOptions _options;
+    private readonly Func<byte[], int, int, double, double, byte[]>? _crosshairAnnotator;
+    private readonly Func<DateTimeOffset> _clock;
+    private readonly object _prefetchGate = new();
+    private readonly object _stateGate = new();
+
+    private PrefetchedFrame? _prefetchedFrame;
+    private CancellationTokenSource? _speechOnsetPrefetchCts;
+    private CapturedFrame? _latestCapturedFrame;
+    private byte[]? _latestBackdropJpeg;
+    private nint _activeCapturedDisplayHandle;
+    private DateTimeOffset _lastExternalActionAtUtc = DateTimeOffset.MinValue;
+    private int _lastFullFrameWidth;
+    private int _lastFullFrameHeight;
+
+    public SessionCaptureCoordinator(
+        IDesktopEnvironment desktop,
+        IOverlayPresenter overlay,
+        ITelemetrySink telemetry,
+        AgentSessionOptions options,
+        Func<byte[], int, int, double, double, byte[]>? crosshairAnnotator,
+        Func<DateTimeOffset> clock)
+    {
+        _desktop = desktop ?? throw new ArgumentNullException(nameof(desktop));
+        _overlay = overlay ?? throw new ArgumentNullException(nameof(overlay));
+        _telemetry = telemetry ?? throw new ArgumentNullException(nameof(telemetry));
+        _options = options ?? throw new ArgumentNullException(nameof(options));
+        _crosshairAnnotator = crosshairAnnotator;
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
+    }
+
+    public CapturedFrame? LatestCapturedFrame => Volatile.Read(ref _latestCapturedFrame);
+    public byte[]? LatestBackdropJpeg => Volatile.Read(ref _latestBackdropJpeg);
+    public nint ActiveCapturedDisplayHandle { get { lock (_stateGate) return _activeCapturedDisplayHandle; } }
+    public DateTimeOffset LastExternalActionAtUtc { get { lock (_prefetchGate) return _lastExternalActionAtUtc; } }
+    public int LastFullFrameWidth { get { lock (_stateGate) return _lastFullFrameWidth; } }
+    public int LastFullFrameHeight { get { lock (_stateGate) return _lastFullFrameHeight; } }
+
+    /// <summary>
+    /// Raised strictly LAST in <see cref="FinalizeCapturedFrame"/> — after LatestCapturedFrame,
+    /// LatestBackdropJpeg, UpdateCoordinateSpace, and SetActiveDisplay/SyncOverlayState have all completed
+    /// (Issue #35 + PR #42 P2 contract).
+    /// </summary>
+    public event Action<nint>? ActiveDisplayChanged;
+
+    public static bool IsSearchLauncherHotkey(HotkeyAction action) =>
+        action is not null && !string.IsNullOrWhiteSpace(action.Chord) &&
+        SearchLauncherChords.Contains(action.Chord.Trim());
+
+    public static bool IsLauncherGuardedFollowUp(WireAction action) =>
+        action is TextAction or PressKeysAction or HoldAction;
+
+    public static bool IsExternalOsAction(WireAction action) =>
+        action is MoveAction or ClickAction or ScrollAction or PressKeysAction or HoldAction or ReleaseAction or TextAction or HotkeyAction;
+
+    public static string FormatCompactExternalActionDescription(WireAction action) => action switch
+    {
+        HotkeyAction h when !string.IsNullOrWhiteSpace(h.Chord) => $"hotkey {h.Chord}",
+        HotkeyAction => "hotkey",
+        PressKeysAction p when !string.IsNullOrWhiteSpace(p.Key) => p.Repeat > 1 ? $"press {p.Key} {p.Repeat}" : $"press {p.Key}",
+        PressKeysAction => "press",
+        ClickAction c => $"click {c.Button}",
+        TextAction t when !string.IsNullOrEmpty(t.Literal) => t.Literal.Length > 24 ? $"text {t.Literal[..24]}…" : $"text {t.Literal}",
+        TextAction => "text",
+        MoveAction m => $"move {(int)Math.Round(m.X)},{(int)Math.Round(m.Y)}",
+        ScrollAction s => $"scroll {s.Dy},{s.Dx}",
+        HoldAction hold when !string.IsNullOrWhiteSpace(hold.Target) => $"hold {hold.Target}",
+        HoldAction => "hold",
+        ReleaseAction => "release",
+        _ => action.GetType().Name
+    };
+
+    /// <summary>
+    /// Determines whether a continuation turn should attach the bottom multi-display thumbnail strip (PR #33).
+    /// Returns <c>true</c> on display switches/peeks/notices or periodic every-6th turns; <c>false</c> on rapid
+    /// single-display continuations to save vision tokens.
+    /// </summary>
+    public static bool ShouldIncludeMultiDisplayStripOnContinuation(
+        int completedModelTurns,
+        bool isPeekingDisplay,
+        bool holdingDisplaySwitchFrames,
+        bool hasPendingDisplayNotice,
+        int refreshInterval = ContinuationMultiDisplayStripRefreshInterval)
+    {
+        if (isPeekingDisplay || holdingDisplaySwitchFrames || hasPendingDisplayNotice)
+            return true;
+        if (refreshInterval <= 0)
+            return false;
+        return completedModelTurns > 0 && completedModelTurns % refreshInterval == 0;
+    }
+
+    public static bool ShouldSkipIntermediateCapture(WireAction current, WireAction? next, IWireProtocol wire)
+    {
+        if (next is null)
+            return false;
+        if (current is MoveAction && next is ClickAction or HoldAction)
+            return true;
+        if (next is WaitAction && current is not (WaitAction or InspectAction))
+        {
+            string? toolName = current switch
+            {
+                MoveAction => "move",
+                ClickAction => "click",
+                HoldAction => "hold",
+                ReleaseAction => "release",
+                TextAction => "text",
+                PressKeysAction => "press",
+                HotkeyAction => "hotkey",
+                ScrollAction => "scroll",
+                _ => null
+            };
+            if (toolName is not null && wire.RequiresPostActionObservation(toolName))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Enforces the atomic Issue #35 + PR #42 state transition order for every finalized frame:
+    /// 1. Set latest frame &amp; uncomposed primary backdrop (#27)
+    /// 2. Update full-frame dimensions and overlay coordinate space (`UpdateCoordinateSpace`)
+    /// 3. Switch overlay active display (`SetActiveDisplay`) and re-project (`SyncOverlayState`) when display changed
+    /// 4. Publish <see cref="ActiveCapturedDisplayHandle"/> LAST so synchronous observers never read stale overlays.
+    /// </summary>
+    public CapturedFrame FinalizeCapturedFrame(CapturedFrame finalFrame, byte[]? backdropJpeg = null)
+    {
+        ArgumentNullException.ThrowIfNull(finalFrame);
+
+        byte[] uncomposedBackdrop = backdropJpeg is { Length: > 0 }
+            ? backdropJpeg
+            : finalFrame.EffectiveBackdropJpeg;
+        CapturedFrame frameWithBackdrop = finalFrame.BackdropJpeg is { Length: > 0 }
+            ? finalFrame
+            : finalFrame with { BackdropJpeg = uncomposedBackdrop };
+
+        // Step 1: Set latest frame & uncomposed primary backdrop (#27).
+        Volatile.Write(ref _latestCapturedFrame, frameWithBackdrop);
+        Volatile.Write(ref _latestBackdropJpeg, uncomposedBackdrop);
+
+        // Step 2: Update coordinate space & full-frame geometry BEFORE switching display / projecting overlays.
+        RecordFullFrameDimensions(frameWithBackdrop);
+        _overlay.UpdateCoordinateSpace(frameWithBackdrop);
+
+        // Step 3: Switch overlay active display and sync projection if the display changed.
+        nint capturedDisplay = frameWithBackdrop.MonitorHandle;
+        if (capturedDisplay != 0)
+        {
+            bool displayChanged = _overlay.ActiveDisplayHandle != capturedDisplay;
+            _overlay.SetActiveDisplay(capturedDisplay);
+            if (displayChanged)
+                _overlay.SyncOverlayState();
+
+            // Step 4 (PR #42 P2): Publish ActiveCapturedDisplayHandle LAST after overlay sync completes.
+            bool handleChanged;
+            lock (_stateGate)
+            {
+                handleChanged = _activeCapturedDisplayHandle != capturedDisplay;
+                _activeCapturedDisplayHandle = capturedDisplay;
+            }
+            if (handleChanged)
+                ActiveDisplayChanged?.Invoke(capturedDisplay);
+        }
+
+        return frameWithBackdrop;
+    }
+
+    public void ClearLatestFrame()
+    {
+        Volatile.Write(ref _latestCapturedFrame, null);
+        Volatile.Write(ref _latestBackdropJpeg, null);
+    }
+
+    public void RecordExternalOsActionExecuted()
+    {
+        DateTimeOffset now = _clock();
+        CancellationTokenSource? toCancel;
+        lock (_prefetchGate)
+        {
+            if (now > _lastExternalActionAtUtc)
+                _lastExternalActionAtUtc = now;
+            _prefetchedFrame = null;
+            toCancel = _speechOnsetPrefetchCts;
+            _speechOnsetPrefetchCts = null;
+        }
+        if (toCancel is not null)
+        {
+            try { toCancel.Cancel(); } catch { }
+            try { toCancel.Dispose(); } catch { }
+        }
+    }
+
+    public void InvalidatePrewarmedFrames()
+    {
+        CancellationTokenSource? toCancel;
+        lock (_prefetchGate)
+        {
+            _prefetchedFrame = null;
+            toCancel = _speechOnsetPrefetchCts;
+            _speechOnsetPrefetchCts = null;
+        }
+        if (toCancel is not null)
+        {
+            try { toCancel.Cancel(); } catch { }
+            try { toCancel.Dispose(); } catch { }
+        }
+    }
+
+    public async Task PreFetchVoiceFrameAsync(int turnId, Func<bool> isScreenAccessEnabled, CancellationToken ct = default)
+    {
+        if (!isScreenAccessEnabled())
+        {
+            InvalidatePrewarmedFrames();
+            return;
+        }
+
+        DateTimeOffset onsetCaptureStartedAt = _clock();
+        var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        CancellationTokenSource? previousCts;
+        lock (_prefetchGate)
+        {
+            previousCts = _speechOnsetPrefetchCts;
+            _speechOnsetPrefetchCts = linkedCts;
+        }
+        if (previousCts is not null)
+        {
+            try { previousCts.Cancel(); } catch { }
+            try { previousCts.Dispose(); } catch { }
+        }
+
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            CapturedFrame frame = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, linkedCts.Token)
+                .ConfigureAwait(false);
+            sw.Stop();
+
+            DateTimeOffset capturedAt = _clock();
+            if (!isScreenAccessEnabled() || linkedCts.IsCancellationRequested)
+                return;
+
+            // Preserve uncomposed backdrop (#27) and guard against non-cancellable pre-action capture races (#29 review fix).
+            byte[] backdrop = frame.EffectiveBackdropJpeg;
+            CapturedFrame preserved = frame.BackdropJpeg is { Length: > 0 } ? frame : frame with { BackdropJpeg = backdrop };
+
+            bool stored = false;
+            lock (_prefetchGate)
+            {
+                if (ReferenceEquals(_speechOnsetPrefetchCts, linkedCts) &&
+                    onsetCaptureStartedAt >= _lastExternalActionAtUtc &&
+                    capturedAt >= _lastExternalActionAtUtc)
+                {
+                    _prefetchedFrame = new PrefetchedFrame(preserved, capturedAt);
+                    stored = true;
+                }
+            }
+
+            if (stored)
+            {
+                _telemetry.RecordEvent("voice.prefetch_frame", turnId, new Dictionary<string, object?>
+                {
+                    ["frame_id"] = preserved.FrameId,
+                    ["width"] = preserved.ImageWidth,
+                    ["height"] = preserved.ImageHeight,
+                    ["app"] = preserved.ActiveApp,
+                    ["capture_ms"] = sw.ElapsedMilliseconds
+                });
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected when invalidated by an external action or superseded by a newer voice onset.
+        }
+        finally
+        {
+            lock (_prefetchGate)
+            {
+                if (ReferenceEquals(_speechOnsetPrefetchCts, linkedCts))
+                    _speechOnsetPrefetchCts = null;
+            }
+            linkedCts.Dispose();
+        }
+    }
+
+    public bool TryConsumeFreshPrefetchedFrame(
+        bool invalidatedByInterruptedTurn,
+        out CapturedFrame? frame,
+        out double ageMs)
+    {
+        frame = null;
+        ageMs = double.PositiveInfinity;
+
+        PrefetchedFrame? candidate;
+        DateTimeOffset lastExternalAt;
+        lock (_prefetchGate)
+        {
+            candidate = _prefetchedFrame;
+            _prefetchedFrame = null;
+            lastExternalAt = _lastExternalActionAtUtc;
+        }
+
+        if (invalidatedByInterruptedTurn || candidate is null)
+            return false;
+
+        // Issue #29: reject prewarmed frames captured before the last executed external OS action.
+        if (candidate.CapturedAtUtc < lastExternalAt || candidate.Frame.CapturedAtUtc < lastExternalAt)
+            return false;
+
+        ageMs = (_clock() - candidate.CapturedAtUtc).TotalMilliseconds;
+        if (ageMs < 0 || ageMs >= _options.PrefetchedFrameMaxAgeMs)
+            return false;
+
+        frame = candidate.Frame;
+        return true;
+    }
+
+    /// <summary>
+    /// Deterministic polling verification that Windows Search overlay (`Win+S` / `hotkey search`) visibly opened
+    /// before trailing keyboard/text commands run in the same batch (PR #32 Issue #29).
+    /// Returns <c>null</c> when verification is not active (e.g. minimal headless desktop mocks),
+    /// <c>true</c> when the launcher overlay became visible, or <c>false</c> when timed out or cancelled.
+    /// </summary>
+    public async Task<bool?> VerifySearchLauncherVisibleAsync(
+        AdaptiveWaitController waitController,
+        long epoch,
+        CancellationToken ct)
+    {
+        bool? initial = _desktop.CheckSearchLauncherVisible();
+        if (initial is null)
+            return null;
+        if (initial.Value)
+            return true;
+
+        int pollMs = Math.Max(1, _options.SearchLauncherVerificationPollIntervalMs);
+        int timeoutMs = Math.Max(pollMs, _options.SearchLauncherVerificationTimeoutMs);
+        int maxIntervals = Math.Max(1, timeoutMs / pollMs);
+
+        for (int attempt = 1; attempt <= maxIntervals; attempt++)
+        {
+            if (ct.IsCancellationRequested || waitController.EpochCoordinator.CurrentEpoch != epoch)
+                return false;
+
+            bool completed = await waitController.SleepCheckingEpochAsync(pollMs, epoch, ct).ConfigureAwait(false);
+            if (!completed)
+                return false;
+
+            bool? probe = _desktop.CheckSearchLauncherVisible();
+            if (probe is true)
+                return true;
+            if (probe is null)
+                return null;
+        }
+
+        return false;
+    }
+
+    public (byte[] Jpeg, bool HasCrosshair) AnnotateCrosshairIfNeeded(
+        CapturedFrame frame,
+        (double X, double Y)? clickPoint,
+        bool pointerMarkerEnabled = true)
+    {
+        if (!pointerMarkerEnabled || clickPoint is not { } pt || _crosshairAnnotator is null)
+            return (frame.Jpeg, false);
+
+        byte[] annotated = _crosshairAnnotator(frame.Jpeg, frame.ImageWidth, frame.ImageHeight, pt.X, pt.Y);
+        return annotated is { Length: > 0 } ? (annotated, true) : (frame.Jpeg, false);
+    }
+
+    public static List<FrameAttachment> SelectContinuationScreenshots(
+        List<FrameAttachment> recalled,
+        List<FrameAttachment> explicitFrames,
+        FrameAttachment? settledFrame,
+        int maxCount)
+    {
+        var combined = new List<FrameAttachment>(recalled.Count + explicitFrames.Count + (settledFrame is null ? 0 : 1));
+        combined.AddRange(recalled);
+        combined.AddRange(explicitFrames);
+
+        if (settledFrame is null)
+        {
+            if (combined.Count <= maxCount)
+                return combined;
+            return combined.Skip(combined.Count - maxCount).ToList();
+        }
+
+        if (combined.Count + 1 <= maxCount)
+        {
+            combined.Add(settledFrame);
+            return combined;
+        }
+
+        int otherSlots = Math.Max(0, maxCount - 1);
+        var selected = otherSlots == 0
+            ? new List<FrameAttachment>(1)
+            : combined.Skip(combined.Count - otherSlots).ToList();
+        selected.Add(settledFrame);
+        return selected;
+    }
+
+    public void RecordFullFrameDimensions(CapturedFrame frame)
+    {
+        lock (_stateGate)
+        {
+            if (frame.FullImageWidth > 0 && frame.FullImageHeight > 0)
+            {
+                _lastFullFrameWidth = frame.FullImageWidth;
+                _lastFullFrameHeight = frame.FullImageHeight;
+            }
+            else if (!frame.IsZoomed && frame.ImageWidth > 0 && frame.ImageHeight > 0)
+            {
+                _lastFullFrameWidth = frame.ImageWidth;
+                _lastFullFrameHeight = frame.ImageHeight;
+            }
+        }
+    }
+
+    public void Reset()
+    {
+        InvalidatePrewarmedFrames();
+        lock (_prefetchGate)
+            _lastExternalActionAtUtc = DateTimeOffset.MinValue;
+        lock (_stateGate)
+        {
+            _activeCapturedDisplayHandle = 0;
+            _lastFullFrameWidth = 0;
+            _lastFullFrameHeight = 0;
+        }
+        ClearLatestFrame();
+    }
+}

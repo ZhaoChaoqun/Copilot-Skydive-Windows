@@ -19,6 +19,8 @@ public sealed class DesktopAgentHost : IDisposable
     private readonly object _sync = new();
     private readonly bool _telemetryEnabled;
     private readonly AudioMeterDispatchGate _audioMeterDispatchGate = new();
+    private readonly VoiceForwardingGate _voiceForwardingGate = new();
+    private Task _stopVoiceTask = Task.CompletedTask;
 
     private AzureConnection? _connection;
     private TerraResponsesClient? _model;
@@ -206,7 +208,8 @@ public sealed class DesktopAgentHost : IDisposable
             !string.Equals(report.FinalSay.Trim(), _lastShownNarrationText, StringComparison.Ordinal))
         {
             bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
-            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(session.LatestCapturedFrame?.Jpeg);
+            byte[]? backdrop = session.LatestBackdropJpeg ?? session.LatestCapturedFrame?.EffectiveBackdropJpeg;
+            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
             ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false, usesLightPill: usesLightPill, isStreaming: false);
         }
         return report;
@@ -219,10 +222,19 @@ public sealed class DesktopAgentHost : IDisposable
         return StartVoiceAsync();
     }
 
-    public Task StartVoiceAsync()
+    public async Task StartVoiceAsync()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_voiceActive) return Task.CompletedTask;
+        if (_voiceActive) return;
+
+        // PR #33 Issue #28: serialize StartVoiceAsync after any pending StopVoiceAsync teardown and gate via monotonic generation.
+        long generation = _voiceForwardingGate.BeginStart();
+        Task pendingStop;
+        lock (_sync)
+            pendingStop = _stopVoiceTask;
+        try { await pendingStop.ConfigureAwait(false); } catch { }
+        if (_disposed || !_voiceForwardingGate.IsCurrent(generation))
+            return;
 
         AudioCaptureEngine.RequireInputDevice();
         var session = EnsureSession();
@@ -241,6 +253,8 @@ public sealed class DesktopAgentHost : IDisposable
         var audio = new AudioCaptureEngine();
         audio.LevelChanged += (rms, peak) =>
         {
+            if (!_voiceForwardingGate.IsEnabled(generation))
+                return;
             if (_audioMeterDispatchGate.TryFilter((float)rms, (float)peak, out float qRms, out float qPeak))
                 AudioLevelChanged?.Invoke(qRms, qPeak);
         };
@@ -249,14 +263,19 @@ public sealed class DesktopAgentHost : IDisposable
         // Pre-warm Entra token, Azure Responses HTTP/2 pool, and local WGC D3D11 pool in parallel while connecting STT.
         PreWarmOnUserIntent(includeScreen: _screenAccessEnabled);
 
-        // Balanced single-word VAD (minSpeechMs=140, 7/11 voiced onset=140ms) + 60s proactive local idle auto-dormancy.
+        double vadMinPeakRms = SkydiveEnvConfig.ResolveVadMinUtterancePeakRms();
+        double vadActiveTurnMinPeakRms = SkydiveEnvConfig.ResolveVadActiveTurnMinPeakRms();
+        var bargeInGuard = new ActiveTurnBargeInGuard(vadMinPeakRms, vadActiveTurnMinPeakRms);
+
+        // Balanced single-word VAD (minSpeechMs=140, 7/11 voiced onset=140ms) + near-field peak RMS floor (PR #39) + 60s dormancy.
         var voice = new PersistentVoiceClient(
             _connection!,
             turnOptions: new AcousticTurnOptions
             {
                 OnsetWindowFrames = 11,
                 OnsetRequiredVoicedFrames = 7,
-                MinSpeechMs = 140
+                MinSpeechMs = 140,
+                MinUtterancePeakRms = vadMinPeakRms
             },
             connectOnStart: true)
         {
@@ -266,6 +285,8 @@ public sealed class DesktopAgentHost : IDisposable
 
         voice.TranscriptionConnected += (model, activeVad) =>
         {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
             _telemetry?.RecordEvent("transcription.connected", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
             {
                 ["model"] = model,
@@ -275,6 +296,8 @@ public sealed class DesktopAgentHost : IDisposable
 
         voice.DormancyChanged += dormant =>
         {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
             VoiceDormancyChanged?.Invoke(dormant && _voiceActive);
         };
 
@@ -287,27 +310,52 @@ public sealed class DesktopAgentHost : IDisposable
             });
         };
 
+        voice.FarFieldRejected += metrics =>
+        {
+            _telemetry?.RecordEvent("vad.far_field_rejected", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+            {
+                ["min_peak_rms"] = Math.Round(vadMinPeakRms, 4),
+                ["peak_rms"] = Math.Round(metrics.PeakRms, 4),
+                ["mean_rms"] = Math.Round(metrics.MeanRms, 4),
+                ["duration_ms"] = Math.Round(metrics.SpeechDurationMs, 1),
+                ["frame_count"] = metrics.FrameCount
+            });
+        };
+
+        voice.UtteranceMetricsCommitted += metrics =>
+        {
+            _telemetry?.RecordEvent("vad.utterance_metrics", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+            {
+                ["peak_rms"] = Math.Round(metrics.PeakRms, 4),
+                ["mean_rms"] = Math.Round(metrics.MeanRms, 4),
+                ["duration_ms"] = Math.Round(metrics.SpeechDurationMs, 1),
+                ["frame_count"] = metrics.FrameCount
+            });
+        };
+
         voice.EmptyTranscriptCompleted += rawLen =>
         {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
             session.HandleEmptyVoiceTranscript(rawLen, voiceActive: _voiceActive);
         };
 
-        object bargeInGate = new();
-        string? bargedInUtteranceId = null;
-
         voice.SpeechStarted += utteranceId =>
         {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
+
             _telemetry?.RecordEvent("voice.speech_started", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
             {
                 ["utterance_id"] = utteranceId
             });
 
-            bool turnActive = IsAgentTurnActive;
-            if (!turnActive)
-                InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
+            // PR #39 review fix: skip prewarm screenshot capture & HUD phase transition while an active turn is running!
+            if (IsAgentTurnActive)
+                return;
 
-            // Keep 0ms voice frame prefetch on speech onset, but defer barge-in interruption until
-            // STT confirms real non-filler speech so breaths, clicks, empty transcripts, and "Uh." never abort a run.
+            InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
+
             if (_screenAccessEnabled)
             {
                 _ = Task.Run(async () =>
@@ -323,52 +371,19 @@ public sealed class DesktopAgentHost : IDisposable
                 });
             }
 
-            if (!turnActive)
-                RaiseSnapshot("正在聆听…（支持随时打断）");
+            RaiseSnapshot("正在聆听…（支持随时打断）");
         };
 
         voice.TranscriptReceived += ev =>
         {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
+
             if (!ev.IsFinal)
             {
-                if (string.IsNullOrWhiteSpace(ev.Text))
-                    return;
-
-                bool turnActive = IsAgentTurnActive;
-                if (turnActive)
-                {
-                    if (!VoiceBargeInPolicy.ShouldInterruptActiveTurn(ev.Text, isFinal: false))
-                        return;
-
-                    bool triggerBargeIn = false;
-                    lock (bargeInGate)
-                    {
-                        if (!string.Equals(bargedInUtteranceId, ev.UtteranceId, StringComparison.Ordinal))
-                        {
-                            bargedInUtteranceId = ev.UtteranceId;
-                            triggerBargeIn = true;
-                        }
-                    }
-
-                    if (triggerBargeIn)
-                    {
-                        InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
-                        RaiseSnapshot("正在聆听…（已打断当前任务）");
-                        _ = Task.Run(async () =>
-                        {
-                            try
-                            {
-                                await session.InterruptAsync("voice_barge_in").ConfigureAwait(false);
-                            }
-                            catch
-                            {
-                                // Best-effort interruption; SubmitTurnAsync will also supersede on final.
-                            }
-                        });
-                    }
-                }
-
-                // Never dispatch live partial voice transcripts to the top HUD (macOS parity: zero transcripts on top HUD).
+                // PR #39: during an active turn, wait for final utterance metrics + ActiveTurnBargeInGuard evaluation
+                // so faint far-field office chatter and interim ASR hallucinations never falsely abort an active turn.
+                // Also never dispatch live partial voice transcripts to the top HUD (macOS parity: zero transcripts on top HUD).
                 return;
             }
 
@@ -376,17 +391,32 @@ public sealed class DesktopAgentHost : IDisposable
                 return;
 
             bool activeAtFinal = IsAgentTurnActive;
-            if (VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(ev.Text, hasActiveTurn: activeAtFinal))
+            if (activeAtFinal)
+            {
+                var decision = bargeInGuard.Evaluate(ev.Text, ev.UtteranceMetrics);
+                if (!decision.ShouldAllow)
+                {
+                    session.ClearPrefetchedFrame();
+                    var fields = new Dictionary<string, object?>
+                    {
+                        ["utterance_id"] = ev.UtteranceId,
+                        ["reason"] = decision.Reason,
+                        ["text_preview"] = ev.Text.Length > 80 ? ev.Text[..80] : ev.Text
+                    };
+                    if (ev.UtteranceMetrics is { } metrics)
+                    {
+                        fields["peak_rms"] = Math.Round(metrics.PeakRms, 4);
+                        fields["mean_rms"] = Math.Round(metrics.MeanRms, 4);
+                        fields["duration_ms"] = Math.Round(metrics.SpeechDurationMs, 1);
+                    }
+                    _telemetry?.RecordEvent("voice.barge_in_ignored", _session?.Snapshot.TurnId ?? 0, fields);
+                    return;
+                }
+            }
+            else if (VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(ev.Text, hasActiveTurn: false))
             {
                 session.ClearPrefetchedFrame();
-                _telemetry?.RecordEvent("voice.filler_ignored", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
-                {
-                    ["utterance_id"] = ev.UtteranceId,
-                    ["transcript"] = ev.Text,
-                    ["turn_active"] = activeAtFinal
-                });
-                if (!activeAtFinal)
-                    session.HandleEmptyVoiceTranscript(ev.Text.Length, voiceActive: _voiceActive);
+                session.HandleEmptyVoiceTranscript(ev.Text.Length, voiceActive: _voiceActive);
                 return;
             }
 
@@ -406,7 +436,8 @@ public sealed class DesktopAgentHost : IDisposable
                              !string.Equals(report.FinalSay.Trim(), _lastShownNarrationText, StringComparison.Ordinal))
                     {
                         bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
-                        bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(session.LatestCapturedFrame?.Jpeg);
+                        byte[]? backdrop = session.LatestBackdropJpeg ?? session.LatestCapturedFrame?.EffectiveBackdropJpeg;
+                        bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
                         ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false, usesLightPill: usesLightPill, isStreaming: false);
                         DispatchMessage(report.FinalSay);
                     }
@@ -421,9 +452,17 @@ public sealed class DesktopAgentHost : IDisposable
 
         voice.Faulted += ex =>
         {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
             DispatchError(ex is AssistantException ? ex.Message : $"语音连接异常：{ex.Message}");
             _ = StopVoiceAsync();
         };
+
+        if (!_voiceForwardingGate.EnableIfMatching(generation))
+        {
+            voice.Dispose();
+            return;
+        }
 
         var cts = new CancellationTokenSource();
         lock (_sync)
@@ -436,13 +475,17 @@ public sealed class DesktopAgentHost : IDisposable
 
         voice.Start(audio.Capture40msChunksAsync(cts.Token), cts.Token);
         RaiseSnapshot("全双工语音监听中 · 可随时开口或打断");
-        return Task.CompletedTask;
     }
 
-    public async Task StopVoiceAsync()
+    public Task StopVoiceAsync()
     {
+        // PR #33 Issue #28: synchronously disable audio forwarding and advance generation BEFORE stopping capture/WS,
+        // serialize teardown with any subsequent StartVoiceAsync, and NEVER disconnect or reset TerraResponsesClient.
+        _voiceForwardingGate.DisableAndAdvance();
+
         PersistentVoiceClient? voice;
         CancellationTokenSource? cts;
+        Task previousStop;
         lock (_sync)
         {
             voice = _voiceClient;
@@ -451,19 +494,29 @@ public sealed class DesktopAgentHost : IDisposable
             _voiceCts = null;
             _audioEngine = null;
             _voiceActive = false;
+            previousStop = _stopVoiceTask;
         }
 
         try { cts?.Cancel(); } catch { }
-        if (voice != null)
+
+        Task stopOp = Task.Run(async () =>
         {
-            _telemetry?.RecordEvent("voice_session_stopped", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+            try { await previousStop.ConfigureAwait(false); } catch { }
+            if (voice != null)
             {
-                ["reason"] = "user_stopped"
-            });
-            try { await voice.StopAsync().ConfigureAwait(false); } catch { }
-            voice.Dispose();
-        }
-        cts?.Dispose();
+                _telemetry?.RecordEvent("voice_session_stopped", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+                {
+                    ["reason"] = "user_stopped"
+                });
+                try { await voice.StopVoiceTranscriptionAsync().ConfigureAwait(false); } catch { }
+                voice.Dispose();
+            }
+            cts?.Dispose();
+        });
+
+        lock (_sync)
+            _stopVoiceTask = stopOp;
+
         _audioMeterDispatchGate.Reset();
         AudioLevelChanged?.Invoke(0.0, 0.0);
         VoiceDormancyChanged?.Invoke(false);
@@ -472,6 +525,7 @@ public sealed class DesktopAgentHost : IDisposable
         try { _overlay?.ClearDesktopInkTexts(); } catch { }
 
         RaiseSnapshot("语音已关闭");
+        return stopOp;
     }
 
     public async Task EmergencyStopAsync(string reason = "user_emergency_stop")
@@ -602,7 +656,8 @@ public sealed class DesktopAgentHost : IDisposable
                     {
                         bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
                         bool midTask = _session.Snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
-                        bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(_session.LatestCapturedFrame?.Jpeg);
+                        byte[]? backdrop = _session.LatestBackdropJpeg ?? _session.LatestCapturedFrame?.EffectiveBackdropJpeg;
+                        bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
                         ShowNarration(trimmedSay, hasVisualAnswer: hasVisualOverlay, isMidTask: midTask, usesLightPill: usesLightPill, isStreaming: false);
                     }
                 }
@@ -659,10 +714,11 @@ public sealed class DesktopAgentHost : IDisposable
             return;
 
         string trimmed = ev.Text.Trim();
+        byte[]? backdrop = ev.BackdropFrame?.EffectiveBackdropJpeg ?? _session?.LatestBackdropJpeg;
         if (ev.IsStreaming)
         {
             _lastStreamingProseText = trimmed;
-            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(ev.BackdropFrame?.Jpeg);
+            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
             ShowNarration(trimmed, ev.HasFormalVisualAnswer, ev.IsTurnContinuing, usesLightPill, isStreaming: true);
         }
         else if (string.Equals(_lastStreamingProseText, trimmed, StringComparison.Ordinal))
@@ -672,7 +728,7 @@ public sealed class DesktopAgentHost : IDisposable
         else
         {
             _lastStreamingProseText = trimmed;
-            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(ev.BackdropFrame?.Jpeg);
+            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
             ShowNarration(trimmed, ev.HasFormalVisualAnswer, ev.IsTurnContinuing, usesLightPill, isStreaming: false);
         }
     }
@@ -726,6 +782,7 @@ public sealed class DesktopAgentHost : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _voiceForwardingGate.DisableAndAdvance();
 
         bool wasVoiceActive = _voiceClient != null;
         if (wasVoiceActive)

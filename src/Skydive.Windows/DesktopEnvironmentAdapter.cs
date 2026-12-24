@@ -44,9 +44,14 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     public string ActiveWindowTitle => AppTracker.GetCurrentForegroundInfo().Title;
 
+    public int ActiveExternalProcessId => AppTracker.GetActiveExternalAppPid() ?? 0;
+
     public bool IsForegroundSelf => AppTracker.IsSelfForeground();
 
     public IReadOnlyList<string> HeldInputs => Actions.HeldInputs;
+
+    /// <summary>Optional deterministic override for Windows Search launcher visibility tests (PR #32 Issue #29).</summary>
+    public Func<bool>? SearchLauncherVisibleOverride { get; set; }
 
     public CursorSpeedPreset CursorSpeed
     {
@@ -66,6 +71,14 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     public string? DescribeMultiDisplayTopology() =>
         ScreenCaptureService.DescribeMultiDisplayTopology(CaptureService.TargetMonitorHandle);
+
+    public bool? CheckSearchLauncherVisible() =>
+        SearchLauncherVisibleOverride is not null
+            ? SearchLauncherVisibleOverride()
+            : IsWindowsSearchOverlayVisibleLive();
+
+    public StreamThumbnailSample? GetLatestStreamThumbnail() =>
+        CaptureService.GetLatestStreamThumbnailSample(CaptureService.TargetMonitorHandle);
 
     public uint GetLastInputTick() => Actions.GetLastInputTick();
 
@@ -621,6 +634,70 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         return true;
     }
 
+    private static readonly HashSet<string> WindowsSearchLauncherProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SearchHost",
+        "SearchApp",
+        "SearchUI",
+        "StartMenuExperienceHost"
+    };
+
+    /// <summary>
+    /// Pure classifier for whether a top-level Windows window represents an actively open Windows Search /
+    /// Start launcher overlay (equivalent to macOS PR #32 `isSpotlightWindowEntry`).
+    /// Fails closed on cloaked, invisible, invalid, or tiny helper windows (&lt; 200x40).
+    /// </summary>
+    public static bool IsSearchLauncherWindowEntry(string? processName, bool isVisible, bool isCloaked, PixelRect bounds)
+    {
+        if (string.IsNullOrWhiteSpace(processName) || !isVisible || isCloaked)
+            return false;
+        if (!WindowsSearchLauncherProcessNames.Contains(processName.Trim()))
+            return false;
+        return bounds.IsValid && bounds.Width >= 200 && bounds.Height >= 40;
+    }
+
+    /// <summary>
+    /// Queries live Win32 window state for an on-screen Windows Search / Start Menu overlay window.
+    /// </summary>
+    public static bool IsWindowsSearchOverlayVisibleLive()
+    {
+        nint fg = GetForegroundWindow();
+        if (fg != 0 && CheckHwndIsSearchLauncher(fg))
+            return true;
+
+        bool found = false;
+        _ = EnumWindows((hwnd, _) =>
+        {
+            if (CheckHwndIsSearchLauncher(hwnd))
+            {
+                found = true;
+                return false;
+            }
+            return true;
+        }, 0);
+        return found;
+    }
+
+    private static bool CheckHwndIsSearchLauncher(nint hwnd)
+    {
+        if (hwnd == 0 || !IsWindowVisible(hwnd))
+            return false;
+        if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+            return false;
+        if (GetWindowThreadProcessId(hwnd, out int pid) == 0 || pid <= 0 || pid == Environment.ProcessId)
+            return false;
+
+        string procName = ExternalAppTracker.ResolveProcessName(pid);
+        if (!WindowsSearchLauncherProcessNames.Contains(procName))
+            return false;
+
+        PixelRect bounds = ExternalAppTracker.GetWindowBounds(hwnd);
+        return IsSearchLauncherWindowEntry(procName, isVisible: true, isCloaked: false, bounds);
+    }
+
+    private const int DWMWA_CLOAKED = 14;
+    private delegate bool EnumWindowsCallback(nint hwnd, nint lParam);
+
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint
     {
@@ -630,4 +707,19 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool GetCursorPos(out NativePoint lpPoint);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool IsWindowVisible(nint hwnd);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool EnumWindows(EnumWindowsCallback lpEnumFunc, nint lParam);
+
+    [DllImport("dwmapi.dll", ExactSpelling = true)]
+    private static extern int DwmGetWindowAttribute(nint hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 }

@@ -617,16 +617,27 @@ public sealed class DesktopActions
         if (!gate.Allowed)
             return ToolExecutionResult.Failure(gate.Code, gate.Message);
 
+        // PR #36: Deduplicated ~25ms/key pacing (10ms hold + 15ms settle) for rapid unmodified regular keys
+        // without double-sleeping in AgentSession, while preserving full ~42ms pacing (18ms + 24ms) for
+        // UI-boundary keys (return/enter, tab, escape) and modified chords.
+        PressPacingProfile pacing = PressPacingProfile.Resolve(keySpec.CanonicalName, HeldInputs);
         for (int i = 0; i < repeat; i++)
         {
             ct.ThrowIfCancellationRequested();
-            SendKeyTap(keySpec.VirtualKey, keySpec.IsExtended);
-            if (i + 1 < repeat)
-                await Task.Delay(15, ct).ConfigureAwait(false);
+            SendKeyEvent(keySpec.VirtualKey, keyUp: false, keySpec.IsExtended);
+            try
+            {
+                await Task.Delay(pacing.KeyDownHoldMs, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended);
+            }
+            await Task.Delay(pacing.PostKeyUpSettleMs, ct).ConfigureAwait(false);
         }
 
         return ToolExecutionResult.Success(
-            JsonSerializer.Serialize(new { ok = true, key = keySpec.CanonicalName, repeat }),
+            JsonSerializer.Serialize(new { ok = true, key = keySpec.CanonicalName, repeat, rapid = pacing.IsRapidUnmodified }),
             visualChange: true,
             mutatesDesktop: true);
     }

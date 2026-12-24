@@ -26,6 +26,11 @@ public sealed class AcousticTurnOptions
     /// Set &lt;= 0 to disable pre-gating and evaluate unconditionally on every frame.
     /// </summary>
     public double RmsPreGateThreshold { get; set; } = DefaultRmsPreGateThreshold;
+    /// <summary>
+    /// Minimum utterance peak linear RMS in [0, 0.5] required to commit a completed utterance to ASR
+    /// (aligned with macOS PR #39 Issue #18 `SKYDIVE_VAD_MIN_UTTERANCE_PEAK_RMS`, default 0.015; set 0 to disable).
+    /// </summary>
+    public double MinUtterancePeakRms { get; set; } = SkydiveEnvConfig.DefaultVadMinUtterancePeakRms;
     public float SpeechStartProbabilityThreshold { get; set; } = 0.50f;
     public float SpeechStopProbabilityThreshold { get; set; } = 0.35f;
 
@@ -46,6 +51,7 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
     private readonly ISpeechActivityDetector? _speechDetector;
     private readonly bool _hasTurnPredictor;
     private readonly bool[] _onsetRing;
+    private readonly double[] _onsetRmsRing;
     private readonly int _requiredOnsetFrames;
     private readonly int _minZeroCrossings;
     private readonly int _maxZeroCrossings;
@@ -59,6 +65,9 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
     private bool _speechDetectorDirty;
     private int _utteranceFrames;
     private int _voicedFramesInUtterance;
+    private double _utterancePeakNormRms;
+    private double _utteranceNormRmsSum;
+    private int _utteranceVoicedMetricCount;
     private int _trailingSilenceFrames;
     private int _resumeVoicedStreak;
     private double _noiseFloorRms;
@@ -74,6 +83,7 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
         _hasTurnPredictor = hasTurnPredictor;
         int windowFrames = Math.Max(1, _options.OnsetWindowFrames);
         _onsetRing = new bool[windowFrames];
+        _onsetRmsRing = new double[windowFrames];
         _requiredOnsetFrames = Math.Clamp(_options.OnsetRequiredVoicedFrames, 1, windowFrames);
 
         double frameScale = Math.Max(1, _options.FrameMs) / 20.0;
@@ -119,6 +129,21 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
         _speechDetector?.Reset();
     }
 
+    public double EffectiveNeuralOnsetRmsFloor
+    {
+        get
+        {
+            double minPeak = double.IsFinite(_options.MinUtterancePeakRms)
+                ? Math.Clamp(_options.MinUtterancePeakRms, 0.0, SkydiveEnvConfig.MaxVadPeakRmsThreshold)
+                : 0.0;
+            if (minPeak <= 0.0)
+                return 0.0;
+            double noiseNorm = _noiseFloorRms / 32768.0;
+            double staticFloor = Math.Min(minPeak * 0.65, 0.010);
+            return Math.Max(noiseNorm * 1.6, staticFloor);
+        }
+    }
+
     /// <summary>Feed a 20ms mono PCM16 frame (960 bytes @ 24kHz). Returns transition event.</summary>
     public AcousticFrameDecision ProcessFrame(ReadOnlySpan<byte> pcm16Frame)
     {
@@ -126,17 +151,19 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
         if (sampleCount == 0)
             return new AcousticFrameDecision(_inSpeech ? AcousticState.Speaking : AcousticState.Silence, 0, false);
 
-        // PR #26 cheap linear RMS pre-gate: bypass heavier ZCR/transient/neural evaluation on idle silent frames
-        // below RmsPreGateThreshold (0.004 ~= -48 dBFS) while preserving ambient noise-floor tracking and onset ring.
+        // PR #26 + PR #39 cheap linear RMS pre-gate (plus adaptive near-field neural onset floor when neural detector is attached):
+        // bypass heavier ZCR/transient/neural evaluation on idle silent or faint far-field frames while preserving noise-floor tracking.
         double fastRmsInt16 = ComputeFastLinearRmsInt16(pcm16Frame, sampleCount);
         double fastNormalizedRms = fastRmsInt16 / 32768.0;
+        double neuralOnsetFloor = _speechDetector is not null ? EffectiveNeuralOnsetRmsFloor : 0.0;
+        double effectiveIdlePreGate = Math.Max(_options.RmsPreGateThreshold, neuralOnsetFloor);
         if (!_inSpeech && _onsetVoicedCount == 0 &&
-            !ShouldRunHeavyDetector(fastNormalizedRms, isSpeaking: false, hasPendingOnset: false, _options.RmsPreGateThreshold))
+            !ShouldRunHeavyDetector(fastNormalizedRms, isSpeaking: false, hasPendingOnset: false, effectiveIdlePreGate))
         {
             PreGateBypassCount++;
             ResetSpeechDetectorIfDirty();
             UpdateNoiseFloor(fastRmsInt16);
-            AdvanceOnsetRing(isVoiced: false);
+            AdvanceOnsetRing(isVoiced: false, normalizedRms: 0.0);
             return new AcousticFrameDecision(AcousticState.Silence, fastRmsInt16, false);
         }
 
@@ -153,7 +180,9 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
             if (eval is { } neural)
             {
                 rms = fastRmsInt16;
-                isVoiced = neural.IsSpeech;
+                isVoiced = _inSpeech
+                    ? neural.IsSpeech
+                    : (neural.IsSpeech && (neuralOnsetFloor <= 0.0 || fastNormalizedRms >= neuralOnsetFloor));
             }
             else
             {
@@ -165,21 +194,41 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
             AnalyzeFrameAndClassify(pcm16Frame, sampleCount, out rms, out isVoiced);
         }
 
+        double normalizedRms = rms / 32768.0;
+
         if (!_inSpeech)
         {
             if (!isVoiced)
                 UpdateNoiseFloor(rms);
 
-            AdvanceOnsetRing(isVoiced);
+            AdvanceOnsetRing(isVoiced, isVoiced ? normalizedRms : 0.0);
 
             if (_onsetVoicedCount >= _requiredOnsetFrames)
             {
+                double onsetPeak = 0.0;
+                double onsetSum = 0.0;
+                int onsetMetricsCount = 0;
+                for (int i = 0; i < _onsetRing.Length; i++)
+                {
+                    if (_onsetRing[i])
+                    {
+                        double val = _onsetRmsRing[i];
+                        if (val > onsetPeak) onsetPeak = val;
+                        onsetSum += val;
+                        onsetMetricsCount++;
+                    }
+                }
+
                 Array.Clear(_onsetRing);
+                Array.Clear(_onsetRmsRing);
                 _onsetIndex = 0;
                 _onsetVoicedCount = 0;
                 _inSpeech = true;
                 _utteranceFrames = _requiredOnsetFrames;
                 _voicedFramesInUtterance = _requiredOnsetFrames;
+                _utterancePeakNormRms = onsetPeak;
+                _utteranceNormRmsSum = onsetSum;
+                _utteranceVoicedMetricCount = onsetMetricsCount;
                 _trailingSilenceFrames = 0;
                 _resumeVoicedStreak = 0;
                 return new AcousticFrameDecision(AcousticState.SpeechStarted, rms, isVoiced);
@@ -192,6 +241,11 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
         if (isVoiced)
         {
             _voicedFramesInUtterance++;
+            if (normalizedRms > _utterancePeakNormRms)
+                _utterancePeakNormRms = normalizedRms;
+            _utteranceNormRmsSum += normalizedRms;
+            _utteranceVoicedMetricCount++;
+
             if (_trailingSilenceFrames <= _shortPauseGraceFrames)
             {
                 _trailingSilenceFrames = 0;
@@ -216,7 +270,14 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
         if (_trailingSilenceFrames >= _endSilenceFrames || _utteranceFrames >= _maxUtteranceFrames)
         {
             int voicedMs = _voicedFramesInUtterance * Math.Max(1, _options.FrameMs);
+            var metrics = new SpeechUtteranceMetrics(
+                PeakRms: _utterancePeakNormRms,
+                MeanRms: _utteranceVoicedMetricCount > 0 ? _utteranceNormRmsSum / _utteranceVoicedMetricCount : 0.0,
+                SpeechDurationMs: voicedMs,
+                FrameCount: _utteranceVoicedMetricCount);
+
             ResetTurnState();
+
             if (_options.MinSpeechMs > 0 && voicedMs < _options.MinSpeechMs)
             {
                 return new AcousticFrameDecision(
@@ -224,9 +285,32 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
                     rms,
                     isVoiced,
                     DiscardedSpeechMs: voicedMs,
-                    MinSpeechThresholdMs: _options.MinSpeechMs);
+                    MinSpeechThresholdMs: _options.MinSpeechMs,
+                    UtteranceMetrics: metrics,
+                    RejectedAsFarField: false);
             }
-            return new AcousticFrameDecision(AcousticState.TurnEnded, rms, isVoiced);
+
+            double minPeakRms = double.IsFinite(_options.MinUtterancePeakRms)
+                ? Math.Clamp(_options.MinUtterancePeakRms, 0.0, SkydiveEnvConfig.MaxVadPeakRmsThreshold)
+                : 0.0;
+            if (minPeakRms > 0.0 && metrics.PeakRms < minPeakRms)
+            {
+                return new AcousticFrameDecision(
+                    AcousticState.Silence,
+                    rms,
+                    isVoiced,
+                    DiscardedSpeechMs: 0,
+                    MinSpeechThresholdMs: 0,
+                    UtteranceMetrics: metrics,
+                    RejectedAsFarField: true);
+            }
+
+            return new AcousticFrameDecision(
+                AcousticState.TurnEnded,
+                rms,
+                isVoiced,
+                UtteranceMetrics: metrics,
+                RejectedAsFarField: false);
         }
 
         return new AcousticFrameDecision(AcousticState.Speaking, rms, isVoiced);
@@ -255,11 +339,12 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
         isVoiced = zcrOk && !isTransient && rms >= threshold;
     }
 
-    private void AdvanceOnsetRing(bool isVoiced)
+    private void AdvanceOnsetRing(bool isVoiced, double normalizedRms)
     {
         bool oldest = _onsetRing[_onsetIndex];
         if (oldest) _onsetVoicedCount--;
         _onsetRing[_onsetIndex] = isVoiced;
+        _onsetRmsRing[_onsetIndex] = isVoiced ? normalizedRms : 0.0;
         if (isVoiced) _onsetVoicedCount++;
         _onsetIndex = (_onsetIndex + 1) % _onsetRing.Length;
     }
@@ -286,11 +371,15 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
     private void ResetTurnState()
     {
         Array.Clear(_onsetRing);
+        Array.Clear(_onsetRmsRing);
         _onsetIndex = 0;
         _onsetVoicedCount = 0;
         _inSpeech = false;
         _utteranceFrames = 0;
         _voicedFramesInUtterance = 0;
+        _utterancePeakNormRms = 0.0;
+        _utteranceNormRmsSum = 0.0;
+        _utteranceVoicedMetricCount = 0;
         _trailingSilenceFrames = 0;
         _resumeVoicedStreak = 0;
     }
