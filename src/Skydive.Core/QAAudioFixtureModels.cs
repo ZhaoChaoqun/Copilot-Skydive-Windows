@@ -418,10 +418,22 @@ public sealed class QAAudioFixtureSource
 
     public bool IsCaptureActive { get { lock (_gate) return _captureActive; } }
 
+    public bool TryGetActiveCaptureGeneration(out ulong generation)
+    {
+        lock (_gate)
+        {
+            generation = _captureGeneration;
+            return _captureActive;
+        }
+    }
+
     public static long MonotonicNowNs() =>
         (long)(Stopwatch.GetTimestamp() * (1_000_000_000.0 / Stopwatch.Frequency));
 
-    public Task<QAPlaybackOutcome> EnqueueWavChunks(string playbackId, IReadOnlyList<byte[]> chunks)
+    public Task<QAPlaybackOutcome> EnqueueWavChunks(
+        string playbackId,
+        IReadOnlyList<byte[]> chunks,
+        ulong? expectedCaptureGeneration = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(playbackId);
         ArgumentNullException.ThrowIfNull(chunks);
@@ -444,16 +456,17 @@ public sealed class QAAudioFixtureSource
         };
         lock (_gate)
         {
-            // PR #69 P0/P1 (Claude+Codex): refuse play_wav when voice capture is not actively consuming chunks
-            // so callers never hang forever and stale fixtures never leak into a later voice session!
-            if (!_captureActive)
+            // PR #69 P0/P1 (Claude+Codex): refuse play_wav when voice capture is inactive OR restarted
+            // across WAV decode so callers never hang and stale fixtures never leak into a new session!
+            if (!_captureActive || (expectedCaptureGeneration is { } exp && _captureGeneration != exp))
             {
+                string err = !_captureActive ? "voice_capture_inactive" : "voice_capture_restarted";
                 return Task.FromResult(new QAPlaybackOutcome(
                     playbackId.Trim(), Ok: false, Cancelled: false, TotalFrames: chunks.Count, DeliveredFrames: 0,
                     LateFrames: 0, DroppedFrames: chunks.Count,
                     MediaDurationMs: chunks.Count * (double)QAWavFixtureDecoder.ChunkMs,
                     WallDurationMs: 0, StartMonoNs: nowNs, EndMonoNs: nowNs,
-                    Error: "voice_capture_inactive"));
+                    Error: err));
             }
             _queue.Enqueue(item);
         }
