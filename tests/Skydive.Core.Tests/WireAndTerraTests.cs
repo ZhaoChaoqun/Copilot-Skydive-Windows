@@ -772,7 +772,10 @@ public static class WireAndTerraTests
                 $$$"""{"type":"response.completed","response":{"id":"r_{{{attempt}}}","status":"completed"}}""");
         });
 
-        using (var client = new TerraResponsesClient(FakeConnection, imgLimitHandler, new TerraClientOptions(EnableChaining: false)))
+        using (var client = new TerraResponsesClient(
+            FakeConnection,
+            imgLimitHandler,
+            new TerraClientOptions(EnableChaining: false, ImageHighWatermark: 24, ImageTargetAfterPrune: 8)))
         {
             for (int i = 1; i <= 15; i++)
             {

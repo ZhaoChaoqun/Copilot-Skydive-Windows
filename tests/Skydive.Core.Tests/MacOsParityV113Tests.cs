@@ -148,55 +148,55 @@ public static class MacOsParityV113Tests
             "PR23 AgentSession streams inline-split prose narration live without leaking commands and executes trailing hotkey+sleep+text+press+stop");
     }
 
-    // MARK: - PR #24: Watermark 24->8, Env Clamping, Telemetry & Accurate VAD Tag
+    // MARK: - PR #24 + PR #62: Watermark 12->4, Env Clamping, Telemetry & Accurate VAD Tag
 
     private static async Task RunPr24WatermarkAndVadTelemetryChecksAsync(Action<bool, string> check)
     {
-        // 1. Default 24->8 batch watermark keeps 23 intact with immutable prefix, prunes 16->8 on 24th, 32->8 on 40th
+        // 1. Default 12->4 batch watermark (updated in PR #62) keeps 11 intact with immutable prefix, prunes 8->4 on 12th, 16->4 on 20th
         var win = new TerraConversationWindow();
-        check(win.HighWatermark == 24 && win.TargetAfterPrune == 8 && win.MaxRetainedScreenshots is null,
-            "PR24 TerraConversationWindow defaults to 24->8 batch watermark with sliding disabled");
+        check(win.HighWatermark == 12 && win.TargetAfterPrune == 4 && win.MaxRetainedScreenshots is null,
+            "PR24/PR62 TerraConversationWindow defaults to 12->4 batch watermark with sliding disabled");
 
-        string? prefixAt10 = null;
-        for (int i = 1; i <= 23; i++)
+        string? prefixAt6 = null;
+        for (int i = 1; i <= 11; i++)
         {
             bool p = win.AppendUserTurn($"Turn {i}", [new FrameAttachment(FakeJpeg, 640, 360, $"F{i}")]);
             win.CommitAssistantTurn($"Reply {i}", $"resp_{i}");
             if (p) check(false, $"PR24 unexpected early prune at {i}");
-            if (i == 10)
-                prefixAt10 = JsonSerializer.Serialize(win.BuildPayloadInput(deltaOnly: false).Take(10));
+            if (i == 6)
+                prefixAt6 = JsonSerializer.Serialize(win.BuildPayloadInput(deltaOnly: false).Take(6));
         }
 
-        string prefixAt23 = JsonSerializer.Serialize(win.BuildPayloadInput(deltaOnly: false).Take(10));
-        check(win.ImageCount == 23 && win.PrunedScreenshotCount == 0 && prefixAt10 == prefixAt23,
-            "PR24 23 images stay strictly append-only with byte-identical prefix for Prompt Cache warmth");
+        string prefixAt11 = JsonSerializer.Serialize(win.BuildPayloadInput(deltaOnly: false).Take(6));
+        check(win.ImageCount == 11 && win.PrunedScreenshotCount == 0 && prefixAt6 == prefixAt11,
+            "PR24/PR62 11 images stay strictly append-only with byte-identical prefix for Prompt Cache warmth");
 
-        bool tripped24 = win.AppendUserTurn("Turn 24", [new FrameAttachment(FakeJpeg, 640, 360, "F24")]);
-        win.CommitAssistantTurn("Reply 24", null);
-        check(tripped24 && win.ImageCount == 8 && win.PrunedScreenshotCount == 16 && win.PreviousResponseId is null,
-            "PR24 24th image batch-prunes 16 oldest down to 8 newest and invalidates server chain");
+        bool tripped12 = win.AppendUserTurn("Turn 12", [new FrameAttachment(FakeJpeg, 640, 360, "F12")]);
+        win.CommitAssistantTurn("Reply 12", null);
+        check(tripped12 && win.ImageCount == 4 && win.PrunedScreenshotCount == 8 && win.PreviousResponseId is null,
+            "PR24/PR62 12th image batch-prunes 8 oldest down to 4 newest and invalidates server chain");
 
-        string prefixAfterFirstPrune = JsonSerializer.Serialize(win.BuildPayloadInput(deltaOnly: false).Take(24));
-        for (int i = 25; i <= 39; i++)
+        string prefixAfterFirstPrune = JsonSerializer.Serialize(win.BuildPayloadInput(deltaOnly: false).Take(12));
+        for (int i = 13; i <= 19; i++)
         {
             bool p = win.AppendUserTurn($"Turn {i}", [new FrameAttachment(FakeJpeg, 640, 360, $"F{i}")]);
             win.CommitAssistantTurn($"Reply {i}", $"resp_{i}");
             if (p) check(false, $"PR24 unexpected prune between watermarks at {i}");
         }
-        string prefixBeforeSecondPrune = JsonSerializer.Serialize(win.BuildPayloadInput(deltaOnly: false).Take(24));
-        check(win.ImageCount == 23 && win.PrunedScreenshotCount == 16 && prefixAfterFirstPrune == prefixBeforeSecondPrune,
-            "PR24 post-prune prefix stays immutable across turns 25..39 until next watermark");
+        string prefixBeforeSecondPrune = JsonSerializer.Serialize(win.BuildPayloadInput(deltaOnly: false).Take(12));
+        check(win.ImageCount == 11 && win.PrunedScreenshotCount == 8 && prefixAfterFirstPrune == prefixBeforeSecondPrune,
+            "PR24/PR62 post-prune prefix stays immutable across turns 13..19 until next watermark");
 
-        bool tripped40 = win.AppendUserTurn("Turn 40", [new FrameAttachment(FakeJpeg, 640, 360, "F40")]);
-        check(tripped40 && win.ImageCount == 8 && win.PrunedScreenshotCount == 32,
-            "PR24 40th image hits 24 again and batch-prunes another 16 down to 8 (total pruned 32)");
+        bool tripped20 = win.AppendUserTurn("Turn 20", [new FrameAttachment(FakeJpeg, 640, 360, "F20")]);
+        check(tripped20 && win.ImageCount == 4 && win.PrunedScreenshotCount == 16,
+            "PR24/PR62 20th image hits 12 again and batch-prunes another 8 down to 4 (total pruned 16)");
 
         // 2. Env overrides & clamping
         var defaultOpts = TerraClientOptions.FromEnvironment(_ => null);
         var customOpts = TerraClientOptions.FromEnvironment(k => k switch
         {
-            TerraClientOptions.ImageWatermarkThresholdEnvVar => "12",
-            TerraClientOptions.ImageWatermarkRetainEnvVar => "4",
+            TerraClientOptions.ImageWatermarkThresholdEnvVar => "24",
+            TerraClientOptions.ImageWatermarkRetainEnvVar => "8",
             _ => null
         });
         var clampedOpts = TerraClientOptions.FromEnvironment(k => k switch
@@ -211,11 +211,11 @@ public static class MacOsParityV113Tests
             TerraClientOptions.ImageWatermarkRetainEnvVar => "0",
             _ => null
         });
-        check(defaultOpts is { ImageHighWatermark: 24, ImageTargetAfterPrune: 8 } &&
-              customOpts is { ImageHighWatermark: 12, ImageTargetAfterPrune: 4 } &&
+        check(defaultOpts is { ImageHighWatermark: 12, ImageTargetAfterPrune: 4 } &&
+              customOpts is { ImageHighWatermark: 24, ImageTargetAfterPrune: 8 } &&
               clampedOpts is { ImageHighWatermark: 6, ImageTargetAfterPrune: 5 } &&
-              invalidOpts is { ImageHighWatermark: 24, ImageTargetAfterPrune: 8 },
-            "PR24 TerraClientOptions.FromEnvironment parses SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD/RETAIN with exact clamping");
+              invalidOpts is { ImageHighWatermark: 12, ImageTargetAfterPrune: 4 },
+            "PR24/PR62 TerraClientOptions.FromEnvironment parses SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD/RETAIN with exact clamping");
 
         // 3. TerraResponsesClient telemetry for terra.image_watermark_pruned & terra.usage active_image_count
         var recorded = new List<(string Event, Dictionary<string, object?> Fields)>();
@@ -234,25 +234,25 @@ public static class MacOsParityV113Tests
 
         using (var client = new TerraResponsesClient(FakeConnection, handler, new TerraClientOptions(EnableChaining: true), telemetry))
         {
-            var batch23 = Enumerable.Range(1, 23).Select(i => new FrameAttachment(FakeJpeg, 320, 180, $"S{i}")).ToArray();
-            await client.StreamTurnAsync(new ModelTurnRequest("inst", "Batch 23", batch23), _ => { }, CancellationToken.None);
-            await client.StreamTurnAsync(new ModelTurnRequest("inst", "Image 24", [new FrameAttachment(FakeJpeg, 320, 180, "S24")]), _ => { }, CancellationToken.None);
+            var batch11 = Enumerable.Range(1, 11).Select(i => new FrameAttachment(FakeJpeg, 320, 180, $"S{i}")).ToArray();
+            await client.StreamTurnAsync(new ModelTurnRequest("inst", "Batch 11", batch11), _ => { }, CancellationToken.None);
+            await client.StreamTurnAsync(new ModelTurnRequest("inst", "Image 12", [new FrameAttachment(FakeJpeg, 320, 180, "S12")]), _ => { }, CancellationToken.None);
         }
 
         var pruneEv = recorded.FirstOrDefault(r => r.Event == "terra.image_watermark_pruned");
         var usageEvs = recorded.Where(r => r.Event == "terra.usage").ToList();
         bool pruneTelemetryOk = pruneEv.Event != null &&
-                                (int)pruneEv.Fields["pruned_count"]! == 16 &&
-                                (int)pruneEv.Fields["retained_count"]! == 8 &&
-                                (int)pruneEv.Fields["total_pruned"]! == 16 &&
-                                (int)pruneEv.Fields["threshold"]! == 24 &&
-                                (int)pruneEv.Fields["retain_target"]! == 8 &&
+                                (int)pruneEv.Fields["pruned_count"]! == 8 &&
+                                (int)pruneEv.Fields["retained_count"]! == 4 &&
+                                (int)pruneEv.Fields["total_pruned"]! == 8 &&
+                                (int)pruneEv.Fields["threshold"]! == 12 &&
+                                (int)pruneEv.Fields["retain_target"]! == 4 &&
                                 (string)pruneEv.Fields["mode"]! == "batch_watermark";
         bool usageTelemetryOk = usageEvs.Count == 2 &&
-                                (int)usageEvs[0].Fields["active_image_count"]! == 23 &&
-                                (int)usageEvs[1].Fields["active_image_count"]! == 8;
+                                (int)usageEvs[0].Fields["active_image_count"]! == 11 &&
+                                (int)usageEvs[1].Fields["active_image_count"]! == 4;
         check(pruneTelemetryOk && usageTelemetryOk,
-            "PR24 TerraResponsesClient emits enriched terra.image_watermark_pruned fields and terra.usage active_image_count");
+            "PR24/PR62 TerraResponsesClient emits enriched terra.image_watermark_pruned fields and terra.usage active_image_count");
 
         // 4. Accurate runtime VAD telemetry tag
         check(PersistentVoiceClient.ResolveVadModeTag("client_energy", hasSpeechDetector: true, hasTurnPredictor: false) == "silero_vad" &&

@@ -540,6 +540,124 @@ public sealed class SessionCaptureCoordinator
         return selected;
     }
 
+    /// <summary>
+    /// Anti-drift thumbnail &amp; window-geometry snapshot used to detect truly unchanged screens after
+    /// pure <c>sleep</c> continuation batches and substitute <c>[Screen unchanged after sleep]</c>
+    /// (aligned 1:1 with macOS PR #62 <c>SleepScreenSnapshot</c>).
+    /// </summary>
+    public readonly record struct SleepScreenSnapshot(
+        nint MonitorHandle,
+        PixelRect DesktopBounds,
+        int ImageWidth,
+        int ImageHeight,
+        nint WindowHandle,
+        string ActiveApp,
+        PixelRect? WindowBounds,
+        byte[] Thumbnail)
+    {
+        public const double UnchangedMaxBlockMadThreshold = 2.0;
+
+        public static SleepScreenSnapshot? TryCreate(CapturedFrame? frame)
+        {
+            if (frame is null ||
+                frame.Jpeg is not { Length: > 0 } ||
+                frame.LumaThumbnail is not { Length: > 0 } ||
+                frame.ImageWidth <= 0 ||
+                frame.ImageHeight <= 0 ||
+                !frame.DesktopBounds.IsValid ||
+                frame.IsZoomed)
+            {
+                return null;
+            }
+
+            return new SleepScreenSnapshot(
+                frame.MonitorHandle,
+                frame.DesktopBounds,
+                frame.ImageWidth,
+                frame.ImageHeight,
+                frame.WindowHandle,
+                frame.ActiveApp ?? string.Empty,
+                frame.WindowBounds,
+                frame.LumaThumbnail);
+        }
+
+        public double? TryUnchangedMaxBlockMad(SleepScreenSnapshot other)
+        {
+            if (MonitorHandle != other.MonitorHandle ||
+                DesktopBounds != other.DesktopBounds ||
+                ImageWidth != other.ImageWidth ||
+                ImageHeight != other.ImageHeight ||
+                WindowHandle != other.WindowHandle ||
+                !string.Equals(ActiveApp, other.ActiveApp, StringComparison.Ordinal) ||
+                WindowBounds != other.WindowBounds ||
+                Thumbnail.Length != other.Thumbnail.Length)
+            {
+                return null;
+            }
+
+            double mad = ComputeThumbnailMaxBlockMad(Thumbnail, other.Thumbnail);
+            return mad < UnchangedMaxBlockMadThreshold ? mad : null;
+        }
+
+        public bool Matches(SleepScreenSnapshot other) => TryUnchangedMaxBlockMad(other).HasValue;
+    }
+
+    public static bool IsScreenUnchangedAfterSleep(CapturedFrame? previous, CapturedFrame? current) =>
+        SleepScreenSnapshot.TryCreate(previous) is { } prev &&
+        SleepScreenSnapshot.TryCreate(current) is { } curr &&
+        prev.Matches(curr);
+
+    /// <summary>
+    /// Computes the maximum per-block mean absolute difference across 4×4 blocks on a 32×20 luma thumbnail
+    /// (falling back to chunked 16-byte blocks for non-640 lengths), catching small localized UI changes
+    /// (spinners, caret, dialog text) that global whole-frame MAD can average away (aligned with macOS PR #62).
+    /// </summary>
+    public static double ComputeThumbnailMaxBlockMad(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        if (a.Length == 0 || a.Length != b.Length)
+            return double.PositiveInfinity;
+
+        const int thumbWidth = 32;
+        const int thumbHeight = 20;
+        const int blockSize = 4;
+        if (a.Length == thumbWidth * thumbHeight)
+        {
+            double maxMad = 0.0;
+            for (int by = 0; by < thumbHeight; by += blockSize)
+            {
+                for (int bx = 0; bx < thumbWidth; bx += blockSize)
+                {
+                    int sum = 0;
+                    for (int dy = 0; dy < blockSize; dy++)
+                    {
+                        int rowOffset = (by + dy) * thumbWidth + bx;
+                        for (int dx = 0; dx < blockSize; dx++)
+                            sum += Math.Abs(a[rowOffset + dx] - b[rowOffset + dx]);
+                    }
+                    double blockMad = sum / (double)(blockSize * blockSize);
+                    if (blockMad > maxMad)
+                        maxMad = blockMad;
+                }
+            }
+            return maxMad;
+        }
+
+        // Generic fallback for custom thumbnail sizes
+        double fallbackMax = 0.0;
+        const int chunk = 16;
+        for (int i = 0; i < a.Length; i += chunk)
+        {
+            int len = Math.Min(chunk, a.Length - i);
+            int sum = 0;
+            for (int j = 0; j < len; j++)
+                sum += Math.Abs(a[i + j] - b[i + j]);
+            double m = sum / (double)len;
+            if (m > fallbackMax)
+                fallbackMax = m;
+        }
+        return fallbackMax;
+    }
+
     public void RecordFullFrameDimensions(CapturedFrame frame)
     {
         lock (_stateGate)

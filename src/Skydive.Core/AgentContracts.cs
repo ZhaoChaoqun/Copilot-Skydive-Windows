@@ -557,6 +557,7 @@ public enum TerraKvWarmupOutcome
     SkippedDisabled,
     SkippedTestHarness,
     SkippedCooldown,
+    RateLimited,
     SkippedRealTurnCompleted,
     SkippedActiveTurn,
     CoalescedInFlight,
@@ -573,6 +574,7 @@ public static class TerraKvWarmupOutcomeExtensions
         TerraKvWarmupOutcome.SkippedDisabled => "disabled",
         TerraKvWarmupOutcome.SkippedTestHarness => "xctest_disabled",
         TerraKvWarmupOutcome.SkippedCooldown => "already_warm",
+        TerraKvWarmupOutcome.RateLimited => "rate_limit_cooldown",
         TerraKvWarmupOutcome.SkippedRealTurnCompleted => "real_turn_completed",
         TerraKvWarmupOutcome.SkippedActiveTurn => "active_turn",
         TerraKvWarmupOutcome.CoalescedInFlight => "in_flight",
@@ -584,7 +586,7 @@ public static class TerraKvWarmupOutcomeExtensions
 
     /// <summary>
     /// Returns <c>false</c> when KV warmup already warmed the shared pooled HttpClient (<c>Warmed</c>) or aborted
-    /// because a real turn is active/preparing, the warmup was cancelled, or the client was explicitly disconnected —
+    /// because a real turn is active/preparing, the warmup was cancelled, rate-limited, or the client was explicitly disconnected —
     /// in which case callers must NOT fall through to a <c>HEAD</c> connection prewarm.
     /// </summary>
     public static bool ShouldAllowConnectionPrewarmFallback(this TerraKvWarmupOutcome outcome) => outcome switch
@@ -592,7 +594,8 @@ public static class TerraKvWarmupOutcomeExtensions
         TerraKvWarmupOutcome.Warmed or
         TerraKvWarmupOutcome.SkippedActiveTurn or
         TerraKvWarmupOutcome.Cancelled or
-        TerraKvWarmupOutcome.Disconnected => false,
+        TerraKvWarmupOutcome.Disconnected or
+        TerraKvWarmupOutcome.RateLimited => false,
         _ => true
     };
 }
@@ -643,6 +646,12 @@ public interface IAgentModelClient
     ulong? ReserveResponseGeneration() => null;
     /// <summary>Whether this client supports isolated speculative Partial ASR inference (PR #53).</summary>
     bool SupportsSpeculativeResponses => false;
+    /// <summary>Shared TPM/429 rate-limit cooldown gate backing this transport, if any (PR #62).</summary>
+    TerraRateLimitGate? RateLimitGate => null;
+    /// <summary>Non-null skip reason when transport-level circuit breakers block speculation (PR #62).</summary>
+    string? SpeculativeSkipReason => null;
+    /// <summary>Compacts completed-turn screenshots (&gt;=6 -&gt; 2 terminal frames) at idle turn boundaries (PR #62).</summary>
+    Task CompactAfterCompletedTurnAsync(CancellationToken ct = default) => Task.CompletedTask;
     /// <summary>
     /// Launches an isolated speculative response built from an immutable snapshot of conversation state over the
     /// shared HTTP/2 socket without mutating formal history or emitting formal events (PR #53).

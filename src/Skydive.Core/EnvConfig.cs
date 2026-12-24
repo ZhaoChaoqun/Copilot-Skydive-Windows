@@ -21,6 +21,7 @@ public static class SkydiveEnvConfig
     public const string AzureEndpointEnvVar = "AZURE_OPENAI_ENDPOINT";
     public const string AzureApiKeyEnvVar = "AZURE_OPENAI_API_KEY";
     public const string TerraModelEnvVar = "SKYDIVE_TERRA_MODEL";
+    public const string TerraMaxOutputTokensEnvVar = "SKYDIVE_TERRA_MAX_OUTPUT_TOKENS";
     public const string TranscriptionModelEnvVar = "SKYDIVE_TRANSCRIPTION_MODEL";
     public const string TranscriptionUrlEnvVar = "SKYDIVE_TRANSCRIPTION_URL";
     public const string CaptureMaxWidthEnvVar = "SKYDIVE_CAPTURE_MAX_WIDTH";
@@ -34,6 +35,11 @@ public static class SkydiveEnvConfig
     public const string SmartTurnEarlyThresholdEnvVar = "SKYDIVE_SMART_TURN_EARLY_THRESHOLD";
     public const string KvWarmupEnvVar = "SKYDIVE_KV_WARMUP";
     public const string SpeculativePartialAsrEnvVar = "SKYDIVE_SPECULATIVE_PARTIAL_ASR";
+
+    /// <summary>Default maximum output tokens per Terra response (PR #62 TPM hardening, clamped to 16..16384).</summary>
+    public const int DefaultTerraMaxOutputTokens = 1024;
+    public const int MinTerraMaxOutputTokens = 16;
+    public const int MaxTerraMaxOutputTokens = 16_384;
 
     /// <summary>Phase 0 benchmark sweet spot (`1056px`): cuts uncached vision tokens ~42% while preserving coordinate accuracy (PR #33).</summary>
     public const int DefaultCaptureMaxWidth = 1056;
@@ -325,6 +331,23 @@ public static class SkydiveEnvConfig
         envReader ??= GetValue;
         string? raw = envReader(TerraModelEnvVar);
         return string.IsNullOrWhiteSpace(raw) ? AzureConnection.DefaultChatModel : raw.Trim();
+    }
+
+    public static int ResolveTerraMaxOutputTokens(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        return ParseTerraMaxOutputTokens(envReader(TerraMaxOutputTokensEnvVar));
+    }
+
+    public static int ParseTerraMaxOutputTokens(string? raw)
+    {
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) &&
+            parsed > 0)
+        {
+            return Math.Clamp(parsed, MinTerraMaxOutputTokens, MaxTerraMaxOutputTokens);
+        }
+        return DefaultTerraMaxOutputTokens;
     }
 
     public static string ResolveTranscriptionModel(Func<string, string?>? envReader = null)
