@@ -1423,15 +1423,15 @@ public partial class HudWindow : Window
         VoiceActive: _agentHost?.VoiceActive ?? _agentVoiceActive,
         VoiceMuted: _agentHost?.VoiceMuted ?? _agentVoiceMuted,
         AgentState: (_agentHost?.CurrentAgentState ?? AgentSessionState.Idle).ToString(),
-        StatusPillVisible: BlossomStatusPill.Visibility == Visibility.Visible,
+        StatusPillVisible: IsVisible && BlossomStatusPill.IsVisible,
         StatusPillLabel: BlossomPillLabel.Text ?? string.Empty,
-        StopButtonVisible: BlossomStopButton.Visibility == Visibility.Visible,
-        UnmuteButtonVisible: BlossomUnmuteButton.Visibility == Visibility.Visible,
-        ErrorCardVisible: Card.Visibility == Visibility.Visible,
-        ErrorText: Card.Visibility == Visibility.Visible ? (Reply.Text ?? string.Empty) : string.Empty,
+        StopButtonVisible: IsVisible && BlossomStopButton.IsVisible,
+        UnmuteButtonVisible: IsVisible && BlossomUnmuteButton.IsVisible,
+        ErrorCardVisible: IsVisible && Card.IsVisible,
+        ErrorText: (IsVisible && Card.IsVisible) ? (Reply.Text ?? string.Empty) : string.Empty,
         TranscriptFeedbackVisible: IsTranscriptFeedbackVisibleForTesting,
         TranscriptFeedbackText: _latestTranscriptFeedback.Text ?? string.Empty,
-        EditorVisible: Editor.Visibility == Visibility.Visible,
+        EditorVisible: IsVisible && Editor.IsVisible,
         VisibleOverlaySummary: _agentHost?.VisibleOverlaySummary ?? string.Empty,
         SandboxMode: sandboxMode,
         MonoNs: QAAudioFixtureSource.MonotonicNowNs());
@@ -1441,6 +1441,8 @@ public partial class HudWindow : Window
         DesktopAgentHost host,
         QAAudioFixtureConfiguration config) : IQARpcHostActions
     {
+        private const long MaxFixtureWavBytes = 32L * 1024 * 1024; // 32 MB safety cap (Claude P0)
+
         public bool SandboxMode => config.SandboxMode;
         public string? TelemetryEventsPath => host.TelemetryEventsPath;
         public string? IsolatedVfsDirectory => host.IsolatedVfsDirectory;
@@ -1463,7 +1465,8 @@ public partial class HudWindow : Window
             return next;
         }
 
-        public Task InterruptAsync(CancellationToken ct) => host.EmergencyStopAsync("qa_interrupt");
+        // Claude P1: `interrupt` cancels ONLY active turn and preserves voice capture; `stop_all` stops both.
+        public Task InterruptAsync(CancellationToken ct) => host.InterruptActiveTurnOnlyAsync("qa_interrupt");
 
         public Task StopAllAsync(CancellationToken ct) => host.EmergencyStopAsync("qa_stop_all");
 
@@ -1480,9 +1483,34 @@ public partial class HudWindow : Window
         {
             if (host.QaAudioSource is not { } source)
                 throw new InvalidOperationException("QA audio fixture source is not active.");
-            byte[] raw = await System.IO.File.ReadAllBytesAsync(wavPath, ct).ConfigureAwait(false);
+            if (!source.IsCaptureActive)
+                throw new InvalidOperationException("Voice capture is not active; call start_voice before play_wav.");
+
+            string fullPath = System.IO.Path.GetFullPath(wavPath);
+            if (!fullPath.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+                throw new AssistantException("play_wav only accepts .wav fixture files.");
+            var fi = new System.IO.FileInfo(fullPath);
+            if (!fi.Exists || (fi.Attributes & System.IO.FileAttributes.Directory) != 0)
+                throw new AssistantException($"WAV fixture file not found: {fullPath}");
+            if (fi.Length <= 0 || fi.Length > MaxFixtureWavBytes)
+                throw new AssistantException($"WAV fixture size ({fi.Length} bytes) exceeds 32 MB limit.");
+
+            byte[] raw = await System.IO.File.ReadAllBytesAsync(fullPath, ct).ConfigureAwait(false);
             var chunks = QAWavFixtureDecoder.DecodeTo24kMono40msChunks(raw);
-            return await source.EnqueueWavChunks(playbackId, chunks).ConfigureAwait(false);
+            double timeoutSec = Math.Max(15.0, chunks.Count * 0.040 + 10.0);
+
+            var playbackTask = source.EnqueueWavChunks(playbackId, chunks);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+            try
+            {
+                return await playbackTask.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                source.CancelPlayback(playbackId);
+                return await playbackTask.ConfigureAwait(false);
+            }
         }
 
         public bool CancelPlayback(string playbackId) =>

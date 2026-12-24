@@ -404,6 +404,8 @@ public sealed class QAAudioFixtureSource
     private readonly object _gate = new();
     private readonly Queue<QueuedPlayback> _queue = new();
     private QueuedPlayback? _active;
+    private bool _captureActive;
+    private ulong _captureGeneration;
     private uint _noisePrng = 0x517CC1B7u;
     private readonly double _chunkPeriodSeconds;
 
@@ -413,6 +415,8 @@ public sealed class QAAudioFixtureSource
             ? chunkPeriodSeconds
             : 0.040;
     }
+
+    public bool IsCaptureActive { get { lock (_gate) return _captureActive; } }
 
     public static long MonotonicNowNs() =>
         (long)(Stopwatch.GetTimestamp() * (1_000_000_000.0 / Stopwatch.Frequency));
@@ -439,7 +443,20 @@ public sealed class QAAudioFixtureSource
             Completion = tcs
         };
         lock (_gate)
+        {
+            // PR #69 P0/P1 (Claude+Codex): refuse play_wav when voice capture is not actively consuming chunks
+            // so callers never hang forever and stale fixtures never leak into a later voice session!
+            if (!_captureActive)
+            {
+                return Task.FromResult(new QAPlaybackOutcome(
+                    playbackId.Trim(), Ok: false, Cancelled: false, TotalFrames: chunks.Count, DeliveredFrames: 0,
+                    LateFrames: 0, DroppedFrames: chunks.Count,
+                    MediaDurationMs: chunks.Count * (double)QAWavFixtureDecoder.ChunkMs,
+                    WallDurationMs: 0, StartMonoNs: nowNs, EndMonoNs: nowNs,
+                    Error: "voice_capture_inactive"));
+            }
             _queue.Enqueue(item);
+        }
         return tcs.Task;
     }
 
@@ -488,9 +505,18 @@ public sealed class QAAudioFixtureSource
     public async IAsyncEnumerable<byte[]> Capture40msChunksAsync(
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
     {
+        ulong myCaptureGen;
+        lock (_gate)
+        {
+            unchecked { _captureGeneration++; }
+            myCaptureGen = _captureGeneration;
+            _captureActive = true;
+        }
+
         var sw = Stopwatch.StartNew();
         long frameIndex = 0;
         double lateToleranceSec = Math.Max(0.012, _chunkPeriodSeconds * 0.35);
+        QueuedPlayback? pendingCompletionAfterYield = null;
 
         try
         {
@@ -512,7 +538,7 @@ public sealed class QAAudioFixtureSource
                 frameIndex++;
 
                 byte[] chunk;
-                QueuedPlayback? finished = null;
+                pendingCompletionAfterYield = null;
                 lock (_gate)
                 {
                     if (_active is null && _queue.Count > 0)
@@ -525,7 +551,7 @@ public sealed class QAAudioFixtureSource
                     {
                         if (_active.Cancelled)
                         {
-                            finished = _active;
+                            pendingCompletionAfterYield = _active;
                             _active = null;
                             chunk = QAWavFixtureDecoder.GenerateRoomNoiseFloorChunk(ref _noisePrng);
                         }
@@ -537,7 +563,7 @@ public sealed class QAAudioFixtureSource
                                 _active.LateFrames++;
                             if (_active.NextIndex >= _active.Chunks.Count)
                             {
-                                finished = _active;
+                                pendingCompletionAfterYield = _active;
                                 _active = null;
                             }
                         }
@@ -550,15 +576,28 @@ public sealed class QAAudioFixtureSource
 
                 yield return chunk;
 
-                if (finished is not null)
-                    CompletePlayback(finished, ok: !finished.Cancelled, error: finished.Cancelled ? "cancelled" : null);
+                if (pendingCompletionAfterYield is { } completed)
+                {
+                    pendingCompletionAfterYield = null;
+                    CompletePlayback(completed, ok: !completed.Cancelled, error: completed.Cancelled ? "cancelled" : null);
+                }
             }
         }
         finally
         {
+            // Codex P1: if consumer exited immediately after yielding the final frame, still finalize it cleanly!
+            if (pendingCompletionAfterYield is { } yieldedFinal)
+            {
+                pendingCompletionAfterYield = null;
+                CompletePlayback(yieldedFinal, ok: !yieldedFinal.Cancelled, error: yieldedFinal.Cancelled ? "cancelled" : null);
+            }
+
             List<QueuedPlayback> pendingToAbort = [];
             lock (_gate)
             {
+                if (_captureGeneration == myCaptureGen)
+                    _captureActive = false;
+
                 if (_active is not null)
                 {
                     _active.Cancelled = true;
