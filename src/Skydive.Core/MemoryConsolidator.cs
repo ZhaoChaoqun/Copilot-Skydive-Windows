@@ -565,7 +565,7 @@ public sealed class MemoryConsolidator : IDisposable
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
         if (_connection is not null && _httpExecutor is null)
-            request.Headers.Authorization = await _connection.AuthorizeAsync(ct).ConfigureAwait(false);
+            await _connection.ApplyAuthAsync(request, ct).ConfigureAwait(false);
 
         return request;
     }

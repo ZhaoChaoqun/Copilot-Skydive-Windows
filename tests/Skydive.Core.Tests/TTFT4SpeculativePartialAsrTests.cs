@@ -1,0 +1,969 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading.Channels;
+using Skydive.Core;
+
+namespace Skydive.Core.Tests;
+
+/// <summary>
+/// Deterministic offline test suite for macOS PR #53 (TTFT-4 Isolated Partial ASR Speculative Inference
+/// with Context-First Final Verification Gate, deterministic ResponseGeneration, item_id cancellation hygiene,
+/// response.incomplete trailing buffer discard, 160->80 compaction rollback) PLUS `.env` dotenv loading &amp;
+/// `AZURE_OPENAI_ENDPOINT` / `AZURE_OPENAI_API_KEY` normalization!
+/// </summary>
+public static class TTFT4SpeculativePartialAsrTests
+{
+    private static readonly byte[] FakeJpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+    private static readonly AzureConnection FakeConnection = new(_ => ValueTask.FromResult("test-bearer-token"));
+
+    public static async Task RunAsync(Action<bool, string> check)
+    {
+        await TestDotEnvParsingPrecedenceAndAzureEndpointNormalizationAsync(check);
+        TestSpeculativeKillSwitchAndStrictPromotionMatcher(check);
+        await TestSpeculativeHitStreamingBuffersPromotesAtomicallyAndReplaysLiveFifoAsync(check);
+        await TestSpeculativeHitAlreadyCompletedBeforeFinalFinalizesImmediatelyAsync(check);
+        await TestSpeculativeMissTextMismatchCancelsLeavesConversationUntouchedAndFallsBackAsync(check);
+        await TestSpeculativeMissOnContextInvariantsFailureIncompleteAndEmptyFinalAsync(check);
+        await TestSimultaneousTextMismatchAndWindowSwitchForcesFreshFallbackCaptureAsync(check);
+        await TestGeometryChangeAndDisplayTransitionSkipWithZeroLiveMutationAsync(check);
+        await TestEndToEnd160msStablePartialThroughPersistentVoiceClientAsync(check);
+        await TestItemIdCancellationHygieneLockedActiveUtteranceIdAndLateEmptyProtectionAsync(check);
+        await TestHygiene2EmptyAsrCompletedClearsTranscribingHudBackToListeningEndToEndAsync(check);
+        await TestHygiene3ResponseIncompleteDiscardsHalfLineAndRedactsPreviewAsync(check);
+        await TestCancelledPromotionDoesNotCancelTurnBAndExistentialResponseGenerationAsync(check);
+        await TestPromoteAfterItemCompactionRollsBackOnCancelAndNormalPrematureEofThrowsAsync(check);
+    }
+
+    // MARK: - 0. .env Loader & AZURE_OPENAI_ENDPOINT Normalization
+
+    private static async Task TestDotEnvParsingPrecedenceAndAzureEndpointNormalizationAsync(Action<bool, string> check)
+    {
+        // 0a. Standard dotenv parsing: blank/#, export, quotes preserving #, inline whitespace-# comments, hex color.
+        string sampleDotEnv = """
+            # leading comment
+            export AZURE_OPENAI_ENDPOINT=https://my-skydive-resource.cognitiveservices.azure.com # inline comment
+            QUOTED_HASH="value # keep me" # trailing comment
+            SINGLE_QUOTED='single # keep'
+            ESCAPED="line1\nline2\"ok"
+            HEX_COLOR=#00ff00
+            EMPTY_COMMENT= # only comment
+            SKYDIVE_SPECULATIVE_PARTIAL_ASR=0
+            """;
+        var parsed = SkydiveEnvConfig.ParseDotEnv(sampleDotEnv);
+        bool parseOk =
+            parsed["AZURE_OPENAI_ENDPOINT"] == "https://my-skydive-resource.cognitiveservices.azure.com" &&
+            parsed["QUOTED_HASH"] == "value # keep me" &&
+            parsed["SINGLE_QUOTED"] == "single # keep" &&
+            parsed["ESCAPED"] == "line1\nline2\"ok" &&
+            parsed["HEX_COLOR"] == "#00ff00" &&
+            parsed["EMPTY_COMMENT"] == "" &&
+            parsed["SKYDIVE_SPECULATIVE_PARTIAL_ASR"] == "0";
+
+        // 0b. Low-to-high precedence across .env search paths + highest precedence for process env.
+        string tempDir = Path.Combine(Path.GetTempPath(), $"skydive-dotenv-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string lowFile = Path.Combine(tempDir, "low.env");
+            string highFile = Path.Combine(tempDir, "high.env");
+            File.WriteAllText(lowFile, "AZURE_OPENAI_ENDPOINT=https://low-res.cognitiveservices.azure.com\nSKYDIVE_TERRA_MODEL=low-model\nSKYDIVE_CAPTURE_MAX_WIDTH=800\n");
+            File.WriteAllText(highFile, "AZURE_OPENAI_ENDPOINT=https://my-skydive-resource.cognitiveservices.azure.com\nSKYDIVE_TERRA_MODEL=high-model\n");
+
+            var reader = SkydiveEnvConfig.CreateReader(
+                [lowFile, highFile],
+                key => key == "SKYDIVE_TERRA_MODEL" ? "proc-model" : null);
+
+            bool precedenceOk =
+                SkydiveEnvConfig.ResolveAzureEndpoint(reader) == "https://my-skydive-resource.cognitiveservices.azure.com" &&
+                SkydiveEnvConfig.ResolveTerraModel(reader) == "proc-model" &&
+                SkydiveEnvConfig.ResolveCaptureMaxWidth(reader) == 800;
+
+            var defaultPaths = SkydiveEnvConfig.DefaultDotEnvSearchPaths(
+                localAppDataDir: @"C:\Users\demo\AppData\Local",
+                baseDirectory: @"C:\App\bin",
+                currentDirectory: @"C:\Repo\sub");
+            bool pathOrderOk = defaultPaths.Count == 4 &&
+                               defaultPaths[0].EndsWith(@"CopilotSkydive\.env", StringComparison.OrdinalIgnoreCase) &&
+                               defaultPaths[1].EndsWith(@"C:\App\bin\.env", StringComparison.OrdinalIgnoreCase) &&
+                               defaultPaths[2].EndsWith(@"C:\Repo\.env", StringComparison.OrdinalIgnoreCase) &&
+                               defaultPaths[3].EndsWith(@"C:\Repo\sub\.env", StringComparison.OrdinalIgnoreCase);
+
+            // 0c. Endpoint URL normalization for cognitiveservices, openai, services.ai, pre-suffixed, and defaults.
+            Uri jpeResponses = AzureConnection.ResolveResponsesUri(reader);
+            Uri jpeVoiceLive = AzureConnection.ResolveVoiceLiveUri(reader);
+            string jpeResource = AzureConnection.ResolveResource(reader);
+
+            Uri openAiV1 = AzureConnection.NormalizeResponsesEndpoint("https://myres.openai.azure.com/openai/v1");
+            Uri openAiFull = AzureConnection.NormalizeResponsesEndpoint("https://myres.openai.azure.com/openai/v1/responses");
+            Uri voiceFromOpenAi = AzureConnection.NormalizeVoiceLiveEndpoint("https://myres.openai.azure.com/?model=gpt-4o");
+            Uri voiceFromServicesAi = AzureConnection.NormalizeVoiceLiveEndpoint("https://myres.services.ai.azure.com");
+            Uri defaultResp = AzureConnection.ResolveResponsesUri(_ => null);
+            Uri defaultVoice = AzureConnection.ResolveVoiceLiveUri(_ => null);
+            string defaultRes = AzureConnection.ResolveResource(_ => null);
+
+            bool normOk =
+                jpeResponses.AbsoluteUri == "https://my-skydive-resource.openai.azure.com/openai/v1/responses" &&
+                jpeVoiceLive.AbsoluteUri == "wss://my-skydive-resource.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription" &&
+                jpeResource == "my-skydive-resource" &&
+                openAiV1.AbsoluteUri == "https://myres.openai.azure.com/openai/v1/responses" &&
+                openAiFull.AbsoluteUri == "https://myres.openai.azure.com/openai/v1/responses" &&
+                voiceFromOpenAi.AbsoluteUri == "wss://myres.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription" &&
+                voiceFromServicesAi.AbsoluteUri == "wss://myres.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription" &&
+                defaultResp.AbsoluteUri == "https://your-resource.openai.azure.com/openai/v1/responses" &&
+                defaultVoice.AbsoluteUri == "wss://your-resource.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription" &&
+                defaultRes == "your-resource";
+
+            // 0d. Optional AZURE_OPENAI_API_KEY header fallback vs default Entra ID Bearer auth.
+            var apiKeyConn = new AzureConnection(
+                _ => throw new InvalidOperationException("Entra token should not be requested when API key is set"),
+                k => k == SkydiveEnvConfig.AzureApiKeyEnvVar ? "sk-test-key" : null);
+            var apiKeyHeaders = await apiKeyConn.GetWebSocketAuthHeadersAsync(CancellationToken.None);
+            var bearerConn = new AzureConnection(
+                _ => ValueTask.FromResult("entra-jwt"),
+                _ => null);
+            var bearerHeaders = await bearerConn.GetWebSocketAuthHeadersAsync(CancellationToken.None);
+            bool authOk = apiKeyHeaders.TryGetValue("api-key", out string? ak) && ak == "sk-test-key" &&
+                          bearerHeaders.TryGetValue("Authorization", out string? auth) && auth == "Bearer entra-jwt";
+
+            check(parseOk && precedenceOk && pathOrderOk && normOk && authOk,
+                "EnvConfig & AzureConnection: parses .env (quotes/comments/precedence), normalizes AZURE_OPENAI_ENDPOINT to Responses & VoiceLive URIs + Resource prefix, and supports optional API key");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    // MARK: - 1. Kill Switch & Strict Promotion Comparator
+
+    private static void TestSpeculativeKillSwitchAndStrictPromotionMatcher(Action<bool, string> check)
+    {
+        bool defaultOn = SkydiveEnvConfig.ResolveSpeculativePartialAsrEnabled(_ => null);
+        bool offValues = new[] { "0", "false", "FALSE", "off", "no", "disabled" }
+            .All(v => !SkydiveEnvConfig.ResolveSpeculativePartialAsrEnabled(k => k == SkydiveEnvConfig.SpeculativePartialAsrEnvVar ? v : null));
+        bool onValues = new[] { "1", "true", "on", "yes", "enabled" }
+            .All(v => SkydiveEnvConfig.ResolveSpeculativePartialAsrEnabled(k => k == SkydiveEnvConfig.SpeculativePartialAsrEnvVar ? v : null));
+
+        // Strict promotion comparator accepts surrounding whitespace and trailing sentence-end punctuation ONLY.
+        bool acceptsTrailing =
+            PartialASRShadowEvaluator.MatchesForSpeculativePromotion("打开设置", "打开设置。") &&
+            PartialASRShadowEvaluator.MatchesForSpeculativePromotion("  open notes  ", "open notes!") &&
+            PartialASRShadowEvaluator.MatchesForSpeculativePromotion("帮我查一下？", "帮我查一下");
+
+        // Must REJECT internal punctuation, symbol, and letter-case differences!
+        bool rejectsInternalAndCase =
+            !PartialASRShadowEvaluator.MatchesForSpeculativePromotion("输入 A/B", "输入 A.B") &&
+            !PartialASRShadowEvaluator.MatchesForSpeculativePromotion("输入 1.5", "输入 1/5") &&
+            !PartialASRShadowEvaluator.MatchesForSpeculativePromotion("type Hello", "type HELLO!") &&
+            !PartialASRShadowEvaluator.MatchesForSpeculativePromotion("", "") &&
+            !PartialASRShadowEvaluator.MatchesForSpeculativePromotion("。", "!");
+
+        check(defaultOn && offValues && onValues && acceptsTrailing && rejectsInternalAndCase,
+            "TTFT-4: SKYDIVE_SPECULATIVE_PARTIAL_ASR toggle and StrictPromotionKey preserve internal punctuation/symbols/case while trimming trailing punctuation");
+    }
+
+    // MARK: - 2. Speculative HIT (In-Flight Streaming)
+
+    private static async Task TestSpeculativeHitStreamingBuffersPromotesAtomicallyAndReplaysLiveFifoAsync(Action<bool, string> check)
+    {
+        var specChannel = Channel.CreateUnbounded<string>();
+        int httpCalls = 0;
+        var handler = new StreamingStubHandler((req, ct) =>
+        {
+            Interlocked.Increment(ref httpCalls);
+            return CreateChannelSseResponse(specChannel.Reader, ct);
+        });
+
+        using var terra = new TerraResponsesClient(FakeConnection, handler);
+        var telemetry = new RecordingTelemetry();
+        var desktop = new ControllableDesktop();
+        double monoNow = 10.0;
+        using var session = CreateSpeculativeSession(terra, desktop, telemetry, () => monoNow);
+
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("u1");
+        session.OnVoiceStablePartialTranscript("帮我查一下天气", new SpeechUtteranceMetrics(0.05, 0.03, 400, 20), "u1");
+
+        // Wait for speculative HTTP stream to launch & buffer initial deltas while still unpromoted!
+        await WaitUntilAsync(() => Volatile.Read(ref httpCalls) == 1);
+        specChannel.Writer.TryWrite("""{"type":"response.created","response":{"id":"resp_spec_1"}}""");
+        specChannel.Writer.TryWrite(Delta("say \"北京今"));
+        await Task.Delay(30);
+
+        // Formal conversation window MUST remain 100% untouched prior to Final promotion!
+        bool isolatedBeforeFinal = terra.Window.ItemCount == 0 && terra.HasPendingSpeculativeResponseForTesting;
+
+        // Advance monotonic clock by 180ms to verify head_start_ms telemetry.
+        monoNow += 0.180;
+        var turnTask = session.HandleVoiceFinalTranscriptAsync("帮我查一下天气。", new SpeechUtteranceMetrics(0.05, 0.03, 400, 20), "u1");
+
+        // Push post-promote live deltas in FIFO order after promotion!
+        await Task.Delay(30);
+        specChannel.Writer.TryWrite(Delta("天晴\"\n"));
+        specChannel.Writer.TryWrite(Delta("done\n"));
+        specChannel.Writer.TryWrite("""{"type":"response.completed","response":{"id":"resp_spec_1","status":"completed"}}""");
+        specChannel.Writer.Complete();
+
+        var report = await turnTask.WaitAsync(TimeSpan.FromSeconds(5));
+        var outcomeEvent = telemetry.Events.FirstOrDefault(e => e.Type == "speculative.outcome");
+
+        check(isolatedBeforeFinal &&
+              report is { Completed: true, FinalSay: "北京今天晴" } &&
+              Volatile.Read(ref httpCalls) == 1 &&
+              terra.Window.ItemCount == 2 && // 1 user + 1 assistant committed ONCE
+              outcomeEvent is not null &&
+              outcomeEvent.Fields["hit"] is true &&
+              Convert.ToDouble(outcomeEvent.Fields["head_start_ms"]) >= 179.0 &&
+              Convert.ToInt32(outcomeEvent.Fields["buffered_chars"]) > 0,
+            "TTFT-4: speculative HIT buffers isolated before Final, promotes atomically, commits once, replays live FIFO, and emits head_start_ms");
+    }
+
+    // MARK: - 3. Speculative HIT (Already Completed Before Final)
+
+    private static async Task TestSpeculativeHitAlreadyCompletedBeforeFinalFinalizesImmediatelyAsync(Action<bool, string> check)
+    {
+        int httpCalls = 0;
+        var handler = new StreamingStubHandler((_, _) =>
+        {
+            Interlocked.Increment(ref httpCalls);
+            return StaticSseResponse(
+                """{"type":"response.created","response":{"id":"resp_pre_done"}}""",
+                Delta("say \"秒回完成\"\ndone\n"),
+                """{"type":"response.completed","response":{"id":"resp_pre_done","status":"completed"}}""");
+        });
+
+        using var terra = new TerraResponsesClient(FakeConnection, handler);
+        var telemetry = new RecordingTelemetry();
+        using var session = CreateSpeculativeSession(terra, new ControllableDesktop(), telemetry);
+
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("u1");
+        session.OnVoiceStablePartialTranscript("测试秒回", new SpeechUtteranceMetrics(0.06, 0.03, 300, 15), "u1");
+        await WaitUntilAsync(() => Volatile.Read(ref httpCalls) == 1);
+        await Task.Delay(50);
+
+        bool stillUntouchedBeforeFinal = terra.Window.ItemCount == 0;
+        var report = await session.HandleVoiceFinalTranscriptAsync("测试秒回", itemId: "u1");
+
+        check(stillUntouchedBeforeFinal &&
+              report is { Completed: true, FinalSay: "秒回完成" } &&
+              Volatile.Read(ref httpCalls) == 1 &&
+              terra.Window.ItemCount == 2 &&
+              terra.Window.PreviousResponseId == "resp_pre_done",
+            "TTFT-4: already-completed speculative response promotes and finalizes immediately with single HTTP request");
+    }
+
+    // MARK: - 4. Speculative MISS (Text Mismatch)
+
+    private static async Task TestSpeculativeMissTextMismatchCancelsLeavesConversationUntouchedAndFallsBackAsync(Action<bool, string> check)
+    {
+        var cancelledFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int callCount = 0;
+        var handler = new StreamingStubHandler((req, ct) =>
+        {
+            int n = Interlocked.Increment(ref callCount);
+            if (n == 1)
+            {
+                var ch = Channel.CreateUnbounded<string>();
+                ch.Writer.TryWrite("""{"type":"response.created","response":{"id":"resp_wrong"}}""");
+                ch.Writer.TryWrite(Delta("say \"错误内容\"\n"));
+                return CreateChannelSseResponse(ch.Reader, ct, () => cancelledFirst.TrySetResult());
+            }
+            return StaticSseResponse(
+                """{"type":"response.created","response":{"id":"resp_real"}}""",
+                Delta("say \"正式回退\"\ndone\n"),
+                """{"type":"response.completed","response":{"id":"resp_real","status":"completed"}}""");
+        });
+
+        using var terra = new TerraResponsesClient(FakeConnection, handler);
+        var telemetry = new RecordingTelemetry();
+        using var session = CreateSpeculativeSession(terra, new ControllableDesktop(), telemetry);
+
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("u1");
+        session.OnVoiceStablePartialTranscript("打开计算器", new SpeechUtteranceMetrics(0.05, 0.03, 300, 15), "u1");
+        await WaitUntilAsync(() => Volatile.Read(ref callCount) == 1);
+        await Task.Delay(30);
+
+        var report = await session.HandleVoiceFinalTranscriptAsync("打开记事本", itemId: "u1");
+        await cancelledFirst.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        var missEvent = telemetry.Events.FirstOrDefault(e => e.Type == "speculative.outcome");
+        check(report is { Completed: true, FinalSay: "正式回退" } &&
+              Volatile.Read(ref callCount) == 2 &&
+              terra.Window.ItemCount == 2 &&
+              terra.Window.PreviousResponseId == "resp_real" &&
+              missEvent is not null &&
+              missEvent.Fields["hit"] is false &&
+              string.Equals(missEvent.Fields["reason"]?.ToString(), "text_mismatch", StringComparison.Ordinal),
+            "TTFT-4: text mismatch cancels speculative HTTP stream, keeps formal window clean, and executes fallback");
+    }
+
+    // MARK: - 5. Speculative MISS (Frontmost PID, HWND, Display, Memory, HTTP Failure, Speculative Incomplete, Empty Final)
+
+    private static async Task TestSpeculativeMissOnContextInvariantsFailureIncompleteAndEmptyFinalAsync(Action<bool, string> check)
+    {
+        async Task<string?> RunMissScenarioAsync(Action<ControllableDesktop, AgentSession> mutateBeforeFinal, HttpResponseMessage? specResp = null)
+        {
+            int calls = 0;
+            var handler = new StreamingStubHandler((_, ct) =>
+            {
+                int n = Interlocked.Increment(ref calls);
+                if (n == 1 && specResp is not null)
+                    return specResp;
+                if (n == 1)
+                {
+                    var ch = Channel.CreateUnbounded<string>();
+                    ch.Writer.TryWrite("""{"type":"response.created","response":{"id":"r_spec"}}""");
+                    return CreateChannelSseResponse(ch.Reader, ct);
+                }
+                return StaticSseResponse(
+                    """{"type":"response.created","response":{"id":"r_fb"}}""",
+                    Delta("say \"fallback\"\ndone\n"),
+                    """{"type":"response.completed","response":{"id":"r_fb","status":"completed"}}""");
+            });
+
+            using var terra = new TerraResponsesClient(FakeConnection, handler);
+            var telemetry = new RecordingTelemetry();
+            var desktop = new ControllableDesktop { ExternalPid = 100, ExternalHwnd = 2001, DisplayHandle = 101 };
+            using var session = CreateSpeculativeSession(terra, desktop, telemetry);
+
+            session.OnVoiceSessionStarted();
+            session.OnVoiceSpeechStarted("u1");
+            session.OnVoiceStablePartialTranscript("打开主页", new SpeechUtteranceMetrics(0.05, 0.03, 300, 15), "u1");
+            await WaitUntilAsync(() => Volatile.Read(ref calls) == 1);
+            await Task.Delay(35);
+
+            mutateBeforeFinal(desktop, session);
+            _ = await session.HandleVoiceFinalTranscriptAsync("打开主页", itemId: "u1");
+            return telemetry.Events.FirstOrDefault(e => e.Type == "speculative.outcome")?.Fields["reason"]?.ToString();
+        }
+
+        string? pidReason = await RunMissScenarioAsync((d, _) => d.ExternalPid = 200);
+        string? hwndReason = await RunMissScenarioAsync((d, _) => d.ExternalHwnd = 2002);
+        string? dispReason = await RunMissScenarioAsync((d, _) => d.DisplayHandle = 202);
+        string? memReason = await RunMissScenarioAsync((_, s) => s.OnMemoryStoreMutated(["Added preference"]));
+        string? failReason = await RunMissScenarioAsync((_, _) => { }, new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("boom") });
+        string? incompleteReason = await RunMissScenarioAsync((_, _) => { }, StaticSseResponse(
+            """{"type":"response.created","response":{"id":"r_inc"}}""",
+            Delta("click"),
+            """{"type":"response.incomplete","response":{"id":"r_inc","status":"incomplete"}}"""));
+
+        check(pidReason == "frontmost_changed" &&
+              hwndReason == "window_changed" &&
+              dispReason == "display_changed" &&
+              memReason == "memory_changed" &&
+              failReason == "speculative_failed" &&
+              incompleteReason == "speculative_incomplete",
+            $"TTFT-4: rejects speculation cleanly on PID/HWND/display/memory/HTTP-failure/speculative_incomplete ({pidReason},{hwndReason},{dispReason},{memReason},{failReason},{incompleteReason})");
+    }
+
+    // MARK: - 6. Simultaneous Text Mismatch + Window Switch Forces Fresh Capture
+
+    private static async Task TestSimultaneousTextMismatchAndWindowSwitchForcesFreshFallbackCaptureAsync(Action<bool, string> check)
+    {
+        int httpCalls = 0;
+        var handler = new StreamingStubHandler((_, ct) =>
+        {
+            int n = Interlocked.Increment(ref httpCalls);
+            if (n == 1)
+            {
+                var ch = Channel.CreateUnbounded<string>();
+                ch.Writer.TryWrite("""{"type":"response.created","response":{"id":"r_s"}}""");
+                return CreateChannelSseResponse(ch.Reader, ct);
+            }
+            return StaticSseResponse(
+                """{"type":"response.created","response":{"id":"r_f"}}""",
+                Delta("say \"fresh\"\ndone\n"),
+                """{"type":"response.completed","response":{"id":"r_f","status":"completed"}}""");
+        });
+
+        using var terra = new TerraResponsesClient(FakeConnection, handler);
+        var telemetry = new RecordingTelemetry();
+        var desktop = new ControllableDesktop { ExternalPid = 100, ExternalHwnd = 3001, DisplayHandle = 101 };
+        using var session = CreateSpeculativeSession(terra, desktop, telemetry);
+
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("u1");
+        // Pre-fetch onset frame on Window 3001
+        await session.PreFetchVoiceFrameAsync();
+        int capturesAfterOnset = desktop.CaptureCount;
+
+        session.OnVoiceStablePartialTranscript("打开窗口一", new SpeechUtteranceMetrics(0.05, 0.03, 300, 15), "u1");
+        await WaitUntilAsync(() => Volatile.Read(ref httpCalls) == 1);
+
+        // Simultaneously switch window AND alter transcript text!
+        desktop.ExternalHwnd = 3002;
+        var report = await session.HandleVoiceFinalTranscriptAsync("打开窗口二", itemId: "u1");
+
+        var missEvent = telemetry.Events.FirstOrDefault(e => e.Type == "speculative.outcome");
+        check(report is { Completed: true } &&
+              missEvent is not null &&
+              string.Equals(missEvent.Fields["reason"]?.ToString(), "window_changed", StringComparison.Ordinal) &&
+              desktop.CaptureCount > capturesAfterOnset,
+            "TTFT-4: checks context invariants BEFORE text match so simultaneous mismatch + window switch invalidates onset and captures fresh");
+    }
+
+    // MARK: - 7. Geometry Change & Display Transition Skip With Zero Live Mutation
+
+    private static async Task TestGeometryChangeAndDisplayTransitionSkipWithZeroLiveMutationAsync(Action<bool, string> check)
+    {
+        int httpCalls = 0;
+        var handler = new StreamingStubHandler((_, _) =>
+        {
+            Interlocked.Increment(ref httpCalls);
+            return StaticSseResponse(
+                """{"type":"response.created","response":{"id":"r1"}}""",
+                Delta("done\n"),
+                """{"type":"response.completed","response":{"id":"r1","status":"completed"}}""");
+        });
+
+        using var terra = new TerraResponsesClient(FakeConnection, handler);
+        terra.SyncPictureGeometry(1056, 594, 1.5, CursorSpeedPreset.Balanced);
+        string instructionsBefore = terra.CurrentInstructions;
+
+        var telemetry = new RecordingTelemetry();
+        var desktop = new ControllableDesktop { FrameWidth = 1280, FrameHeight = 800 }; // different geometry!
+        using var session = CreateSpeculativeSession(terra, desktop, telemetry);
+
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("u1");
+        session.OnVoiceStablePartialTranscript("几何变化测试", new SpeechUtteranceMetrics(0.05, 0.03, 300, 15), "u1");
+        await Task.Delay(50);
+
+        bool geomSkipped = telemetry.Events.Any(e => e.Type == "speculative.skipped" && e.Fields["reason"]?.ToString() == "geometry_changed") &&
+                           Volatile.Read(ref httpCalls) == 0 &&
+                           terra.CurrentInstructions == instructionsBefore &&
+                           session.LatestCapturedFrame is null;
+
+        desktop.IsInUnstableDisplayTransition = true;
+        session.OnVoiceStablePartialTranscript("显示切换中", new SpeechUtteranceMetrics(0.05, 0.03, 300, 15), "u2");
+        bool transitionSkipped = telemetry.Events.Any(e => e.Type == "speculative.skipped" && e.Fields["reason"]?.ToString() == "display_transition");
+
+        check(geomSkipped && transitionSkipped,
+            "TTFT-4: geometry_changed & display_transition skip speculation read-only with zero live instruction/frame mutation");
+    }
+
+    // MARK: - 8. End-to-End 160ms Stable Partial Through PersistentVoiceClient
+
+    private static async Task TestEndToEnd160msStablePartialThroughPersistentVoiceClientAsync(Action<bool, string> check)
+    {
+        double now = 100.0;
+        var vadConfig = new HybridVadConfiguration
+        {
+            SilenceDurationMs = 400,
+            MinSpeechMs = 80,
+            MinUtterancePeakRms = 0.015,
+            SpeechStartThreshold = 0.012
+        };
+
+        using var voice = new PersistentVoiceClient(
+            vadConfig,
+            AzureTurnDetectionMode.ClientEnergyVad,
+            nowProvider: () => now,
+            outboundSenderOverride: _ => { });
+
+        int httpCalls = 0;
+        var handler = new StreamingStubHandler((_, _) =>
+        {
+            Interlocked.Increment(ref httpCalls);
+            return StaticSseResponse(
+                """{"type":"response.created","response":{"id":"r_e2e"}}""",
+                Delta("say \"160ms命中\"\ndone\n"),
+                """{"type":"response.completed","response":{"id":"r_e2e","status":"completed"}}""");
+        });
+
+        using var terra = new TerraResponsesClient(FakeConnection, handler);
+        var telemetry = new RecordingTelemetry();
+        using var session = CreateSpeculativeSession(terra, new ControllableDesktop(), telemetry);
+
+        int stableEvents = 0;
+        voice.SpeechStarted += id => session.OnVoiceSpeechStarted(id);
+        voice.StablePartialReceived += (txt, itemId, metrics) =>
+        {
+            Interlocked.Increment(ref stableEvents);
+            session.OnVoiceStablePartialTranscript(txt, metrics, itemId);
+        };
+
+        await voice.ConnectDirectAsync();
+        voice.HandleServerEventJson("""{"type":"session.updated"}""");
+        session.OnVoiceSessionStarted();
+
+        byte[] voiced40ms = MakeSinePcm16(40, 0.06);
+        byte[] silence40ms = new byte[voiced40ms.Length];
+
+        // 3 voiced chunks = 120ms speech (>= 80ms minSpeechMs)
+        for (int i = 0; i < 3; i++)
+        {
+            await voice.AppendAudioPcm16Async(voiced40ms);
+            now += 0.040;
+        }
+        // Voice Live emits intermediate hypothesis
+        voice.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_160","intermediate":"查一下天气"}""");
+
+        // Feed 4 silence chunks (160ms trailing silence + 160ms unchanged hypothesis) -> fires StablePartialReceived!
+        for (int i = 0; i < 4; i++)
+        {
+            now += 0.040;
+            await voice.AppendAudioPcm16Async(silence40ms);
+        }
+
+        await WaitUntilAsync(() => Volatile.Read(ref httpCalls) == 1);
+        await Task.Delay(30);
+        var report = await session.HandleVoiceFinalTranscriptAsync("查一下天气", itemId: "item_160");
+
+        check(Volatile.Read(ref stableEvents) == 1 &&
+              Volatile.Read(ref httpCalls) == 1 &&
+              report is { Completed: true, FinalSay: "160ms命中" } &&
+              telemetry.Events.Any(e => e.Type == "speculative.outcome" && e.Fields["hit"] is true),
+            "TTFT-4: end-to-end 160ms stable partial via PersistentVoiceClient launches & hits speculative inference");
+    }
+
+    // MARK: - 9. Hygiene 1 + Round-1/2 item_id Cancellation & Locked activeUtteranceId
+
+    private static async Task TestItemIdCancellationHygieneLockedActiveUtteranceIdAndLateEmptyProtectionAsync(Action<bool, string> check)
+    {
+        var executedPrompts = new List<string>();
+        var mockModel = new CapturePromptModel(executedPrompts);
+        var telemetry = new RecordingTelemetry();
+        using var session = CreateSpeculativeSession(mockModel, new ControllableDesktop(), telemetry);
+
+        session.OnVoiceSessionStarted();
+
+        // Scenario A: Utterance A stops -> cancelled -> Utterance B starts & stops -> late partial from A arrives -> MUST NOT hijack B's activeUtteranceId or HUD!
+        session.OnVoiceSpeechStarted("utt_A");
+        session.OnVoicePartialTranscript("旧指令A", "utt_A");
+        session.OnVoiceSpeechStopped(itemId: "utt_A");
+        await session.InterruptAsync("cancel_A"); // records utt_A in cancelledUtteranceIds
+
+        session.OnVoiceSpeechStarted("utt_B");
+        session.OnVoicePartialTranscript("新指令B", "utt_B");
+        session.OnVoiceSpeechStopped(itemId: "utt_B");
+
+        // Late partial from stopped/cancelled A MUST NOT overwrite B!
+        session.OnVoicePartialTranscript("幽灵A", "utt_A");
+        bool bLocked = session.ActiveUtteranceIdForTesting == "utt_B" &&
+                       session.TranscriptFeedback.Text == "新指令B";
+
+        // Late empty completed from A MUST NOT wipe B's HUD!
+        var lateAEmpty = await session.HandleVoiceFinalTranscriptAsync("", itemId: "utt_A");
+        bool bHudSurvivedLateAEmpty = lateAEmpty is null &&
+                                      session.TranscriptFeedback.IsVisible &&
+                                      session.TranscriptFeedback.Text == "新指令B";
+
+        // Late final from A is dropped, then B's final executes cleanly!
+        var bReport = await session.HandleVoiceFinalTranscriptAsync("新指令B", itemId: "utt_B");
+
+        // Scenario B: Interleaved utterance A active (unstopped) while B is stopped/cancelled; late empty from X != B protects B.
+        session.OnVoiceSpeechStarted("utt_C");
+        session.OnVoicePartialTranscript("指令C", "utt_C");
+        session.OnVoiceSpeechStopped(itemId: "utt_C");
+        var lateOtherEmpty = await session.HandleVoiceFinalTranscriptAsync("", itemId: "utt_OLD");
+        bool cHudSurvived = lateOtherEmpty is null && session.TranscriptFeedback.Text == "指令C";
+
+        check(bLocked && bHudSurvivedLateAEmpty &&
+              bReport is { Completed: true } &&
+              executedPrompts.Count == 1 &&
+              executedPrompts[0].Contains("新指令B", StringComparison.Ordinal) &&
+              cHudSurvived,
+            "TTFT-4 Hygiene 1: item_id cancellation & locked activeUtteranceId prevent cross-utterance hijack and protect active HUD from late empty finals");
+    }
+
+    // MARK: - 10. Hygiene 2: Empty ASR Completed Clears Transcribing HUD Back to Listening
+
+    private static async Task TestHygiene2EmptyAsrCompletedClearsTranscribingHudBackToListeningEndToEndAsync(Action<bool, string> check)
+    {
+        using var voice = new PersistentVoiceClient(
+            HybridVadConfiguration.Default,
+            AzureTurnDetectionMode.ServerVad,
+            outboundSenderOverride: _ => { });
+
+        var executedPrompts = new List<string>();
+        var telemetry = new RecordingTelemetry();
+        using var session = CreateSpeculativeSession(new CapturePromptModel(executedPrompts), new ControllableDesktop(), telemetry);
+
+        (string ItemId, string Text)? observedCompleted = null;
+        voice.CompletedTranscriptReceived += (itemId, transcript, metrics) =>
+        {
+            observedCompleted = (itemId, transcript);
+            _ = session.HandleVoiceFinalTranscriptAsync(transcript, metrics, voice.ResolveUtteranceIdForCompletedItem(itemId));
+        };
+
+        await voice.ConnectDirectAsync();
+        voice.HandleServerEventJson("""{"type":"session.updated"}""");
+        session.OnVoiceSessionStarted();
+
+        voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_started"}""");
+        session.OnVoiceSpeechStarted();
+        voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_stopped","item_id":"item_empty"}""");
+        session.OnVoiceSpeechStopped(itemId: voice.LastSpeechStoppedItemId);
+        bool wasTranscribing = session.TranscriptFeedback.Phase == TranscriptHudPhase.Transcribing &&
+                               session.TranscriptFeedback.Text == "转写中…";
+
+        // Server sends empty whitespace transcript -> explicit empty CompletedTranscriptReceived clears HUD back to Listening!
+        voice.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_empty","transcript":"   "}""");
+        await Task.Delay(25);
+
+        check(wasTranscribing &&
+              observedCompleted == ("item_empty", string.Empty) &&
+              !session.TranscriptFeedback.IsVisible &&
+              session.Snapshot.State == AgentSessionState.Listening &&
+              executedPrompts.Count == 0 &&
+              telemetry.Events.Any(e => e.Type == "transcription.empty_completed"),
+            "TTFT-4 Hygiene 2: empty Voice Live completed emits explicit empty signal and restores Listening HUD without calling SubmitTurnAsync");
+    }
+
+    // MARK: - 11. Hygiene 3: response.incomplete Discards Half-Line Command & Redacts Telemetry Preview
+
+    private static async Task TestHygiene3ResponseIncompleteDiscardsHalfLineAndRedactsPreviewAsync(Action<bool, string> check)
+    {
+        var handler = new StreamingStubHandler((_, _) => StaticSseResponse(
+            """{"type":"response.created","response":{"id":"r_inc_live"}}""",
+            Delta("move 100,100\nclick"), // truncated half-line command without newline!
+            """{"type":"response.incomplete","response":{"id":"r_inc_live","status":"incomplete"}}"""));
+
+        using var terra = new TerraResponsesClient(FakeConnection, handler);
+        var desktop = new ControllableDesktop();
+        var telemetry = new RecordingTelemetry();
+        using var session = new AgentSession(
+            terra,
+            SkydiveWireProtocol.Default,
+            desktop,
+            new NullOverlay(),
+            telemetry,
+            new NullArchive(),
+            new NullMemory(),
+            new AgentSessionOptions
+            {
+                EnableInterCommandPacing = false,
+                MaxStepsPerTurn = 1,
+                KeepTelemetryText = false // verify discarded_preview redaction!
+            });
+
+        _ = await session.SubmitTurnAsync("test incomplete", fromVoice: false);
+
+        var discardEvent = telemetry.Events.FirstOrDefault(e => e.Type == "response.incomplete_trailing_discarded");
+        check(desktop.ExecutedTools.Contains("move") &&
+              !desktop.ExecutedTools.Contains("click") &&
+              discardEvent is not null &&
+              Convert.ToInt32(discardEvent.Fields["discarded_chars"]) == 5 &&
+              string.Equals(discardEvent.Fields["discarded_preview"]?.ToString(), "<redacted:5>", StringComparison.Ordinal),
+            "TTFT-4 Hygiene 3: response.incomplete discards truncated trailing half-line command without executing and redacts preview when KeepTelemetryText=false");
+    }
+
+    // MARK: - 12. Cancelled Promotion Isolation & Existential IAgentModelClient ResponseGeneration
+
+    private static async Task TestCancelledPromotionDoesNotCancelTurnBAndExistentialResponseGenerationAsync(Action<bool, string> check)
+    {
+        var chA = Channel.CreateUnbounded<string>();
+        var chB = Channel.CreateUnbounded<string>();
+        int callNum = 0;
+        var handler = new StreamingStubHandler((_, ct) =>
+        {
+            int n = Interlocked.Increment(ref callNum);
+            return CreateChannelSseResponse(n == 1 ? chA.Reader : chB.Reader, ct);
+        });
+
+        using var concreteTerra = new TerraResponsesClient(FakeConnection, handler);
+        IAgentModelClient erasedModel = concreteTerra; // Contract 5 existential dispatch!
+
+        ulong? gen1 = erasedModel.ReserveResponseGeneration();
+        ulong? gen2 = erasedModel.ReserveResponseGeneration();
+        bool existentialMonotonic = gen1.HasValue && gen2.HasValue && gen2.Value > gen1.Value;
+
+        // Start & promote Speculative Turn A
+        Guid? idA = await erasedModel.StartSpeculativeResponseAsync(new ModelTurnRequest("inst", "Turn A", []));
+        await WaitUntilAsync(() => Volatile.Read(ref callNum) == 1);
+        chA.Writer.TryWrite("""{"type":"response.created","response":{"id":"rA"}}""");
+        chA.Writer.TryWrite(Delta("A1"));
+        await Task.Delay(25);
+        var promA = await erasedModel.PromoteSpeculativeResponseAsync(idA!.Value);
+
+        // Start formal Turn B (supersedes Turn A!)
+        ulong? genB = erasedModel.ReserveResponseGeneration();
+        var deltasB = new List<string>();
+        var turnBTask = erasedModel.StreamTurnAsync(
+            new ModelTurnRequest("inst", "Turn B", []),
+            d => deltasB.Add(d),
+            genB,
+            CancellationToken.None);
+        await WaitUntilAsync(() => Volatile.Read(ref callNum) == 2);
+
+        // Late CancelPromotedSpeculativeResponseAsync(idA) MUST NOT cancel Turn B!
+        await erasedModel.CancelPromotedSpeculativeResponseAsync(idA.Value);
+        chB.Writer.TryWrite("""{"type":"response.created","response":{"id":"rB"}}""");
+        chB.Writer.TryWrite(Delta("B_ok"));
+        chB.Writer.TryWrite("""{"type":"response.completed","response":{"id":"rB","status":"completed"}}""");
+        chB.Writer.Complete();
+        var outcomeB = await turnBTask.WaitAsync(TimeSpan.FromSeconds(3));
+
+        check(existentialMonotonic &&
+              promA.Promoted &&
+              promA.Snapshot?.ResponseGeneration is not null &&
+              outcomeB.CompletedCleanly &&
+              outcomeB.FullText == "B_ok" &&
+              outcomeB.ResponseGeneration == genB,
+            "TTFT-4: CancelPromotedSpeculativeResponseAsync(idA) never cancels Turn B, and existential IAgentModelClient preserves non-null monotonic ResponseGeneration");
+    }
+
+    // MARK: - 13. Compaction Rollback After Speculative Promotion & Normal Premature EOF Error
+
+    private static async Task TestPromoteAfterItemCompactionRollsBackOnCancelAndNormalPrematureEofThrowsAsync(Action<bool, string> check)
+    {
+        // 13a. Fill conversation window to just below ItemHighWatermark (6 items with highWatermark=6, target=2),
+        // promote a speculative turn triggering compaction, then cancel -> rolls back cleanly to exact pre-promote count!
+        var chSpec = Channel.CreateUnbounded<string>();
+        var handler = new StreamingStubHandler((_, ct) => CreateChannelSseResponse(chSpec.Reader, ct));
+        using var terra = new TerraResponsesClient(
+            FakeConnection,
+            handler,
+            new TerraClientOptions(ItemHighWatermark: 6, ItemTargetAfterPrune: 2));
+
+        // Seed 5 committed items (2.5 exchanges) so appending 1 speculative user turn hits watermark 6 and compacts!
+        for (int i = 0; i < 2; i++)
+        {
+            terra.Window.AppendUserTurn($"u{i}");
+            terra.Window.CommitAssistantTurn($"a{i}", $"r{i}");
+        }
+        terra.Window.AppendUserTurn("u2");
+        terra.Window.CommitAssistantTurn("a2", "r2"); // ItemCount = 6
+
+        int countBeforePromote = terra.Window.ItemCount;
+        Guid? specId = await terra.StartSpeculativeResponseAsync(new ModelTurnRequest("inst", "Spec Compact", []));
+        await Task.Delay(25);
+        var prom = await terra.PromoteSpeculativeResponseAsync(specId!.Value);
+        await terra.CancelPromotedSpeculativeResponseAsync(specId.Value);
+        bool rolledBackAfterCompaction = prom.Promoted && terra.Window.ItemCount == countBeforePromote;
+
+        // 13b. Normal premature EOF (no response.completed / response.incomplete) surfaces AssistantException!
+        var eofHandler = new StreamingStubHandler((_, _) => StaticSseResponse(
+            """{"type":"response.created","response":{"id":"r_eof"}}""",
+            Delta("halfway")));
+        using var eofTerra = new TerraResponsesClient(FakeConnection, eofHandler);
+        bool threwOnPrematureEof = false;
+        try
+        {
+            await eofTerra.StreamTurnAsync(new ModelTurnRequest("inst", "eof", []), _ => { }, CancellationToken.None);
+        }
+        catch (AssistantException)
+        {
+            threwOnPrematureEof = true;
+        }
+
+        check(rolledBackAfterCompaction && threwOnPrematureEof,
+            "TTFT-4: promoted speculative turn triggering item watermark compaction rolls back cleanly on cancel, and normal premature EOF throws");
+    }
+
+    // MARK: - Helpers
+
+    private static AgentSession CreateSpeculativeSession(
+        IAgentModelClient model,
+        IDesktopEnvironment desktop,
+        ITelemetrySink telemetry,
+        Func<double>? monotonicNow = null) =>
+        new(
+            model,
+            SkydiveWireProtocol.Default,
+            desktop,
+            new NullOverlay(),
+            telemetry,
+            new NullArchive(),
+            new NullMemory(),
+            new AgentSessionOptions
+            {
+                EnableInterCommandPacing = false,
+                SpeculativePartialAsrEnabled = true,
+                VadMinUtterancePeakRms = 0.015
+            },
+            monotonicNowProvider: monotonicNow);
+
+    private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 3000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (!predicate() && DateTime.UtcNow < deadline)
+            await Task.Delay(10);
+    }
+
+    private static string Delta(string text) =>
+        $$$"""{"type":"response.output_text.delta","delta":{{{System.Text.Json.JsonSerializer.Serialize(text)}}}}""";
+
+    private static HttpResponseMessage StaticSseResponse(params string[] events)
+    {
+        var sb = new StringBuilder();
+        foreach (string ev in events)
+            sb.Append("data: ").Append(ev).Append("\n\n");
+        sb.Append("data: [DONE]\n\n");
+        var resp = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sb.ToString(), Encoding.UTF8, "text/event-stream")
+        };
+        return resp;
+    }
+
+    private static HttpResponseMessage CreateChannelSseResponse(ChannelReader<string> reader, CancellationToken ct, Action? onReadCancelled = null) =>
+        new(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new ChannelSseStream(reader, ct, onReadCancelled))
+            {
+                Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
+            }
+        };
+
+    private static byte[] MakeSinePcm16(int durationMs, double targetRms)
+    {
+        int samples = VoiceLive.SampleRate * durationMs / 1000;
+        double peak = Math.Clamp(targetRms * Math.Sqrt(2.0), 0.0, 1.0);
+        var buf = new byte[samples * 2];
+        for (int i = 0; i < samples; i++)
+        {
+            double v = peak * Math.Sin(2.0 * Math.PI * 300.0 * i / VoiceLive.SampleRate);
+            short s = (short)Math.Clamp((int)Math.Round(v * 32768.0), short.MinValue, short.MaxValue);
+            BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(i * 2, 2), s);
+        }
+        return buf;
+    }
+
+    private sealed class StreamingStubHandler(Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(responder(request, cancellationToken));
+    }
+
+    private sealed class ChannelSseStream(ChannelReader<string> reader, CancellationToken ct, Action? onReadCancelled = null) : Stream
+    {
+        private byte[] _pending = [];
+        private int _offset;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer.AsMemory(offset, count), ct).AsTask().GetAwaiter().GetResult();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, cancellationToken);
+            if (_offset < _pending.Length)
+            {
+                int n = Math.Min(buffer.Length, _pending.Length - _offset);
+                _pending.AsMemory(_offset, n).CopyTo(buffer);
+                _offset += n;
+                return n;
+            }
+            try
+            {
+                if (!await reader.WaitToReadAsync(linked.Token).ConfigureAwait(false))
+                    return 0;
+            }
+            catch (OperationCanceledException)
+            {
+                onReadCancelled?.Invoke();
+                throw;
+            }
+            if (!reader.TryRead(out string? ev))
+                return 0;
+            _pending = Encoding.UTF8.GetBytes($"data: {ev}\n\n");
+            _offset = 0;
+            int take = Math.Min(buffer.Length, _pending.Length);
+            _pending.AsMemory(0, take).CopyTo(buffer);
+            _offset = take;
+            return take;
+        }
+    }
+
+    private sealed class RecordingTelemetry : ITelemetrySink
+    {
+        public sealed record Entry(string Type, int Turn, Dictionary<string, object?> Fields);
+        public ConcurrentQueue<Entry> Events { get; } = new();
+        public string? TelemetryDirectory => null;
+        public void RecordEvent(string eventType, int turn, IReadOnlyDictionary<string, object?>? fields = null) =>
+            Events.Enqueue(new Entry(eventType, turn, fields is null ? [] : new Dictionary<string, object?>(fields)));
+        public string? SaveFrame(int turn, int step, string tag, byte[] jpeg) => null;
+        public string? GenerateHtmlReport() => null;
+    }
+
+    private sealed class CapturePromptModel(List<string> prompts) : IAgentModelClient
+    {
+        public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct)
+        {
+            prompts.Add(request.UserText);
+            onTextDelta("say \"ok\"\ndone\n");
+            return Task.FromResult(new ModelTurnOutcome("say \"ok\"\ndone\n", "r_ok", "completed", true));
+        }
+        public void ResetConversation() { }
+    }
+
+    private sealed class ControllableDesktop : IDesktopEnvironment
+    {
+        public int ExternalPid { get; set; } = 100;
+        public nint ExternalHwnd { get; set; } = 2001;
+        public nint DisplayHandle { get; set; } = 101;
+        public bool IsInUnstableDisplayTransition { get; set; }
+        public int FrameWidth { get; set; } = 1056;
+        public int FrameHeight { get; set; } = 594;
+        public int CaptureCount { get; private set; }
+        public List<string> ExecutedTools { get; } = [];
+
+        public string ActiveAppName => "TestApp";
+        public string ActiveWindowTitle => "Window";
+        public int ActiveExternalProcessId => ExternalPid;
+        public nint ActiveExternalWindowHandle => ExternalHwnd;
+        public nint ActiveDisplayHandle => DisplayHandle;
+        public IReadOnlyList<string> HeldInputs => [];
+        public uint GetLastInputTick() => 1;
+        public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
+        public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct)
+        {
+            CaptureCount++;
+            return Task.FromResult(new CapturedFrame(
+                CaptureCount,
+                DateTimeOffset.UtcNow,
+                FakeJpeg,
+                FrameWidth,
+                FrameHeight,
+                new PixelRect(0, 0, 1584, 891),
+                DisplayHandle,
+                ExternalHwnd,
+                "TestApp",
+                "Window"));
+        }
+        public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct) =>
+            Task.FromResult((baseline, true, true));
+        public Task<ToolExecutionResult> ExecuteDesktopActionAsync(WireCommand command, CapturedFrame activeFrame, DesktopPixel? anchoredPixel, (double X, double Y)? anchoredImagePoint, CancellationToken ct)
+        {
+            ExecutedTools.Add(command.ToolName);
+            return Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}", mutatesDesktop: true));
+        }
+        public Task<int> ReleaseAllHeldInputsAsync() => Task.FromResult(0);
+        public Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<WindowDescriptor>>([]);
+    }
+
+    private sealed class NullOverlay : IOverlayPresenter
+    {
+        public Task<ToolExecutionResult> ApplyOverlayAsync(WireCommand command, CapturedFrame? activeFrame, CancellationToken ct) =>
+            Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}"));
+        public Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct) => Task.CompletedTask;
+        public Task HideAgentCursorAsync(CancellationToken ct) => Task.CompletedTask;
+        public string DescribeVisibleOverlays() => string.Empty;
+    }
+
+    private sealed class NullArchive : IScreenArchive
+    {
+        public int RecordFrame(byte[] jpeg, int width, int height, string app, string windowTitle, string action, string hint) => 1;
+        public IReadOnlyList<ArchivedFrameInfo> QueryList(string? filter = null) => [];
+        public IReadOnlyList<FrameAttachment> RecallFrames(RecallScreenAction query) => [];
+    }
+
+    private sealed class NullMemory : IMemoryStore
+    {
+        public string ReadMemory(string? fileName = null) => string.Empty;
+        public string PatchMemory(string fileName, string content, string mode) => "ok";
+    }
+}

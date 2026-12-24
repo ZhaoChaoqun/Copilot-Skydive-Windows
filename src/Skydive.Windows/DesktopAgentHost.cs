@@ -55,11 +55,15 @@ public sealed class DesktopAgentHost : IDisposable
     private bool _disposed;
 
     public event Action<AgentHudSnapshot>? SnapshotChanged;
+    public event Action<TranscriptHudSnapshot>? TranscriptFeedbackChanged;
     public event Action<string>? LiveMessageChanged;
     public event Action<string>? ErrorMessageChanged;
     public event Action<double, double>? AudioLevelChanged;
     public event Action<bool>? VoiceDormancyChanged;
     public event Action<StyleAnswerAction>? AnswerStyleChanged;
+
+    public TranscriptHudSnapshot CurrentTranscriptFeedback =>
+        _session?.TranscriptFeedback.Snapshot ?? default;
 
     public DesktopAgentHost(Dispatcher? dispatcher = null, bool telemetryEnabled = true)
     {
@@ -189,6 +193,7 @@ public sealed class DesktopAgentHost : IDisposable
             _voiceMuted = value;
             if (_voiceClient != null)
                 _voiceClient.Muted = value;
+            _session?.OnVoiceMutedChanged(value);
             RaiseSnapshot(value ? "语音已静音" : (_voiceActive ? "Listening" : "Ready"));
         }
     }
@@ -304,6 +309,7 @@ public sealed class DesktopAgentHost : IDisposable
         var session = EnsureSession();
         session.ScreenAccessEnabled = _screenAccessEnabled;
         session.DesktopControlEnabled = _desktopControlEnabled;
+        session.OnVoiceSessionStarted();
 
         _telemetry?.RecordEvent("voice_session_started", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
         {
@@ -329,8 +335,6 @@ public sealed class DesktopAgentHost : IDisposable
         PreWarmOnUserIntent(includeScreen: _screenAccessEnabled);
 
         double vadMinPeakRms = SkydiveEnvConfig.ResolveVadMinUtterancePeakRms();
-        double vadActiveTurnMinPeakRms = SkydiveEnvConfig.ResolveVadActiveTurnMinPeakRms();
-        var bargeInGuard = new ActiveTurnBargeInGuard(vadMinPeakRms, vadActiveTurnMinPeakRms);
 
         // Balanced single-word VAD (minSpeechMs=140, 7/11 voiced onset=140ms) + near-field peak RMS floor (PR #39)
         // + Partial ASR shadow telemetry (PR #48) + Voice Live v1 two-buffer partial parsing (PR #51) + 60s dormancy.
@@ -355,7 +359,10 @@ public sealed class DesktopAgentHost : IDisposable
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             if (state == VoiceConnectionState.Disconnected)
+            {
                 _partialTranscriptTracker.Reset(clearSpeechActive: true);
+                session.OnVoiceDisconnected("voice_disconnected");
+            }
         };
 
         voice.TranscriptionConnected += (model, activeVad) =>
@@ -397,39 +404,44 @@ public sealed class DesktopAgentHost : IDisposable
             });
         };
 
-        voice.SpeechStopped += (_, _, _) =>
+        voice.SpeechStopped += (_, metrics, _) =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             _partialTranscriptTracker.OnSpeechStopped();
+            session.OnVoiceSpeechStopped(metrics, voice.LastSpeechStoppedItemId);
         };
 
         voice.IntermediateHypothesisReceived += (text, itemId) =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
-            _ = _partialTranscriptTracker.OnIntermediate(text, itemId);
+            string combined = _partialTranscriptTracker.OnIntermediate(text, itemId);
+            session.OnVoicePartialTranscript(combined, itemId ?? _partialTranscriptTracker.ActivePartialItemId);
         };
 
         voice.DeltaReceived += (text, itemId) =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
-            _ = _partialTranscriptTracker.OnDelta(text, itemId);
+            string combined = _partialTranscriptTracker.OnDelta(text, itemId);
+            session.OnVoicePartialTranscript(combined, itemId ?? _partialTranscriptTracker.ActivePartialItemId);
         };
 
-        voice.TranscriptionErrorReceived += (_, _, itemId) =>
+        voice.StablePartialReceived += (text, itemId, metrics) =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
-            _ = _partialTranscriptTracker.OnError(itemId);
+            session.OnVoiceStablePartialTranscript(text, metrics, itemId ?? _partialTranscriptTracker.ActivePartialItemId);
         };
 
-        voice.EmptyTranscriptCompleted += rawLen =>
+        voice.TranscriptionErrorReceived += (code, message, itemId) =>
         {
+            _ = code;
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
-            session.HandleEmptyVoiceTranscript(rawLen, voiceActive: _voiceActive);
+            _partialTranscriptTracker.OnError(itemId);
+            session.OnVoiceTranscriptionError(message, itemId);
         };
 
         voice.SpeechStarted += utteranceId =>
@@ -438,6 +450,7 @@ public sealed class DesktopAgentHost : IDisposable
                 return;
 
             _partialTranscriptTracker.OnSpeechStarted();
+            session.OnVoiceSpeechStarted(utteranceId);
 
             _telemetry?.RecordEvent("voice.speech_started", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
             {
@@ -471,62 +484,32 @@ public sealed class DesktopAgentHost : IDisposable
             RaiseSnapshot("正在聆听…（支持随时打断）");
         };
 
-        voice.TranscriptReceived += ev =>
+        voice.CompletedTranscriptReceived += (itemId, transcript, metrics) =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
 
-            if (!ev.IsFinal)
+            _ = _partialTranscriptTracker.OnCompleted(itemId);
+            string? resolvedUtteranceId = voice.ResolveUtteranceIdForCompletedItem(itemId);
+
+            if (!string.IsNullOrWhiteSpace(transcript))
             {
-                // PR #39: during an active turn, wait for final utterance metrics + ActiveTurnBargeInGuard evaluation
-                // so faint far-field office chatter and interim ASR hallucinations never falsely abort an active turn.
-                // Also never dispatch live partial voice transcripts to the top HUD (macOS parity: zero transcripts on top HUD).
-                return;
+                _prewarmCoordinator?.CancelAllPrewarmTasks();
+                InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
             }
 
-            _ = _partialTranscriptTracker.OnCompleted(ev.ItemId);
-
-            if (string.IsNullOrWhiteSpace(ev.Text))
-                return;
-
-            bool activeAtFinal = IsAgentTurnActive;
-            if (activeAtFinal)
-            {
-                var decision = bargeInGuard.Evaluate(ev.Text, ev.UtteranceMetrics);
-                if (!decision.ShouldAllow)
-                {
-                    session.ClearPrefetchedFrame();
-                    var fields = new Dictionary<string, object?>
-                    {
-                        ["utterance_id"] = ev.UtteranceId,
-                        ["reason"] = decision.Reason,
-                        ["text_preview"] = ev.Text.Length > 80 ? ev.Text[..80] : ev.Text
-                    };
-                    if (ev.UtteranceMetrics is { } metrics)
-                    {
-                        fields["peak_rms"] = Math.Round(metrics.PeakRms, 4);
-                        fields["mean_rms"] = Math.Round(metrics.MeanRms, 4);
-                        fields["duration_ms"] = Math.Round(metrics.SpeechDurationMs, 1);
-                    }
-                    _telemetry?.RecordEvent("voice.barge_in_ignored", _session?.Snapshot.TurnId ?? 0, fields);
-                    return;
-                }
-            }
-            else if (VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(ev.Text, hasActiveTurn: false))
-            {
-                session.ClearPrefetchedFrame();
-                session.HandleEmptyVoiceTranscript(ev.Text.Length, voiceActive: _voiceActive);
-                return;
-            }
-
-            _prewarmCoordinator?.CancelAllPrewarmTasks();
-            InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
-            string finalTranscript = ev.Text.Trim();
+            string finalTranscript = (transcript ?? string.Empty).Trim();
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    var report = await session.SubmitTurnAsync(finalTranscript, fromVoice: true).ConfigureAwait(false);
+                    var report = await session.HandleVoiceFinalTranscriptAsync(
+                        transcript ?? string.Empty,
+                        metrics,
+                        resolvedUtteranceId).ConfigureAwait(false);
+                    if (report is null)
+                        return;
+
                     TryFlushHtmlReplay();
                     if (report.StopReason is { } reason && reason.StartsWith("error:", StringComparison.Ordinal))
                     {
@@ -811,6 +794,7 @@ public sealed class DesktopAgentHost : IDisposable
                 var merged = snap with { VoiceActive = _voiceActive };
                 SnapshotChanged?.Invoke(merged);
             };
+            _session.TranscriptFeedback.Changed += feedback => TranscriptFeedbackChanged?.Invoke(feedback);
             _session.NarrationUpdated += OnSessionNarrationUpdated;
             _session.SayUpdated += text =>
             {

@@ -12,9 +12,50 @@ public sealed class DesktopOverlayProjector
     public DesktopOverlayProjector(IOverlayPresenter overlay)
     {
         _overlay = overlay ?? throw new ArgumentNullException(nameof(overlay));
+        _overlay.StreamingInkTextDismissed += id => StreamingInkTextDismissed?.Invoke(id);
     }
 
+    public event Action<string>? StreamingInkTextDismissed;
+
     public IOverlayPresenter Overlay => _overlay;
+
+    public bool ProjectStreamingInkText1Safe(Guid streamingId, PartialInkText1Preview preview, CapturedFrame? activeFrame)
+    {
+        try { return _overlay.ProjectStreamingInkText1(streamingId, preview, activeFrame); }
+        catch { return false; }
+    }
+
+    public async Task<ToolExecutionResult> FinalizeStreamingInkText1SafeAsync(
+        Guid streamingId,
+        WireCommand cmd,
+        CapturedFrame? activeFrame,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await _overlay.FinalizeStreamingInkText1Async(streamingId, cmd, activeFrame, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return ToolExecutionResult.Failure("overlay.error", ex.Message);
+        }
+    }
+
+    public bool CancelStreamingInkText1Safe(Guid streamingId)
+    {
+        try { return _overlay.CancelStreamingInkText1(streamingId); }
+        catch { return false; }
+    }
+
+    public int CancelAllStreamingInkTextsSafe()
+    {
+        try { return _overlay.CancelAllStreamingInkTexts(); }
+        catch { return 0; }
+    }
 
     public async Task<ToolExecutionResult> ExecuteOverlaySafeAsync(
         WireCommand cmd,

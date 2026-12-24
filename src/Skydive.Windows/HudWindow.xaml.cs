@@ -29,6 +29,9 @@ public partial class HudWindow : Window
     private readonly DesktopAgentHost? _agentHost;
     private GlobalHotKeyManager? _hotKeys;
     private TrayController? _tray;
+    private TranscriptFeedbackWindow? _transcriptFeedbackWindow;
+    private TranscriptHudSnapshot _latestTranscriptFeedback;
+    private bool _isLayoutTransitioning;
     private readonly SkydiveAudioLevelEma _audioEma = new(alpha: 0.25);
     private readonly AudioMeterModel _audioMeter = new();
     private readonly DispatcherTimer _orbFrameTimer;
@@ -108,6 +111,7 @@ public partial class HudWindow : Window
             _agentHost = new DesktopAgentHost(Dispatcher);
             _agentHost.ComposerBoundsProvider = GetPhysicalBounds;
             _agentHost.SnapshotChanged += OnAgentSnapshotChanged;
+            _agentHost.TranscriptFeedbackChanged += feedback => Dispatcher.InvokeAsync(() => ApplyTranscriptFeedback(feedback));
             _agentHost.LiveMessageChanged += message => Dispatcher.InvokeAsync(() => ShowAgentMessage(message, isError: false));
             _agentHost.ErrorMessageChanged += message => Dispatcher.InvokeAsync(() => ShowAgentMessage(message, isError: true));
             _agentHost.AnswerStyleChanged += style => Dispatcher.InvokeAsync(() => ApplyAnswerStyle(style));
@@ -196,6 +200,7 @@ public partial class HudWindow : Window
                 ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, capturable);
             if (_agentHost != null)
                 _agentHost.OverlayCapturable = capturable;
+            _transcriptFeedbackWindow?.ApplyCaptureAffinity(capturable);
             if (_tray != null)
                 _tray.OverlayCapturable = capturable;
         }
@@ -284,6 +289,12 @@ public partial class HudWindow : Window
             return SkydiveHudMode.IdleCapsule;
         }
     }
+    internal TranscriptFeedbackWindow EnsureTranscriptFeedbackWindowForTesting() =>
+        EnsureTranscriptFeedbackWindowOnUi();
+    internal bool IsTranscriptFeedbackVisibleForTesting =>
+        _transcriptFeedbackWindow?.IsVisible ?? false;
+    internal void ApplyTranscriptFeedbackForTesting(TranscriptHudSnapshot snapshot) =>
+        ApplyTranscriptFeedback(snapshot);
     internal void SetEditorForTesting(bool open) => SetEditor(open);
 
     internal void ApplyAudioLevelForTesting(float rms, float peak) => UpdateAudioReactivity(rms, peak);
@@ -492,6 +503,7 @@ public partial class HudWindow : Window
     {
         unchecked { _layoutTransitionGeneration++; }
         ulong generation = _layoutTransitionGeneration;
+        _isLayoutTransitioning = true;
 
         if (IsVisible)
         {
@@ -500,12 +512,65 @@ public partial class HudWindow : Window
             AlignHudAroundAnchor();
         }
 
+        _isLayoutTransitioning = false;
+        SyncTranscriptFeedbackWindow();
+
         _ = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
         {
             if (_layoutTransitionGeneration != generation || !IsVisible)
                 return;
             AlignHudAroundAnchor();
+            SyncTranscriptFeedbackWindow();
         });
+    }
+
+    private TranscriptFeedbackWindow EnsureTranscriptFeedbackWindowOnUi()
+    {
+        if (_transcriptFeedbackWindow is null)
+        {
+            _transcriptFeedbackWindow = new TranscriptFeedbackWindow
+            {
+                Capturable = _agentHost?.OverlayCapturable ?? ScreenCaptureService.DefaultOverlayCapturable
+            };
+        }
+        return _transcriptFeedbackWindow;
+    }
+
+    private void ApplyTranscriptFeedback(TranscriptHudSnapshot snapshot)
+    {
+        _latestTranscriptFeedback = snapshot;
+        if (!_isLayoutTransitioning)
+            SyncTranscriptFeedbackWindow();
+    }
+
+    private void SyncTranscriptFeedbackWindow()
+    {
+        if (_isLayoutTransitioning)
+            return;
+
+        SkydiveHudMode mode = CurrentHudModeForTesting;
+        bool hasErrorCard = Card.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(Reply.Text);
+        if (!TranscriptFeedbackWindow.ShouldShow(IsVisible, mode, _latestTranscriptFeedback, hasErrorCard))
+        {
+            _transcriptFeedbackWindow?.SyncState(
+                IsVisible,
+                mode,
+                _latestTranscriptFeedback,
+                hasErrorCard,
+                new Rect(Left, Top, Math.Max(0, ActualWidth), Math.Max(0, ActualHeight)),
+                SystemParameters.WorkArea);
+            return;
+        }
+
+        double width = ActualWidth > 0 ? ActualWidth : DesiredSize.Width;
+        double height = ActualHeight > 0 ? ActualHeight : DesiredSize.Height;
+        EnsureTranscriptFeedbackWindowOnUi().SyncState(
+            IsVisible,
+            mode,
+            _latestTranscriptFeedback,
+            hasErrorCard,
+            new Rect(Left, Top, Math.Max(0, width), Math.Max(0, height)),
+            SystemParameters.WorkArea);
     }
 
     private void AlignHudAroundAnchor()
@@ -633,6 +698,7 @@ public partial class HudWindow : Window
         DragMove();
         _center = Left + ActualWidth / 2;
         _anchorTop = Top;
+        SyncTranscriptFeedbackWindow();
     }
 
     private async void OrbMouseDown(object sender, MouseButtonEventArgs e)
@@ -651,6 +717,7 @@ public partial class HudWindow : Window
         }
         _center = Left + ActualWidth / 2;
         _anchorTop = Top;
+        SyncTranscriptFeedbackWindow();
         if (!_orbDragged)
             await HandleStopAsync();
     }
@@ -699,6 +766,7 @@ public partial class HudWindow : Window
         Card.Visibility = showCard ? Visibility.Visible : Visibility.Collapsed;
         if (showCard)
             Reply.ScrollToEnd();
+        SyncTranscriptFeedbackWindow();
     }
 
     internal static bool IsAgentErrorMessage(string text)
@@ -914,6 +982,8 @@ public partial class HudWindow : Window
         _orbFrameTimer.Stop();
         Volatile.Write(ref _hwnd, nint.Zero);
         SourceInitialized -= OnHudSourceInitialized;
+        _transcriptFeedbackWindow?.Dispose();
+        _transcriptFeedbackWindow = null;
         _tray?.Dispose();
         _tray = null;
         _hotKeys?.Dispose();

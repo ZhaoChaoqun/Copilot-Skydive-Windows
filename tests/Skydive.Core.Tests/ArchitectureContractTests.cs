@@ -269,6 +269,7 @@ public static class ArchitectureContractTests
             string[] coordinatorFiles =
             [
                 "AgentSession.cs",
+                "AgentSession.Speculative.cs",
                 "SessionCaptureCoordinator.cs",
                 "AdaptiveWaitController.cs",
                 "DesktopOverlayProjector.cs",

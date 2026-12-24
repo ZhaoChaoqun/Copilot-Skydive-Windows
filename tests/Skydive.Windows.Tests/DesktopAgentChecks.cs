@@ -879,15 +879,17 @@ internal static class DesktopAgentChecks
                 "PR40 #34: InkCloseHoverController stops polling timer immediately when no desktop overlays remain (0% idle CPU)");
         }
 
-        // 16b. PR #42 Contract 1: All 3 non-input overlay windows enforce click-through, non-activating Win32 styles & capture affinity
+        // 16b. PR #42 + #50 Contract 1: All 4 non-input overlay windows enforce click-through, non-activating Win32 styles & capture affinity
         using (var contractOverlay = new OverlayPresenter { AnimateStrokes = false, UseLiveWindowLookup = false })
         using (var narration = new NarrationCapsuleWindow())
+        using (var transcriptFeedback = new TranscriptFeedbackWindow())
         {
             var canvasWin = contractOverlay.EnsureCanvasForTesting();
             var cursorWin = contractOverlay.EnsureCursorForTesting();
             nint canvasHwnd = canvasWin.EnsureHandleForTesting();
             nint cursorHwnd = cursorWin.EnsureHandleForTesting();
             nint narrationHwnd = narration.EnsureHandleForTesting();
+            nint feedbackHwnd = transcriptFeedback.EnsureHandleForTesting();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
 
             const int GWL_EXSTYLE = -20;
@@ -900,7 +902,8 @@ internal static class DesktopAgentChecks
             [
                 ("DesktopCanvasWindow", canvasWin, canvasHwnd),
                 ("AgentCursorWindow", cursorWin, cursorHwnd),
-                ("NarrationCapsuleWindow", narration, narrationHwnd)
+                ("NarrationCapsuleWindow", narration, narrationHwnd),
+                ("TranscriptFeedbackWindow", transcriptFeedback, feedbackHwnd)
             ];
 
             foreach (var entry in nonInputWindows)
@@ -1318,6 +1321,127 @@ internal static class DesktopAgentChecks
             hostWave2.ResetConversation();
             Check(hostWave2.CurrentPartialTranscriptBufferForTesting.IsEmpty,
                 "PR51: DesktopAgentHost keeps StreamingPartialTranscriptBuffer clean across ResetConversation");
+        }
+
+        // 19. Wave 3 v1.15 macOS parity (PR #50 live TranscriptFeedbackWindow visibility gating + zero legacy Card leak + streaming ink text1 stash/restore)
+        {
+            var hud50 = new HudWindow();
+            hud50.Show();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            try
+            {
+                var leafModel = new TranscriptHudModel();
+                leafModel.ShowListeningPartial("打开计算器");
+
+                // 19a. Strictly hidden in IdleCapsule and Composing modes!
+                hud50.ApplyTranscriptFeedbackForTesting(leafModel.Snapshot);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                bool hiddenInIdle = hud50.CurrentHudModeForTesting == SkydiveHudMode.IdleCapsule &&
+                                    !hud50.IsTranscriptFeedbackVisibleForTesting &&
+                                    hud50.Card.Visibility == Visibility.Collapsed;
+
+                hud50.SetEditorForTesting(true);
+                hud50.ApplyTranscriptFeedbackForTesting(leafModel.Snapshot);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                bool hiddenInComposing = hud50.CurrentHudModeForTesting == SkydiveHudMode.Composing &&
+                                         !hud50.IsTranscriptFeedbackVisibleForTesting;
+                hud50.SetEditorForTesting(false);
+
+                // 19b. Visible in ListeningOrb & WorkingOrb, positioned cleanly below HudWindow without resizing orb or leaking into legacy Card!
+                hud50.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Listening, "正在聆听…", "", "", 1, 0, [], true, true, true));
+                var orbBoundsBefore = hud50.CurrentHudBoundsForTesting;
+                hud50.ApplyTranscriptFeedbackForTesting(leafModel.Snapshot);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var orbBoundsAfter = hud50.CurrentHudBoundsForTesting;
+                var feedbackWin = hud50.EnsureTranscriptFeedbackWindowForTesting();
+                bool shownInListening = hud50.CurrentHudModeForTesting == SkydiveHudMode.ListeningOrb &&
+                                        hud50.IsTranscriptFeedbackVisibleForTesting &&
+                                        feedbackWin.DisplayedTextForTesting == "打开计算器" &&
+                                        hud50.Card.Visibility == Visibility.Collapsed &&
+                                        string.IsNullOrEmpty(hud50.Reply.Text) &&
+                                        Math.Abs(orbBoundsBefore.Width - orbBoundsAfter.Width) < 0.5 &&
+                                        Math.Abs(orbBoundsBefore.Height - orbBoundsAfter.Height) < 0.5;
+
+                // Transition to WorkingOrb ("转写中…") stays visible and respects OverlayCapturable toggle
+                leafModel.ShowTranscribing(null);
+                hud50.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Thinking, "转写中…", "", "", 1, 0, [], true, true, true));
+                hud50.ApplyTranscriptFeedbackForTesting(leafModel.Snapshot);
+                hud50.ApplyCaptureAffinity(false);
+                bool affinityOff = !feedbackWin.Capturable;
+                hud50.ApplyCaptureAffinity(true);
+                bool affinityOn = feedbackWin.Capturable;
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                bool shownInWorking = hud50.CurrentHudModeForTesting == SkydiveHudMode.WorkingOrb &&
+                                      hud50.IsTranscriptFeedbackVisibleForTesting &&
+                                      feedbackWin.DisplayedTextForTesting == "转写中…";
+
+                // Showing an error Card hides TranscriptFeedbackWindow cleanly
+                hud50.ShowAgentMessage("执行失败：测试错误", isError: true);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                bool hiddenWhenErrorCardShown = hud50.Card.Visibility == Visibility.Visible &&
+                                                !hud50.IsTranscriptFeedbackVisibleForTesting;
+
+                // Returning to IdleCapsule hides TranscriptFeedbackWindow strictly
+                hud50.ShowAgentMessage("", isError: false);
+                hud50.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Idle, "Ready", "", "", 1, 0, [], false, true, true));
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                bool hiddenOnReturnToIdle = !hud50.IsTranscriptFeedbackVisibleForTesting;
+
+                Check(hiddenInIdle && hiddenInComposing && shownInListening && shownInWorking &&
+                      affinityOff && affinityOn && hiddenWhenErrorCardShown && hiddenOnReturnToIdle,
+                    "PR50: TranscriptFeedbackWindow gates strictly to ListeningOrb/WorkingOrb, respects OverlayCapturable, hides on error/Idle/Composing, and never leaks into legacy Card");
+            }
+            finally
+            {
+                hud50.Close();
+            }
+
+            // 19c. Live WPF OverlayPresenter streaming ink text1: start on ':', stash/restore overlapping formal pill on cancel, finalize in place with same ID
+            using var streamOverlay = new OverlayPresenter { AnimateStrokes = false, UseLiveWindowLookup = false };
+            streamOverlay.SetActiveDisplay(101);
+            await streamOverlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink text1 white 18 160,90:Existing Formal"),
+                sampleFrame, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            Guid streamId = Guid.NewGuid();
+            string expectedSyncId = InkTextRecord.FormatSyncId(streamId);
+            bool started = streamOverlay.ProjectStreamingInkText1(
+                streamId,
+                new PartialInkText1Preview("white", 18, 160, 90, ""),
+                sampleFrame);
+            bool updated = streamOverlay.ProjectStreamingInkText1(
+                streamId,
+                new PartialInkText1Preview("white", 18, 160, 90, "Partial"),
+                sampleFrame);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var canvas50 = streamOverlay.CanvasWindowForTesting!;
+            bool displacedFormalDuringStream = canvas50.GetVisibleDesktopInkLabelTexts().SequenceEqual(["Partial"]);
+
+            // Cancel streaming preview -> prior formal label is restored cleanly!
+            bool cancelled = streamOverlay.CancelStreamingInkText1(streamId);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            bool restoredAfterCancel = canvas50.GetVisibleDesktopInkLabelTexts().SequenceEqual(["Existing Formal"]);
+
+            // Stream again & finalize in place -> same canonical ID, zero duplication!
+            Guid streamId2 = Guid.NewGuid();
+            string expectedSyncId2 = InkTextRecord.FormatSyncId(streamId2);
+            streamOverlay.ProjectStreamingInkText1(streamId2, new PartialInkText1Preview("white", 18, 160, 90, "Final "), sampleFrame);
+            var finRes = await streamOverlay.FinalizeStreamingInkText1Async(
+                streamId2,
+                SkydiveWireProtocol.ParseLine("ink text1 white 18 160,90:Final Answer"),
+                sampleFrame,
+                ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var visibleIds = canvas50.GetVisibleLabelIds();
+            bool finalizedSameIdNoDup = finRes.Ok &&
+                                        visibleIds.Count == 1 &&
+                                        visibleIds[0] == expectedSyncId2 &&
+                                        canvas50.GetVisibleDesktopInkLabelTexts().SequenceEqual(["Final Answer"]);
+
+            Check(started && updated && expectedSyncId.StartsWith("ink_text_", StringComparison.Ordinal) &&
+                  displacedFormalDuringStream && cancelled && restoredAfterCancel && finalizedSameIdNoDup,
+                "PR50: Live WPF OverlayPresenter streams ink text1 from ':', stashes/restores overlapping formal pill on cancel, and finalizes in-place with stable ID");
         }
     }
 

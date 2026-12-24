@@ -1,5 +1,26 @@
 namespace Skydive.Core;
 
+public sealed record InkTextRecord(
+    Guid Id,
+    double AnchorX,
+    double AnchorY,
+    string Text,
+    string? Color = null,
+    double? FontSize = null,
+    bool BackgroundEnabled = true,
+    string? BackgroundColor = null,
+    bool ExplicitBackground = false,
+    string? CanvasId = null,
+    bool IsStreaming = false)
+{
+    public string SyncId => FormatSyncId(Id);
+
+    public static string FormatSyncId(Guid id) => $"ink_text_{id.ToString("N")[..8]}";
+
+    public InkBoundsRect EstimatedPictureBounds(double pictureWidth) =>
+        InkTextLayout.EstimatePictureBounds(AnchorX, AnchorY, Text, FontSize, BackgroundEnabled, pictureWidth);
+}
+
 public sealed record InkStrokeRecord(
     string Id,
     InkToolKind Tool,
@@ -86,10 +107,17 @@ public sealed class InkLayerEngine
         public bool BgExplicitlyOff;
         public string? BgColor;
         public List<InkStrokeRecord> Strokes = [];
+        public List<InkTextRecord> Texts = [];
     }
 
     private readonly object _gate = new();
     private readonly Dictionary<nint, DisplayInkState> _statesByDisplay = [];
+    /// <summary>
+    /// Formal committed <c>ink text1</c> entries temporarily displaced by an overlapping in-flight streaming preview
+    /// on the same display, keyed by <c>displayHandle -&gt; streamingPreviewId</c>. Restored cleanly if the preview is
+    /// cancelled, aborted, or fails before finalization; discarded once finalized cleanly (PR #50).
+    /// </summary>
+    private readonly Dictionary<nint, Dictionary<Guid, List<InkTextRecord>>> _stashedTextsByStreamingId = [];
     private nint _activeDisplayHandle;
     private double _pictureWidth;
     private double _pictureHeight;
@@ -134,6 +162,20 @@ public sealed class InkLayerEngine
         get { lock (_gate) return GetStateLocked().Strokes.ToArray(); }
     }
 
+    public IReadOnlyList<InkTextRecord> Texts
+    {
+        get { lock (_gate) return GetStateLocked().Texts.ToArray(); }
+    }
+
+    public IReadOnlyList<InkTextRecord> GetTexts(nint? displayHandle = null)
+    {
+        lock (_gate)
+        {
+            nint key = displayHandle ?? _activeDisplayHandle;
+            return _statesByDisplay.TryGetValue(key, out var st) ? st.Texts.ToArray() : [];
+        }
+    }
+
     public InkSelectionState Selection
     {
         get
@@ -150,14 +192,458 @@ public sealed class InkLayerEngine
     {
         lock (_gate)
         {
-            _statesByDisplay.Remove(displayHandle ?? _activeDisplayHandle);
+            nint key = displayHandle ?? _activeDisplayHandle;
+            _statesByDisplay.Remove(key);
+            _stashedTextsByStreamingId.Remove(key);
         }
     }
 
     public void ResetAll()
     {
         lock (_gate)
+        {
             _statesByDisplay.Clear();
+            _stashedTextsByStreamingId.Clear();
+        }
+    }
+
+    public bool RemoveTextBySyncId(string syncId)
+    {
+        if (string.IsNullOrWhiteSpace(syncId))
+            return false;
+        string normalized = syncId.Trim().ToLowerInvariant();
+        lock (_gate)
+        {
+            bool RemoveFromDisplay(nint displayHandle)
+            {
+                if (!_statesByDisplay.TryGetValue(displayHandle, out var st))
+                    return false;
+                int before = st.Texts.Count;
+                for (int i = st.Texts.Count - 1; i >= 0; i--)
+                {
+                    var entry = st.Texts[i];
+                    if (string.Equals(entry.SyncId, normalized, StringComparison.OrdinalIgnoreCase))
+                    {
+                        st.Texts.RemoveAt(i);
+                        if (_stashedTextsByStreamingId.TryGetValue(displayHandle, out var stashMap))
+                        {
+                            stashMap.Remove(entry.Id);
+                            if (stashMap.Count == 0)
+                                _stashedTextsByStreamingId.Remove(displayHandle);
+                        }
+                    }
+                }
+                return st.Texts.Count != before;
+            }
+
+            if (RemoveFromDisplay(_activeDisplayHandle))
+                return true;
+            foreach (nint display in _statesByDisplay.Keys.ToArray())
+            {
+                if (display != _activeDisplayHandle && RemoveFromDisplay(display))
+                    return true;
+            }
+            return false;
+        }
+    }
+
+    public IReadOnlyList<InkTextRecord> ClearTexts(
+        Func<InkTextRecord, bool>? shouldKeep = null,
+        nint? displayHandle = null,
+        bool allDisplays = false)
+    {
+        lock (_gate)
+        {
+            nint[] targets = allDisplays
+                ? _statesByDisplay.Keys.Union(_stashedTextsByStreamingId.Keys).ToArray()
+                : [displayHandle ?? _activeDisplayHandle];
+
+            var removed = new List<InkTextRecord>();
+            foreach (nint target in targets)
+            {
+                if (_stashedTextsByStreamingId.TryGetValue(target, out var stashMap))
+                {
+                    if (shouldKeep is not null)
+                    {
+                        foreach (Guid streamId in stashMap.Keys.ToArray())
+                        {
+                            var keptStashed = stashMap[streamId].Where(shouldKeep).ToList();
+                            if (keptStashed.Count == 0)
+                                stashMap.Remove(streamId);
+                            else
+                                stashMap[streamId] = keptStashed;
+                        }
+                        if (stashMap.Count == 0)
+                            _stashedTextsByStreamingId.Remove(target);
+                    }
+                    else
+                    {
+                        _stashedTextsByStreamingId.Remove(target);
+                    }
+                }
+
+                if (!_statesByDisplay.TryGetValue(target, out var st) || st.Texts.Count == 0)
+                    continue;
+
+                var kept = new List<InkTextRecord>(st.Texts.Count);
+                foreach (var entry in st.Texts)
+                {
+                    if (shouldKeep is not null && shouldKeep(entry))
+                    {
+                        kept.Add(entry);
+                    }
+                    else
+                    {
+                        removed.Add(entry);
+                        if (_stashedTextsByStreamingId.TryGetValue(target, out var map))
+                        {
+                            map.Remove(entry.Id);
+                            if (map.Count == 0)
+                                _stashedTextsByStreamingId.Remove(target);
+                        }
+                    }
+                }
+                st.Texts = kept;
+            }
+            return removed;
+        }
+    }
+
+    /// <summary>
+    /// Starts or incrementally updates a live-streaming <c>ink text1</c> entry in place while preserving its canonical
+    /// <see cref="Guid"/>. Any overlapping formal committed label on the same display &amp; canvas scope is stashed
+    /// rather than deleted so aborting or failing before finalization restores the prior formal label cleanly (PR #50).
+    /// </summary>
+    public InkTextRecord BeginOrUpdateStreamingText1(
+        Guid id,
+        double x,
+        double y,
+        string text,
+        string? color = null,
+        double? size = null,
+        IReadOnlyList<OverlayRect>? canvasFrames = null,
+        string? explicitCanvasId = null,
+        string? explicitBackground = null)
+    {
+        lock (_gate)
+        {
+            nint display = _activeDisplayHandle;
+            var state = GetStateLocked();
+            var anchor = ValidatePointLocked(x, y);
+            var bg = ResolveText1BackgroundLocked(color, explicitBackground, state);
+            var entry = new InkTextRecord(
+                Id: id,
+                AnchorX: anchor.X,
+                AnchorY: anchor.Y,
+                Text: text ?? string.Empty,
+                Color: color,
+                FontSize: size,
+                BackgroundEnabled: bg.Enabled,
+                BackgroundColor: bg.Color,
+                ExplicitBackground: bg.Explicit,
+                CanvasId: string.IsNullOrWhiteSpace(explicitCanvasId) ? null : explicitCanvasId.Trim(),
+                IsStreaming: true);
+
+            var newBounds = entry.EstimatedPictureBounds(_pictureWidth);
+            int newCanvasIndex = FindCanvasIndex(canvasFrames, anchor.X, anchor.Y);
+            if (!_stashedTextsByStreamingId.TryGetValue(display, out var displayStash))
+                displayStash = null;
+            List<InkTextRecord>? stashed = displayStash is not null && displayStash.TryGetValue(id, out var existingStash)
+                ? existingStash
+                : null;
+
+            for (int i = state.Texts.Count - 1; i >= 0; i--)
+            {
+                var existing = state.Texts[i];
+                if (existing.Id == id)
+                    continue;
+                if (!SameCanvasScope(existing, entry, canvasFrames, newCanvasIndex))
+                    continue;
+                if (!existing.EstimatedPictureBounds(_pictureWidth).Intersects(newBounds))
+                    continue;
+
+                if (!existing.IsStreaming)
+                {
+                    stashed ??= [];
+                    if (!stashed.Any(s => s.Id == existing.Id))
+                        stashed.Add(existing);
+                }
+                state.Texts.RemoveAt(i);
+            }
+
+            if (stashed is { Count: > 0 })
+            {
+                if (displayStash is null)
+                {
+                    displayStash = [];
+                    _stashedTextsByStreamingId[display] = displayStash;
+                }
+                displayStash[id] = stashed;
+            }
+
+            int idx = state.Texts.FindIndex(t => t.Id == id);
+            if (idx >= 0)
+                state.Texts[idx] = entry;
+            else
+                state.Texts.Add(entry);
+
+            return entry;
+        }
+    }
+
+    /// <summary>
+    /// Finalizes a previously started streaming <c>ink text1</c> entry in place on newline/completion without
+    /// duplicating its overlay identity. If finalization throws (e.g. empty text or out-of-bounds), the streaming
+    /// preview is removed and all stashed overlapping formal labels are restored (PR #50).
+    /// </summary>
+    public InkTextRecord FinalizeStreamingText1(
+        Guid id,
+        double x,
+        double y,
+        string text,
+        string? color = null,
+        double? size = null,
+        IReadOnlyList<OverlayRect>? canvasFrames = null,
+        string? explicitCanvasId = null,
+        string? explicitBackground = null)
+    {
+        lock (_gate)
+        {
+            nint display = _activeDisplayHandle;
+            var state = GetStateLocked();
+            try
+            {
+                var committed = CommitFormalText1Locked(
+                    existingId: id,
+                    x: x,
+                    y: y,
+                    text: text,
+                    color: color,
+                    size: size,
+                    canvasFrames: canvasFrames,
+                    explicitCanvasId: explicitCanvasId,
+                    explicitBackground: explicitBackground,
+                    state: state);
+                if (_stashedTextsByStreamingId.TryGetValue(display, out var stashMap))
+                {
+                    stashMap.Remove(id);
+                    if (stashMap.Count == 0)
+                        _stashedTextsByStreamingId.Remove(display);
+                }
+                return committed;
+            }
+            catch
+            {
+                state.Texts.RemoveAll(t => t.Id == id && t.IsStreaming);
+                RestoreStashedFormalTextsLocked(id, display, state);
+                throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Commits a formal (non-streaming) <c>ink text1</c> entry onto the active display, displacing overlapping
+    /// entries in the same display &amp; canvas scope.
+    /// </summary>
+    public InkTextRecord CommitFormalText1(
+        double x,
+        double y,
+        string text,
+        string? color = null,
+        double? size = null,
+        Guid? existingId = null,
+        IReadOnlyList<OverlayRect>? canvasFrames = null,
+        string? explicitCanvasId = null,
+        string? explicitBackground = null)
+    {
+        lock (_gate)
+        {
+            var state = GetStateLocked();
+            return CommitFormalText1Locked(
+                existingId: existingId,
+                x: x,
+                y: y,
+                text: text,
+                color: color,
+                size: size,
+                canvasFrames: canvasFrames,
+                explicitCanvasId: explicitCanvasId,
+                explicitBackground: explicitBackground,
+                state: state);
+        }
+    }
+
+    /// <summary>
+    /// Removes a specific unfinalized streaming <c>ink text1</c> preview (<c>IsStreaming == true</c>) and
+    /// restores any overlapping formal labels stashed when that preview began (PR #50).
+    /// </summary>
+    public bool CancelStreamingText1(Guid id)
+    {
+        lock (_gate)
+        {
+            bool RemoveFromDisplay(nint display)
+            {
+                if (!_statesByDisplay.TryGetValue(display, out var st))
+                    return false;
+                int before = st.Texts.Count;
+                st.Texts.RemoveAll(t => t.Id == id && t.IsStreaming);
+                bool hadStash = _stashedTextsByStreamingId.TryGetValue(display, out var stashMap) && stashMap.ContainsKey(id);
+                if (st.Texts.Count == before && !hadStash)
+                    return false;
+                RestoreStashedFormalTextsLocked(id, display, st);
+                return true;
+            }
+
+            if (RemoveFromDisplay(_activeDisplayHandle))
+                return true;
+            bool removedAny = false;
+            foreach (nint display in _statesByDisplay.Keys.ToArray())
+            {
+                if (display != _activeDisplayHandle && RemoveFromDisplay(display))
+                    removedAny = true;
+            }
+            return removedAny;
+        }
+    }
+
+    /// <summary>
+    /// Removes all unfinalized streaming <c>ink text1</c> previews across all displays, restoring any stashed
+    /// formal labels displaced by those previews, and returns the removed streaming entries (PR #50).
+    /// </summary>
+    public IReadOnlyList<InkTextRecord> CancelAllStreamingTexts()
+    {
+        lock (_gate)
+        {
+            var removed = new List<InkTextRecord>();
+            foreach (nint display in _statesByDisplay.Keys.ToArray())
+            {
+                var st = _statesByDisplay[display];
+                if (st.Texts.Count == 0)
+                    continue;
+                var streaming = st.Texts.Where(static t => t.IsStreaming).ToList();
+                if (streaming.Count == 0)
+                    continue;
+                removed.AddRange(streaming);
+                st.Texts.RemoveAll(static t => t.IsStreaming);
+                foreach (var entry in streaming)
+                    RestoreStashedFormalTextsLocked(entry.Id, display, st);
+            }
+            return removed;
+        }
+    }
+
+    private InkTextRecord CommitFormalText1Locked(
+        Guid? existingId,
+        double x,
+        double y,
+        string text,
+        string? color,
+        double? size,
+        IReadOnlyList<OverlayRect>? canvasFrames,
+        string? explicitCanvasId,
+        string? explicitBackground,
+        DisplayInkState state)
+    {
+        string trimmed = (text ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+            throw new AssistantException("ink text1 text cannot be empty.");
+
+        var anchor = ValidatePointLocked(x, y);
+        var bg = ResolveText1BackgroundLocked(color, explicitBackground, state);
+        Guid resolvedId = existingId ?? Guid.NewGuid();
+        var entry = new InkTextRecord(
+            Id: resolvedId,
+            AnchorX: anchor.X,
+            AnchorY: anchor.Y,
+            Text: trimmed,
+            Color: color,
+            FontSize: size,
+            BackgroundEnabled: bg.Enabled,
+            BackgroundColor: bg.Color,
+            ExplicitBackground: bg.Explicit,
+            CanvasId: string.IsNullOrWhiteSpace(explicitCanvasId) ? null : explicitCanvasId.Trim(),
+            IsStreaming: false);
+
+        var newBounds = entry.EstimatedPictureBounds(_pictureWidth);
+        int newCanvasIndex = FindCanvasIndex(canvasFrames, anchor.X, anchor.Y);
+        state.Texts.RemoveAll(existing =>
+            existing.Id != resolvedId &&
+            SameCanvasScope(existing, entry, canvasFrames, newCanvasIndex) &&
+            existing.EstimatedPictureBounds(_pictureWidth).Intersects(newBounds));
+
+        int idx = state.Texts.FindIndex(t => t.Id == resolvedId);
+        if (idx >= 0)
+            state.Texts[idx] = entry;
+        else
+            state.Texts.Add(entry);
+        return entry;
+    }
+
+    private void RestoreStashedFormalTextsLocked(Guid streamingId, nint display, DisplayInkState state)
+    {
+        if (!_stashedTextsByStreamingId.TryGetValue(display, out var stashMap) ||
+            !stashMap.Remove(streamingId, out var stashed) ||
+            stashed.Count == 0)
+        {
+            return;
+        }
+        if (stashMap.Count == 0)
+            _stashedTextsByStreamingId.Remove(display);
+
+        foreach (var prior in stashed)
+        {
+            if (!state.Texts.Any(t => t.Id == prior.Id))
+                state.Texts.Add(prior);
+        }
+    }
+
+    private static (bool Enabled, string? Color, bool Explicit) ResolveText1BackgroundLocked(
+        string? textColor,
+        string? explicitBackground,
+        DisplayInkState state)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitBackground))
+        {
+            string trimmedBg = explicitBackground.Trim();
+            if (trimmedBg.Equals("off", StringComparison.OrdinalIgnoreCase))
+                return (false, null, false);
+            return (true, trimmedBg, true);
+        }
+
+        string defaultPillColor = string.Equals(textColor?.Trim(), "black", StringComparison.OrdinalIgnoreCase)
+            ? "white"
+            : "black";
+        if (state.BgOn)
+            return (true, state.BgColor ?? defaultPillColor, state.BgColor is not null);
+        if (state.BgExplicitlyOff)
+            return (false, null, false);
+        return (true, defaultPillColor, false);
+    }
+
+    private static int FindCanvasIndex(IReadOnlyList<OverlayRect>? canvasFrames, double x, double y)
+    {
+        if (canvasFrames is null || canvasFrames.Count == 0)
+            return -1;
+        var pt = new OverlayPoint(x, y);
+        for (int i = canvasFrames.Count - 1; i >= 0; i--)
+        {
+            if (canvasFrames[i].Contains(pt))
+                return i;
+        }
+        return -1;
+    }
+
+    private static bool SameCanvasScope(
+        InkTextRecord existing,
+        InkTextRecord incoming,
+        IReadOnlyList<OverlayRect>? canvasFrames,
+        int incomingCanvasIndex)
+    {
+        if (!string.Equals(existing.CanvasId, incoming.CanvasId, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (canvasFrames is { Count: > 0 })
+            return FindCanvasIndex(canvasFrames, existing.AnchorX, existing.AnchorY) == incomingCanvasIndex;
+        return true;
     }
 
     public bool RemoveStrokesById(IReadOnlySet<string> ids)

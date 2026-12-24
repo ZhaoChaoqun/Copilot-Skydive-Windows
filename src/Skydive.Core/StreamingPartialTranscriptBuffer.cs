@@ -238,6 +238,40 @@ public static class PartialASRShadowEvaluator
     /// </summary>
     public const double PrefixMatchMinRatio = 0.80;
 
+    private static bool IsTrailingSentencePunctuation(char ch) =>
+        ch is '。' or '.' or ',' or '，' or '!' or '！' or '?' or '？';
+
+    /// <summary>
+    /// Strict text canonicalizer for TTFT-4 speculative promotion gating (PR #53).
+    /// ONLY trims leading/trailing whitespace and trailing sentence-end punctuation
+    /// (<c>。</c>, <c>.</c>, <c>,</c>, <c>，</c>, <c>!</c>, <c>！</c>, <c>?</c>, <c>？</c>), preserving all
+    /// internal punctuation, symbols, and letter case verbatim (so <c>"输入 A/B"</c> != <c>"输入 A.B"</c>,
+    /// <c>"输入 1.5"</c> != <c>"输入 1/5"</c>, and <c>"type Hello"</c> != <c>"type HELLO!"</c>).
+    /// </summary>
+    public static string StrictPromotionKey(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return string.Empty;
+
+        string s = text.Trim();
+        int end = s.Length;
+        while (end > 0 && (IsTrailingSentencePunctuation(s[end - 1]) || char.IsWhiteSpace(s[end - 1])))
+            end--;
+        return end == s.Length ? s : s[..end];
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> iff <paramref name="partial"/> and <paramref name="final"/> are strictly equivalent
+    /// for speculative promotion (non-empty and identical after trimming surrounding whitespace and trailing
+    /// sentence-end punctuation only).
+    /// </summary>
+    public static bool MatchesForSpeculativePromotion(string? partial, string? final)
+    {
+        string lhs = StrictPromotionKey(partial);
+        string rhs = StrictPromotionKey(final);
+        return lhs.Length > 0 && string.Equals(lhs, rhs, StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// Normalizes transcripts for bilingual (EN/ZH) partial-vs-final matching:
     /// lowercases, strips apostrophes and punctuation (while preserving math/code symbols <c>+</c>, <c>-</c>, <c>$</c>, <c>%</c>, <c>#</c>),

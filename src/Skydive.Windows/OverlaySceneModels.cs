@@ -156,7 +156,8 @@ internal sealed record LabelSceneItem(
     double DesktopTop = 0,
     double DesktopWidth = 1280,
     double DesktopHeight = 720,
-    nint? DisplayHandle = null)
+    nint? DisplayHandle = null,
+    bool IsStreaming = false)
 {
     public InkCloseLabelDescriptor ToCloseDescriptor()
     {

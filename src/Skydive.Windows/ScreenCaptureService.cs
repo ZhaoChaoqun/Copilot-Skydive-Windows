@@ -214,6 +214,29 @@ public sealed class ScreenCaptureService : IDisposable
     }
 
     /// <summary>
+    /// Resolves the live active HMONITOR handle (preferring explicit pinned monitor, then live foreground
+    /// external window monitor, then cursor monitor, then primary monitor) for TTFT-4 display-switch verification (PR #53).
+    /// </summary>
+    public static nint GetActiveMonitorHandle(nint? targetMonitorHandle = null, nint foregroundHwnd = 0)
+    {
+        if (targetMonitorHandle is { } pinned && pinned != 0 && GetMonitorBounds(pinned).IsValid)
+            return pinned;
+        if (foregroundHwnd != 0)
+        {
+            nint winMon = MonitorFromWindow(foregroundHwnd, MONITOR_DEFAULTTONEAREST);
+            if (winMon != 0)
+                return winMon;
+        }
+        if (GetCursorPos(out var cursorPt))
+        {
+            nint cursorMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
+            if (cursorMon != 0)
+                return cursorMon;
+        }
+        return MonitorFromPoint(new NativePoint(0, 0), MONITOR_DEFAULTTOPRIMARY);
+    }
+
+    /// <summary>
     /// Resolves the physical center pixel of the active display (preferring cursor/active display over pinned/primary,
     /// aligned with macOS PR #43 review fix `MenuBarController.activeDisplayCenterCG()`).
     /// </summary>
