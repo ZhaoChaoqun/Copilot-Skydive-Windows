@@ -20,8 +20,7 @@ internal static class AzureCliSignIn
 
     public static AzureConnection Connect()
     {
-        EnsureCli();
-        var credential = new AzureCliCredential(new AzureCliCredentialOptions { ProcessTimeout = TimeSpan.FromSeconds(30) });
+        AzureCliCredential? credential = null;
         return new AzureConnection(async cancellation =>
         {
             if (_cachedToken is { } fast && fast.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
@@ -33,6 +32,8 @@ internal static class AzureCliSignIn
                 if (_cachedToken is { } hit && hit.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
                     return hit.Token;
 
+                EnsureCli();
+                credential ??= new AzureCliCredential(new AzureCliCredentialOptions { ProcessTimeout = TimeSpan.FromSeconds(30) });
                 var access = await credential.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
                 _cachedToken = access;
                 return access.Token;

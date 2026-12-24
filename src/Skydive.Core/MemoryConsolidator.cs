@@ -399,7 +399,7 @@ public sealed class MemoryConsolidator : IDisposable
 
     public static bool ResolveEnabledFromEnvironment(Func<string, string?>? envReader = null)
     {
-        envReader ??= Environment.GetEnvironmentVariable;
+        envReader ??= SkydiveEnvConfig.GetValue;
         string? raw = envReader(MemoryConsolidationEnvVar);
         if (string.IsNullOrWhiteSpace(raw))
             return true;
@@ -462,11 +462,13 @@ public sealed class MemoryConsolidator : IDisposable
             }
 
             MemoryConsolidationPatch patch = ParsePatchFromResponseJson(responseBody);
-            lock (_stateGate)
-                _lastConsolidationAt = _nowSeconds();
 
             if (patch.IsEmpty)
+            {
+                lock (_stateGate)
+                    _lastConsolidationAt = _nowSeconds();
                 return LogAndReturn(new MemoryConsolidationResult(reason, Skipped: true, SkipReason: "empty_patch"));
+            }
 
             var sanitizedMemoryAdd = patch.EffectiveMemoryAdd
                 .Select(SanitizeCandidate)
@@ -479,6 +481,7 @@ public sealed class MemoryConsolidator : IDisposable
                 .Select(static s => s!)
                 .ToList();
 
+            ct.ThrowIfCancellationRequested();
             var applied = _store.ApplyConsolidationIfGenerationMatches(
                 expectedGeneration: snapshot.Generation,
                 memoryRemove: patch.EffectiveMemoryRemove,
@@ -489,6 +492,9 @@ public sealed class MemoryConsolidator : IDisposable
 
             if (!applied.Applied)
                 return LogAndReturn(new MemoryConsolidationResult(reason, Skipped: true, SkipReason: "stale_generation"));
+
+            lock (_stateGate)
+                _lastConsolidationAt = _nowSeconds();
 
             bool mutated = applied.AddedMemory.Count > 0 ||
                            applied.RemovedMemory.Count > 0 ||
@@ -756,8 +762,9 @@ public sealed class MemoryConsolidator : IDisposable
         new(@"\b(password|passwd|pwd|passcode|pin\s*code|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|otp|verification\s*code)\b\s*(?:[:=]|is\b|are\b)\s*\S+", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
         new(@"(密码|验证码|口令|密钥)\s*(?:[:：=]|是|为|是：|为：)?\s*[A-Za-z0-9_\-!@#$%^&*]{4,}", RegexOptions.Compiled | RegexOptions.CultureInvariant),
         new(@"\b(otp|verification\s*code|passcode)\b.*\b\d{4,8}\b", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
-        // Temporary screen pixel coordinates & geometry
+        // Temporary screen pixel coordinates & geometry (both comma and space separated)
         new(@"\b(move|click|drag|scroll)\s+(?:to\s+|at\s+)?\d{1,4}\s*,\s*\d{1,4}\b", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
+        new(@"\b(move|click|drag|scroll)\s+(?:to\s+|at\s+)?\d{1,4}\s+\d{1,4}\b", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
         new(@"\bat\s+\d{2,4}\s*,\s*\d{2,4}\b", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
         new(@"\b[xy]\s*[:=]\s*\d{1,4}\b.*\b[xy]\s*[:=]\s*\d{1,4}\b", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
         new(@"\(\s*\d{2,4}\s*,\s*\d{2,4}\s*\)", RegexOptions.Compiled | RegexOptions.CultureInvariant),
@@ -774,7 +781,7 @@ public sealed class MemoryConsolidator : IDisposable
     /// </summary>
     public static string? SanitizeCandidate(string? raw)
     {
-        string cleaned = VFSMemoryStore.NormalizeBulletEntry(raw);
+        string cleaned = VFSMemoryStore.NormalizeBulletEntry(VFSMemoryStore.SanitizePromptFence(raw));
         if (cleaned.Length < 3 || cleaned.Length > 240)
             return null;
 
@@ -820,6 +827,8 @@ public sealed class MemoryConsolidator : IDisposable
             {
                 if (Uri.TryCreate(token, UriKind.Absolute, out var uri))
                 {
+                    if (!string.IsNullOrEmpty(uri.UserInfo))
+                        return true;
                     if (!string.IsNullOrEmpty(uri.Query))
                     {
                         string query = uri.Query.TrimStart('?');
@@ -841,8 +850,18 @@ public sealed class MemoryConsolidator : IDisposable
                 continue;
             }
 
+            int firstEq = token.IndexOf('=');
+            if (firstEq > 0 && firstEq + 1 < token.Length)
+            {
+                string rhs = token[(firstEq + 1)..].Trim(TokenTrimChars);
+                if (IsBase64SecretBlob(rhs) || IsHighEntropyTokenBlob(rhs))
+                    return true;
+            }
+
             if (token.Contains('/'))
             {
+                if (IsBase64SecretBlob(token))
+                    return true;
                 foreach (string seg in token.Split('/', StringSplitOptions.RemoveEmptyEntries))
                 {
                     if (IsHighEntropyTokenBlob(seg.Trim(TokenTrimChars)))
@@ -850,6 +869,9 @@ public sealed class MemoryConsolidator : IDisposable
                 }
                 continue;
             }
+
+            if (IsBase64SecretBlob(token))
+                return true;
 
             foreach (string piece in token.Split('=', StringSplitOptions.RemoveEmptyEntries))
             {
@@ -889,13 +911,20 @@ public sealed class MemoryConsolidator : IDisposable
 
         bool hasLetter = false;
         bool hasDigit = false;
-        foreach (char c in value)
+        for (int i = 0; i < value.Length; i++)
         {
+            char c = value[i];
             if (char.IsAsciiLetter(c))
                 hasLetter = true;
             else if (char.IsAsciiDigit(c))
                 hasDigit = true;
-            else if (c is not ('_' or '-'))
+            else if (c == '=')
+            {
+                // Allow Base64 padding '=' only at the tail (last 1-2 chars).
+                if (i < value.Length - 2)
+                    return false;
+            }
+            else if (c is not ('_' or '-' or '+' or '/'))
                 return false;
         }
         if (!hasLetter || !hasDigit)
@@ -913,6 +942,36 @@ public sealed class MemoryConsolidator : IDisposable
         }
 
         return true;
+    }
+
+    private static bool IsBase64SecretBlob(string value)
+    {
+        if (value.Length < 40 || value.StartsWith('/') || value.Contains("://", StringComparison.Ordinal))
+            return false;
+
+        bool hasUpper = false;
+        bool hasLower = false;
+        bool hasDigit = false;
+        bool hasBase64Char = false;
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (c is >= 'A' and <= 'Z') hasUpper = true;
+            else if (c is >= 'a' and <= 'z') hasLower = true;
+            else if (c is >= '0' and <= '9') hasDigit = true;
+            else if (c is '+' or '/') hasBase64Char = true;
+            else if (c == '=')
+            {
+                if (i < value.Length - 2) return false;
+                hasBase64Char = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return hasUpper && hasLower && hasDigit && hasBase64Char;
     }
 
     private MemoryConsolidationResult LogAndReturn(MemoryConsolidationResult result)

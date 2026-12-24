@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Skydive.Core;
 
@@ -129,6 +130,24 @@ public sealed class VFSMemoryStore : IMemoryStore
     private readonly string _rootPrefix;
     private readonly string? _legacyFallbackDirectory;
     private ulong _mutationGeneration;
+    private ulong _longTermGeneration;
+    private readonly Dictionary<VfsVirtualFile, ulong> _fileGenerations = new()
+    {
+        [VfsVirtualFile.Memory] = 0,
+        [VfsVirtualFile.Preferences] = 0,
+        [VfsVirtualFile.Notes] = 0
+    };
+
+    private static readonly Regex UserMemoryTagRegex = new(
+        @"</?\s*user_memory\b[^>]*>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    public static string SanitizePromptFence(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
+        return UserMemoryTagRegex.Replace(text, string.Empty);
+    }
 
     public VFSMemoryStore(
         string? rootDirectory = null,
@@ -165,11 +184,32 @@ public sealed class VFSMemoryStore : IMemoryStore
             return _mutationGeneration;
     }
 
+    public ulong CurrentLongTermGeneration()
+    {
+        lock (_gate)
+            return _longTermGeneration;
+    }
+
+    public ulong CurrentFileGeneration(VfsVirtualFile file)
+    {
+        lock (_gate)
+            return _fileGenerations.TryGetValue(file, out ulong g) ? g : _mutationGeneration;
+    }
+
+    public (string Content, ulong FileGeneration) ReadWithFileGeneration(VfsVirtualFile file)
+    {
+        lock (_gate)
+        {
+            ulong g = _fileGenerations.TryGetValue(file, out ulong fg) ? fg : _mutationGeneration;
+            return (ReadLocked(file), g);
+        }
+    }
+
     public (string Memory, string Preferences, ulong Generation) SnapshotForConsolidation()
     {
         lock (_gate)
         {
-            return (ReadLocked(VfsVirtualFile.Memory), ReadLocked(VfsVirtualFile.Preferences), _mutationGeneration);
+            return (ReadLocked(VfsVirtualFile.Memory), ReadLocked(VfsVirtualFile.Preferences), _longTermGeneration);
         }
     }
 
@@ -193,6 +233,73 @@ public sealed class VFSMemoryStore : IMemoryStore
         }
     }
 
+    public VfsTransformResult TransformFileIfGenerationMatches(
+        VfsVirtualFile file,
+        ulong expectedFileGeneration,
+        Func<string, string> body)
+    {
+        ArgumentNullException.ThrowIfNull(body);
+        lock (_gate)
+        {
+            string before = ReadLocked(file);
+            ulong currentFileGen = _fileGenerations.TryGetValue(file, out ulong fg) ? fg : _mutationGeneration;
+            if (currentFileGen != expectedFileGeneration)
+                return new VfsTransformResult(false, before, before, currentFileGen);
+
+            string after = body(before);
+            if (!string.Equals(after, before, StringComparison.Ordinal))
+                WriteLocked(file, after);
+
+            ulong updatedGen = _fileGenerations.TryGetValue(file, out ulong fg2) ? fg2 : _mutationGeneration;
+            return new VfsTransformResult(true, before, after, updatedGen);
+        }
+    }
+
+    public bool TryCommitAtomicVfsBatch(
+        IReadOnlyList<(VfsVirtualFile File, string Content)> writes,
+        ulong? expectedLongTermGeneration = null)
+    {
+        ArgumentNullException.ThrowIfNull(writes);
+        lock (_gate)
+        {
+            if (expectedLongTermGeneration.HasValue && _longTermGeneration != expectedLongTermGeneration.Value)
+                return false;
+
+            // Validate ALL byte limits before writing any file to disk so no partial commit occurs.
+            foreach (var (file, content) in writes)
+            {
+                int byteCount = Utf8NoBom.GetByteCount(content ?? string.Empty);
+                if (byteCount > MaxFileBytes)
+                {
+                    throw new InvalidOperationException(
+                        $"Memory file '{file.ToFileName()}' would be {byteCount} bytes, exceeding the {MaxFileBytes}-byte limit.");
+                }
+            }
+
+            foreach (var (file, content) in writes)
+                WriteLocked(file, content ?? string.Empty);
+
+            return true;
+        }
+    }
+
+    public (bool HadMemory, bool HadPreferences) ClearLongTermMemory()
+    {
+        lock (_gate)
+        {
+            bool hadMemory = ParseEntries(ReadLocked(VfsVirtualFile.Memory)).Count > 0 ||
+                             !string.IsNullOrWhiteSpace(ReadLocked(VfsVirtualFile.Memory));
+            bool hadPrefs = ParseEntries(ReadLocked(VfsVirtualFile.Preferences)).Count > 0 ||
+                            !string.IsNullOrWhiteSpace(ReadLocked(VfsVirtualFile.Preferences));
+            WriteLocked(VfsVirtualFile.Memory, string.Empty);
+            WriteLocked(VfsVirtualFile.Preferences, string.Empty);
+            // Always advance _longTermGeneration on explicit Clear-All even if files were already empty
+            // so any racing background consolidator queued before Clear-All is deterministically rejected.
+            unchecked { _longTermGeneration++; }
+            return (hadMemory, hadPrefs);
+        }
+    }
+
     public VfsConsolidationApplyResult ApplyConsolidationIfGenerationMatches(
         ulong expectedGeneration,
         IReadOnlyList<string> memoryRemove,
@@ -203,7 +310,7 @@ public sealed class VFSMemoryStore : IMemoryStore
     {
         lock (_gate)
         {
-            if (_mutationGeneration != expectedGeneration)
+            if (_longTermGeneration != expectedGeneration)
             {
                 return new VfsConsolidationApplyResult(
                     Applied: false,
@@ -211,7 +318,7 @@ public sealed class VFSMemoryStore : IMemoryStore
                     RemovedMemory: [],
                     AddedPreferences: [],
                     RemovedPreferences: [],
-                    Generation: _mutationGeneration);
+                    Generation: _longTermGeneration);
             }
 
             var removedMemory = RemoveEntriesLocked(memoryRemove, VfsVirtualFile.Memory);
@@ -224,7 +331,7 @@ public sealed class VFSMemoryStore : IMemoryStore
                 RemovedMemory: removedMemory,
                 AddedPreferences: addedPrefs,
                 RemovedPreferences: removedPrefs,
-                Generation: _mutationGeneration);
+                Generation: _longTermGeneration);
         }
     }
 
@@ -575,8 +682,8 @@ public sealed class VFSMemoryStore : IMemoryStore
         int maxTotalChars = DefaultMaxLongTermSnapshotChars)
     {
         int limit = Math.Max(64, maxTotalChars);
-        string memoryTrimmed = (memoryContent ?? string.Empty).Trim();
-        string prefsTrimmed = (preferencesContent ?? string.Empty).Trim();
+        string memoryTrimmed = SanitizePromptFence(memoryContent).Trim();
+        string prefsTrimmed = SanitizePromptFence(preferencesContent).Trim();
         if (memoryTrimmed.Length == 0 && prefsTrimmed.Length == 0)
             return string.Empty;
 
@@ -786,6 +893,15 @@ public sealed class VFSMemoryStore : IMemoryStore
             File.WriteAllText(tempPath, content, Utf8NoBom);
             File.Move(tempPath, fullPath, overwrite: true);
             unchecked { _mutationGeneration++; }
+            if (VfsVirtualFileExtensions.TryParse(safeName, out var vfsFile))
+            {
+                unchecked
+                {
+                    _fileGenerations[vfsFile] = (_fileGenerations.TryGetValue(vfsFile, out ulong fg) ? fg : 0) + 1;
+                    if (vfsFile is VfsVirtualFile.Memory or VfsVirtualFile.Preferences)
+                        _longTermGeneration++;
+                }
+            }
             return byteCount;
         }
         catch

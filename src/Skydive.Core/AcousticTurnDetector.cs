@@ -321,11 +321,19 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
                 TrailingSilenceMs: trailingSilenceMs);
         }
 
+        int activeFrameMs = Math.Max(1, _options.FrameMs);
+        var runningMetrics = new SpeechUtteranceMetrics(
+            PeakRms: _utterancePeakNormRms,
+            MeanRms: _utteranceVoicedMetricCount > 0 ? _utteranceNormRmsSum / _utteranceVoicedMetricCount : 0.0,
+            SpeechDurationMs: _voicedFramesInUtterance * activeFrameMs,
+            FrameCount: _utteranceVoicedMetricCount);
+
         return new AcousticFrameDecision(
             AcousticState.Speaking,
             rms,
             isVoiced,
-            TrailingSilenceMs: _trailingSilenceFrames * Math.Max(1, _options.FrameMs));
+            UtteranceMetrics: runningMetrics,
+            TrailingSilenceMs: _trailingSilenceFrames * activeFrameMs);
     }
 
     private void AnalyzeFrameAndClassify(ReadOnlySpan<byte> pcm16Frame, int sampleCount, out double rms, out bool isVoiced)

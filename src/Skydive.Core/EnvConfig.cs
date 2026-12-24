@@ -95,8 +95,12 @@ public static class SkydiveEnvConfig
         try
         {
             string full = Path.GetFullPath(candidate);
-            if (!list.Any(existing => string.Equals(existing, full, StringComparison.OrdinalIgnoreCase)))
-                list.Add(full);
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(list[i], full, StringComparison.OrdinalIgnoreCase))
+                    list.RemoveAt(i);
+            }
+            list.Add(full);
         }
         catch
         {
@@ -115,6 +119,9 @@ public static class SkydiveEnvConfig
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         if (string.IsNullOrEmpty(content))
             return result;
+
+        // Strip leading UTF-8 BOM(s) so the first key never becomes "\uFEFFKEY".
+        content = content.TrimStart('\uFEFF');
 
         using var reader = new StringReader(content);
         string? rawLine;
@@ -240,8 +247,8 @@ public static class SkydiveEnvConfig
             if (processEnvReader is not null)
             {
                 string? procVal = processEnvReader(key);
-                if (!string.IsNullOrEmpty(procVal))
-                    return procVal;
+                if (procVal is not null)
+                    return procVal.Length == 0 ? null : procVal;
             }
             return dotEnv.TryGetValue(key, out string? fileVal) && !string.IsNullOrEmpty(fileVal)
                 ? fileVal
@@ -276,8 +283,8 @@ public static class SkydiveEnvConfig
             return null;
 
         string? procVal = Environment.GetEnvironmentVariable(key);
-        if (!string.IsNullOrEmpty(procVal))
-            return procVal;
+        if (procVal is not null)
+            return procVal.Length == 0 ? null : procVal;
 
         IReadOnlyDictionary<string, string> dotEnv;
         lock (DotEnvGate)

@@ -169,6 +169,7 @@ public sealed class PersistentVoiceClient : IDisposable
     private readonly Func<CancellationToken, ValueTask<IReadOnlyDictionary<string, string>?>>? _headerProvider;
     private readonly Uri _endpoint;
     private readonly IAcousticTurnDetector _turnDetector;
+    private readonly AcousticTurnOptions _turnOptions;
     private readonly HybridVoiceActivityDetector? _hybridVad;
     private readonly AzureTurnDetectionMode _turnDetectionMode;
     private readonly ITelemetrySink _telemetry;
@@ -255,7 +256,8 @@ public sealed class PersistentVoiceClient : IDisposable
         _socketFactory = socketFactory ?? throw new ArgumentNullException(nameof(socketFactory));
         _headerProvider = headerProvider;
         _endpoint = endpoint ?? AzureConnection.VoiceLive;
-        _turnDetector = turnDetector ?? new AcousticTurnDetector(turnOptions);
+        _turnOptions = turnOptions ?? new AcousticTurnOptions();
+        _turnDetector = turnDetector ?? new AcousticTurnDetector(_turnOptions);
         _turnDetectionMode = AzureTurnDetectionMode.ClientEnergyVad;
         _telemetry = telemetry ?? NullTelemetrySink.Instance;
         _nowProvider = nowProvider ?? DefaultMonotonicSeconds;
@@ -297,7 +299,12 @@ public sealed class PersistentVoiceClient : IDisposable
             resolvedVad,
             predictor: turnDetectionMode == AzureTurnDetectionMode.ClientEnergyVad ? turnPredictor : null,
             speechDetector: speechDetector);
-        _turnDetector = new AcousticTurnDetector();
+        _turnOptions = new AcousticTurnOptions
+        {
+            MinSpeechMs = resolvedVad.MinSpeechMs,
+            MinUtterancePeakRms = resolvedVad.MinUtterancePeakRms
+        };
+        _turnDetector = new AcousticTurnDetector(_turnOptions);
     }
 
     private static double DefaultMonotonicSeconds() =>
@@ -815,13 +822,28 @@ public sealed class PersistentVoiceClient : IDisposable
         Task dormancyTask = IdleDormancyMonitorAsync(runToken);
         try
         {
-            await AudioLoopAsync(audioStream, outbound.Writer, runToken).ConfigureAwait(false);
-            outbound.Writer.TryComplete();
+            Task audioTask = AudioLoopAsync(audioStream, outbound.Writer, runToken);
+            Task finished = await Task.WhenAny(audioTask, outboundTask).ConfigureAwait(false);
+            if (ReferenceEquals(finished, outboundTask))
+            {
+                // OutboundLoopAsync exited unexpectedly (e.g. fatal connect error): cancel runCts immediately
+                // so AudioLoopAsync can NEVER deadlock writing into a full 256-item BoundedChannel (Gemini P0 #2).
+                try { runCts.Cancel(); } catch { /* ignore */ }
+                outbound.Writer.TryComplete();
+                await outboundTask.ConfigureAwait(false);
+                try { await audioTask.ConfigureAwait(false); }
+                catch (OperationCanceledException) { /* expected */ }
+            }
+            else
+            {
+                await audioTask.ConfigureAwait(false);
+                outbound.Writer.TryComplete();
 
-            // Natural completion of finite audio stream (without stop/cancel): drain outbound & pending finals.
-            await outboundTask.ConfigureAwait(false);
-            if (!runToken.IsCancellationRequested && Volatile.Read(ref _stopped) == 0)
-                await DrainPendingUtterancesAsync(runToken).ConfigureAwait(false);
+                // Natural completion of finite audio stream (without stop/cancel): drain outbound & pending finals.
+                await outboundTask.ConfigureAwait(false);
+                if (!runToken.IsCancellationRequested && Volatile.Read(ref _stopped) == 0)
+                    await DrainPendingUtterancesAsync(runToken).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (runToken.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
         {
@@ -1125,7 +1147,17 @@ public sealed class PersistentVoiceClient : IDisposable
                             else if (_activeShadow.CheckPartialStability(frameNow, decision.TrailingSilenceMs) is { } newlyStable)
                             {
                                 string trimmedStable = newlyStable.Trim();
-                                if (trimmedStable.Length > 0)
+                                // Enforce identical MinSpeechMs + MinUtterancePeakRms gates on production AudioLoopAsync
+                                // before emitting StablePartialReceived so far-field/short noise NEVER triggers speculative LLM turns.
+                                bool meetsAcousticGate = true;
+                                if (decision.UtteranceMetrics is { } m)
+                                {
+                                    if (_turnOptions.MinSpeechMs > 0 && m.SpeechDurationMs + 1e-6 < _turnOptions.MinSpeechMs)
+                                        meetsAcousticGate = false;
+                                    else if (_turnOptions.MinUtterancePeakRms > 0.0 && m.PeakRms < _turnOptions.MinUtterancePeakRms)
+                                        meetsAcousticGate = false;
+                                }
+                                if (trimmedStable.Length > 0 && meetsAcousticGate)
                                     stableToEmit = (trimmedStable, _activeShadow.LatestItemId ?? activeUtteranceId, decision.UtteranceMetrics);
                             }
                         }
@@ -1215,7 +1247,26 @@ public sealed class PersistentVoiceClient : IDisposable
     private async Task OutboundLoopAsync(ChannelReader<OutboundCommand> reader, CancellationToken ct)
     {
         if (_connectOnStart && !ct.IsCancellationRequested && Volatile.Read(ref _stopped) == 0)
-            await EnsureConnectedAsync(ct).ConfigureAwait(false);
+        {
+            try
+            {
+                await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                // Transient connectOnStart failure degrades cleanly to Hibernating so first spoken utterance retries
+                // instead of terminating OutboundLoopAsync and deadlocking AudioLoopAsync.
+                _telemetry.RecordEvent("voice.outbound_connect_deferred", 0, new Dictionary<string, object?>
+                {
+                    ["error"] = ex.Message
+                });
+                SetConnectionState(VoiceConnectionState.Hibernating);
+            }
+        }
 
         await foreach (OutboundCommand cmd in reader.ReadAllAsync(ct).ConfigureAwait(false))
         {
@@ -1230,7 +1281,26 @@ public sealed class PersistentVoiceClient : IDisposable
                     if (IsUtteranceCancelled(cmd.UtteranceId))
                         continue;
 
-                    await SendPreRollWithReconnectRetryAsync(cmd.UtteranceId, cmd.Payload ?? [], ct).ConfigureAwait(false);
+                    try
+                    {
+                        await SendPreRollWithReconnectRetryAsync(cmd.UtteranceId, cmd.Payload ?? [], ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        _telemetry.RecordEvent("voice.reconnect_failed", 0, new Dictionary<string, object?>
+                        {
+                            ["utterance_id"] = cmd.UtteranceId,
+                            ["error"] = ex.Message
+                        });
+                        lock (_stateLock)
+                            _cancelledUtteranceIds.Add(cmd.UtteranceId);
+                        TranscriptionErrorReceived?.Invoke("voice_reconnect_failed", ex.Message, cmd.UtteranceId);
+                        SetConnectionState(VoiceConnectionState.Hibernating);
+                    }
                     break;
                 }
 
@@ -1453,17 +1523,28 @@ public sealed class PersistentVoiceClient : IDisposable
             }
 
             var socketCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            long generation;
+            long generation = 0;
+            bool stoppedBeforePublish = false;
             lock (_stateLock)
             {
                 if (Volatile.Read(ref _stopped) != 0 || Volatile.Read(ref _disposed) != 0)
                 {
-                    socketCts.Dispose();
-                    throw new OperationCanceledException(ct);
+                    stoppedBeforePublish = true;
                 }
-                _socket = socket;
-                _socketCts = socketCts;
-                generation = ++_socketGeneration;
+                else
+                {
+                    _socket = socket;
+                    _socketCts = socketCts;
+                    generation = ++_socketGeneration;
+                }
+            }
+
+            if (stoppedBeforePublish)
+            {
+                socketCts.Dispose();
+                try { await socket.DisposeAsync().ConfigureAwait(false); } catch { /* ignore */ }
+                SetConnectionState(VoiceConnectionState.Disconnected);
+                throw new OperationCanceledException(ct);
             }
 
             SetConnectionState(VoiceConnectionState.Ready);

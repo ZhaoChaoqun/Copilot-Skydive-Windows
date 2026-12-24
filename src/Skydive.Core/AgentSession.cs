@@ -127,7 +127,9 @@ public sealed partial class AgentSession : IDisposable
     private bool _activeTurnAppliedAnyVfsPatch;
     private int _activeTurnPatchSummariesCount;
     private Task? _memoryConsolidationTask;
+    private CancellationTokenSource? _memoryConsolidationCts;
     private ulong _memoryConsolidationTaskId;
+    private ulong _memoryClearEpoch;
     private int _consolidationRetryCount;
     private const int MaxConsolidationRetries = 3;
     private readonly Dictionary<Guid, (CancellationTokenSource Cts, Task Task)> _pendingVfsPatchTasks = [];
@@ -302,8 +304,9 @@ public sealed partial class AgentSession : IDisposable
     }
 
     /// <summary>
-    /// Cancels in-flight background consolidation AND pending inline VFS patch tasks so Clear-All can NEVER be
-    /// resurrected by a racing background write or inline patch (aligned 1:1 with macOS PR #45).
+    /// Cancels in-flight background consolidation AND pending inline VFS patch tasks, advances the clear epoch,
+    /// invalidates the frozen memory snapshot &amp; pending notices, and updates the model's memory prefix so
+    /// Clear-All can NEVER be resurrected or leak deleted facts into the next turn (aligned with macOS PR #45).
     /// </summary>
     public void OnMemoryCleared()
     {
@@ -313,23 +316,31 @@ public sealed partial class AgentSession : IDisposable
         {
             pendingCts = _pendingVfsPatchTasks.Values.Select(static v => v.Cts).ToArray();
             _pendingVfsPatchTasks.Clear();
+            _pendingMemoryUpdateNotices.Clear();
+            _frozenMemorySnapshot = null;
+            unchecked { _memoryClearEpoch++; }
             unchecked { _memoryRevision++; }
         }
         foreach (var cts in pendingCts)
             TryCancel(cts);
+        _model.ResetConversation(rotateCacheKey: true);
         MemoryStoreMutated?.Invoke();
     }
 
     internal void CancelMemoryConsolidation(bool clearBufferedTrajectories)
     {
+        CancellationTokenSource? ctsToCancel;
         lock (_memoryGate)
         {
             unchecked { _memoryConsolidationTaskId++; }
+            ctsToCancel = _memoryConsolidationCts;
+            _memoryConsolidationCts = null;
             _memoryConsolidationTask = null;
             _consolidationRetryCount = 0;
             if (clearBufferedTrajectories)
                 _unconsolidatedTrajectories.Clear();
         }
+        TryCancel(ctsToCancel);
     }
 
     internal void AddTrajectoryForTesting(MemoryTrajectoryRecord record)
@@ -366,30 +377,47 @@ public sealed partial class AgentSession : IDisposable
             _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: true);
     }
 
-    internal Task ApplyVfsPatchBlockForTesting(string patchText) =>
-        ApplyVfsPatchBlock(patchText, captureEpoch: TurnEpoch, syncTurnState: true);
+    internal async Task ApplyVfsPatchBlockForTesting(string patchText) =>
+        _ = await ApplyVfsPatchBlockAsync(patchText, captureEpoch: TurnEpoch, syncTurnState: true).ConfigureAwait(false);
 
-    private Task ApplyVfsPatchBlock(string patchText, long captureEpoch, bool syncTurnState)
+    private Task<ToolExecutionResult> ApplyVfsPatchBlockAsync(string patchText, long captureEpoch, bool syncTurnState)
     {
         lock (_turnControlGate)
             _unactedVoiceBuffer.Clear();
 
         if (_memory is not VFSMemoryStore vfsStore)
-            return Task.CompletedTask;
+            return Task.FromResult(ToolExecutionResult.Failure("apply_patch.unsupported", "VFS memory store is not configured."));
 
         var patchId = Guid.NewGuid();
         var patchCts = new CancellationTokenSource();
+        ulong clearEpochAtSchedule;
+        lock (_memoryGate)
+            clearEpochAtSchedule = _memoryClearEpoch;
+        ulong longTermGenAtSchedule = vfsStore.CurrentLongTermGeneration();
+        var gateTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        Task task = Task.Run(async () =>
+        Task<ToolExecutionResult> task = Task.Run(async () =>
         {
+            await gateTcs.Task.ConfigureAwait(false);
             try
             {
-                if (patchCts.IsCancellationRequested)
-                    return;
+                lock (_memoryGate)
+                {
+                    if (_memoryClearEpoch != clearEpochAtSchedule || patchCts.IsCancellationRequested)
+                        return ToolExecutionResult.Failure("apply_patch.cancelled", "Memory was cleared before patch could be applied.");
+                }
 
-                var summary = await ApplyPatchProcessor.ApplyAsync(patchText, vfsStore, patchCts.Token).ConfigureAwait(false);
-                if (patchCts.IsCancellationRequested)
-                    return;
+                var summary = await ApplyPatchProcessor.ApplyAsync(
+                    patchText,
+                    vfsStore,
+                    patchCts.Token,
+                    expectedLongTermGeneration: longTermGenAtSchedule).ConfigureAwait(false);
+
+                lock (_memoryGate)
+                {
+                    if (_memoryClearEpoch != clearEpochAtSchedule || patchCts.IsCancellationRequested)
+                        return ToolExecutionResult.Failure("apply_patch.cancelled", "Memory was cleared while applying patch.");
+                }
 
                 if (summary.EffectiveMemoryNotices.Count > 0)
                     QueueMemoryUpdateNotices(summary.EffectiveMemoryNotices);
@@ -413,10 +441,18 @@ public sealed partial class AgentSession : IDisposable
                             _activeTurnAppliedLongTermMemoryPatch = true;
                     }
                 }
+
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    tool = "apply_patch",
+                    summary = summary.Description
+                }));
             }
             catch (OperationCanceledException)
             {
                 // Cancelled cleanly by OnMemoryCleared() — do not resurrect cleared memories.
+                return ToolExecutionResult.Failure("apply_patch.cancelled", "Memory patch was cancelled.");
             }
             catch (Exception ex)
             {
@@ -424,6 +460,7 @@ public sealed partial class AgentSession : IDisposable
                 {
                     ["error"] = ex.Message
                 });
+                return ToolExecutionResult.Failure("apply_patch.error", ex.Message);
             }
             finally
             {
@@ -434,7 +471,10 @@ public sealed partial class AgentSession : IDisposable
         });
 
         lock (_memoryGate)
+        {
             _pendingVfsPatchTasks[patchId] = (patchCts, task);
+        }
+        gateTcs.TrySetResult();
 
         return task;
     }
@@ -496,75 +536,110 @@ public sealed partial class AgentSession : IDisposable
         MemoryTrajectoryRecord[] batch;
         MemoryConsolidationReason reason;
         ulong taskId;
+        ulong clearEpochAtSchedule;
+        var consolidationCts = new CancellationTokenSource();
 
         lock (_memoryGate)
         {
             if (_unconsolidatedTrajectories.Count == 0)
+            {
+                consolidationCts.Dispose();
                 return null;
+            }
 
             var evaluated = MemoryConsolidationTrigger.Evaluate(_unconsolidatedTrajectories, isSessionEnding);
             if (evaluated is null)
+            {
+                consolidationCts.Dispose();
                 return null;
+            }
 
             if (_memoryConsolidationTask is not null && !_memoryConsolidationTask.IsCompleted)
+            {
+                consolidationCts.Dispose();
                 return _memoryConsolidationTask;
+            }
 
             reason = evaluated.Value;
             batch = _unconsolidatedTrajectories.ToArray();
             _unconsolidatedTrajectories.Clear();
             unchecked { _memoryConsolidationTaskId++; }
             taskId = _memoryConsolidationTaskId;
+            clearEpochAtSchedule = _memoryClearEpoch;
+            _memoryConsolidationCts = consolidationCts;
         }
 
         var consolidator = _memoryConsolidator;
         Task task = Task.Run(async () =>
         {
-            var result = await consolidator.ConsolidateAsync(batch, reason).ConfigureAwait(false);
-            bool shouldReschedule = false;
-            bool didMutate = false;
-
-            lock (_memoryGate)
+            try
             {
-                if (_memoryConsolidationTaskId != taskId)
-                    return;
-                _memoryConsolidationTask = null;
-
-                if (result.Skipped && IsRetryableConsolidationSkipReason(result.SkipReason))
+                lock (_memoryGate)
                 {
-                    bool isCooldownOrInFlight = result.SkipReason is "cooldown" or "in_flight";
-                    if (isCooldownOrInFlight || _consolidationRetryCount < MaxConsolidationRetries)
-                    {
-                        if (!isCooldownOrInFlight)
-                            _consolidationRetryCount++;
-                        _unconsolidatedTrajectories.InsertRange(0, batch);
-                        if (_unconsolidatedTrajectories.Count > 12)
-                            _unconsolidatedTrajectories.RemoveRange(0, _unconsolidatedTrajectories.Count - 12);
-                    }
-                    else
-                    {
-                        _consolidationRetryCount = 0;
-                    }
-                    return;
+                    if (_memoryConsolidationTaskId != taskId || _memoryClearEpoch != clearEpochAtSchedule || consolidationCts.IsCancellationRequested)
+                        return;
                 }
 
-                _consolidationRetryCount = 0;
-                if (result.DidMutate)
+                var result = await consolidator.ConsolidateAsync(batch, reason, consolidationCts.Token).ConfigureAwait(false);
+                bool shouldReschedule = false;
+                bool didMutate = false;
+
+                lock (_memoryGate)
                 {
-                    didMutate = true;
-                    unchecked { _memoryRevision++; }
+                    if (_memoryConsolidationTaskId != taskId || _memoryClearEpoch != clearEpochAtSchedule)
+                        return;
+                    _memoryConsolidationTask = null;
+                    if (ReferenceEquals(_memoryConsolidationCts, consolidationCts))
+                        _memoryConsolidationCts = null;
+
+                    if (result.Skipped && IsRetryableConsolidationSkipReason(result.SkipReason))
+                    {
+                        bool isCooldownOrInFlight = result.SkipReason is "cooldown" or "in_flight";
+                        if (isCooldownOrInFlight || _consolidationRetryCount < MaxConsolidationRetries)
+                        {
+                            if (!isCooldownOrInFlight)
+                                _consolidationRetryCount++;
+                            _unconsolidatedTrajectories.InsertRange(0, batch);
+                            if (_unconsolidatedTrajectories.Count > 12)
+                                _unconsolidatedTrajectories.RemoveRange(0, _unconsolidatedTrajectories.Count - 12);
+                        }
+                        else
+                        {
+                            _consolidationRetryCount = 0;
+                        }
+                        return;
+                    }
+
+                    _consolidationRetryCount = 0;
+                    if (result.DidMutate)
+                    {
+                        didMutate = true;
+                        unchecked { _memoryRevision++; }
+                    }
+                    if (_unconsolidatedTrajectories.Count > 0 && !(result.Skipped && result.SkipReason == "disabled"))
+                        shouldReschedule = true;
                 }
-                if (_unconsolidatedTrajectories.Count > 0 && !(result.Skipped && result.SkipReason == "disabled"))
-                    shouldReschedule = true;
-            }
 
-            if (didMutate)
+                if (didMutate)
+                {
+                    QueueMemoryUpdateNotices(result.NoticeLines);
+                    MemoryStoreMutated?.Invoke();
+                }
+
+                if (shouldReschedule)
+                    _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);
+            }
+            finally
             {
-                QueueMemoryUpdateNotices(result.NoticeLines);
-                MemoryStoreMutated?.Invoke();
+                lock (_memoryGate)
+                {
+                    if (_memoryConsolidationTaskId == taskId)
+                        _memoryConsolidationTask = null;
+                    if (ReferenceEquals(_memoryConsolidationCts, consolidationCts))
+                        _memoryConsolidationCts = null;
+                }
+                consolidationCts.Dispose();
             }
-
-            if (shouldReschedule)
-                _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);
         });
 
         lock (_memoryGate)
@@ -604,7 +679,11 @@ public sealed partial class AgentSession : IDisposable
             }
 
             if (!value)
+            {
+                DiscardPendingSpeculative(reason: "screen_access_changed");
+                CancelSpeculativePromotionInFlight();
                 _captureCoordinator.InvalidatePrewarmedFrames();
+            }
 
             UpdateSnapshot(s => s with { ScreenAccessEnabled = value });
         }
@@ -802,7 +881,11 @@ public sealed partial class AgentSession : IDisposable
         {
             previousTurn = _activeTurn;
             previousPromotedSpeculativeId = _activePromotedSpeculativeId;
-            _activePromotedSpeculativeId = null;
+            // Atomically register incoming promoted speculative handle so any intervening cancel/new-turn
+            // BEFORE step == 0 ALWAYS cancels the promoted stream and rolls back _window (P0 #3 fix).
+            _activePromotedSpeculativeId = promotedSpeculative is { Snapshot.IsCompleted: false } p
+                ? p.Snapshot.Id
+                : null;
             bool previousWasUnactedVoiceTurn = false;
             string? previousRawVoicePrompt = _activeTurnRawVoicePrompt;
             DateTimeOffset? previousStartedAtUtc = _activeTurnStartedAtUtc;
@@ -1154,7 +1237,7 @@ public sealed partial class AgentSession : IDisposable
                     userCustomInstructions: _userCustomInstructions);
 
                 string? focusedUiSummary = null;
-                if (ScreenAccessEnabled)
+                if (ScreenAccessEnabled && !(step == 0 && promotedSpeculative is not null))
                 {
                     try { focusedUiSummary = await _desktop.InspectFocusedUiAsync(turnCt).ConfigureAwait(false); }
                     catch (OperationCanceledException) { throw; }
@@ -1602,7 +1685,16 @@ public sealed partial class AgentSession : IDisposable
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                 }
 
-                if (outcome.IsIncomplete)
+                if (!outcome.CompletedCleanly && !outcome.IsIncomplete)
+                {
+                    // Failed or server-cancelled model response MUST discard trailing partial buffer
+                    // and NEVER execute residual desktop commands (Codex P1 fix).
+                    CancelActiveStreamingInkPreviewIfAny();
+                    _overlayProjector.CancelAllStreamingInkTextsSafe();
+                    _ = parser.DiscardIncompleteTrailingBuffer();
+                    throw new AssistantException($"Model response ended with status '{outcome.Status}'.");
+                }
+                else if (outcome.IsIncomplete)
                 {
                     // PR #53 Hygiene Fix #3: response.incomplete MUST discard any unfinalized partial line or
                     // unterminated patch block instead of flushing half-line commands through parser.Finish().
@@ -1915,13 +2007,8 @@ public sealed partial class AgentSession : IDisposable
                     else if (cmd.Action is ApplyPatchAction applyPatch)
                     {
                         totalToolCalls++;
-                        Task patchTask = ApplyVfsPatchBlock(applyPatch.PatchText, currentTurn.Epoch, syncTurnState: true);
-                        await patchTask.ConfigureAwait(false);
-                        result = ToolExecutionResult.Success(JsonSerializer.Serialize(new
-                        {
-                            ok = true,
-                            tool = "apply_patch"
-                        }));
+                        result = await ApplyVfsPatchBlockAsync(applyPatch.PatchText, currentTurn.Epoch, syncTurnState: true)
+                            .ConfigureAwait(false);
                     }
                     else if (cmd.Action is ReadMemoryAction readMem)
                     {
@@ -2583,12 +2670,12 @@ public sealed partial class AgentSession : IDisposable
                         ? string.Join("\n", batchSayLines)
                         : string.Empty;
 
-                    if (latestStepProse is not null && string.IsNullOrEmpty(finalSay))
+                    if (latestStepProse is not null)
                     {
                         EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
                             text: latestStepProse,
                             isStreaming: false,
-                            hasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                            hasFormalVisualAnswer: turnHasFormalVisualAnswer || !string.IsNullOrEmpty(finalSay),
                             isTurnContinuing: false,
                             activeFrame: activeFrame,
                             uncomposedBackdropJpeg: _captureCoordinator.LatestBackdropJpeg));
@@ -2920,6 +3007,21 @@ public sealed partial class AgentSession : IDisposable
         }
         finally
         {
+            // Guarantee any unconsumed promoted speculative handle is ALWAYS cancelled if this turn exited
+            // early (cancelled/thrown before step == 0 consumed it).
+            Guid? orphanedPromotedId = null;
+            lock (_turnControlGate)
+            {
+                if (promotedSpeculative is { Snapshot.IsCompleted: false } p &&
+                    _activePromotedSpeculativeId == p.Snapshot.Id)
+                {
+                    orphanedPromotedId = p.Snapshot.Id;
+                    _activePromotedSpeculativeId = null;
+                }
+            }
+            if (orphanedPromotedId is { } orphanId)
+                await _model.CancelPromotedSpeculativeResponseAsync(orphanId).ConfigureAwait(false);
+
             // Out-of-queue held-input safety (cb87e0a): ALWAYS release held inputs on turn exit.
             if (lockAcquired)
             {
@@ -3376,40 +3478,66 @@ public sealed partial class AgentSession : IDisposable
             lock (_turnControlGate)
                 _unactedVoiceBuffer.Clear();
 
-            string? beforeLongTerm = null;
             bool isLongTerm = string.Equals(action.FileName, "memory.md", StringComparison.OrdinalIgnoreCase) ||
                               string.Equals(action.FileName, "preferences.md", StringComparison.OrdinalIgnoreCase);
-            if (isLongTerm && _memory is VFSMemoryStore vfsBefore)
+            string summary;
+            if (isLongTerm && _memory is VFSMemoryStore vfsStore)
             {
-                beforeLongTerm = vfsBefore.Read(
-                    string.Equals(action.FileName, "memory.md", StringComparison.OrdinalIgnoreCase)
-                        ? VfsVirtualFile.Memory
-                        : VfsVirtualFile.Preferences);
-            }
+                var targetFile = string.Equals(action.FileName, "memory.md", StringComparison.OrdinalIgnoreCase)
+                    ? VfsVirtualFile.Memory
+                    : VfsVirtualFile.Preferences;
+                string normalizedMode = string.IsNullOrWhiteSpace(action.Mode)
+                    ? "append"
+                    : action.Mode.Trim().ToLowerInvariant();
+                if (normalizedMode is not ("append" or "replace"))
+                    throw new ArgumentException($"Unsupported memory patch mode '{action.Mode}'. Use 'append' or 'replace'.");
 
-            string summary = _memory.PatchMemory(action.FileName, action.Content, action.Mode);
-
-            lock (_memoryGate)
-            {
-                _activeTurnAppliedAnyVfsPatch = true;
-                _activeTurnPatchSummariesCount++;
-                if (isLongTerm)
+                // Converge long-term memory writes into a single atomic Transform + sanitization + entry cap gate
+                // (fixes Gemini P1 #1 bypass AND implements Codex subtraction suggestion).
+                var outcome = vfsStore.Transform(targetFile, before =>
                 {
+                    string sanitizedIncoming = ApplyPatchProcessor.SanitizeLongTermMemoryText(action.Content);
+                    if (normalizedMode == "replace")
+                        return ApplyPatchProcessor.CapLongTermMemoryEntries(sanitizedIncoming);
+
+                    if (string.IsNullOrWhiteSpace(before))
+                        return ApplyPatchProcessor.CapLongTermMemoryEntries(sanitizedIncoming);
+                    if (string.IsNullOrWhiteSpace(sanitizedIncoming))
+                        return before;
+
+                    var merged = VFSMemoryStore.ParseEntries(before);
+                    var seen = new HashSet<string>(merged.Select(VFSMemoryStore.NormalizedComparisonKey), StringComparer.Ordinal);
+                    foreach (string entry in VFSMemoryStore.ParseEntries(sanitizedIncoming))
+                    {
+                        if (seen.Add(VFSMemoryStore.NormalizedComparisonKey(entry)))
+                            merged.Add(entry);
+                    }
+                    string formatted = VFSMemoryStore.FormatEntries(merged, before);
+                    return ApplyPatchProcessor.CapLongTermMemoryEntries(formatted);
+                });
+
+                lock (_memoryGate)
+                {
+                    _activeTurnAppliedAnyVfsPatch = true;
+                    _activeTurnPatchSummariesCount++;
                     _activeTurnAppliedLongTermMemoryPatch = true;
                     unchecked { _memoryRevision++; }
                 }
-            }
 
-            if (isLongTerm && _memory is VFSMemoryStore vfsAfter)
-            {
-                string afterLongTerm = vfsAfter.Read(
-                    string.Equals(action.FileName, "memory.md", StringComparison.OrdinalIgnoreCase)
-                        ? VfsVirtualFile.Memory
-                        : VfsVirtualFile.Preferences);
-                var notices = ApplyPatchProcessor.DiffMemoryNotices(action.FileName.ToLowerInvariant(), beforeLongTerm ?? string.Empty, afterLongTerm);
+                var notices = ApplyPatchProcessor.DiffMemoryNotices(action.FileName.ToLowerInvariant(), outcome.Before, outcome.After);
                 if (notices.Count > 0)
                     QueueMemoryUpdateNotices(notices);
                 MemoryStoreMutated?.Invoke();
+                summary = $"Updated '{targetFile.ToFileName()}' ({normalizedMode}, {System.Text.Encoding.UTF8.GetByteCount(outcome.After)} bytes).";
+            }
+            else
+            {
+                summary = _memory.PatchMemory(action.FileName, action.Content, action.Mode);
+                lock (_memoryGate)
+                {
+                    _activeTurnAppliedAnyVfsPatch = true;
+                    _activeTurnPatchSummariesCount++;
+                }
             }
 
             return ToolExecutionResult.Success(JsonSerializer.Serialize(new
