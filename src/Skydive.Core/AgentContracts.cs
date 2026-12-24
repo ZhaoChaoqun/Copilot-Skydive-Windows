@@ -18,7 +18,8 @@ public sealed record CapturedFrame(
     int FullImageWidth = 0,
     int FullImageHeight = 0,
     byte[]? LumaThumbnail = null,
-    byte[]? BackdropJpeg = null)
+    byte[]? BackdropJpeg = null,
+    PixelRect? WindowBounds = null)
 {
     public int EffectiveFullWidth => FullImageWidth > 0 ? FullImageWidth : ImageWidth;
     public int EffectiveFullHeight => FullImageHeight > 0 ? FullImageHeight : ImageHeight;
@@ -308,6 +309,8 @@ public interface IOverlayPresenter
     nint ActiveDisplayHandle => 0;
     Task<ToolExecutionResult> ApplyOverlayAsync(WireCommand command, CapturedFrame? activeFrame, CancellationToken ct);
     Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct);
+    Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CapturedFrame? activeFrame, CancellationToken ct) =>
+        ShowAgentCursorAsync(pixel, clickPulse, ct);
     Task HideAgentCursorAsync(CancellationToken ct);
     string DescribeVisibleOverlays();
     void ResetInkBackground() { }
@@ -327,6 +330,14 @@ public interface IOverlayPresenter
     /// Removes a dismissed group of shape/pen IDs from the canonical overlay store (PR #40 / #41 seam).
     /// </summary>
     bool RemoveShapeGroup(IReadOnlySet<string> shapeIds) => false;
+    /// <summary>
+    /// Removes a dismissed floating label / ink text1 pill by ID from the canonical overlay store (PR #40).
+    /// </summary>
+    bool RemoveLabel(string labelId) => false;
+    /// <summary>
+    /// Removes a dismissed glass platter by ID from the canonical overlay store (PR #40 / #42 Contract 2).
+    /// </summary>
+    bool RemovePlatter(string platterId) => false;
     /// <summary>
     /// Clears stale desktop-scoped `ink text1` entries across all displays while preserving non-text strokes
     /// and canvas-scoped `ink text1` pills (PR #25).

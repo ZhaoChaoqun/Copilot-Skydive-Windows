@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -22,7 +21,7 @@ public sealed class DesktopCanvasWindow : Window
     private const int MaxCards = 4;
     private const int MaxUndoSnapshots = 50;
 
-    private static readonly Color DefaultAccentColor = Color.FromRgb(0x38, 0xBD, 0xF8);
+    private static readonly Color DefaultAccentColor = OverlayColorParser.DefaultAccentColor;
     private static readonly FontFamily UiFontFamily = new("Segoe UI, Microsoft YaHei UI, Segoe UI Emoji");
 
     private readonly Grid _rootGrid;
@@ -30,9 +29,11 @@ public sealed class DesktopCanvasWindow : Window
     private readonly Canvas _platterLayer;
     private readonly Canvas _shapeLayer;
     private readonly Canvas _highlightLayer;
+    private readonly AuroraClickEffectCanvas _clickEffectLayer;
     private readonly Canvas _labelLayer;
     private readonly Canvas _exitingLabelLayer;
     private readonly Canvas _cardLayer;
+    private readonly InkCloseHoverController _inkCloseController;
     private readonly HashSet<string> _animatedLabelIds = new(StringComparer.OrdinalIgnoreCase);
     private int _activeWipeExits;
 
@@ -62,11 +63,23 @@ public sealed class DesktopCanvasWindow : Window
     private int _surfaceOriginPhysY;
     private int? _activeExternalAppPid;
     private nint _activeDisplayHandle;
+    private PixelRect? _activeDisplayBoundsPhys;
 
     private LowLevelMouseProc? _mouseHookProc;
     private nint _mouseHookHandle;
 
     private volatile string _cachedVisibleSummary = string.Empty;
+
+    /// <summary>
+    /// Raised when the user dismisses a desktop shape or grouped shape cluster via the hover-close (`×`) button
+    /// (PR #40 Issue #34 unidirectional single source of truth).
+    /// </summary>
+    public event Action<IReadOnlySet<string>>? ShapeGroupDismissed;
+
+    /// <summary>
+    /// Raised when the user dismisses a floating label / ink text1 pill via the hover-close (`×`) button (PR #40).
+    /// </summary>
+    public event Action<string>? LabelDismissed;
 
     /// <summary>
     /// Active captured display handle used to scope desktop shapes, labels, and platters per display
@@ -82,31 +95,177 @@ public sealed class DesktopCanvasWindow : Window
                 if (_activeDisplayHandle == value)
                     return;
                 _activeDisplayHandle = value;
+                _activeDisplayBoundsPhys = value != 0 && ScreenCaptureService.TryGetMonitorBounds(value, out var b) ? b : null;
                 CommitSceneChangeOnUi();
             });
         }
     }
 
+    internal PixelRect? ActiveDisplayBoundsPhysical
+    {
+        get => _activeDisplayBoundsPhys;
+        set => RunOnUi(() => _activeDisplayBoundsPhys = value is { IsValid: true } v ? v : null);
+    }
+
+    public bool HasActiveClickRipples => RunOnUi(() => _clickEffectLayer.HasActiveRipples);
+    internal bool IsClickEffectRenderingActiveForTesting => RunOnUi(() => _clickEffectLayer.IsRenderingLoopActive);
+    internal AuroraClickEffectCanvas ClickEffectCanvasForTesting => _clickEffectLayer;
+    internal InkCloseHoverController InkCloseControllerForTesting => _inkCloseController;
+
     public void SyncOverlayState() => RunOnUi(CommitSceneChangeOnUi);
 
+    /// <summary>
+    /// Removes a dismissed group of shape/ink-pen IDs from canonical storage, searching the active display
+    /// first and only falling back to other displays if no match exists on the active display
+    /// (aligned 1:1 with macOS PR #40 Issue #34 multi-display isolation).
+    /// </summary>
     public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds) => RunOnUi(() =>
     {
         if (shapeIds is null || shapeIds.Count == 0)
             return false;
 
-        int before = _shapes.Count;
-        bool hasMatch = _shapes.Any(s => shapeIds.Contains(s.Id));
-        if (!hasMatch)
+        var normalized = new HashSet<string>(
+            shapeIds.Where(static id => !string.IsNullOrWhiteSpace(id)).Select(static id => id.Trim()),
+            StringComparer.OrdinalIgnoreCase);
+        if (normalized.Count == 0)
             return false;
 
-        PushShapeUndoSnapshotOnUi();
-        _shapes.RemoveAll(s => shapeIds.Contains(s.Id));
-        if (_shapes.Count != before)
+        bool anyRemoved = false;
+        if (_activeDisplayHandle != 0)
+        {
+            bool activeMatch = _shapes.Any(s =>
+                normalized.Contains(s.Id) &&
+                (s.DisplayHandle == _activeDisplayHandle || s.DisplayHandle is null || s.DisplayHandle.Value == 0));
+            if (activeMatch)
+            {
+                PushShapeUndoSnapshotOnUi();
+                int removed = _shapes.RemoveAll(s =>
+                    normalized.Contains(s.Id) &&
+                    (s.DisplayHandle == _activeDisplayHandle || s.DisplayHandle is null || s.DisplayHandle.Value == 0));
+                anyRemoved = removed > 0;
+            }
+        }
+
+        if (!anyRemoved)
+        {
+            bool fallbackMatch = _shapes.Any(s => normalized.Contains(s.Id));
+            if (fallbackMatch)
+            {
+                PushShapeUndoSnapshotOnUi();
+                anyRemoved = _shapes.RemoveAll(s => normalized.Contains(s.Id)) > 0;
+            }
+        }
+
+        if (anyRemoved)
+            CommitSceneChangeOnUi();
+        return anyRemoved;
+    });
+
+    /// <summary>
+    /// Removes a dismissed floating label / ink text1 pill by ID (active display first, then fallback across displays).
+    /// </summary>
+    public bool RemoveLabel(string labelId) => RunOnUi(() =>
+    {
+        if (string.IsNullOrWhiteSpace(labelId))
+            return false;
+        string trimmed = labelId.Trim();
+
+        int idx = -1;
+        if (_activeDisplayHandle != 0)
+        {
+            idx = _labels.FindLastIndex(l =>
+                string.Equals(l.Id, trimmed, StringComparison.OrdinalIgnoreCase) &&
+                (l.DisplayHandle == _activeDisplayHandle || l.DisplayHandle is null || l.DisplayHandle.Value == 0));
+        }
+        if (idx < 0)
+            idx = _labels.FindLastIndex(l => string.Equals(l.Id, trimmed, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0)
+            return false;
+
+        var removed = _labels[idx];
+        _labels.RemoveAt(idx);
+        _animatedLabelIds.Remove(removed.Id);
+        StartWipeExitForLabelsOnUi([removed]);
+        CommitSceneChangeOnUi();
+        return true;
+    });
+
+    /// <summary>
+    /// Removes a dismissed glass platter by ID (active display first, then fallback across displays).
+    /// </summary>
+    public bool RemovePlatter(string platterId) => RunOnUi(() =>
+    {
+        if (string.IsNullOrWhiteSpace(platterId))
+            return false;
+        string trimmed = platterId.Trim();
+
+        int removed = 0;
+        if (_activeDisplayHandle != 0)
+        {
+            removed = _platters.RemoveAll(p =>
+                string.Equals(p.Id, trimmed, StringComparison.OrdinalIgnoreCase) &&
+                (p.DisplayHandle == _activeDisplayHandle || p.DisplayHandle is null || p.DisplayHandle.Value == 0));
+        }
+        if (removed == 0)
+            removed = _platters.RemoveAll(p => string.Equals(p.Id, trimmed, StringComparison.OrdinalIgnoreCase));
+
+        if (removed > 0)
         {
             CommitSceneChangeOnUi();
             return true;
         }
         return false;
+    });
+
+    public void TriggerClickRipple(ClickRipple ripple, PixelRect? owningDisplayBoundsPhysical = null) => RunOnUi(() =>
+    {
+        if (_isDisposed || ripple is null || ripple.Style == ClickEffectStyle.Off || ripple.DurationSeconds <= 0.0)
+            return;
+
+        PixelRect displayBounds = owningDisplayBoundsPhysical is { IsValid: true } explicitBounds
+            ? explicitBounds
+            : (_activeDisplayBoundsPhys is { IsValid: true } activeBounds
+                ? activeBounds
+                : ScreenCaptureService.GetMonitorBoundsForPoint(new DesktopPixel(
+                    (int)Math.Round(ripple.ScreenX),
+                    (int)Math.Round(ripple.ScreenY))));
+
+        EnsureOverlayWindowReadyOnUi();
+        SyncSurfaceBoundsOnUi();
+        _clickEffectLayer.AddRipple(ripple, displayBounds);
+    });
+
+    public void ClearClickRipples() => RunOnUi(() => _clickEffectLayer.Clear());
+
+    internal void PruneExpiredClickRipples() => RunOnUi(() =>
+    {
+        if (!_isDisposed && _clickEffectLayer.HasActiveRipples)
+            _clickEffectLayer.RenderFrameAtForTesting(DateTimeOffset.UtcNow);
+    });
+
+    internal void DismissInkCloseTargetForTesting(InkCloseTarget target) => RunOnUi(() =>
+    {
+        _inkCloseController.Dismiss(target);
+    });
+
+    internal bool SetShapeGroupForTesting(string shapeId, string group) => RunOnUi(() =>
+    {
+        var shape = _shapes.FirstOrDefault(s =>
+            string.Equals(s.Id, shapeId, StringComparison.OrdinalIgnoreCase) &&
+            IsShapeVisibleForActiveDisplay(s));
+        if (shape is null)
+            return false;
+        shape.Group = string.IsNullOrWhiteSpace(group) ? null : group.Trim();
+        CommitSceneChangeOnUi();
+        return true;
+    });
+
+    internal IReadOnlyList<InkCloseShapeDescriptor> GetVisibleDesktopShapeDescriptorsForTesting() => RunOnUi(GetVisibleDesktopShapeDescriptorsOnUi);
+    internal IReadOnlyList<InkCloseLabelDescriptor> GetVisibleDesktopLabelDescriptorsForTesting() => RunOnUi(GetVisibleDesktopLabelDescriptorsOnUi);
+    internal nint EnsureHandleForTesting() => RunOnUi(() =>
+    {
+        EnsureOverlayWindowReadyOnUi();
+        return new WindowInteropHelper(this).Handle;
     });
 
     internal IReadOnlyList<string> GetVisibleShapeIds() => RunOnUi(() =>
@@ -117,6 +276,9 @@ public sealed class DesktopCanvasWindow : Window
 
     internal IReadOnlyList<string> GetVisiblePlatterIds() => RunOnUi(() =>
         _platters.Where(IsPlatterVisibleForActiveDisplay).Select(static p => p.Id).ToArray());
+
+    internal IReadOnlyList<string> GetShapeIdsForDisplay(nint displayHandle) => RunOnUi(() =>
+        _shapes.Where(s => s.DisplayHandle == displayHandle).Select(static s => s.Id).ToArray());
 
     /// <summary>
     /// Current active external (non-Skydive) application PID used to scope visibility of desktop `ink text1` pills
@@ -155,6 +317,7 @@ public sealed class DesktopCanvasWindow : Window
             var hwnd = new WindowInteropHelper(this).Handle;
             if (hwnd != nint.Zero)
                 ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, capturable);
+            _inkCloseController.ApplyCaptureAffinity(capturable);
         });
     }
 
@@ -175,9 +338,33 @@ public sealed class DesktopCanvasWindow : Window
         _platterLayer = CreateLayerCanvas();
         _shapeLayer = CreateLayerCanvas();
         _highlightLayer = CreateLayerCanvas();
+        _clickEffectLayer = new AuroraClickEffectCanvas(
+            physToCanvasDip: (px, py) =>
+            {
+                var (m11, m22) = GetDeviceToDipScaleOnUi();
+                var pt = ToCanvasDip(px, py, m11, m22);
+                return (pt.X, pt.Y);
+            },
+            getDeviceToDipScale: GetDeviceToDipScaleOnUi,
+            getActiveDisplayBoundsPhysical: () => _activeDisplayBoundsPhys);
+        _clickEffectLayer.AllRipplesFinished += OnClickRipplesFinishedOnUi;
         _labelLayer = CreateLayerCanvas();
         _exitingLabelLayer = CreateLayerCanvas();
         _cardLayer = CreateLayerCanvas();
+
+        _inkCloseController = new InkCloseHoverController(
+            Dispatcher,
+            getShapes: GetVisibleDesktopShapeDescriptorsOnUi,
+            getLabels: GetVisibleDesktopLabelDescriptorsOnUi,
+            getActiveDisplayBoundsPhysical: GetActiveDisplayOverlayBoundsPhysicalOnUi,
+            getDpiScale: () =>
+            {
+                var (m11, m22) = GetDeviceToDipScaleOnUi();
+                double avg = (m11 + m22) * 0.5;
+                return avg > 0 ? 1.0 / avg : 1.0;
+            });
+        _inkCloseController.ShapeGroupDismissed += OnInkCloseShapeGroupDismissedOnUi;
+        _inkCloseController.LabelDismissed += OnInkCloseLabelDismissedOnUi;
 
         _rootGrid = new Grid
         {
@@ -189,11 +376,55 @@ public sealed class DesktopCanvasWindow : Window
         _rootGrid.Children.Add(_platterLayer);
         _rootGrid.Children.Add(_shapeLayer);
         _rootGrid.Children.Add(_highlightLayer);
+        _rootGrid.Children.Add(_clickEffectLayer);
         _rootGrid.Children.Add(_labelLayer);
         _rootGrid.Children.Add(_exitingLabelLayer);
         _rootGrid.Children.Add(_cardLayer);
 
         Content = _rootGrid;
+    }
+
+    private void OnClickRipplesFinishedOnUi()
+    {
+        if (!_isDisposed && !HasAnyVisibleItems() && _activeWipeExits <= 0 && IsVisible)
+            Hide();
+    }
+
+    private void OnInkCloseShapeGroupDismissedOnUi(IReadOnlySet<string> canonicalIds)
+    {
+        if (ShapeGroupDismissed is { } handler)
+            handler(canonicalIds);
+        else
+            RemoveShapeGroup(canonicalIds);
+    }
+
+    private void OnInkCloseLabelDismissedOnUi(string labelId)
+    {
+        if (LabelDismissed is { } handler)
+            handler(labelId);
+        else
+            RemoveLabel(labelId);
+    }
+
+    private IReadOnlyList<InkCloseShapeDescriptor> GetVisibleDesktopShapeDescriptorsOnUi() =>
+        _shapes
+            .Where(s => string.IsNullOrWhiteSpace(s.CanvasId) && IsShapeVisibleForActiveDisplay(s))
+            .Select(static s => s.ToCloseDescriptor())
+            .ToArray();
+
+    private IReadOnlyList<InkCloseLabelDescriptor> GetVisibleDesktopLabelDescriptorsOnUi() =>
+        _labels
+            .Where(l => string.IsNullOrWhiteSpace(l.CanvasId) && IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l))
+            .Select(static l => l.ToCloseDescriptor())
+            .ToArray();
+
+    private OverlayRect GetActiveDisplayOverlayBoundsPhysicalOnUi()
+    {
+        if (_activeDisplayBoundsPhys is { IsValid: true } b)
+            return OverlayRect.FromPixelRect(b);
+
+        var work = GetPrimaryWorkAreaPhysical();
+        return OverlayRect.FromPixelRect(work);
     }
 
     private static Canvas CreateLayerCanvas() => new()
@@ -218,6 +449,8 @@ public sealed class DesktopCanvasWindow : Window
     {
         _isDisposed = true;
         UninstallLeftClickHookOnUi();
+        _inkCloseController.Dispose();
+        _clickEffectLayer.Dispose();
         base.OnClosed(e);
     }
 
@@ -390,7 +623,9 @@ public sealed class DesktopCanvasWindow : Window
             }
         }
 
-        int existingIndex = _labels.FindIndex(l => string.Equals(l.Id, id, StringComparison.OrdinalIgnoreCase));
+        int existingIndex = _labels.FindIndex(l =>
+            string.Equals(l.Id, id, StringComparison.OrdinalIgnoreCase) &&
+            (l.CanvasId != null || l.DisplayHandle == item.DisplayHandle));
         if (existingIndex >= 0)
             _labels[existingIndex] = item;
         else
@@ -530,8 +765,10 @@ public sealed class DesktopCanvasWindow : Window
         if (pushUndo)
             PushShapeUndoSnapshotOnUi();
 
-        string id = string.IsNullOrWhiteSpace(action.Id) ? $"shape-{_nextShapeSeq++}" : action.Id.Trim();
         string kind = string.IsNullOrWhiteSpace(action.Kind) ? "line" : action.Kind.Trim().ToLowerInvariant();
+        string id = string.IsNullOrWhiteSpace(action.Id)
+            ? (ShapeSceneItem.IsPenKind(kind) ? $"ink_{Guid.NewGuid().ToString("N")[..8]}" : $"shape-{_nextShapeSeq++}")
+            : action.Id.Trim();
         var pts = action.Points is { Count: > 0 } ? new List<(double X, double Y)>(action.Points) : new List<(double X, double Y)>();
 
         string? canvasId = string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim();
@@ -549,7 +786,9 @@ public sealed class DesktopCanvasWindow : Window
             canvasId,
             displayHandle: canvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null);
 
-        int existingIndex = _shapes.FindIndex(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
+        int existingIndex = _shapes.FindIndex(s =>
+            string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase) &&
+            (s.CanvasId != null || s.DisplayHandle == item.DisplayHandle));
         if (existingIndex >= 0)
             _shapes[existingIndex] = item;
         else
@@ -580,7 +819,9 @@ public sealed class DesktopCanvasWindow : Window
             platterCanvasId,
             DisplayHandle: platterCanvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null);
 
-        int existingIndex = _platters.FindIndex(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase));
+        int existingIndex = _platters.FindIndex(p =>
+            string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase) &&
+            (p.CanvasId != null || p.DisplayHandle == item.DisplayHandle));
         if (existingIndex >= 0)
             _platters[existingIndex] = item;
         else
@@ -849,6 +1090,7 @@ public sealed class DesktopCanvasWindow : Window
                 _canvases.Clear();
                 _shapeUndoStack.Clear();
                 _shapeClipboard.Clear();
+                _clickEffectLayer.Clear();
                 break;
 
             case "shapes":
@@ -924,107 +1166,8 @@ public sealed class DesktopCanvasWindow : Window
     /// </summary>
     public string DescribeVisibleOverlays() => _cachedVisibleSummary;
 
-    public static Color ParseOverlayColor(string? colorToken, Color? fallback = null)
-    {
-        Color defaultColor = fallback ?? DefaultAccentColor;
-        if (string.IsNullOrWhiteSpace(colorToken))
-            return defaultColor;
-
-        string token = colorToken.Trim().ToLowerInvariant();
-        switch (token)
-        {
-            case "red": return Color.FromRgb(0xEF, 0x44, 0x44);
-            case "blue": return Color.FromRgb(0x3B, 0x82, 0xF6);
-            case "sky": return DefaultAccentColor;
-            case "green": return Color.FromRgb(0x22, 0xC5, 0x5E);
-            case "yellow": return Color.FromRgb(0xFA, 0xCC, 0x15);
-            case "orange": return Color.FromRgb(0xF9, 0x73, 0x16);
-            case "amber": return Color.FromRgb(0xF5, 0x9E, 0x0B);
-            case "purple": return Color.FromRgb(0xA8, 0x55, 0xF7);
-            case "violet": return Color.FromRgb(0x8B, 0x5C, 0xF6);
-            case "indigo": return Color.FromRgb(0x63, 0x66, 0xF1);
-            case "pink":
-            case "magenta": return Color.FromRgb(0xEC, 0x48, 0x99);
-            case "cyan": return Color.FromRgb(0x06, 0xB6, 0xD4);
-            case "teal":
-            case "mint": return Color.FromRgb(0x14, 0xB8, 0xA6);
-            case "lime": return Color.FromRgb(0x84, 0xCC, 0x16);
-            case "white": return Colors.White;
-            case "black": return Color.FromRgb(0x0F, 0x17, 0x2A);
-            case "gray":
-            case "grey": return Color.FromRgb(0x94, 0xA3, 0xB8);
-            case "transparent":
-            case "none": return Colors.Transparent;
-        }
-
-        if (token.StartsWith('#'))
-        {
-            string hex = token[1..];
-            if (hex.Length == 3 &&
-                TryHexNibble(hex[0], out byte r3) &&
-                TryHexNibble(hex[1], out byte g3) &&
-                TryHexNibble(hex[2], out byte b3))
-            {
-                return Color.FromRgb((byte)(r3 * 17), (byte)(g3 * 17), (byte)(b3 * 17));
-            }
-            if (hex.Length == 6 &&
-                byte.TryParse(hex.AsSpan(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte r6) &&
-                byte.TryParse(hex.AsSpan(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte g6) &&
-                byte.TryParse(hex.AsSpan(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte b6))
-            {
-                return Color.FromRgb(r6, g6, b6);
-            }
-            if (hex.Length == 8 &&
-                byte.TryParse(hex.AsSpan(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte a8) &&
-                byte.TryParse(hex.AsSpan(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte r8) &&
-                byte.TryParse(hex.AsSpan(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte g8) &&
-                byte.TryParse(hex.AsSpan(6, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte b8))
-            {
-                return Color.FromArgb(a8, r8, g8, b8);
-            }
-        }
-
-        if (token.StartsWith("rgb(", StringComparison.Ordinal) || token.StartsWith("rgba(", StringComparison.Ordinal))
-        {
-            int open = token.IndexOf('(');
-            int close = token.IndexOf(')');
-            if (open >= 0 && close > open)
-            {
-                string[] parts = token[(open + 1)..close].Split(',', StringSplitOptions.TrimEntries);
-                if (parts.Length is 3 or 4 &&
-                    byte.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out byte r) &&
-                    byte.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out byte g) &&
-                    byte.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out byte b))
-                {
-                    byte a = 255;
-                    if (parts.Length == 4 && double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double af) && double.IsFinite(af))
-                        a = af <= 1.0 ? (byte)Math.Clamp(Math.Round(af * 255.0), 0, 255) : (byte)Math.Clamp(Math.Round(af), 0, 255);
-                    return Color.FromArgb(a, r, g, b);
-                }
-            }
-        }
-
-        try
-        {
-            if (ColorConverter.ConvertFromString(colorToken.Trim()) is Color parsed)
-                return parsed;
-        }
-        catch
-        {
-            // Fall through to default luminous sky blue.
-        }
-
-        return defaultColor;
-    }
-
-    private static bool TryHexNibble(char ch, out byte value)
-    {
-        if (ch is >= '0' and <= '9') { value = (byte)(ch - '0'); return true; }
-        if (ch is >= 'a' and <= 'f') { value = (byte)(ch - 'a' + 10); return true; }
-        if (ch is >= 'A' and <= 'F') { value = (byte)(ch - 'A' + 10); return true; }
-        value = 0;
-        return false;
-    }
+    public static Color ParseOverlayColor(string? colorToken, Color? fallback = null) =>
+        OverlayColorParser.Parse(colorToken, fallback);
 
     private bool MatchesActiveDisplay(nint? displayHandle, string? canvasId) =>
         !string.IsNullOrWhiteSpace(canvasId) ||
@@ -1047,7 +1190,8 @@ public sealed class DesktopCanvasWindow : Window
         _labels.Any(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)) ||
         _shapes.Any(IsShapeVisibleForActiveDisplay) ||
         _platters.Any(IsPlatterVisibleForActiveDisplay) ||
-        _canvases.Count > 0;
+        _canvases.Count > 0 ||
+        _clickEffectLayer.HasActiveRipples;
 
     private bool IsLabelVisibleForActiveApp(LabelSceneItem label) =>
         !label.IsInkText ||
@@ -1058,6 +1202,10 @@ public sealed class DesktopCanvasWindow : Window
     {
         RebuildSummaryCacheOnUi();
         UpdateLeftClickHookOnUi();
+        bool hasHoverCloseTargets =
+            _shapes.Any(s => string.IsNullOrWhiteSpace(s.CanvasId) && IsShapeVisibleForActiveDisplay(s)) ||
+            _labels.Any(l => string.IsNullOrWhiteSpace(l.CanvasId) && IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l));
+        _inkCloseController.SyncMonitor(hasHoverCloseTargets);
 
         if (!HasAnyVisibleItems())
         {
@@ -1602,6 +1750,12 @@ public sealed class DesktopCanvasWindow : Window
             }
 
             case "pen":
+            case "pen2":
+            case "pen3":
+            case "pen4":
+            case "pen5":
+            case "pen6":
+            case "pen7":
             case "freehand":
             case "stroke":
             {
@@ -2124,7 +2278,9 @@ public sealed class DesktopCanvasWindow : Window
         if (_cards.Count > 0)
             parts.Add($"cards=[{string.Join(", ", _cards.Select(c => c.Id))}]");
 
-        _cachedVisibleSummary = $"[Visible overlays: {string.Join("; ", parts)}]";
+        _cachedVisibleSummary = parts.Count == 0
+            ? string.Empty
+            : $"[Visible overlays: {string.Join("; ", parts)}]";
     }
 
     private static bool TryComputeCentroid(IReadOnlyList<ShapeSceneItem> shapes, out double cx, out double cy)
@@ -2430,96 +2586,6 @@ public sealed class DesktopCanvasWindow : Window
         }
 
         return nint.Zero;
-    }
-
-    public sealed record CanvasDescriptor(string Id, string Title, double X, double Y, double Width, double Height);
-
-    public sealed record CanvasOperationResult(string Operation, string? CanvasId, IReadOnlyList<CanvasDescriptor> Canvases);
-
-    private sealed record HighlightSceneItem(string Id, double X1, double Y1, double X2, double Y2, string? Label, string? Color);
-
-    private sealed record CardSceneItem(string Id, string Title, string Body, string? Badge);
-
-    private sealed record LabelSceneItem(
-        string Id,
-        double X,
-        double Y,
-        string Text,
-        string? Color,
-        string? Style,
-        double? Size,
-        bool Emphasized,
-        string? Background,
-        string? CanvasId,
-        bool IsInkText = false,
-        bool BackgroundEnabled = true,
-        int? AttachedAppPid = null,
-        double PictureX = 0,
-        double PictureY = 0,
-        double PictureWidth = 1280,
-        double PictureHeight = 720,
-        double PictureFontSize = 17,
-        double DesktopLeft = 0,
-        double DesktopTop = 0,
-        double DesktopWidth = 1280,
-        double DesktopHeight = 720,
-        nint? DisplayHandle = null);
-
-    private sealed record PlatterSceneItem(
-        string Id,
-        double X1,
-        double Y1,
-        double X2,
-        double Y2,
-        string? Tint,
-        double CornerRadius,
-        string? CanvasId,
-        nint? DisplayHandle = null);
-
-    private sealed record CanvasSceneItem(string Id, string Title, double X, double Y, double Width, double Height);
-
-    private sealed class ShapeSceneItem(
-        string id,
-        string kind,
-        List<(double X, double Y)> points,
-        double? radius,
-        double? startAngle,
-        double? endAngle,
-        string? color,
-        string? fill,
-        double strokeWidth,
-        string? group,
-        string? canvasId,
-        nint? displayHandle = null)
-    {
-        public string Id { get; } = id;
-        public string Kind { get; } = kind;
-        public List<(double X, double Y)> Points { get; } = points;
-        public double? Radius { get; set; } = radius;
-        public double? StartAngle { get; } = startAngle;
-        public double? EndAngle { get; } = endAngle;
-        public string? Color { get; } = color;
-        public string? Fill { get; } = fill;
-        public double StrokeWidth { get; } = strokeWidth;
-        public string? Group { get; } = group;
-        public string? CanvasId { get; } = canvasId;
-        public nint? DisplayHandle { get; } = displayHandle;
-
-        public ShapeSceneItem Clone() => CloneWithId(Id);
-
-        public ShapeSceneItem CloneWithId(string newId) => new(
-            newId,
-            Kind,
-            new List<(double X, double Y)>(Points),
-            Radius,
-            StartAngle,
-            EndAngle,
-            Color,
-            Fill,
-            StrokeWidth,
-            Group,
-            CanvasId,
-            DisplayHandle);
     }
 
     private const int GWL_EXSTYLE = -20;

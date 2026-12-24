@@ -49,7 +49,7 @@ public sealed class DesktopOverlayProjector
 
     /// <summary>
     /// Removes a dismissed group of shape/pen IDs from the canonical overlay store and immediately re-projects
-    /// overlay state (seam prepared for Wave 2 PR #40 `onShapeGroupDismissed`).
+    /// overlay state (PR #40 Issue #34 unidirectional single source of truth).
     /// </summary>
     public bool HandleShapeGroupDismissed(IReadOnlySet<string> shapeIds)
     {
@@ -57,6 +57,34 @@ public sealed class DesktopOverlayProjector
             return false;
 
         bool removed = _overlay.RemoveShapeGroup(shapeIds);
+        if (removed)
+            _overlay.SyncOverlayState();
+        return removed;
+    }
+
+    /// <summary>
+    /// Removes a dismissed floating label / ink text1 pill from the canonical overlay store and re-projects state (PR #40).
+    /// </summary>
+    public bool HandleLabelDismissed(string labelId)
+    {
+        if (string.IsNullOrWhiteSpace(labelId))
+            return false;
+
+        bool removed = _overlay.RemoveLabel(labelId.Trim());
+        if (removed)
+            _overlay.SyncOverlayState();
+        return removed;
+    }
+
+    /// <summary>
+    /// Removes a dismissed glass platter from the canonical overlay store and re-projects state (PR #40 / #42).
+    /// </summary>
+    public bool HandlePlatterDismissed(string platterId)
+    {
+        if (string.IsNullOrWhiteSpace(platterId))
+            return false;
+
+        bool removed = _overlay.RemovePlatter(platterId.Trim());
         if (removed)
             _overlay.SyncOverlayState();
         return removed;

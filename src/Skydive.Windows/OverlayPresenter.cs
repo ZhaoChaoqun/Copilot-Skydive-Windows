@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using Skydive.Core;
 
 namespace Skydive.Windows;
@@ -165,6 +166,52 @@ public static class BackdropContrastResolver
         double? luma = SampleRelativeLuminanceBgra(bgra, width, height, normalizedX, normalizedY);
         return luma is { } value && value < DarkBackdropThreshold;
     }
+
+    /// <summary>
+    /// Reads whether Windows Apps dark theme is currently enabled via HKCU Personalize\AppsUseLightTheme.
+    /// </summary>
+    public static bool IsWindowsDarkThemeEnabled()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            if (key?.GetValue("AppsUseLightTheme") is int appsUseLight)
+                return appsUseLight == 0;
+        }
+        catch
+        {
+            // Fall back safely to light theme on restricted environments.
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Resolves whether the backdrop around physical click pixel <paramref name="point"/> is dark
+    /// (aligned 1:1 with macOS PR #43 `DesktopSession.resolveClickIsDarkBackdrop(at:)` + cross-display bounds guard).
+    /// Points outside <paramref name="activeFrame"/>.<c>DesktopBounds</c> never clamp to the display edges
+    /// and instead fall back to Windows system appearance.
+    /// </summary>
+    public static bool ResolveClickIsDarkBackdrop(
+        DesktopPixel point,
+        CapturedFrame? activeFrame,
+        bool? systemDarkModeOverride = null)
+    {
+        if (activeFrame is { DesktopBounds.IsValid: true } frame &&
+            frame.EffectiveBackdropJpeg is { Length: > 0 } backdrop &&
+            ClickEffectWindowFilter.ContainsPixel(frame.DesktopBounds, point))
+        {
+            var b = frame.DesktopBounds;
+            double relX = (point.X - b.Left) / (double)b.Width;
+            double relY = (point.Y - b.Top) / (double)b.Height;
+            double nx = Math.Clamp(relX - 0.04, 0.0, 1.0);
+            double ny = Math.Clamp(relY - 0.02, 0.0, 1.0);
+            double? luma = SampleRelativeLuminanceJpeg(backdrop, nx, ny);
+            if (luma.HasValue)
+                return luma.Value < DarkBackdropThreshold;
+        }
+
+        return systemDarkModeOverride ?? IsWindowsDarkThemeEnabled();
+    }
 }
 
 /// <summary>
@@ -175,11 +222,13 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 {
     private readonly Dispatcher _dispatcher;
     private readonly Dictionary<string, (string? Color, string? Background)> _pillContrastCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ClickEffectRippleStore _clickRippleStore = new(ClickEffectStyle.Aurora);
     private volatile DesktopCanvasWindow? _canvas;
     private volatile AgentCursorWindow? _cursor;
     private volatile bool _overlayCapturable = ScreenCaptureService.DefaultOverlayCapturable;
     private int? _activeExternalAppPid;
     private nint _activeDisplayHandle;
+    private PixelRect? _activeDisplayBoundsPhys;
     private ScreenshotMap? _lastCoordinateSpace;
     private bool _inkBgOn;
     private bool _inkBgExplicitOff;
@@ -187,6 +236,18 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     private bool _disposed;
 
     public nint ActiveDisplayHandle => _activeDisplayHandle;
+    public ClickEffectRippleStore ClickRipples => _clickRippleStore;
+    public ClickEffectStyle ClickEffectStyle
+    {
+        get => _clickRippleStore.Style;
+        set => _clickRippleStore.Style = value;
+    }
+
+    /// <summary>When true, live clicks query Win32 window Z-order for crisp window edge-glow bounds (PR #43).</summary>
+    public bool UseLiveWindowLookup { get; set; } = true;
+
+    internal Func<DesktopPixel, LiveWindowLookupResult>? LiveWindowLookupOverrideForTesting { get; set; }
+    internal bool? SystemDarkModeOverrideForTesting { get; set; }
     internal ScreenshotMap? CurrentCoordinateSpaceForTesting => _lastCoordinateSpace;
 
     /// <summary>Optional provider returning the current frontmost external app PID for desktop `ink text1` scoping (PR #25).</summary>
@@ -194,6 +255,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     /// <summary>When true, pen/polyline/line/arrow/circle strokes draw progressively at 60fps with cursor nib tracking.</summary>
     public bool AnimateStrokes { get; set; } = true;
+
+    public event Action<IReadOnlySet<string>>? ShapeGroupDismissed;
+    public event Action<string>? LabelDismissed;
 
     /// <summary>
     /// Controls whether overlay windows (desktop canvas and agent cursor) are visible to screen capture/recording
@@ -366,7 +430,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
         double durationMs = Math.Clamp(totalLength / speedPxPerSec * 1000.0, 80.0, 1500.0);
         int totalSteps = Math.Clamp((int)Math.Round(durationMs / frameMs), 5, 60);
-        string assignedId = string.IsNullOrWhiteSpace(translated.Id) ? $"shape-anim-{Guid.NewGuid():N}"[..18] : translated.Id.Trim();
+        string assignedId = string.IsNullOrWhiteSpace(translated.Id)
+            ? (ShapeSceneItem.IsPenKind(kind) ? $"ink_{Guid.NewGuid():N}"[..12] : $"shape-anim-{Guid.NewGuid():N}"[..18])
+            : translated.Id.Trim();
 
         for (int step = 1; step <= totalSteps; step++)
         {
@@ -436,11 +502,36 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         return result;
     }
 
-    public async Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct)
+    public Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct) =>
+        ShowAgentCursorAsync(pixel, clickPulse, activeFrame: null, ct);
+
+    public async Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CapturedFrame? activeFrame, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
+
+        ClickRipple? ripple = null;
+        if (clickPulse)
+        {
+            if (_clickRippleStore.Style == ClickEffectStyle.Off)
+            {
+                _ = _clickRippleStore.Trigger(pixel.X, pixel.Y);
+            }
+            else
+            {
+                PixelRect? windowRect = ResolveClickTargetWindowRect(pixel, activeFrame);
+                bool isDark = ResolveClickIsDarkBackdrop(pixel, activeFrame);
+                ripple = _clickRippleStore.Trigger(pixel.X, pixel.Y, windowRect, isDark);
+                if (ripple is not null)
+                    ScheduleRippleExpiry(ripple.Id, ripple.DurationSeconds);
+            }
+        }
+
+        PixelRect? owningDisplayBounds = activeFrame is { DesktopBounds.IsValid: true } f &&
+                                         ClickEffectWindowFilter.ContainsPixel(f.DesktopBounds, pixel)
+            ? f.DesktopBounds
+            : null;
 
         await InvokeOnUiAsync(() =>
         {
@@ -448,7 +539,74 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 return;
             var cursor = EnsureCursorOnUi();
             cursor.MoveToPixel(pixel, clickPulse);
+            if (ripple is not null)
+                EnsureCanvasOnUi().TriggerClickRipple(ripple, owningDisplayBounds);
         }, ct).ConfigureAwait(false);
+    }
+
+    public PixelRect? ResolveClickTargetWindowRect(
+        DesktopPixel point,
+        CapturedFrame? activeFrame = null,
+        Func<DesktopPixel, LiveWindowLookupResult>? liveWindowLookup = null)
+    {
+        var lookup = liveWindowLookup ?? LiveWindowLookupOverrideForTesting ?? ClickEffectWindowResolver.ResolveLiveTargetWindow;
+        return ClickEffectWindowFilter.ResolveWithFallback(
+            point,
+            liveLookupEnabled: UseLiveWindowLookup,
+            liveLookup: lookup,
+            fallbackWindowBounds: activeFrame?.WindowBounds);
+    }
+
+    public bool ResolveClickIsDarkBackdrop(DesktopPixel point, CapturedFrame? activeFrame = null) =>
+        BackdropContrastResolver.ResolveClickIsDarkBackdrop(point, activeFrame, SystemDarkModeOverrideForTesting);
+
+    /// <summary>
+    /// Triggers a live Aurora / Spark / Classic click effect at physical pixel <paramref name="point"/>
+    /// (used by tray "预览点击动效" and deterministic UI tests).
+    /// </summary>
+    public ClickRipple? TriggerClickRipple(
+        DesktopPixel point,
+        PixelRect? targetWindowRect = null,
+        bool isDarkBackdrop = false,
+        ClickEffectStyle? overrideStyle = null,
+        PixelRect? owningDisplayBounds = null)
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return null;
+
+        var ripple = _clickRippleStore.Trigger(point.X, point.Y, targetWindowRect, isDarkBackdrop, overrideStyle);
+        if (ripple is null)
+            return null;
+
+        ScheduleRippleExpiry(ripple.Id, ripple.DurationSeconds);
+
+        void RenderOnUi()
+        {
+            if (_disposed)
+                return;
+            EnsureCanvasOnUi().TriggerClickRipple(ripple, owningDisplayBounds);
+        }
+
+        if (_dispatcher.CheckAccess())
+            RenderOnUi();
+        else
+            _dispatcher.Invoke(RenderOnUi);
+
+        return ripple;
+    }
+
+    private void ScheduleRippleExpiry(Guid rippleId, double durationSeconds)
+    {
+        int delayMs = Math.Max(50, (int)Math.Ceiling((durationSeconds + 0.08) * 1000.0));
+        _ = Task.Delay(delayMs).ContinueWith(t =>
+        {
+            _ = t;
+            if (_disposed)
+                return;
+            _clickRippleStore.TryRemove(rippleId);
+            if (!_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
+                _ = _dispatcher.InvokeAsync(() => _canvas?.PruneExpiredClickRipples());
+        }, TaskScheduler.Default);
     }
 
     public async Task HideAgentCursorAsync(CancellationToken ct)
@@ -466,12 +624,25 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     public string DescribeVisibleOverlays() => _canvas?.DescribeVisibleOverlays() ?? string.Empty;
 
     internal DesktopCanvasWindow? CanvasWindowForTesting => _canvas;
+    internal AgentCursorWindow? CursorWindowForTesting => _cursor;
+
+    internal DesktopCanvasWindow EnsureCanvasForTesting() =>
+        _dispatcher.CheckAccess() ? EnsureCanvasOnUi() : _dispatcher.Invoke(EnsureCanvasOnUi);
+
+    internal AgentCursorWindow EnsureCursorForTesting() =>
+        _dispatcher.CheckAccess() ? EnsureCursorOnUi() : _dispatcher.Invoke(EnsureCursorOnUi);
 
     public void UpdateCoordinateSpace(CapturedFrame frame)
     {
         if (frame is null)
             return;
         _lastCoordinateSpace = ResolveScreenshotMap(frame);
+        if (frame.DesktopBounds.IsValid)
+        {
+            _activeDisplayBoundsPhys = frame.DesktopBounds;
+            if (_canvas is { } canvas)
+                canvas.ActiveDisplayBoundsPhysical = frame.DesktopBounds;
+        }
     }
 
     public void SetActiveDisplay(nint displayHandle)
@@ -481,7 +652,11 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             return;
 
         if (_canvas is { } canvas)
+        {
             canvas.ActiveDisplayHandle = displayHandle;
+            if (_activeDisplayBoundsPhys is { IsValid: true } b)
+                canvas.ActiveDisplayBoundsPhysical = b;
+        }
     }
 
     public void SyncOverlayState()
@@ -501,6 +676,30 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         }
 
         return _canvas?.RemoveShapeGroup(shapeIds) ?? false;
+    }
+
+    public bool RemoveLabel(string labelId)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(labelId) ||
+            _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+        {
+            return false;
+        }
+
+        string trimmed = labelId.Trim();
+        _pillContrastCache.Remove(trimmed);
+        return _canvas?.RemoveLabel(trimmed) ?? false;
+    }
+
+    public bool RemovePlatter(string platterId)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(platterId) ||
+            _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+        {
+            return false;
+        }
+
+        return _canvas?.RemovePlatter(platterId.Trim()) ?? false;
     }
 
     public void SetActiveExternalAppPid(int? pid)
@@ -1031,11 +1230,30 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             {
                 Capturable = _overlayCapturable,
                 ActiveExternalAppPid = _activeExternalAppPid,
-                ActiveDisplayHandle = _activeDisplayHandle
+                ActiveDisplayHandle = _activeDisplayHandle,
+                ActiveDisplayBoundsPhysical = _activeDisplayBoundsPhys
             };
+            canvas.ShapeGroupDismissed += OnCanvasShapeGroupDismissed;
+            canvas.LabelDismissed += OnCanvasLabelDismissed;
             _canvas = canvas;
         }
         return canvas;
+    }
+
+    private void OnCanvasShapeGroupDismissed(IReadOnlySet<string> shapeIds)
+    {
+        if (ShapeGroupDismissed is { } handler)
+            handler(shapeIds);
+        else if (RemoveShapeGroup(shapeIds))
+            SyncOverlayState();
+    }
+
+    private void OnCanvasLabelDismissed(string labelId)
+    {
+        if (LabelDismissed is { } handler)
+            handler(labelId);
+        else if (RemoveLabel(labelId))
+            SyncOverlayState();
     }
 
     private AgentCursorWindow EnsureCursorOnUi()

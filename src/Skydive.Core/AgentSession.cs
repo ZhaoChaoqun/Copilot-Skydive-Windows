@@ -1296,7 +1296,7 @@ public sealed class AgentSession : IDisposable
                                         anchoredImagePoint = result.LandedImagePoint ?? anchoredImagePoint;
                                         anchorApp = preActionApp;
                                         anchorWindowTitle = preActionTitle;
-                                        await SafeShowAgentCursorAsync(movedPx, clickPulse: false, turnCt).ConfigureAwait(false);
+                                        await SafeShowAgentCursorAsync(movedPx, clickPulse: false, activeFrame, turnCt).ConfigureAwait(false);
                                     }
                                 }
                                 else if (cmd.Action is ClickAction)
@@ -1304,7 +1304,7 @@ public sealed class AgentSession : IDisposable
                                     DesktopPixel? clickPx = result.LandedPixel ?? anchoredPixel;
                                     (double X, double Y)? clickImg = result.LandedImagePoint ?? anchoredImagePoint;
                                     if (clickPx is { } px)
-                                        await SafeShowAgentCursorAsync(px, clickPulse: true, turnCt).ConfigureAwait(false);
+                                        await SafeShowAgentCursorAsync(px, clickPulse: true, activeFrame, turnCt).ConfigureAwait(false);
                                     if (clickImg is { } pt)
                                         lastClickImagePoint = pt;
 
@@ -1325,7 +1325,7 @@ public sealed class AgentSession : IDisposable
                                         anchoredImagePoint = result.LandedImagePoint ?? anchoredImagePoint;
                                         anchorApp = _desktop.ActiveAppName;
                                         anchorWindowTitle = _desktop.ActiveWindowTitle;
-                                        await SafeShowAgentCursorAsync(px, clickPulse: true, turnCt).ConfigureAwait(false);
+                                        await SafeShowAgentCursorAsync(px, clickPulse: true, activeFrame, turnCt).ConfigureAwait(false);
                                     }
                                 }
                                 else if (cmd.Action is OpenAppAction or OpenUrlAction or FocusWindowAction)
@@ -2227,11 +2227,11 @@ public sealed class AgentSession : IDisposable
         }
     }
 
-    private async Task SafeShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct)
+    private async Task SafeShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CapturedFrame? activeFrame, CancellationToken ct)
     {
         try
         {
-            await _overlay.ShowAgentCursorAsync(pixel, clickPulse, ct).ConfigureAwait(false);
+            await _overlay.ShowAgentCursorAsync(pixel, clickPulse, activeFrame, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

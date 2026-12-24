@@ -183,6 +183,65 @@ public sealed class ScreenCaptureService : IDisposable
         return SetWindowDisplayAffinity(hwnd, capturable ? WDA_NONE : WDA_EXCLUDEFROMCAPTURE);
     }
 
+    public static bool ApplyOverlayCaptureAffinity(nint hwnd, Func<string, string?>? envReader) =>
+        ApplyOverlayCaptureAffinity(hwnd, SkydiveEnvConfig.ResolveOverlayCapturable(envReader));
+
+    internal static bool TryGetWindowDisplayAffinityForTesting(nint hwnd, out uint affinity)
+    {
+        affinity = 0;
+        return hwnd != 0 && GetWindowDisplayAffinity(hwnd, out affinity);
+    }
+
+    internal static bool IsAffinityExcludedFromCapture(uint affinity) => affinity == WDA_EXCLUDEFROMCAPTURE;
+    internal static bool IsAffinityCapturable(uint affinity) => affinity == WDA_NONE;
+
+    public static bool TryGetMonitorBounds(nint hMonitor, out PixelRect bounds)
+    {
+        bounds = GetMonitorBounds(hMonitor);
+        return bounds.IsValid;
+    }
+
+    public static PixelRect GetMonitorBoundsForPoint(DesktopPixel point)
+    {
+        nint hMon = MonitorFromPoint(new NativePoint(point.X, point.Y), MONITOR_DEFAULTTONEAREST);
+        var bounds = GetMonitorBounds(hMon);
+        if (bounds.IsValid)
+            return bounds;
+
+        hMon = MonitorFromPoint(new NativePoint(0, 0), MONITOR_DEFAULTTOPRIMARY);
+        bounds = GetMonitorBounds(hMon);
+        return bounds.IsValid ? bounds : new PixelRect(0, 0, 1920, 1080);
+    }
+
+    /// <summary>
+    /// Resolves the physical center pixel of the active display (preferring cursor/active display over pinned/primary,
+    /// aligned with macOS PR #43 review fix `MenuBarController.activeDisplayCenterCG()`).
+    /// </summary>
+    public static DesktopPixel GetActiveDisplayCenterPhysical(nint? targetMonitorHandle = null)
+    {
+        if (GetCursorPos(out var cursorPt))
+        {
+            nint cursorMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
+            var cursorBounds = GetMonitorBounds(cursorMon);
+            if (cursorBounds.IsValid)
+                return new DesktopPixel(cursorBounds.Left + cursorBounds.Width / 2, cursorBounds.Top + cursorBounds.Height / 2);
+        }
+
+        if (targetMonitorHandle is { } pinned && pinned != 0)
+        {
+            var pinnedBounds = GetMonitorBounds(pinned);
+            if (pinnedBounds.IsValid)
+                return new DesktopPixel(pinnedBounds.Left + pinnedBounds.Width / 2, pinnedBounds.Top + pinnedBounds.Height / 2);
+        }
+
+        nint primary = MonitorFromPoint(new NativePoint(0, 0), MONITOR_DEFAULTTOPRIMARY);
+        var primaryBounds = GetMonitorBounds(primary);
+        if (primaryBounds.IsValid)
+            return new DesktopPixel(primaryBounds.Left + primaryBounds.Width / 2, primaryBounds.Top + primaryBounds.Height / 2);
+
+        return new DesktopPixel(960, 540);
+    }
+
     public static bool ExcludeWindowFromCapture(nint hwnd) =>
         ApplyOverlayCaptureAffinity(hwnd, capturable: false);
 
@@ -1143,6 +1202,14 @@ public sealed class ScreenCaptureService : IDisposable
                 .ConfigureAwait(false)
             : Array.Empty<byte>();
 
+        PixelRect? windowBounds = null;
+        if (raw.Target.WindowHandle != 0)
+        {
+            var wb = ExternalAppTracker.GetWindowBounds(raw.Target.WindowHandle);
+            if (wb.IsValid)
+                windowBounds = wb;
+        }
+
         long frameId = Interlocked.Increment(ref _nextFrameId);
         return new CapturedFrame(
             FrameId: frameId,
@@ -1160,7 +1227,8 @@ public sealed class ScreenCaptureService : IDisposable
             FullImageWidth: raw.Width,
             FullImageHeight: raw.Height,
             LumaThumbnail: raw.LumaThumbnail,
-            BackdropJpeg: jpeg.Length > 0 ? jpeg : null);
+            BackdropJpeg: jpeg.Length > 0 ? jpeg : null,
+            WindowBounds: windowBounds);
     }
 
     private async Task<byte[]> EncodeBgraToJpegTrackedAsync(
@@ -1469,6 +1537,9 @@ public sealed class ScreenCaptureService : IDisposable
 
     [DllImport("user32.dll")]
     private static extern bool SetWindowDisplayAffinity(nint hwnd, uint dwAffinity);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowDisplayAffinity(nint hwnd, out uint pdwAffinity);
 
     [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();

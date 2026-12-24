@@ -44,7 +44,11 @@ public sealed class TrayController : IDisposable
     private readonly MenuItem _speedFastItem;
     private readonly MenuItem _speedBalancedItem;
     private readonly MenuItem _speedDeliberateItem;
+    private readonly Dictionary<Skydive.Core.ClickEffectStyle, MenuItem> _clickEffectItems = new();
+    private readonly MenuItem _clickEffectMenuItem;
+    private readonly MenuItem _previewClickEffectMenuItem;
 
+    private Skydive.Core.ClickEffectStyle _clickEffectStyle = Skydive.Core.ClickEffectStyle.Aurora;
     private nint? _selectedMonitorHandle;
     private nint _hIcon;
     private bool _ownsIcon;
@@ -58,6 +62,8 @@ public sealed class TrayController : IDisposable
     public event Action<bool>? DesktopAgentModeToggled;
     public event Action<bool>? OverlayCapturableToggled;
     public event Action<Skydive.Core.CursorSpeedPreset>? CursorSpeedSelected;
+    public event Action<Skydive.Core.ClickEffectStyle>? ClickEffectStyleSelected;
+    public event Action? PreviewClickEffectRequested;
     public event Action<nint?>? DisplaySelectionChanged;
     public event Action? EmergencyStopRequested;
     public event Action? ClearOverlaysRequested;
@@ -68,7 +74,8 @@ public sealed class TrayController : IDisposable
     public TrayController(
         Window? ownerWindow = null,
         bool desktopAgentModeEnabled = false,
-        bool? overlayCapturable = null)
+        bool? overlayCapturable = null,
+        Skydive.Core.ClickEffectStyle? clickEffectStyle = null)
     {
         if (ownerWindow != null)
         {
@@ -127,6 +134,30 @@ public sealed class TrayController : IDisposable
         speedMenu.Items.Add(_speedBalancedItem);
         speedMenu.Items.Add(_speedDeliberateItem);
 
+        _clickEffectStyle = clickEffectStyle ?? Skydive.Core.ClickEffectStyle.Aurora;
+        _clickEffectMenuItem = new MenuItem { Header = "点击动效" };
+        foreach (var style in Skydive.Core.ClickEffectStyleExtensions.AllStyles)
+        {
+            var captured = style;
+            var styleItem = new MenuItem
+            {
+                Header = Skydive.Core.ClickEffectStyleExtensions.GetMenuTitle(style),
+                IsCheckable = true,
+                IsChecked = _clickEffectStyle == style
+            };
+            styleItem.Click += (_, _) => SelectClickEffectStyle(captured);
+            _clickEffectItems[style] = styleItem;
+            _clickEffectMenuItem.Items.Add(styleItem);
+        }
+        _clickEffectMenuItem.Items.Add(new Separator());
+        _previewClickEffectMenuItem = new MenuItem
+        {
+            Header = "预览点击动效",
+            IsEnabled = _clickEffectStyle != Skydive.Core.ClickEffectStyle.Off
+        };
+        _previewClickEffectMenuItem.Click += (_, _) => PreviewClickEffectRequested?.Invoke();
+        _clickEffectMenuItem.Items.Add(_previewClickEffectMenuItem);
+
         var clearOverlaysItem = new MenuItem { Header = "清除桌面标注" };
         clearOverlaysItem.Click += (_, _) => ClearOverlaysRequested?.Invoke();
 
@@ -150,6 +181,7 @@ public sealed class TrayController : IDisposable
         _contextMenu.Items.Add(_overlayCapturableMenuItem);
         _contextMenu.Items.Add(_displaysMenuItem);
         _contextMenu.Items.Add(speedMenu);
+        _contextMenu.Items.Add(_clickEffectMenuItem);
         _contextMenu.Items.Add(emergencyStopItem);
         _contextMenu.Items.Add(clearOverlaysItem);
         _contextMenu.Items.Add(new Separator());
@@ -244,6 +276,45 @@ public sealed class TrayController : IDisposable
             _speedBalancedItem.IsChecked = preset == Skydive.Core.CursorSpeedPreset.Balanced;
             _speedDeliberateItem.IsChecked = preset == Skydive.Core.CursorSpeedPreset.Deliberate;
         });
+    }
+
+    public Skydive.Core.ClickEffectStyle ClickEffectStyle
+    {
+        get => _clickEffectStyle;
+        set => SetClickEffectStyle(value);
+    }
+
+    public void SetClickEffectStyle(Skydive.Core.ClickEffectStyle style)
+    {
+        _clickEffectStyle = style;
+        RunOnUi(() =>
+        {
+            foreach (var (key, item) in _clickEffectItems)
+                item.IsChecked = key == style;
+            _previewClickEffectMenuItem.IsEnabled = style != Skydive.Core.ClickEffectStyle.Off;
+        });
+    }
+
+    internal bool IsClickEffectItemCheckedForTesting(Skydive.Core.ClickEffectStyle style) =>
+        RunOnUi(() => _clickEffectItems.TryGetValue(style, out var item) && item.IsChecked);
+
+    internal bool IsPreviewClickEffectEnabledForTesting =>
+        RunOnUi(() => _previewClickEffectMenuItem.IsEnabled);
+
+    internal void SelectClickEffectStyleForTesting(Skydive.Core.ClickEffectStyle style) =>
+        RunOnUi(() => SelectClickEffectStyle(style));
+
+    internal void TriggerPreviewClickEffectForTesting() =>
+        RunOnUi(() =>
+        {
+            if (_previewClickEffectMenuItem.IsEnabled)
+                PreviewClickEffectRequested?.Invoke();
+        });
+
+    private void SelectClickEffectStyle(Skydive.Core.ClickEffectStyle style)
+    {
+        SetClickEffectStyle(style);
+        ClickEffectStyleSelected?.Invoke(style);
     }
 
     private void SelectSpeed(Skydive.Core.CursorSpeedPreset preset)

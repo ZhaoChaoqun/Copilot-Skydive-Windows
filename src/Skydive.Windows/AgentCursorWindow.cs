@@ -131,6 +131,9 @@ public sealed class AgentCursorWindow : Window
         set => ApplyCaptureAffinity(value);
     }
 
+    internal nint EnsureHandleForTesting() =>
+        Dispatcher.CheckAccess() ? EnsureCursorWindowReadyOnUi() : Dispatcher.Invoke(EnsureCursorWindowReadyOnUi);
+
     public void ApplyCaptureAffinity(bool capturable)
     {
         _capturable = capturable;
