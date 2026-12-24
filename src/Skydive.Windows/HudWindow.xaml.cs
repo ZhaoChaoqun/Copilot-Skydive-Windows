@@ -1483,7 +1483,7 @@ public partial class HudWindow : Window
         {
             if (host.QaAudioSource is not { } source)
                 throw new InvalidOperationException("QA audio fixture source is not active.");
-            if (!source.IsCaptureActive)
+            if (!source.TryGetActiveCaptureGeneration(out ulong expectedCaptureGen))
                 throw new InvalidOperationException("Voice capture is not active; call start_voice before play_wav.");
 
             string fullPath = System.IO.Path.GetFullPath(wavPath);
@@ -1495,11 +1495,12 @@ public partial class HudWindow : Window
             if (fi.Length <= 0 || fi.Length > MaxFixtureWavBytes)
                 throw new AssistantException($"WAV fixture size ({fi.Length} bytes) exceeds 32 MB limit.");
 
+            long reqStartNs = QAAudioFixtureSource.MonotonicNowNs();
             byte[] raw = await System.IO.File.ReadAllBytesAsync(fullPath, ct).ConfigureAwait(false);
             var chunks = QAWavFixtureDecoder.DecodeTo24kMono40msChunks(raw);
             double timeoutSec = Math.Max(15.0, chunks.Count * 0.040 + 10.0);
 
-            var playbackTask = source.EnqueueWavChunks(playbackId, chunks);
+            var playbackTask = source.EnqueueWavChunks(playbackId, chunks, expectedCaptureGeneration: expectedCaptureGen);
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
             try
@@ -1508,8 +1509,24 @@ public partial class HudWindow : Window
             }
             catch (OperationCanceledException)
             {
+                // Codex R2: never re-await an unbounded task on timeout; cancel & return bounded deterministic outcome!
                 source.CancelPlayback(playbackId);
-                return await playbackTask.ConfigureAwait(false);
+                if (playbackTask.IsCompletedSuccessfully)
+                    return playbackTask.Result;
+                long endNs = QAAudioFixtureSource.MonotonicNowNs();
+                return new QAPlaybackOutcome(
+                    PlaybackId: playbackId,
+                    Ok: false,
+                    Cancelled: true,
+                    TotalFrames: chunks.Count,
+                    DeliveredFrames: 0,
+                    LateFrames: 0,
+                    DroppedFrames: chunks.Count,
+                    MediaDurationMs: chunks.Count * (double)QAWavFixtureDecoder.ChunkMs,
+                    WallDurationMs: Math.Round(Math.Max(0.0, (endNs - reqStartNs) / 1_000_000.0), 2),
+                    StartMonoNs: reqStartNs,
+                    EndMonoNs: endNs,
+                    Error: ct.IsCancellationRequested ? "cancelled" : "timeout");
             }
         }
 

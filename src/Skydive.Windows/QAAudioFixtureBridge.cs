@@ -294,26 +294,37 @@ public sealed class QAAudioFixtureBridge : IDisposable
                 if (line is null)
                     break;
 
-                await inflightSlots.WaitAsync(ct).ConfigureAwait(false);
-                string capturedLine = line;
-                var handler = Task.Run(async () =>
+                // Codex R2 FIFO ordering fix: execute fast state-mutating commands strictly in arrival order on
+                // the connection read loop, and offload ONLY long-running `play_wav` playback asynchronously so
+                // `cancel_playback`/`ui_snapshot`/`interrupt` stay non-blocking while `start_voice`/`stop_voice` never reorder.
+                if (IsAsyncPlaybackCommand(line))
                 {
-                    try
+                    await inflightSlots.WaitAsync(ct).ConfigureAwait(false);
+                    string capturedLine = line;
+                    var handler = Task.Run(async () =>
                     {
-                        string response = await _dispatcher.HandleRequestLineAsync(capturedLine, ct).ConfigureAwait(false);
-                        await WriteResponseAsync(response).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // Connection closed or cancelled.
-                    }
-                    finally
-                    {
-                        inflightSlots.Release();
-                    }
-                });
-                pendingHandlers.RemoveAll(static t => t.IsCompleted);
-                pendingHandlers.Add(handler);
+                        try
+                        {
+                            string response = await _dispatcher.HandleRequestLineAsync(capturedLine, ct).ConfigureAwait(false);
+                            await WriteResponseAsync(response).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // Connection closed or cancelled.
+                        }
+                        finally
+                        {
+                            inflightSlots.Release();
+                        }
+                    });
+                    pendingHandlers.RemoveAll(static t => t.IsCompleted);
+                    pendingHandlers.Add(handler);
+                }
+                else
+                {
+                    string response = await _dispatcher.HandleRequestLineAsync(line, ct).ConfigureAwait(false);
+                    await WriteResponseAsync(response).ConfigureAwait(false);
+                }
             }
         }
         finally
@@ -321,6 +332,9 @@ public sealed class QAAudioFixtureBridge : IDisposable
             try { await Task.WhenAll(pendingHandlers).ConfigureAwait(false); } catch { }
         }
     }
+
+    private static bool IsAsyncPlaybackCommand(string line) =>
+        line.Contains("\"play_wav\"", StringComparison.OrdinalIgnoreCase);
 
     private static async Task<(string? Line, bool ExceededLimit)> ReadBoundedLineAsync(
         StreamReader reader,
