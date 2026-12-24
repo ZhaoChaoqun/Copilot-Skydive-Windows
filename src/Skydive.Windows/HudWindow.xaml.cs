@@ -707,7 +707,7 @@ public partial class HudWindow : Window
         if (!double.IsFinite(width) || width <= 0)
             return;
 
-        var work = SystemParameters.WorkArea;
+        var (_, work) = ResolveCurrentMonitorBoundsInDip();
         double clampedLeft = Math.Clamp(_center - width / 2.0, work.Left, Math.Max(work.Left, work.Right - width));
         if (Math.Abs(Left - clampedLeft) > 0.25)
             Left = clampedLeft;
@@ -763,7 +763,7 @@ public partial class HudWindow : Window
 
     private void PlaceHud(object sender, SizeChangedEventArgs e)
     {
-        var work = SystemParameters.WorkArea;
+        var (_, work) = ResolveCurrentMonitorBoundsInDip();
         Left = Math.Clamp(_center - e.NewSize.Width / 2, work.Left, Math.Max(work.Left, work.Right - e.NewSize.Width));
         if (double.IsFinite(_anchorTop) && Math.Abs(Top - _anchorTop) > 0.25)
             Top = _anchorTop;
@@ -796,20 +796,64 @@ public partial class HudWindow : Window
             Show();
     }
 
+    private (OverlayRect MonitorRect, OverlayRect WorkRect) ResolveCurrentMonitorBoundsInDip(Point? physicalPoint = null)
+    {
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+        double scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+
+        nint hMonitor = nint.Zero;
+        if (physicalPoint is { } pt)
+        {
+            hMonitor = MonitorFromPoint(new NativePoint { X = (int)Math.Round(pt.X), Y = (int)Math.Round(pt.Y) }, MonitorDefaultToNearest);
+        }
+        else
+        {
+            nint hwnd = Volatile.Read(ref _hwnd);
+            if (hwnd == nint.Zero)
+                hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != nint.Zero)
+                hMonitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+        }
+
+        if (hMonitor != nint.Zero)
+        {
+            var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+            if (GetMonitorInfoW(hMonitor, ref info))
+            {
+                var mon = new OverlayRect(
+                    info.Monitor.Left / scaleX,
+                    info.Monitor.Top / scaleY,
+                    (info.Monitor.Right - info.Monitor.Left) / scaleX,
+                    (info.Monitor.Bottom - info.Monitor.Top) / scaleY);
+                var wrk = new OverlayRect(
+                    info.Work.Left / scaleX,
+                    info.Work.Top / scaleY,
+                    (info.Work.Right - info.Work.Left) / scaleX,
+                    (info.Work.Bottom - info.Work.Top) / scaleY);
+                if (mon.IsValid && wrk.IsValid)
+                    return (mon, wrk);
+            }
+        }
+
+        var fallbackWork = SystemParameters.WorkArea;
+        return (
+            new OverlayRect(0, 0, SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight),
+            new OverlayRect(fallbackWork.Left, fallbackWork.Top, fallbackWork.Width, fallbackWork.Height));
+    }
+
     /// <summary>
     /// Toggles HUD visibility via Top-Bar &lt;-&gt; Taskbar directional motion-blur flight (PR #61),
-    /// supporting mid-flight reversal and keeping the main HUD dormant during reveal flights.
+    /// supporting mid-flight reversal, multi-monitor Taskbar anchor resolution, and dormant reveal safety.
     /// </summary>
     private void ToggleHudWithFlight()
     {
-        var work = SystemParameters.WorkArea;
-        var monitorRect = new OverlayRect(0, 0, SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight);
-        var workRect = new OverlayRect(work.Left, work.Top, work.Width, work.Height);
+        var (monitorRect, workRect) = ResolveCurrentMonitorBoundsInDip();
 
         double w = ActualWidth > 0 ? ActualWidth : (DesiredSize.Width > 0 ? DesiredSize.Width : 308.0);
         double h = ActualHeight > 0 ? ActualHeight : (DesiredSize.Height > 0 ? DesiredSize.Height : 66.0);
-        double centerX = double.IsFinite(_center) ? _center : work.Left + work.Width * 0.5;
-        double centerY = (double.IsFinite(_anchorTop) ? _anchorTop : work.Top + 8.0) + h * 0.5;
+        double centerX = double.IsFinite(_center) ? _center : workRect.Left + workRect.Width * 0.5;
+        double centerY = (double.IsFinite(_anchorTop) ? _anchorTop : workRect.Top + 8.0) + h * 0.5;
         var composerCenter = new OverlayPoint(centerX, centerY);
 
         bool isActiveBlossom = ActiveOrbHost.Visibility == Visibility.Visible;
@@ -877,8 +921,18 @@ public partial class HudWindow : Window
 
     private void OrbMouseMove(object sender, MouseEventArgs e)
     {
-        if (!_isOrbPointerCaptured || e.LeftButton != MouseButtonState.Pressed)
+        if (!_isOrbPointerCaptured)
             return;
+
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            // Release capture & elastic flex cleanly if left button was released outside window (Claude P1).
+            _isOrbPointerCaptured = false;
+            _orbDragged = false;
+            OrbStage.ReleaseMouseCapture();
+            BlossomSurface.SetDragFlex(BlossomFlexState.Zero);
+            return;
+        }
 
         Point curScreen = PointToScreen(e.GetPosition(this));
         var dpi = VisualTreeHelper.GetDpi(this);
@@ -904,9 +958,15 @@ public partial class HudWindow : Window
 
         if (_orbDragged)
         {
-            var work = SystemParameters.WorkArea;
-            double newLeft = Math.Clamp(_orbDragStartLeft + totalDxDip, work.Left, Math.Max(work.Left, work.Right - ActualWidth));
-            double newTop = Math.Clamp(_orbDragStartTop + totalDyDip, work.Top, Math.Max(work.Top, work.Bottom - ActualHeight));
+            // Clamp against full multi-monitor virtual desktop + destination monitor work area so Blossom
+            // drags freely across all monitors (Claude + Codex P1).
+            var (_, targetWork) = ResolveCurrentMonitorBoundsInDip(curScreen);
+            double vLeft = Math.Min(SystemParameters.VirtualScreenLeft, targetWork.Left);
+            double vTop = Math.Min(SystemParameters.VirtualScreenTop, targetWork.Top);
+            double vRight = Math.Max(SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth, targetWork.Right);
+            double vBottom = Math.Max(SystemParameters.VirtualScreenTop + SystemParameters.VirtualScreenHeight, targetWork.Bottom);
+            double newLeft = Math.Clamp(_orbDragStartLeft + totalDxDip, vLeft, Math.Max(vLeft, vRight - ActualWidth));
+            double newTop = Math.Clamp(_orbDragStartTop + totalDyDip, vTop, Math.Max(vTop, vBottom - ActualHeight));
             Left = newLeft;
             Top = newTop;
             _center = Left + ActualWidth / 2.0;
@@ -931,7 +991,15 @@ public partial class HudWindow : Window
         if (!_isOrbPointerCaptured)
             return;
 
-        bool wasDragged = _orbDragged;
+        // Re-verify final pointer displacement on release so a fast flick skipping MouseMove never mis-triggers Stop (Codex P1).
+        Point releaseScreen = PointToScreen(e.GetPosition(this));
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+        double scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+        bool movedPastThreshold = Math.Abs((releaseScreen.X - _orbDownPos.X) / scaleX) > 4.0 ||
+                                  Math.Abs((releaseScreen.Y - _orbDownPos.Y) / scaleY) > 4.0;
+
+        bool wasDragged = _orbDragged || movedPastThreshold;
         double releaseVx = _orbLastVelDipX;
         double releaseVy = _orbLastVelDipY;
         _isOrbPointerCaptured = false;
@@ -1029,7 +1097,11 @@ public partial class HudWindow : Window
     {
         if (UseDesktopAgent)
         {
-            if (!_agentHost!.VoiceActive) SetEditor(false);
+            if (!_agentHost!.VoiceActive)
+            {
+                CancelFlightAndShowImmediate();
+                SetEditor(false);
+            }
             try
             {
                 await _agentHost.ToggleVoiceAsync();
@@ -1041,7 +1113,11 @@ public partial class HudWindow : Window
             return;
         }
 
-        if (!Assistant.VoiceActive) SetEditor(false);
+        if (!Assistant.VoiceActive)
+        {
+            CancelFlightAndShowImmediate();
+            SetEditor(false);
+        }
         await Assistant.ToggleVoiceAsync();
     }
 
@@ -1233,6 +1309,8 @@ public partial class HudWindow : Window
     internal void OpenPanel(bool locate = false, bool attach = false)
     {
         if (Assistant.StopButton.IsEnabled || _agentBusy) return;
+        _isAwaitingRevealFlight = false;
+        _flightController?.CancelActiveFlight(invokeCompletion: false);
         ShowMessage("");
         Hide();
         Panel.Pages.SelectedIndex = locate ? 1 : 0;
@@ -1244,7 +1322,7 @@ public partial class HudWindow : Window
     private void ReturnToHud(object sender, RoutedEventArgs e)
     {
         Panel.HideTools();
-        Show();
+        CancelFlightAndShowImmediate();
         SetEditor(Draft.Text.Length > 0);
     }
 
@@ -1291,6 +1369,15 @@ public partial class HudWindow : Window
         return nint.Zero;
     }
 
+    private const uint MonitorDefaultToNearest = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeRect
     {
@@ -1299,6 +1386,24 @@ public partial class HudWindow : Window
         public int Right;
         public int Bottom;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int Size;
+        public NativeRect Monitor;
+        public NativeRect Work;
+        public uint Flags;
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint MonitorFromWindow(nint hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint MonitorFromPoint(NativePoint pt, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool GetMonitorInfoW(nint hMonitor, ref MonitorInfo lpmi);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool IsWindowVisible(nint hwnd);

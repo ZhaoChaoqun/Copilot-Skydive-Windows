@@ -151,8 +151,7 @@ public sealed class ComposerFlightController : IDisposable
         _clock.Restart();
 
         var carrier = EnsureCarrierWindowOnUi();
-        carrier.Width = _carrierSize.Width;
-        carrier.Height = _carrierSize.Height;
+        carrier.SetCarrierSize(_carrierSize.Width, _carrierSize.Height);
 
         _lastSample = _activeTrajectory.Sample(0.0, _carrierSize.Width, _carrierSize.Height);
         PositionAndRenderCarrierOnUi(carrier, _lastSample);
@@ -292,7 +291,7 @@ public sealed class ComposerFlightController : IDisposable
     {
         carrier.Left = sample.CenterX - _carrierSize.Width * 0.5;
         carrier.Top = sample.CenterY - _carrierSize.Height * 0.5;
-        carrier.RenderFlightSample(sample, _capsuleWidth, _capsuleHeight, _blossomDiameter);
+        carrier.RenderFlightSample(sample, _carrierSize.Width, _carrierSize.Height, _capsuleWidth, _capsuleHeight, _blossomDiameter);
     }
 
     public void Dispose()
@@ -327,9 +326,14 @@ public sealed class ComposerFlightController : IDisposable
         private const int WsExTransparent = 0x00000020;
         private const int WsExToolWindow = 0x00000080;
         private const int WsExNoActivate = 0x08000000;
+        private const int WmMouseActivate = 0x0021;
+        private const int MaNoActivate = 3;
+        private const int WmNcHitTest = 0x0084;
+        private const int HtTransparent = -1;
 
         private readonly FlightSurfaceVisualElement _surface = new();
         private bool _capturable;
+        private nint _carrierHwnd;
 
         public FlightCarrierWindow(bool capturable)
         {
@@ -347,14 +351,49 @@ public sealed class ComposerFlightController : IDisposable
             SourceInitialized += OnSourceInitialized;
         }
 
+        public void SetCarrierSize(double width, double height)
+        {
+            Width = width;
+            Height = height;
+            _surface.Width = width;
+            _surface.Height = height;
+        }
+
         private void OnSourceInitialized(object? sender, EventArgs e)
         {
             nint hwnd = new WindowInteropHelper(this).Handle;
             if (hwnd == nint.Zero)
                 return;
+            _carrierHwnd = hwnd;
+            if (HwndSource.FromHwnd(hwnd) is { } source)
+                source.AddHook(CarrierWndProc);
             int exStyle = GetWindowLongW(hwnd, GwlExStyle);
             _ = SetWindowLongW(hwnd, GwlExStyle, exStyle | WsExNoActivate | WsExTransparent | WsExToolWindow);
             ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, _capturable);
+        }
+
+        private static nint CarrierWndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
+        {
+            if (msg == WmMouseActivate)
+            {
+                handled = true;
+                return (nint)MaNoActivate;
+            }
+            if (msg == WmNcHitTest)
+            {
+                handled = true;
+                return (nint)HtTransparent;
+            }
+            return nint.Zero;
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            if (_carrierHwnd != nint.Zero && HwndSource.FromHwnd(_carrierHwnd) is { } source)
+                source.RemoveHook(CarrierWndProc);
+            _carrierHwnd = nint.Zero;
+            SourceInitialized -= OnSourceInitialized;
+            base.OnClosed(e);
         }
 
         public void ApplyCaptureAffinity(bool capturable)
@@ -367,10 +406,12 @@ public sealed class ComposerFlightController : IDisposable
 
         public void RenderFlightSample(
             ComposerFlightSample sample,
+            double carrierWidth,
+            double carrierHeight,
             double capsuleWidth,
             double capsuleHeight,
             double blossomDiameter) =>
-            _surface.RenderSample(sample, capsuleWidth, capsuleHeight, blossomDiameter);
+            _surface.RenderSample(sample, carrierWidth, carrierHeight, capsuleWidth, capsuleHeight, blossomDiameter);
 
         public void ClearSurface() => _surface.Clear();
 
@@ -407,12 +448,14 @@ public sealed class ComposerFlightController : IDisposable
 
         public void RenderSample(
             ComposerFlightSample sample,
+            double carrierWidth,
+            double carrierHeight,
             double capsuleWidth,
             double capsuleHeight,
             double blossomDiameter)
         {
-            double w = ActualWidth > 0 ? ActualWidth : Width;
-            double h = ActualHeight > 0 ? ActualHeight : Height;
+            double w = ActualWidth > 0 ? ActualWidth : (double.IsFinite(Width) && Width > 0 ? Width : carrierWidth);
+            double h = ActualHeight > 0 ? ActualHeight : (double.IsFinite(Height) && Height > 0 ? Height : carrierHeight);
             if (!double.IsFinite(w) || !double.IsFinite(h) || w < 8 || h < 8 || sample.Opacity <= 0.004)
             {
                 Clear();
