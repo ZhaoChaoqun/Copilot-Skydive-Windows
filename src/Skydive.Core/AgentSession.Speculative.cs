@@ -59,6 +59,10 @@ public sealed partial class AgentSession
     private readonly HashSet<string> _stoppedOrSupersededUtteranceIds = new(StringComparer.Ordinal);
     private readonly Queue<string> _stoppedOrSupersededUtteranceOrder = new();
     private int _pendingAnonymousCancelledFinalCount;
+    public const double DefaultSpeechStoppedFinalTimeoutSeconds = 5.0;
+    internal double SpeechStoppedFinalTimeoutSeconds = DefaultSpeechStoppedFinalTimeoutSeconds;
+    private CancellationTokenSource? _speechStoppedWatchdogCts;
+    private ulong _speechStoppedWatchdogGeneration;
 
     private PendingSpeculativeTurn? _pendingSpeculativeTurn;
     private int _speculativeMismatchStreak;
@@ -68,6 +72,7 @@ public sealed partial class AgentSession
     private bool _isPromotingSpeculative;
 
     internal bool HasPendingSpeculativeTurnForTesting { get { lock (_speculativeGate) return _pendingSpeculativeTurn is not null; } }
+    internal bool IsSpeechStoppedWatchdogArmedForTesting { get { lock (_voiceStateGate) return _speechStoppedWatchdogCts is not null; } }
     internal int SpeculativeMismatchStreakForTesting { get { lock (_speculativeGate) return _speculativeMismatchStreak; } }
     internal double? SpeculativeMismatchCooldownUntilForTesting { get { lock (_speculativeGate) return _speculativeMismatchCooldownUntil; } }
     internal string? ActiveUtteranceIdForTesting { get { lock (_voiceStateGate) return _activeUtteranceId; } }
@@ -210,6 +215,7 @@ public sealed partial class AgentSession
 
     public void OnVoiceSessionStarted()
     {
+        CancelSpeechStoppedWatchdog();
         DiscardPendingSpeculative(reason: "cancelled");
         ResetSpeculativeMismatchBackoff();
         CancelSpeculativePromotionInFlight();
@@ -235,6 +241,7 @@ public sealed partial class AgentSession
 
         if (isMuted)
         {
+            CancelSpeechStoppedWatchdog();
             DiscardPendingSpeculative(reason: "cancelled");
             CancelSpeculativePromotionInFlight();
             if (!hadActive)
@@ -245,6 +252,7 @@ public sealed partial class AgentSession
     public void OnVoiceDisconnected(string reason)
     {
         _ = reason;
+        CancelSpeechStoppedWatchdog();
         DiscardPendingSpeculative(reason: "cancelled");
         ResetSpeculativeMismatchBackoff();
         CancelSpeculativePromotionInFlight();
@@ -312,6 +320,7 @@ public sealed partial class AgentSession
 
         if (belongsToActive)
         {
+            CancelSpeechStoppedWatchdog();
             DiscardPendingSpeculative(reason: "cancelled");
             ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: false);
             UpdateSnapshot(s => s with
@@ -333,6 +342,7 @@ public sealed partial class AgentSession
         if (HasActiveTurn)
             return;
 
+        CancelSpeechStoppedWatchdog();
         bool activeVoice;
         bool muted;
         lock (_voiceStateGate)
@@ -361,6 +371,12 @@ public sealed partial class AgentSession
     public void OnVoiceSpeechStarted(string? utteranceId = null)
     {
         _ = utteranceId;
+        lock (_voiceStateGate)
+        {
+            if (!_voiceSessionActive || _voiceMuted)
+                return;
+        }
+        CancelSpeechStoppedWatchdog();
         DiscardPendingSpeculative(reason: "cancelled");
         if (HasActiveTurn || IsPromotingSpeculative)
             return;
@@ -387,6 +403,8 @@ public sealed partial class AgentSession
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
         lock (_voiceStateGate)
         {
+            if (!_voiceSessionActive || _voiceMuted)
+                return;
             if (normalizedItemId is not null)
             {
                 if (_cancelledUtteranceIds.Contains(normalizedItemId) ||
@@ -427,6 +445,8 @@ public sealed partial class AgentSession
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
         lock (_voiceStateGate)
         {
+            if (!_voiceSessionActive || _voiceMuted)
+                return;
             if (normalizedItemId is not null)
             {
                 if (_cancelledUtteranceIds.Contains(normalizedItemId) ||
@@ -466,6 +486,8 @@ public sealed partial class AgentSession
 
         lock (_voiceStateGate)
         {
+            if (!_voiceSessionActive || _voiceMuted)
+                return;
             _voiceUtteranceActive = false;
             shouldTransition = !HasActiveTurn && !IsPromotingSpeculative;
             if (shouldTransition)
@@ -487,17 +509,123 @@ public sealed partial class AgentSession
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = _monotonicNowProvider();
 
+        // PR #65 anti-flicker: keep HUD visually in Listening (cyan) until a real turn starts so coughs / empty ASR
+        // never cause cyan -> purple -> cyan flicker, backed by a 5.0s generation-keyed watchdog for orphaned finals.
         UpdateSnapshot(s => s with
         {
-            State = AgentSessionState.Thinking,
-            StatusText = "转写中…",
+            State = AgentSessionState.Listening,
+            StatusText = "正在聆听…",
             VoiceActive = true
         });
         _transcriptFeedback.ShowTranscribing(currentPartial);
+        ArmSpeechStoppedWatchdog();
 
         string trimmedPartial = currentPartial.Trim();
         if (trimmedPartial.Length > 0)
             MaybeLaunchSpeculativeInference(trimmedPartial, utteranceMetrics, SpeculativeTriggerSource.SpeechStopped);
+    }
+
+    private void CancelSpeechStoppedWatchdog()
+    {
+        CancellationTokenSource? toCancel;
+        lock (_voiceStateGate)
+        {
+            unchecked { _speechStoppedWatchdogGeneration++; }
+            toCancel = _speechStoppedWatchdogCts;
+            _speechStoppedWatchdogCts = null;
+        }
+        if (toCancel is not null)
+        {
+            TryCancel(toCancel);
+            toCancel.Dispose();
+        }
+    }
+
+    private void ArmSpeechStoppedWatchdog()
+    {
+        CancellationTokenSource? previous;
+        CancellationTokenSource cts;
+        ulong generation;
+        double timeoutSeconds = Math.Max(0.01, SpeechStoppedFinalTimeoutSeconds);
+
+        lock (_voiceStateGate)
+        {
+            if (_disposed)
+                return;
+            unchecked { _speechStoppedWatchdogGeneration++; }
+            generation = _speechStoppedWatchdogGeneration;
+            previous = _speechStoppedWatchdogCts;
+            cts = new CancellationTokenSource();
+            _speechStoppedWatchdogCts = cts;
+        }
+
+        if (previous is not null)
+        {
+            TryCancel(previous);
+            previous.Dispose();
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(timeoutSeconds), cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            if (cts.IsCancellationRequested || _disposed)
+                return;
+
+            HandleSpeechStoppedWatchdogTimeout(generation, timeoutSeconds);
+        });
+    }
+
+    private void HandleSpeechStoppedWatchdogTimeout(ulong expectedGeneration, double timeoutSeconds)
+    {
+        bool activeVoice;
+        bool muted;
+        lock (_voiceStateGate)
+        {
+            if (_disposed || _speechStoppedWatchdogGeneration != expectedGeneration)
+                return;
+            var expiredCts = _speechStoppedWatchdogCts;
+            _speechStoppedWatchdogCts = null;
+            expiredCts?.Dispose();
+
+            if (!_awaitingVoiceUtteranceFinal || HasActiveTurn || IsPromotingSpeculative || _voiceUtteranceActive)
+                return;
+
+            if (!string.IsNullOrEmpty(_activeUtteranceId))
+                RecordCancelledUtteranceIdLocked(_activeUtteranceId);
+            else
+                _pendingAnonymousCancelledFinalCount++;
+
+            _awaitingVoiceUtteranceFinal = false;
+            _activeUtteranceId = null;
+            _transcriptBuffer = string.Empty;
+            activeVoice = _voiceSessionActive;
+            muted = _voiceMuted;
+        }
+
+        DiscardPendingSpeculative(reason: "cancelled");
+        ClearPrefetchedFrame();
+        lock (_latencyGate)
+            _lastSpeechStoppedAtMonotonic = null;
+        _transcriptFeedback.Clear();
+        UpdateSnapshot(s => s with
+        {
+            State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
+            StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
+            LiveTranscript = string.Empty,
+            VoiceActive = activeVoice
+        });
+        _telemetry.RecordEvent("voice.speech_stopped_timeout", Snapshot.TurnId, new Dictionary<string, object?>
+        {
+            ["timeout_seconds"] = timeoutSeconds
+        });
     }
 
     /// <summary>
@@ -631,6 +759,7 @@ public sealed partial class AgentSession
             if (!belongsToActiveUtterance)
                 return null;
 
+            CancelSpeechStoppedWatchdog();
             DiscardPendingSpeculative(reason: "empty_final");
             ClearPrefetchedFrame();
             lock (_latencyGate)
@@ -651,6 +780,7 @@ public sealed partial class AgentSession
         }
 
         // 3. Non-empty final transcript: clear active utterance lock if it belongs to current utterance.
+        bool clearedAwaiting = false;
         lock (_voiceStateGate)
         {
             bool belongsToCurrent = normalizedItemId is null ||
@@ -661,9 +791,12 @@ public sealed partial class AgentSession
                 _awaitingVoiceUtteranceFinal = false;
                 _voiceUtteranceActive = false;
                 _activeUtteranceId = null;
+                clearedAwaiting = true;
             }
             _transcriptBuffer = text;
         }
+        if (clearedAwaiting)
+            CancelSpeechStoppedWatchdog();
 
         // 4. Active-turn barge-in guard (PR #39).
         if (HasActiveTurn)
@@ -739,6 +872,8 @@ public sealed partial class AgentSession
                 shouldCancelOnset = true;
             }
         }
+        if (shouldCancelOnset)
+            CancelSpeechStoppedWatchdog();
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = null;
         _transcriptFeedback.Clear();

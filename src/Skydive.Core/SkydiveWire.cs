@@ -468,7 +468,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             "read_memory" => new WireCommand(lineIndex, line, "read_memory", ParseReadMemory(rest)),
             "patch_memory" => new WireCommand(lineIndex, line, "patch_memory", ParsePatchMemory(rest)),
             "say" => new WireCommand(lineIndex, line, "say", ParseSay(rest)),
-            "done" or "stop" => new WireCommand(lineIndex, line, "done", ParseNoArgs(line, verb, static () => new DoneAction())),
+            "done" or "stop" or "hangup" => new WireCommand(lineIndex, line, "done", ParseNoArgs(line, verb, static () => new DoneAction())),
             "show_card" => new WireCommand(lineIndex, line, "show_card", ParseShowCard(rest)),
             "clear_cards" => new WireCommand(lineIndex, line, "clear_cards", ParseNoArgs(line, "clear_cards", static () => new ClearCardsAction())),
             "highlight" => new WireCommand(lineIndex, line, "highlight", ParseHighlight(rest)),
@@ -2508,7 +2508,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
     private static WireCommand ParseCanvasCommand(int lineIndex, string line, string rest)
     {
         if (string.IsNullOrWhiteSpace(rest))
-            throw new AssistantException("canvas requires subcommand: open, close, or list.");
+            throw new AssistantException("canvas requires subcommand: open, close, clear, focus, move, resize, rename, or list.");
 
         var tokens = TokenizeRespectingQuotes(rest);
         string op = tokens[0].Text.ToLowerInvariant();
@@ -2519,22 +2519,147 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             return new WireCommand(lineIndex, line, "canvas_list", new CanvasAction("list"));
         }
 
-        if (op == "close")
+        if (op is "close" or "clear" or "focus")
         {
             if (tokens.Count == 1)
-                return new WireCommand(lineIndex, line, "canvas", new CanvasAction("close"));
+                return new WireCommand(lineIndex, line, "canvas", new CanvasAction(op));
             if (tokens.Count == 2)
             {
                 string id = tokens[1].Text;
                 if (!tokens[1].WasQuoted && id.StartsWith("id=", StringComparison.OrdinalIgnoreCase))
                     id = UnquoteValueIfNeeded(id[3..]);
-                return new WireCommand(lineIndex, line, "canvas", new CanvasAction("close", Id: RequireNonEmpty(id, "canvas id")));
+                return new WireCommand(lineIndex, line, "canvas", new CanvasAction(op, Id: RequireNonEmpty(id, "canvas id")));
             }
             if (tokens.Count == 3 && tokens[1].Text.Equals("id", StringComparison.OrdinalIgnoreCase))
             {
-                return new WireCommand(lineIndex, line, "canvas", new CanvasAction("close", Id: RequireNonEmpty(tokens[2].Text, "canvas id")));
+                return new WireCommand(lineIndex, line, "canvas", new CanvasAction(op, Id: RequireNonEmpty(tokens[2].Text, "canvas id")));
             }
-            throw new AssistantException("canvas close accepts at most one id argument.");
+            throw new AssistantException($"canvas {op} accepts at most one id argument.");
+        }
+
+        if (op == "rename")
+        {
+            string? renameId = null;
+            string? renameTitle = null;
+            var pos = new List<ParsedToken>();
+            for (int i = 1; i < tokens.Count; i++)
+            {
+                if (IsKnownAttributeStart(tokens, i, ["id", "title"]))
+                {
+                    var (key, val, nextIndex) = ReadAttribute(tokens, i, "canvas rename");
+                    i = nextIndex;
+                    if (key == "id") renameId = RequireNonEmpty(val, "canvas id");
+                    else renameTitle = RequireNonEmpty(val, "canvas title");
+                }
+                else
+                {
+                    pos.Add(tokens[i]);
+                }
+            }
+            int pi = 0;
+            if (renameId is null && pos.Count >= 2)
+                renameId = RequireNonEmpty(pos[pi++].Text, "canvas id");
+            if (renameTitle is null && pi < pos.Count)
+                renameTitle = RequireNonEmpty(string.Join(" ", pos.Skip(pi).Select(t => t.Text)), "canvas title");
+            if (string.IsNullOrWhiteSpace(renameTitle))
+                throw new AssistantException("canvas rename requires a non-empty title.");
+            return new WireCommand(lineIndex, line, "canvas", new CanvasAction("rename", Id: renameId, Title: renameTitle));
+        }
+
+        if (op == "move")
+        {
+            string? moveId = null;
+            double? mx = null;
+            double? my = null;
+            var pos = new List<ParsedToken>();
+            for (int i = 1; i < tokens.Count; i++)
+            {
+                if (IsKnownAttributeStart(tokens, i, ["id", "x", "y"]))
+                {
+                    var (key, val, nextIndex) = ReadAttribute(tokens, i, "canvas move");
+                    i = nextIndex;
+                    if (key == "id") moveId = RequireNonEmpty(val, "canvas id");
+                    else if (key == "x") mx = ParseStrictNumber(val, "canvas x");
+                    else my = ParseStrictNumber(val, "canvas y");
+                }
+                else
+                {
+                    pos.Add(tokens[i]);
+                }
+            }
+            int pi = 0;
+            if (moveId is null && pi < pos.Count && (pos[pi].WasQuoted || (!TryParseStrictNumber(pos[pi].Text, out _) && !pos[pi].Text.Contains(','))))
+                moveId = RequireNonEmpty(pos[pi++].Text, "canvas id");
+            if ((!mx.HasValue || !my.HasValue) && pi < pos.Count)
+            {
+                if (pos.Count - pi == 1 && pos[pi].Text.Contains(','))
+                {
+                    (double px, double py) = ParseCoordinatePair(pos[pi].Text, "canvas move");
+                    mx = px;
+                    my = py;
+                }
+                else if (pos.Count - pi == 2)
+                {
+                    mx = ParseStrictNumber(pos[pi++].Text, "canvas x");
+                    my = ParseStrictNumber(pos[pi++].Text, "canvas y");
+                }
+                else
+                {
+                    throw new AssistantException("canvas move requires x,y or x y coordinates.");
+                }
+            }
+            if (!mx.HasValue || !my.HasValue || !double.IsFinite(mx.Value) || !double.IsFinite(my.Value))
+                throw new AssistantException("canvas move requires finite x and y coordinates.");
+            return new WireCommand(lineIndex, line, "canvas", new CanvasAction("move", Id: moveId, X: mx, Y: my));
+        }
+
+        if (op == "resize")
+        {
+            string? resizeId = null;
+            double? rw = null;
+            double? rh = null;
+            var pos = new List<ParsedToken>();
+            for (int i = 1; i < tokens.Count; i++)
+            {
+                if (IsKnownAttributeStart(tokens, i, ["id", "w", "width", "h", "height"]))
+                {
+                    var (key, val, nextIndex) = ReadAttribute(tokens, i, "canvas resize");
+                    i = nextIndex;
+                    if (key == "id") resizeId = RequireNonEmpty(val, "canvas id");
+                    else if (key is "w" or "width") rw = ParsePositiveNumber(val, "canvas w");
+                    else rh = ParsePositiveNumber(val, "canvas h");
+                }
+                else
+                {
+                    pos.Add(tokens[i]);
+                }
+            }
+            int pi = 0;
+            if (resizeId is null && pi < pos.Count && (pos[pi].WasQuoted || (!TryParseStrictNumber(pos[pi].Text, out _) && !pos[pi].Text.Contains(','))))
+                resizeId = RequireNonEmpty(pos[pi++].Text, "canvas id");
+            if ((!rw.HasValue || !rh.HasValue) && pi < pos.Count)
+            {
+                if (pos.Count - pi == 1 && pos[pi].Text.Contains(','))
+                {
+                    (double pw, double ph) = ParseCoordinatePair(pos[pi].Text, "canvas resize");
+                    if (pw <= 0 || ph <= 0)
+                        throw new AssistantException("canvas resize requires positive width and height.");
+                    rw = pw;
+                    rh = ph;
+                }
+                else if (pos.Count - pi == 2)
+                {
+                    rw = ParsePositiveNumber(pos[pi++].Text, "canvas w");
+                    rh = ParsePositiveNumber(pos[pi++].Text, "canvas h");
+                }
+                else
+                {
+                    throw new AssistantException("canvas resize requires positive w and h.");
+                }
+            }
+            if (!rw.HasValue || !rh.HasValue || !double.IsFinite(rw.Value) || !double.IsFinite(rh.Value) || rw.Value <= 0 || rh.Value <= 0)
+                throw new AssistantException("canvas resize requires finite positive width and height.");
+            return new WireCommand(lineIndex, line, "canvas", new CanvasAction("resize", Id: resizeId, Width: rw, Height: rh));
         }
 
         if (op != "open")

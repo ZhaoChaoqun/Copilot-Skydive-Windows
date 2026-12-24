@@ -532,6 +532,194 @@ public sealed class InkLayerEngine
         }
     }
 
+    /// <summary>
+    /// Cancels any dangling unclosed interactive ink tool gesture (e.g. pen/eraser/selection down without up)
+    /// across all displays without disturbing committed strokes or texts (PR #66 P2).
+    /// </summary>
+    public void CancelActiveTools()
+    {
+        lock (_gate)
+        {
+            foreach (var st in _statesByDisplay.Values)
+            {
+                st.ActiveTool = null;
+                st.ActiveStroke = null;
+                st.ActiveStrokePoints.Clear();
+                st.BgPositionedPoint = null;
+                st.SelectionStartPoint = null;
+                st.Cursor = st.Cursor with { ActiveTool = null };
+            }
+        }
+    }
+
+    /// <summary>
+    /// Clears strokes and <c>ink text1</c> entries strictly owned by <paramref name="canvasId"/> without
+    /// disturbing other floating canvases or desktop-scoped annotations (PR #66).
+    /// </summary>
+    public (int StrokesRemoved, int TextsRemoved) ClearCanvasInk(
+        string canvasId,
+        nint? displayHandle = null,
+        bool allDisplays = true)
+    {
+        if (string.IsNullOrWhiteSpace(canvasId))
+            return (0, 0);
+        string targetId = canvasId.Trim();
+        lock (_gate)
+        {
+            nint[] targets = allDisplays
+                ? _statesByDisplay.Keys.Union(_stashedTextsByStreamingId.Keys).ToArray()
+                : [displayHandle ?? _activeDisplayHandle];
+
+            int strokesRemoved = 0;
+            int textsRemoved = 0;
+            foreach (nint display in targets)
+            {
+                if (_stashedTextsByStreamingId.TryGetValue(display, out var stashMap))
+                {
+                    foreach (Guid streamId in stashMap.Keys.ToArray())
+                    {
+                        var kept = stashMap[streamId]
+                            .Where(t => !string.Equals(t.CanvasId, targetId, StringComparison.OrdinalIgnoreCase))
+                            .ToList();
+                        if (kept.Count == 0)
+                            stashMap.Remove(streamId);
+                        else
+                            stashMap[streamId] = kept;
+                    }
+                    if (stashMap.Count == 0)
+                        _stashedTextsByStreamingId.Remove(display);
+                }
+
+                if (!_statesByDisplay.TryGetValue(display, out var st))
+                    continue;
+
+                var removedStrokeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = st.Strokes.Count - 1; i >= 0; i--)
+                {
+                    if (string.Equals(st.Strokes[i].CanvasId, targetId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        removedStrokeIds.Add(st.Strokes[i].Id);
+                        st.Strokes.RemoveAt(i);
+                        strokesRemoved++;
+                    }
+                }
+                if (removedStrokeIds.Count > 0)
+                    st.SelectedStrokeIds.ExceptWith(removedStrokeIds);
+
+                for (int i = st.Texts.Count - 1; i >= 0; i--)
+                {
+                    if (string.Equals(st.Texts[i].CanvasId, targetId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Guid removedId = st.Texts[i].Id;
+                        st.Texts.RemoveAt(i);
+                        textsRemoved++;
+                        if (_stashedTextsByStreamingId.TryGetValue(display, out var map))
+                        {
+                            map.Remove(removedId);
+                            if (map.Count == 0)
+                                _stashedTextsByStreamingId.Remove(display);
+                        }
+                    }
+                }
+            }
+            return (strokesRemoved, textsRemoved);
+        }
+    }
+
+    /// <summary>
+    /// Remaps and migrates strokes and <c>ink text1</c> entries bound to <paramref name="canvasId"/> when a
+    /// floating canvas is moved/resized or dragged across displays (PR #66 cross-display drag sync).
+    /// </summary>
+    public (int StrokesMigrated, int TextsMigrated) MigrateCanvasInk(
+        string canvasId,
+        OverlayRect fromFrame,
+        OverlayRect toFrame,
+        nint toDisplayHandle)
+    {
+        if (string.IsNullOrWhiteSpace(canvasId) || !fromFrame.IsValid || !toFrame.IsValid)
+            return (0, 0);
+
+        string targetId = canvasId.Trim();
+        double scaleX = toFrame.Width / fromFrame.Width;
+        double scaleY = toFrame.Height / fromFrame.Height;
+
+        (double X, double Y) Remap(double x, double y) =>
+            (toFrame.Left + (x - fromFrame.Left) * scaleX,
+             toFrame.Top + (y - fromFrame.Top) * scaleY);
+
+        lock (_gate)
+        {
+            nint[] existingDisplays = _statesByDisplay.Keys.ToArray();
+            var crossDisplayStrokes = new List<InkStrokeRecord>();
+            var crossDisplayTexts = new List<InkTextRecord>();
+
+            int strokesMigrated = 0;
+            int textsMigrated = 0;
+
+            foreach (nint display in existingDisplays)
+            {
+                var src = _statesByDisplay[display];
+                for (int i = src.Strokes.Count - 1; i >= 0; i--)
+                {
+                    var s = src.Strokes[i];
+                    if (!string.Equals(s.CanvasId, targetId, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var remappedPts = new List<(double X, double Y)>(s.Points.Count);
+                    foreach (var p in s.Points)
+                        remappedPts.Add(Remap(p.X, p.Y));
+                    var updated = s with { Points = remappedPts };
+
+                    if (display == toDisplayHandle)
+                    {
+                        src.Strokes[i] = updated;
+                    }
+                    else
+                    {
+                        src.Strokes.RemoveAt(i);
+                        src.SelectedStrokeIds.Remove(s.Id);
+                        crossDisplayStrokes.Add(updated);
+                    }
+                    strokesMigrated++;
+                }
+
+                for (int i = src.Texts.Count - 1; i >= 0; i--)
+                {
+                    var t = src.Texts[i];
+                    if (!string.Equals(t.CanvasId, targetId, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var (nx, ny) = Remap(t.AnchorX, t.AnchorY);
+                    var updated = t with { AnchorX = nx, AnchorY = ny };
+
+                    if (display == toDisplayHandle)
+                    {
+                        src.Texts[i] = updated;
+                    }
+                    else
+                    {
+                        src.Texts.RemoveAt(i);
+                        crossDisplayTexts.Add(updated);
+                    }
+                    textsMigrated++;
+                }
+            }
+
+            if (crossDisplayStrokes.Count > 0 || crossDisplayTexts.Count > 0)
+            {
+                if (!_statesByDisplay.TryGetValue(toDisplayHandle, out var dest))
+                {
+                    dest = new DisplayInkState();
+                    _statesByDisplay[toDisplayHandle] = dest;
+                }
+                dest.Strokes.AddRange(crossDisplayStrokes);
+                dest.Texts.AddRange(crossDisplayTexts);
+            }
+
+            return (strokesMigrated, textsMigrated);
+        }
+    }
+
     private InkTextRecord CommitFormalText1Locked(
         Guid? existingId,
         double x,

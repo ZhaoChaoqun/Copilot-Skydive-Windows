@@ -836,6 +836,15 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         return Math.Max(removedLayer.Count, removedCanvas.Count);
     }
 
+    public bool HasActiveInkTool => !_disposed && _inkLayer.ActiveTool.HasValue;
+
+    public void CancelActiveInkTools()
+    {
+        if (_disposed)
+            return;
+        _inkLayer.CancelActiveTools();
+    }
+
     public bool RemovePlatter(string platterId)
     {
         if (_disposed || string.IsNullOrWhiteSpace(platterId) ||
@@ -1230,14 +1239,49 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 }
 
                 var translated = canvas with { X = mappedX, Y = mappedY, Width = mappedW, Height = mappedH };
-                var result = EnsureCanvasOnUi().HandleCanvas(translated);
+                var result = EnsureCanvasOnUi().HandleCanvas(
+                    translated,
+                    pictureX: canvas.X,
+                    pictureY: canvas.Y,
+                    pictureWidth: canvas.Width,
+                    pictureHeight: canvas.Height);
+
+                if (string.Equals(result.Operation, "clear", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(result.CanvasId))
+                {
+                    _inkLayer.ClearCanvasInk(result.CanvasId);
+                }
+                else if (string.Equals(result.Operation, "close", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.Equals(result.CanvasId, "all", StringComparison.OrdinalIgnoreCase) && result.Canvases.Count == 0)
+                    {
+                        var canvasStrokeIds = _inkLayer.Strokes
+                            .Where(static s => !string.IsNullOrWhiteSpace(s.CanvasId))
+                            .Select(static s => s.Id)
+                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        if (canvasStrokeIds.Count > 0)
+                            _inkLayer.RemoveStrokesById(canvasStrokeIds);
+                        _inkLayer.ClearTexts(shouldKeep: static t => string.IsNullOrWhiteSpace(t.CanvasId), allDisplays: true);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(result.CanvasId))
+                    {
+                        _inkLayer.ClearCanvasInk(result.CanvasId);
+                    }
+                }
+
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                 {
                     ok = true,
                     tool = "canvas",
                     operation = result.Operation,
                     id = result.CanvasId,
-                    canvases = result.Canvases.Select(c => new { id = c.Id, title = c.Title })
+                    canvases = result.Canvases.Select(c => new
+                    {
+                        id = c.Id,
+                        title = c.Title,
+                        focused = c.IsFocused,
+                        summary = c.FormatSummary()
+                    })
                 }));
             }
 

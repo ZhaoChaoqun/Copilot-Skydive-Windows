@@ -4,7 +4,42 @@ using Skydive.Core;
 
 namespace Skydive.Windows;
 
-public sealed record CanvasDescriptor(string Id, string Title, double X, double Y, double Width, double Height);
+public sealed record CanvasDescriptor(
+    string Id,
+    string Title,
+    double X,
+    double Y,
+    double Width,
+    double Height,
+    bool IsFocused = false,
+    nint? DisplayHandle = null,
+    double? PictureX = null,
+    double? PictureY = null,
+    double? PictureWidth = null,
+    double? PictureHeight = null)
+{
+    public string FormatSummary()
+    {
+        double bx = ClampCoord(PictureX ?? X);
+        double by = ClampCoord(PictureY ?? Y);
+        double bw = ClampSize(PictureWidth ?? Width);
+        double bh = ClampSize(PictureHeight ?? Height);
+        int x1 = (int)Math.Round(bx);
+        int y1 = (int)Math.Round(by);
+        int x2 = (int)Math.Round(bx + bw);
+        int y2 = (int)Math.Round(by + bh);
+        int w = (int)Math.Round(bw);
+        int h = (int)Math.Round(bh);
+        string focusTag = IsFocused ? " [focused]" : string.Empty;
+        return $"{Id}{focusTag}:\"{Title}\" ({x1},{y1},{x2},{y2}; {w}x{h})";
+    }
+
+    private static double ClampCoord(double value) =>
+        double.IsFinite(value) ? Math.Clamp(value, -100_000.0, 100_000.0) : 0.0;
+
+    private static double ClampSize(double value) =>
+        double.IsFinite(value) ? Math.Clamp(value, 0.0, 100_000.0) : 0.0;
+}
 
 public sealed record CanvasOperationResult(string Operation, string? CanvasId, IReadOnlyList<CanvasDescriptor> Canvases);
 
@@ -191,7 +226,13 @@ internal sealed record CanvasSceneItem(
     double X,
     double Y,
     double Width,
-    double Height);
+    double Height,
+    bool IsFocused = false,
+    nint? DisplayHandle = null,
+    double? PictureX = null,
+    double? PictureY = null,
+    double? PictureWidth = null,
+    double? PictureHeight = null);
 
 internal sealed class ShapeSceneItem(
     string id,

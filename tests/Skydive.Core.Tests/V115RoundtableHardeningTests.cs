@@ -330,25 +330,33 @@ internal static class V115RoundtableHardeningTests
         session.OnVoiceSpeechStarted("utt-1");
         session.OnVoicePartialTranscript("...", "item-1");
         session.OnVoiceSpeechStopped(itemId: "item-1");
-        bool enteredThinking = session.Snapshot.State == AgentSessionState.Thinking;
+        // PR #65 anti-flicker: SpeechStopped stays visually in Listening (cyan) while TranscriptFeedback enters
+        // Transcribing and arms the 5.0s generation-keyed watchdog.
+        bool keptListeningNoFlicker = session.Snapshot.State == AgentSessionState.Listening &&
+                                      session.TranscriptFeedback.Snapshot.Phase == TranscriptHudPhase.Transcribing &&
+                                      session.IsSpeechStoppedWatchdogArmedForTesting;
 
-        // Noise-only final ("...") MUST restore state from Thinking -> Listening (never stuck spinning at 30fps)
+        // Noise-only final ("...") MUST clear transcript feedback and disarm watchdog cleanly
         _ = await session.HandleVoiceFinalTranscriptAsync("...", itemId: "item-1");
-        bool restoredAfterNoise = session.Snapshot.State == AgentSessionState.Listening;
+        bool restoredAfterNoise = session.Snapshot.State == AgentSessionState.Listening &&
+                                  !session.IsSpeechStoppedWatchdogArmedForTesting;
 
-        // Transcription error on current utterance restores Thinking -> Listening, while stale itemId error does NOT wipe newer utterance
+        // Transcription error on current utterance disarms watchdog & clears feedback, while stale itemId error is ignored
         session.OnVoiceSpeechStarted("utt-2");
         session.OnVoicePartialTranscript("打开计算器", "item-2");
         session.OnVoiceSpeechStopped(itemId: "item-2");
         session.OnVoiceTranscriptionError("stale error", itemId: "item-1");
-        bool ignoredStaleError = session.Snapshot.State == AgentSessionState.Thinking &&
+        bool ignoredStaleError = session.Snapshot.State == AgentSessionState.Listening &&
+                                 session.IsSpeechStoppedWatchdogArmedForTesting &&
                                  session.ActiveUtteranceIdForTesting == "item-2";
 
         session.OnVoiceTranscriptionError("real error", itemId: "item-2");
-        bool restoredAfterRealError = session.Snapshot.State == AgentSessionState.Listening;
+        bool restoredAfterRealError = session.Snapshot.State == AgentSessionState.Listening &&
+                                      !session.IsSpeechStoppedWatchdogArmedForTesting &&
+                                      session.ActiveUtteranceIdForTesting is null;
 
-        check(enteredThinking && restoredAfterNoise && ignoredStaleError && restoredAfterRealError,
-            "v1.15.1 P1: noise final & matching transcription error restore Listening state while stale itemId error is ignored");
+        check(keptListeningNoFlicker && restoredAfterNoise && ignoredStaleError && restoredAfterRealError,
+            "v1.15.1+PR65: SpeechStopped avoids Thinking flicker, arms watchdog, and stale itemId error is ignored");
     }
 
     private sealed class DummyEnv : IDesktopEnvironment
