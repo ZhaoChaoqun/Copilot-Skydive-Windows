@@ -940,14 +940,15 @@ public partial class HudWindow : Window
 
     private async void OnKey(object sender, KeyEventArgs e)
     {
-        // PR #57 CJK IME guard (Claude P1): let active IME composition or Key.ImeProcessed consume keys cleanly,
-        // and explicitly insert newline for Alt/Ctrl+Enter since WPF TextBox only handles Shift+Enter natively.
+        // PR #57 CJK IME guard (Claude P1 + Codex R2): normalize Key.System via e.SystemKey so Alt+Enter works cleanly,
+        // let active IME composition or Key.ImeProcessed pass through, and insert newline for Alt/Ctrl+Enter.
+        Key effectiveKey = e.Key == Key.System ? e.SystemKey : e.Key;
         if (Editor.Visibility == Visibility.Visible && Draft.IsKeyboardFocused)
         {
-            if (e.Key == Key.ImeProcessed)
+            if (effectiveKey == Key.ImeProcessed)
                 return;
-            bool isReturn = e.Key is Key.Return or Key.Enter;
-            bool isEscape = e.Key == Key.Escape;
+            bool isReturn = effectiveKey is Key.Return or Key.Enter;
+            bool isEscape = effectiveKey == Key.Escape;
             if (isReturn || isEscape)
             {
                 ModifierKeys mods = Keyboard.Modifiers;
