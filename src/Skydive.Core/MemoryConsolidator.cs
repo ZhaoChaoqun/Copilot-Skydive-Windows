@@ -597,10 +597,14 @@ public sealed class MemoryConsolidator : IDisposable
         if (_ownedHttpClient is null)
             throw new InvalidOperationException("MemoryConsolidator requires either an AzureConnection or custom httpExecutor.");
 
-        using var resp = await _ownedHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+        CancellationToken token = timeoutCts.Token;
+
+        using var resp = await _ownedHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
         if ((int)resp.StatusCode == 429)
             RateLimitGate.Arm(TerraRateLimitGate.ExtractRetryAfterSeconds(resp));
-        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        string body = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
         if ((int)resp.StatusCode == 429)
             RateLimitGate.Arm(TerraRateLimitGate.ExtractRetryAfterSeconds(resp, body));
         return (body, (int)resp.StatusCode);
