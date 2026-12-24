@@ -35,6 +35,7 @@ public static class SkydiveEnvConfig
     public const string SmartTurnEarlyThresholdEnvVar = "SKYDIVE_SMART_TURN_EARLY_THRESHOLD";
     public const string KvWarmupEnvVar = "SKYDIVE_KV_WARMUP";
     public const string SpeculativePartialAsrEnvVar = "SKYDIVE_SPECULATIVE_PARTIAL_ASR";
+    public const string VoiceCuesEnvVar = "SKYDIVE_VOICE_CUES";
 
     /// <summary>Default maximum output tokens per Terra response (PR #62 TPM hardening, clamped to 16..16384).</summary>
     public const int DefaultTerraMaxOutputTokens = 1024;
@@ -528,6 +529,26 @@ public static class SkydiveEnvConfig
             return true;
         return raw.Trim().ToLowerInvariant() is not ("0" or "false" or "off" or "no" or "disabled");
     }
+
+    /// <summary>
+    /// Explicit environment override for <c>SKYDIVE_VOICE_CUES</c>, or <c>null</c> when unset/invalid (PR #57).
+    /// </summary>
+    public static bool? ResolveVoiceCueSoundsEnabledOverride(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(VoiceCuesEnvVar);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        return raw.Trim().ToLowerInvariant() switch
+        {
+            "0" or "false" or "off" or "no" or "disabled" => false,
+            "1" or "true" or "yes" or "on" or "enabled" => true,
+            _ => null
+        };
+    }
+
+    public static bool ResolveVoiceCueSoundsEnabled(Func<string, string?>? envReader = null) =>
+        ResolveVoiceCueSoundsEnabledOverride(envReader) ?? true;
 
     private static bool ParseBoolDefaultTrue(string? raw)
     {
