@@ -78,6 +78,7 @@ await Skydive.Core.Tests.TTFT3StreamingAndHudTests.RunAsync(Check);
 await Skydive.Core.Tests.TTFT4SpeculativePartialAsrTests.RunAsync(Check);
 await Skydive.Core.Tests.V115RoundtableHardeningTests.RunAsync(Check);
 await Skydive.Core.Tests.TPMHardeningAndRateLimitTests.RunAsync(Check);
+Skydive.Core.Tests.BlossomAndVoiceCueTests.Run(Check);
 await Skydive.Core.Tests.ArchitectureContractTests.RunAsync(Check);
 
 // Eval suite dry-run & storage isolation verification

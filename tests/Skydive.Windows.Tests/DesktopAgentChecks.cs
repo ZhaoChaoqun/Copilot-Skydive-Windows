@@ -1450,6 +1450,45 @@ internal static class DesktopAgentChecks
                   displacedFormalDuringStream && cancelled && restoredAfterCancel && finalizedSameIdNoDup,
                 "PR50: Live WPF OverlayPresenter streams ink text1 from ':', stashes/restores overlapping formal pill on cancel, and finalizes in-place with stable ID");
         }
+
+        // 20. v1.17 Wave 1 (PR #57 + #59): VoiceCueSoundPlayer synchronous visual-meter pre-arm, disable cancel, and failure rollback
+        {
+            double nowSec = 50.0;
+            bool shouldSucceed = true;
+            var playedCues = new System.Collections.Concurrent.ConcurrentQueue<VoiceCueKind>();
+            var playSignal = new ManualResetEventSlim(false);
+            using var player = new VoiceCueSoundPlayer(
+                enabledOverride: true,
+                clock: () => nowSec,
+                backendPlayerOverride: (cue, wav, _, _) =>
+                {
+                    playedCues.Enqueue(cue);
+                    playSignal.Set();
+                    return shouldSucceed && wav.Length > VoiceCueSynthesizer.WavHeaderSize;
+                });
+
+            bool preArmed = player.Play(VoiceCueKind.StartListening) && player.IsWithinVisualMeterGuardWindow;
+            bool ran = playSignal.Wait(TimeSpan.FromSeconds(2));
+            nowSec += 0.100; // past 90ms visual meter guard
+            bool expiredGuard = !player.IsWithinVisualMeterGuardWindow;
+
+            // Backend failure rolls back visual meter guard cleanly
+            shouldSucceed = false;
+            playSignal.Reset();
+            player.Play(VoiceCueKind.Interrupt);
+            bool ranFail = playSignal.Wait(TimeSpan.FromSeconds(2));
+            await Task.Delay(30, ct);
+            bool rolledBackOnFailure = !player.IsWithinVisualMeterGuardWindow && !player.IsWithinEchoGuardWindow;
+
+            // Disabling clears guard immediately and refuses further playback
+            shouldSucceed = true;
+            player.Play(VoiceCueKind.StopListening);
+            player.IsEnabled = false;
+            bool disabledBlocks = !player.IsWithinVisualMeterGuardWindow && !player.Play(VoiceCueKind.StartListening);
+
+            Check(preArmed && ran && expiredGuard && ranFail && rolledBackOnFailure && disabledBlocks && playedCues.Count >= 2,
+                "v1.17 PR57/59: VoiceCueSoundPlayer synchronously pre-arms visual meter guard, rolls back on failure, and honors disable toggle");
+        }
     }
 
     private static byte[] CreateSplitDarkLightJpeg(int width, int height)
