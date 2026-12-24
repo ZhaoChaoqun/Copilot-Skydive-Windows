@@ -23,6 +23,8 @@ internal static class BlossomAndVoiceCueTests
         TestSubmittedInkCurveNormalAndReduceMotion(check);
         TestGrowingComposerLayoutAndImePolicy(check);
         TestVoiceCueSynthesizerWavAndEnvOverrides(check);
+        TestComposerFlightKinematicsAndTaskbarEdgeResolver(check);
+        TestBlossomDragFlexMapper(check);
     }
 
     private static void TestBlossomContourRosetteWindingAndFlex(Action<bool, string> check)
@@ -270,5 +272,84 @@ internal static class BlossomAndVoiceCueTests
 
         check(allWavsValid && envOk,
             "v1.17 PR57/59: VoiceCueSynthesizer encodes valid 44.1kHz PCM16 mono RIFF/WAVE cues with zero-click edges and SKYDIVE_VOICE_CUES env support");
+    }
+
+    private static void TestComposerFlightKinematicsAndTaskbarEdgeResolver(Action<bool, string> check)
+    {
+        var screen = new OverlayRect(0, 0, 1440, 960);
+        var bottomWork = new OverlayRect(0, 0, 1440, 912);
+        var leftWork = new OverlayRect(64, 0, 1376, 960);
+        var rightWork = new OverlayRect(0, 0, 1376, 960);
+        var topWork = new OverlayRect(0, 48, 1440, 912);
+        var autoHideWork = new OverlayRect(0, 0, 1440, 960);
+
+        bool edgesOk =
+            ComposerFlightTrajectory.ResolveTaskbarEdge(screen, bottomWork) == TaskbarEdge.Bottom &&
+            ComposerFlightTrajectory.ResolveTaskbarEdge(screen, leftWork) == TaskbarEdge.Left &&
+            ComposerFlightTrajectory.ResolveTaskbarEdge(screen, rightWork) == TaskbarEdge.Right &&
+            ComposerFlightTrajectory.ResolveTaskbarEdge(screen, topWork) == TaskbarEdge.Top &&
+            ComposerFlightTrajectory.ResolveTaskbarEdge(screen, autoHideWork) == TaskbarEdge.Bottom;
+
+        var bottomAnchor = ComposerFlightTrajectory.ResolveTaskbarAnchor(screen, bottomWork);
+        var carrier = ComposerFlightTrajectory.ComputeCarrierSize(308, 44, 68);
+        bool anchorAndCarrierOk = Math.Abs(bottomAnchor.X - 720.0) < 0.5 &&
+                                  bottomAnchor.Y > 912.0 && bottomAnchor.Y < 960.0 &&
+                                  carrier.Width >= 372.0 && carrier.Height >= 220.0;
+
+        var composerCenter = new OverlayPoint(720, 40);
+        var toTaskbar = ComposerFlightTrajectory.Make(
+            ComposerFlightDirection.ToTaskbar, composerCenter, screen, bottomWork);
+        var s0 = toTaskbar.Sample(0.0, carrier.Width, carrier.Height);
+        var sMid = toTaskbar.Sample(toTaskbar.DurationSeconds * 0.5, carrier.Width, carrier.Height);
+        var sEnd = toTaskbar.Sample(toTaskbar.DurationSeconds, carrier.Width, carrier.Height);
+
+        bool toTaskbarOk = Math.Abs(s0.CenterY - 40.0) < 0.01 &&
+                           s0.ShutterStreakX == 0.0 && s0.ShutterStreakY == 0.0 && !s0.IsComplete &&
+                           sMid.VelocityY > 100.0 &&
+                           double.Hypot(sMid.ShutterStreakX, sMid.ShutterStreakY) > 1.0 &&
+                           double.Hypot(sMid.ShutterStreakX, sMid.ShutterStreakY) <= ComposerFlightTrajectory.MaxShutterStreakDip + 1e-6 &&
+                           Math.Abs(sEnd.CenterY - bottomAnchor.Y) < 0.01 &&
+                           Math.Abs(sEnd.VelocityY) < 1e-6 &&
+                           sEnd.ShutterStreakY == 0.0 && sEnd.IsComplete;
+
+        // Mid-flight reversal preserves exact first-order launch velocity P'(0) == startVelocity without teleporting!
+        var reversal = ComposerFlightTrajectory.Make(
+            ComposerFlightDirection.FromTaskbar,
+            composerCenter,
+            screen,
+            bottomWork,
+            startCenterOverride: new OverlayPoint(sMid.CenterX, sMid.CenterY),
+            startVelocityOverride: (sMid.VelocityX, sMid.VelocityY),
+            startBlossomProgress: sMid.BlossomProgress,
+            startScaleOverride: sMid.Scale,
+            startOpacityOverride: sMid.Opacity);
+        var revStart = reversal.Sample(0.0, carrier.Width, carrier.Height);
+        var revEnd = reversal.Sample(reversal.DurationSeconds, carrier.Width, carrier.Height);
+        bool reversalOk = reversal.DurationSeconds >= ComposerFlightTrajectory.MinReversalDurationSeconds &&
+                          Math.Abs(revStart.CenterY - sMid.CenterY) < 0.01 &&
+                          Math.Abs(revStart.VelocityY - reversal.StartVelocityY) < 1e-4 &&
+                          Math.Abs(revEnd.CenterY - composerCenter.Y) < 0.01 &&
+                          Math.Abs(revEnd.VelocityY) < 1e-6 &&
+                          Math.Abs(revEnd.Scale - 1.0) < 1e-6 &&
+                          revEnd.Opacity == 1.0 && revEnd.IsComplete;
+
+        check(edgesOk && anchorAndCarrierOk && toTaskbarOk && reversalOk,
+            "v1.18 PR61: ComposerFlightTrajectory resolves all Taskbar edges, preserves quintic Hermite reversal velocity, and clamps shutter streaks");
+    }
+
+    private static void TestBlossomDragFlexMapper(Action<bool, string> check)
+    {
+        var active = BlossomDragFlexMapper.FromDragStep(80, 24, 96, 96, 600, -400, reduceMotion: false);
+        var reduced = BlossomDragFlexMapper.FromDragStep(80, 24, 96, 96, 600, -400, reduceMotion: true);
+        var imp = BlossomDragFlexMapper.ComputeReleaseImpulse(1000, -800, reduceMotion: false);
+        var impReduced = BlossomDragFlexMapper.ComputeReleaseImpulse(1000, -800, reduceMotion: true);
+
+        bool ok = !active.IsZero && active.Magnitude <= BlossomDragFlexMapper.MaxPullDisplacement + 1e-6 &&
+                  active.PullDisplacementX > 0.0 && active.PullDisplacementY > 0.0 && // -Y drag in WPF => +Y up in Blossom space
+                  reduced.IsZero &&
+                  imp.Vx > 0.0 && imp.Vy > 0.0 &&
+                  impReduced == (0.0, 0.0);
+
+        check(ok, "v1.18 PR61: BlossomDragFlexMapper maps WPF +Y-down drag velocities to bounded BlossomFlexState and respects Reduce Motion");
     }
 }
