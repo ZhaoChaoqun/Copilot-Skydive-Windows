@@ -21,6 +21,7 @@ public static class SkydiveEnvConfig
     public const string VadActiveTurnMinPeakRmsEnvVar = "SKYDIVE_VAD_ACTIVE_TURN_MIN_PEAK_RMS";
     public const string PointerMarkerEnvVar = "SKYDIVE_POINTER_MARKER";
     public const string OverlayCapturableEnvVar = "SKYDIVE_OVERLAY_CAPTURABLE";
+    public const string ClickEffectStyleEnvVar = "SKYDIVE_CLICK_EFFECT_STYLE";
 
     /// <summary>Phase 0 benchmark sweet spot (`1056px`): cuts uncached vision tokens ~42% while preserving coordinate accuracy (PR #33).</summary>
     public const int DefaultCaptureMaxWidth = 1056;
@@ -109,6 +110,18 @@ public static class SkydiveEnvConfig
     {
         envReader ??= Environment.GetEnvironmentVariable;
         return ParseBoolDefaultTrue(envReader(OverlayCapturableEnvVar));
+    }
+
+    /// <summary>
+    /// Resolves an optional explicit environment override for <see cref="ClickEffectStyle"/>
+    /// (<c>SKYDIVE_CLICK_EFFECT_STYLE=aurora|spark|classic|off</c>). Returns <c>null</c> when unset/invalid
+    /// so user preferences remain authoritative.
+    /// </summary>
+    public static ClickEffectStyle? ResolveClickEffectStyle(Func<string, string?>? envReader = null)
+    {
+        envReader ??= Environment.GetEnvironmentVariable;
+        string? raw = envReader(ClickEffectStyleEnvVar);
+        return ClickEffectStyleExtensions.TryParse(raw, out var style) ? style : null;
     }
 
     private static bool ParseBoolDefaultTrue(string? raw)

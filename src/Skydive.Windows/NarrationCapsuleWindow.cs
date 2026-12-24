@@ -178,6 +178,16 @@ public sealed class NarrationCapsuleWindow : Window, IDisposable
     internal Color PillFillColor => ((SolidColorBrush)_capsuleBorder.Background).Color;
     internal Color PillTextColor => ((SolidColorBrush)_textBlock.Foreground).Color;
     internal string VisibleText => _textBlock.Text;
+    internal nint EnsureHandleForTesting()
+    {
+        nint handle = nint.Zero;
+        RunOnUi(() =>
+        {
+            EnsureWindowReadyOnUi();
+            handle = new WindowInteropHelper(this).Handle;
+        });
+        return handle;
+    }
 
     public bool Capturable
     {

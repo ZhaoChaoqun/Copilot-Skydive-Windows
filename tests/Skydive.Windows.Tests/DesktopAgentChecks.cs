@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -747,7 +748,368 @@ internal static class DesktopAgentChecks
                   d1VisiblePlatters.Count == 0,
                 "PR41/42 Contract 2: Live DesktopCanvasWindow Display 1 -> Display 2 -> Display 1 preserves survivors with zero resurrection");
         }
+
+        // 16. Wave 2 v1.14 macOS parity (PR #40 Issue #34, PR #42 UI Contract 1, PR #43 Aurora & Spark) live WPF & Win32 checks
+        await RunWave2LiveUiChecksAsync(sampleFrame, ct);
     }
+
+    private static async Task RunWave2LiveUiChecksAsync(CapturedFrame sampleFrame, CancellationToken ct)
+    {
+        // 16a. PR #40 Issue #34: Hover-close (`×`) dismissal for vector shapes, ink pen strokes, multi-shape groups & multi-display isolation
+        var display1Rect = new PixelRect(0, 0, 1512, 982);
+        var display2Rect = new PixelRect(1512, 0, 1920, 1080);
+        var frame1 = sampleFrame with { MonitorHandle = 101, DesktopBounds = display1Rect, ImageWidth = 1280, ImageHeight = 800 };
+        var frame2 = sampleFrame with { MonitorHandle = 202, DesktopBounds = display2Rect, ImageWidth = 1280, ImageHeight = 800 };
+
+        using (var overlay = new OverlayPresenter { AnimateStrokes = false })
+        {
+            overlay.UpdateCoordinateSpace(frame1);
+            overlay.SetActiveDisplay(101);
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 100,100,340,260 red w=3 id target_box"), frame1, ct);
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("circle 800,400 70 cyan w=3 id keep_circle"), frame1, ct);
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen red 5 120,300 260,360 320,400"), frame1, ct);
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen2 blue 4 700,500 840,560"), frame1, ct);
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("rect 440,240,560,320 purple id ink_box"), frame1, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var canvas = overlay.CanvasWindowForTesting!;
+            Check(canvas.InkCloseControllerForTesting.IsHoverTimerRunningForTesting,
+                "PR40 #34: InkCloseHoverController activates hover polling while desktop shapes are visible");
+
+            var descriptors = canvas.GetVisibleDesktopShapeDescriptorsForTesting();
+            var targetBoxDesc = descriptors.First(d => d.Id == "target_box");
+            var penDescs = descriptors.Where(d => d.Id.StartsWith("ink_", StringComparison.Ordinal) && d.Id != "ink_box").ToList();
+            Check(penDescs.Count == 2,
+                "PR40 #34: Auto-assigned ink pen/pen2 strokes receive distinct ink_* canonical IDs");
+
+            // Dismiss target_box via hover-close hit-test & DismissInkCloseTargetForTesting
+            var boxHit = InkCloseHitTester.HitTest(
+                new OverlayPoint(targetBoxDesc.ScreenBounds.MidX, targetBoxDesc.ScreenBounds.MidY),
+                descriptors, [], OverlayRect.FromPixelRect(display1Rect));
+            Check(boxHit is { Kind: InkCloseTargetKind.ShapeGroup, Key: "id:target_box" },
+                "PR40 #34: InkCloseHitTester resolves target_box to .ShapeGroup with canonical ID");
+            canvas.DismissInkCloseTargetForTesting(boxHit!);
+
+            // Dismiss first ink pen stroke via hover-close
+            var firstPen = penDescs[0];
+            var penHit = InkCloseHitTester.HitTest(
+                new OverlayPoint(firstPen.ScreenBounds.MidX, firstPen.ScreenBounds.MidY),
+                canvas.GetVisibleDesktopShapeDescriptorsForTesting(), [], OverlayRect.FromPixelRect(display1Rect));
+            Check(penHit is { Kind: InkCloseTargetKind.ShapeGroup } && penHit.CanonicalIds.Contains(firstPen.Id),
+                "PR40 #34: InkCloseHitTester resolves ink pen stroke by screen bounds");
+            canvas.DismissInkCloseTargetForTesting(penHit!);
+
+            // Disambiguate vector shape named "ink_box"
+            overlay.RemoveShapeGroup(new HashSet<string>(["ink_box"]));
+            overlay.SyncOverlayState();
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("rect 420,120,560,220 yellow id new_rect"), frame1, ct);
+            overlay.SyncOverlayState();
+            overlay.SyncOverlayState();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var remainingIds = canvas.GetVisibleShapeIds();
+            Check(!remainingIds.Contains("target_box") &&
+                  !remainingIds.Contains(firstPen.Id) &&
+                  !remainingIds.Contains("ink_box") &&
+                  remainingIds.Contains("keep_circle") &&
+                  remainingIds.Contains(penDescs[1].Id) &&
+                  remainingIds.Contains("new_rect"),
+                "PR40 #34: Hover-close dismissal permanently removes vector shapes & ink pen strokes with zero resurrection across repeated syncs");
+
+            // Multi-shape group cluster dismissal removes ALL member shapes while preserving ungrouped survivor
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 120,120,300,240 red id group_box"), frame1, ct);
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("line 140,160,280,220 red id group_line"), frame1, ct);
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("arc 850,420 80 0 180 cyan id keep_arc"), frame1, ct);
+            canvas.SetShapeGroupForTesting("group_box", "diagram_cluster");
+            canvas.SetShapeGroupForTesting("group_line", "diagram_cluster");
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var grpDescs = canvas.GetVisibleDesktopShapeDescriptorsForTesting();
+            var grpBox = grpDescs.First(d => d.Id == "group_box");
+            var grpHit = InkCloseHitTester.HitTest(
+                new OverlayPoint(grpBox.ScreenBounds.MidX, grpBox.ScreenBounds.MidY),
+                grpDescs, [], OverlayRect.FromPixelRect(display1Rect));
+            Check(grpHit is { Kind: InkCloseTargetKind.ShapeGroup, Key: "group:diagram_cluster" } &&
+                  grpHit.CanonicalIds.Count == 2 &&
+                  grpHit.CanonicalIds.Contains("group_box") &&
+                  grpHit.CanonicalIds.Contains("group_line"),
+                "PR40 #34: Grouped shapes cluster into a single hover-close target containing all member IDs");
+            canvas.DismissInkCloseTargetForTesting(grpHit!);
+            overlay.SyncOverlayState();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var afterGroupDismiss = canvas.GetVisibleShapeIds();
+            Check(!afterGroupDismiss.Contains("group_box") &&
+                  !afterGroupDismiss.Contains("group_line") &&
+                  afterGroupDismiss.Contains("keep_arc"),
+                "PR40 #34: Dismissing multi-shape group removes all member shapes while preserving ungrouped survivor");
+
+            // Multi-display same-ID isolation ("shared_box" on Display 1 AND Display 2)
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 100,100,320,240 red id shared_box"), frame1, ct);
+            overlay.UpdateCoordinateSpace(frame2);
+            overlay.SetActiveDisplay(202);
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 200,150,480,320 blue id shared_box"), frame2, ct);
+            overlay.UpdateCoordinateSpace(frame1);
+            overlay.SetActiveDisplay(101);
+            overlay.SyncOverlayState();
+
+            // Dismiss Display 1's shared_box -> Display 2's shared_box must stay completely untouched!
+            overlay.RemoveShapeGroup(new HashSet<string>(["shared_box"]));
+            overlay.SyncOverlayState();
+            bool d1Removed = !canvas.GetShapeIdsForDisplay(101).Contains("shared_box");
+            bool d2StillHasShared = canvas.GetShapeIdsForDisplay(202).Contains("shared_box");
+
+            // Round-trip Display 1 -> Display 2 -> Display 1 -> zero resurrection on Display 1
+            overlay.UpdateCoordinateSpace(frame2);
+            overlay.SetActiveDisplay(202);
+            overlay.SyncOverlayState();
+            bool d2VisibleHasShared = canvas.GetVisibleShapeIds().Contains("shared_box");
+            overlay.UpdateCoordinateSpace(frame1);
+            overlay.SetActiveDisplay(101);
+            overlay.SyncOverlayState();
+            bool d1StillRemoved = !canvas.GetVisibleShapeIds().Contains("shared_box");
+
+            Check(d1Removed && d2StillHasShared && d2VisibleHasShared && d1StillRemoved,
+                "PR40 #34: Active-display-first dismissal isolates identically named shared_box across Display 1 and Display 2");
+
+            // Clearing all overlays stops the hover-close timer (0% idle CPU invariant)
+            overlay.ClearAll();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(!canvas.InkCloseControllerForTesting.IsHoverTimerRunningForTesting,
+                "PR40 #34: InkCloseHoverController stops polling timer immediately when no desktop overlays remain (0% idle CPU)");
+        }
+
+        // 16b. PR #42 Contract 1: All 3 non-input overlay windows enforce click-through, non-activating Win32 styles & capture affinity
+        using (var contractOverlay = new OverlayPresenter { AnimateStrokes = false, UseLiveWindowLookup = false })
+        using (var narration = new NarrationCapsuleWindow())
+        {
+            var canvasWin = contractOverlay.EnsureCanvasForTesting();
+            var cursorWin = contractOverlay.EnsureCursorForTesting();
+            nint canvasHwnd = canvasWin.EnsureHandleForTesting();
+            nint cursorHwnd = cursorWin.EnsureHandleForTesting();
+            nint narrationHwnd = narration.EnsureHandleForTesting();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            const int GWL_EXSTYLE = -20;
+            const int WS_EX_TRANSPARENT = 0x00000020;
+            const int WS_EX_TOOLWINDOW = 0x00000080;
+            const int WS_EX_NOACTIVATE = 0x08000000;
+            const int requiredExStyle = WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+            (string Name, Window Win, nint Hwnd)[] nonInputWindows =
+            [
+                ("DesktopCanvasWindow", canvasWin, canvasHwnd),
+                ("AgentCursorWindow", cursorWin, cursorHwnd),
+                ("NarrationCapsuleWindow", narration, narrationHwnd)
+            ];
+
+            foreach (var entry in nonInputWindows)
+            {
+                int ex = GetWindowLongW(entry.Hwnd, GWL_EXSTYLE);
+                Check(!entry.Win.ShowActivated &&
+                      !entry.Win.ShowInTaskbar &&
+                      !entry.Win.Focusable &&
+                      !entry.Win.IsHitTestVisible &&
+                      entry.Win.WindowStyle == WindowStyle.None &&
+                      entry.Win.AllowsTransparency &&
+                      entry.Win.Topmost &&
+                      (ex & requiredExStyle) == requiredExStyle,
+                    $"PR42 Contract 1: {entry.Name} enforces non-activating, permanently click-through Win32 extended styles");
+            }
+
+            // Verify ApplyOverlayCaptureAffinity maps SKYDIVE_OVERLAY_CAPTURABLE=0 -> WDA_EXCLUDEFROMCAPTURE and 1/unset -> WDA_NONE
+            ScreenCaptureService.ApplyOverlayCaptureAffinity(canvasHwnd, k => k == SkydiveEnvConfig.OverlayCapturableEnvVar ? "0" : null);
+            bool affOffOk = ScreenCaptureService.TryGetWindowDisplayAffinityForTesting(canvasHwnd, out uint affOff) &&
+                            ScreenCaptureService.IsAffinityExcludedFromCapture(affOff);
+            ScreenCaptureService.ApplyOverlayCaptureAffinity(canvasHwnd, k => k == SkydiveEnvConfig.OverlayCapturableEnvVar ? "1" : null);
+            bool affOnOk = ScreenCaptureService.TryGetWindowDisplayAffinityForTesting(canvasHwnd, out uint affOn) &&
+                           ScreenCaptureService.IsAffinityCapturable(affOn);
+            ScreenCaptureService.ApplyOverlayCaptureAffinity(canvasHwnd, _ => null);
+            bool affDefaultOk = ScreenCaptureService.TryGetWindowDisplayAffinityForTesting(canvasHwnd, out uint affDefault) &&
+                                ScreenCaptureService.IsAffinityCapturable(affDefault);
+            Check(affOffOk && affOnOk && affDefaultOk,
+                "PR42 Contract 1: ApplyOverlayCaptureAffinity toggles real Win32 WDA_EXCLUDEFROMCAPTURE vs WDA_NONE via env config");
+
+            // Active Aurora ripple preserves click-through + non-activating contract on DesktopCanvasWindow
+            contractOverlay.TriggerClickRipple(
+                new DesktopPixel(640, 360),
+                targetWindowRect: new PixelRect(120, 90, 1000, 680),
+                isDarkBackdrop: true,
+                overrideStyle: ClickEffectStyle.Aurora,
+                owningDisplayBounds: display1Rect);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            int exWithAurora = GetWindowLongW(canvasHwnd, GWL_EXSTYLE);
+            Check((exWithAurora & requiredExStyle) == requiredExStyle && !canvasWin.IsHitTestVisible,
+                "PR43 Contract 1: DesktopCanvasWindow remains 100% click-through & non-activating with active Aurora ripples");
+        }
+
+        // 16c. PR #43: 2x ptScale split dark/light backdrop contrast, cross-display guard & authoritative live window fallback
+        byte[] splitJpeg = CreateSplitDarkLightJpeg(1280, 720);
+        var ptScale2Bounds = new PixelRect(1512, 0, 2560, 1440);
+        var targetWinRect = new PixelRect(1700, 120, 1200, 800);
+        var splitFrame = new CapturedFrame(
+            FrameId: 99,
+            CapturedAtUtc: DateTimeOffset.UtcNow,
+            Jpeg: splitJpeg,
+            ImageWidth: 1280,
+            ImageHeight: 720,
+            DesktopBounds: ptScale2Bounds,
+            MonitorHandle: 202,
+            WindowHandle: 77,
+            ActiveApp: "ExternalApp",
+            ActiveWindowTitle: "Split Window",
+            BackdropJpeg: splitJpeg,
+            WindowBounds: targetWinRect);
+
+        using (var clickOverlay = new OverlayPresenter
+        {
+            AnimateStrokes = false,
+            UseLiveWindowLookup = false,
+            SystemDarkModeOverrideForTesting = false
+        })
+        {
+            var darkPt = new DesktopPixel(1512 + 400, 500);
+            var lightPt = new DesktopPixel(1512 + 2100, 500);
+
+            bool darkResolved = clickOverlay.ResolveClickIsDarkBackdrop(darkPt, splitFrame);
+            var darkWin = clickOverlay.ResolveClickTargetWindowRect(darkPt, splitFrame);
+            bool lightResolved = !clickOverlay.ResolveClickIsDarkBackdrop(lightPt, splitFrame);
+            var lightWin = clickOverlay.ResolveClickTargetWindowRect(lightPt, splitFrame);
+
+            // Cross-display points outside DesktopBounds must NOT clamp to dark/light edges — fall back identically to system appearance
+            bool offLeftFallback = !clickOverlay.ResolveClickIsDarkBackdrop(new DesktopPixel(400, 500), splitFrame);
+            bool offRightFallback = !clickOverlay.ResolveClickIsDarkBackdrop(new DesktopPixel(4500, 500), splitFrame);
+            clickOverlay.SystemDarkModeOverrideForTesting = true;
+            bool offLeftDarkFallback = clickOverlay.ResolveClickIsDarkBackdrop(new DesktopPixel(400, 500), splitFrame);
+            bool offRightDarkFallback = clickOverlay.ResolveClickIsDarkBackdrop(new DesktopPixel(4500, 500), splitFrame);
+
+            // Authoritative live Win32 lookup semantics: Resolved(null) never ghosts stale WindowBounds
+            clickOverlay.UseLiveWindowLookup = true;
+            var liveEmpty = clickOverlay.ResolveClickTargetWindowRect(darkPt, splitFrame, _ => LiveWindowLookupResult.Resolved(null));
+            var liveWinRect = new PixelRect(1800, 200, 640, 480);
+            var liveHit = clickOverlay.ResolveClickTargetWindowRect(darkPt, splitFrame, _ => LiveWindowLookupResult.Resolved(liveWinRect));
+            var liveUnavail = clickOverlay.ResolveClickTargetWindowRect(darkPt, splitFrame, _ => LiveWindowLookupResult.Unavailable);
+
+            Check(darkResolved && darkWin == targetWinRect &&
+                  lightResolved && lightWin is null &&
+                  offLeftFallback && offRightFallback && offLeftDarkFallback && offRightDarkFallback &&
+                  liveEmpty is null && liveHit == liveWinRect && liveUnavail == targetWinRect,
+                "PR43: OverlayPresenter resolves 2x ptScale dark/light backdrop contrast, cross-display fallback, and authoritative live window bounds");
+        }
+
+        // 16d. PR #43: Live WPF AuroraClickEffectCanvas rendering lifecycle, cross-display switch safety & 0% idle CPU
+        using (var fxOverlay = new OverlayPresenter { AnimateStrokes = false, UseLiveWindowLookup = false })
+        {
+            var canvas = fxOverlay.EnsureCanvasForTesting();
+            canvas.ActiveDisplayBoundsPhysical = display1Rect;
+            Check(!canvas.IsClickEffectRenderingActiveForTesting && !canvas.HasActiveClickRipples,
+                "PR43: AuroraClickEffectCanvas starts completely idle with CompositionTarget.Rendering unhooked (0% idle CPU)");
+
+            var t0 = DateTimeOffset.UtcNow;
+            var auroraRipple = ClickRipple.Create(500, 380, new PixelRect(100, 80, 900, 620), isDarkBackdrop: true, style: ClickEffectStyle.Aurora, createdAtUtc: t0);
+            var sparkRipple = ClickRipple.Create(720, 420, new PixelRect(150, 100, 850, 580), isDarkBackdrop: false, style: ClickEffectStyle.Spark, createdAtUtc: t0);
+            var classicRipple = ClickRipple.Create(300, 260, null, isDarkBackdrop: false, style: ClickEffectStyle.Classic, createdAtUtc: t0);
+
+            canvas.TriggerClickRipple(auroraRipple, display1Rect);
+            canvas.TriggerClickRipple(sparkRipple, display1Rect);
+            canvas.TriggerClickRipple(classicRipple, display1Rect);
+            Check(canvas.IsClickEffectRenderingActiveForTesting && canvas.ClickEffectCanvasForTesting.ActiveRippleCount == 3,
+                "PR43: Aurora, Spark, and Classic ripples mount GPU rendering loop cleanly");
+
+            // Render across every animation phase (impact flash, shockwave peak, edge glow peak, late fade)
+            foreach (double frac in new[] { 0.04, 0.20, 0.44, 0.85 })
+                canvas.ClickEffectCanvasForTesting.RenderFrameAtForTesting(t0.AddSeconds(1.05 * frac));
+
+            // Simulate mid-animation switch from Display 1 -> Display 2: Display 1 ripples must NOT throw or bleed onto Display 2
+            canvas.ActiveDisplayBoundsPhysical = display2Rect;
+            canvas.ClickEffectCanvasForTesting.RenderFrameAtForTesting(t0.AddSeconds(0.50));
+            canvas.ActiveDisplayBoundsPhysical = display1Rect;
+
+            // Advance past duration -> all ripples expire, CompositionTarget.Rendering unhooks (0% idle CPU), canvas auto-hides!
+            canvas.ClickEffectCanvasForTesting.RenderFrameAtForTesting(t0.AddSeconds(1.50));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(!canvas.IsClickEffectRenderingActiveForTesting &&
+                  !canvas.HasActiveClickRipples &&
+                  !canvas.IsVisible,
+                "PR43: AuroraClickEffectCanvas auto-unhooks CompositionTarget.Rendering and hides canvas on expiry (0% idle CPU)");
+        }
+
+        // 16e. PR #43: TrayController click-effect submenu sync, preview action & .Off disabling
+        using (var trayOverlay = new OverlayPresenter { AnimateStrokes = false, UseLiveWindowLookup = false })
+        using (var tray = new TrayController(ownerWindow: null, desktopAgentModeEnabled: true, overlayCapturable: true, clickEffectStyle: ClickEffectStyle.Aurora))
+        {
+            ClickEffectStyle? selectedStyle = null;
+            int previewCount = 0;
+            tray.ClickEffectStyleSelected += s =>
+            {
+                selectedStyle = s;
+                trayOverlay.ClickEffectStyle = s;
+            };
+            tray.PreviewClickEffectRequested += () =>
+            {
+                previewCount++;
+                trayOverlay.TriggerClickRipple(new DesktopPixel(640, 360), targetWindowRect: null, isDarkBackdrop: true);
+            };
+
+            bool initialOk =
+                tray.IsClickEffectItemCheckedForTesting(ClickEffectStyle.Aurora) &&
+                !tray.IsClickEffectItemCheckedForTesting(ClickEffectStyle.Spark) &&
+                !tray.IsClickEffectItemCheckedForTesting(ClickEffectStyle.Classic) &&
+                !tray.IsClickEffectItemCheckedForTesting(ClickEffectStyle.Off) &&
+                tray.IsPreviewClickEffectEnabledForTesting;
+
+            tray.SelectClickEffectStyleForTesting(ClickEffectStyle.Spark);
+            tray.TriggerPreviewClickEffectForTesting();
+            var sparkPreview = trayOverlay.ClickRipples.Snapshot.LastOrDefault();
+            bool sparkOk = selectedStyle == ClickEffectStyle.Spark &&
+                           tray.IsClickEffectItemCheckedForTesting(ClickEffectStyle.Spark) &&
+                           !tray.IsClickEffectItemCheckedForTesting(ClickEffectStyle.Aurora) &&
+                           previewCount == 1 &&
+                           sparkPreview is { Style: ClickEffectStyle.Spark, TargetWindowRect: null };
+
+            tray.SelectClickEffectStyleForTesting(ClickEffectStyle.Off);
+            tray.TriggerPreviewClickEffectForTesting(); // Disabled when Off -> no-op
+            bool offOk = selectedStyle == ClickEffectStyle.Off &&
+                         tray.IsClickEffectItemCheckedForTesting(ClickEffectStyle.Off) &&
+                         !tray.IsPreviewClickEffectEnabledForTesting &&
+                         previewCount == 1;
+
+            tray.ClickEffectStyle = ClickEffectStyle.Classic;
+            bool externalSyncOk = tray.IsClickEffectItemCheckedForTesting(ClickEffectStyle.Classic) &&
+                                  !tray.IsClickEffectItemCheckedForTesting(ClickEffectStyle.Off) &&
+                                  tray.IsPreviewClickEffectEnabledForTesting;
+
+            Check(initialOk && sparkOk && offOk && externalSyncOk,
+                "PR43: TrayController click-effect submenu syncs Aurora/Spark/Classic/Off checkmarks, preview trigger, and .Off disable guard");
+        }
+    }
+
+    private static byte[] CreateSplitDarkLightJpeg(int width, int height)
+    {
+        byte[] pixels = new byte[width * height * 4];
+        int halfX = width / 2;
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                byte v = x < halfX ? (byte)20 : (byte)240;
+                int idx = (y * width + x) * 4;
+                pixels[idx] = v;
+                pixels[idx + 1] = v;
+                pixels[idx + 2] = v;
+                pixels[idx + 3] = 255;
+            }
+        }
+        var wb = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+        var encoder = new JpegBitmapEncoder { QualityLevel = 90 };
+        encoder.Frames.Add(BitmapFrame.Create(wb));
+        using var ms = new MemoryStream();
+        encoder.Save(ms);
+        return ms.ToArray();
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern int GetWindowLongW(nint hwnd, int index);
 
     private static byte[] CreateSyntheticJpeg(int width, int height) =>
         CreateSolidJpeg(width, height, r: 250, g: 245, b: 240);

@@ -43,6 +43,7 @@ public sealed class DesktopAgentHost : IDisposable
     private bool _desktopControlEnabled = true;
     private volatile bool _overlayCapturable = ScreenCaptureService.DefaultOverlayCapturable;
     private CursorSpeedPreset _cursorSpeed = CursorSpeedPreset.Balanced;
+    private ClickEffectStyle _clickEffectStyle = ClickEffectPreferencesStore.LoadSaved();
     private nint? _targetMonitorHandle;
     private Func<PixelRect?>? _composerBoundsProvider;
     private bool _voiceActive;
@@ -88,6 +89,48 @@ public sealed class DesktopAgentHost : IDisposable
             if (_desktop != null)
                 _desktop.CursorSpeed = value;
         }
+    }
+
+    public ClickEffectStyle ClickEffectStyle
+    {
+        get => _clickEffectStyle;
+        set => SetClickEffectStyle(value, persist: true);
+    }
+
+    public void SetClickEffectStyle(ClickEffectStyle style, bool persist = true)
+    {
+        _clickEffectStyle = style;
+        if (_overlay != null)
+            _overlay.ClickEffectStyle = style;
+        if (persist)
+            ClickEffectPreferencesStore.Save(style);
+    }
+
+    /// <summary>
+    /// Plays a one-click preview of the current click effect style centered on the active display
+    /// without starting an Azure or voice session (aligned with macOS PR #43 `MenuBarController.handlePreviewClickEffect`).
+    /// </summary>
+    public void PreviewClickEffect()
+    {
+        if (_disposed || _clickEffectStyle == ClickEffectStyle.Off)
+            return;
+
+        OverlayPresenter overlay;
+        lock (_sync)
+        {
+            _overlay ??= new OverlayPresenter(_dispatcher)
+            {
+                OverlayCapturable = _overlayCapturable,
+                ClickEffectStyle = _clickEffectStyle
+            };
+            _overlay.OverlayCapturable = _overlayCapturable;
+            _overlay.ClickEffectStyle = _clickEffectStyle;
+            overlay = _overlay;
+        }
+
+        DesktopPixel center = ScreenCaptureService.GetActiveDisplayCenterPhysical(_targetMonitorHandle);
+        bool isDark = BackdropContrastResolver.IsWindowsDarkThemeEnabled();
+        overlay.TriggerClickRipple(center, targetWindowRect: null, isDarkBackdrop: isDark);
     }
 
     public nint? TargetMonitorHandle
@@ -609,8 +652,13 @@ public sealed class DesktopAgentHost : IDisposable
             _desktop.ComposerBoundsProvider = _composerBoundsProvider;
             _desktop.CaptureService.ExcludeFromSettleDiffProvider = () => _overlayCapturable ? _desktop.GetComposerExclusionRect() : null;
             _desktop.CaptureService.SecondaryExcludeFromSettleDiffProvider = () => _overlayCapturable ? _narrationCapsule?.GetPhysicalBounds() : null;
-            _overlay ??= new OverlayPresenter(_dispatcher) { OverlayCapturable = _overlayCapturable };
+            _overlay ??= new OverlayPresenter(_dispatcher)
+            {
+                OverlayCapturable = _overlayCapturable,
+                ClickEffectStyle = _clickEffectStyle
+            };
             _overlay.OverlayCapturable = _overlayCapturable;
+            _overlay.ClickEffectStyle = _clickEffectStyle;
             _overlay.ExternalAppPidProvider = _desktop.AppTracker.GetActiveExternalAppPid;
             _overlay.SetActiveExternalAppPid(_desktop.AppTracker.GetActiveExternalAppPid());
             _desktop.AppTracker.ActiveExternalAppChanged += pid => _overlay?.SetActiveExternalAppPid(pid);

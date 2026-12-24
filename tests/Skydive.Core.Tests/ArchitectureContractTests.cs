@@ -33,8 +33,13 @@ public static class ArchitectureContractTests
         bool pointerDefaultOn = SkydiveEnvConfig.ResolvePointerMarkerEnabled(_ => null);
         bool pointerOff = !SkydiveEnvConfig.ResolvePointerMarkerEnabled(k => k == SkydiveEnvConfig.PointerMarkerEnvVar ? "0" : null);
 
-        check(overlayDefaultOn && overlayExplicitOff && overlayExplicitOn && pointerDefaultOn && pointerOff,
-            "Contract 1: SKYDIVE_OVERLAY_CAPTURABLE and SKYDIVE_POINTER_MARKER default enabled and honor 0/false/1 overrides");
+        bool clickEffectEnvUnset = SkydiveEnvConfig.ResolveClickEffectStyle(_ => null) is null;
+        bool clickEffectEnvSpark = SkydiveEnvConfig.ResolveClickEffectStyle(k => k == SkydiveEnvConfig.ClickEffectStyleEnvVar ? "spark" : null) == ClickEffectStyle.Spark;
+        bool clickEffectEnvOff = SkydiveEnvConfig.ResolveClickEffectStyle(k => k == SkydiveEnvConfig.ClickEffectStyleEnvVar ? "off" : null) == ClickEffectStyle.Off;
+
+        check(overlayDefaultOn && overlayExplicitOff && overlayExplicitOn && pointerDefaultOn && pointerOff &&
+              clickEffectEnvUnset && clickEffectEnvSpark && clickEffectEnvOff,
+            "Contract 1: SKYDIVE_OVERLAY_CAPTURABLE, SKYDIVE_POINTER_MARKER, and SKYDIVE_CLICK_EFFECT_STYLE honor defaults and explicit overrides");
     }
 
     // MARK: - Contract 2: Multi-Display Display 1 -> Display 2 -> Display 1 Zero-Resurrection

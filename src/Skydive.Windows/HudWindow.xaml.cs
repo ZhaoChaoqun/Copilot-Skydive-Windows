@@ -145,7 +145,8 @@ public partial class HudWindow : Window
         _tray = new TrayController(
             this,
             desktopAgentModeEnabled: _agentHost.DesktopAgentMode,
-            overlayCapturable: _agentHost.OverlayCapturable);
+            overlayCapturable: _agentHost.OverlayCapturable,
+            clickEffectStyle: _agentHost.ClickEffectStyle);
         _tray.UpdateHotKeyLabels(report.VoiceToggle.ActiveCombo, report.TextCompose.ActiveCombo);
         _tray.ToggleHudRequested += () => Dispatcher.InvokeAsync(() =>
         {
@@ -164,6 +165,8 @@ public partial class HudWindow : Window
         _tray.DesktopAgentModeToggled += enabled => Dispatcher.InvokeAsync(() => SetAgentMode(enabled));
         _tray.OverlayCapturableToggled += enabled => Dispatcher.InvokeAsync(() => ApplyCaptureAffinity(enabled));
         _tray.CursorSpeedSelected += preset => Dispatcher.InvokeAsync(() => _agentHost.CursorSpeed = preset);
+        _tray.ClickEffectStyleSelected += style => Dispatcher.InvokeAsync(() => _agentHost.SetClickEffectStyle(style, persist: true));
+        _tray.PreviewClickEffectRequested += () => Dispatcher.InvokeAsync(() => _agentHost.PreviewClickEffect());
         _tray.DisplaySelectionChanged += hMonitor => Dispatcher.InvokeAsync(() => _agentHost.TargetMonitorHandle = hMonitor);
         _tray.EmergencyStopRequested += () => Dispatcher.InvokeAsync(async () => await HandleStopAsync());
         _tray.ClearOverlaysRequested += () => Dispatcher.InvokeAsync(() => _ = _agentHost.ClearOverlaysAsync());
