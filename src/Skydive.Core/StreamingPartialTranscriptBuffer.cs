@@ -1,0 +1,430 @@
+using System.Globalization;
+using System.Text;
+
+namespace Skydive.Core;
+
+/// <summary>
+/// Two-buffer streaming partial transcript accumulator matching Azure Voice Live v1 semantics (PR #51):
+/// <list type="bullet">
+///   <item><c>conversation.item.input_audio_transcription.delta</c> appends committed text to <see cref="ConfirmedPrefix"/>
+///     and clears the superseded <see cref="ProvisionalSuffix"/>.</item>
+///   <item><c>conversation.item.input_audio_transcription.intermediate</c> replaces <see cref="ProvisionalSuffix"/> after
+///     <see cref="ConfirmedPrefix"/>; an empty string (<c>""</c>) clears <see cref="ProvisionalSuffix"/> while retaining <see cref="ConfirmedPrefix"/>.</item>
+///   <item><c>completed</c>, transcription failure, and turn/session resets clear both buffers.</item>
+/// </list>
+/// </summary>
+public struct StreamingPartialTranscriptBuffer : IEquatable<StreamingPartialTranscriptBuffer>
+{
+    private string? _confirmedPrefix;
+    private string? _provisionalSuffix;
+
+    public string ConfirmedPrefix => _confirmedPrefix ?? string.Empty;
+    public string ProvisionalSuffix => _provisionalSuffix ?? string.Empty;
+
+    /// <summary>Combined live hypothesis (<c>ConfirmedPrefix + ProvisionalSuffix</c>).</summary>
+    public string CombinedText => ConfirmedPrefix + ProvisionalSuffix;
+
+    public bool IsEmpty => ConfirmedPrefix.Length == 0 && ProvisionalSuffix.Length == 0;
+
+    /// <summary>
+    /// Appends committed incremental <c>delta</c> text to <see cref="ConfirmedPrefix"/> and clears the
+    /// superseded <see cref="ProvisionalSuffix"/> to prevent double-duplication.
+    /// </summary>
+    public string ApplyDelta(string delta)
+    {
+        _confirmedPrefix = ConfirmedPrefix + (delta ?? string.Empty);
+        _provisionalSuffix = string.Empty;
+        return CombinedText;
+    }
+
+    /// <summary>
+    /// Replaces <see cref="ProvisionalSuffix"/> after <see cref="ConfirmedPrefix"/>.
+    /// Passing <c>""</c> clears <see cref="ProvisionalSuffix"/> while preserving <see cref="ConfirmedPrefix"/>.
+    /// </summary>
+    public string ApplyIntermediate(string intermediate)
+    {
+        _provisionalSuffix = intermediate ?? string.Empty;
+        return CombinedText;
+    }
+
+    /// <summary>Clears both <see cref="ConfirmedPrefix"/> and <see cref="ProvisionalSuffix"/>.</summary>
+    public void Reset()
+    {
+        _confirmedPrefix = string.Empty;
+        _provisionalSuffix = string.Empty;
+    }
+
+    public bool Equals(StreamingPartialTranscriptBuffer other) =>
+        string.Equals(ConfirmedPrefix, other.ConfirmedPrefix, StringComparison.Ordinal) &&
+        string.Equals(ProvisionalSuffix, other.ProvisionalSuffix, StringComparison.Ordinal);
+
+    public override bool Equals(object? obj) =>
+        obj is StreamingPartialTranscriptBuffer other && Equals(other);
+
+    public override int GetHashCode() =>
+        HashCode.Combine(ConfirmedPrefix, ProvisionalSuffix);
+
+    public static bool operator ==(StreamingPartialTranscriptBuffer left, StreamingPartialTranscriptBuffer right) =>
+        left.Equals(right);
+
+    public static bool operator !=(StreamingPartialTranscriptBuffer left, StreamingPartialTranscriptBuffer right) =>
+        !left.Equals(right);
+}
+
+/// <summary>
+/// Thread-safe consumer-side coordinator for <see cref="StreamingPartialTranscriptBuffer"/> (aligned 1:1 with
+/// macOS PR #51 <c>TerraVoiceDirectTransport</c> partial buffer state). Tracks <see cref="ActivePartialItemId"/>
+/// and <see cref="IsVoiceSpeechActive"/> so an interleaved late <c>.completed</c> or <c>.error</c> from an older
+/// utterance never wipes a newer utterance's in-progress partial transcript buffer.
+/// </summary>
+public sealed class VoicePartialTranscriptTracker
+{
+    private readonly object _gate = new();
+    private StreamingPartialTranscriptBuffer _buffer;
+    private string? _activePartialItemId;
+    private bool _isVoiceSpeechActive;
+
+    public StreamingPartialTranscriptBuffer CurrentBuffer
+    {
+        get
+        {
+            lock (_gate)
+                return _buffer;
+        }
+    }
+
+    public string? ActivePartialItemId
+    {
+        get
+        {
+            lock (_gate)
+                return _activePartialItemId;
+        }
+    }
+
+    public bool IsVoiceSpeechActive
+    {
+        get
+        {
+            lock (_gate)
+                return _isVoiceSpeechActive;
+        }
+    }
+
+    public void OnSpeechStarted()
+    {
+        lock (_gate)
+        {
+            _isVoiceSpeechActive = true;
+            _buffer.Reset();
+            _activePartialItemId = null;
+        }
+    }
+
+    public void OnSpeechStopped()
+    {
+        lock (_gate)
+            _isVoiceSpeechActive = false;
+    }
+
+    public string OnIntermediate(string text, string? itemId = null)
+    {
+        lock (_gate)
+        {
+            if (!string.IsNullOrWhiteSpace(itemId))
+                _activePartialItemId = itemId.Trim();
+            return _buffer.ApplyIntermediate(text);
+        }
+    }
+
+    public string OnDelta(string text, string? itemId = null)
+    {
+        lock (_gate)
+        {
+            if (!string.IsNullOrWhiteSpace(itemId))
+                _activePartialItemId = itemId.Trim();
+            return _buffer.ApplyDelta(text);
+        }
+    }
+
+    public bool OnCompleted(string? itemId = null)
+    {
+        lock (_gate)
+        {
+            if (!ShouldResetPartialBufferLocked(itemId))
+                return false;
+            _buffer.Reset();
+            _activePartialItemId = null;
+            return true;
+        }
+    }
+
+    public bool OnError(string? itemId = null)
+    {
+        lock (_gate)
+        {
+            if (!ShouldResetPartialBufferLocked(itemId))
+                return false;
+            _buffer.Reset();
+            _activePartialItemId = null;
+            return true;
+        }
+    }
+
+    public void Reset(bool clearSpeechActive = true)
+    {
+        lock (_gate)
+        {
+            _buffer.Reset();
+            _activePartialItemId = null;
+            if (clearSpeechActive)
+                _isVoiceSpeechActive = false;
+        }
+    }
+
+    private bool ShouldResetPartialBufferLocked(string? finishedItemId)
+    {
+        string? normalizedFinished = string.IsNullOrWhiteSpace(finishedItemId) ? null : finishedItemId.Trim();
+        if (_activePartialItemId is { } activeId)
+        {
+            if (normalizedFinished is null)
+                return !_isVoiceSpeechActive;
+            return string.Equals(normalizedFinished, activeId, StringComparison.Ordinal);
+        }
+        return !_isVoiceSpeechActive;
+    }
+}
+
+/// <summary>
+/// Monotonic timestamps and pre-commit partial ASR state captured for a single utterance
+/// to evaluate zero-cost Shadow Mode partial speculation when the final transcript arrives (PR #48).
+/// </summary>
+public sealed record PartialASRShadowSnapshot(
+    double? LastVoicedFrameAt = null,
+    double? SmartTurnCommitAt = null,
+    double? FirstStablePartialAt = null,
+    string? PartialTranscript = null,
+    bool StablePartialRevised = false)
+{
+    public PartialASRShadowSnapshot WithCommitTimestamp(double commitAt) =>
+        this with { SmartTurnCommitAt = commitAt };
+}
+
+/// <summary>
+/// Deterministic Shadow Mode evaluation metrics emitted as <c>"voice.partial_shadow_eval"</c>
+/// when a <c>completed</c> final transcript arrives (PR #48).
+/// </summary>
+public sealed record PartialASRShadowEvaluation(
+    double? CommitToFinalMs,
+    double? LastVoicedToFinalMs,
+    bool HadStablePartial,
+    bool StablePartialRevised,
+    bool ExactMatch,
+    bool PrefixMatch,
+    double SpeculativeLeadMs);
+
+/// <summary>
+/// Pure, deterministic text normalization and Shadow Mode evaluation helpers for Partial ASR speculation
+/// (aligned 1:1 with macOS PR #48 <c>PartialASRShadowEvaluator</c>).
+/// </summary>
+public static class PartialASRShadowEvaluator
+{
+    /// <summary>Minimum unchanged duration (ms) during trailing silence required for a partial hypothesis to be considered stable.</summary>
+    public const double StablePartialMinDurationMs = 160.0;
+
+    /// <summary>
+    /// Minimum normalized longest-common-prefix ratio (<c>commonPrefix / max(partial.Length, final.Length)</c>)
+    /// treated as a prefix match when <c>final</c> does not literally start with <c>partial</c>.
+    /// </summary>
+    public const double PrefixMatchMinRatio = 0.80;
+
+    /// <summary>
+    /// Normalizes transcripts for bilingual (EN/ZH) partial-vs-final matching:
+    /// lowercases, strips apostrophes and punctuation (while preserving math/code symbols <c>+</c>, <c>-</c>, <c>$</c>, <c>%</c>, <c>#</c>),
+    /// collapses whitespace, and joins space-delimited scripts with a single ASCII space while joining CJK cleanly.
+    /// </summary>
+    public static string Normalize(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
+
+        string lowered = text.ToLowerInvariant()
+            .Replace("'", string.Empty, StringComparison.Ordinal)
+            .Replace("\u2019", string.Empty, StringComparison.Ordinal);
+
+        var segments = new List<string>();
+        var current = new StringBuilder();
+
+        foreach (Rune rune in lowered.EnumerateRunes())
+        {
+            if (IsSeparatorRune(rune))
+            {
+                if (current.Length > 0)
+                {
+                    segments.Add(current.ToString());
+                    current.Clear();
+                }
+            }
+            else
+            {
+                current.Append(rune);
+            }
+        }
+
+        if (current.Length > 0)
+            segments.Add(current.ToString());
+
+        if (segments.Count == 0)
+            return string.Empty;
+
+        var result = new StringBuilder(segments[0]);
+        for (int i = 1; i < segments.Count; i++)
+        {
+            string prev = segments[i - 1];
+            string next = segments[i];
+            if (TryGetLastRune(prev, out Rune prevLast) &&
+                TryGetFirstRune(next, out Rune nextFirst) &&
+                !IsNoSpaceScriptRune(prevLast) &&
+                !IsNoSpaceScriptRune(nextFirst))
+            {
+                result.Append(' ');
+            }
+            result.Append(next);
+        }
+
+        return result.ToString();
+    }
+
+    /// <summary>
+    /// Evaluates match accuracy and monotonic stage latencies between a pre-commit/at-commit partial snapshot
+    /// and the authoritative <c>completed</c> final transcript.
+    /// </summary>
+    public static PartialASRShadowEvaluation Evaluate(
+        PartialASRShadowSnapshot snapshot,
+        string finalTranscript,
+        double finalReceivedAt)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        double? commitToFinalMs = snapshot.SmartTurnCommitAt is { } commitAt
+            ? Math.Max(0.0, (finalReceivedAt - commitAt) * 1000.0)
+            : null;
+        double? lastVoicedToFinalMs = snapshot.LastVoicedFrameAt is { } voicedAt
+            ? Math.Max(0.0, (finalReceivedAt - voicedAt) * 1000.0)
+            : null;
+
+        string normFinal = Normalize(finalTranscript ?? string.Empty);
+        string normPartial = snapshot.PartialTranscript is not null ? Normalize(snapshot.PartialTranscript) : string.Empty;
+        bool hasNonEmptyPartial = normPartial.Length > 0;
+        bool hadStablePartial = hasNonEmptyPartial && snapshot.FirstStablePartialAt.HasValue;
+        bool stablePartialRevised = hadStablePartial && snapshot.StablePartialRevised;
+
+        bool exactMatch;
+        bool prefixMatch;
+        if (hasNonEmptyPartial && normFinal.Length > 0)
+        {
+            exactMatch = string.Equals(normPartial, normFinal, StringComparison.Ordinal);
+            if (normFinal.StartsWith(normPartial, StringComparison.Ordinal))
+            {
+                prefixMatch = true;
+            }
+            else
+            {
+                var partialElements = EnumerateTextElements(normPartial);
+                var finalElements = EnumerateTextElements(normFinal);
+                int minLen = Math.Min(partialElements.Count, finalElements.Count);
+                int commonPrefix = 0;
+                while (commonPrefix < minLen &&
+                       string.Equals(partialElements[commonPrefix], finalElements[commonPrefix], StringComparison.Ordinal))
+                {
+                    commonPrefix++;
+                }
+                int maxLen = Math.Max(partialElements.Count, finalElements.Count);
+                double ratio = maxLen > 0 ? (double)commonPrefix / maxLen : 0.0;
+                prefixMatch = ratio + 1e-9 >= PrefixMatchMinRatio;
+            }
+        }
+        else
+        {
+            exactMatch = false;
+            prefixMatch = false;
+        }
+
+        double speculativeLeadMs;
+        if (hadStablePartial && snapshot.FirstStablePartialAt is { } stableAt)
+        {
+            speculativeLeadMs = Math.Max(0.0, (finalReceivedAt - stableAt) * 1000.0);
+        }
+        else if (hasNonEmptyPartial && snapshot.SmartTurnCommitAt is { } cAt)
+        {
+            speculativeLeadMs = Math.Max(0.0, (finalReceivedAt - cAt) * 1000.0);
+        }
+        else
+        {
+            speculativeLeadMs = 0.0;
+        }
+
+        return new PartialASRShadowEvaluation(
+            CommitToFinalMs: commitToFinalMs,
+            LastVoicedToFinalMs: lastVoicedToFinalMs,
+            HadStablePartial: hadStablePartial,
+            StablePartialRevised: stablePartialRevised,
+            ExactMatch: exactMatch,
+            PrefixMatch: prefixMatch,
+            SpeculativeLeadMs: speculativeLeadMs);
+    }
+
+    private static bool IsPreservedMathOrCodeSymbol(Rune rune) =>
+        rune.Value is '+' or '-' or '$' or '%' or '#';
+
+    private static bool IsSeparatorRune(Rune rune)
+    {
+        if (IsPreservedMathOrCodeSymbol(rune))
+            return false;
+        return Rune.IsWhiteSpace(rune) || Rune.IsPunctuation(rune);
+    }
+
+    private static bool TryGetFirstRune(string text, out Rune rune)
+    {
+        foreach (Rune r in text.EnumerateRunes())
+        {
+            rune = r;
+            return true;
+        }
+        rune = default;
+        return false;
+    }
+
+    private static bool TryGetLastRune(string text, out Rune rune)
+    {
+        bool found = false;
+        Rune last = default;
+        foreach (Rune r in text.EnumerateRunes())
+        {
+            last = r;
+            found = true;
+        }
+        rune = last;
+        return found;
+    }
+
+    private static List<string> EnumerateTextElements(string text)
+    {
+        var list = new List<string>(text.Length);
+        var enumerator = StringInfo.GetTextElementEnumerator(text);
+        while (enumerator.MoveNext())
+            list.Add(enumerator.GetTextElement());
+        return list;
+    }
+
+    private static bool IsNoSpaceScriptRune(Rune rune)
+    {
+        int v = rune.Value;
+        return (v >= 0x3040 && v <= 0x30FF) ||   // Hiragana & Katakana
+               (v >= 0x3400 && v <= 0x4DBF) ||   // CJK Unified Ideographs Extension A
+               (v >= 0x4E00 && v <= 0x9FFF) ||   // CJK Unified Ideographs
+               (v >= 0xF900 && v <= 0xFAFF) ||   // CJK Compatibility Ideographs
+               (v >= 0xFF66 && v <= 0xFF9F) ||   // Halfwidth Katakana
+               (v >= 0x20000 && v <= 0x2FA1F);   // CJK Extensions B..F & Compatibility Supplement
+    }
+}

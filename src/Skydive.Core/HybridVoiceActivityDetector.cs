@@ -91,12 +91,15 @@ public sealed record SmartTurnProbeResult(
     double? Probability,
     double InferenceMs,
     double TrailingSilenceMs,
-    string Decision);
+    string Decision,
+    bool EarlySteppedCommit = false);
 
 public sealed class HybridVadConfiguration
 {
     public const double DefaultSileroRmsPreGateThreshold = AcousticTurnOptions.DefaultRmsPreGateThreshold;
     public const double DefaultMinUtterancePeakRms = SkydiveEnvConfig.DefaultVadMinUtterancePeakRms;
+    public const int DefaultEarlySmartTurnMinSilenceMs = SkydiveEnvConfig.DefaultSmartTurnEarlyMinSilenceMs;
+    public const double DefaultEarlySmartTurnThreshold = SkydiveEnvConfig.DefaultSmartTurnEarlyThreshold;
 
     public int SampleRate { get; init; } = VoiceLive.SampleRate;
     public double SpeechStartThreshold { get; init; } = 0.018;
@@ -111,6 +114,16 @@ public sealed class HybridVadConfiguration
     public int SmartTurnProbeSilenceMs { get; init; } = 340;
     public int SmartTurnRecheckIntervalMs { get; init; } = 150;
     public double SmartTurnThreshold { get; init; } = 0.50;
+    /// <summary>
+    /// Minimum trailing silence duration (ms) before running a stepped high-confidence early
+    /// Smart-Turn probe (default <c>220</c> ms). Active only when <c>&gt; 0</c> and <c>&lt; SmartTurnProbeSilenceMs</c> (PR #48).
+    /// </summary>
+    public int EarlySmartTurnMinSilenceMs { get; init; } = DefaultEarlySmartTurnMinSilenceMs;
+    /// <summary>
+    /// Stricter completion probability threshold in <c>[0, 1]</c> required to commit early during
+    /// <c>[EarlySmartTurnMinSilenceMs, SmartTurnProbeSilenceMs)</c> (default <c>0.92</c>) (PR #48).
+    /// </summary>
+    public double EarlySmartTurnThreshold { get; init; } = DefaultEarlySmartTurnThreshold;
     public int SmartTurnMaxSilenceMs { get; init; } = 1200;
     public float SileroStartThreshold { get; init; } = 0.50f;
     public float SileroStopThreshold { get; init; } = 0.35f;
@@ -121,6 +134,28 @@ public sealed class HybridVadConfiguration
 
     public static HybridVadConfiguration Default { get; } = new();
 
+    public int ClampedSmartTurnProbeSilenceMs => Math.Max(0, SmartTurnProbeSilenceMs);
+    public int ClampedEarlySmartTurnMinSilenceMs => Math.Max(0, EarlySmartTurnMinSilenceMs);
+    public double ClampedSmartTurnThreshold =>
+        double.IsFinite(SmartTurnThreshold) ? Math.Clamp(SmartTurnThreshold, 0.0, 1.0) : 0.50;
+
+    /// <summary>Whether stepped early Smart-Turn probing is active (<c>0 &lt; EarlySmartTurnMinSilenceMs &lt; SmartTurnProbeSilenceMs</c>).</summary>
+    public bool HasEarlySteppedProbe =>
+        ClampedEarlySmartTurnMinSilenceMs > 0 && ClampedEarlySmartTurnMinSilenceMs < ClampedSmartTurnProbeSilenceMs;
+
+    /// <summary>Effective high-confidence threshold applied during the early stepped zone, never lower than <see cref="SmartTurnThreshold"/>.</summary>
+    public double EffectiveEarlySmartTurnThreshold
+    {
+        get
+        {
+            double standard = ClampedSmartTurnThreshold;
+            double clamped = double.IsFinite(EarlySmartTurnThreshold)
+                ? Math.Clamp(EarlySmartTurnThreshold, 0.0, 1.0)
+                : standard;
+            return Math.Max(standard, clamped);
+        }
+    }
+
     public double EffectiveStartRms => ResolveRmsThreshold(SpeechStartThreshold);
     public double EffectiveStopRms => Math.Min(EffectiveStartRms, ResolveRmsThreshold(SpeechStopThreshold ?? SpeechStartThreshold));
 
@@ -129,6 +164,63 @@ public sealed class HybridVadConfiguration
 
     public double ClampedMinUtterancePeakRms =>
         double.IsFinite(MinUtterancePeakRms) ? Math.Clamp(MinUtterancePeakRms, 0.0, SkydiveEnvConfig.MaxVadPeakRmsThreshold) : 0.0;
+
+    /// <summary>
+    /// Applies explicit <c>SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS</c> and <c>SKYDIVE_SMART_TURN_EARLY_THRESHOLD</c>
+    /// environment overrides when the base configuration leaves those fields at their defaults (aligned with macOS PR #48).
+    /// </summary>
+    public static HybridVadConfiguration ResolveWithEnvironment(
+        HybridVadConfiguration baseConfig,
+        Func<string, string?>? envReader = null)
+    {
+        ArgumentNullException.ThrowIfNull(baseConfig);
+        int earlyMinMs = baseConfig.EarlySmartTurnMinSilenceMs;
+        double earlyThreshold = baseConfig.EarlySmartTurnThreshold;
+
+        if (earlyMinMs == DefaultEarlySmartTurnMinSilenceMs &&
+            SkydiveEnvConfig.ResolveSmartTurnEarlyMinSilenceMsOverride(envReader) is { } envMinMs)
+        {
+            earlyMinMs = envMinMs;
+        }
+
+        if (Math.Abs(earlyThreshold - DefaultEarlySmartTurnThreshold) < 1e-12 &&
+            SkydiveEnvConfig.ResolveSmartTurnEarlyThresholdOverride(envReader) is { } envThreshold)
+        {
+            earlyThreshold = Math.Max(baseConfig.ClampedSmartTurnThreshold, envThreshold);
+        }
+
+        if (earlyMinMs == baseConfig.EarlySmartTurnMinSilenceMs &&
+            Math.Abs(earlyThreshold - baseConfig.EarlySmartTurnThreshold) < 1e-12)
+        {
+            return baseConfig;
+        }
+
+        return new HybridVadConfiguration
+        {
+            SampleRate = baseConfig.SampleRate,
+            SpeechStartThreshold = baseConfig.SpeechStartThreshold,
+            SpeechStopThreshold = baseConfig.SpeechStopThreshold,
+            SilenceDurationMs = baseConfig.SilenceDurationMs,
+            MinSpeechMs = baseConfig.MinSpeechMs,
+            MaxTurnSeconds = baseConfig.MaxTurnSeconds,
+            PreRollChunks = baseConfig.PreRollChunks,
+            MinOnsetFrames = baseConfig.MinOnsetFrames,
+            MaxOnsetCrestFactor = baseConfig.MaxOnsetCrestFactor,
+            NoiseFloorMultiplier = baseConfig.NoiseFloorMultiplier,
+            SmartTurnProbeSilenceMs = baseConfig.SmartTurnProbeSilenceMs,
+            SmartTurnRecheckIntervalMs = baseConfig.SmartTurnRecheckIntervalMs,
+            SmartTurnThreshold = baseConfig.SmartTurnThreshold,
+            EarlySmartTurnMinSilenceMs = Math.Max(0, earlyMinMs),
+            EarlySmartTurnThreshold = Math.Max(baseConfig.ClampedSmartTurnThreshold, Math.Clamp(earlyThreshold, 0.0, 1.0)),
+            SmartTurnMaxSilenceMs = baseConfig.SmartTurnMaxSilenceMs,
+            SileroStartThreshold = baseConfig.SileroStartThreshold,
+            SileroStopThreshold = baseConfig.SileroStopThreshold,
+            NeuralMinSpeechMs = baseConfig.NeuralMinSpeechMs,
+            NeuralMinOnsetFrames = baseConfig.NeuralMinOnsetFrames,
+            SileroRmsPreGateThreshold = baseConfig.SileroRmsPreGateThreshold,
+            MinUtterancePeakRms = baseConfig.MinUtterancePeakRms
+        };
+    }
 
     private static double ResolveRmsThreshold(double value) =>
         value < 0.0 ? HybridVoiceActivityDetector.DbfsToNormalizedRms(value) : Math.Clamp(value, 0.0, 1.0);
@@ -388,7 +480,7 @@ public sealed class HybridVoiceActivityDetector
                     _utterancePeakRms = _pendingOnsetFrameRms.Count > 0 ? _pendingOnsetFrameRms.Max() : 0.0;
                     _utteranceRmsSum = _pendingOnsetFrameRms.Sum();
                     _utteranceSpeechFrameCount = _pendingOnsetFrameRms.Count;
-                    _nextSmartTurnProbeSilenceMs = Math.Max(0, Configuration.SmartTurnProbeSilenceMs);
+                    _nextSmartTurnProbeSilenceMs = InitialSmartTurnProbeSilenceMsLocked();
 
                     chunksToSend.Capacity = _preRoll.Count + _pendingOnsetChunks.Count;
                     chunksToSend.AddRange(_preRoll);
@@ -438,7 +530,7 @@ public sealed class HybridVoiceActivityDetector
                     _utterancePeakRms = Math.Max(_utterancePeakRms, rms);
                     _utteranceRmsSum += rms;
                     _utteranceSpeechFrameCount++;
-                    _nextSmartTurnProbeSilenceMs = Math.Max(0, Configuration.SmartTurnProbeSilenceMs);
+                    _nextSmartTurnProbeSilenceMs = InitialSmartTurnProbeSilenceMsLocked();
                 }
                 else
                 {
@@ -500,37 +592,91 @@ public sealed class HybridVoiceActivityDetector
                     }
                     else if (_trailingSilenceMs + epsilon >= smartMaxSilenceMs)
                     {
-                        smartTurnProbe = new SmartTurnProbeResult(null, 0.0, _trailingSilenceMs, "max_silence_commit");
-                        FinalizeEndingUtterance(_trailingSilenceMs);
+                        double probeTrailingSilenceMs = _trailingSilenceMs;
+                        FinalizeEndingUtterance(probeTrailingSilenceMs);
+                        smartTurnProbe = new SmartTurnProbeResult(
+                            null,
+                            0.0,
+                            probeTrailingSilenceMs,
+                            shouldCommit ? "max_silence_commit" : "far_field_rejected",
+                            EarlySteppedCommit: false);
                     }
                     else
                     {
-                        double probeTargetMs = _nextSmartTurnProbeSilenceMs ?? Math.Max(0, Configuration.SmartTurnProbeSilenceMs);
+                        double probeTargetMs = _nextSmartTurnProbeSilenceMs ?? InitialSmartTurnProbeSilenceMsLocked();
                         if (_trailingSilenceMs + epsilon >= probeTargetMs)
                         {
-                            byte[] audio = _turnAudioBytes.ToArray();
-                            var pred = Predictor.PredictEndOfTurn(audio);
-                            if (pred is { } p)
+                            double probeTrailingSilenceMs = _trailingSilenceMs;
+                            int standardProbeMs = Configuration.ClampedSmartTurnProbeSilenceMs;
+                            bool isEarlySteppedZone = Configuration.HasEarlySteppedProbe &&
+                                                      (probeTrailingSilenceMs + epsilon < standardProbeMs);
+                            bool passesNearFieldFloor = minPeakRms <= 0.0 || _utterancePeakRms >= minPeakRms;
+                            if (isEarlySteppedZone && !passesNearFieldFloor)
                             {
-                                if (p.Probability >= Math.Clamp(Configuration.SmartTurnThreshold, 0.0, 1.0))
-                                {
-                                    smartTurnProbe = new SmartTurnProbeResult(p.Probability, p.InferenceMs, _trailingSilenceMs, "commit");
-                                    FinalizeEndingUtterance(_trailingSilenceMs + p.InferenceMs);
-                                }
-                                else
-                                {
-                                    smartTurnProbe = new SmartTurnProbeResult(p.Probability, p.InferenceMs, _trailingSilenceMs, "hold");
-                                    _nextSmartTurnProbeSilenceMs = _trailingSilenceMs + Math.Max(1, Configuration.SmartTurnRecheckIntervalMs);
-                                }
+                                // PR #48 P1 fix: Never early-commit or early-clear weak audio in the 220ms..<standard window;
+                                // defer to the standard Smart-Turn probe so a quiet start can continue louder.
+                                _nextSmartTurnProbeSilenceMs = standardProbeMs;
                             }
                             else
                             {
-                                bool hitFallback = _trailingSilenceMs + epsilon >= silenceMs;
-                                smartTurnProbe = new SmartTurnProbeResult(null, 0.0, _trailingSilenceMs, hitFallback ? "fallback_commit" : "fallback_hold");
-                                if (hitFallback)
-                                    FinalizeEndingUtterance(_trailingSilenceMs);
+                                double effectiveThreshold = isEarlySteppedZone
+                                    ? Configuration.EffectiveEarlySmartTurnThreshold
+                                    : Configuration.ClampedSmartTurnThreshold;
+                                byte[] audio = _turnAudioBytes.ToArray();
+                                var pred = Predictor.PredictEndOfTurn(audio);
+                                if (pred is { } p)
+                                {
+                                    if (p.Probability >= effectiveThreshold)
+                                    {
+                                        FinalizeEndingUtterance(probeTrailingSilenceMs + p.InferenceMs);
+                                        smartTurnProbe = new SmartTurnProbeResult(
+                                            p.Probability,
+                                            p.InferenceMs,
+                                            probeTrailingSilenceMs,
+                                            shouldCommit ? "commit" : "far_field_rejected",
+                                            EarlySteppedCommit: isEarlySteppedZone && shouldCommit);
+                                    }
+                                    else
+                                    {
+                                        smartTurnProbe = new SmartTurnProbeResult(
+                                            p.Probability,
+                                            p.InferenceMs,
+                                            probeTrailingSilenceMs,
+                                            "hold",
+                                            EarlySteppedCommit: false);
+                                        double recheckTarget = probeTrailingSilenceMs + Math.Max(1, Configuration.SmartTurnRecheckIntervalMs);
+                                        _nextSmartTurnProbeSilenceMs = isEarlySteppedZone
+                                            ? Math.Min(recheckTarget, standardProbeMs)
+                                            : recheckTarget;
+                                    }
+                                }
                                 else
-                                    _nextSmartTurnProbeSilenceMs = _trailingSilenceMs + Math.Max(1, Configuration.SmartTurnRecheckIntervalMs);
+                                {
+                                    bool hitFallback = !isEarlySteppedZone && (probeTrailingSilenceMs + epsilon >= silenceMs);
+                                    if (hitFallback)
+                                    {
+                                        FinalizeEndingUtterance(probeTrailingSilenceMs);
+                                        smartTurnProbe = new SmartTurnProbeResult(
+                                            null,
+                                            0.0,
+                                            probeTrailingSilenceMs,
+                                            shouldCommit ? "fallback_commit" : "far_field_rejected",
+                                            EarlySteppedCommit: false);
+                                    }
+                                    else
+                                    {
+                                        smartTurnProbe = new SmartTurnProbeResult(
+                                            null,
+                                            0.0,
+                                            probeTrailingSilenceMs,
+                                            "fallback_hold",
+                                            EarlySteppedCommit: false);
+                                        double recheckTarget = probeTrailingSilenceMs + Math.Max(1, Configuration.SmartTurnRecheckIntervalMs);
+                                        _nextSmartTurnProbeSilenceMs = isEarlySteppedZone
+                                            ? Math.Min(recheckTarget, standardProbeMs)
+                                            : recheckTarget;
+                                    }
+                                }
                             }
                         }
                     }
@@ -728,6 +874,11 @@ public sealed class HybridVoiceActivityDetector
             SpeechDetector?.Reset();
         }
     }
+
+    private double InitialSmartTurnProbeSilenceMsLocked() =>
+        Configuration.HasEarlySteppedProbe
+            ? Configuration.ClampedEarlySmartTurnMinSilenceMs
+            : Configuration.ClampedSmartTurnProbeSilenceMs;
 
     private double EffectiveOnsetThresholdLocked()
     {

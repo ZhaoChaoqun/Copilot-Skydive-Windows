@@ -130,7 +130,7 @@ public sealed class VoiceLive : IDisposable
     private static async Task<string> ReceiveTranscriptAsync(WebSocket socket, byte[] buffer, Task committing,
         IProgress<VoiceUpdate> progress, CancellationToken token)
     {
-        var confirmed = new StringBuilder();
+        var partialBuffer = new StreamingPartialTranscriptBuffer();
         string? item = null;
         bool committed = false;
         while (true)
@@ -150,22 +150,26 @@ public sealed class VoiceLive : IDisposable
                     committed = true;
                     break;
                 case Transcript + "delta":
-                    confirmed.Append(Text(message, "delta") ?? throw InvalidEvent());
-                    Report(confirmed.ToString());
+                    string delta = Text(message, "delta") ?? throw InvalidEvent();
+                    Report(partialBuffer.ApplyDelta(delta));
                     break;
                 case Transcript + "intermediate":
-                    // MAI replaces the provisional suffix; only deltas are cumulative.
-                    Report(confirmed.ToString() + (Text(message, "intermediate") ?? throw InvalidEvent()));
+                    // Voice Live v1: `intermediate` replaces provisionalSuffix (explicit "" clears suffix only).
+                    string rawIntermediate = Text(message, "intermediate") ?? throw InvalidEvent();
+                    string normalizedIntermediate = string.IsNullOrWhiteSpace(rawIntermediate) ? string.Empty : rawIntermediate;
+                    Report(partialBuffer.ApplyIntermediate(normalizedIntermediate));
                     break;
                 case Transcript + "completed":
                     if (!committed || id == null ||
                         (Field(message, "status").ValueKind != JsonValueKind.Undefined &&
                          Text(message, "status") != "completed")) throw InvalidEvent();
+                    partialBuffer.Reset();
                     string text = Text(message, "transcript") ?? throw InvalidEvent();
                     if (text.Length > 4000) throw TooLong();
                     return text.Trim();
                 default:
                     // Unknown terminal states, including cancellation, cannot precede a usable final.
+                    partialBuffer.Reset();
                     throw InvalidEvent();
             }
         }

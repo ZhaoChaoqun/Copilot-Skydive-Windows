@@ -269,7 +269,9 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
 
         if (_trailingSilenceFrames >= _endSilenceFrames || _utteranceFrames >= _maxUtteranceFrames)
         {
-            int voicedMs = _voicedFramesInUtterance * Math.Max(1, _options.FrameMs);
+            int frameMs = Math.Max(1, _options.FrameMs);
+            int voicedMs = _voicedFramesInUtterance * frameMs;
+            double trailingSilenceMs = _trailingSilenceFrames * frameMs;
             var metrics = new SpeechUtteranceMetrics(
                 PeakRms: _utterancePeakNormRms,
                 MeanRms: _utteranceVoicedMetricCount > 0 ? _utteranceNormRmsSum / _utteranceVoicedMetricCount : 0.0,
@@ -287,7 +289,9 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
                     DiscardedSpeechMs: voicedMs,
                     MinSpeechThresholdMs: _options.MinSpeechMs,
                     UtteranceMetrics: metrics,
-                    RejectedAsFarField: false);
+                    RejectedAsFarField: false,
+                    EndpointLatencyMs: trailingSilenceMs,
+                    TrailingSilenceMs: trailingSilenceMs);
             }
 
             double minPeakRms = double.IsFinite(_options.MinUtterancePeakRms)
@@ -302,7 +306,9 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
                     DiscardedSpeechMs: 0,
                     MinSpeechThresholdMs: 0,
                     UtteranceMetrics: metrics,
-                    RejectedAsFarField: true);
+                    RejectedAsFarField: true,
+                    EndpointLatencyMs: trailingSilenceMs,
+                    TrailingSilenceMs: trailingSilenceMs);
             }
 
             return new AcousticFrameDecision(
@@ -310,10 +316,16 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
                 rms,
                 isVoiced,
                 UtteranceMetrics: metrics,
-                RejectedAsFarField: false);
+                RejectedAsFarField: false,
+                EndpointLatencyMs: trailingSilenceMs,
+                TrailingSilenceMs: trailingSilenceMs);
         }
 
-        return new AcousticFrameDecision(AcousticState.Speaking, rms, isVoiced);
+        return new AcousticFrameDecision(
+            AcousticState.Speaking,
+            rms,
+            isVoiced,
+            TrailingSilenceMs: _trailingSilenceFrames * Math.Max(1, _options.FrameMs));
     }
 
     private void AnalyzeFrameAndClassify(ReadOnlySpan<byte> pcm16Frame, int sampleCount, out double rms, out bool isVoiced)

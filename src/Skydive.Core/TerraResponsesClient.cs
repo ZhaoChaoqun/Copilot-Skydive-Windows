@@ -1,10 +1,16 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.ServerSentEvents;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
 namespace Skydive.Core;
+
+public delegate Task<(string Body, int StatusCode)> TerraKvWarmupExecutor(HttpRequestMessage request, CancellationToken ct);
+public delegate Task<int> TerraPrewarmHandler(HttpRequestMessage request, CancellationToken ct);
+public delegate Task<HttpResponseMessage> TerraStreamExecutor(HttpRequestMessage request, CancellationToken ct);
 
 public sealed record TerraClientOptions(
     bool EnableChaining = true,
@@ -18,15 +24,17 @@ public sealed record TerraClientOptions(
     int ItemHighWatermark = 160,
     int ItemTargetAfterPrune = 80,
     int? MaxRetainedScreenshots = null,
-    TerraImageDetail ImageDetail = TerraImageDetail.Auto)
+    TerraImageDetail ImageDetail = TerraImageDetail.Auto,
+    bool KvWarmupEnabled = true)
 {
     public const string ImageWatermarkThresholdEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD";
     public const string ImageWatermarkRetainEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN";
 
     /// <summary>
     /// Resolves <see cref="TerraClientOptions"/> applying `SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD` (default 24),
-    /// `SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN` (default 8, clamped strictly below threshold, PR #24), and
-    /// `SKYDIVE_IMAGE_DETAIL` (`auto`|`low`|`high`, default `auto`, PR #33).
+    /// `SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN` (default 8, clamped strictly below threshold, PR #24),
+    /// `SKYDIVE_IMAGE_DETAIL` (`auto`|`low`|`high`, default `auto`, PR #33), and
+    /// `SKYDIVE_KV_WARMUP` (default `true`, PR #49).
     /// </summary>
     public static TerraClientOptions FromEnvironment(
         Func<string, string?>? envReader = null,
@@ -41,6 +49,7 @@ public sealed record TerraClientOptions(
         int threshold = ResolveWatermarkThreshold(envReader(ImageWatermarkThresholdEnvVar));
         int retain = ResolveWatermarkRetainCount(envReader(ImageWatermarkRetainEnvVar), threshold);
         TerraImageDetail imageDetail = SkydiveEnvConfig.ResolveImageDetail(envReader);
+        bool kvWarmupEnabled = SkydiveEnvConfig.ResolveKvWarmupEnabled(envReader);
         return new TerraClientOptions(
             EnableChaining: enableChaining,
             Model: model,
@@ -51,7 +60,8 @@ public sealed record TerraClientOptions(
             RequestTimeout: requestTimeout,
             DefaultReasoningEffort: defaultReasoningEffort,
             MaxRetainedScreenshots: maxRetainedScreenshots,
-            ImageDetail: imageDetail);
+            ImageDetail: imageDetail,
+            KvWarmupEnabled: kvWarmupEnabled);
     }
 
     public static int ResolveWatermarkThreshold(string? raw)
@@ -109,6 +119,21 @@ public sealed class TerraConversationWindow
         return Math.Clamp(value, MinRetainedScreenshots, clampedThreshold - 1);
     }
 
+    public static string MakePromptCacheKey(string? sessionId = null)
+    {
+        string raw = (sessionId ?? Guid.NewGuid().ToString("N")).Trim();
+        string cleaned = raw.Length == 0 ? Guid.NewGuid().ToString("N")[..16] : raw;
+        const string prefix = "skydive-terra-";
+        // OpenAI / Azure Responses API caps prompt_cache_key at 64 characters.
+        int maxSuffixLen = Math.Max(1, 64 - prefix.Length);
+        string suffix = cleaned.StartsWith(prefix, StringComparison.Ordinal)
+            ? cleaned[prefix.Length..]
+            : cleaned;
+        if (suffix.Length > maxSuffixLen)
+            suffix = suffix[..maxSuffixLen];
+        return prefix + suffix;
+    }
+
     private abstract record ContentPart;
     private sealed record TextPart(string Text) : ContentPart;
     private sealed record ImagePart(byte[] Jpeg, int Width, int Height, TerraImageDetail Detail = TerraImageDetail.Auto) : ContentPart;
@@ -153,7 +178,8 @@ public sealed class TerraConversationWindow
         int targetAfterPrune = DefaultImageWatermarkRetainCount,
         int itemHighWatermark = 160,
         int itemTargetAfterPrune = 80,
-        int? maxRetainedScreenshots = null)
+        int? maxRetainedScreenshots = null,
+        string? sessionId = null)
     {
         if (highWatermark < 1)
             throw new ArgumentOutOfRangeException(nameof(highWatermark), "High watermark must be >= 1.");
@@ -174,6 +200,7 @@ public sealed class TerraConversationWindow
         MaxRetainedScreenshots = maxRetainedScreenshots.HasValue ? ClampScreenshotLimit(maxRetainedScreenshots.Value) : null;
         ItemHighWatermark = Math.Max(4, itemHighWatermark);
         ItemTargetAfterPrune = Math.Clamp(itemTargetAfterPrune, 1, ItemHighWatermark - 2);
+        PromptCacheKey = MakePromptCacheKey(sessionId);
     }
 
     public int HighWatermark { get; }
@@ -181,6 +208,7 @@ public sealed class TerraConversationWindow
     public int? MaxRetainedScreenshots { get; }
     public int ItemHighWatermark { get; }
     public int ItemTargetAfterPrune { get; }
+    public string PromptCacheKey { get; private set; }
     public int ItemCount => _items.Count;
     public int PrunedItemCount { get; private set; }
     public int PrunedScreenshotCount { get; private set; }
@@ -321,7 +349,7 @@ public sealed class TerraConversationWindow
         ChainInvalidated = true;
     }
 
-    public void Clear()
+    public void Clear(bool rotateCacheKey = false)
     {
         _items.Clear();
         _pendingTurn = null;
@@ -330,6 +358,8 @@ public sealed class TerraConversationWindow
         LastPrunedScreenshotCount = 0;
         PreviousResponseId = null;
         ChainInvalidated = false;
+        if (rotateCacheKey)
+            PromptCacheKey = MakePromptCacheKey();
     }
 
     public IReadOnlyList<ConversationMessageSnapshot> GetMessages()
@@ -506,29 +536,68 @@ public sealed class TerraConversationWindow
 
 public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 {
+    public const double DefaultKvWarmupMaxIdleSeconds = 240.0;
+    public const double DefaultConnectionPrewarmMaxIdleSeconds = 45.0;
+    public const int KvWarmupMaxOutputTokens = 16;
+    public const string KvWarmupProbeText = "Reply with ok.";
+
     private const int MaxOutputChars = 131_072;
     private const int MaxSseEvents = 25_000;
     private const int MaxSseEventChars = 1_048_576;
     private const int MaxImageBytes = 10_485_760;
 
+    private readonly record struct KvWarmupPrefixKey(
+        string InstructionsHash,
+        string PromptCacheKey,
+        string ReasoningEffort);
+
     private readonly AzureConnection _connection;
     private readonly TerraClientOptions _options;
     private readonly ITelemetrySink _telemetry;
-    private readonly HttpClient _client;
+    private readonly HttpMessageHandler? _injectedHandler;
+    private readonly bool _hasCustomHttpHandler;
+    private readonly bool _allowKvWarmupWithCustomHandler;
+    private readonly TerraStreamExecutor? _streamExecutorOverride;
+    private readonly TerraPrewarmHandler? _prewarmHandlerOverride;
+    private readonly TerraKvWarmupExecutor? _kvWarmupExecutorOverride;
+    private readonly Func<double> _nowProvider;
     private readonly TerraConversationWindow _window;
     private readonly object _turnGate = new();
     private readonly bool _managesSystemPrompt;
     private readonly string? _userCustomInstructions;
     private readonly Func<string?>? _memorySnapshotLoader;
+
+    private HttpClient? _client;
+    private HttpMessageHandler? _ownedLiveHandler;
     private string? _frozenMemorySnapshot;
     private string _currentInstructions;
+    private string? _reasoningEffort;
     private CancellationTokenSource? _activeTurnCts;
+    private ulong _activeStreamGeneration;
+    private bool _isExplicitlyDisconnected;
+    private bool _isPreparingResponse;
+    private bool _disposed;
     private int _syncedPictureWidth;
     private int _syncedPictureHeight;
     private double _syncedPointsPerPixel;
     private CursorSpeedPreset _syncedCursorSpeedPreset = CursorSpeedPreset.Balanced;
-    private long _lastPreWarmUtcTicks;
-    private int _preWarmInFlight;
+
+    private double? _lastConnectionActivityAt;
+    private Task<bool>? _prewarmTask;
+    private CancellationTokenSource? _prewarmCts;
+    private ulong _prewarmGeneration;
+    private readonly HashSet<Guid> _prewarmWaiters = [];
+    private int _prewarmRunCount;
+
+    private Task<TerraKvWarmupOutcome>? _kvWarmupTask;
+    private CancellationTokenSource? _kvWarmupCts;
+    private KvWarmupPrefixKey? _kvWarmupInFlightPrefix;
+    private ulong _kvWarmupGeneration;
+    private readonly HashSet<Guid> _kvWarmupWaiters = [];
+    private readonly Dictionary<KvWarmupPrefixKey, double> _kvWarmupLastWarmedAt = [];
+    private readonly HashSet<KvWarmupPrefixKey> _kvWarmupCompletedRealTurnPrefixes = [];
+    private int _kvWarmupRunCount;
+    private bool _completedRealTurnInConversation;
 
     public TerraResponsesClient(
         AzureConnection connection,
@@ -537,8 +606,28 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         VFSMemoryStore? vfsMemory = null,
         string? memorySnapshot = null,
         string? instructions = null,
-        string? userCustomInstructions = null)
-        : this(connection, AzureConnection.CreateHandler(), options, telemetry, vfsMemory, memorySnapshot, instructions, userCustomInstructions)
+        string? userCustomInstructions = null,
+        string? sessionId = null,
+        TerraStreamExecutor? streamExecutorOverride = null,
+        TerraPrewarmHandler? prewarmHandlerOverride = null,
+        TerraKvWarmupExecutor? kvWarmupExecutorOverride = null,
+        Func<double>? nowProvider = null)
+        : this(
+            connection,
+            handler: null,
+            hasCustomHttpHandler: false,
+            allowKvWarmupWithCustomHandler: false,
+            options,
+            telemetry,
+            vfsMemory,
+            memorySnapshot,
+            instructions,
+            userCustomInstructions,
+            sessionId,
+            streamExecutorOverride,
+            prewarmHandlerOverride,
+            kvWarmupExecutorOverride,
+            nowProvider)
     {
     }
 
@@ -550,14 +639,62 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         VFSMemoryStore? vfsMemory = null,
         string? memorySnapshot = null,
         string? instructions = null,
-        string? userCustomInstructions = null)
+        string? userCustomInstructions = null,
+        string? sessionId = null,
+        TerraStreamExecutor? streamExecutorOverride = null,
+        TerraPrewarmHandler? prewarmHandlerOverride = null,
+        TerraKvWarmupExecutor? kvWarmupExecutorOverride = null,
+        Func<double>? nowProvider = null,
+        bool allowKvWarmupWithCustomHandler = false)
+        : this(
+            connection,
+            handler ?? throw new ArgumentNullException(nameof(handler)),
+            hasCustomHttpHandler: true,
+            allowKvWarmupWithCustomHandler: allowKvWarmupWithCustomHandler,
+            options,
+            telemetry,
+            vfsMemory,
+            memorySnapshot,
+            instructions,
+            userCustomInstructions,
+            sessionId,
+            streamExecutorOverride,
+            prewarmHandlerOverride,
+            kvWarmupExecutorOverride,
+            nowProvider)
+    {
+    }
+
+    private TerraResponsesClient(
+        AzureConnection connection,
+        HttpMessageHandler? handler,
+        bool hasCustomHttpHandler,
+        bool allowKvWarmupWithCustomHandler,
+        TerraClientOptions? options,
+        ITelemetrySink? telemetry,
+        VFSMemoryStore? vfsMemory,
+        string? memorySnapshot,
+        string? instructions,
+        string? userCustomInstructions,
+        string? sessionId,
+        TerraStreamExecutor? streamExecutorOverride,
+        TerraPrewarmHandler? prewarmHandlerOverride,
+        TerraKvWarmupExecutor? kvWarmupExecutorOverride,
+        Func<double>? nowProvider)
     {
         _connection = connection ?? throw new ArgumentNullException(nameof(connection));
-        ArgumentNullException.ThrowIfNull(handler);
+        _injectedHandler = handler;
+        _hasCustomHttpHandler = hasCustomHttpHandler;
+        _allowKvWarmupWithCustomHandler = allowKvWarmupWithCustomHandler;
         _options = options ?? new TerraClientOptions();
         _telemetry = telemetry ?? NullTelemetrySink.Instance;
+        _streamExecutorOverride = streamExecutorOverride;
+        _prewarmHandlerOverride = prewarmHandlerOverride;
+        _kvWarmupExecutorOverride = kvWarmupExecutorOverride;
+        _nowProvider = nowProvider ?? DefaultMonotonicSeconds;
         _managesSystemPrompt = instructions is null;
         _userCustomInstructions = string.IsNullOrWhiteSpace(userCustomInstructions) ? null : userCustomInstructions.Trim();
+        _reasoningEffort = NormalizeReasoningEffort(_options.DefaultReasoningEffort);
 
         if (memorySnapshot is not null)
         {
@@ -592,8 +729,35 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             _options.ImageTargetAfterPrune,
             _options.ItemHighWatermark,
             _options.ItemTargetAfterPrune,
-            _options.MaxRetainedScreenshots);
-        _client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+            _options.MaxRetainedScreenshots,
+            sessionId);
+    }
+
+    private static double DefaultMonotonicSeconds() =>
+        Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+
+    /// <summary>
+    /// Predicts the exact <c>(Width, Height, DisplayPointsPerPixel)</c> that <c>ScreenCaptureService</c>
+    /// and <c>AgentSession.SyncTransportPictureGeometryIfNeeded</c> will compute for a display, so cold-start
+    /// Tier-1 KV Cache warmup matches Turn 1's system instructions byte-for-byte before the first screenshot (PR #49).
+    /// </summary>
+    public static (int Width, int Height, double DisplayPointsPerPixel)? PredictPictureGeometry(
+        double displayWidth,
+        double displayHeight,
+        int captureMaxWidth)
+    {
+        if (!double.IsFinite(displayWidth) || !double.IsFinite(displayHeight) ||
+            displayWidth < 320.0 || displayHeight < 180.0)
+        {
+            return null;
+        }
+
+        int clampedMaxW = Math.Clamp(captureMaxWidth, SkydiveEnvConfig.MinCaptureMaxWidth, SkydiveEnvConfig.MaxCaptureMaxWidth);
+        double scale = Math.Min(1.0, clampedMaxW / Math.Max(displayWidth, displayHeight));
+        int w = Math.Max(1, (int)Math.Round(displayWidth * scale));
+        int h = Math.Max(1, (int)Math.Round(displayHeight * scale));
+        double ppp = Math.Round((displayWidth / w) * 100.0) / 100.0;
+        return (w, h, Math.Max(0.05, ppp));
     }
 
     public TerraClientOptions Options => _options;
@@ -603,28 +767,140 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     public double SyncedPointsPerPixel => _syncedPointsPerPixel;
     public string CurrentInstructions { get { lock (_turnGate) return _currentInstructions; } }
     public string? CurrentFrozenMemorySnapshot { get { lock (_turnGate) return _frozenMemorySnapshot; } }
+    public string? CurrentReasoningEffort { get { lock (_turnGate) return _reasoningEffort; } }
+    public int PrewarmExecutionCount { get { lock (_turnGate) return _prewarmRunCount; } }
+    public int KvWarmupExecutionCount { get { lock (_turnGate) return _kvWarmupRunCount; } }
+    public bool HasCompletedRealTurnInConversation { get { lock (_turnGate) return _completedRealTurnInConversation; } }
+    internal bool HasActiveHttpClientForTesting { get { lock (_turnGate) return _client is not null; } }
 
-    public void SetInstructions(string instructions)
+    public bool HasCompletedRealTurnForCurrentPrefix()
     {
         lock (_turnGate)
-            _currentInstructions = instructions ?? string.Empty;
+            return _kvWarmupCompletedRealTurnPrefixes.Contains(CurrentKvWarmupPrefixKeyLocked());
+    }
+
+    public bool ShouldAutoRewarmAfterInstructionChange()
+    {
+        lock (_turnGate)
+        {
+            return !_disposed &&
+                   !_isExplicitlyDisconnected &&
+                   !_completedRealTurnInConversation &&
+                   _window.ItemCount == 0 &&
+                   !_isPreparingResponse &&
+                   _activeTurnCts is null;
+        }
+    }
+
+    public void SetReasoningEffort(string? effort)
+    {
+        string? normalized = NormalizeReasoningEffort(effort);
+        CancellationTokenSource? toCancel = null;
+        lock (_turnGate)
+        {
+            _reasoningEffort = normalized;
+            if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != CurrentKvWarmupPrefixKeyLocked())
+                toCancel = DetachKvWarmupLocked();
+        }
+        TryCancelAndDispose(toCancel);
+    }
+
+    public void SetInstructions(string instructions) =>
+        _ = SetInstructionsCheckingChange(instructions);
+
+    public bool SetInstructionsCheckingChange(string instructions)
+    {
+        string next = instructions ?? string.Empty;
+        CancellationTokenSource? toCancel = null;
+        bool changed;
+        lock (_turnGate)
+        {
+            if (string.Equals(next, _currentInstructions, StringComparison.Ordinal))
+                return false;
+            _currentInstructions = next;
+            _window.InvalidateChain();
+            changed = true;
+            if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != CurrentKvWarmupPrefixKeyLocked())
+                toCancel = DetachKvWarmupLocked();
+        }
+        TryCancelAndDispose(toCancel);
+        return changed;
+    }
+
+    public async Task ConnectAsync(CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _ = await _connection.AuthorizeAsync(ct).ConfigureAwait(false);
+        lock (_turnGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _isExplicitlyDisconnected = false;
+            if (_streamExecutorOverride is null)
+                _ = EnsureHttpClientLocked();
+        }
+    }
+
+    public void Disconnect()
+    {
+        CancellationTokenSource? turnToCancel;
+        CancellationTokenSource? prewarmToCancel;
+        CancellationTokenSource? kvToCancel;
+        HttpClient? clientToDispose;
+        HttpMessageHandler? liveHandlerToDispose;
+
+        lock (_turnGate)
+        {
+            _isExplicitlyDisconnected = true;
+            _isPreparingResponse = false;
+            _activeStreamGeneration++;
+            turnToCancel = _activeTurnCts;
+            _activeTurnCts = null;
+            prewarmToCancel = DetachPrewarmConnectionLocked();
+            kvToCancel = DetachKvWarmupLocked();
+            _lastConnectionActivityAt = null;
+            _window.InvalidateChain();
+            clientToDispose = _client;
+            _client = null;
+            liveHandlerToDispose = _ownedLiveHandler;
+            _ownedLiveHandler = null;
+        }
+
+        TryCancel(turnToCancel);
+        TryCancelAndDispose(prewarmToCancel);
+        TryCancelAndDispose(kvToCancel);
+        try { clientToDispose?.Dispose(); } catch { }
+        try { liveHandlerToDispose?.Dispose(); } catch { }
     }
 
     public void Dispose()
     {
-        CancelInFlightTurn();
-        _client.Dispose();
+        lock (_turnGate)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+        }
+        Disconnect();
     }
 
     public void ResetConversation() => ResetConversation(rotateCacheKey: false);
 
     public void ResetConversation(bool rotateCacheKey)
     {
-        _ = rotateCacheKey;
         CancelInFlightTurn();
+        CancellationTokenSource? kvToCancel = null;
         lock (_turnGate)
         {
-            _window.Clear();
+            _isExplicitlyDisconnected = false;
+            _window.Clear(rotateCacheKey);
+            _completedRealTurnInConversation = false;
+            if (rotateCacheKey &&
+                _kvWarmupInFlightPrefix is { } inFlightRotate &&
+                inFlightRotate != CurrentKvWarmupPrefixKeyLocked())
+            {
+                kvToCancel = DetachKvWarmupLocked();
+            }
+
             if (_managesSystemPrompt && _memorySnapshotLoader is not null)
             {
                 string? refreshed = _memorySnapshotLoader();
@@ -640,9 +916,16 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         visibleOverlaysSummary: null,
                         memorySnapshot: _frozenMemorySnapshot,
                         userCustomInstructions: _userCustomInstructions);
+                    if (kvToCancel is null &&
+                        _kvWarmupInFlightPrefix is { } inFlightMem &&
+                        inFlightMem != CurrentKvWarmupPrefixKeyLocked())
+                    {
+                        kvToCancel = DetachKvWarmupLocked();
+                    }
                 }
             }
         }
+        TryCancelAndDispose(kvToCancel);
     }
 
     public int? SyncPictureGeometry(
@@ -651,6 +934,19 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         double displayPointsPerPixel,
         CursorSpeedPreset cursorSpeedPreset)
     {
+        _ = SyncPictureGeometryCheckingChange(pictureWidth, pictureHeight, displayPointsPerPixel, cursorSpeedPreset, out int? chars);
+        return chars;
+    }
+
+    public bool SyncPictureGeometryCheckingChange(
+        int pictureWidth,
+        int pictureHeight,
+        double displayPointsPerPixel,
+        CursorSpeedPreset cursorSpeedPreset,
+        out int? promptChars)
+    {
+        CancellationTokenSource? kvToCancel = null;
+        bool changed = false;
         lock (_turnGate)
         {
             _syncedPictureWidth = Math.Max(1, pictureWidth);
@@ -659,15 +955,497 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             _syncedCursorSpeedPreset = cursorSpeedPreset;
             if (_managesSystemPrompt)
             {
-                _currentInstructions = SkydiveWireProtocol.Default.BuildSystemPrompt(
+                string updated = SkydiveWireProtocol.Default.BuildSystemPrompt(
                     SkydiveWireProtocol.Default.SupportedToolNames,
                     _syncedPictureWidth,
                     _syncedPictureHeight,
                     visibleOverlaysSummary: null,
                     memorySnapshot: _frozenMemorySnapshot,
                     userCustomInstructions: _userCustomInstructions);
+                if (!string.Equals(updated, _currentInstructions, StringComparison.Ordinal))
+                {
+                    _currentInstructions = updated;
+                    _window.InvalidateChain();
+                    changed = true;
+                    if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != CurrentKvWarmupPrefixKeyLocked())
+                        kvToCancel = DetachKvWarmupLocked();
+                }
             }
-            return _currentInstructions.Length;
+            promptChars = _currentInstructions.Length;
+        }
+        TryCancelAndDispose(kvToCancel);
+        return changed;
+    }
+
+    public void CancelKvWarmup()
+    {
+        CancellationTokenSource? toCancel;
+        lock (_turnGate)
+            toCancel = DetachKvWarmupLocked();
+        TryCancelAndDispose(toCancel);
+    }
+
+    public void CancelPrewarmTasks()
+    {
+        CancellationTokenSource? prewarmToCancel;
+        CancellationTokenSource? kvToCancel;
+        lock (_turnGate)
+        {
+            prewarmToCancel = DetachPrewarmConnectionLocked();
+            kvToCancel = DetachKvWarmupLocked();
+        }
+        TryCancelAndDispose(prewarmToCancel);
+        TryCancelAndDispose(kvToCancel);
+    }
+
+    /// <summary>
+    /// Builds the isolated 1-token Tier-1 KV Cache warmup JSON payload matching the exact
+    /// <c>(model, instructions, prompt_cache_key, reasoning)</c> prefix sent by real user turns,
+    /// with <c>store: false</c>, <c>stream: false</c>, <c>max_output_tokens: 16</c>, and zero screenshots (PR #49).
+    /// </summary>
+    public Dictionary<string, object> BuildKvWarmupRequestPayload()
+    {
+        lock (_turnGate)
+            return BuildKvWarmupRequestPayloadLocked();
+    }
+
+    internal byte[] BuildRequestBodyForTesting(string? instructions = null, bool useDeltaChain = false, string? reasoningEffort = null)
+    {
+        lock (_turnGate)
+        {
+            string effectiveInstructions = string.IsNullOrEmpty(instructions) ? _currentInstructions : instructions;
+            string? effectiveEffort = NormalizeReasoningEffort(reasoningEffort ?? _reasoningEffort ?? _options.DefaultReasoningEffort);
+            return BuildRequestBodyLocked(effectiveInstructions, useDeltaChain, effectiveEffort);
+        }
+    }
+
+    /// <summary>
+    /// Runs an isolated, non-mutating 1-token Tier-1 KV Prompt Cache warmup on <c>/openai/v1/responses</c>
+    /// (<c>store: false</c>, <c>stream: false</c>, <c>max_output_tokens: 16</c>, zero images) sharing the exact same
+    /// pooled <see cref="HttpClient"/>, <c>model</c>, <c>instructions</c>, <c>prompt_cache_key</c>, and <c>reasoning</c>
+    /// as real user turns (aligned 1:1 with macOS PR #49 <c>TerraResponsesClient.prewarmKVCache</c>).
+    /// </summary>
+    public async Task<TerraKvWarmupOutcome> PrewarmKvCacheAsync(
+        double maxIdleSeconds = DefaultKvWarmupMaxIdleSeconds,
+        CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested)
+        {
+            LogKvWarmupSkipped("cancelled");
+            return TerraKvWarmupOutcome.Cancelled;
+        }
+
+        Task<TerraKvWarmupOutcome> taskToAwait;
+        Guid waiterId;
+        ulong targetGeneration;
+        bool coalesced = false;
+        CancellationTokenSource? replacedCts = null;
+
+        lock (_turnGate)
+        {
+            if (_isExplicitlyDisconnected || _disposed)
+            {
+                LogKvWarmupSkipped("disconnected");
+                return TerraKvWarmupOutcome.Disconnected;
+            }
+            if (!_options.KvWarmupEnabled)
+            {
+                LogKvWarmupSkipped("disabled");
+                return TerraKvWarmupOutcome.SkippedDisabled;
+            }
+            if (_kvWarmupExecutorOverride is null &&
+                !(_allowKvWarmupWithCustomHandler && _hasCustomHttpHandler) &&
+                (TelemetryLogger.IsRunningUnderTestHarness || _streamExecutorOverride is not null))
+            {
+                LogKvWarmupSkipped("xctest_disabled");
+                return TerraKvWarmupOutcome.SkippedTestHarness;
+            }
+            if (_isPreparingResponse || _activeTurnCts is not null)
+            {
+                LogKvWarmupSkipped("active_turn");
+                return TerraKvWarmupOutcome.SkippedActiveTurn;
+            }
+
+            KvWarmupPrefixKey prefixKey = CurrentKvWarmupPrefixKeyLocked();
+            if (_kvWarmupCompletedRealTurnPrefixes.Contains(prefixKey))
+            {
+                LogKvWarmupSkipped("real_turn_completed");
+                return TerraKvWarmupOutcome.SkippedRealTurnCompleted;
+            }
+
+            double now = _nowProvider();
+            if (_kvWarmupLastWarmedAt.TryGetValue(prefixKey, out double last) &&
+                maxIdleSeconds > 0 &&
+                (now - last) < maxIdleSeconds)
+            {
+                LogKvWarmupSkipped("already_warm");
+                return TerraKvWarmupOutcome.SkippedCooldown;
+            }
+
+            if (_kvWarmupTask is { } existing && _kvWarmupInFlightPrefix == prefixKey)
+            {
+                targetGeneration = _kvWarmupGeneration;
+                waiterId = Guid.NewGuid();
+                _kvWarmupWaiters.Add(waiterId);
+                taskToAwait = existing;
+                coalesced = true;
+            }
+            else
+            {
+                if (_kvWarmupTask is not null)
+                    replacedCts = DetachKvWarmupLocked();
+
+                targetGeneration = ++_kvWarmupGeneration;
+                waiterId = Guid.NewGuid();
+                var warmupCts = new CancellationTokenSource();
+                _kvWarmupCts = warmupCts;
+                _kvWarmupInFlightPrefix = prefixKey;
+                _kvWarmupWaiters.Clear();
+                _kvWarmupWaiters.Add(waiterId);
+                double startedAt = _nowProvider();
+                taskToAwait = Task.Run(() => PerformKvWarmupAsync(prefixKey, targetGeneration, startedAt, warmupCts.Token));
+                _kvWarmupTask = taskToAwait;
+            }
+        }
+
+        TryCancelAndDispose(replacedCts);
+        if (coalesced)
+            LogKvWarmupSkipped("in_flight");
+
+        try
+        {
+            TerraKvWarmupOutcome outcome = await taskToAwait.WaitAsync(ct).ConfigureAwait(false);
+            RemoveKvWarmupWaiter(waiterId, targetGeneration, cancelIfEmpty: false);
+            return ct.IsCancellationRequested ? TerraKvWarmupOutcome.Cancelled : outcome;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            RemoveKvWarmupWaiter(waiterId, targetGeneration, cancelIfEmpty: true);
+            return TerraKvWarmupOutcome.Cancelled;
+        }
+    }
+
+    private async Task<TerraKvWarmupOutcome> PerformKvWarmupAsync(
+        KvWarmupPrefixKey prefixKey,
+        ulong generation,
+        double startedAt,
+        CancellationToken warmupToken)
+    {
+        try
+        {
+            if (TryCheckKvWarmupAbort(generation, prefixKey, checkPrefix: false, warmupToken, out TerraKvWarmupOutcome abortEarly))
+            {
+                LogKvWarmupSkipped(abortEarly.ToWireReason(), startedAt);
+                return abortEarly;
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(warmupToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+            var token = timeoutCts.Token;
+
+            var auth = await _connection.AuthorizeAsync(token).ConfigureAwait(false);
+
+            if (TryCheckKvWarmupAbort(generation, prefixKey, checkPrefix: true, warmupToken, out TerraKvWarmupOutcome abortPostAuth))
+            {
+                LogKvWarmupSkipped(abortPostAuth.ToWireReason(), startedAt);
+                return abortPostAuth;
+            }
+
+            byte[] bodyBytes;
+            HttpClient? httpClient = null;
+            lock (_turnGate)
+            {
+                if (_isExplicitlyDisconnected || _disposed)
+                {
+                    LogKvWarmupSkipped("disconnected", startedAt);
+                    return TerraKvWarmupOutcome.Disconnected;
+                }
+                if (_isPreparingResponse || _activeTurnCts is not null)
+                {
+                    LogKvWarmupSkipped("active_turn", startedAt);
+                    return TerraKvWarmupOutcome.SkippedActiveTurn;
+                }
+                if (_kvWarmupGeneration != generation || CurrentKvWarmupPrefixKeyLocked() != prefixKey)
+                {
+                    LogKvWarmupSkipped("cancelled", startedAt);
+                    return TerraKvWarmupOutcome.Cancelled;
+                }
+
+                bodyBytes = JsonSerializer.SerializeToUtf8Bytes(BuildKvWarmupRequestPayloadLocked());
+                if (_kvWarmupExecutorOverride is null)
+                    httpClient = EnsureHttpClientLocked();
+            }
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
+            request.Headers.Authorization = auth;
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            request.Content = new ByteArrayContent(bodyBytes);
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+
+            string responseBody;
+            int statusCode;
+            if (_kvWarmupExecutorOverride is not null)
+            {
+                (responseBody, statusCode) = await _kvWarmupExecutorOverride(request, token).ConfigureAwait(false);
+            }
+            else
+            {
+                using var resp = await httpClient!.SendAsync(request, HttpCompletionOption.ResponseContentRead, token)
+                    .ConfigureAwait(false);
+                statusCode = (int)resp.StatusCode;
+                responseBody = await ReadBoundedStringAsync(resp.Content, 16_384, token).ConfigureAwait(false);
+            }
+
+            if (TryCheckKvWarmupAbort(generation, prefixKey, checkPrefix: false, warmupToken, out TerraKvWarmupOutcome abortPostSend))
+            {
+                LogKvWarmupSkipped(abortPostSend.ToWireReason(), startedAt);
+                return abortPostSend;
+            }
+
+            double finishedAt = _nowProvider();
+            int elapsedMs = Math.Max(0, (int)Math.Round((finishedAt - startedAt) * 1000.0));
+            if (statusCode is < 200 or >= 300)
+            {
+                string detail = FormatHttpErrorDetail(responseBody, statusCode);
+                _telemetry.RecordEvent("terra.kv_warmup_done", 0, new Dictionary<string, object?>
+                {
+                    ["status_code"] = statusCode,
+                    ["elapsed_ms"] = elapsedMs,
+                    ["duration_ms"] = elapsedMs,
+                    ["input_tokens"] = 0,
+                    ["cached_tokens"] = 0,
+                    ["output_tokens"] = 0,
+                    ["error"] = Truncate(detail, 200)
+                });
+                return TerraKvWarmupOutcome.Failed;
+            }
+
+            ModelTokenUsage? usage = ParseNonStreamingUsage(responseBody);
+            lock (_turnGate)
+                RecordKvWarmupSuccessLocked(prefixKey, finishedAt);
+
+            _telemetry.RecordEvent("terra.kv_warmup_done", 0, new Dictionary<string, object?>
+            {
+                ["status_code"] = statusCode,
+                ["elapsed_ms"] = elapsedMs,
+                ["duration_ms"] = elapsedMs,
+                ["input_tokens"] = usage?.InputTokens ?? 0,
+                ["cached_tokens"] = usage?.CachedTokens ?? 0,
+                ["output_tokens"] = usage?.OutputTokens ?? 0
+            });
+            return TerraKvWarmupOutcome.Warmed;
+        }
+        catch (OperationCanceledException) when (warmupToken.IsCancellationRequested)
+        {
+            LogKvWarmupSkipped("cancelled", startedAt);
+            return TerraKvWarmupOutcome.Cancelled;
+        }
+        catch (Exception ex)
+        {
+            double finishedAt = _nowProvider();
+            int elapsedMs = Math.Max(0, (int)Math.Round((finishedAt - startedAt) * 1000.0));
+            _telemetry.RecordEvent("terra.kv_warmup_done", 0, new Dictionary<string, object?>
+            {
+                ["status_code"] = 0,
+                ["elapsed_ms"] = elapsedMs,
+                ["duration_ms"] = elapsedMs,
+                ["input_tokens"] = 0,
+                ["cached_tokens"] = 0,
+                ["output_tokens"] = 0,
+                ["error"] = Truncate(ex.Message, 200)
+            });
+            return TerraKvWarmupOutcome.Failed;
+        }
+        finally
+        {
+            ClearKvWarmupTaskIfMatching(generation);
+        }
+    }
+
+    private bool TryCheckKvWarmupAbort(
+        ulong generation,
+        KvWarmupPrefixKey prefixKey,
+        bool checkPrefix,
+        CancellationToken warmupToken,
+        out TerraKvWarmupOutcome outcome)
+    {
+        if (warmupToken.IsCancellationRequested)
+        {
+            outcome = TerraKvWarmupOutcome.Cancelled;
+            return true;
+        }
+        lock (_turnGate)
+        {
+            if (_kvWarmupGeneration != generation || (checkPrefix && CurrentKvWarmupPrefixKeyLocked() != prefixKey))
+            {
+                outcome = TerraKvWarmupOutcome.Cancelled;
+                return true;
+            }
+            if (_isExplicitlyDisconnected || _disposed)
+            {
+                outcome = TerraKvWarmupOutcome.Disconnected;
+                return true;
+            }
+            if (_isPreparingResponse || _activeTurnCts is not null)
+            {
+                outcome = TerraKvWarmupOutcome.SkippedActiveTurn;
+                return true;
+            }
+        }
+        outcome = TerraKvWarmupOutcome.Warmed;
+        return false;
+    }
+
+    /// <summary>
+    /// Deduplicated best-effort connection warm-up (aligned with macOS PR #49 <c>prewarmConnection</c>):
+    /// warms Entra ID auth headers and the pooled HTTP/2 + TLS socket on the exact same <see cref="HttpClient"/>,
+    /// skipping during active/preparing turns, after explicit <see cref="Disconnect"/>, or under test harness without
+    /// a mock handler/override. Never throws or blocks turns.
+    /// </summary>
+    public Task<bool> PreWarmConnectionAsync(CancellationToken ct = default) =>
+        PreWarmConnectionAsync(DefaultConnectionPrewarmMaxIdleSeconds, ct);
+
+    public async Task<bool> PreWarmConnectionAsync(double maxIdleSeconds, CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested)
+            return false;
+
+        Task<bool> taskToAwait;
+        Guid waiterId;
+        ulong targetGeneration;
+
+        lock (_turnGate)
+        {
+            if (_isExplicitlyDisconnected || _disposed || _isPreparingResponse || _activeTurnCts is not null)
+                return false;
+
+            if (_prewarmHandlerOverride is null &&
+                ((!_hasCustomHttpHandler && TelemetryLogger.IsRunningUnderTestHarness) ||
+                 _streamExecutorOverride is not null))
+            {
+                return false;
+            }
+
+            double now = _nowProvider();
+            if (_lastConnectionActivityAt is { } last && maxIdleSeconds > 0 && (now - last) < maxIdleSeconds)
+                return true;
+
+            if (_prewarmTask is { } existing)
+            {
+                targetGeneration = _prewarmGeneration;
+                waiterId = Guid.NewGuid();
+                _prewarmWaiters.Add(waiterId);
+                taskToAwait = existing;
+            }
+            else
+            {
+                targetGeneration = ++_prewarmGeneration;
+                waiterId = Guid.NewGuid();
+                var prewarmCts = new CancellationTokenSource();
+                _prewarmCts = prewarmCts;
+                _prewarmWaiters.Clear();
+                _prewarmWaiters.Add(waiterId);
+                double startedAt = _nowProvider();
+                taskToAwait = Task.Run(() => PerformPrewarmConnectionAsync(targetGeneration, startedAt, prewarmCts.Token));
+                _prewarmTask = taskToAwait;
+            }
+        }
+
+        try
+        {
+            bool ok = await taskToAwait.WaitAsync(ct).ConfigureAwait(false);
+            RemovePrewarmWaiter(waiterId, targetGeneration, cancelIfEmpty: false);
+            return !ct.IsCancellationRequested && ok;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            RemovePrewarmWaiter(waiterId, targetGeneration, cancelIfEmpty: true);
+            return false;
+        }
+    }
+
+    private async Task<bool> PerformPrewarmConnectionAsync(ulong generation, double startedAt, CancellationToken prewarmToken)
+    {
+        try
+        {
+            if (IsPrewarmConnectionAborted(generation, prewarmToken))
+                return false;
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(prewarmToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
+            var token = timeoutCts.Token;
+
+            var auth = await _connection.AuthorizeAsync(token).ConfigureAwait(false);
+            if (IsPrewarmConnectionAborted(generation, prewarmToken))
+                return false;
+
+            using var probe = new HttpRequestMessage(HttpMethod.Head, AzureConnection.Responses);
+            probe.Headers.Authorization = auth;
+
+            int statusCode;
+            if (_prewarmHandlerOverride is not null)
+            {
+                statusCode = await _prewarmHandlerOverride(probe, token).ConfigureAwait(false);
+            }
+            else
+            {
+                HttpClient httpClient;
+                lock (_turnGate)
+                {
+                    if (_isExplicitlyDisconnected || _disposed || _prewarmGeneration != generation ||
+                        _isPreparingResponse || _activeTurnCts is not null)
+                    {
+                        return false;
+                    }
+                    httpClient = EnsureHttpClientLocked();
+                }
+                using var resp = await httpClient.SendAsync(probe, HttpCompletionOption.ResponseHeadersRead, token)
+                    .ConfigureAwait(false);
+                statusCode = (int)resp.StatusCode;
+            }
+
+            if (prewarmToken.IsCancellationRequested)
+                return false;
+
+            double finishedAt = _nowProvider();
+            lock (_turnGate)
+            {
+                if (_prewarmGeneration != generation || _isExplicitlyDisconnected || _disposed)
+                    return false;
+                UpdateLastConnectionActivityLocked(finishedAt);
+                _prewarmRunCount++;
+            }
+
+            int durationMs = Math.Max(0, (int)Math.Round((finishedAt - startedAt) * 1000.0));
+            _telemetry.RecordEvent("terra.prewarm", 0, new Dictionary<string, object?>
+            {
+                ["status_code"] = statusCode,
+                ["duration_ms"] = durationMs,
+                ["host"] = AzureConnection.Responses.Host
+            });
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            ClearPrewarmTaskIfMatching(generation);
+        }
+    }
+
+    private bool IsPrewarmConnectionAborted(ulong generation, CancellationToken prewarmToken)
+    {
+        if (prewarmToken.IsCancellationRequested)
+            return true;
+        lock (_turnGate)
+        {
+            return _prewarmGeneration != generation ||
+                   _isExplicitlyDisconnected ||
+                   _disposed ||
+                   _isPreparingResponse ||
+                   _activeTurnCts is not null;
         }
     }
 
@@ -677,18 +1455,283 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         return trimmed.Length == 0 ? null : trimmed;
     }
 
+    private static string Sha256Hex(string text)
+    {
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(text));
+        return Convert.ToHexStringLower(hash);
+    }
+
+    private KvWarmupPrefixKey CurrentKvWarmupPrefixKeyLocked() =>
+        BuildPrefixKey(_currentInstructions, _window.PromptCacheKey, _reasoningEffort ?? _options.DefaultReasoningEffort);
+
+    private static KvWarmupPrefixKey BuildPrefixKey(string instructions, string promptCacheKey, string? reasoningEffort) =>
+        new(
+            Sha256Hex(instructions ?? string.Empty),
+            promptCacheKey ?? string.Empty,
+            string.IsNullOrWhiteSpace(reasoningEffort) ? string.Empty : reasoningEffort.Trim().ToLowerInvariant());
+
+    private HttpClient EnsureHttpClientLocked()
+    {
+        if (_client is not null)
+            return _client;
+
+        if (_injectedHandler is not null)
+        {
+            _client = new HttpClient(_injectedHandler, disposeHandler: false)
+            {
+                Timeout = Timeout.InfiniteTimeSpan
+            };
+            return _client;
+        }
+
+        _ownedLiveHandler = AzureConnection.CreateHandler();
+        _client = new HttpClient(_ownedLiveHandler, disposeHandler: false)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+        return _client;
+    }
+
+    private Dictionary<string, object> BuildKvWarmupRequestPayloadLocked()
+    {
+        var payload = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["model"] = _options.Model,
+            ["instructions"] = _currentInstructions,
+            ["input"] = new object[]
+            {
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["type"] = "message",
+                    ["role"] = "user",
+                    ["content"] = new object[]
+                    {
+                        new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["type"] = "input_text",
+                            ["text"] = KvWarmupProbeText
+                        }
+                    }
+                }
+            },
+            ["stream"] = false,
+            ["store"] = false,
+            ["max_output_tokens"] = KvWarmupMaxOutputTokens,
+            ["prompt_cache_key"] = _window.PromptCacheKey
+        };
+
+        string? effort = NormalizeReasoningEffort(_reasoningEffort ?? _options.DefaultReasoningEffort);
+        if (effort is not null)
+            payload["reasoning"] = new Dictionary<string, object>(StringComparer.Ordinal) { ["effort"] = effort };
+
+        return payload;
+    }
+
+    private void RecordKvWarmupSuccessLocked(KvWarmupPrefixKey prefixKey, double finishedAt)
+    {
+        _kvWarmupLastWarmedAt[prefixKey] = finishedAt;
+        if (_kvWarmupLastWarmedAt.Count > 16)
+        {
+            KvWarmupPrefixKey oldestKey = default;
+            double oldestVal = double.MaxValue;
+            foreach (var kv in _kvWarmupLastWarmedAt)
+            {
+                if (kv.Value < oldestVal)
+                {
+                    oldestVal = kv.Value;
+                    oldestKey = kv.Key;
+                }
+            }
+            _kvWarmupLastWarmedAt.Remove(oldestKey);
+        }
+        UpdateLastConnectionActivityLocked(finishedAt);
+        _kvWarmupRunCount++;
+    }
+
+    private void RecordCompletedRealTurnPrefixLocked(KvWarmupPrefixKey prefixKey)
+    {
+        if (_kvWarmupCompletedRealTurnPrefixes.Count >= 32 &&
+            !_kvWarmupCompletedRealTurnPrefixes.Contains(prefixKey))
+        {
+            using var enumerator = _kvWarmupCompletedRealTurnPrefixes.GetEnumerator();
+            if (enumerator.MoveNext())
+                _kvWarmupCompletedRealTurnPrefixes.Remove(enumerator.Current);
+        }
+        _kvWarmupCompletedRealTurnPrefixes.Add(prefixKey);
+    }
+
+    private void UpdateLastConnectionActivityLocked(double timestamp)
+    {
+        _lastConnectionActivityAt = _lastConnectionActivityAt is { } existing
+            ? Math.Max(existing, timestamp)
+            : timestamp;
+    }
+
+    private CancellationTokenSource? DetachKvWarmupLocked()
+    {
+        _kvWarmupGeneration++;
+        CancellationTokenSource? cts = _kvWarmupCts;
+        _kvWarmupCts = null;
+        _kvWarmupTask = null;
+        _kvWarmupInFlightPrefix = null;
+        _kvWarmupWaiters.Clear();
+        return cts;
+    }
+
+    private void ClearKvWarmupTaskIfMatching(ulong generation)
+    {
+        CancellationTokenSource? ctsToDispose = null;
+        lock (_turnGate)
+        {
+            if (_kvWarmupGeneration != generation)
+                return;
+            ctsToDispose = _kvWarmupCts;
+            _kvWarmupCts = null;
+            _kvWarmupTask = null;
+            _kvWarmupInFlightPrefix = null;
+            _kvWarmupWaiters.Clear();
+        }
+        try { ctsToDispose?.Dispose(); } catch { }
+    }
+
+    private void RemoveKvWarmupWaiter(Guid waiterId, ulong generation, bool cancelIfEmpty)
+    {
+        CancellationTokenSource? toCancel = null;
+        lock (_turnGate)
+        {
+            if (_kvWarmupGeneration != generation)
+                return;
+            _kvWarmupWaiters.Remove(waiterId);
+            if (cancelIfEmpty && _kvWarmupWaiters.Count == 0)
+                toCancel = DetachKvWarmupLocked();
+        }
+        TryCancelAndDispose(toCancel);
+    }
+
+    private CancellationTokenSource? DetachPrewarmConnectionLocked()
+    {
+        _prewarmGeneration++;
+        CancellationTokenSource? cts = _prewarmCts;
+        _prewarmCts = null;
+        _prewarmTask = null;
+        _prewarmWaiters.Clear();
+        return cts;
+    }
+
+    private void ClearPrewarmTaskIfMatching(ulong generation)
+    {
+        CancellationTokenSource? ctsToDispose = null;
+        lock (_turnGate)
+        {
+            if (_prewarmGeneration != generation)
+                return;
+            ctsToDispose = _prewarmCts;
+            _prewarmCts = null;
+            _prewarmTask = null;
+            _prewarmWaiters.Clear();
+        }
+        try { ctsToDispose?.Dispose(); } catch { }
+    }
+
+    private void RemovePrewarmWaiter(Guid waiterId, ulong generation, bool cancelIfEmpty)
+    {
+        CancellationTokenSource? toCancel = null;
+        lock (_turnGate)
+        {
+            if (_prewarmGeneration != generation)
+                return;
+            _prewarmWaiters.Remove(waiterId);
+            if (cancelIfEmpty && _prewarmWaiters.Count == 0)
+                toCancel = DetachPrewarmConnectionLocked();
+        }
+        TryCancelAndDispose(toCancel);
+    }
+
+    private void LogKvWarmupSkipped(string reason, double? startedAt = null)
+    {
+        int elapsedMs = startedAt is { } start
+            ? Math.Max(0, (int)Math.Round((_nowProvider() - start) * 1000.0))
+            : 0;
+        _telemetry.RecordEvent("terra.kv_warmup_done", 0, new Dictionary<string, object?>
+        {
+            ["status_code"] = 0,
+            ["elapsed_ms"] = elapsedMs,
+            ["duration_ms"] = elapsedMs,
+            ["input_tokens"] = 0,
+            ["cached_tokens"] = 0,
+            ["output_tokens"] = 0,
+            ["skipped_reason"] = reason
+        });
+    }
+
+    private static ModelTokenUsage? ParseNonStreamingUsage(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            return TerraSseDecoder.ParseUsage(doc.RootElement);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string FormatHttpErrorDetail(string body, int statusCode)
+    {
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("error", out var err) &&
+                    err.ValueKind == JsonValueKind.Object &&
+                    err.TryGetProperty("message", out var msg) &&
+                    msg.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(msg.GetString()))
+                {
+                    return $"HTTP {statusCode}: {msg.GetString()}";
+                }
+            }
+            catch
+            {
+                // Fall back to raw trimmed body.
+            }
+            return $"HTTP {statusCode}: {body.Trim()}";
+        }
+        return $"HTTP {statusCode}";
+    }
+
+    private static string Truncate(string text, int maxLen) =>
+        string.IsNullOrEmpty(text) || text.Length <= maxLen ? text : text[..maxLen];
+
+    private static void TryCancel(CancellationTokenSource? cts)
+    {
+        if (cts is null) return;
+        try { cts.Cancel(); } catch { }
+    }
+
+    private static void TryCancelAndDispose(CancellationTokenSource? cts)
+    {
+        if (cts is null) return;
+        try { cts.Cancel(); } catch { }
+        try { cts.Dispose(); } catch { }
+    }
+
     public void CancelInFlightTurn()
     {
         CancellationTokenSource? toCancel;
         lock (_turnGate)
         {
+            _activeStreamGeneration++;
+            _isPreparingResponse = false;
             toCancel = _activeTurnCts;
             _activeTurnCts = null;
         }
-        if (toCancel is not null)
-        {
-            try { toCancel.Cancel(); } catch { }
-        }
+        TryCancel(toCancel);
     }
 
     private void RollbackPendingTurnWithTelemetry()
@@ -706,43 +1749,6 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 ["retained_items"] = stats.RetainedItems,
                 ["preserved_chain"] = stats.PreservedChain
             });
-        }
-    }
-
-    /// <summary>
-    /// Deduplicated best-effort connection warm-up (aligned with macOS 2e5cfef):
-    /// warms the Entra ID token cache and opens/pools the HTTPS + TLS + HTTP/2 socket to Azure Responses
-    /// using a zero-token HEAD probe, at most once every 4 minutes. Never throws on transient errors.
-    /// </summary>
-    public async Task<bool> PreWarmConnectionAsync(CancellationToken ct = default)
-    {
-        long nowTicks = DateTimeOffset.UtcNow.Ticks;
-        long lastTicks = Volatile.Read(ref _lastPreWarmUtcTicks);
-        if (lastTicks > 0 && nowTicks - lastTicks < TimeSpan.FromMinutes(4).Ticks)
-            return true;
-
-        if (Interlocked.CompareExchange(ref _preWarmInFlight, 1, 0) != 0)
-            return true;
-
-        try
-        {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(8));
-            var auth = await _connection.AuthorizeAsync(timeout.Token).ConfigureAwait(false);
-            using var probe = new HttpRequestMessage(HttpMethod.Head, AzureConnection.Responses);
-            probe.Headers.Authorization = auth;
-            using var resp = await _client.SendAsync(probe, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
-                .ConfigureAwait(false);
-            Volatile.Write(ref _lastPreWarmUtcTicks, DateTimeOffset.UtcNow.Ticks);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _preWarmInFlight, 0);
         }
     }
 
@@ -764,17 +1770,26 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 ValidateAttachment(img);
         }
 
-        string? reasoningEffort = NormalizeReasoningEffort(request.ReasoningEffort ?? _options.DefaultReasoningEffort);
+        string? reasoningEffort;
+        lock (_turnGate)
+            reasoningEffort = NormalizeReasoningEffort(request.ReasoningEffort ?? _reasoningEffort ?? _options.DefaultReasoningEffort);
 
-        // PR #33 pre-append cancel & orphan rollback guard: cancel any lingering in-flight turn and roll back
-        // any uncommitted pending user+image turn BEFORE appending the new turn so orphan frames never accumulate.
+        // PR #49: cancel any in-flight KV warmup & HEAD connection prewarm cleanly, then cancel prior turn & rollback orphans.
+        CancelPrewarmTasks();
         CancelInFlightTurn();
         if (_window.HasPendingTurn)
             RollbackPendingTurnWithTelemetry();
 
         using var linkedTurnCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        ulong streamGeneration;
         lock (_turnGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _isExplicitlyDisconnected = false;
+            streamGeneration = ++_activeStreamGeneration;
+            _isPreparingResponse = true;
             _activeTurnCts = linkedTurnCts;
+        }
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(linkedTurnCts.Token);
         deadline.CancelAfter(_options.RequestTimeout ?? TimeSpan.FromSeconds(90));
@@ -788,8 +1803,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
         try
         {
+            // PR #49 P1 fix: _isPreparingResponse stays true across AuthorizeAsync() so concurrent
+            // PrewarmKvCacheAsync() / PreWarmConnectionAsync() calls never slip through during auth await.
             var authorization = await _connection.AuthorizeAsync(token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
+
+            CancelPrewarmTasks();
 
             lock (_turnGate)
             {
@@ -797,6 +1816,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     _window.RollbackIncompleteTurnWithStats();
                 _window.AppendUserTurn(request.UserText ?? string.Empty, request.Images, request.IsContinuation, _options.ImageDetail);
                 appendedCurrentTurn = true;
+                if (_activeStreamGeneration == streamGeneration)
+                    _isPreparingResponse = false;
             }
 
             if (_window.LastPrunedScreenshotCount > 0)
@@ -816,14 +1837,26 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             {
                 token.ThrowIfCancellationRequested();
 
-                bool useDeltaChain = _options.EnableChaining &&
-                                     !string.IsNullOrEmpty(_window.PreviousResponseId) &&
-                                     !_window.ChainInvalidated;
+                bool useDeltaChain;
+                byte[] body;
+                KvWarmupPrefixKey turnPrefixKey;
+                HttpClient? httpClient = null;
+                lock (_turnGate)
+                {
+                    useDeltaChain = _options.EnableChaining &&
+                                    !string.IsNullOrEmpty(_window.PreviousResponseId) &&
+                                    !_window.ChainInvalidated;
 
-                string effectiveInstructions = string.IsNullOrEmpty(request.Instructions)
-                    ? CurrentInstructions
-                    : request.Instructions;
-                byte[] body = BuildRequestBody(effectiveInstructions, useDeltaChain, reasoningEffort);
+                    // PR #49 P1 fix: capture turnPrefixKey synchronously alongside the serialized payload
+                    // AFTER AuthorizeAsync() so prefix accounting matches the exact instructions sent over the wire.
+                    string effectiveInstructions = string.IsNullOrEmpty(request.Instructions)
+                        ? _currentInstructions
+                        : request.Instructions;
+                    turnPrefixKey = BuildPrefixKey(effectiveInstructions, _window.PromptCacheKey, reasoningEffort);
+                    body = BuildRequestBodyLocked(effectiveInstructions, useDeltaChain, reasoningEffort);
+                    if (_streamExecutorOverride is null)
+                        httpClient = EnsureHttpClientLocked();
+                }
 
                 using var httpRequest = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
                 httpRequest.Headers.Authorization = authorization;
@@ -833,8 +1866,10 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
                 try
                 {
-                    using var response = await _client.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, token)
-                        .ConfigureAwait(false);
+                    using var response = _streamExecutorOverride is not null
+                        ? await _streamExecutorOverride(httpRequest, token).ConfigureAwait(false)
+                        : await httpClient!.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, token)
+                            .ConfigureAwait(false);
 
                     if (!response.IsSuccessStatusCode)
                     {
@@ -889,6 +1924,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                                     _window.CommitAssistantTurn(
                                         outcome.FullText,
                                         _options.EnableChaining ? outcome.ResponseId : null);
+                                    _completedRealTurnInConversation = true;
+                                    RecordCompletedRealTurnPrefixLocked(turnPrefixKey);
+                                    UpdateLastConnectionActivityLocked(_nowProvider());
                                 }
 
                                 if (outcome.Usage is { } usage)
@@ -958,13 +1996,15 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         {
             lock (_turnGate)
             {
+                if (_activeStreamGeneration == streamGeneration)
+                    _isPreparingResponse = false;
                 if (ReferenceEquals(_activeTurnCts, linkedTurnCts))
                     _activeTurnCts = null;
             }
         }
     }
 
-    private byte[] BuildRequestBody(string instructions, bool useDeltaChain, string? reasoningEffort)
+    private byte[] BuildRequestBodyLocked(string instructions, bool useDeltaChain, string? reasoningEffort)
     {
         var payload = new Dictionary<string, object>(StringComparer.Ordinal)
         {
@@ -973,7 +2013,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             ["input"] = _window.BuildPayloadInput(deltaOnly: useDeltaChain),
             ["stream"] = true,
             ["store"] = _options.EnableChaining,
-            ["max_output_tokens"] = _options.MaxOutputTokens
+            ["max_output_tokens"] = _options.MaxOutputTokens,
+            ["prompt_cache_key"] = _window.PromptCacheKey
         };
 
         if (useDeltaChain && !string.IsNullOrEmpty(_window.PreviousResponseId))
@@ -1241,7 +2282,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             onTextDelta(delta);
         }
 
-        private static ModelTokenUsage? ParseUsage(JsonElement response)
+        internal static ModelTokenUsage? ParseUsage(JsonElement response)
         {
             if (response.ValueKind != JsonValueKind.Object ||
                 !response.TryGetProperty("usage", out var usage) ||

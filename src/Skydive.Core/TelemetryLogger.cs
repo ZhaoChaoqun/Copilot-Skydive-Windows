@@ -38,6 +38,42 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
         "ts", "sid", "turn", "elapsed_ms", "event"
     };
 
+    internal static bool? IsRunningUnderTestHarnessOverride { get; set; }
+
+    /// <summary>
+    /// Detects whether the current process is executing under a unit/integration test harness
+    /// (aligned with macOS <c>TelemetryLogger.isRunningUnderXCTest</c>) so live background network
+    /// warmups and display queries never run unmocked during offline tests.
+    /// </summary>
+    public static bool IsRunningUnderTestHarness
+    {
+        get
+        {
+            if (IsRunningUnderTestHarnessOverride is { } overridden)
+                return overridden;
+
+            string? entryName = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Name;
+            if (!string.IsNullOrEmpty(entryName) &&
+                (entryName.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase) ||
+                 entryName.Contains("testhost", StringComparison.OrdinalIgnoreCase) ||
+                 entryName.Contains("xunit", StringComparison.OrdinalIgnoreCase) ||
+                 entryName.Contains("vstest", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            string friendly = AppDomain.CurrentDomain.FriendlyName;
+            if (!string.IsNullOrEmpty(friendly) &&
+                (friendly.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase) ||
+                 friendly.Contains("testhost", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            return !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SKYDIVE_TEST_HARNESS"));
+        }
+    }
+
     private sealed record TelemetryEventEntry(
         DateTimeOffset TimestampUtc,
         long ElapsedMs,

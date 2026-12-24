@@ -678,6 +678,9 @@ public sealed class AgentSession : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         userInput ??= string.Empty;
 
+        // PR #49: cancel any background KV/HEAD prewarm tasks cleanly on real turn submission via IAgentModelClient.
+        _model.CancelPrewarmTasks();
+
         var turnStopwatch = Stopwatch.StartNew();
         DateTimeOffset nowUtc = _clock();
         string trimmedInput = userInput.Trim();
@@ -2660,6 +2663,7 @@ public sealed class AgentSession : IDisposable
 
         if (active is not null)
             TryCancel(active.Cts);
+        _model.CancelPrewarmTasks();
         _model.CancelInFlightTurn();
 
         ClearPrefetchedFrame();
