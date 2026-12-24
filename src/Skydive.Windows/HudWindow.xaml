@@ -202,7 +202,8 @@
             <!-- Invariant 96x96 transparent canvas envelope; Background="Transparent" guarantees WPF hit-testing for hover/drag/stop! -->
             <Grid x:Name="OrbStage" Width="96" Height="96" HorizontalAlignment="Center" Background="Transparent" Cursor="Hand"
                   ToolTip="点击停止语音 · 拖拽移动 · 右键菜单"
-                  MouseLeftButtonDown="OrbMouseDown" MouseLeftButtonUp="OrbMouseUp"
+                  MouseLeftButtonDown="OrbMouseDown" MouseMove="OrbMouseMove"
+                  MouseLeftButtonUp="OrbMouseUp" LostMouseCapture="OrbLostMouseCapture"
                   MouseEnter="OrbMouseEnter" MouseLeave="OrbMouseLeave">
                 <Grid.RenderTransform>
                     <ScaleTransform x:Name="OrbStageScale" CenterX="48" CenterY="48" ScaleX="1" ScaleY="1" />

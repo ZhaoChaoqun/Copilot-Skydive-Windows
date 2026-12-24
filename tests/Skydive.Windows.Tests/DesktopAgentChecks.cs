@@ -298,12 +298,16 @@ internal static class DesktopAgentChecks
               AudioCaptureEngine.DeviceError(unchecked((int)0x88890004)).Message.Contains("断开"),
             "AudioCaptureEngine exposes distinct Windows error diagnostics");
 
-        // 7. Scheme B1 2-state crystal orb PNG assets + SkydiveAudioLevelEma (macOS 1fa7bdf)
-        var listeningOrb = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/skydive_listening.png", UriKind.Absolute));
-        var respondingOrb = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/skydive_responding.png", UriKind.Absolute));
-        Check(listeningOrb.PixelWidth == 512 && listeningOrb.PixelHeight == 512 &&
-              respondingOrb.PixelWidth == 512 && respondingOrb.PixelHeight == 512,
-            "Scheme B1 pure-alpha 512x512 crystal orb PNGs (skydive_listening & skydive_responding) load from assembly resources");
+        // 7. v1.18 PR #59/#61 asset retirement: legacy crystal orb PNGs are retired while brand icon/mark & native BlossomSurfaceControl load cleanly
+        var brandMark = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/brand_mark.png", UriKind.Absolute));
+        bool listeningPngRetired = false;
+        try { _ = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/skydive_listening.png", UriKind.Absolute)); }
+        catch (IOException) { listeningPngRetired = true; }
+        bool respondingPngRetired = false;
+        try { _ = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/skydive_responding.png", UriKind.Absolute)); }
+        catch (IOException) { respondingPngRetired = true; }
+        Check(brandMark.PixelWidth > 0 && listeningPngRetired && respondingPngRetired,
+            "v1.18 PR59/61: Legacy crystal orb PNGs (skydive_listening & skydive_responding) are retired while brand_mark loads cleanly");
 
         var ema = new SkydiveAudioLevelEma(alpha: 0.25);
         double s1 = ema.Step(1.0);
@@ -1668,6 +1672,38 @@ internal static class DesktopAgentChecks
             {
                 blossomHud.Close();
             }
+        }
+
+        // 23. v1.18 Wave 3 (PR #61): Live WPF ComposerFlightController Top-Bar <-> Taskbar flight, mid-flight reversal, Reduce Motion instant settle, and strict 0-FPS teardown
+        {
+            using var flight = new ComposerFlightController(Dispatcher.CurrentDispatcher, capturable: false);
+            var screen = new OverlayRect(0, 0, 1440, 960);
+            var work = new OverlayRect(0, 0, 1440, 912);
+            var composerCenter = new OverlayPoint(720, 44);
+
+            // 23a. Reduce Motion settles synchronously at 0 FPS without hooking rendering!
+            bool reduceComplete = false;
+            flight.SetReduceMotionOverrideForTesting(true);
+            flight.StartFlight(ComposerFlightDirection.ToTaskbar, composerCenter, screen, work, 308, 44, 68, onComplete: () => reduceComplete = true);
+            bool reduceInstant0Fps = reduceComplete && !flight.IsFlightActive && !flight.IsRenderingHookedForTesting;
+
+            // 23b. Normal flight hooks rendering, mid-flight reversal bumps generation without dropping flight, and completion tears down strictly to 0 FPS
+            flight.SetReduceMotionOverrideForTesting(false);
+            bool revealCompleted = false;
+            flight.StartFlight(ComposerFlightDirection.ToTaskbar, composerCenter, screen, work, 308, 44, 68);
+            bool hideHooked = flight.IsFlightActive && flight.IsRenderingHookedForTesting;
+            ulong gen1 = flight.FlightGenerationForTesting;
+            flight.StepFrameForTesting(0.10);
+
+            // Mid-flight reversal -> FromTaskbar
+            flight.StartFlight(ComposerFlightDirection.FromTaskbar, composerCenter, screen, work, 308, 44, 68, onComplete: () => revealCompleted = true);
+            ulong gen2 = flight.FlightGenerationForTesting;
+            bool reversedCleanly = gen2 > gen1 && flight.IsFlightActive && flight.IsRenderingHookedForTesting;
+            flight.StepFrameForTesting(1.0); // complete immediately
+            bool tornDown0Fps = revealCompleted && !flight.IsFlightActive && !flight.IsRenderingHookedForTesting;
+
+            Check(reduceInstant0Fps && hideHooked && reversedCleanly && tornDown0Fps,
+                "v1.18 PR61: Live WPF ComposerFlightController honors Reduce Motion 0-FPS instant settle, mid-flight reversal, and strict 0-FPS teardown");
         }
     }
 

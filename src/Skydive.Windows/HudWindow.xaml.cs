@@ -31,6 +31,8 @@ public partial class HudWindow : Window
     private GlobalHotKeyManager? _hotKeys;
     private TrayController? _tray;
     private TranscriptFeedbackWindow? _transcriptFeedbackWindow;
+    private ComposerFlightController? _flightController;
+    private bool _isAwaitingRevealFlight;
     private TranscriptHudSnapshot _latestTranscriptFeedback;
     private bool _isLayoutTransitioning;
     private readonly SkydiveAudioLevelEma _audioEma = new(alpha: 0.25);
@@ -51,6 +53,13 @@ public partial class HudWindow : Window
     private ulong _layoutTransitionGeneration;
     private bool _panelClosed;
     private Point _orbDownPos;
+    private double _orbDragStartLeft;
+    private double _orbDragStartTop;
+    private Point _orbLastScreenPos;
+    private long _orbLastMoveTicks;
+    private double _orbLastVelDipX;
+    private double _orbLastVelDipY;
+    private bool _isOrbPointerCaptured;
     private bool _orbDragged;
     private nint _hwnd;
 
@@ -156,7 +165,7 @@ public partial class HudWindow : Window
         {
             _agentHost.RememberExternalForeground();
             if (_agentHost.DesktopAgentMode) _agentHost.PreWarmOnUserIntent(includeScreen: false);
-            if (!IsVisible) Show();
+            CancelFlightAndShowImmediate();
             Activate();
             SetEditor(true);
         });
@@ -173,17 +182,13 @@ public partial class HudWindow : Window
             ? "Ctrl+Alt+Space"
             : report.VoiceToggle.ActiveCombo;
         _tray.UpdateHotKeyLabels(report.VoiceToggle.ActiveCombo, report.TextCompose.ActiveCombo);
-        _tray.ToggleHudRequested += () => Dispatcher.InvokeAsync(() =>
-        {
-            if (IsVisible) Hide();
-            else { Show(); Activate(); }
-        });
+        _tray.ToggleHudRequested += () => Dispatcher.InvokeAsync(ToggleHudWithFlight);
         _tray.VoiceToggleRequested += () => Dispatcher.InvokeAsync(async () => await HandleSpeakAsync());
         _tray.QuickComposeRequested += () => Dispatcher.InvokeAsync(() =>
         {
             _agentHost.RememberExternalForeground();
             if (_agentHost.DesktopAgentMode) _agentHost.PreWarmOnUserIntent(includeScreen: false);
-            if (!IsVisible) Show();
+            CancelFlightAndShowImmediate();
             Activate();
             SetEditor(true);
         });
@@ -212,6 +217,7 @@ public partial class HudWindow : Window
             if (_agentHost != null)
                 _agentHost.OverlayCapturable = capturable;
             _transcriptFeedbackWindow?.ApplyCaptureAffinity(capturable);
+            _flightController?.ApplyCaptureAffinity(capturable);
             if (_tray != null)
                 _tray.OverlayCapturable = capturable;
         }
@@ -337,6 +343,9 @@ public partial class HudWindow : Window
     internal BlossomSurfaceControl BlossomSurfaceForTesting => BlossomSurface;
     internal SubmittedInkOverlay SubmittedInkOverlayForTesting => SubmittedInkLayer;
     internal BlossomStatusPillModel StatusPillModelForTesting => _statusPillModel;
+    internal ComposerFlightController EnsureFlightControllerForTesting() => EnsureFlightControllerOnUi();
+    internal bool IsAwaitingRevealFlightForTesting => _isAwaitingRevealFlight;
+    internal void ToggleHudWithFlightForTesting() => ToggleHudWithFlight();
     internal bool IsImeComposingForTesting { get => _isImeComposing; set => _isImeComposing = value; }
     internal Rect CurrentHudBoundsForTesting => new(Left, Top, ActualWidth, ActualHeight);
     internal double AnchorCenterXForTesting => _center;
@@ -769,28 +778,188 @@ public partial class HudWindow : Window
         SyncTranscriptFeedbackWindow();
     }
 
-    private async void OrbMouseDown(object sender, MouseButtonEventArgs e)
+    private ComposerFlightController EnsureFlightControllerOnUi()
     {
-        if (e.LeftButton != MouseButtonState.Pressed) return;
-        double startLeft = Left;
-        double startTop = Top;
-        _orbDownPos = PointToScreen(e.GetPosition(this));
-        _orbDragged = false;
-        DragMove();
-        var after = PointToScreen(Mouse.GetPosition(this));
-        if (Math.Abs(Left - startLeft) > 2 || Math.Abs(Top - startTop) > 2 ||
-            Math.Abs(after.X - _orbDownPos.X) > 4 || Math.Abs(after.Y - _orbDownPos.Y) > 4)
+        if (_flightController is null)
         {
-            _orbDragged = true;
+            bool capturable = _agentHost?.OverlayCapturable ?? ScreenCaptureService.DefaultOverlayCapturable;
+            _flightController = new ComposerFlightController(Dispatcher, capturable);
         }
-        _center = Left + ActualWidth / 2;
-        _anchorTop = Top;
-        SyncTranscriptFeedbackWindow();
-        if (!_orbDragged)
-            await HandleStopAsync();
+        return _flightController;
     }
 
-    private void OrbMouseUp(object sender, MouseButtonEventArgs e) => _orbDragged = false;
+    private void CancelFlightAndShowImmediate()
+    {
+        _isAwaitingRevealFlight = false;
+        _flightController?.CancelActiveFlight(invokeCompletion: false);
+        if (!IsVisible)
+            Show();
+    }
+
+    /// <summary>
+    /// Toggles HUD visibility via Top-Bar &lt;-&gt; Taskbar directional motion-blur flight (PR #61),
+    /// supporting mid-flight reversal and keeping the main HUD dormant during reveal flights.
+    /// </summary>
+    private void ToggleHudWithFlight()
+    {
+        var work = SystemParameters.WorkArea;
+        var monitorRect = new OverlayRect(0, 0, SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight);
+        var workRect = new OverlayRect(work.Left, work.Top, work.Width, work.Height);
+
+        double w = ActualWidth > 0 ? ActualWidth : (DesiredSize.Width > 0 ? DesiredSize.Width : 308.0);
+        double h = ActualHeight > 0 ? ActualHeight : (DesiredSize.Height > 0 ? DesiredSize.Height : 66.0);
+        double centerX = double.IsFinite(_center) ? _center : work.Left + work.Width * 0.5;
+        double centerY = (double.IsFinite(_anchorTop) ? _anchorTop : work.Top + 8.0) + h * 0.5;
+        var composerCenter = new OverlayPoint(centerX, centerY);
+
+        bool isActiveBlossom = ActiveOrbHost.Visibility == Visibility.Visible;
+        var controller = EnsureFlightControllerOnUi();
+
+        if (IsVisible || _isAwaitingRevealFlight)
+        {
+            // Hide -> fly cleanly toward Taskbar edge.
+            _isAwaitingRevealFlight = false;
+            if (IsVisible)
+                Hide();
+            SyncTranscriptFeedbackWindow();
+            controller.StartFlight(
+                direction: ComposerFlightDirection.ToTaskbar,
+                composerCenter: composerCenter,
+                monitorRect: monitorRect,
+                workArea: workRect,
+                capsuleWidth: Math.Clamp(Bar.ActualWidth > 0 ? Bar.ActualWidth : 308.0, 220.0, 384.0),
+                capsuleHeight: Math.Clamp(Bar.ActualHeight > 0 ? Bar.ActualHeight : 44.0, 40.0, 112.0),
+                blossomDiameter: 68.0,
+                startBlossomProgress: isActiveBlossom ? 1.0 : 0.0,
+                endBlossomProgress: 1.0);
+        }
+        else
+        {
+            // Reveal -> keep main HUD hidden until landing (PR #61: zero dual rendering or invisible click interception).
+            _isAwaitingRevealFlight = true;
+            controller.StartFlight(
+                direction: ComposerFlightDirection.FromTaskbar,
+                composerCenter: composerCenter,
+                monitorRect: monitorRect,
+                workArea: workRect,
+                capsuleWidth: Math.Clamp(Bar.ActualWidth > 0 ? Bar.ActualWidth : 308.0, 220.0, 384.0),
+                capsuleHeight: Math.Clamp(Bar.ActualHeight > 0 ? Bar.ActualHeight : 44.0, 40.0, 112.0),
+                blossomDiameter: 68.0,
+                startBlossomProgress: 1.0,
+                endBlossomProgress: isActiveBlossom ? 1.0 : 0.0,
+                onComplete: () =>
+                {
+                    if (!_isAwaitingRevealFlight)
+                        return;
+                    _isAwaitingRevealFlight = false;
+                    Show();
+                    AlignHudAroundAnchor();
+                    Activate();
+                    SyncTranscriptFeedbackWindow();
+                });
+        }
+    }
+
+    private void OrbMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.LeftButton != MouseButtonState.Pressed) return;
+        _orbDragStartLeft = Left;
+        _orbDragStartTop = Top;
+        _orbDownPos = PointToScreen(e.GetPosition(this));
+        _orbLastScreenPos = _orbDownPos;
+        _orbLastMoveTicks = Stopwatch.GetTimestamp();
+        _orbLastVelDipX = 0.0;
+        _orbLastVelDipY = 0.0;
+        _orbDragged = false;
+        _isOrbPointerCaptured = OrbStage.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void OrbMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_isOrbPointerCaptured || e.LeftButton != MouseButtonState.Pressed)
+            return;
+
+        Point curScreen = PointToScreen(e.GetPosition(this));
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+        double scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+
+        double totalDxDip = (curScreen.X - _orbDownPos.X) / scaleX;
+        double totalDyDip = (curScreen.Y - _orbDownPos.Y) / scaleY;
+        if (!_orbDragged && (Math.Abs(totalDxDip) > 4.0 || Math.Abs(totalDyDip) > 4.0))
+            _orbDragged = true;
+
+        long nowTicks = Stopwatch.GetTimestamp();
+        double dt = Math.Max(0.004, (nowTicks - _orbLastMoveTicks) / (double)Stopwatch.Frequency);
+        double stepDxDip = (curScreen.X - _orbLastScreenPos.X) / scaleX;
+        double stepDyDip = (curScreen.Y - _orbLastScreenPos.Y) / scaleY;
+        _orbLastScreenPos = curScreen;
+        _orbLastMoveTicks = nowTicks;
+
+        double velX = stepDxDip / dt;
+        double velY = stepDyDip / dt;
+        _orbLastVelDipX = _orbLastVelDipX * 0.45 + velX * 0.55;
+        _orbLastVelDipY = _orbLastVelDipY * 0.45 + velY * 0.55;
+
+        if (_orbDragged)
+        {
+            var work = SystemParameters.WorkArea;
+            double newLeft = Math.Clamp(_orbDragStartLeft + totalDxDip, work.Left, Math.Max(work.Left, work.Right - ActualWidth));
+            double newTop = Math.Clamp(_orbDragStartTop + totalDyDip, work.Top, Math.Max(work.Top, work.Bottom - ActualHeight));
+            Left = newLeft;
+            Top = newTop;
+            _center = Left + ActualWidth / 2.0;
+            _anchorTop = Top;
+            SyncTranscriptFeedbackWindow();
+
+            Point localInStage = e.GetPosition(OrbStage);
+            var flex = BlossomDragFlexMapper.FromDragStep(
+                localInStage.X,
+                localInStage.Y,
+                OrbStage.ActualWidth > 0 ? OrbStage.ActualWidth : 96.0,
+                OrbStage.ActualHeight > 0 ? OrbStage.ActualHeight : 96.0,
+                _orbLastVelDipX,
+                _orbLastVelDipY,
+                reduceMotion: BlossomSurface.EffectiveReduceMotion);
+            BlossomSurface.SetDragFlex(flex);
+        }
+    }
+
+    private async void OrbMouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isOrbPointerCaptured)
+            return;
+
+        bool wasDragged = _orbDragged;
+        double releaseVx = _orbLastVelDipX;
+        double releaseVy = _orbLastVelDipY;
+        _isOrbPointerCaptured = false;
+        _orbDragged = false;
+        OrbStage.ReleaseMouseCapture();
+
+        BlossomSurface.SetDragFlex(BlossomFlexState.Zero);
+        if (wasDragged)
+        {
+            var (impVx, impVy) = BlossomDragFlexMapper.ComputeReleaseImpulse(
+                releaseVx, releaseVy, reduceMotion: BlossomSurface.EffectiveReduceMotion);
+            if (Math.Abs(impVx) > 0.05 || Math.Abs(impVy) > 0.05)
+                BlossomSurface.ApplyPillBounceImpulse(impVx, impVy);
+        }
+        else
+        {
+            await HandleStopAsync();
+        }
+    }
+
+    private void OrbLostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (!_isOrbPointerCaptured)
+            return;
+        _isOrbPointerCaptured = false;
+        _orbDragged = false;
+        BlossomSurface.SetDragFlex(BlossomFlexState.Zero);
+    }
 
     private void SetEditor(bool open)
     {
@@ -1096,6 +1265,8 @@ public partial class HudWindow : Window
         SourceInitialized -= OnHudSourceInitialized;
         _transcriptFeedbackWindow?.Dispose();
         _transcriptFeedbackWindow = null;
+        _flightController?.Dispose();
+        _flightController = null;
         _tray?.Dispose();
         _tray = null;
         _hotKeys?.Dispose();
