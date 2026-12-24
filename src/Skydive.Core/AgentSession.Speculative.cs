@@ -371,25 +371,31 @@ public sealed partial class AgentSession
     public void OnVoiceSpeechStarted(string? utteranceId = null)
     {
         _ = utteranceId;
+        CancellationTokenSource? watchdogToCancel;
+        bool shouldClearHud = false;
+
         lock (_voiceStateGate)
         {
             if (!_voiceSessionActive || _voiceMuted)
                 return;
+            watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
+            if (!HasActiveTurn && !IsPromotingSpeculative)
+            {
+                if (!string.IsNullOrEmpty(_activeUtteranceId))
+                    RecordStoppedOrSupersededUtteranceIdLocked(_activeUtteranceId);
+                _voiceUtteranceActive = true;
+                _awaitingVoiceUtteranceFinal = false;
+                _activeUtteranceId = null;
+                _transcriptBuffer = string.Empty;
+                shouldClearHud = true;
+            }
         }
-        CancelSpeechStoppedWatchdog();
+
+        TryCancel(watchdogToCancel);
         DiscardPendingSpeculative(reason: "cancelled");
-        if (HasActiveTurn || IsPromotingSpeculative)
+        if (!shouldClearHud)
             return;
 
-        lock (_voiceStateGate)
-        {
-            if (!string.IsNullOrEmpty(_activeUtteranceId))
-                RecordStoppedOrSupersededUtteranceIdLocked(_activeUtteranceId);
-            _voiceUtteranceActive = true;
-            _awaitingVoiceUtteranceFinal = false;
-            _activeUtteranceId = null;
-            _transcriptBuffer = string.Empty;
-        }
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = null;
         _transcriptFeedback.Clear();
@@ -610,30 +616,32 @@ public sealed partial class AgentSession
             _transcriptBuffer = string.Empty;
             activeVoice = _voiceSessionActive;
             muted = _voiceMuted;
+
+            // Serialize all timeout cleanup side effects under _voiceStateGate against concurrent
+            // OnVoiceSpeechStarted / Final so a timed-out utterance can NEVER wipe a brand-new utterance.
+            DiscardPendingSpeculative(reason: "cancelled");
+            ClearPrefetchedFrame();
+            lock (_latencyGate)
+                _lastSpeechStoppedAtMonotonic = null;
+            _transcriptFeedback.Clear();
         }
 
-        DiscardPendingSpeculative(reason: "cancelled");
-        ClearPrefetchedFrame();
-        lock (_latencyGate)
-            _lastSpeechStoppedAtMonotonic = null;
-
-        // Re-verify generation after speculative cleanup so a brand-new utterance started concurrently
-        // is never overwritten by the timed-out utterance's HUD restore!
-        lock (_voiceStateGate)
+        UpdateSnapshot(s =>
         {
-            if (_disposed || _speechStoppedWatchdogGeneration != expectedGeneration)
-                return;
-            activeVoice = _voiceSessionActive;
-            muted = _voiceMuted;
-        }
-
-        _transcriptFeedback.Clear();
-        UpdateSnapshot(s => s with
-        {
-            State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
-            StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
-            LiveTranscript = string.Empty,
-            VoiceActive = activeVoice
+            lock (_voiceStateGate)
+            {
+                if (_disposed || _speechStoppedWatchdogGeneration != expectedGeneration)
+                    return s;
+                activeVoice = _voiceSessionActive;
+                muted = _voiceMuted;
+            }
+            return s with
+            {
+                State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
+                StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
+                LiveTranscript = string.Empty,
+                VoiceActive = activeVoice
+            };
         });
         _telemetry.RecordEvent("voice.speech_stopped_timeout", Snapshot.TurnId, new Dictionary<string, object?>
         {
