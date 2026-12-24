@@ -105,37 +105,50 @@ public static class QAAudioFixtureBridgeTests
 
     private static async Task TestAudioFixtureSourceDeliveryAndCancelAsync(Action<bool, string> check)
     {
-        // Fast 5ms simulated period so unit test verifies full monotonic delivery & cancellation in <100ms.
+        // Fast 5ms simulated period so unit test verifies full monotonic delivery, inactive refusal, and cancellation in <100ms.
         var source = new QAAudioFixtureSource(chunkPeriodSeconds: 0.005);
         byte[] wav = BuildSyntheticPcm16Wav(sampleRate: 24000, channels: 1, durationMs: 120); // 3 chunks
         var chunks = QAWavFixtureDecoder.DecodeTo24kMono40msChunks(wav);
 
+        // Enqueue while capture is inactive MUST fail immediately (never hang forever!)
+        var inactiveOutcome = await source.EnqueueWavChunks("pb-inactive", chunks);
+        bool refusedWhileInactive = !inactiveOutcome.Ok && inactiveOutcome.Error == "voice_capture_inactive";
+
         using var cts = new CancellationTokenSource();
-        var deliveredTask = source.EnqueueWavChunks("pb-1", chunks);
-        var cancelTask = source.EnqueueWavChunks("pb-cancel", chunks);
-        bool cancelledBeforePlay = source.CancelPlayback("pb-cancel");
+        Task<QAPlaybackOutcome>? deliveredTask = null;
+        Task<QAPlaybackOutcome>? cancelTask = null;
+        bool cancelledBeforePlay = false;
 
         int received = 0;
         await foreach (byte[] chunk in source.Capture40msChunksAsync(cts.Token))
         {
+            if (received == 0)
+            {
+                deliveredTask = source.EnqueueWavChunks("pb-1", chunks);
+                cancelTask = source.EnqueueWavChunks("pb-cancel", chunks);
+                cancelledBeforePlay = source.CancelPlayback("pb-cancel");
+            }
             if (chunk.Length == QAWavFixtureDecoder.ChunkBytes)
                 received++;
-            if (received >= 5)
+            // Stop immediately after receiving the final frame of pb-1 (chunk 4) to verify finally-completion!
+            if (received >= 4)
             {
                 cts.Cancel();
                 break;
             }
         }
 
-        var outcome = await deliveredTask;
-        var cancelOutcome = await cancelTask;
+        var outcome = await deliveredTask!;
+        var cancelOutcome = await cancelTask!;
+        bool inactiveAfterStop = !source.IsCaptureActive;
 
-        check(outcome.Ok && !outcome.Cancelled && outcome.TotalFrames == 3 &&
+        check(refusedWhileInactive && inactiveAfterStop &&
+              outcome.Ok && !outcome.Cancelled && outcome.TotalFrames == 3 &&
               outcome.DeliveredFrames == 3 && outcome.DroppedFrames == 0 &&
               outcome.MediaDurationMs == 120.0 && outcome.EndMonoNs >= outcome.StartMonoNs &&
               cancelledBeforePlay && !cancelOutcome.Ok && cancelOutcome.Cancelled &&
-              received >= 5,
-            "v1.19 PR69: QAAudioFixtureSource delivers queued WAV frames with honest accounting, room noise continuity, and playback cancellation");
+              received >= 4,
+            "v1.19 PR69: QAAudioFixtureSource refuses inactive play_wav, delivers frames with finally-guaranteed completion, and cancels queued playbacks");
     }
 
     private static async Task TestRpcDispatcherWhitelistAndTelemetryMonoNsAsync(Action<bool, string> check)

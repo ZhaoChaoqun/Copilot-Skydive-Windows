@@ -90,6 +90,9 @@ public sealed class DesktopAgentHost : IDisposable
             _qaSandboxPolicy = new QASandboxPolicy(qaConfig.SandboxMode);
             _qaIsolatedVfsDir = QAAudioFixtureConfiguration.MakeIsolatedVfsDirectory();
             _qaIsolatedTelemetryDir = QAAudioFixtureConfiguration.MakeIsolatedTelemetryDirectory();
+            // Codex P1: eagerly initialize isolated QA VFS so even OpenMemoryNotesWindow() prior to
+            // EnsureSession() can NEVER read from or mutate production user memory!
+            _memory = new VFSMemoryStore(_qaIsolatedVfsDir);
         }
     }
 
@@ -689,6 +692,30 @@ public sealed class DesktopAgentHost : IDisposable
 
         RaiseSnapshot("语音已关闭");
         return stopOp;
+    }
+
+    /// <summary>
+    /// Interrupts only the active agent turn, narration, and held inputs while keeping live voice capture running
+    /// (used by QA <c>interrupt</c> RPC so subsequent <c>play_wav</c> barge-in utterances stay connected; Claude P1).
+    /// </summary>
+    public async Task InterruptActiveTurnOnlyAsync(string reason = "qa_interrupt")
+    {
+        bool hadActiveTask = _session?.HasActiveTurn ?? false;
+        InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
+        _prewarmCoordinator?.CancelAllPrewarmTasks();
+        if (_session != null)
+            await _session.InterruptAsync(reason).ConfigureAwait(false);
+        if (_desktop != null)
+            await _desktop.ReleaseAllHeldInputsAsync().ConfigureAwait(false);
+        if (hadActiveTask && !_disposed)
+        {
+            lock (_sync)
+            {
+                if (!_disposed)
+                    _voiceCuePlayer.Play(VoiceCueKind.Interrupt);
+            }
+        }
+        RaiseSnapshot(VoiceActive ? "正在聆听…" : "已中断当前任务");
     }
 
     public Task EmergencyStopAsync(string reason = "user_emergency_stop")

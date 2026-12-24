@@ -1733,11 +1733,20 @@ internal static class DesktopAgentChecks
 
                 pipePingOk = pResp is not null && pResp.Contains("\"ok\":true", StringComparison.Ordinal) && pResp.Contains("\"sandbox_mode\":true", StringComparison.Ordinal);
                 pipeSnapOk = sResp is not null && sResp.Contains("\"ok\":true", StringComparison.Ordinal) && sResp.Contains("\"hud_mode\":\"IdleCapsule\"", StringComparison.Ordinal);
+
+                // Verify non-blocking concurrent RPC: second connection connects cleanly while first is open!
+                using var client2 = new System.IO.Pipes.NamedPipeClientStream(".", pipeConfig.PipeName, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+                await client2.ConnectAsync(2000, ct);
+                using var w2 = new StreamWriter(client2, new System.Text.UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+                using var r2 = new StreamReader(client2, new System.Text.UTF8Encoding(false), leaveOpen: true);
+                await w2.WriteLineAsync("{\"id\":\"p3\",\"cmd\":\"ping\"}");
+                string? p3Resp = await r2.ReadLineAsync(ct);
+                pipePingOk &= p3Resp is not null && p3Resp.Contains("\"ok\":true", StringComparison.Ordinal);
             }
 
             // 24b. Windows 11 AF_UNIX round-trip (`ping`) + guaranteed socket file unlink on Dispose()
-            string sockDir = Path.Combine(Path.GetTempPath(), "skydive-qa-t");
-            string sockPath = Path.Combine(sockDir, $"s-{nonce}.sock");
+            string sockDir = Path.Combine(QAAudioFixtureConfiguration.SandboxRootDirectory, $"t-{nonce}");
+            string sockPath = Path.Combine(sockDir, "qa.sock");
             var unixConfig = new QAAudioFixtureConfiguration(sockPath, SandboxMode: false);
             bool unixPingOk = false;
             using (var unixBridge = new QAAudioFixtureBridge(unixConfig, qaRpcHost))

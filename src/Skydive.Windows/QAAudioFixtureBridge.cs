@@ -16,11 +16,14 @@ namespace Skydive.Windows;
 /// </summary>
 public sealed class QAAudioFixtureBridge : IDisposable
 {
+    private const int MaxConcurrentClients = 4;
+    private const int MaxInFlightRequestsPerClient = 4;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly QAAudioFixtureConfiguration _config;
     private readonly QARpcDispatcher _dispatcher;
     private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _clientSlots = new(MaxConcurrentClients, MaxConcurrentClients);
     private readonly object _gate = new();
 
     private Socket? _unixListener;
@@ -62,8 +65,13 @@ public sealed class QAAudioFixtureBridge : IDisposable
         string? parentDir = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrWhiteSpace(parentDir))
         {
+            // Claude P0: NEVER strip inherited ACLs from pre-existing shared directories (e.g. %TEMP%)!
+            // Tighten CurrentUser-only ACL strictly when THIS process newly creates a dedicated subdirectory
+            // under SandboxRootDirectory.
+            bool existed = Directory.Exists(parentDir);
             Directory.CreateDirectory(parentDir);
-            TryApplyCurrentUserDirectoryAcl(parentDir);
+            if (!existed && IsDedicatedSandboxSubdirectory(parentDir))
+                TryApplyCurrentUserDirectoryAcl(parentDir);
         }
 
         TryDeleteFile(fullPath);
@@ -72,7 +80,7 @@ public sealed class QAAudioFixtureBridge : IDisposable
         try
         {
             listener.Bind(new UnixDomainSocketEndPoint(fullPath));
-            listener.Listen(backlog: 4);
+            listener.Listen(backlog: MaxConcurrentClients);
             return listener;
         }
         catch
@@ -81,6 +89,14 @@ public sealed class QAAudioFixtureBridge : IDisposable
             TryDeleteFile(fullPath);
             throw;
         }
+    }
+
+    private static bool IsDedicatedSandboxSubdirectory(string dirPath)
+    {
+        string fullDir = Path.GetFullPath(dirPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string sandboxRoot = QAAudioFixtureConfiguration.SandboxRootDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return fullDir.Equals(sandboxRoot, StringComparison.OrdinalIgnoreCase) ||
+               fullDir.StartsWith(sandboxRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
     private static void TryApplyCurrentUserDirectoryAcl(string dirPath)
@@ -112,94 +128,204 @@ public sealed class QAAudioFixtureBridge : IDisposable
     private async Task RunNamedPipeServerLoopAsync(CancellationToken ct)
     {
         string pipeName = _config.PipeName;
-        while (!ct.IsCancellationRequested)
+        var activeClientTasks = new List<Task>();
+        try
         {
-            NamedPipeServerStream? server = null;
-            try
+            while (!ct.IsCancellationRequested)
             {
-                server = new NamedPipeServerStream(
-                    pipeName,
-                    PipeDirection.InOut,
-                    maxNumberOfServerInstances: 1,
-                    PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                await _clientSlots.WaitAsync(ct).ConfigureAwait(false);
+                NamedPipeServerStream? server = null;
+                try
+                {
+                    server = new NamedPipeServerStream(
+                        pipeName,
+                        PipeDirection.InOut,
+                        maxNumberOfServerInstances: MaxConcurrentClients,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
 
-                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
-                await HandleClientStreamAsync(server, ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch
-            {
-                if (!ct.IsCancellationRequested)
+                    await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                    NamedPipeServerStream connected = server;
+                    server = null;
+
+                    var clientTask = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await HandleClientStreamAsync(connected, ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            try { if (connected.IsConnected) connected.Disconnect(); } catch { }
+                            try { connected.Dispose(); } catch { }
+                            _clientSlots.Release();
+                        }
+                    });
+                    activeClientTasks.RemoveAll(static t => t.IsCompleted);
+                    activeClientTasks.Add(clientTask);
+                }
+                catch (OperationCanceledException)
                 {
-                    try { await Task.Delay(50, ct).ConfigureAwait(false); } catch { break; }
+                    if (server is not null) { try { server.Dispose(); } catch { } }
+                    _clientSlots.Release();
+                    break;
+                }
+                catch
+                {
+                    if (server is not null) { try { server.Dispose(); } catch { } }
+                    _clientSlots.Release();
+                    if (!ct.IsCancellationRequested)
+                    {
+                        try { await Task.Delay(50, ct).ConfigureAwait(false); } catch { break; }
+                    }
                 }
             }
-            finally
-            {
-                if (server is not null)
-                {
-                    try { if (server.IsConnected) server.Disconnect(); } catch { }
-                    try { server.Dispose(); } catch { }
-                }
-            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on shutdown.
+        }
+        finally
+        {
+            try { await Task.WhenAll(activeClientTasks).ConfigureAwait(false); } catch { }
         }
     }
 
     private async Task RunUnixSocketServerLoopAsync(Socket listener, CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        var activeClientTasks = new List<Task>();
+        try
         {
-            Socket? client = null;
-            try
+            while (!ct.IsCancellationRequested)
             {
-                client = await listener.AcceptAsync(ct).ConfigureAwait(false);
-                using var stream = new NetworkStream(client, ownsSocket: true);
-                client = null;
-                await HandleClientStreamAsync(stream, ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-            catch
-            {
-                if (!ct.IsCancellationRequested)
+                await _clientSlots.WaitAsync(ct).ConfigureAwait(false);
+                Socket? client = null;
+                try
                 {
-                    try { await Task.Delay(50, ct).ConfigureAwait(false); } catch { break; }
+                    client = await listener.AcceptAsync(ct).ConfigureAwait(false);
+                    Socket connected = client;
+                    client = null;
+
+                    var clientTask = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using var stream = new NetworkStream(connected, ownsSocket: true);
+                            await HandleClientStreamAsync(stream, ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            _clientSlots.Release();
+                        }
+                    });
+                    activeClientTasks.RemoveAll(static t => t.IsCompleted);
+                    activeClientTasks.Add(clientTask);
+                }
+                catch (OperationCanceledException)
+                {
+                    try { client?.Dispose(); } catch { }
+                    _clientSlots.Release();
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    try { client?.Dispose(); } catch { }
+                    _clientSlots.Release();
+                    break;
+                }
+                catch
+                {
+                    try { client?.Dispose(); } catch { }
+                    _clientSlots.Release();
+                    if (!ct.IsCancellationRequested)
+                    {
+                        try { await Task.Delay(50, ct).ConfigureAwait(false); } catch { break; }
+                    }
                 }
             }
-            finally
-            {
-                try { client?.Dispose(); } catch { }
-            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on shutdown.
+        }
+        finally
+        {
+            try { await Task.WhenAll(activeClientTasks).ConfigureAwait(false); } catch { }
         }
     }
 
     private async Task HandleClientStreamAsync(Stream stream, CancellationToken ct)
     {
+        // Claude P0 + Codex P1: decouple request reading from long-running `play_wav` execution while
+        // serializing response line writes under `writeGate` so `cancel_playback` / `ui_snapshot` / `interrupt`
+        // NEVER deadlock behind an active `play_wav`!
         using var reader = new StreamReader(stream, Utf8NoBom, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
-        while (!ct.IsCancellationRequested)
-        {
-            string? line = await ReadBoundedLineAsync(reader, QARpcDispatcher.MaxLineBytes, ct).ConfigureAwait(false);
-            if (line is null)
-                break;
+        using var writeGate = new SemaphoreSlim(1, 1);
+        using var inflightSlots = new SemaphoreSlim(MaxInFlightRequestsPerClient, MaxInFlightRequestsPerClient);
+        var pendingHandlers = new List<Task>();
 
-            string response = await _dispatcher.HandleRequestLineAsync(line, ct).ConfigureAwait(false);
-            byte[] payload = Utf8NoBom.GetBytes(response + "\n");
-            await stream.WriteAsync(payload, ct).ConfigureAwait(false);
-            await stream.FlushAsync(ct).ConfigureAwait(false);
+        async Task WriteResponseAsync(string responseJson)
+        {
+            byte[] payload = Utf8NoBom.GetBytes(responseJson + "\n");
+            await writeGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await stream.WriteAsync(payload, ct).ConfigureAwait(false);
+                await stream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                writeGate.Release();
+            }
+        }
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                var (line, exceededLimit) = await ReadBoundedLineAsync(reader, QARpcDispatcher.MaxLineBytes, ct).ConfigureAwait(false);
+                if (exceededLimit)
+                {
+                    // Claude P1 DoS fix: reject oversized stream immediately and terminate client connection.
+                    string err = "{\"ok\":false,\"error\":\"request_too_large\",\"message\":\"RPC line exceeds maximum size.\"}";
+                    try { await WriteResponseAsync(err).ConfigureAwait(false); } catch { }
+                    break;
+                }
+                if (line is null)
+                    break;
+
+                await inflightSlots.WaitAsync(ct).ConfigureAwait(false);
+                string capturedLine = line;
+                var handler = Task.Run(async () =>
+                {
+                    try
+                    {
+                        string response = await _dispatcher.HandleRequestLineAsync(capturedLine, ct).ConfigureAwait(false);
+                        await WriteResponseAsync(response).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Connection closed or cancelled.
+                    }
+                    finally
+                    {
+                        inflightSlots.Release();
+                    }
+                });
+                pendingHandlers.RemoveAll(static t => t.IsCompleted);
+                pendingHandlers.Add(handler);
+            }
+        }
+        finally
+        {
+            try { await Task.WhenAll(pendingHandlers).ConfigureAwait(false); } catch { }
         }
     }
 
-    private static async Task<string?> ReadBoundedLineAsync(StreamReader reader, int maxBytes, CancellationToken ct)
+    private static async Task<(string? Line, bool ExceededLimit)> ReadBoundedLineAsync(
+        StreamReader reader,
+        int maxBytes,
+        CancellationToken ct)
     {
         var sb = new StringBuilder(256);
         var buf = new char[1];
@@ -210,20 +336,21 @@ public sealed class QAAudioFixtureBridge : IDisposable
         {
             int n = await reader.ReadAsync(buf.AsMemory(0, 1), ct).ConfigureAwait(false);
             if (n == 0)
-                return readAny ? sb.ToString() : null;
+                return (readAny ? sb.ToString() : null, false);
 
             readAny = true;
             char ch = buf[0];
             if (ch == '\n')
-                return sb.ToString().TrimEnd('\r');
+                return (sb.ToString().TrimEnd('\r'), false);
 
             approxBytes += ch <= 0x7F ? 1 : 3;
-            if (approxBytes <= maxBytes + 128)
-                sb.Append(ch);
+            if (approxBytes > maxBytes)
+                return (null, true);
+            sb.Append(ch);
         }
 
         ct.ThrowIfCancellationRequested();
-        return null;
+        return (null, false);
     }
 
     public void Dispose()
@@ -243,13 +370,23 @@ public sealed class QAAudioFixtureBridge : IDisposable
 
         try { _cts.Cancel(); } catch { }
         try { listenerToClose?.Dispose(); } catch { }
-        if (serverToWait is not null)
-        {
-            try { serverToWait.Wait(TimeSpan.FromMilliseconds(500)); } catch { }
-        }
         if (!_config.IsNamedPipe)
             TryDeleteFile(_config.EndpointPath);
-        _cts.Dispose();
+
+        // Claude P1: only dispose _cts and _clientSlots once the server loop has cleanly completed!
+        if (serverToWait is null || serverToWait.Wait(TimeSpan.FromMilliseconds(500)))
+        {
+            _cts.Dispose();
+            _clientSlots.Dispose();
+        }
+        else
+        {
+            _ = serverToWait.ContinueWith(_ =>
+            {
+                try { _cts.Dispose(); } catch { }
+                try { _clientSlots.Dispose(); } catch { }
+            }, TaskScheduler.Default);
+        }
     }
 
     private static void TryDeleteFile(string path)

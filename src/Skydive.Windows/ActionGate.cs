@@ -112,19 +112,27 @@ public sealed class ActionGate
         if (GetWindowThreadProcessId(hwnd, out int outerPid) == 0 || outerPid <= 0)
             return GateDecision.Deny("target.unavailable", "Could not resolve target window process.");
 
-        var outerDecision = VerifyProcessAllowed(outerPid, allowSelf: allowSelf);
+        string? windowTitle = QaSandboxPolicy is { IsEnabled: true } ? ReadWindowTitle(hwnd) : null;
+        var outerDecision = VerifyProcessAllowed(outerPid, allowSelf: allowSelf, windowTitle: windowTitle);
         if (!outerDecision.Allowed)
             return outerDecision;
 
         var (effectivePid, effectiveName) = ExternalAppTracker.ResolveEffectiveApp(hwnd, outerPid);
         if (effectivePid != outerPid)
         {
-            var innerDecision = VerifyProcessAllowed(effectivePid, effectiveName, allowSelf: allowSelf);
+            var innerDecision = VerifyProcessAllowed(effectivePid, effectiveName, allowSelf: allowSelf, windowTitle: windowTitle);
             if (!innerDecision.Allowed)
                 return innerDecision;
         }
 
         return GateDecision.Allow;
+    }
+
+    private static string? ReadWindowTitle(nint hwnd)
+    {
+        var sb = new StringBuilder(256);
+        int len = GetWindowTextW(hwnd, sb, sb.Capacity);
+        return len > 0 ? sb.ToString(0, len) : null;
     }
 
     private static readonly HashSet<string> GlobalShellSymbolicShortcuts = new(StringComparer.OrdinalIgnoreCase)
@@ -347,7 +355,7 @@ public sealed class ActionGate
         return state is ElevationState.Elevated or ElevationState.AccessDenied;
     }
 
-    private GateDecision VerifyProcessAllowed(int pid, string? knownProcessName = null, bool allowSelf = false)
+    private GateDecision VerifyProcessAllowed(int pid, string? knownProcessName = null, bool allowSelf = false, string? windowTitle = null)
     {
         if (pid <= 0)
             return GateDecision.Deny("target.unavailable", "Target process ID is invalid.");
@@ -370,11 +378,11 @@ public sealed class ActionGate
 
         if (QaSandboxPolicy is { IsEnabled: true } qaPolicy)
         {
-            var qaDecision = qaPolicy.CheckTargetProcess(name);
+            var qaDecision = qaPolicy.CheckTargetProcess(name, windowTitle);
             if (!qaDecision.Allowed)
             {
                 string reason = qaDecision.Reason ?? $"QA sandbox blocked target process '{name}'.";
-                SandboxBlocked?.Invoke(name, reason);
+                SandboxBlocked?.Invoke(string.IsNullOrEmpty(name) ? (windowTitle ?? "unknown") : name, reason);
                 return GateDecision.Deny("qa.sandbox_blocked", reason);
             }
         }
@@ -562,6 +570,9 @@ public sealed class ActionGate
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int GetClassNameW(nint hwnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetWindowTextW(nint hwnd, StringBuilder lpString, int nMaxCount);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern int GetWindowLongW(nint hwnd, int nIndex);
