@@ -26,6 +26,7 @@ internal static class TPMHardeningAndRateLimitTests
         await TestSharedGateBlocksKvWarmupSpeculationAndConsolidatorAsync(check);
         await TestCompletedTurnCompactionAndImageBudgetCircuitBreakerAsync(check);
         TestSleepScreenSnapshotUnchangedAndLocalizedDiff(check);
+        await TestEndToEndPureSleepContinuationDedupAndResetAsync(check);
         await TestSpeculativeTwoMismatchCircuitBreakerAsync(check);
     }
 
@@ -301,6 +302,88 @@ internal static class TPMHardeningAndRateLimitTests
 
         check(unchangedMatch && localizedDetected && windowSwitchDetected,
             "PR62: SleepScreenSnapshot detects unchanged screens (max_block_mad < 2.0) while catching localized 4x4 changes & window switches");
+    }
+
+    private static async Task TestEndToEndPureSleepContinuationDedupAndResetAsync(Action<bool, string> check)
+    {
+        byte[] staticThumb = new byte[32 * 20];
+        Array.Fill(staticThumb, (byte)100);
+        var requests = new List<ModelTurnRequest>();
+        int turnIdx = 0;
+
+        var fakeModel = new RecordingModel(req =>
+        {
+            requests.Add(req);
+            int n = Interlocked.Increment(ref turnIdx);
+            return n switch
+            {
+                1 => "sleep 50 hard\n",          // single pure sleep -> unchanged -> omit screenshot
+                2 => "sleep 50 hard\nsleep 50 hard\n", // multi pure sleep -> unchanged -> omit both screenshots
+                _ => "say \"done\"\ndone\n"
+            };
+        });
+
+        var staticEnv = new StaticThumbEnv(staticThumb);
+        using var session = new AgentSession(
+            fakeModel,
+            SkydiveWireProtocol.Default,
+            staticEnv,
+            new StubOverlay(),
+            NullTelemetrySink.Instance,
+            new StubArchive(),
+            new StubMemory(),
+            options: new AgentSessionOptions { EnableAutoCaptureOnTurnStart = true });
+
+        var report = await session.SubmitTurnAsync("Wait for page", fromVoice: false);
+        bool singleDeduped = requests.Count >= 2 &&
+                             requests[0].Images.Count == 1 &&
+                             requests[1].Images.Count == 0 &&
+                             requests[1].UserText.Contains("[Screen unchanged after sleep]", StringComparison.Ordinal);
+        bool multiDeduped = requests.Count == 3 &&
+                            requests[2].Images.Count == 0 &&
+                            requests[2].UserText.Contains("[Screen unchanged after sleep]", StringComparison.Ordinal);
+
+        // Also verify ResetSession resets speculative mismatch backoff cleanly
+        session.ResetSession();
+        bool resetClean = session.SpeculativeMismatchStreakForTesting == 0 &&
+                          session.SpeculativeMismatchCooldownUntilForTesting is null;
+
+        check(report.Completed && singleDeduped && multiDeduped && resetClean,
+            "PR62: AgentSession deduplicates unchanged single- & multi-sleep continuation screenshots end-to-end and resets backoff on ResetSession");
+    }
+
+    private sealed class RecordingModel(Func<ModelTurnRequest, string> responder) : IAgentModelClient
+    {
+        public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct)
+        {
+            string text = responder(request);
+            onTextDelta(text);
+            return Task.FromResult(new ModelTurnOutcome(text, "r_rec", "completed", CompletedCleanly: true));
+        }
+        public void ResetConversation() { }
+    }
+
+    private sealed class StaticThumbEnv(byte[] thumb) : IDesktopEnvironment
+    {
+        private long _fid;
+        public string ActiveAppName => "Edge";
+        public string ActiveWindowTitle => "Tab";
+        public int ActiveExternalProcessId => 42;
+        public nint ActiveExternalWindowHandle => 9001;
+        public nint ActiveDisplayHandle => 1;
+        public IReadOnlyList<string> HeldInputs => [];
+        public uint GetLastInputTick() => 1;
+        public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
+        public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct) =>
+            Task.FromResult(new CapturedFrame(
+                Interlocked.Increment(ref _fid), DateTimeOffset.UtcNow, FakeJpeg, 1056, 594,
+                new PixelRect(0, 0, 1920, 1080), 1, 9001, "Edge", "Tab", LumaThumbnail: thumb));
+        public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct) =>
+            Task.FromResult((baseline, false, true));
+        public Task<ToolExecutionResult> ExecuteDesktopActionAsync(WireCommand command, CapturedFrame activeFrame, DesktopPixel? anchoredPixel, (double X, double Y)? anchoredImagePoint, CancellationToken ct) =>
+            Task.FromResult(ToolExecutionResult.Success("{}"));
+        public Task<int> ReleaseAllHeldInputsAsync() => Task.FromResult(0);
+        public Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<WindowDescriptor>>([]);
     }
 
     private static async Task TestSpeculativeTwoMismatchCircuitBreakerAsync(Action<bool, string> check)

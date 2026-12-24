@@ -367,6 +367,7 @@ public sealed partial class AgentSession : IDisposable
         _voiceSessionActive = false;
         _voiceMuted = false;
         DiscardPendingSpeculative(reason: "cancelled");
+        ResetSpeculativeMismatchBackoff();
         CancelSpeculativePromotionInFlight();
         ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: !hadActive);
 
@@ -1793,6 +1794,7 @@ public sealed partial class AgentSession : IDisposable
                 var batchSayLines = new List<string>();
                 var recalledAttachments = new List<FrameAttachment>();
                 var explicitAttachments = new List<FrameAttachment>();
+                var sleepCapturedFrames = new List<CapturedFrame>();
                 bool anyFailed = false;
                 bool batchTruncated = false;
                 bool needsPostActionSettle = false;
@@ -2185,6 +2187,7 @@ public sealed partial class AgentSession : IDisposable
                                     activeFrame.ImageWidth,
                                     activeFrame.ImageHeight,
                                     BuildFrameCaption(activeFrame, seq, changed: true, settled: true, clickPoint: null)));
+                                sleepCapturedFrames.Add(activeFrame);
                             }
 
                             result = ToolExecutionResult.Success(
@@ -2243,6 +2246,7 @@ public sealed partial class AgentSession : IDisposable
                                     activeFrame.ImageWidth,
                                     activeFrame.ImageHeight,
                                     BuildFrameCaption(activeFrame, seq, changed: sleepOutcome.EarlyExited, settled: true, clickPoint: null)));
+                                sleepCapturedFrames.Add(activeFrame);
                             }
 
                             result = ToolExecutionResult.Success(
@@ -2303,6 +2307,7 @@ public sealed partial class AgentSession : IDisposable
                                 activeFrame.ImageWidth,
                                 activeFrame.ImageHeight,
                                 BuildFrameCaption(activeFrame, seq, changed, settled, clickPoint: null)));
+                            sleepCapturedFrames.Add(activeFrame);
 
                             result = ToolExecutionResult.Success(
                                 JsonSerializer.Serialize(new
@@ -2848,16 +2853,17 @@ public sealed partial class AgentSession : IDisposable
                     settledAttachment,
                     Math.Max(1, _options.MaxContinuationScreenshots));
 
-                // PR #62: When an entire batch consists solely of clean `sleep` commands and the post-sleep
-                // screenshot matches the previously sent screen (max_block_mad < 2.0), omit the duplicate
-                // image attachment and annotate `[Screen unchanged after sleep]` to cut redundant vision TPM.
+                // PR #62 (Codex P1 #2 + Claude P1 #1): When an entire batch consists solely of clean `sleep`
+                // commands (single or consecutive) and EVERY post-sleep screenshot matches the previously sent
+                // screen (max_block_mad < 2.0), omit the duplicate sleep screenshot attachments and annotate
+                // `[Screen unchanged after sleep]`. Always overwrite `lastSentScreenSnapshot` (including clearing
+                // it to null after zoom / recall_screen / imageless turns) so stale fullscreen frames never match.
                 SessionCaptureCoordinator.SleepScreenSnapshot? currentScreenSnapshot =
-                    continuationImages.Count > 0 && activeFrame is not null &&
-                    ReferenceEquals(continuationImages[^1].Jpeg, activeFrame.Jpeg)
+                    continuationImages.Count > 0 && activeFrame is not null && !activeFrame.IsZoomed &&
+                    recalledAttachments.Count == 0 &&
+                    (ReferenceEquals(continuationImages[^1].Jpeg, activeFrame.Jpeg) || settledAttachment is not null)
                         ? SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame)
-                        : (continuationImages.Count > 0 && settledAttachment is not null && activeFrame is not null
-                            ? SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame)
-                            : null);
+                        : null;
 
                 bool canOmitUnchangedSleepScreenshot =
                     executedCommands.Count > 0 &&
@@ -2865,27 +2871,50 @@ public sealed partial class AgentSession : IDisposable
                     !anyFailed &&
                     !batchTruncated &&
                     !abortedOnBatchCap &&
-                    continuationImages.Count == 1 &&
                     recalledAttachments.Count == 0 &&
-                    explicitAttachments.Count == 0;
+                    settledAttachment is null &&
+                    sleepCapturedFrames.Count > 0 &&
+                    sleepCapturedFrames.Count == explicitAttachments.Count &&
+                    continuationImages.Count == sleepCapturedFrames.Count;
 
                 bool omittedUnchangedSleepScreenshot = false;
-                if (canOmitUnchangedSleepScreenshot &&
-                    lastSentScreenSnapshot is { } prevSnap &&
-                    currentScreenSnapshot is { } currSnap &&
-                    prevSnap.TryUnchangedMaxBlockMad(currSnap) is { } unchangedMad)
+                if (canOmitUnchangedSleepScreenshot && lastSentScreenSnapshot is { } prevSnap)
                 {
-                    continuationImages.Clear();
-                    omittedUnchangedSleepScreenshot = true;
-                    _telemetry.RecordEvent("continuation.sleep_screenshot_deduped", currentTurn.TurnId, new Dictionary<string, object?>
+                    bool allSleepFramesUnchanged = true;
+                    double maxObservedMad = 0.0;
+                    foreach (var sf in sleepCapturedFrames)
                     {
-                        ["sleep_commands"] = executedCommands.Count,
-                        ["max_block_mad"] = Math.Round(unchangedMad, 2, MidpointRounding.AwayFromZero)
-                    });
+                        if (SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(sf) is { } snap &&
+                            prevSnap.TryUnchangedMaxBlockMad(snap) is { } mad)
+                        {
+                            if (mad > maxObservedMad)
+                                maxObservedMad = mad;
+                        }
+                        else
+                        {
+                            allSleepFramesUnchanged = false;
+                            break;
+                        }
+                    }
+
+                    if (allSleepFramesUnchanged)
+                    {
+                        continuationImages.Clear();
+                        omittedUnchangedSleepScreenshot = true;
+                        _telemetry.RecordEvent("continuation.sleep_screenshot_deduped", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["sleep_commands"] = executedCommands.Count,
+                            ["max_block_mad"] = Math.Round(maxObservedMad, 2, MidpointRounding.AwayFromZero)
+                        });
+                    }
+                    else
+                    {
+                        lastSentScreenSnapshot = currentScreenSnapshot;
+                    }
                 }
-                else if (currentScreenSnapshot is { } freshSnap)
+                else
                 {
-                    lastSentScreenSnapshot = freshSnap;
+                    lastSentScreenSnapshot = currentScreenSnapshot;
                 }
 
                 bool hasScreenshot = continuationImages.Count > 0;
@@ -3243,6 +3272,7 @@ public sealed partial class AgentSession : IDisposable
         }
 
         DiscardPendingSpeculative(reason: null);
+        ResetSpeculativeMismatchBackoff();
         CancelSpeculativePromotionInFlight();
         ResetStreamingPreviewState();
         _overlayProjector.CancelAllStreamingInkTextsSafe();
