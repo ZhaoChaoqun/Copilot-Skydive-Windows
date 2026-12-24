@@ -17,10 +17,17 @@ public sealed record CapturedFrame(
     PixelRect? ZoomRegionInFullImage = null,
     int FullImageWidth = 0,
     int FullImageHeight = 0,
-    byte[]? LumaThumbnail = null)
+    byte[]? LumaThumbnail = null,
+    byte[]? BackdropJpeg = null)
 {
     public int EffectiveFullWidth => FullImageWidth > 0 ? FullImageWidth : ImageWidth;
     public int EffectiveFullHeight => FullImageHeight > 0 ? FullImageHeight : ImageHeight;
+
+    /// <summary>
+    /// Returns the uncomposed primary display JPEG for dark/light backdrop contrast sampling
+    /// (Issue #27 / PR #32: preserves clean primary backdrop across crosshair/multi-display composition).
+    /// </summary>
+    public byte[] EffectiveBackdropJpeg => BackdropJpeg is { Length: > 0 } ? BackdropJpeg : Jpeg;
 
     public ScreenshotMap ToScreenshotMap() =>
         new(ImageWidth, ImageHeight, DesktopBounds.Left, DesktopBounds.Top, DesktopBounds.Width, DesktopBounds.Height);
@@ -262,12 +269,23 @@ public interface IDesktopEnvironment
 {
     string ActiveAppName { get; }
     string ActiveWindowTitle { get; }
+    int ActiveExternalProcessId => 0;
     bool IsForegroundSelf => false;
     IReadOnlyList<string> HeldInputs { get; }
     CursorSpeedPreset CursorSpeed { get => CursorSpeedPreset.Balanced; set { } }
     nint? TargetMonitorHandle { get => null; set { } }
     PixelRect? GetComposerExclusionRect() => null;
     string? DescribeMultiDisplayTopology() => null;
+    /// <summary>
+    /// Optional deterministic probe for whether the OS search launcher overlay (Windows Search `Win+S` / Start Search)
+    /// is visibly open on screen. Returns <c>null</c> when verification is not active (e.g. minimal headless mocks).
+    /// </summary>
+    bool? CheckSearchLauncherVisible() => null;
+    /// <summary>
+    /// Returns the latest fresh 32x20 luma thumbnail sample from the live capture stream without forcing JPEG encoding,
+    /// or <c>null</c> when stream thumbnails are unavailable.
+    /// </summary>
+    StreamThumbnailSample? GetLatestStreamThumbnail() => null;
     uint GetLastInputTick();
     Task<bool> RestoreExternalFocusAsync(CancellationToken ct);
     Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct);
@@ -287,11 +305,28 @@ public interface IDesktopEnvironment
 
 public interface IOverlayPresenter
 {
+    nint ActiveDisplayHandle => 0;
     Task<ToolExecutionResult> ApplyOverlayAsync(WireCommand command, CapturedFrame? activeFrame, CancellationToken ct);
     Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct);
     Task HideAgentCursorAsync(CancellationToken ct);
     string DescribeVisibleOverlays();
     void ResetInkBackground() { }
+    /// <summary>
+    /// Updates the overlay presenter's active coordinate space from the finalized frame (Issue #35 step 2).
+    /// </summary>
+    void UpdateCoordinateSpace(CapturedFrame frame) { }
+    /// <summary>
+    /// Switches the active captured display handle for per-display overlay scoping (Issue #35 step 3).
+    /// </summary>
+    void SetActiveDisplay(nint displayHandle) { }
+    /// <summary>
+    /// Re-projects canonical overlay state onto the active display surface after a display switch or dismissal (Issue #35 step 3).
+    /// </summary>
+    void SyncOverlayState() { }
+    /// <summary>
+    /// Removes a dismissed group of shape/pen IDs from the canonical overlay store (PR #40 / #41 seam).
+    /// </summary>
+    bool RemoveShapeGroup(IReadOnlySet<string> shapeIds) => false;
     /// <summary>
     /// Clears stale desktop-scoped `ink text1` entries across all displays while preserving non-text strokes
     /// and canvas-scoped `ink text1` pills (PR #25).
@@ -329,6 +364,13 @@ public interface IAgentModelClient
 {
     Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct);
     void ResetConversation();
+    void ResetConversation(bool rotateCacheKey) => ResetConversation();
+    /// <summary>
+    /// Synchronizes transport geometry metadata without concrete Terra* downcasts (PR #41).
+    /// Returns updated prompt character count, or <c>null</c> when unsupported.
+    /// </summary>
+    int? SyncPictureGeometry(int pictureWidth, int pictureHeight, double displayPointsPerPixel, CursorSpeedPreset cursorSpeedPreset) => null;
+    void CancelInFlightTurn() { }
 }
 
 public interface IWireStreamParser
@@ -354,7 +396,8 @@ public interface IWireProtocol
         string? activeTaskSummary = null,
         string? inputSource = null,
         PixelRect? composerPictureRect = null,
-        string? multiDisplaySummary = null) => string.Empty;
+        string? multiDisplaySummary = null,
+        string? interruptedActionsSummary = null) => string.Empty;
     string FormatWireResults(
         IReadOnlyList<WireLineResult> results,
         bool hasScreenshot,
@@ -370,13 +413,34 @@ public interface IWireProtocol
 public readonly record struct SpeechActivityEvaluation(float Probability, bool IsSpeech);
 
 /// <summary>
+/// Acoustic energy and duration summary computed across the speech frames of a single local-VAD utterance
+/// (excluding pre-roll and trailing silence), aligned with macOS PR #39 `SpeechUtteranceMetrics`.
+/// </summary>
+public sealed record SpeechUtteranceMetrics(
+    double PeakRms,
+    double MeanRms,
+    double SpeechDurationMs,
+    int FrameCount);
+
+/// <summary>
 /// Optional neural/stateful speech activity detector (e.g. Silero VAD) pluggable into <see cref="AcousticTurnDetector"/>
-/// behind the cheap linear RMS pre-gate (`0.004`, PR #26).
+/// and <see cref="HybridVoiceActivityDetector"/> behind the cheap linear RMS pre-gate (`0.004`, PR #26/#39).
 /// </summary>
 public interface ISpeechActivityDetector
 {
+    string Name => "silero_vad";
     SpeechActivityEvaluation? Evaluate(ReadOnlySpan<byte> pcm24kMono, float startThreshold, float stopThreshold, bool isCurrentlySpeaking);
     void Reset();
+}
+
+public readonly record struct TurnPredictionResult(double Probability, double InferenceMs);
+
+/// <summary>
+/// Optional acoustic end-of-turn predictor (e.g. Smart-Turn v3.2) pluggable into <see cref="HybridVoiceActivityDetector"/>.
+/// </summary>
+public interface IAcousticTurnPredictor
+{
+    TurnPredictionResult? PredictEndOfTurn(ReadOnlySpan<byte> pcm24kMono);
 }
 
 public interface IAcousticTurnDetector
@@ -400,5 +464,7 @@ public readonly record struct AcousticFrameDecision(
     double Rms,
     bool IsVoiced,
     int DiscardedSpeechMs = 0,
-    int MinSpeechThresholdMs = 0);
+    int MinSpeechThresholdMs = 0,
+    SpeechUtteranceMetrics? UtteranceMetrics = null,
+    bool RejectedAsFarField = false);
 

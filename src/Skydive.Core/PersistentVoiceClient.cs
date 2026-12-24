@@ -19,7 +19,8 @@ public sealed record VoiceTranscriptEvent(
     string Text,
     bool IsFinal,
     bool IsSpeechStart = false,
-    double Rms = 0);
+    double Rms = 0,
+    SpeechUtteranceMetrics? UtteranceMetrics = null);
 
 public interface IVoiceSocketAdapter : IAsyncDisposable
 {
@@ -157,8 +158,11 @@ public sealed class PersistentVoiceClient : IDisposable
     private readonly Queue<byte[]> _preRoll = new(PreRollFrameCount);
     private readonly Queue<UtteranceContext> _pendingCommitAck = new();
     private readonly Dictionary<string, UtteranceContext> _byItemId = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SpeechUtteranceMetrics?> _committedItemMetrics = new(StringComparer.Ordinal);
+    private readonly Queue<(Guid Token, SpeechUtteranceMetrics? Metrics)> _pendingCommitMetrics = new();
     private readonly HashSet<string> _completedItemIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _cancelledUtteranceIds = new(StringComparer.Ordinal);
+    private SpeechUtteranceMetrics? _lastSpeechStoppedMetrics;
 
     private UtteranceContext? _activeStreamingUtterance;
     private string? _currentAudioUtteranceId;
@@ -278,7 +282,40 @@ public sealed class PersistentVoiceClient : IDisposable
     public event Action<string>? SpeechStarted;
     public event Action<int>? EmptyTranscriptCompleted;
     public event Action<int, int>? ShortBurstDiscarded;
+    /// <summary>Fired when a completed utterance met minSpeechMs but was rejected as far-field (&lt; MinUtterancePeakRms) before ASR commit (PR #39).</summary>
+    public event Action<SpeechUtteranceMetrics>? FarFieldRejected;
+    /// <summary>Fired when an utterance commits to ASR with its speech-frame acoustic metrics (PR #39).</summary>
+    public event Action<SpeechUtteranceMetrics>? UtteranceMetricsCommitted;
     public event Action<Exception>? Faulted;
+
+    /// <summary>
+    /// Pure classifier for commit-related server errors (e.g. `input_audio_buffer_commit_empty`)
+    /// so the `pendingCommitMetrics` FIFO pops the failed commit and never shifts off-by-one (PR #39).
+    /// </summary>
+    public static bool IsCommitError(string? code, string? message)
+    {
+        if (!string.IsNullOrWhiteSpace(code))
+        {
+            string lowerCode = code.Trim().ToLowerInvariant();
+            if (lowerCode.Contains("commit", StringComparison.Ordinal) || lowerCode == "audio_too_short")
+                return true;
+        }
+        if (!string.IsNullOrWhiteSpace(message))
+        {
+            string lowerMsg = message.ToLowerInvariant();
+            if (lowerMsg.Contains("commit", StringComparison.Ordinal) ||
+                lowerMsg.Contains("buffer too small", StringComparison.Ordinal) ||
+                lowerMsg.Contains("empty audio buffer", StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Immediately disconnects the voice transcription WebSocket and clears local buffers/commit FIFO
+    /// without affecting any Responses reasoning client or conversation history (PR #33 Issue #28).
+    /// </summary>
+    public Task StopVoiceTranscriptionAsync() => StopAsync();
 
     public void Start(IAsyncEnumerable<byte[]> audioStream, CancellationToken ct = default)
     {
@@ -572,7 +609,7 @@ public sealed class PersistentVoiceClient : IDisposable
                 {
                     case AcousticState.Silence:
                     {
-                        if (decision.DiscardedSpeechMs > 0)
+                        if (decision.DiscardedSpeechMs > 0 || decision.RejectedAsFarField)
                         {
                             if (inUtterance && activeUtteranceId != null)
                             {
@@ -591,7 +628,12 @@ public sealed class PersistentVoiceClient : IDisposable
                                     ct).ConfigureAwait(false);
                             }
                             if (Volatile.Read(ref _stopped) == 0 && !ct.IsCancellationRequested)
-                                ShortBurstDiscarded?.Invoke(decision.DiscardedSpeechMs, decision.MinSpeechThresholdMs);
+                            {
+                                if (decision.RejectedAsFarField && decision.UtteranceMetrics is { } farMetrics)
+                                    FarFieldRejected?.Invoke(farMetrics);
+                                else if (decision.DiscardedSpeechMs > 0)
+                                    ShortBurstDiscarded?.Invoke(decision.DiscardedSpeechMs, decision.MinSpeechThresholdMs);
+                            }
                         }
                         break;
                     }
@@ -676,7 +718,7 @@ public sealed class PersistentVoiceClient : IDisposable
                         }
 
                         await outbound.WriteAsync(
-                            new OutboundCommand(OutboundCommandKind.CommitUtterance, finishedId, null),
+                            new OutboundCommand(OutboundCommandKind.CommitUtterance, finishedId, null, decision.UtteranceMetrics),
                             ct).ConfigureAwait(false);
                         TouchActivity();
                         break;
@@ -740,13 +782,20 @@ public sealed class PersistentVoiceClient : IDisposable
                         continue;
 
                     UtteranceContext? committing;
+                    Guid commitToken = Guid.NewGuid();
                     lock (_stateLock)
                     {
                         committing = _activeStreamingUtterance;
                         if (committing != null && committing.UtteranceId == cmd.UtteranceId && !committing.Cancelled)
                         {
+                            committing.Metrics = cmd.Metrics;
                             _activeStreamingUtterance = null;
                             _pendingCommitAck.Enqueue(committing);
+                            _pendingCommitMetrics.Enqueue((commitToken, cmd.Metrics));
+                            while (_pendingCommitMetrics.Count > 64)
+                                _pendingCommitMetrics.Dequeue();
+                            if (cmd.Metrics is not null)
+                                _lastSpeechStoppedMetrics = cmd.Metrics;
                         }
                         else
                         {
@@ -760,12 +809,20 @@ public sealed class PersistentVoiceClient : IDisposable
                     try
                     {
                         await socket.SendTextAsync("""{"type":"input_audio_buffer.commit"}""", ct).ConfigureAwait(false);
+                        if (cmd.Metrics is { } committedMetrics && Volatile.Read(ref _stopped) == 0)
+                            UtteranceMetricsCommitted?.Invoke(committedMetrics);
                     }
                     catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException)
                     {
+                        RemovePendingCommitMetricByToken(commitToken);
                         if (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
                             return;
                         await HandleSocketClosedAsync(socket, CurrentSocketGeneration(), isError: true).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        RemovePendingCommitMetricByToken(commitToken);
+                        throw;
                     }
                     break;
                 }
@@ -893,17 +950,32 @@ public sealed class PersistentVoiceClient : IDisposable
                 throw;
             }
 
+            // PR #33 Issue #28 race guard: if StopAsync/StopVoiceTranscriptionAsync ran while handshake was in flight,
+            // immediately close/dispose the newly opened socket instead of leaking an open WebSocket or emitting .Ready.
+            if (Volatile.Read(ref _stopped) != 0 || ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+            {
+                try { await socket.DisposeAsync().ConfigureAwait(false); } catch { /* ignore */ }
+                SetConnectionState(VoiceConnectionState.Disconnected);
+                throw new OperationCanceledException(ct);
+            }
+
             var socketCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             long generation;
             lock (_stateLock)
             {
+                if (Volatile.Read(ref _stopped) != 0 || Volatile.Read(ref _disposed) != 0)
+                {
+                    socketCts.Dispose();
+                    throw new OperationCanceledException(ct);
+                }
                 _socket = socket;
                 _socketCts = socketCts;
                 generation = ++_socketGeneration;
             }
 
             SetConnectionState(VoiceConnectionState.Ready);
-            TranscriptionConnected?.Invoke(AzureConnection.SpeechModel, ActiveVadMode);
+            if (Volatile.Read(ref _stopped) == 0 && !ct.IsCancellationRequested)
+                TranscriptionConnected?.Invoke(AzureConnection.SpeechModel, ActiveVadMode);
             TouchActivity();
             _receiveTask = Task.Run(() => ReceiveLoopAsync(socket, generation, socketCts.Token), CancellationToken.None);
             return socket;
@@ -1027,7 +1099,27 @@ public sealed class PersistentVoiceClient : IDisposable
             return true;
 
         if (type == "error")
+        {
+            var errObj = GetProperty(root, "error");
+            string? errCode = GetString(errObj, "code");
+            string? errMsg = GetString(errObj, "message");
+            if (IsCommitError(errCode, errMsg))
+            {
+                lock (_stateLock)
+                {
+                    if (_pendingCommitMetrics.Count > 0)
+                        _pendingCommitMetrics.Dequeue();
+                    if (_pendingCommitAck.TryDequeue(out var failedCommit))
+                    {
+                        failedCommit.Finalized = true;
+                        failedCommit.CompletedTcs.TrySetResult();
+                    }
+                    _lastSpeechStoppedMetrics = null;
+                }
+                return false;
+            }
             return true;
+        }
 
         if (type == "input_audio_buffer.committed")
         {
@@ -1037,12 +1129,18 @@ public sealed class PersistentVoiceClient : IDisposable
 
             lock (_stateLock)
             {
+                SpeechUtteranceMetrics? boundMetrics = _pendingCommitMetrics.Count > 0
+                    ? _pendingCommitMetrics.Dequeue().Metrics
+                    : null;
+                _committedItemMetrics[itemId] = boundMetrics;
+
                 if (_pendingCommitAck.TryDequeue(out var ctx))
                 {
                     if (!string.IsNullOrWhiteSpace(ctx.ItemId) && ctx.ItemId != itemId)
                         _byItemId.Remove(ctx.ItemId);
                     ctx.ItemId = itemId;
                     ctx.ServerCommitted = true;
+                    ctx.Metrics ??= boundMetrics;
                     if (!ctx.Cancelled && !ctx.Finalized)
                         _byItemId[itemId] = ctx;
                     else
@@ -1051,6 +1149,7 @@ public sealed class PersistentVoiceClient : IDisposable
                 else if (_byItemId.TryGetValue(itemId, out var existing))
                 {
                     existing.ServerCommitted = true;
+                    existing.Metrics ??= boundMetrics;
                 }
                 else
                 {
@@ -1149,7 +1248,17 @@ public sealed class PersistentVoiceClient : IDisposable
                     if (trimmed.Length == 0 || trimmed.Length > MaxTranscriptChars)
                         break;
 
-                    toEmit = new VoiceTranscriptEvent(ctx.UtteranceId, trimmed, IsFinal: true);
+                    SpeechUtteranceMetrics? resolvedMetrics = null;
+                    if (_committedItemMetrics.Remove(eventItemId, out var itemMetrics))
+                        resolvedMetrics = itemMetrics;
+                    resolvedMetrics ??= ctx.Metrics;
+                    if (resolvedMetrics is null && _lastSpeechStoppedMetrics is not null)
+                    {
+                        resolvedMetrics = _lastSpeechStoppedMetrics;
+                        _lastSpeechStoppedMetrics = null;
+                    }
+
+                    toEmit = new VoiceTranscriptEvent(ctx.UtteranceId, trimmed, IsFinal: true, UtteranceMetrics: resolvedMetrics);
                     break;
                 }
 
@@ -1159,6 +1268,7 @@ public sealed class PersistentVoiceClient : IDisposable
                     if (!string.IsNullOrWhiteSpace(eventItemId))
                     {
                         _completedItemIds.Add(eventItemId);
+                        _committedItemMetrics.Remove(eventItemId);
                         if (_byItemId.Remove(eventItemId, out var ctx))
                         {
                             ctx.Finalized = true;
@@ -1285,6 +1395,9 @@ public sealed class PersistentVoiceClient : IDisposable
             _socketCts = null;
             _receiveTask = null;
             _socketGeneration++;
+            _committedItemMetrics.Clear();
+            _pendingCommitMetrics.Clear();
+            _lastSpeechStoppedMetrics = null;
         }
 
         if (socketCts != null)
@@ -1422,6 +1535,25 @@ public sealed class PersistentVoiceClient : IDisposable
             ctx.CompletedTcs.TrySetResult();
         }
         _byItemId.Clear();
+        _committedItemMetrics.Clear();
+        _pendingCommitMetrics.Clear();
+        _lastSpeechStoppedMetrics = null;
+    }
+
+    private void RemovePendingCommitMetricByToken(Guid token)
+    {
+        lock (_stateLock)
+        {
+            if (_pendingCommitMetrics.Count == 0)
+                return;
+            int count = _pendingCommitMetrics.Count;
+            for (int i = 0; i < count; i++)
+            {
+                var item = _pendingCommitMetrics.Dequeue();
+                if (item.Token != token)
+                    _pendingCommitMetrics.Enqueue(item);
+            }
+        }
     }
 
     private bool IsUtteranceCancelled(string utteranceId)
@@ -1549,12 +1681,17 @@ public sealed class PersistentVoiceClient : IDisposable
         CancelUtterance
     }
 
-    private readonly record struct OutboundCommand(OutboundCommandKind Kind, string UtteranceId, byte[]? Payload);
+    private readonly record struct OutboundCommand(
+        OutboundCommandKind Kind,
+        string UtteranceId,
+        byte[]? Payload,
+        SpeechUtteranceMetrics? Metrics = null);
 
     private sealed class UtteranceContext(string utteranceId)
     {
         public string UtteranceId { get; } = utteranceId;
         public string? ItemId { get; set; }
+        public SpeechUtteranceMetrics? Metrics { get; set; }
         public StringBuilder ConfirmedDelta { get; } = new();
         public bool ServerCommitted { get; set; }
         public bool Finalized { get; set; }

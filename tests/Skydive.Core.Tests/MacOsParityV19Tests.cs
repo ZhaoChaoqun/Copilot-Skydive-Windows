@@ -154,14 +154,18 @@ public static class MacOsParityV19Tests
                 KeystrokeSettleMs = 30
             });
 
-        // Verify ComputeInterCommandPacingMs rules directly
+        // Verify ComputeInterCommandPacingMs rules directly (updated per macOS PR #36: rapid unmodified press->press
+        // deduplicates to 0ms here because DesktopActions enforces ~25ms/key; boundary keys, modified chords, and
+        // press<->text preserve full 30ms keyboard pacing).
         check(session.ComputeInterCommandPacingMs(new ClickAction(), new TextAction("x")) == 80 &&
               session.ComputeInterCommandPacingMs(new HotkeyAction("ctrl+c"), new PressKeysAction("v")) == 80 &&
-              session.ComputeInterCommandPacingMs(new PressKeysAction("a"), new PressKeysAction("b")) == 30 &&
+              session.ComputeInterCommandPacingMs(new PressKeysAction("a"), new PressKeysAction("b")) == 0 &&
+              session.ComputeInterCommandPacingMs(new PressKeysAction("return"), new PressKeysAction("b")) == 30 &&
+              session.ComputeInterCommandPacingMs(new PressKeysAction("a"), new PressKeysAction("b"), heldInputs: ["ctrl"]) == 30 &&
               session.ComputeInterCommandPacingMs(new TextAction("hi"), new PressKeysAction("return")) == 30 &&
               session.ComputeInterCommandPacingMs(new MoveAction(10, 10, false, false, false), new ClickAction()) == 0 &&
               session.ComputeInterCommandPacingMs(new ClickAction(), new WaitAction(100)) == 0,
-            "AgentSession: inter-command pacing applies 80ms after click/hotkey, 30ms between press/text, 0ms for pointer chaining/waits");
+            "AgentSession: inter-command pacing applies 80ms after click/hotkey, 0ms rapid unmodified press, 30ms boundary/modified/text, 0ms pointer/wait");
 
         // Run batch cap test
         var report = await session.SubmitTurnAsync("test batch cap", fromVoice: true);

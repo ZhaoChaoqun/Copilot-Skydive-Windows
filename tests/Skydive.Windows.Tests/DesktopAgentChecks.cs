@@ -650,6 +650,103 @@ internal static class DesktopAgentChecks
             decayed = AudioCaptureEngine.StepSmoothedVisualLevel(decayed, 0.002f);
         Check(roseOnSpeech && decayed == 0f,
             "PR26 AudioCaptureEngine room noise (-54 dBFS) decays smoothed visual level cleanly to exact 0.0");
+
+        // 15. Wave 1 v1.14 macOS parity (PR #32, #33, #36, #41, #42) live Windows checks
+        // 15a. PR #32: Uncomposed BackdropJpeg contrast preservation + Windows Search launcher window classifier
+        using (var backdropOverlay = new OverlayPresenter { AnimateStrokes = false })
+        {
+            var composedFrame = sampleFrame with { Jpeg = lightJpeg, BackdropJpeg = darkJpeg };
+            var darkRes = await backdropOverlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink text1 id=bd1 160,90:Preserved Backdrop"),
+                composedFrame,
+                ct);
+            Check(darkRes.Ok && darkRes.SummaryJson.Contains("\"bg\":\"white\"", StringComparison.Ordinal),
+                "PR32 #27: OverlayPresenter samples uncomposed BackdropJpeg rather than composed Jpeg for ink text1 contrast");
+        }
+        Check(DesktopEnvironmentAdapter.IsSearchLauncherWindowEntry("SearchHost", true, false, new PixelRect(100, 100, 760, 620)) &&
+              DesktopEnvironmentAdapter.IsSearchLauncherWindowEntry("StartMenuExperienceHost", true, false, new PixelRect(100, 100, 640, 640)) &&
+              DesktopEnvironmentAdapter.IsSearchLauncherWindowEntry("SearchApp", true, false, new PixelRect(100, 100, 700, 500)) &&
+              !DesktopEnvironmentAdapter.IsSearchLauncherWindowEntry("SearchHost", true, true, new PixelRect(100, 100, 760, 620)) &&
+              !DesktopEnvironmentAdapter.IsSearchLauncherWindowEntry("SearchHost", true, false, new PixelRect(100, 100, 48, 24)) &&
+              !DesktopEnvironmentAdapter.IsSearchLauncherWindowEntry("notepad", true, false, new PixelRect(100, 100, 800, 600)),
+            "PR32 #29: DesktopEnvironmentAdapter.IsSearchLauncherWindowEntry matches visible SearchHost/StartMenuExperienceHost and fails closed on cloaked/tiny/other windows");
+
+        // 15b. PR #33: 1056px default capture width + single-encode BuildFrameFromRawBgraAsync (encodeJpeg true/false & ROI crop)
+        Check(ScreenCaptureService.StandardMaxWidth == 1056,
+            "PR33 #31: ScreenCaptureService.StandardMaxWidth defaults to 1056px benchmark sweet spot");
+        using (var capSvc = new ScreenCaptureService())
+        {
+            byte[] syntheticBgra = new byte[1920 * 1080 * 4];
+            var rawNoEncode = await capSvc.BuildFrameFromRawBgraAsync(
+                syntheticBgra, 1920, 1080, new PixelRect(0, 0, 1920, 1080), 101, highDetail: false, roiOnFullImage: null, encodeJpeg: false, ct);
+            long afterSkip = capSvc.JpegEncodeCount;
+            var singleStd = await capSvc.BuildFrameFromRawBgraAsync(
+                syntheticBgra, 1920, 1080, new PixelRect(0, 0, 1920, 1080), 101, highDetail: false, roiOnFullImage: null, encodeJpeg: true, ct);
+            long afterStd = capSvc.JpegEncodeCount;
+            var singleRoi = await capSvc.BuildFrameFromRawBgraAsync(
+                syntheticBgra, 1920, 1080, new PixelRect(0, 0, 1920, 1080), 101, highDetail: true, roiOnFullImage: new PixelRect(100, 100, 400, 300), encodeJpeg: true, ct);
+            long afterRoi = capSvc.JpegEncodeCount;
+
+            Check(rawNoEncode.Jpeg.Length == 0 && afterSkip == 0 &&
+                  singleStd.ImageWidth == 1056 && singleStd.Jpeg.Length > 0 && singleStd.BackdropJpeg == singleStd.Jpeg && afterStd == 1 &&
+                  singleRoi.IsZoomed && singleRoi.ImageWidth == 400 && singleRoi.ImageHeight == 300 && afterRoi == 2,
+                "PR33 #31: ScreenCaptureService single-encode skips raw intermediate JPEG, scales standard capture to 1056px, and encodes ROI crop once");
+        }
+
+        // 15c. PR #36: ScreenCaptureService.ComputeMaxBlockMad local 4x4 tile sensitivity
+        byte[] blockA = new byte[32 * 20];
+        byte[] blockB = new byte[32 * 20];
+        Array.Fill(blockA, (byte)30);
+        Array.Fill(blockB, (byte)30);
+        for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 4; x++)
+                blockB[y * 32 + x] = 110; // single 4x4 tile changed by +80 -> global MAD = 2.0, max-block MAD = 80.0
+        Check(Math.Abs(ScreenCaptureService.ComputeMaxBlockMad(blockA, blockB) - 80.0) < 1e-6 &&
+              Math.Abs(ScreenCaptureService.ComputeMeanAbsDiff(blockA, blockB) - 2.0) < 1e-6,
+            "PR36 #30: ScreenCaptureService.ComputeMaxBlockMad catches 4x4 local motion without whole-screen dilution");
+
+        // 15d. PR #41 & #42 Contract 1 & 2: Live WPF OverlayPresenter Display 1 -> Display 2 -> Display 1 zero-resurrection & non-activating click-through contract
+        var frameD1 = sampleFrame with { MonitorHandle = 101, DesktopBounds = new PixelRect(0, 0, 1920, 1080) };
+        var frameD2 = sampleFrame with { MonitorHandle = 202, DesktopBounds = new PixelRect(1920, 0, 2560, 1440) };
+        using (var multiOverlay = new OverlayPresenter { AnimateStrokes = false })
+        {
+            multiOverlay.UpdateCoordinateSpace(frameD1);
+            multiOverlay.SetActiveDisplay(101);
+            await multiOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 20,20,140,120 red id d1_box"), frameD1, ct);
+            await multiOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen cyan 3 30,40 90,80 id ink_d1"), frameD1, ct);
+            await multiOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("circle 200,90 25 green id d1_survivor"), frameD1, ct);
+            await multiOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 10,10,100,80 id d1_platter"), frameD1, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var canvas = multiOverlay.CanvasWindowForTesting!;
+            Check(!canvas.ShowActivated && !canvas.Focusable && !canvas.IsHitTestVisible && !canvas.ShowInTaskbar,
+                "PR42 Contract 1: DesktopCanvasWindow enforces non-activating, click-through, taskbar-hidden overlay contract");
+
+            bool removedGroup = multiOverlay.RemoveShapeGroup(new HashSet<string>(["d1_box", "ink_d1"]));
+            await multiOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear d1_platter"), frameD1, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // Switch Display 1 -> Display 2
+            multiOverlay.UpdateCoordinateSpace(frameD2);
+            multiOverlay.SetActiveDisplay(202);
+            multiOverlay.SyncOverlayState();
+            await multiOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 40,40,180,140 blue id d2_keep"), frameD2, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            bool d2Only = canvas.GetVisibleShapeIds().SequenceEqual(["d2_keep"]);
+
+            // Switch Display 2 -> Display 1 -> zero resurrection!
+            multiOverlay.UpdateCoordinateSpace(frameD1);
+            multiOverlay.SetActiveDisplay(101);
+            multiOverlay.SyncOverlayState();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var d1VisibleShapes = canvas.GetVisibleShapeIds();
+            var d1VisiblePlatters = canvas.GetVisiblePlatterIds();
+
+            Check(removedGroup && d2Only &&
+                  d1VisibleShapes.SequenceEqual(["d1_survivor"]) &&
+                  d1VisiblePlatters.Count == 0,
+                "PR41/42 Contract 2: Live DesktopCanvasWindow Display 1 -> Display 2 -> Display 1 preserves survivors with zero resurrection");
+        }
     }
 
     private static byte[] CreateSyntheticJpeg(int width, int height) =>

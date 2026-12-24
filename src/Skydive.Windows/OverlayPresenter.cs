@@ -179,10 +179,15 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     private volatile AgentCursorWindow? _cursor;
     private volatile bool _overlayCapturable = ScreenCaptureService.DefaultOverlayCapturable;
     private int? _activeExternalAppPid;
+    private nint _activeDisplayHandle;
+    private ScreenshotMap? _lastCoordinateSpace;
     private bool _inkBgOn;
     private bool _inkBgExplicitOff;
     private string? _inkBgColor;
     private bool _disposed;
+
+    public nint ActiveDisplayHandle => _activeDisplayHandle;
+    internal ScreenshotMap? CurrentCoordinateSpaceForTesting => _lastCoordinateSpace;
 
     /// <summary>Optional provider returning the current frontmost external app PID for desktop `ink text1` scoping (PR #25).</summary>
     public Func<int?>? ExternalAppPidProvider { get; set; }
@@ -462,6 +467,42 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     internal DesktopCanvasWindow? CanvasWindowForTesting => _canvas;
 
+    public void UpdateCoordinateSpace(CapturedFrame frame)
+    {
+        if (frame is null)
+            return;
+        _lastCoordinateSpace = ResolveScreenshotMap(frame);
+    }
+
+    public void SetActiveDisplay(nint displayHandle)
+    {
+        _activeDisplayHandle = displayHandle;
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        if (_canvas is { } canvas)
+            canvas.ActiveDisplayHandle = displayHandle;
+    }
+
+    public void SyncOverlayState()
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        _canvas?.SyncOverlayState();
+    }
+
+    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds)
+    {
+        if (_disposed || shapeIds is null || shapeIds.Count == 0 ||
+            _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+        {
+            return false;
+        }
+
+        return _canvas?.RemoveShapeGroup(shapeIds) ?? false;
+    }
+
     public void SetActiveExternalAppPid(int? pid)
     {
         int? normalized = pid is > 0 && pid != Environment.ProcessId ? pid : null;
@@ -715,7 +756,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                             backgroundEnabled: bgEnabled,
                             explicitBackground: explicitBg,
                             targetCanvasPresent: targetCanvasPresent,
-                            backdropJpeg: activeFrame?.Jpeg,
+                            backdropJpeg: activeFrame?.EffectiveBackdropJpeg,
                             normalizedX: nx,
                             normalizedY: ny);
 
@@ -986,7 +1027,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         var canvas = _canvas;
         if (canvas == null)
         {
-            canvas = new DesktopCanvasWindow { Capturable = _overlayCapturable, ActiveExternalAppPid = _activeExternalAppPid };
+            canvas = new DesktopCanvasWindow
+            {
+                Capturable = _overlayCapturable,
+                ActiveExternalAppPid = _activeExternalAppPid,
+                ActiveDisplayHandle = _activeDisplayHandle
+            };
             _canvas = canvas;
         }
         return canvas;

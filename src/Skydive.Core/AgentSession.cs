@@ -16,10 +16,16 @@ public sealed class AgentSessionOptions
     public bool AllowDesktopControl { get; set; } = true;
     public bool EnableAutoCaptureOnTurnStart { get; set; } = true;
     public int PrefetchedFrameMaxAgeMs { get; set; } = 2000;
-    /// <summary>Inter-command transition pacing (80ms after click/hotkey, 30ms between consecutive press/text).</summary>
+    /// <summary>Inter-command transition pacing (80ms after click/hotkey, 30ms between non-rapid press/text, 0ms rapid press).</summary>
     public bool EnableInterCommandPacing { get; set; } = true;
     public int ClickOrHotkeySettleMs { get; set; } = 80;
     public int KeystrokeSettleMs { get; set; } = 30;
+    /// <summary>Windows Search (`Win+S` / `hotkey search`) overlay focus verification timeout (PR #32 Issue #29).</summary>
+    public int SearchLauncherVerificationTimeoutMs { get; set; } = 350;
+    /// <summary>Windows Search overlay focus verification poll interval (PR #32 Issue #29).</summary>
+    public int SearchLauncherVerificationPollIntervalMs { get; set; } = 25;
+    /// <summary>Whether post-click screenshots annotate a red crosshair marker (default true, `SKYDIVE_POINTER_MARKER`).</summary>
+    public bool PointerMarkerEnabled { get; set; } = SkydiveEnvConfig.ResolvePointerMarkerEnabled();
 }
 
 public sealed record AgentTurnReport(
@@ -46,8 +52,6 @@ public sealed class AgentSession : IDisposable
         "see_screen", "zoom"
     };
 
-    private sealed record PrefetchedFrame(CapturedFrame Frame, DateTimeOffset CapturedAtUtc);
-
     private sealed class TurnRunState(long epoch, int turnId, CancellationTokenSource cts)
     {
         public long Epoch { get; } = epoch;
@@ -64,27 +68,36 @@ public sealed class AgentSession : IDisposable
     private readonly IScreenArchive _archive;
     private readonly IMemoryStore _memory;
     private readonly AgentSessionOptions _options;
-    private readonly Func<byte[], int, int, double, double, byte[]>? _crosshairAnnotator;
     private readonly Func<DateTimeOffset> _clock;
     private readonly Stopwatch _sessionClock = Stopwatch.StartNew();
     private readonly TaskQueueState _tasks = new();
+    private readonly TurnEpochCoordinator _epochCoordinator = new();
+    private readonly AdaptiveWaitController _waitController;
+    private readonly SessionCaptureCoordinator _captureCoordinator;
+    private readonly DesktopOverlayProjector _overlayProjector;
 
     public TaskQueueState Tasks => _tasks;
+    public AdaptiveWaitController WaitController => _waitController;
+    public SessionCaptureCoordinator CaptureCoordinator => _captureCoordinator;
+    public DesktopOverlayProjector OverlayProjector => _overlayProjector;
 
     private readonly object _turnControlGate = new();
     private readonly object _snapshotGate = new();
-    private readonly object _prefetchGate = new();
+    private readonly object _externalActionGate = new();
     private readonly SemaphoreSlim _turnExecutionLock = new(1, 1);
 
     private TurnRunState? _activeTurn;
-    private PrefetchedFrame? _prefetchedFrame;
-    private CapturedFrame? _latestCapturedFrame;
     private AgentHudSnapshot _snapshot;
-    private long _turnEpoch;
     private int _turnCounter;
     private bool _screenAccessEnabled = true;
     private bool _desktopControlEnabled;
     private bool _disposed;
+    private bool _activeTurnExecutedExternalAction;
+    private readonly List<string> _activeTurnExternalActionDescriptions = [];
+    private string? _lastInterruptedActionSummary;
+    private int _lastSyncedPictureWidth;
+    private int _lastSyncedPictureHeight;
+    private double? _lastSyncedPointsPerPixel;
 
     public AgentSession(
         IAgentModelClient model,
@@ -106,8 +119,10 @@ public sealed class AgentSession : IDisposable
         _archive = archive ?? throw new ArgumentNullException(nameof(archive));
         _memory = memory ?? throw new ArgumentNullException(nameof(memory));
         _options = options ?? new AgentSessionOptions();
-        _crosshairAnnotator = crosshairAnnotator;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _waitController = new AdaptiveWaitController(_epochCoordinator, _desktop, _telemetry, _options);
+        _captureCoordinator = new SessionCaptureCoordinator(_desktop, _overlay, _telemetry, _options, crosshairAnnotator, _clock);
+        _overlayProjector = new DesktopOverlayProjector(_overlay);
 
         _desktopControlEnabled = _options.AllowDesktopControl;
         _snapshot = new AgentHudSnapshot(
@@ -138,7 +153,16 @@ public sealed class AgentSession : IDisposable
 
     public event Action<ProseNarrationEvent>? NarrationUpdated;
 
-    public CapturedFrame? LatestCapturedFrame => Volatile.Read(ref _latestCapturedFrame);
+    public CapturedFrame? LatestCapturedFrame => _captureCoordinator.LatestCapturedFrame;
+
+    /// <summary>Uncomposed primary display JPEG preserved across crosshair/multi-display composition (Issue #27).</summary>
+    public byte[]? LatestBackdropJpeg => _captureCoordinator.LatestBackdropJpeg;
+
+    /// <summary>Active captured display handle published strictly after coordinate &amp; overlay sync (Issue #35).</summary>
+    public nint ActiveCapturedDisplayHandle => _captureCoordinator.ActiveCapturedDisplayHandle;
+
+    /// <summary>Single-use summary of external OS actions executed by an interrupted prior turn (Issue #29).</summary>
+    internal string? LastInterruptedActionSummary { get { lock (_externalActionGate) return _lastInterruptedActionSummary; } }
 
     public bool ScreenAccessEnabled
     {
@@ -157,10 +181,7 @@ public sealed class AgentSession : IDisposable
             }
 
             if (!value)
-            {
-                lock (_prefetchGate)
-                    _prefetchedFrame = null;
-            }
+                _captureCoordinator.InvalidatePrewarmedFrames();
 
             UpdateSnapshot(s => s with { ScreenAccessEnabled = value });
         }
@@ -186,7 +207,7 @@ public sealed class AgentSession : IDisposable
         }
     }
 
-    public long TurnEpoch => Interlocked.Read(ref _turnEpoch);
+    public long TurnEpoch => _epochCoordinator.CurrentEpoch;
 
     public bool HasActiveTurn
     {
@@ -197,35 +218,8 @@ public sealed class AgentSession : IDisposable
         }
     }
 
-    public async Task PreFetchVoiceFrameAsync(CancellationToken ct = default)
-    {
-        if (!ScreenAccessEnabled)
-        {
-            lock (_prefetchGate)
-                _prefetchedFrame = null;
-            return;
-        }
-
-        var sw = Stopwatch.StartNew();
-        CapturedFrame frame = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct).ConfigureAwait(false);
-        sw.Stop();
-
-        DateTimeOffset capturedAt = _clock();
-        if (!ScreenAccessEnabled)
-            return;
-
-        lock (_prefetchGate)
-            _prefetchedFrame = new PrefetchedFrame(frame, capturedAt);
-
-        _telemetry.RecordEvent("voice.prefetch_frame", Snapshot.TurnId, new Dictionary<string, object?>
-        {
-            ["frame_id"] = frame.FrameId,
-            ["width"] = frame.ImageWidth,
-            ["height"] = frame.ImageHeight,
-            ["app"] = frame.ActiveApp,
-            ["capture_ms"] = sw.ElapsedMilliseconds
-        });
-    }
+    public Task PreFetchVoiceFrameAsync(CancellationToken ct = default) =>
+        _captureCoordinator.PreFetchVoiceFrameAsync(Snapshot.TurnId, () => ScreenAccessEnabled, ct);
 
     /// <summary>
     /// Handles an empty final transcript (`completed("")`) cleanly (aligned with macOS 00e911e):
@@ -256,6 +250,68 @@ public sealed class AgentSession : IDisposable
         }
     }
 
+    private bool HandleInterruptedExternalActionsIfNeeded()
+    {
+        lock (_externalActionGate)
+        {
+            if (!_activeTurnExecutedExternalAction)
+            {
+                _activeTurnExternalActionDescriptions.Clear();
+                return false;
+            }
+
+            _captureCoordinator.InvalidatePrewarmedFrames();
+            int start = Math.Max(0, _activeTurnExternalActionDescriptions.Count - 5);
+            if (start < _activeTurnExternalActionDescriptions.Count)
+                _lastInterruptedActionSummary = string.Join(", ", _activeTurnExternalActionDescriptions.Skip(start));
+
+            _activeTurnExecutedExternalAction = false;
+            _activeTurnExternalActionDescriptions.Clear();
+            return true;
+        }
+    }
+
+    private string? ConsumeInterruptedActionSummary()
+    {
+        lock (_externalActionGate)
+        {
+            string? summary = _lastInterruptedActionSummary;
+            _lastInterruptedActionSummary = null;
+            return summary;
+        }
+    }
+
+    private void ClearActiveTurnExternalActionState()
+    {
+        lock (_externalActionGate)
+        {
+            _activeTurnExecutedExternalAction = false;
+            _activeTurnExternalActionDescriptions.Clear();
+        }
+    }
+
+    private void SyncTransportPictureGeometryIfNeeded(CapturedFrame? frame)
+    {
+        if (frame is null || frame.ImageWidth <= 0 || frame.ImageHeight <= 0 || !frame.DesktopBounds.IsValid)
+            return;
+
+        int w = Math.Max(1, frame.ImageWidth);
+        int h = Math.Max(1, frame.ImageHeight);
+        double ppp = Math.Round((frame.DesktopBounds.Width / (double)w) * 100.0) / 100.0;
+        if (_lastSyncedPictureWidth == w &&
+            _lastSyncedPictureHeight == h &&
+            _lastSyncedPointsPerPixel is { } prevPpp &&
+            Math.Abs(prevPpp - ppp) < 0.01)
+        {
+            return;
+        }
+
+        _lastSyncedPictureWidth = w;
+        _lastSyncedPictureHeight = h;
+        _lastSyncedPointsPerPixel = ppp;
+        _ = _model.SyncPictureGeometry(w, h, ppp, _desktop.CursorSpeed);
+    }
+
     public async Task<AgentTurnReport> SubmitTurnAsync(
         string userInput,
         bool fromVoice,
@@ -267,14 +323,18 @@ public sealed class AgentSession : IDisposable
         var turnStopwatch = Stopwatch.StartNew();
         TurnRunState? previousTurn;
         TurnRunState currentTurn;
+        bool invalidatedPrewarmedFrame = false;
 
         lock (_turnControlGate)
         {
             previousTurn = _activeTurn;
             if (previousTurn is not null)
+            {
                 previousTurn.InterruptReason ??= "new_turn";
+                invalidatedPrewarmedFrame = HandleInterruptedExternalActionsIfNeeded();
+            }
 
-            long nextEpoch = Interlocked.Increment(ref _turnEpoch);
+            long nextEpoch = _epochCoordinator.Advance();
             int nextTurnId = Interlocked.Increment(ref _turnCounter);
             var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
             currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts);
@@ -284,6 +344,7 @@ public sealed class AgentSession : IDisposable
         if (previousTurn is not null)
         {
             TryCancel(previousTurn.Cts);
+            _model.CancelInFlightTurn();
             _telemetry.RecordEvent("turn.interrupted", previousTurn.TurnId, new Dictionary<string, object?>
             {
                 ["reason"] = previousTurn.InterruptReason ?? "new_turn",
@@ -315,7 +376,7 @@ public sealed class AgentSession : IDisposable
 
             // PR #25: auto-clear stale desktop-scoped `ink text1` pills across all displays on every new turn
             // while preserving non-text strokes and canvas-scoped `ink text1` pills.
-            try { _overlay.ClearDesktopInkTexts(); } catch { }
+            _overlayProjector.ClearDesktopInkTextsSafe();
 
             var startFields = new Dictionary<string, object?>
             {
@@ -355,16 +416,14 @@ public sealed class AgentSession : IDisposable
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
             }
 
-            // Capture initial frame (or reuse fresh prefetched voice frame).
+            // Capture initial frame (or reuse fresh non-stale prefetched voice frame, Issue #27 & #29).
             CapturedFrame? activeFrame = null;
-            int lastFullFrameWidth = 0;
-            int lastFullFrameHeight = 0;
             List<FrameAttachment> nextImages = [];
             if (ScreenAccessEnabled && _options.EnableAutoCaptureOnTurnStart)
             {
                 var captureSw = Stopwatch.StartNew();
                 bool reusedPrefetch = false;
-                if (fromVoice && TryConsumeFreshPrefetchedFrame(out CapturedFrame? prefetched, out double ageMs))
+                if (fromVoice && _captureCoordinator.TryConsumeFreshPrefetchedFrame(invalidatedPrewarmedFrame, out CapturedFrame? prefetched, out double ageMs))
                 {
                     activeFrame = prefetched;
                     reusedPrefetch = true;
@@ -388,11 +447,12 @@ public sealed class AgentSession : IDisposable
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                RecordFullFrameDimensions(activeFrame!, ref lastFullFrameWidth, ref lastFullFrameHeight);
-                Volatile.Write(ref _latestCapturedFrame, activeFrame);
+                // Atomic Issue #35 frame finalization: LatestFrame+Backdrop -> CoordinateSpace -> Overlay Display Sync -> DisplayHandle publish.
+                activeFrame = _captureCoordinator.FinalizeCapturedFrame(activeFrame!);
+                SyncTransportPictureGeometryIfNeeded(activeFrame);
 
                 int seq = _archive.RecordFrame(
-                    activeFrame!.Jpeg,
+                    activeFrame.Jpeg,
                     activeFrame.ImageWidth,
                     activeFrame.ImageHeight,
                     activeFrame.ActiveApp,
@@ -439,6 +499,7 @@ public sealed class AgentSession : IDisposable
             int consecutiveParseErrorSteps = 0;
             double? lastModelRttSeconds = null;
             bool turnHasFormalVisualAnswer = false;
+            string? pendingInterruptedSummary = ConsumeInterruptedActionSummary();
 
             for (int step = 0; step < maxSteps; step++)
             {
@@ -459,7 +520,7 @@ public sealed class AgentSession : IDisposable
                     enabledTools,
                     activeFrame?.ImageWidth ?? 0,
                     activeFrame?.ImageHeight ?? 0,
-                    _overlay.DescribeVisibleOverlays());
+                    _overlayProjector.DescribeVisibleOverlays());
 
                 string? focusedUiSummary = null;
                 if (ScreenAccessEnabled)
@@ -470,6 +531,8 @@ public sealed class AgentSession : IDisposable
                 }
 
                 PixelRect? composerPictureRect = ComputeComposerPictureRect(_desktop.GetComposerExclusionRect(), activeFrame);
+                string? stepInterruptedSummary = step == 0 ? pendingInterruptedSummary : null;
+                pendingInterruptedSummary = null;
                 string turnHeader = _wire.BuildTurnHeader(
                     _clock(),
                     _sessionClock.Elapsed.TotalSeconds,
@@ -481,7 +544,8 @@ public sealed class AgentSession : IDisposable
                     _tasks.FormatSummaryLine(),
                     inputSource: fromVoice ? "voice" : "text",
                     composerPictureRect: composerPictureRect,
-                    multiDisplaySummary: _desktop.DescribeMultiDisplayTopology());
+                    multiDisplaySummary: _desktop.DescribeMultiDisplayTopology(),
+                    interruptedActionsSummary: stepInterruptedSummary);
                 string framedUserText = string.IsNullOrWhiteSpace(turnHeader)
                     ? nextUserText
                     : $"{turnHeader}\n\n{nextUserText}";
@@ -523,12 +587,13 @@ public sealed class AgentSession : IDisposable
                             {
                                 stepProseLines.Add(trimmedProse);
                                 latestStepProse = trimmedProse;
-                                EmitNarration(new ProseNarrationEvent(
-                                    Text: trimmedProse,
-                                    IsStreaming: true,
-                                    HasFormalVisualAnswer: turnHasFormalVisualAnswer,
-                                    IsTurnContinuing: true,
-                                    BackdropFrame: activeFrame));
+                                EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
+                                    text: trimmedProse,
+                                    isStreaming: true,
+                                    hasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                                    isTurnContinuing: true,
+                                    activeFrame: activeFrame,
+                                    uncomposedBackdropJpeg: _captureCoordinator.LatestBackdropJpeg));
                             }
                             continue;
                         }
@@ -553,7 +618,7 @@ public sealed class AgentSession : IDisposable
                                         tcs.TrySetCanceled(turnCt);
                                         return;
                                     }
-                                    var overlayRes = await ExecuteOverlaySafeAsync(overlayCmd, overlayFrame, turnCt).ConfigureAwait(false);
+                                    var overlayRes = await _overlayProjector.ExecuteOverlaySafeAsync(overlayCmd, overlayFrame, turnCt).ConfigureAwait(false);
                                     tcs.TrySetResult(overlayRes);
                                 }
                                 catch (OperationCanceledException)
@@ -687,12 +752,13 @@ public sealed class AgentSession : IDisposable
                         : (outcome.FullText ?? string.Empty).Trim();
                     if (!string.IsNullOrEmpty(plainText))
                     {
-                        EmitNarration(new ProseNarrationEvent(
-                            Text: plainText,
-                            IsStreaming: false,
-                            HasFormalVisualAnswer: turnHasFormalVisualAnswer,
-                            IsTurnContinuing: false,
-                            BackdropFrame: activeFrame));
+                        EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
+                            text: plainText,
+                            isStreaming: false,
+                            hasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                            isTurnContinuing: false,
+                            activeFrame: activeFrame,
+                            uncomposedBackdropJpeg: _captureCoordinator.LatestBackdropJpeg));
                         if (plainText != lastEmittedSay)
                             EmitSay(plainText);
                     }
@@ -723,6 +789,8 @@ public sealed class AgentSession : IDisposable
                 bool batchHasObservingCommand = parsedCommands.Any(c => _wire.RequiresPostActionObservation(c.ToolName));
                 bool prematureCompletionSuppressed = false;
                 bool abortedOnBatchCap = false;
+                bool awaitingLauncherVerification = false;
+                var rapidBurstState = new AdaptiveWaitController.RapidPressBurstBatchState();
                 int batchCommandsRun = 0;
                 (double X, double Y)? lastClickImagePoint = null;
 
@@ -768,9 +836,73 @@ public sealed class AgentSession : IDisposable
 
                     if (cmd.Action is DoneAction)
                     {
+                        if (awaitingLauncherVerification)
+                            awaitingLauncherVerification = false;
                         executedCommands.Add(cmd);
                         continue;
                     }
+
+                    // PR #32 Issue #29: Deterministic Windows Search (`hotkey search` / `win+s`) focus verification
+                    // before firing trailing keyboard/text commands in the same batch.
+                    if (awaitingLauncherVerification && SessionCaptureCoordinator.IsLauncherGuardedFollowUp(cmd.Action))
+                    {
+                        bool? launcherVisible = await _captureCoordinator
+                            .VerifySearchLauncherVisibleAsync(_waitController, currentTurn.Epoch, turnCt)
+                            .ConfigureAwait(false);
+                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        awaitingLauncherVerification = false;
+                        if (launcherVisible == false)
+                        {
+                            int skippedCount = parsedCommands.Count - i;
+                            anyFailed = true;
+                            batchTruncated = true;
+                            _telemetry.RecordEvent("search_launcher.focus_verification_failed", currentTurn.TurnId, new Dictionary<string, object?>
+                            {
+                                ["step"] = step + 1,
+                                ["aborted_command"] = cmd.ToolName,
+                                ["skipped_commands"] = skippedCount
+                            });
+                            var launcherErr = ToolExecutionResult.Failure(
+                                "launcher.focus_verification_failed",
+                                SessionCaptureCoordinator.SearchLauncherVerificationFailureDiagnostic);
+                            lineResults.Add(new WireLineResult(cmd.RawLine, cmd.ToolName, false, launcherErr.SummaryJson));
+                            break;
+                        }
+                    }
+                    else if (awaitingLauncherVerification &&
+                             (cmd.Action is ClickAction ||
+                              (cmd.Action is HotkeyAction otherHotkey && !SessionCaptureCoordinator.IsSearchLauncherHotkey(otherHotkey))))
+                    {
+                        awaitingLauncherVerification = false;
+                    }
+
+                    // PR #36: Guarded speculative micro-batch watchdog pre-step check for rapid unmodified `press` bursts (>= 3 steps).
+                    var preAbort = _waitController.PrepareRapidPressPreStep(
+                        rapidBurstState,
+                        cmd,
+                        parsedCommands,
+                        i,
+                        _desktop.HeldInputs);
+                    if (preAbort is not null)
+                    {
+                        int droppedCount = Math.Max(preAbort.AbortedCount, parsedCommands.Count - i);
+                        string diag = RapidPressBurstWatchdog.FormatDiagnostic(preAbort.Reason, droppedCount);
+                        anyFailed = true;
+                        batchTruncated = true;
+                        _telemetry.RecordEvent("rapid_press_burst.aborted", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["step"] = step + 1,
+                            ["reason"] = preAbort.ReasonTag,
+                            ["aborted_steps"] = droppedCount,
+                            ["executed_steps"] = preAbort.ExecutedInBurst
+                        });
+                        var abortErr = ToolExecutionResult.Failure("rapid_press_burst.aborted", diag);
+                        lineResults.Add(new WireLineResult(cmd.RawLine, cmd.ToolName, false, abortErr.SummaryJson));
+                        break;
+                    }
+
+                    double stepStartedAtSeconds = StreamThumbnailBuffer.MonotonicNowSeconds();
 
                     UpdateSnapshot(s => s with
                     {
@@ -832,7 +964,7 @@ public sealed class AgentSession : IDisposable
                         totalToolCalls++;
                         result = streamedOverlayResults.TryGetValue(cmd.LineIndex, out var preStarted)
                             ? await preStarted.ConfigureAwait(false)
-                            : await ExecuteOverlaySafeAsync(cmd, activeFrame, turnCt).ConfigureAwait(false);
+                            : await _overlayProjector.ExecuteOverlaySafeAsync(cmd, activeFrame, turnCt).ConfigureAwait(false);
                     }
                     else if (cmd.Action is ReadMemoryAction readMem)
                     {
@@ -863,40 +995,39 @@ public sealed class AgentSession : IDisposable
                             capSw.Stop();
                             totalCaptureMs += capSw.ElapsedMilliseconds;
 
-                            activeFrame = captured;
-                            Volatile.Write(ref _latestCapturedFrame, captured);
-                            RecordFullFrameDimensions(captured, ref lastFullFrameWidth, ref lastFullFrameHeight);
+                            activeFrame = _captureCoordinator.FinalizeCapturedFrame(captured);
+                            SyncTransportPictureGeometryIfNeeded(activeFrame);
                             InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                             needsPostActionSettle = false;
                             lastClickImagePoint = null;
 
                             int seq = _archive.RecordFrame(
-                                captured.Jpeg,
-                                captured.ImageWidth,
-                                captured.ImageHeight,
-                                captured.ActiveApp,
-                                captured.ActiveWindowTitle,
+                                activeFrame.Jpeg,
+                                activeFrame.ImageWidth,
+                                activeFrame.ImageHeight,
+                                activeFrame.ActiveApp,
+                                activeFrame.ActiveWindowTitle,
                                 "see_screen",
                                 see.HighDetail ? "high_detail" : string.Empty);
-                            _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "see_screen", captured.Jpeg);
+                            _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "see_screen", activeFrame.Jpeg);
 
                             explicitAttachments.Add(new FrameAttachment(
-                                captured.Jpeg,
-                                captured.ImageWidth,
-                                captured.ImageHeight,
-                                $"[Screen capture #{seq} | {captured.ActiveApp} | {SafeTitle(captured.ActiveWindowTitle)}]"));
+                                activeFrame.Jpeg,
+                                activeFrame.ImageWidth,
+                                activeFrame.ImageHeight,
+                                $"[Screen capture #{seq} | {activeFrame.ActiveApp} | {SafeTitle(activeFrame.ActiveWindowTitle)}]"));
 
                             result = ToolExecutionResult.Success(
                                 JsonSerializer.Serialize(new
                                 {
                                     ok = true,
                                     seq,
-                                    width = captured.ImageWidth,
-                                    height = captured.ImageHeight,
-                                    app = captured.ActiveApp,
-                                    window = captured.ActiveWindowTitle
+                                    width = activeFrame.ImageWidth,
+                                    height = activeFrame.ImageHeight,
+                                    app = activeFrame.ActiveApp,
+                                    window = activeFrame.ActiveWindowTitle
                                 }),
-                                explicitFrame: captured);
+                                explicitFrame: activeFrame);
                         }
                     }
                     else if (cmd.Action is ZoomAction zoom)
@@ -909,11 +1040,11 @@ public sealed class AgentSession : IDisposable
                         {
                             if (activeFrame is null)
                             {
-                                activeFrame = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
-                                RecordFullFrameDimensions(activeFrame, ref lastFullFrameWidth, ref lastFullFrameHeight);
+                                activeFrame = _captureCoordinator.FinalizeCapturedFrame(
+                                    await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false));
                             }
 
-                            if (!TryComputeZoomRoi(zoom, activeFrame, lastFullFrameWidth, lastFullFrameHeight, out PixelRect roi))
+                            if (!TryComputeZoomRoi(zoom, activeFrame, _captureCoordinator.LastFullFrameWidth, _captureCoordinator.LastFullFrameHeight, out PixelRect roi))
                             {
                                 result = ToolExecutionResult.Failure("zoom.invalid_roi", "Zoom region is empty or outside the full frame.");
                             }
@@ -925,27 +1056,26 @@ public sealed class AgentSession : IDisposable
                                 capSw.Stop();
                                 totalCaptureMs += capSw.ElapsedMilliseconds;
 
-                                activeFrame = zoomed;
-                                Volatile.Write(ref _latestCapturedFrame, zoomed);
+                                activeFrame = _captureCoordinator.FinalizeCapturedFrame(zoomed);
                                 InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                                 needsPostActionSettle = false;
                                 lastClickImagePoint = null;
 
                                 int seq = _archive.RecordFrame(
-                                    zoomed.Jpeg,
-                                    zoomed.ImageWidth,
-                                    zoomed.ImageHeight,
-                                    zoomed.ActiveApp,
-                                    zoomed.ActiveWindowTitle,
+                                    activeFrame.Jpeg,
+                                    activeFrame.ImageWidth,
+                                    activeFrame.ImageHeight,
+                                    activeFrame.ActiveApp,
+                                    activeFrame.ActiveWindowTitle,
                                     "zoom",
                                     $"{roi.Left},{roi.Top},{roi.Width}x{roi.Height}");
-                                _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "zoom", zoomed.Jpeg);
+                                _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "zoom", activeFrame.Jpeg);
 
                                 explicitAttachments.Add(new FrameAttachment(
-                                    zoomed.Jpeg,
-                                    zoomed.ImageWidth,
-                                    zoomed.ImageHeight,
-                                    $"[Zoom #{seq} roi=({roi.Left},{roi.Top},{roi.Width}x{roi.Height}) on {zoomed.EffectiveFullWidth}x{zoomed.EffectiveFullHeight}]"));
+                                    activeFrame.Jpeg,
+                                    activeFrame.ImageWidth,
+                                    activeFrame.ImageHeight,
+                                    $"[Zoom #{seq} roi=({roi.Left},{roi.Top},{roi.Width}x{roi.Height}) on {activeFrame.EffectiveFullWidth}x{activeFrame.EffectiveFullHeight}]"));
 
                                 result = ToolExecutionResult.Success(
                                     JsonSerializer.Serialize(new
@@ -953,10 +1083,10 @@ public sealed class AgentSession : IDisposable
                                         ok = true,
                                         seq,
                                         roi = new { left = roi.Left, top = roi.Top, width = roi.Width, height = roi.Height },
-                                        width = zoomed.ImageWidth,
-                                        height = zoomed.ImageHeight
+                                        width = activeFrame.ImageWidth,
+                                        height = activeFrame.ImageHeight
                                     }),
-                                    explicitFrame: zoomed);
+                                    explicitFrame: activeFrame);
                             }
                         }
                     }
@@ -977,29 +1107,28 @@ public sealed class AgentSession : IDisposable
                             waitSw.Stop();
                             totalCaptureMs += waitSw.ElapsedMilliseconds;
 
-                            activeFrame = settledFrame;
-                            Volatile.Write(ref _latestCapturedFrame, settledFrame);
-                            RecordFullFrameDimensions(settledFrame, ref lastFullFrameWidth, ref lastFullFrameHeight);
+                            activeFrame = _captureCoordinator.FinalizeCapturedFrame(settledFrame);
+                            SyncTransportPictureGeometryIfNeeded(activeFrame);
                             if (changed)
                                 InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
 
                             needsPostActionSettle = false;
 
                             int seq = _archive.RecordFrame(
-                                settledFrame.Jpeg,
-                                settledFrame.ImageWidth,
-                                settledFrame.ImageHeight,
-                                settledFrame.ActiveApp,
-                                settledFrame.ActiveWindowTitle,
+                                activeFrame.Jpeg,
+                                activeFrame.ImageWidth,
+                                activeFrame.ImageHeight,
+                                activeFrame.ActiveApp,
+                                activeFrame.ActiveWindowTitle,
                                 "wait",
                                 changed ? "changed" : "unchanged");
-                            _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "wait", settledFrame.Jpeg);
+                            _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "wait", activeFrame.Jpeg);
 
                             explicitAttachments.Add(new FrameAttachment(
-                                settledFrame.Jpeg,
-                                settledFrame.ImageWidth,
-                                settledFrame.ImageHeight,
-                                BuildFrameCaption(settledFrame, seq, changed, settled, clickPoint: null)));
+                                activeFrame.Jpeg,
+                                activeFrame.ImageWidth,
+                                activeFrame.ImageHeight,
+                                BuildFrameCaption(activeFrame, seq, changed, settled, clickPoint: null)));
 
                             result = ToolExecutionResult.Success(
                                 JsonSerializer.Serialize(new
@@ -1010,7 +1139,7 @@ public sealed class AgentSession : IDisposable
                                     settled
                                 }),
                                 visualChange: changed,
-                                explicitFrame: settledFrame);
+                                explicitFrame: activeFrame);
                         }
                         else
                         {
@@ -1091,25 +1220,74 @@ public sealed class AgentSession : IDisposable
                                 string.Equals(clickAct.Button, "left", StringComparison.OrdinalIgnoreCase) &&
                                 anchoredImagePoint is { } clickAnchorImg)
                             {
-                                try
-                                {
-                                    _overlay.TryDismissDesktopInkTextAt(clickAnchorImg.X, clickAnchorImg.Y, activeFrame);
-                                }
-                                catch { }
+                                _overlayProjector.TryDismissDesktopInkTextAtSafe(clickAnchorImg.X, clickAnchorImg.Y, activeFrame);
                             }
 
-                            result = await _desktop.ExecuteDesktopActionAsync(
-                                cmd,
-                                frameForAction,
-                                anchoredPixel,
-                                anchoredImagePoint,
-                                turnCt).ConfigureAwait(false);
+                            // PR #32 Issue #29: track executed external OS actions & immediately invalidate prewarmed frames.
+                            bool isExternalOsAction = SessionCaptureCoordinator.IsExternalOsAction(cmd.Action);
+                            int? recordedExternalIdx = null;
+                            if (isExternalOsAction)
+                            {
+                                lock (_externalActionGate)
+                                {
+                                    _activeTurnExecutedExternalAction = true;
+                                    _activeTurnExternalActionDescriptions.Add(
+                                        SessionCaptureCoordinator.FormatCompactExternalActionDescription(cmd.Action));
+                                    recordedExternalIdx = _activeTurnExternalActionDescriptions.Count - 1;
+                                }
+                                _captureCoordinator.RecordExternalOsActionExecuted();
+                            }
+
+                            try
+                            {
+                                result = await _desktop.ExecuteDesktopActionAsync(
+                                    cmd,
+                                    frameForAction,
+                                    anchoredPixel,
+                                    anchoredImagePoint,
+                                    turnCt).ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                if (recordedExternalIdx is { } failedIdx)
+                                {
+                                    lock (_externalActionGate)
+                                    {
+                                        if (failedIdx < _activeTurnExternalActionDescriptions.Count)
+                                            _activeTurnExternalActionDescriptions.RemoveAt(failedIdx);
+                                        if (_activeTurnExternalActionDescriptions.Count == 0)
+                                            _activeTurnExecutedExternalAction = false;
+                                    }
+                                }
+                                throw;
+                            }
+
+                            if (isExternalOsAction)
+                            {
+                                if (result.Ok)
+                                {
+                                    _captureCoordinator.RecordExternalOsActionExecuted();
+                                }
+                                else if (recordedExternalIdx is { } errIdx)
+                                {
+                                    lock (_externalActionGate)
+                                    {
+                                        if (errIdx < _activeTurnExternalActionDescriptions.Count)
+                                            _activeTurnExternalActionDescriptions.RemoveAt(errIdx);
+                                        if (_activeTurnExternalActionDescriptions.Count == 0)
+                                            _activeTurnExecutedExternalAction = false;
+                                    }
+                                }
+                            }
 
                             // Record tick immediately after our own action so injected input is not treated as user takeover.
                             lastKnownInputTick = _desktop.GetLastInputTick();
 
                             if (result.Ok)
                             {
+                                if (cmd.Action is HotkeyAction executedHotkey && SessionCaptureCoordinator.IsSearchLauncherHotkey(executedHotkey))
+                                    awaitingLauncherVerification = true;
+
                                 if (cmd.Action is MoveAction)
                                 {
                                     if (result.LandedPixel is { } movedPx)
@@ -1160,13 +1338,14 @@ public sealed class AgentSession : IDisposable
 
                                 if (result.ExplicitFrame is { } returnedFrame)
                                 {
-                                    activeFrame = returnedFrame;
+                                    activeFrame = _captureCoordinator.FinalizeCapturedFrame(returnedFrame);
+                                    SyncTransportPictureGeometryIfNeeded(activeFrame);
                                     InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                                     explicitAttachments.Add(new FrameAttachment(
-                                        returnedFrame.Jpeg,
-                                        returnedFrame.ImageWidth,
-                                        returnedFrame.ImageHeight,
-                                        $"[Frame | {returnedFrame.ActiveApp} | {SafeTitle(returnedFrame.ActiveWindowTitle)}]"));
+                                        activeFrame.Jpeg,
+                                        activeFrame.ImageWidth,
+                                        activeFrame.ImageHeight,
+                                        $"[Frame | {activeFrame.ActiveApp} | {SafeTitle(activeFrame.ActiveWindowTitle)}]"));
                                 }
 
                                 if (result.RecalledFrames is { Count: > 0 } extraRecalled)
@@ -1206,8 +1385,36 @@ public sealed class AgentSession : IDisposable
                         break;
                     }
 
-                    // Inter-command transition pacing (aligned with macOS 9d392ed & 00e911e):
-                    // 80ms after click/hotkey, 30ms between consecutive press/text, 0ms for pointer chaining and waits.
+                    // PR #36: Post-step rapid-press micro-batch watchdog (Tier 1 PID change + Tier 2 2-consecutive-no-ops).
+                    var postAbort = _waitController.RecordRapidPressPostStep(
+                        rapidBurstState,
+                        cmd,
+                        parsedCommands,
+                        i,
+                        _desktop.HeldInputs,
+                        stepStartedAtSeconds);
+                    if (postAbort is not null)
+                    {
+                        int droppedCount = Math.Max(postAbort.AbortedCount, parsedCommands.Count - (i + 1));
+                        string diag = RapidPressBurstWatchdog.FormatDiagnostic(postAbort.Reason, droppedCount);
+                        anyFailed = true;
+                        batchTruncated = true;
+                        _telemetry.RecordEvent("rapid_press_burst.aborted", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["step"] = step + 1,
+                            ["reason"] = postAbort.ReasonTag,
+                            ["aborted_steps"] = droppedCount,
+                            ["executed_steps"] = postAbort.ExecutedInBurst
+                        });
+                        var abortErr = ToolExecutionResult.Failure("rapid_press_burst.aborted", diag);
+                        string nextRaw = i + 1 < parsedCommands.Count ? parsedCommands[i + 1].RawLine : cmd.RawLine;
+                        string nextTool = i + 1 < parsedCommands.Count ? parsedCommands[i + 1].ToolName : cmd.ToolName;
+                        lineResults.Add(new WireLineResult(nextRaw, nextTool, false, abortErr.SummaryJson));
+                        break;
+                    }
+
+                    // Inter-command transition pacing (aligned with macOS PR #36 & #41):
+                    // 80ms after click/hotkey, 0ms between consecutive rapid unmodified press, 30ms other press/text, 0ms pointer/wait.
                     if (_options.EnableInterCommandPacing && i + 1 < parsedCommands.Count)
                     {
                         int settleMs = ComputeInterCommandPacingMs(cmd.Action, parsedCommands[i + 1].Action);
@@ -1270,12 +1477,13 @@ public sealed class AgentSession : IDisposable
 
                     if (latestStepProse is not null && string.IsNullOrEmpty(finalSay))
                     {
-                        EmitNarration(new ProseNarrationEvent(
-                            Text: latestStepProse,
-                            IsStreaming: false,
-                            HasFormalVisualAnswer: turnHasFormalVisualAnswer,
-                            IsTurnContinuing: false,
-                            BackdropFrame: activeFrame));
+                        EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
+                            text: latestStepProse,
+                            isStreaming: false,
+                            hasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                            isTurnContinuing: false,
+                            activeFrame: activeFrame,
+                            uncomposedBackdropJpeg: _captureCoordinator.LatestBackdropJpeg));
                     }
 
                     if (finalSay != lastEmittedSay)
@@ -1299,12 +1507,13 @@ public sealed class AgentSession : IDisposable
 
                 if (latestStepProse is not null)
                 {
-                    EmitNarration(new ProseNarrationEvent(
-                        Text: latestStepProse,
-                        IsStreaming: false,
-                        HasFormalVisualAnswer: turnHasFormalVisualAnswer,
-                        IsTurnContinuing: true,
-                        BackdropFrame: activeFrame));
+                    EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
+                        text: latestStepProse,
+                        isStreaming: false,
+                        hasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                        isTurnContinuing: true,
+                        activeFrame: activeFrame,
+                        uncomposedBackdropJpeg: _captureCoordinator.LatestBackdropJpeg));
                 }
 
                 // Continuation required: suppress / clear any premature live say from this batch.
@@ -1321,7 +1530,8 @@ public sealed class AgentSession : IDisposable
                 }
 
                 // Wait for screen settle after desktop mutations and build continuation screenshots
-                // (skipped when aborted on batch cap for fast continuation recovery, per macOS 00e911e).
+                // (skipped when aborted on batch cap for fast continuation recovery, per macOS 00e911e;
+                // uses sequence-aware 32x20 motion stabilization for rapid unmodified keyboard bursts, per PR #36).
                 FrameAttachment? settledAttachment = null;
                 if (needsPostActionSettle && !abortedOnBatchCap && ScreenAccessEnabled)
                 {
@@ -1337,7 +1547,27 @@ public sealed class AgentSession : IDisposable
                     bool changed;
                     bool settled;
 
-                    if (activeFrame is not null)
+                    bool isRapidKeyboardBatch = AdaptiveWaitController.IsRapidKeyboardContinuation(
+                        executedCommands, _wire, _desktop.HeldInputs);
+                    bool usedMotionStabilization = false;
+                    if (isRapidKeyboardBatch)
+                    {
+                        usedMotionStabilization = await _waitController.TryMotionStabilizedSettleAsync(
+                            rapidBurstState.BatchBaselineThumb,
+                            currentTurn.Epoch,
+                            currentTurn.TurnId,
+                            turnCt).ConfigureAwait(false);
+                    }
+
+                    if (usedMotionStabilization)
+                    {
+                        settledFrame = await _desktop
+                            .CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt)
+                            .ConfigureAwait(false);
+                        changed = true;
+                        settled = true;
+                    }
+                    else if (activeFrame is not null)
                     {
                         (settledFrame, changed, settled) = await _desktop
                             .WaitForSettleAsync(activeFrame, _options.SettleMaxWaitMs, turnCt)
@@ -1358,24 +1588,24 @@ public sealed class AgentSession : IDisposable
                     if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                    activeFrame = settledFrame;
-                    Volatile.Write(ref _latestCapturedFrame, settledFrame);
-                    RecordFullFrameDimensions(settledFrame, ref lastFullFrameWidth, ref lastFullFrameHeight);
+                    // Atomic Issue #35 frame finalization + uncomposed backdrop preservation (#27).
+                    activeFrame = _captureCoordinator.FinalizeCapturedFrame(settledFrame);
+                    SyncTransportPictureGeometryIfNeeded(activeFrame);
                     InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
 
                     // Archive the clean (unannotated) frame.
                     int seq = _archive.RecordFrame(
-                        settledFrame.Jpeg,
-                        settledFrame.ImageWidth,
-                        settledFrame.ImageHeight,
-                        settledFrame.ActiveApp,
-                        settledFrame.ActiveWindowTitle,
+                        activeFrame.Jpeg,
+                        activeFrame.ImageWidth,
+                        activeFrame.ImageHeight,
+                        activeFrame.ActiveApp,
+                        activeFrame.ActiveWindowTitle,
                         "post_action",
                         changed ? "changed" : "settled");
 
-                    // Export continuation JPEG with optional red crosshair without mutating settledFrame.Jpeg.
-                    byte[] continuationJpeg = AnnotateCrosshairIfNeeded(settledFrame, lastClickImagePoint);
-                    bool hasCrosshair = lastClickImagePoint is not null && _crosshairAnnotator is not null;
+                    // Export continuation JPEG with optional red crosshair without mutating activeFrame.Jpeg or BackdropJpeg.
+                    var (continuationJpeg, hasCrosshair) = _captureCoordinator.AnnotateCrosshairIfNeeded(
+                        activeFrame, lastClickImagePoint, _options.PointerMarkerEnabled);
 
                     _telemetry.SaveFrame(
                         currentTurn.TurnId,
@@ -1390,28 +1620,31 @@ public sealed class AgentSession : IDisposable
                         ["changed"] = changed,
                         ["settled"] = settled,
                         ["frame_seq"] = seq,
-                        ["has_crosshair"] = hasCrosshair
+                        ["has_crosshair"] = hasCrosshair,
+                        ["motion_stabilized"] = usedMotionStabilization
                     });
 
                     settledAttachment = new FrameAttachment(
                         continuationJpeg,
-                        settledFrame.ImageWidth,
-                        settledFrame.ImageHeight,
-                        BuildFrameCaption(settledFrame, seq, changed, settled, lastClickImagePoint));
+                        activeFrame.ImageWidth,
+                        activeFrame.ImageHeight,
+                        BuildFrameCaption(activeFrame, seq, changed, settled, lastClickImagePoint));
                     lastClickImagePoint = null;
                 }
                 else if (lastClickImagePoint is { } pendingClick &&
                          explicitAttachments.Count > 0 &&
-                         _crosshairAnnotator is not null)
+                         _options.PointerMarkerEnabled &&
+                         activeFrame is not null)
                 {
                     FrameAttachment last = explicitAttachments[^1];
-                    byte[] annotated = _crosshairAnnotator(last.Jpeg, last.Width, last.Height, pendingClick.X, pendingClick.Y);
-                    if (annotated is { Length: > 0 })
+                    var synthetic = activeFrame with { Jpeg = last.Jpeg, ImageWidth = last.Width, ImageHeight = last.Height };
+                    var (annotated, hasCrosshair) = _captureCoordinator.AnnotateCrosshairIfNeeded(synthetic, pendingClick, _options.PointerMarkerEnabled);
+                    if (hasCrosshair)
                         explicitAttachments[^1] = last with { Jpeg = annotated };
                     lastClickImagePoint = null;
                 }
 
-                List<FrameAttachment> continuationImages = SelectContinuationScreenshots(
+                List<FrameAttachment> continuationImages = SessionCaptureCoordinator.SelectContinuationScreenshots(
                     recalledAttachments,
                     explicitAttachments,
                     settledAttachment,
@@ -1463,7 +1696,7 @@ public sealed class AgentSession : IDisposable
                 BuildEnabledTools(summaryOnly: true),
                 activeFrame?.ImageWidth ?? 0,
                 activeFrame?.ImageHeight ?? 0,
-                _overlay.DescribeVisibleOverlays());
+                _overlayProjector.DescribeVisibleOverlays());
 
             string summaryUserPrompt =
                 $"{nextUserText}\n\n[BUDGET_EXHAUSTED] Maximum step budget ({maxSteps}) reached. Do NOT emit any desktop, screen, overlay, memory, or recall tools. Summarize what was done and what remains using only `say` and `done`.";
@@ -1532,6 +1765,7 @@ public sealed class AgentSession : IDisposable
         }
         catch (Exception ex)
         {
+            ClearActiveTurnExternalActionState();
             _telemetry.RecordEvent("turn.error", currentTurn.TurnId, new Dictionary<string, object?>
             {
                 ["error"] = ex.Message,
@@ -1587,7 +1821,8 @@ public sealed class AgentSession : IDisposable
         TurnRunState? active;
         lock (_turnControlGate)
         {
-            Interlocked.Increment(ref _turnEpoch);
+            _ = HandleInterruptedExternalActionsIfNeeded();
+            _epochCoordinator.Advance();
             active = _activeTurn;
             if (active is not null)
             {
@@ -1598,6 +1833,7 @@ public sealed class AgentSession : IDisposable
 
         if (active is not null)
             TryCancel(active.Cts);
+        _model.CancelInFlightTurn();
 
         if (_desktop.HeldInputs.Count > 0)
             await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
@@ -1617,12 +1853,12 @@ public sealed class AgentSession : IDisposable
         });
     }
 
-    public void ResetSession()
+    public void ResetSession(bool rotateCacheKey = false)
     {
         TurnRunState? active;
         lock (_turnControlGate)
         {
-            Interlocked.Increment(ref _turnEpoch);
+            _epochCoordinator.Advance();
             active = _activeTurn;
             if (active is not null)
             {
@@ -1634,16 +1870,25 @@ public sealed class AgentSession : IDisposable
         if (active is not null)
             TryCancel(active.Cts);
 
-        ClearPrefetchedFrame();
-        Volatile.Write(ref _latestCapturedFrame, null);
+        lock (_externalActionGate)
+        {
+            _activeTurnExecutedExternalAction = false;
+            _activeTurnExternalActionDescriptions.Clear();
+            _lastInterruptedActionSummary = null;
+        }
+        _lastSyncedPictureWidth = 0;
+        _lastSyncedPictureHeight = 0;
+        _lastSyncedPointsPerPixel = null;
+
+        _captureCoordinator.Reset();
 
         if (_desktop.HeldInputs.Count > 0)
             _ = SafeReleaseAllHeldInputsAsync();
 
         _ = SafeHideAgentCursorAsync();
-        _overlay.ResetInkBackground();
+        _overlayProjector.ResetInkBackground();
         _tasks.Clear();
-        _model.ResetConversation();
+        _model.ResetConversation(rotateCacheKey);
 
         _telemetry.RecordEvent("session.reset", Snapshot.TurnId);
 
@@ -1668,7 +1913,7 @@ public sealed class AgentSession : IDisposable
         TurnRunState? active;
         lock (_turnControlGate)
         {
-            Interlocked.Increment(ref _turnEpoch);
+            _epochCoordinator.Advance();
             active = _activeTurn;
             if (active is not null)
             {
@@ -1679,6 +1924,7 @@ public sealed class AgentSession : IDisposable
 
         if (active is not null)
             TryCancel(active.Cts);
+        _model.CancelInFlightTurn();
 
         ClearPrefetchedFrame();
     }
@@ -1715,6 +1961,7 @@ public sealed class AgentSession : IDisposable
         long totalToolExecMs,
         long turnDoneMs)
     {
+        ClearActiveTurnExternalActionState();
         _telemetry.RecordEvent("turn.done", turn.TurnId, new Dictionary<string, object?>
         {
             ["completed"] = completed,
@@ -1830,25 +2077,6 @@ public sealed class AgentSession : IDisposable
         return list;
     }
 
-    private async Task<ToolExecutionResult> ExecuteOverlaySafeAsync(
-        WireCommand cmd,
-        CapturedFrame? activeFrame,
-        CancellationToken ct)
-    {
-        try
-        {
-            return await _overlay.ApplyOverlayAsync(cmd, activeFrame, ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            return ToolExecutionResult.Failure("overlay.error", ex.Message);
-        }
-    }
-
     private ToolExecutionResult ExecuteReadMemory(ReadMemoryAction action)
     {
         try
@@ -1926,106 +2154,16 @@ public sealed class AgentSession : IDisposable
         }
     }
 
-    private byte[] AnnotateCrosshairIfNeeded(CapturedFrame frame, (double X, double Y)? clickPoint)
-    {
-        if (clickPoint is not { } pt || _crosshairAnnotator is null)
-            return frame.Jpeg;
+    public void ClearPrefetchedFrame() => _captureCoordinator.InvalidatePrewarmedFrames();
 
-        byte[] annotated = _crosshairAnnotator(frame.Jpeg, frame.ImageWidth, frame.ImageHeight, pt.X, pt.Y);
-        return annotated is { Length: > 0 } ? annotated : frame.Jpeg;
-    }
-
-    private static List<FrameAttachment> SelectContinuationScreenshots(
-        List<FrameAttachment> recalled,
-        List<FrameAttachment> explicitFrames,
-        FrameAttachment? settledFrame,
-        int maxCount)
-    {
-        var combined = new List<FrameAttachment>(recalled.Count + explicitFrames.Count + (settledFrame is null ? 0 : 1));
-        combined.AddRange(recalled);
-        combined.AddRange(explicitFrames);
-
-        if (settledFrame is null)
-        {
-            if (combined.Count <= maxCount)
-                return combined;
-            return combined.Skip(combined.Count - maxCount).ToList();
-        }
-
-        if (combined.Count + 1 <= maxCount)
-        {
-            combined.Add(settledFrame);
-            return combined;
-        }
-
-        int otherSlots = Math.Max(0, maxCount - 1);
-        var selected = otherSlots == 0
-            ? new List<FrameAttachment>(1)
-            : combined.Skip(combined.Count - otherSlots).ToList();
-        selected.Add(settledFrame);
-        return selected;
-    }
-
-    private bool TryConsumeFreshPrefetchedFrame(out CapturedFrame? frame, out double ageMs)
-    {
-        frame = null;
-        ageMs = double.PositiveInfinity;
-
-        PrefetchedFrame? candidate;
-        lock (_prefetchGate)
-        {
-            candidate = _prefetchedFrame;
-            _prefetchedFrame = null;
-        }
-
-        if (candidate is null)
-            return false;
-
-        ageMs = (_clock() - candidate.CapturedAtUtc).TotalMilliseconds;
-        if (ageMs < 0 || ageMs >= _options.PrefetchedFrameMaxAgeMs)
-            return false;
-
-        frame = candidate.Frame;
-        return true;
-    }
-
-    public void ClearPrefetchedFrame()
-    {
-        lock (_prefetchGate)
-            _prefetchedFrame = null;
-    }
-
-    internal int ComputeInterCommandPacingMs(WireAction current, WireAction next)
-    {
-        if (next is WaitAction or SayAction or DoneAction or TaskActivateAction or TaskDismissAction or TaskFinishAction)
-            return 0;
-
-        if (current is ClickAction or HotkeyAction)
-            return Math.Max(0, _options.ClickOrHotkeySettleMs);
-
-        if (current is PressKeysAction or TextAction && next is PressKeysAction or TextAction)
-            return Math.Max(0, _options.KeystrokeSettleMs);
-
-        return 0;
-    }
+    internal int ComputeInterCommandPacingMs(WireAction current, WireAction next, IReadOnlyCollection<string>? heldInputs = null) =>
+        _waitController.ComputeInterCommandPacingMs(current, next, heldInputs ?? _desktop.HeldInputs);
 
     internal async Task SleepCheckingEpochAsync(int delayMs, long epoch, CancellationToken ct)
     {
-        if (delayMs <= 0)
-            return;
-
-        const int sliceMs = 50;
-        int remaining = delayMs;
-        while (remaining > 0)
-        {
-            if (!IsCurrentTurn(epoch, ct))
-                throw new OperationCanceledException(ct);
-            int chunk = Math.Min(sliceMs, remaining);
-            await Task.Delay(chunk, ct).ConfigureAwait(false);
-            remaining -= chunk;
-            if (!IsCurrentTurn(epoch, ct))
-                throw new OperationCanceledException(ct);
-        }
+        bool completed = await _waitController.SleepCheckingEpochAsync(delayMs, epoch, ct).ConfigureAwait(false);
+        if (!completed)
+            throw new OperationCanceledException(ct);
     }
 
     internal static PixelRect? ComputeComposerPictureRect(PixelRect? composerDesktopRect, CapturedFrame? activeFrame)
@@ -2114,20 +2252,6 @@ public sealed class AgentSession : IDisposable
         catch
         {
             // Best-effort visual cursor hide.
-        }
-    }
-
-    private static void RecordFullFrameDimensions(CapturedFrame frame, ref int fullWidth, ref int fullHeight)
-    {
-        if (frame.FullImageWidth > 0 && frame.FullImageHeight > 0)
-        {
-            fullWidth = frame.FullImageWidth;
-            fullHeight = frame.FullImageHeight;
-        }
-        else if (!frame.IsZoomed && frame.ImageWidth > 0 && frame.ImageHeight > 0)
-        {
-            fullWidth = frame.ImageWidth;
-            fullHeight = frame.ImageHeight;
         }
     }
 

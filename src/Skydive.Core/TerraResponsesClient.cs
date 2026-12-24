@@ -17,14 +17,16 @@ public sealed record TerraClientOptions(
     string? DefaultReasoningEffort = null,
     int ItemHighWatermark = 160,
     int ItemTargetAfterPrune = 80,
-    int? MaxRetainedScreenshots = null)
+    int? MaxRetainedScreenshots = null,
+    TerraImageDetail ImageDetail = TerraImageDetail.Auto)
 {
     public const string ImageWatermarkThresholdEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD";
     public const string ImageWatermarkRetainEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN";
 
     /// <summary>
-    /// Resolves <see cref="TerraClientOptions"/> applying `SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD` (default 24)
-    /// and `SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN` (default 8, clamped strictly below threshold) per macOS PR #24.
+    /// Resolves <see cref="TerraClientOptions"/> applying `SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD` (default 24),
+    /// `SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN` (default 8, clamped strictly below threshold, PR #24), and
+    /// `SKYDIVE_IMAGE_DETAIL` (`auto`|`low`|`high`, default `auto`, PR #33).
     /// </summary>
     public static TerraClientOptions FromEnvironment(
         Func<string, string?>? envReader = null,
@@ -38,6 +40,7 @@ public sealed record TerraClientOptions(
         envReader ??= Environment.GetEnvironmentVariable;
         int threshold = ResolveWatermarkThreshold(envReader(ImageWatermarkThresholdEnvVar));
         int retain = ResolveWatermarkRetainCount(envReader(ImageWatermarkRetainEnvVar), threshold);
+        TerraImageDetail imageDetail = SkydiveEnvConfig.ResolveImageDetail(envReader);
         return new TerraClientOptions(
             EnableChaining: enableChaining,
             Model: model,
@@ -47,7 +50,8 @@ public sealed record TerraClientOptions(
             ImageEmergencyTarget: TerraConversationWindow.ImageLimitRecoveryRetainCount,
             RequestTimeout: requestTimeout,
             DefaultReasoningEffort: defaultReasoningEffort,
-            MaxRetainedScreenshots: maxRetainedScreenshots);
+            MaxRetainedScreenshots: maxRetainedScreenshots,
+            ImageDetail: imageDetail);
     }
 
     public static int ResolveWatermarkThreshold(string? raw)
@@ -107,7 +111,14 @@ public sealed class TerraConversationWindow
 
     private abstract record ContentPart;
     private sealed record TextPart(string Text) : ContentPart;
-    private sealed record ImagePart(byte[] Jpeg, int Width, int Height) : ContentPart;
+    private sealed record ImagePart(byte[] Jpeg, int Width, int Height, TerraImageDetail Detail = TerraImageDetail.Auto) : ContentPart;
+
+    public readonly record struct TurnRollbackStats(
+        bool RolledBack,
+        int RemovedItems,
+        int RemovedImages,
+        int RetainedItems,
+        bool PreservedChain);
 
     private sealed class MessageItem(string role, List<ContentPart> parts, bool isContinuation)
     {
@@ -179,7 +190,11 @@ public sealed class TerraConversationWindow
     public bool ChainInvalidated { get; private set; }
     public bool HasPendingTurn => _pendingTurn is not null;
 
-    public bool AppendUserTurn(string userText, IReadOnlyList<FrameAttachment>? images = null, bool isContinuation = false)
+    public bool AppendUserTurn(
+        string userText,
+        IReadOnlyList<FrameAttachment>? images = null,
+        bool isContinuation = false,
+        TerraImageDetail imageDetail = TerraImageDetail.Auto)
     {
         var checkpoint = new PendingTurnCheckpoint(_items.Count, PreviousResponseId, ChainInvalidated, PrunedItemCount, PrunedScreenshotCount);
         LastPrunedScreenshotCount = 0;
@@ -194,7 +209,7 @@ public sealed class TerraConversationWindow
             {
                 if (!string.IsNullOrWhiteSpace(img.Caption))
                     parts.Add(new TextPart(img.Caption));
-                parts.Add(new ImagePart(img.Jpeg, img.Width, img.Height));
+                parts.Add(new ImagePart(img.Jpeg, img.Width, img.Height, imageDetail));
             }
         }
 
@@ -217,19 +232,45 @@ public sealed class TerraConversationWindow
         ChainInvalidated = false;
     }
 
-    public bool RollbackIncompleteTurn()
+    public bool RollbackIncompleteTurn() => RollbackIncompleteTurnWithStats().RolledBack;
+
+    /// <summary>
+    /// Rolls back unsynced pending user+image items (and restores any items/images pruned during the aborted turn)
+    /// while preserving <see cref="PreviousResponseId"/> so Azure Prompt Cache never busts and replacement turns
+    /// prefill 1 image instead of 2 (aligned with macOS PR #33 Issue #28/#31).
+    /// </summary>
+    public TurnRollbackStats RollbackIncompleteTurnWithStats()
     {
         if (_pendingTurn is not { } checkpoint)
-            return false;
+            return new TurnRollbackStats(false, 0, 0, _items.Count, !string.IsNullOrEmpty(PreviousResponseId));
+
+        int removedItems;
+        int removedImages = 0;
 
         if (checkpoint.ItemsSnapshotBeforeItemPrune is { } snapshot)
         {
+            int pendingStart = Math.Min(checkpoint.StartIndex, _items.Count);
+            removedItems = Math.Max(1, _items.Count - snapshot.Count);
+            for (int i = Math.Max(0, _items.Count - 1); i >= 0; i--)
+            {
+                if (i >= _items.Count - 1)
+                {
+                    foreach (var p in _items[i].Parts)
+                        if (p is ImagePart) removedImages++;
+                }
+            }
             _items.Clear();
             _items.AddRange(snapshot);
             PrunedItemCount = checkpoint.PrunedItemCountBefore;
         }
         else
         {
+            removedItems = checkpoint.StartIndex < _items.Count ? _items.Count - checkpoint.StartIndex : 0;
+            for (int i = checkpoint.StartIndex; i < _items.Count; i++)
+            {
+                foreach (var p in _items[i].Parts)
+                    if (p is ImagePart) removedImages++;
+            }
             if (checkpoint.StartIndex < _items.Count)
                 _items.RemoveRange(checkpoint.StartIndex, _items.Count - checkpoint.StartIndex);
 
@@ -246,7 +287,12 @@ public sealed class TerraConversationWindow
         PreviousResponseId = checkpoint.PreviousResponseId;
         ChainInvalidated = checkpoint.ChainInvalidated;
         _pendingTurn = null;
-        return true;
+        return new TurnRollbackStats(
+            RolledBack: true,
+            RemovedItems: removedItems,
+            RemovedImages: removedImages,
+            RetainedItems: _items.Count,
+            PreservedChain: !string.IsNullOrEmpty(PreviousResponseId) && !ChainInvalidated);
     }
 
     public int PruneExcessItemsInPlace(int? threshold = null, int? retainTailCount = null) =>
@@ -332,7 +378,12 @@ public sealed class TerraConversationWindow
                 content[p] = item.Parts[p] switch
                 {
                     TextPart tp => (object)new { type = "input_text", text = tp.Text },
-                    ImagePart ip => new { type = "input_image", image_url = "data:image/jpeg;base64," + Convert.ToBase64String(ip.Jpeg) },
+                    ImagePart ip => new
+                    {
+                        type = "input_image",
+                        image_url = "data:image/jpeg;base64," + Convert.ToBase64String(ip.Jpeg),
+                        detail = ip.Detail.ToWireValue()
+                    },
                     _ => throw new InvalidOperationException("Unsupported conversation content part.")
                 };
             }
@@ -465,6 +516,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     private readonly ITelemetrySink _telemetry;
     private readonly HttpClient _client;
     private readonly TerraConversationWindow _window;
+    private readonly object _turnGate = new();
+    private CancellationTokenSource? _activeTurnCts;
+    private int _syncedPictureWidth;
+    private int _syncedPictureHeight;
+    private double _syncedPointsPerPixel;
     private long _lastPreWarmUtcTicks;
     private int _preWarmInFlight;
 
@@ -490,10 +546,73 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
     public TerraClientOptions Options => _options;
     public TerraConversationWindow Window => _window;
+    public int SyncedPictureWidth => _syncedPictureWidth;
+    public int SyncedPictureHeight => _syncedPictureHeight;
+    public double SyncedPointsPerPixel => _syncedPointsPerPixel;
 
-    public void Dispose() => _client.Dispose();
+    public void Dispose()
+    {
+        CancelInFlightTurn();
+        _client.Dispose();
+    }
 
-    public void ResetConversation() => _window.Clear();
+    public void ResetConversation() => ResetConversation(rotateCacheKey: false);
+
+    public void ResetConversation(bool rotateCacheKey)
+    {
+        _ = rotateCacheKey;
+        CancelInFlightTurn();
+        lock (_turnGate)
+            _window.Clear();
+    }
+
+    public int? SyncPictureGeometry(
+        int pictureWidth,
+        int pictureHeight,
+        double displayPointsPerPixel,
+        CursorSpeedPreset cursorSpeedPreset)
+    {
+        _ = cursorSpeedPreset;
+        _syncedPictureWidth = Math.Max(1, pictureWidth);
+        _syncedPictureHeight = Math.Max(1, pictureHeight);
+        _syncedPointsPerPixel = displayPointsPerPixel;
+        return SkydiveWireProtocol.Default.BuildSystemPrompt(
+            SkydiveWireProtocol.Default.SupportedToolNames,
+            _syncedPictureWidth,
+            _syncedPictureHeight).Length;
+    }
+
+    public void CancelInFlightTurn()
+    {
+        CancellationTokenSource? toCancel;
+        lock (_turnGate)
+        {
+            toCancel = _activeTurnCts;
+            _activeTurnCts = null;
+        }
+        if (toCancel is not null)
+        {
+            try { toCancel.Cancel(); } catch { }
+        }
+    }
+
+    private void RollbackPendingTurnWithTelemetry()
+    {
+        TerraConversationWindow.TurnRollbackStats stats;
+        lock (_turnGate)
+            stats = _window.RollbackIncompleteTurnWithStats();
+
+        if (stats.RolledBack)
+        {
+            _telemetry.RecordEvent("terra.aborted_turn_rollback", 0, new Dictionary<string, object?>
+            {
+                ["rolled_back_items"] = stats.RemovedItems,
+                ["rolled_back_images"] = stats.RemovedImages,
+                ["retained_items"] = stats.RetainedItems,
+                ["preserved_chain"] = stats.PreservedChain
+            });
+        }
+    }
 
     /// <summary>
     /// Deduplicated best-effort connection warm-up (aligned with macOS 2e5cfef):
@@ -551,23 +670,18 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         }
 
         string? reasoningEffort = NormalizeReasoningEffort(request.ReasoningEffort ?? _options.DefaultReasoningEffort);
-        var authorization = await _connection.AuthorizeAsync(ct).ConfigureAwait(false);
 
-        _window.AppendUserTurn(request.UserText ?? string.Empty, request.Images, request.IsContinuation);
-        if (_window.LastPrunedScreenshotCount > 0)
-        {
-            _telemetry.RecordEvent("terra.image_watermark_pruned", 0, new Dictionary<string, object?>
-            {
-                ["pruned_count"] = _window.LastPrunedScreenshotCount,
-                ["retained_count"] = _window.ImageCount,
-                ["total_pruned"] = _window.PrunedScreenshotCount,
-                ["threshold"] = _window.HighWatermark,
-                ["retain_target"] = _window.TargetAfterPrune,
-                ["mode"] = _window.MaxRetainedScreenshots.HasValue ? "sliding_window" : "batch_watermark"
-            });
-        }
+        // PR #33 pre-append cancel & orphan rollback guard: cancel any lingering in-flight turn and roll back
+        // any uncommitted pending user+image turn BEFORE appending the new turn so orphan frames never accumulate.
+        CancelInFlightTurn();
+        if (_window.HasPendingTurn)
+            RollbackPendingTurnWithTelemetry();
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var linkedTurnCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        lock (_turnGate)
+            _activeTurnCts = linkedTurnCts;
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(linkedTurnCts.Token);
         deadline.CancelAfter(_options.RequestTimeout ?? TimeSpan.FromSeconds(90));
         var token = deadline.Token;
 
@@ -575,9 +689,34 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         bool retriedTransport = false;
         bool retriedStaleChain = false;
         bool retriedImageLimit = false;
+        bool appendedCurrentTurn = false;
 
         try
         {
+            var authorization = await _connection.AuthorizeAsync(token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+
+            lock (_turnGate)
+            {
+                if (_window.HasPendingTurn)
+                    _window.RollbackIncompleteTurnWithStats();
+                _window.AppendUserTurn(request.UserText ?? string.Empty, request.Images, request.IsContinuation, _options.ImageDetail);
+                appendedCurrentTurn = true;
+            }
+
+            if (_window.LastPrunedScreenshotCount > 0)
+            {
+                _telemetry.RecordEvent("terra.image_watermark_pruned", 0, new Dictionary<string, object?>
+                {
+                    ["pruned_count"] = _window.LastPrunedScreenshotCount,
+                    ["retained_count"] = _window.ImageCount,
+                    ["total_pruned"] = _window.PrunedScreenshotCount,
+                    ["threshold"] = _window.HighWatermark,
+                    ["retain_target"] = _window.TargetAfterPrune,
+                    ["mode"] = _window.MaxRetainedScreenshots.HasValue ? "sliding_window" : "batch_watermark"
+                });
+            }
+
             while (true)
             {
                 token.ThrowIfCancellationRequested();
@@ -647,9 +786,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                             token.ThrowIfCancellationRequested();
                             if (outcome.CompletedCleanly)
                             {
-                                _window.CommitAssistantTurn(
-                                    outcome.FullText,
-                                    _options.EnableChaining ? outcome.ResponseId : null);
+                                lock (_turnGate)
+                                {
+                                    _window.CommitAssistantTurn(
+                                        outcome.FullText,
+                                        _options.EnableChaining ? outcome.ResponseId : null);
+                                }
 
                                 if (outcome.Usage is { } usage)
                                 {
@@ -667,7 +809,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                             }
                             else
                             {
-                                _window.RollbackIncompleteTurn();
+                                RollbackPendingTurnWithTelemetry();
                             }
                             return outcome;
                         }
@@ -684,30 +826,43 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 }
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || linkedTurnCts.IsCancellationRequested)
         {
-            _window.RollbackIncompleteTurn();
+            if (appendedCurrentTurn)
+                RollbackPendingTurnWithTelemetry();
             throw;
         }
         catch (OperationCanceledException)
         {
-            _window.RollbackIncompleteTurn();
+            if (appendedCurrentTurn)
+                RollbackPendingTurnWithTelemetry();
             throw new AssistantException("Azure Responses request timed out.");
         }
         catch (AssistantException)
         {
-            _window.RollbackIncompleteTurn();
+            if (appendedCurrentTurn)
+                RollbackPendingTurnWithTelemetry();
             throw;
         }
         catch (JsonException)
         {
-            _window.RollbackIncompleteTurn();
+            if (appendedCurrentTurn)
+                RollbackPendingTurnWithTelemetry();
             throw new AssistantException("Failed to decode an event from Azure Responses.");
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException)
         {
-            _window.RollbackIncompleteTurn();
+            if (appendedCurrentTurn)
+                RollbackPendingTurnWithTelemetry();
             throw new AssistantException("Unable to complete Azure Responses request. Check network connectivity and retry.");
+        }
+        finally
+        {
+            lock (_turnGate)
+            {
+                if (ReferenceEquals(_activeTurnCts, linkedTurnCts))
+                    _activeTurnCts = null;
+            }
         }
     }
 

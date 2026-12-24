@@ -61,11 +61,62 @@ public sealed class DesktopCanvasWindow : Window
     private int _surfaceOriginPhysX;
     private int _surfaceOriginPhysY;
     private int? _activeExternalAppPid;
+    private nint _activeDisplayHandle;
 
     private LowLevelMouseProc? _mouseHookProc;
     private nint _mouseHookHandle;
 
     private volatile string _cachedVisibleSummary = string.Empty;
+
+    /// <summary>
+    /// Active captured display handle used to scope desktop shapes, labels, and platters per display
+    /// (Issue #35 / PR #41: switching Display 1 -> Display 2 -> Display 1 preserves survivors and never resurrects dismissed items).
+    /// </summary>
+    public nint ActiveDisplayHandle
+    {
+        get => _activeDisplayHandle;
+        set
+        {
+            RunOnUi(() =>
+            {
+                if (_activeDisplayHandle == value)
+                    return;
+                _activeDisplayHandle = value;
+                CommitSceneChangeOnUi();
+            });
+        }
+    }
+
+    public void SyncOverlayState() => RunOnUi(CommitSceneChangeOnUi);
+
+    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds) => RunOnUi(() =>
+    {
+        if (shapeIds is null || shapeIds.Count == 0)
+            return false;
+
+        int before = _shapes.Count;
+        bool hasMatch = _shapes.Any(s => shapeIds.Contains(s.Id));
+        if (!hasMatch)
+            return false;
+
+        PushShapeUndoSnapshotOnUi();
+        _shapes.RemoveAll(s => shapeIds.Contains(s.Id));
+        if (_shapes.Count != before)
+        {
+            CommitSceneChangeOnUi();
+            return true;
+        }
+        return false;
+    });
+
+    internal IReadOnlyList<string> GetVisibleShapeIds() => RunOnUi(() =>
+        _shapes.Where(IsShapeVisibleForActiveDisplay).Select(static s => s.Id).ToArray());
+
+    internal IReadOnlyList<string> GetVisibleLabelIds() => RunOnUi(() =>
+        _labels.Where(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)).Select(static l => l.Id).ToArray());
+
+    internal IReadOnlyList<string> GetVisiblePlatterIds() => RunOnUi(() =>
+        _platters.Where(IsPlatterVisibleForActiveDisplay).Select(static p => p.Id).ToArray());
 
     /// <summary>
     /// Current active external (non-Skydive) application PID used to scope visibility of desktop `ink text1` pills
@@ -312,7 +363,8 @@ public sealed class DesktopCanvasWindow : Window
             desktopLeft,
             desktopTop,
             deskW,
-            deskH);
+            deskH,
+            DisplayHandle: effectiveCanvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null);
 
         // PR #25: overlap replacement for `ink text1` entries using estimated picture-space pill bounds,
         // isolating desktop pills from canvas-scoped entries (and distinct canvases from each other).
@@ -482,6 +534,7 @@ public sealed class DesktopCanvasWindow : Window
         string kind = string.IsNullOrWhiteSpace(action.Kind) ? "line" : action.Kind.Trim().ToLowerInvariant();
         var pts = action.Points is { Count: > 0 } ? new List<(double X, double Y)>(action.Points) : new List<(double X, double Y)>();
 
+        string? canvasId = string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim();
         var item = new ShapeSceneItem(
             id,
             kind,
@@ -493,7 +546,8 @@ public sealed class DesktopCanvasWindow : Window
             action.Fill,
             action.StrokeWidth > 0 && double.IsFinite(action.StrokeWidth) ? action.StrokeWidth : 3.0,
             string.IsNullOrWhiteSpace(action.Group) ? null : action.Group.Trim(),
-            string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim());
+            canvasId,
+            displayHandle: canvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null);
 
         int existingIndex = _shapes.FindIndex(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
         if (existingIndex >= 0)
@@ -514,6 +568,7 @@ public sealed class DesktopCanvasWindow : Window
         string id = string.IsNullOrWhiteSpace(action.Id) ? $"platter-{_nextPlatterSeq++}" : action.Id.Trim();
         double corner = double.IsFinite(action.CornerRadius) && action.CornerRadius >= 0 ? action.CornerRadius : 16.0;
 
+        string? platterCanvasId = string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim();
         var item = new PlatterSceneItem(
             id,
             x1,
@@ -522,7 +577,8 @@ public sealed class DesktopCanvasWindow : Window
             y2,
             action.Tint,
             corner,
-            string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim());
+            platterCanvasId,
+            DisplayHandle: platterCanvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null);
 
         int existingIndex = _platters.FindIndex(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase));
         if (existingIndex >= 0)
@@ -970,10 +1026,28 @@ public sealed class DesktopCanvasWindow : Window
         return false;
     }
 
+    private bool MatchesActiveDisplay(nint? displayHandle, string? canvasId) =>
+        !string.IsNullOrWhiteSpace(canvasId) ||
+        displayHandle is null ||
+        displayHandle.Value == 0 ||
+        _activeDisplayHandle == 0 ||
+        displayHandle.Value == _activeDisplayHandle;
+
+    private bool IsShapeVisibleForActiveDisplay(ShapeSceneItem shape) =>
+        MatchesActiveDisplay(shape.DisplayHandle, shape.CanvasId);
+
+    private bool IsLabelVisibleForActiveDisplay(LabelSceneItem label) =>
+        MatchesActiveDisplay(label.DisplayHandle, label.CanvasId);
+
+    private bool IsPlatterVisibleForActiveDisplay(PlatterSceneItem platter) =>
+        MatchesActiveDisplay(platter.DisplayHandle, platter.CanvasId);
+
     private bool HasAnyVisibleItems() =>
         _highlights.Count > 0 || _cards.Count > 0 ||
-        _labels.Any(IsLabelVisibleForActiveApp) ||
-        _shapes.Count > 0 || _platters.Count > 0 || _canvases.Count > 0;
+        _labels.Any(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)) ||
+        _shapes.Any(IsShapeVisibleForActiveDisplay) ||
+        _platters.Any(IsPlatterVisibleForActiveDisplay) ||
+        _canvases.Count > 0;
 
     private bool IsLabelVisibleForActiveApp(LabelSceneItem label) =>
         !label.IsInkText ||
@@ -1146,17 +1220,23 @@ public sealed class DesktopCanvasWindow : Window
             RenderWhiteboardCanvas(canvas, m11, m22);
 
         foreach (var platter in _platters)
-            RenderPlatter(platter, m11, m22);
+        {
+            if (IsPlatterVisibleForActiveDisplay(platter))
+                RenderPlatter(platter, m11, m22);
+        }
 
         foreach (var shape in _shapes)
-            RenderShape(shape, m11, m22);
+        {
+            if (IsShapeVisibleForActiveDisplay(shape))
+                RenderShape(shape, m11, m22);
+        }
 
         foreach (var hl in _highlights)
             RenderHighlight(hl, m11, m22);
 
         foreach (var label in _labels)
         {
-            if (IsLabelVisibleForActiveApp(label))
+            if (IsLabelVisibleForActiveApp(label) && IsLabelVisibleForActiveDisplay(label))
                 RenderLabel(label, m11, m22);
         }
 
@@ -2020,20 +2100,23 @@ public sealed class DesktopCanvasWindow : Window
         if (_canvases.Count > 0)
             parts.Add($"canvases=[{string.Join(", ", _canvases.Select(c => $"{c.Id}:\"{c.Title}\""))}]");
 
-        if (_platters.Count > 0)
-            parts.Add($"platters=[{string.Join(", ", _platters.Select(p => p.Id))}]");
+        var visiblePlatters = _platters.Where(IsPlatterVisibleForActiveDisplay).ToList();
+        if (visiblePlatters.Count > 0)
+            parts.Add($"platters=[{string.Join(", ", visiblePlatters.Select(p => p.Id))}]");
 
-        if (_shapes.Count > 0)
+        var visibleShapes = _shapes.Where(IsShapeVisibleForActiveDisplay).ToList();
+        if (visibleShapes.Count > 0)
         {
-            var groups = _shapes.Select(s => s.Group).Where(g => !string.IsNullOrWhiteSpace(g)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            var ids = _shapes.Select(s => s.Id).Take(12).ToList();
-            string idSuffix = _shapes.Count > 12 ? $",+{_shapes.Count - 12}" : string.Empty;
+            var groups = visibleShapes.Select(s => s.Group).Where(g => !string.IsNullOrWhiteSpace(g)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var ids = visibleShapes.Select(s => s.Id).Take(12).ToList();
+            string idSuffix = visibleShapes.Count > 12 ? $",+{visibleShapes.Count - 12}" : string.Empty;
             string groupInfo = groups.Count > 0 ? $" groups=[{string.Join(",", groups)}]" : string.Empty;
-            parts.Add($"shapes={_shapes.Count}({string.Join(",", ids)}{idSuffix}){groupInfo}");
+            parts.Add($"shapes={visibleShapes.Count}({string.Join(",", ids)}{idSuffix}){groupInfo}");
         }
 
-        if (_labels.Count > 0)
-            parts.Add($"labels=[{string.Join(", ", _labels.Take(10).Select(l => l.Id))}{(_labels.Count > 10 ? $",+{_labels.Count - 10}" : string.Empty)}]");
+        var visibleLabels = _labels.Where(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)).ToList();
+        if (visibleLabels.Count > 0)
+            parts.Add($"labels=[{string.Join(", ", visibleLabels.Take(10).Select(l => l.Id))}{(visibleLabels.Count > 10 ? $",+{visibleLabels.Count - 10}" : string.Empty)}]");
 
         if (_highlights.Count > 0)
             parts.Add($"highlights=[{string.Join(", ", _highlights.Select(h => h.Id))}]");
@@ -2379,7 +2462,8 @@ public sealed class DesktopCanvasWindow : Window
         double DesktopLeft = 0,
         double DesktopTop = 0,
         double DesktopWidth = 1280,
-        double DesktopHeight = 720);
+        double DesktopHeight = 720,
+        nint? DisplayHandle = null);
 
     private sealed record PlatterSceneItem(
         string Id,
@@ -2389,7 +2473,8 @@ public sealed class DesktopCanvasWindow : Window
         double Y2,
         string? Tint,
         double CornerRadius,
-        string? CanvasId);
+        string? CanvasId,
+        nint? DisplayHandle = null);
 
     private sealed record CanvasSceneItem(string Id, string Title, double X, double Y, double Width, double Height);
 
@@ -2404,7 +2489,8 @@ public sealed class DesktopCanvasWindow : Window
         string? fill,
         double strokeWidth,
         string? group,
-        string? canvasId)
+        string? canvasId,
+        nint? displayHandle = null)
     {
         public string Id { get; } = id;
         public string Kind { get; } = kind;
@@ -2417,6 +2503,7 @@ public sealed class DesktopCanvasWindow : Window
         public double StrokeWidth { get; } = strokeWidth;
         public string? Group { get; } = group;
         public string? CanvasId { get; } = canvasId;
+        public nint? DisplayHandle { get; } = displayHandle;
 
         public ShapeSceneItem Clone() => CloneWithId(Id);
 
@@ -2431,7 +2518,8 @@ public sealed class DesktopCanvasWindow : Window
             Fill,
             StrokeWidth,
             Group,
-            CanvasId);
+            CanvasId,
+            DisplayHandle);
     }
 
     private const int GWL_EXSTYLE = -20;
