@@ -1,6 +1,7 @@
 <Window x:Class="Skydive.Windows.HudWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:Skydive.Windows"
         Title="Skydive" Language="zh-CN" FontFamily="Segoe UI, Microsoft YaHei UI, Segoe UI Emoji" FontSize="13.5"
         Icon="pack://application:,,,/Skydive.Windows;component/Assets/brand_icon.png"
         WindowStyle="None" ResizeMode="NoResize" AllowsTransparency="True" Background="Transparent"
@@ -86,8 +87,8 @@
     </Window.Resources>
 
     <StackPanel Margin="12,8,12,14" ContextMenu="{StaticResource HudContextMenu}">
-        <!-- State A (Idle Capsule) & State B (Focused Blue-Ring Composing Capsule) -->
-        <Border x:Name="Bar" HorizontalAlignment="Center" Height="44" Padding="10,0,7,0" CornerRadius="22"
+        <!-- State A (Idle Capsule) & State B (Focused Blue-Ring Growing Multi-Line Composing Capsule, PR #57/#59) -->
+        <Border x:Name="Bar" HorizontalAlignment="Center" MinHeight="44" Padding="10,4,7,4" CornerRadius="22"
                 BorderBrush="#E8FFFFFF" BorderThickness="1.2" Effect="{StaticResource GlassShadow}">
             <Border.Background>
                 <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
@@ -103,31 +104,34 @@
                            RenderOptions.BitmapScalingMode="HighQuality" Stretch="Uniform" />
                 </Grid>
 
-                <!-- State A: Idle placeholder button ("Control computer") -->
-                <Button x:Name="ComposeButton" Click="Compose" Height="34" Padding="2,0,10,0"
-                        Background="Transparent" BorderThickness="0" Cursor="Hand"
-                        Foreground="#64748B" FontSize="13.5" FontWeight="Normal"
-                        ToolTip="点击输入指令 (Ctrl+Alt+K)" AutomationProperties.Name="输入问题">
-                    <Button.Template>
-                        <ControlTemplate TargetType="Button">
-                            <Border x:Name="Bg" Background="Transparent" Padding="{TemplateBinding Padding}" CornerRadius="14">
-                                <TextBlock x:Name="Lbl" Text="Control computer" VerticalAlignment="Center"
-                                           Foreground="{TemplateBinding Foreground}" />
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="Lbl" Property="Foreground" Value="#1E293B" />
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Button.Template>
-                </Button>
+                <!-- State A: Idle placeholder button ("Control computer") + ephemeral submitted-ink dissolve overlay -->
+                <Grid VerticalAlignment="Center">
+                    <Button x:Name="ComposeButton" Click="Compose" Height="34" Padding="2,0,10,0"
+                            Background="Transparent" BorderThickness="0" Cursor="Hand"
+                            Foreground="#64748B" FontSize="13.5" FontWeight="Normal"
+                            ToolTip="点击输入指令 (Ctrl+Alt+K)" AutomationProperties.Name="输入问题">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="Bg" Background="Transparent" Padding="{TemplateBinding Padding}" CornerRadius="14">
+                                    <TextBlock x:Name="Lbl" Text="Control computer" VerticalAlignment="Center"
+                                               Foreground="{TemplateBinding Foreground}" />
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="Lbl" Property="Foreground" Value="#1E293B" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                    <local:SubmittedInkOverlay x:Name="SubmittedInkLayer" HorizontalAlignment="Stretch" VerticalAlignment="Center" Height="34" />
+                </Grid>
 
-                <!-- State B: Inline Text Composing Field -->
-                <Grid x:Name="Editor" Width="256" Margin="2,0,6,0" Visibility="Collapsed" VerticalAlignment="Center">
+                <!-- State B: Inline Growing Multi-Line Text Composing Field (308..384 DIP outer / 1..4 lines + scroll + CJK IME guard) -->
+                <Grid x:Name="Editor" Width="216" Margin="2,0,6,0" Visibility="Collapsed" VerticalAlignment="Center">
                     <TextBox x:Name="Draft" Background="Transparent" Foreground="#0F172A" BorderThickness="0"
-                             Padding="1,4" VerticalContentAlignment="Center" MaxLength="4000" MaxHeight="84"
-                             TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
+                             Padding="1,4" VerticalContentAlignment="Center" MaxLength="4000" MaxHeight="96"
+                             TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Hidden"
                              IsUndoEnabled="False" AutomationProperties.Name="问题" IsEnabled="{Binding IsEnabled}" />
                     <TextBlock x:Name="DraftPlaceholder" IsHitTestVisible="False" Margin="3,0" VerticalAlignment="Center"
                                Text="Control computer" Foreground="#94A3B8">
@@ -195,9 +199,9 @@
             </StackPanel>
         </Border>
 
-        <!-- State C/D: 2-State Scheme B1 Pure-Alpha Crystal Orb (Listening / Muted / Working) + Dark Status/Stop Micro-Pill -->
+        <!-- State C/D: Native WPF 6-Petal Blossom Continuous Surface (PR #58/#59/#65) + Minimalist Status/Stop Pill -->
         <StackPanel x:Name="ActiveOrbHost" HorizontalAlignment="Center" Margin="0,16,0,0" Visibility="Collapsed">
-            <!-- 68pt Crystal Orb inside 96pt Halo Frame (total 24pt top safe padding so peak RMS + hover halo never clips) -->
+            <!-- Invariant 96x96 transparent canvas envelope (prevents 200% DPI layered-window resize flicker) -->
             <Grid x:Name="OrbStage" Width="96" Height="96" HorizontalAlignment="Center" Cursor="Hand"
                   ToolTip="点击停止语音 · 拖拽移动 · 右键菜单"
                   MouseLeftButtonDown="OrbMouseDown" MouseLeftButtonUp="OrbMouseUp"
@@ -206,58 +210,10 @@
                     <ScaleTransform x:Name="OrbStageScale" CenterX="48" CenterY="48" ScaleX="1" ScaleY="1" />
                 </Grid.RenderTransform>
 
-                <!-- 1. Ambient Radial Halo (cyan while Listening, blue-violet while Working, slate while Muted) -->
-                <Ellipse x:Name="OrbHalo" Width="96" Height="96" IsHitTestVisible="False" Opacity="0.30">
-                    <Ellipse.Fill>
-                        <RadialGradientBrush>
-                            <GradientStop x:Name="OrbHaloInner" Color="#29C7FF" Offset="0.18" />
-                            <GradientStop Color="#0029C7FF" Offset="1.0" />
-                        </RadialGradientBrush>
-                    </Ellipse.Fill>
-                    <Ellipse.RenderTransform>
-                        <ScaleTransform x:Name="OrbHaloScale" CenterX="48" CenterY="48" ScaleX="1" ScaleY="1" />
-                    </Ellipse.RenderTransform>
-                </Ellipse>
+                <!-- Native WPF DrawingVisual + StreamGeometry 6-petal Blossom rosette (0% idle CPU) -->
+                <local:BlossomSurfaceControl x:Name="BlossomSurface" Width="96" Height="96" Effect="{StaticResource OrbShadow}" />
 
-                <!-- 2. Translucent Cyan-Blue Acoustic Ripple Ring (expands with EMA-smoothed mic RMS while Listening) -->
-                <Ellipse x:Name="OrbRippleRing" Width="72" Height="72" StrokeThickness="1.2" IsHitTestVisible="False" Opacity="0.35">
-                    <Ellipse.Stroke>
-                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                            <GradientStop Color="#A861E6FF" Offset="0" />
-                            <GradientStop Color="#4D85A3FF" Offset="1" />
-                        </LinearGradientBrush>
-                    </Ellipse.Stroke>
-                    <Ellipse.RenderTransform>
-                        <ScaleTransform x:Name="OrbRippleScale" CenterX="36" CenterY="36" ScaleX="1" ScaleY="1" />
-                    </Ellipse.RenderTransform>
-                </Ellipse>
-
-                <!-- 3. Stacked Pure-Alpha 512x512 Crystal Orb PNGs (structural identity preserved for 0.30s crossfade) -->
-                <Grid Width="76" Height="76" HorizontalAlignment="Center" VerticalAlignment="Center" Effect="{StaticResource OrbShadow}">
-                    <Grid.RenderTransform>
-                        <ScaleTransform x:Name="OrbImageScale" CenterX="38" CenterY="38" ScaleX="1" ScaleY="1" />
-                    </Grid.RenderTransform>
-
-                    <!-- Layer A: Listening Crystal Orb -->
-                    <Image x:Name="ListeningOrbImage" Width="76" Height="76"
-                           Source="pack://application:,,,/Skydive.Windows;component/Assets/skydive_listening.png"
-                           RenderOptions.BitmapScalingMode="HighQuality" Stretch="Uniform" Opacity="1">
-                        <Image.RenderTransform>
-                            <ScaleTransform x:Name="ListeningOrbScale" CenterX="38" CenterY="38" ScaleX="1" ScaleY="1" />
-                        </Image.RenderTransform>
-                    </Image>
-
-                    <!-- Layer B: Working Ribbon Crystal Orb (rotates smoothly at ~9.5s/rev only while Working) -->
-                    <Image x:Name="WorkingOrbImage" Width="74" Height="74"
-                           Source="pack://application:,,,/Skydive.Windows;component/Assets/skydive_responding.png"
-                           RenderOptions.BitmapScalingMode="HighQuality" Stretch="Uniform" Opacity="0">
-                        <Image.RenderTransform>
-                            <RotateTransform x:Name="WorkingOrbRotate" CenterX="37" CenterY="37" Angle="0" />
-                        </Image.RenderTransform>
-                    </Image>
-                </Grid>
-
-                <!-- 4. Compact Hover Stop Affordance Overlay (matches macOS SkydiveOrbView stop.fill) -->
+                <!-- Compact Hover Stop Affordance Overlay (matches macOS Blossom hover stop.fill) -->
                 <Border x:Name="OrbHoverOverlay" Width="36" Height="36" CornerRadius="18"
                         Background="#48000000" HorizontalAlignment="Center" VerticalAlignment="Center"
                         IsHitTestVisible="False" Opacity="0">
@@ -265,7 +221,7 @@
                                HorizontalAlignment="Center" VerticalAlignment="Center" />
                 </Border>
 
-                <!-- 5. Compact Bottom-Right Muted Corner Badge (inside safe bounds) -->
+                <!-- Compact Bottom-Right Muted Corner Badge (inside safe bounds) -->
                 <Border x:Name="MutedBadge" Width="20" Height="20" CornerRadius="10"
                         Background="#EB2E303B" BorderBrush="#D1FFFFFF" BorderThickness="1"
                         HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,12,12"
@@ -275,6 +231,36 @@
                           Data="M 4,2.5 A 1.8,1.8 0 0 1 7.6,2.5 L 7.6,6.0 A 1.8,1.8 0 0 1 4,6.0 Z M 2,5.8 A 3.8,3.8 0 0 0 9.6,5.8 M 5.8,9.6 L 5.8,11.2 M 1.5,1.5 L 10.2,10.2" />
                 </Border>
             </Grid>
+
+            <!-- Minimalist Blossom Status + Unmute/Stop Pill (PR #59 + #65: concise command/status ONLY, never prose) -->
+            <Border x:Name="BlossomStatusPill" HorizontalAlignment="Center" Margin="0,2,0,0" Height="28"
+                    Padding="10,0,4,0" CornerRadius="14" Background="#E6111827"
+                    BorderBrush="#38FFFFFF" BorderThickness="1" Effect="{StaticResource PillShadow}"
+                    Visibility="Collapsed">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="BlossomPillLabel" VerticalAlignment="Center" Foreground="#F8FAFC"
+                               FontSize="12" FontWeight="SemiBold" MaxWidth="180" TextTrimming="CharacterEllipsis"
+                               Margin="0,0,6,0" Text="Listening" />
+                    <Button x:Name="BlossomUnmuteButton" Click="UnmuteFromBlossomPill" Style="{StaticResource DarkPillButton}"
+                            Content="取消静音" Margin="0,0,4,0" Visibility="Collapsed"
+                            ToolTip="取消静音" AutomationProperties.Name="取消静音" />
+                    <Button x:Name="BlossomStopButton" Click="Stop" Width="20" Height="20" Cursor="Hand"
+                            ToolTip="停止" AutomationProperties.Name="停止">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="Circle" CornerRadius="10" Background="#F8FAFC">
+                                    <Rectangle Width="7" Height="7" RadiusX="1.4" RadiusY="1.4" Fill="#0F172A" />
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="Circle" Property="Background" Value="#EF4444" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                </StackPanel>
+            </Border>
 
             <!-- Legacy Dark Frosted Status & Stop Micro-Pill (shown only in legacy non-Desktop-Agent mode) -->
             <Border x:Name="MicroPill" HorizontalAlignment="Center" Margin="0,-12,0,0" MinHeight="30"
