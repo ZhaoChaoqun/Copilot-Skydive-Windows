@@ -1,0 +1,1257 @@
+using System.Diagnostics;
+
+namespace Skydive.Core;
+
+public sealed partial class AgentSession
+{
+    private enum SpeculativeTriggerSource
+    {
+        StablePartial,
+        SpeechStopped
+    }
+
+    private enum SpeculativeLaunchStatus
+    {
+        Launching,
+        Active,
+        Failed,
+        Skipped
+    }
+
+    private sealed class PendingSpeculativeTurn
+    {
+        public Guid Token { get; init; }
+        public string PartialText { get; init; } = string.Empty;
+        public string StrictPromotionKey { get; init; } = string.Empty;
+        public long TurnEpoch { get; init; }
+        public int FrontmostPid { get; init; }
+        public nint FrontmostWindowHandle { get; init; }
+        public nint DisplayHandle { get; set; }
+        public ulong MemoryRevision { get; init; }
+        public double LaunchedAtMonotonic { get; init; }
+        public CapturedFrame? Frame { get; set; }
+        public int PeekedMemoryNoticeCount { get; set; }
+        public string? PeekedInterruptedActionSummary { get; set; }
+        public SpeculativeLaunchStatus LaunchStatus { get; set; } = SpeculativeLaunchStatus.Launching;
+        public Guid? HandleId { get; set; }
+        public string? FailureReason { get; set; }
+        public CancellationTokenSource? LaunchCts { get; set; }
+        public Task? LaunchTask { get; set; }
+    }
+
+    private sealed record PromotedSpeculativeContext(
+        SpeculativePromotionSnapshot Snapshot,
+        CapturedFrame? Frame,
+        int PeekedMemoryNoticeCount,
+        string? PeekedInterruptedActionSummary);
+
+    private readonly object _voiceStateGate = new();
+    private readonly object _speculativeGate = new();
+
+    private bool _voiceSessionActive;
+    private bool _voiceMuted;
+    private bool _voiceUtteranceActive;
+    private bool _awaitingVoiceUtteranceFinal;
+    private string _transcriptBuffer = string.Empty;
+    private string? _activeUtteranceId;
+    private readonly HashSet<string> _cancelledUtteranceIds = new(StringComparer.Ordinal);
+    private readonly Queue<string> _cancelledUtteranceOrder = new();
+    private readonly HashSet<string> _stoppedOrSupersededUtteranceIds = new(StringComparer.Ordinal);
+    private readonly Queue<string> _stoppedOrSupersededUtteranceOrder = new();
+    private int _pendingAnonymousCancelledFinalCount;
+
+    private PendingSpeculativeTurn? _pendingSpeculativeTurn;
+    private CancellationTokenSource? _speculativePromotionCts;
+    private ulong _speculativePromotionTaskId;
+    private bool _isPromotingSpeculative;
+
+    internal bool HasPendingSpeculativeTurnForTesting { get { lock (_speculativeGate) return _pendingSpeculativeTurn is not null; } }
+    internal string? ActiveUtteranceIdForTesting { get { lock (_voiceStateGate) return _activeUtteranceId; } }
+    internal IReadOnlySet<string> CancelledUtteranceIdsForTesting { get { lock (_voiceStateGate) return new HashSet<string>(_cancelledUtteranceIds, StringComparer.Ordinal); } }
+    internal int PendingCancelledFinalCountForTesting { get { lock (_voiceStateGate) return _cancelledUtteranceIds.Count + _pendingAnonymousCancelledFinalCount; } }
+
+    /// <summary>Optional deterministic test override for live active display handle verification (PR #53).</summary>
+    internal Func<nint>? ActiveDisplayHandleProviderForTesting { get; set; }
+    /// <summary>Optional deterministic test override for live frontmost external window handle verification (PR #53).</summary>
+    internal Func<int, nint>? FrontmostWindowHandleProviderForTesting { get; set; }
+
+    private static double DefaultMonotonicSeconds() =>
+        Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+
+    // MARK: - Monotonic TTFT Latency Milestones & Streaming Preview State (PR #50)
+
+    private void ResetStreamingPreviewState()
+    {
+        lock (_streamingPreviewGate)
+        {
+            _activeStreamingInkTextId = null;
+            _activeStreamingInkTextLastPreview = null;
+            _dismissedStreamingText1 = false;
+            _streamedPartialProse = null;
+        }
+    }
+
+    private void HandleStreamingInkTextDismissed(string dismissedLabelId)
+    {
+        if (string.IsNullOrWhiteSpace(dismissedLabelId))
+            return;
+        string normalized = dismissedLabelId.Trim().ToLowerInvariant();
+        lock (_streamingPreviewGate)
+        {
+            if (_activeStreamingInkTextId is { } activeId &&
+                string.Equals(InkTextRecord.FormatSyncId(activeId), normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                _activeStreamingInkTextId = null;
+                _activeStreamingInkTextLastPreview = null;
+                _dismissedStreamingText1 = true;
+            }
+        }
+    }
+
+    internal bool IsResponseGenerationCurrent(ulong? responseGeneration)
+    {
+        if (responseGeneration is not { } gen)
+            return true;
+        lock (_turnControlGate)
+            return _activeResponseGeneration == gen;
+    }
+
+    private void ResetTurnLatencyMilestones(double? origin = null)
+    {
+        lock (_latencyGate)
+        {
+            _activeTurnLatencyOrigin = origin;
+            _activeTurnLastMilestoneMs = 0.0;
+            _activeTurnLoggedTtfAcknowledge = false;
+            _activeTurnLoggedTtfMeaningful = false;
+            _activeTurnLoggedTtfAction = false;
+        }
+    }
+
+    private double MonotonicTurnElapsedMsLocked()
+    {
+        double now = _monotonicNowProvider();
+        double origin = _activeTurnLatencyOrigin ?? now;
+        if (!_activeTurnLatencyOrigin.HasValue)
+            _activeTurnLatencyOrigin = origin;
+        double rawMs = Math.Max(0.0, (now - origin) * 1000.0);
+        double monoMs = Math.Max(_activeTurnLastMilestoneMs, rawMs);
+        _activeTurnLastMilestoneMs = monoMs;
+        return Math.Round(monoMs, 1, MidpointRounding.AwayFromZero);
+    }
+
+    private void EmitTurnTtfAcknowledgeIfNeeded(int turnId, string source)
+    {
+        Dictionary<string, object?>? fields = null;
+        lock (_latencyGate)
+        {
+            if (_activeTurnLoggedTtfAcknowledge)
+                return;
+            _activeTurnLoggedTtfAcknowledge = true;
+            double ms = MonotonicTurnElapsedMsLocked();
+            fields = new Dictionary<string, object?>
+            {
+                ["ms_since_turn_start"] = ms,
+                ["source"] = source
+            };
+            if (string.Equals(source, "voice", StringComparison.Ordinal) && _lastSpeechStoppedAtMonotonic is { } stoppedAt)
+            {
+                double sinceStopMs = Math.Max(0.0, (_monotonicNowProvider() - stoppedAt) * 1000.0);
+                if (sinceStopMs < 30_000.0)
+                    fields["ms_since_speech_stop"] = Math.Round(sinceStopMs, 1, MidpointRounding.AwayFromZero);
+            }
+            _lastSpeechStoppedAtMonotonic = null;
+        }
+        _telemetry.RecordEvent("turn.ttf_acknowledge", turnId, fields);
+    }
+
+    private void EmitTurnTtfMeaningfulIfNeeded(int turnId, string kind, bool streamed)
+    {
+        double ms;
+        lock (_latencyGate)
+        {
+            if (_activeTurnLoggedTtfMeaningful)
+                return;
+            _activeTurnLoggedTtfMeaningful = true;
+            ms = MonotonicTurnElapsedMsLocked();
+        }
+        _transcriptFeedback.ClearIfAcknowledged();
+        _telemetry.RecordEvent("turn.ttf_meaningful", turnId, new Dictionary<string, object?>
+        {
+            ["first_visible_glyph_ms"] = ms,
+            ["kind"] = kind,
+            ["streamed"] = streamed
+        });
+    }
+
+    private void EmitTurnTtfActionIfNeeded(int turnId, string tool)
+    {
+        double ms;
+        lock (_latencyGate)
+        {
+            if (_activeTurnLoggedTtfAction)
+                return;
+            _activeTurnLoggedTtfAction = true;
+            ms = MonotonicTurnElapsedMsLocked();
+        }
+        _transcriptFeedback.ClearIfAcknowledged();
+        _telemetry.RecordEvent("turn.ttf_action", turnId, new Dictionary<string, object?>
+        {
+            ["first_external_action_ms"] = ms,
+            ["tool"] = tool
+        });
+    }
+
+    // MARK: - Voice Lifecycle, Item-ID Cancellation Hygiene & 200ms Transcript Feedback (PR #50 + PR #53)
+
+    public void OnVoiceSessionStarted()
+    {
+        DiscardPendingSpeculative(reason: "cancelled");
+        CancelSpeculativePromotionInFlight();
+        ResetCancelledUtteranceTracking();
+        lock (_voiceStateGate)
+        {
+            _voiceSessionActive = true;
+            _voiceMuted = false;
+            _voiceUtteranceActive = false;
+            _awaitingVoiceUtteranceFinal = false;
+            _transcriptBuffer = string.Empty;
+        }
+        lock (_latencyGate)
+            _lastSpeechStoppedAtMonotonic = null;
+        _transcriptFeedback.Clear();
+    }
+
+    public void OnVoiceMutedChanged(bool isMuted)
+    {
+        bool hadActive = HasActiveTurn;
+        lock (_voiceStateGate)
+            _voiceMuted = isMuted;
+
+        if (isMuted)
+        {
+            DiscardPendingSpeculative(reason: "cancelled");
+            CancelSpeculativePromotionInFlight();
+            if (!hadActive)
+                ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: true);
+        }
+    }
+
+    public void OnVoiceDisconnected(string reason)
+    {
+        _ = reason;
+        DiscardPendingSpeculative(reason: "cancelled");
+        CancelSpeculativePromotionInFlight();
+        ResetCancelledUtteranceTracking();
+        lock (_voiceStateGate)
+        {
+            _voiceSessionActive = false;
+            _voiceMuted = false;
+            _voiceUtteranceActive = false;
+            _awaitingVoiceUtteranceFinal = false;
+            _transcriptBuffer = string.Empty;
+        }
+        lock (_latencyGate)
+            _lastSpeechStoppedAtMonotonic = null;
+        _transcriptFeedback.Clear();
+        ClearPrefetchedFrame();
+    }
+
+    public void OnVoiceTranscriptionError(string message, string? itemId = null)
+    {
+        _ = message;
+        _ = itemId;
+        if (!HasActiveTurn)
+        {
+            DiscardPendingSpeculative(reason: "cancelled");
+            ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: false);
+            lock (_voiceStateGate)
+            {
+                _awaitingVoiceUtteranceFinal = false;
+                _voiceUtteranceActive = false;
+                _activeUtteranceId = null;
+            }
+        }
+    }
+
+    public void OnVoiceSpeechStarted(string? utteranceId = null)
+    {
+        _ = utteranceId;
+        DiscardPendingSpeculative(reason: "cancelled");
+        if (HasActiveTurn || IsPromotingSpeculative)
+            return;
+
+        lock (_voiceStateGate)
+        {
+            if (!string.IsNullOrEmpty(_activeUtteranceId))
+                RecordStoppedOrSupersededUtteranceIdLocked(_activeUtteranceId);
+            _voiceUtteranceActive = true;
+            _awaitingVoiceUtteranceFinal = false;
+            _activeUtteranceId = null;
+            _transcriptBuffer = string.Empty;
+        }
+        lock (_latencyGate)
+            _lastSpeechStoppedAtMonotonic = null;
+        _transcriptFeedback.Clear();
+    }
+
+    public void OnVoicePartialTranscript(string text, string? itemId = null)
+    {
+        if (HasActiveTurn || IsPromotingSpeculative)
+            return;
+
+        string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        lock (_voiceStateGate)
+        {
+            if (normalizedItemId is not null)
+            {
+                if (_cancelledUtteranceIds.Contains(normalizedItemId) ||
+                    _stoppedOrSupersededUtteranceIds.Contains(normalizedItemId))
+                {
+                    return;
+                }
+                // PR #53 Round-2 P1 fix: lock activeUtteranceId once an utterance has stopped awaiting its Final
+                // so a late partial from an older utterance A can never hijack B's cancel target or HUD!
+                if (_activeUtteranceId is not null &&
+                    !string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal) &&
+                    _awaitingVoiceUtteranceFinal)
+                {
+                    return;
+                }
+                _activeUtteranceId = normalizedItemId;
+            }
+            else if (_pendingAnonymousCancelledFinalCount > 0 && !_voiceUtteranceActive)
+            {
+                return;
+            }
+
+            _transcriptBuffer = text ?? string.Empty;
+        }
+
+        // Leaf observable ONLY — NEVER raises AgentSession.SnapshotChanged!
+        _transcriptFeedback.ShowListeningPartial(text);
+    }
+
+    public void OnVoiceStablePartialTranscript(
+        string text,
+        SpeechUtteranceMetrics? utteranceMetrics = null,
+        string? itemId = null)
+    {
+        if (HasActiveTurn || IsPromotingSpeculative)
+            return;
+
+        string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        lock (_voiceStateGate)
+        {
+            if (normalizedItemId is not null)
+            {
+                if (_cancelledUtteranceIds.Contains(normalizedItemId) ||
+                    _stoppedOrSupersededUtteranceIds.Contains(normalizedItemId))
+                {
+                    return;
+                }
+                if (_activeUtteranceId is not null &&
+                    !string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal) &&
+                    _awaitingVoiceUtteranceFinal)
+                {
+                    return;
+                }
+                _activeUtteranceId = normalizedItemId;
+            }
+            else if (_pendingAnonymousCancelledFinalCount > 0 && !_voiceUtteranceActive)
+            {
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(_transcriptBuffer) && !string.IsNullOrWhiteSpace(text))
+                _transcriptBuffer = text.Trim();
+        }
+
+        string trimmed = (text ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+            return;
+
+        MaybeLaunchSpeculativeInference(trimmed, utteranceMetrics, SpeculativeTriggerSource.StablePartial);
+    }
+
+    public void OnVoiceSpeechStopped(SpeechUtteranceMetrics? utteranceMetrics = null, string? itemId = null)
+    {
+        string currentPartial;
+        string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        bool shouldTransition;
+
+        lock (_voiceStateGate)
+        {
+            _voiceUtteranceActive = false;
+            shouldTransition = !HasActiveTurn && !IsPromotingSpeculative;
+            if (shouldTransition)
+            {
+                _awaitingVoiceUtteranceFinal = true;
+                if (normalizedItemId is not null &&
+                    !_stoppedOrSupersededUtteranceIds.Contains(normalizedItemId) &&
+                    !_cancelledUtteranceIds.Contains(normalizedItemId))
+                {
+                    _activeUtteranceId = normalizedItemId;
+                }
+            }
+            currentPartial = _transcriptBuffer;
+        }
+
+        if (!shouldTransition)
+            return;
+
+        lock (_latencyGate)
+            _lastSpeechStoppedAtMonotonic = _monotonicNowProvider();
+
+        UpdateSnapshot(s => s with
+        {
+            State = AgentSessionState.Thinking,
+            StatusText = "转写中…",
+            VoiceActive = true
+        });
+        _transcriptFeedback.ShowTranscribing(currentPartial);
+
+        string trimmedPartial = currentPartial.Trim();
+        if (trimmedPartial.Length > 0)
+            MaybeLaunchSpeculativeInference(trimmedPartial, utteranceMetrics, SpeculativeTriggerSource.SpeechStopped);
+    }
+
+    /// <summary>
+    /// Authoritative entry point for voice ASR Final completions (including explicit empty <c>""</c> completions,
+    /// <c>item_id</c>-scoped cancelled-utterance dropping, active-turn barge-in guard, and TTFT-4 speculative
+    /// Final Verification Gate + promotion/fallback) (PR #50 + PR #53).
+    /// </summary>
+    public async Task<AgentTurnReport?> HandleVoiceFinalTranscriptAsync(
+        string rawText,
+        SpeechUtteranceMetrics? utteranceMetrics = null,
+        string? itemId = null,
+        CancellationToken ct = default)
+    {
+        string text = rawText ?? string.Empty;
+        string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+
+        // 1. Check item_id-scoped or anonymous cancelled-utterance drop FIRST.
+        bool wasCancelledUtterance = false;
+        bool newerUtteranceInProgress = false;
+        int remainingAnonymousCancelled = 0;
+
+        lock (_voiceStateGate)
+        {
+            if (normalizedItemId is not null)
+            {
+                RecordStoppedOrSupersededUtteranceIdLocked(normalizedItemId);
+                if (_cancelledUtteranceIds.Remove(normalizedItemId))
+                {
+                    wasCancelledUtterance = true;
+                    newerUtteranceInProgress =
+                        (_activeUtteranceId is not null && !string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal)) ||
+                        _voiceUtteranceActive ||
+                        _awaitingVoiceUtteranceFinal;
+                    if (!newerUtteranceInProgress)
+                        _transcriptBuffer = string.Empty;
+                }
+            }
+            else if (_pendingAnonymousCancelledFinalCount > 0)
+            {
+                _pendingAnonymousCancelledFinalCount--;
+                remainingAnonymousCancelled = _pendingAnonymousCancelledFinalCount;
+                wasCancelledUtterance = true;
+                newerUtteranceInProgress = _voiceUtteranceActive || _awaitingVoiceUtteranceFinal;
+                if (!newerUtteranceInProgress)
+                    _transcriptBuffer = string.Empty;
+            }
+        }
+
+        if (wasCancelledUtterance)
+        {
+            if (!newerUtteranceInProgress)
+            {
+                DiscardPendingSpeculative(reason: "cancelled");
+                ClearPrefetchedFrame();
+                lock (_latencyGate)
+                    _lastSpeechStoppedAtMonotonic = null;
+            }
+
+            var fields = new Dictionary<string, object?>
+            {
+                ["raw_length"] = text.Length,
+                ["had_active_turn"] = HasActiveTurn,
+                ["preserved_newer_utterance"] = newerUtteranceInProgress
+            };
+            if (normalizedItemId is not null)
+                fields["item_id"] = normalizedItemId;
+            else
+                fields["remaining_cancelled"] = remainingAnonymousCancelled;
+
+            _telemetry.RecordEvent("voice.cancelled_transcript_discarded", Snapshot.TurnId, fields);
+
+            if (!HasActiveTurn && !newerUtteranceInProgress)
+            {
+                _transcriptFeedback.Clear();
+                bool activeVoice;
+                bool muted;
+                lock (_voiceStateGate) { activeVoice = _voiceSessionActive; muted = _voiceMuted; }
+                UpdateSnapshot(s => s with
+                {
+                    State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
+                    StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
+                    LiveTranscript = string.Empty,
+                    VoiceActive = activeVoice
+                });
+            }
+            return null;
+        }
+
+        string finalPrompt = text.Trim();
+
+        // 2. Empty / whitespace final completion (PR #53 Hygiene Fix #2 + cross-utterance protection).
+        if (finalPrompt.Length == 0)
+        {
+            bool belongsToActiveUtterance;
+            bool activeVoice;
+            bool muted;
+            lock (_voiceStateGate)
+            {
+                if (normalizedItemId is not null)
+                    belongsToActiveUtterance = _activeUtteranceId is null || string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal);
+                else
+                    belongsToActiveUtterance = !_voiceUtteranceActive;
+
+                if (belongsToActiveUtterance)
+                {
+                    _awaitingVoiceUtteranceFinal = false;
+                    _voiceUtteranceActive = false;
+                    _activeUtteranceId = null;
+                    _transcriptBuffer = string.Empty;
+                }
+                activeVoice = _voiceSessionActive;
+                muted = _voiceMuted;
+            }
+
+            _telemetry.RecordEvent("transcription.empty_completed", Snapshot.TurnId, new Dictionary<string, object?>
+            {
+                ["raw_length"] = text.Length,
+                ["had_active_turn"] = HasActiveTurn,
+                ["preserved_newer_utterance"] = !belongsToActiveUtterance
+            });
+
+            if (!belongsToActiveUtterance)
+                return null;
+
+            DiscardPendingSpeculative(reason: "empty_final");
+            ClearPrefetchedFrame();
+            lock (_latencyGate)
+                _lastSpeechStoppedAtMonotonic = null;
+
+            if (!HasActiveTurn)
+            {
+                _transcriptFeedback.Clear();
+                UpdateSnapshot(s => s with
+                {
+                    State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
+                    StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
+                    LiveTranscript = string.Empty,
+                    VoiceActive = activeVoice
+                });
+            }
+            return null;
+        }
+
+        // 3. Non-empty final transcript: clear active utterance lock if it belongs to current utterance.
+        lock (_voiceStateGate)
+        {
+            bool belongsToCurrent = normalizedItemId is null ||
+                                    _activeUtteranceId is null ||
+                                    string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal);
+            if (belongsToCurrent)
+            {
+                _awaitingVoiceUtteranceFinal = false;
+                _voiceUtteranceActive = false;
+                _activeUtteranceId = null;
+            }
+            _transcriptBuffer = text;
+        }
+
+        // 4. Active-turn barge-in guard (PR #39).
+        if (HasActiveTurn)
+        {
+            DiscardPendingSpeculative(reason: "cancelled");
+            var bargeInGuard = new ActiveTurnBargeInGuard(_options.VadMinUtterancePeakRms, _options.VadActiveTurnMinPeakRms);
+            var decision = bargeInGuard.Evaluate(finalPrompt, utteranceMetrics);
+            if (!decision.ShouldAllow)
+            {
+                ClearPrefetchedFrame();
+                var ignoreFields = new Dictionary<string, object?>
+                {
+                    ["reason"] = decision.Reason,
+                    ["text_preview"] = finalPrompt.Length > 80 ? finalPrompt[..80] : finalPrompt
+                };
+                if (utteranceMetrics is { } m)
+                {
+                    ignoreFields["peak_rms"] = Math.Round(m.PeakRms, 4);
+                    ignoreFields["mean_rms"] = Math.Round(m.MeanRms, 4);
+                    ignoreFields["duration_ms"] = Math.Round(m.SpeechDurationMs, 1);
+                }
+                _telemetry.RecordEvent("voice.barge_in_ignored", Snapshot.TurnId, ignoreFields);
+                return null;
+            }
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false)
+                .ConfigureAwait(false);
+        }
+
+        // 5. Idle noise-final drop (punctuation-only etc.)
+        if (VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(finalPrompt, hasActiveTurn: false))
+        {
+            DiscardPendingSpeculative(reason: "empty_final");
+            ClearPrefetchedFrame();
+            _transcriptFeedback.Clear();
+            return null;
+        }
+
+        // 6. TTFT-4 Final Verification Gate when a pending speculative turn exists!
+        if (!HasActiveTurn && !IsPromotingSpeculative && HasPendingSpeculativeTurnForTesting)
+        {
+            return await HandleFinalTranscriptWithPendingSpeculativeAsync(finalPrompt, ct).ConfigureAwait(false);
+        }
+
+        return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false)
+            .ConfigureAwait(false);
+    }
+
+    private void ClearPendingVoiceTranscriptionHud(bool cancelAwaitingFinal)
+    {
+        bool shouldCancelOnset = false;
+        lock (_voiceStateGate)
+        {
+            _transcriptBuffer = string.Empty;
+            _voiceUtteranceActive = false;
+            if (cancelAwaitingFinal && _awaitingVoiceUtteranceFinal)
+            {
+                if (!string.IsNullOrEmpty(_activeUtteranceId))
+                    RecordCancelledUtteranceIdLocked(_activeUtteranceId);
+                else
+                    _pendingAnonymousCancelledFinalCount++;
+                _activeUtteranceId = null;
+                _awaitingVoiceUtteranceFinal = false;
+                shouldCancelOnset = true;
+            }
+        }
+        lock (_latencyGate)
+            _lastSpeechStoppedAtMonotonic = null;
+        _transcriptFeedback.Clear();
+        if (shouldCancelOnset)
+            ClearPrefetchedFrame();
+    }
+
+    private void RecordCancelledUtteranceIdLocked(string id)
+    {
+        if (string.IsNullOrEmpty(id))
+            return;
+        if (_cancelledUtteranceIds.Add(id))
+        {
+            _cancelledUtteranceOrder.Enqueue(id);
+            while (_cancelledUtteranceOrder.Count > 64)
+            {
+                string evicted = _cancelledUtteranceOrder.Dequeue();
+                _cancelledUtteranceIds.Remove(evicted);
+            }
+        }
+    }
+
+    private void RecordStoppedOrSupersededUtteranceIdLocked(string id)
+    {
+        if (string.IsNullOrEmpty(id))
+            return;
+        if (_stoppedOrSupersededUtteranceIds.Add(id))
+        {
+            _stoppedOrSupersededUtteranceOrder.Enqueue(id);
+            while (_stoppedOrSupersededUtteranceOrder.Count > 64)
+            {
+                string evicted = _stoppedOrSupersededUtteranceOrder.Dequeue();
+                _stoppedOrSupersededUtteranceIds.Remove(evicted);
+            }
+        }
+    }
+
+    private void ResetCancelledUtteranceTracking()
+    {
+        lock (_voiceStateGate)
+        {
+            _activeUtteranceId = null;
+            _cancelledUtteranceIds.Clear();
+            _cancelledUtteranceOrder.Clear();
+            _stoppedOrSupersededUtteranceIds.Clear();
+            _stoppedOrSupersededUtteranceOrder.Clear();
+            _pendingAnonymousCancelledFinalCount = 0;
+        }
+    }
+
+    // MARK: - Isolated Partial ASR Speculative Inference & Context-First Final Verification Gate (PR #53)
+
+    private bool IsPromotingSpeculative { get { lock (_speculativeGate) return _isPromotingSpeculative; } }
+
+    private nint CurrentActiveDisplayHandle(CapturedFrame? fallbackFrame = null)
+    {
+        if (ActiveDisplayHandleProviderForTesting is { } testOverride)
+            return testOverride();
+        nint live = _desktop.ActiveDisplayHandle;
+        if (live != 0)
+            return live;
+        nint activeCaptured = _captureCoordinator.ActiveCapturedDisplayHandle;
+        if (activeCaptured != 0)
+            return activeCaptured;
+        if (fallbackFrame is { MonitorHandle: not 0 } f)
+            return f.MonitorHandle;
+        if (_captureCoordinator.LatestCapturedFrame is { MonitorHandle: not 0 } latest)
+            return latest.MonitorHandle;
+        return 0;
+    }
+
+    private nint CurrentFrontmostWindowHandle(int pid)
+    {
+        if (FrontmostWindowHandleProviderForTesting is { } testOverride)
+            return testOverride(pid);
+        return _desktop.ActiveExternalWindowHandle;
+    }
+
+    private bool IsPictureGeometryCompatibleForSpeculation(CapturedFrame frame)
+    {
+        if (frame.ImageWidth <= 0 || frame.ImageHeight <= 0 || !frame.DesktopBounds.IsValid)
+            return true;
+
+        int w = Math.Max(1, frame.ImageWidth);
+        int h = Math.Max(1, frame.ImageHeight);
+        double ppp = Math.Round((frame.DesktopBounds.Width / (double)w) * 100.0) / 100.0;
+        if (_lastSyncedPictureWidth > 0 &&
+            _lastSyncedPictureHeight > 0 &&
+            _lastSyncedPointsPerPixel is { } syncedPpp)
+        {
+            return _lastSyncedPictureWidth == w &&
+                   _lastSyncedPictureHeight == h &&
+                   Math.Abs(syncedPpp - ppp) < 0.01;
+        }
+
+        return _model.MatchesSyncedPictureGeometry(w, h, ppp, _desktop.CursorSpeed);
+    }
+
+    private void CancelSpeculativePromotionInFlight()
+    {
+        CancellationTokenSource? toCancel;
+        lock (_speculativeGate)
+        {
+            unchecked { _speculativePromotionTaskId++; }
+            toCancel = _speculativePromotionCts;
+            _speculativePromotionCts = null;
+            _isPromotingSpeculative = false;
+        }
+        TryCancel(toCancel);
+    }
+
+    private void DiscardPendingSpeculative(string? reason)
+    {
+        PendingSpeculativeTurn? pending;
+        lock (_speculativeGate)
+        {
+            pending = _pendingSpeculativeTurn;
+            _pendingSpeculativeTurn = null;
+        }
+        if (pending is null)
+            return;
+
+        TryCancel(pending.LaunchCts);
+        if (pending.LaunchStatus == SpeculativeLaunchStatus.Active && pending.HandleId is { } handleId)
+            _ = _model.DiscardSpeculativeResponseAsync(handleId);
+
+        if (reason is not null && pending.LaunchStatus != SpeculativeLaunchStatus.Skipped)
+        {
+            _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId, new Dictionary<string, object?>
+            {
+                ["hit"] = false,
+                ["reason"] = reason
+            });
+        }
+    }
+
+    private void MaybeLaunchSpeculativeInference(
+        string partialText,
+        SpeechUtteranceMetrics? utteranceMetrics,
+        SpeculativeTriggerSource trigger)
+    {
+        if (!_options.SpeculativePartialAsrEnabled ||
+            !_model.SupportsSpeculativeResponses ||
+            HasActiveTurn ||
+            IsPromotingSpeculative)
+        {
+            return;
+        }
+
+        bool voiceActive;
+        bool muted;
+        bool voiceUtteranceActive;
+        bool awaitingFinal;
+        int anonCancelled;
+        lock (_voiceStateGate)
+        {
+            voiceActive = _voiceSessionActive;
+            muted = _voiceMuted;
+            voiceUtteranceActive = _voiceUtteranceActive;
+            awaitingFinal = _awaitingVoiceUtteranceFinal;
+            anonCancelled = _pendingAnonymousCancelledFinalCount;
+        }
+
+        if (!voiceActive || muted)
+            return;
+
+        if (trigger == SpeculativeTriggerSource.StablePartial && anonCancelled > 0 && !voiceUtteranceActive)
+            return;
+        if (trigger == SpeculativeTriggerSource.SpeechStopped && !awaitingFinal)
+            return;
+
+        if (_desktop.IsInUnstableDisplayTransition)
+        {
+            _telemetry.RecordEvent("speculative.skipped", Snapshot.TurnId, new Dictionary<string, object?>
+            {
+                ["reason"] = "display_transition"
+            });
+            return;
+        }
+
+        string trimmed = (partialText ?? string.Empty).Trim();
+        string strictKey = PartialASRShadowEvaluator.StrictPromotionKey(trimmed);
+        if (trimmed.Length == 0 || strictKey.Length == 0)
+            return;
+
+        if (ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmed))
+            return;
+
+        double minPeakRms = _options.VadMinUtterancePeakRms;
+        if (utteranceMetrics is { } metrics && minPeakRms > 0.0 && metrics.PeakRms < minPeakRms)
+            return;
+
+        long snapshotEpoch = TurnEpoch;
+        lock (_speculativeGate)
+        {
+            if (_pendingSpeculativeTurn is { } existing)
+            {
+                if (string.Equals(existing.StrictPromotionKey, strictKey, StringComparison.Ordinal) &&
+                    existing.TurnEpoch == snapshotEpoch)
+                {
+                    // Already speculating on the exact same strict hypothesis; keep earlier launch for maximum head_start_ms!
+                    return;
+                }
+            }
+        }
+        if (HasPendingSpeculativeTurnForTesting)
+            DiscardPendingSpeculative(reason: "text_mismatch");
+
+        int frontPid = _desktop.ActiveExternalProcessId;
+        nint frontWindow = CurrentFrontmostWindowHandle(frontPid);
+        CapturedFrame? peekedFrame = null;
+        _ = _captureCoordinator.TryPeekFreshPrefetchedFrame(out peekedFrame, out _);
+        nint initialDisplay = CurrentActiveDisplayHandle(peekedFrame);
+        ulong snapshotMemoryRevision = MemoryRevision;
+        double launchedAtMonotonic = _monotonicNowProvider();
+
+        var launchCts = new CancellationTokenSource();
+        var pending = new PendingSpeculativeTurn
+        {
+            Token = Guid.NewGuid(),
+            PartialText = trimmed,
+            StrictPromotionKey = strictKey,
+            TurnEpoch = snapshotEpoch,
+            FrontmostPid = frontPid,
+            FrontmostWindowHandle = frontWindow,
+            DisplayHandle = initialDisplay,
+            MemoryRevision = snapshotMemoryRevision,
+            LaunchedAtMonotonic = launchedAtMonotonic,
+            LaunchStatus = SpeculativeLaunchStatus.Launching,
+            LaunchCts = launchCts
+        };
+
+        lock (_speculativeGate)
+            _pendingSpeculativeTurn = pending;
+
+        pending.LaunchTask = Task.Run(() => RunSpeculativeLaunchAsync(pending, launchCts.Token), CancellationToken.None);
+    }
+
+    private async Task RunSpeculativeLaunchAsync(PendingSpeculativeTurn pending, CancellationToken ct)
+    {
+        bool IsStillValid()
+        {
+            if (ct.IsCancellationRequested || TurnEpoch != pending.TurnEpoch || HasActiveTurn)
+                return false;
+            lock (_voiceStateGate)
+            {
+                if (_voiceMuted || !_voiceSessionActive)
+                    return false;
+            }
+            lock (_speculativeGate)
+                return ReferenceEquals(_pendingSpeculativeTurn, pending);
+        }
+
+        try
+        {
+            if (!IsStillValid())
+                return;
+
+            // Pure read-only frame resolution: NEVER calls FinalizeCapturedFrame, UpdateCoordinateSpace,
+            // SyncPictureGeometry, or consumes pending notices prior to Final verification!
+            CapturedFrame? resolvedFrame = null;
+            if (ScreenAccessEnabled && _options.EnableAutoCaptureOnTurnStart)
+            {
+                if (_captureCoordinator.TryPeekFreshPrefetchedFrame(out CapturedFrame? prewarmed, out _))
+                {
+                    resolvedFrame = prewarmed;
+                }
+                else
+                {
+                    resolvedFrame = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct)
+                        .ConfigureAwait(false);
+                }
+            }
+
+            if (!IsStillValid())
+                return;
+
+            if (resolvedFrame is not null)
+            {
+                if (!IsPictureGeometryCompatibleForSpeculation(resolvedFrame))
+                {
+                    _telemetry.RecordEvent("speculative.skipped", Snapshot.TurnId, new Dictionary<string, object?>
+                    {
+                        ["reason"] = "geometry_changed"
+                    });
+                    lock (_speculativeGate)
+                    {
+                        if (ReferenceEquals(_pendingSpeculativeTurn, pending))
+                        {
+                            pending.LaunchStatus = SpeculativeLaunchStatus.Skipped;
+                            _pendingSpeculativeTurn = null;
+                        }
+                    }
+                    return;
+                }
+
+                if (pending.DisplayHandle == 0)
+                    pending.DisplayHandle = CurrentActiveDisplayHandle(resolvedFrame);
+            }
+
+            var (peekedNotices, peekedNoticeCount) = PeekMemoryUpdateNotices();
+            string? peekedInterrupted = PeekInterruptedActionSummary();
+
+            IReadOnlyList<string> enabledTools = BuildEnabledTools(summaryOnly: false);
+            string? frozenMemory = FrozenMemorySnapshot;
+            string instructions = _wire.BuildSystemPrompt(
+                enabledTools,
+                resolvedFrame?.ImageWidth ?? 0,
+                resolvedFrame?.ImageHeight ?? 0,
+                _overlayProjector.DescribeVisibleOverlays(),
+                memorySnapshot: frozenMemory,
+                userCustomInstructions: _userCustomInstructions);
+
+            PixelRect? composerPictureRect = ComputeComposerPictureRect(_desktop.GetComposerExclusionRect(), resolvedFrame);
+            string turnHeader = _wire.BuildTurnHeader(
+                _clock(),
+                _sessionClock.Elapsed.TotalSeconds,
+                lastRoundTripSeconds: null,
+                resolvedFrame?.ImageWidth ?? 0,
+                resolvedFrame?.ImageHeight ?? 0,
+                _desktop.HeldInputs,
+                focusedUiSummary: null,
+                activeTaskSummary: _tasks.FormatSummaryLine(),
+                inputSource: "voice",
+                composerPictureRect: composerPictureRect,
+                multiDisplaySummary: _desktop.DescribeMultiDisplayTopology(),
+                interruptedActionsSummary: peekedInterrupted,
+                memoryUpdateNotices: peekedNotices);
+
+            string framedUserText = string.IsNullOrWhiteSpace(turnHeader)
+                ? pending.PartialText
+                : $"{turnHeader}\n\n{pending.PartialText}";
+
+            var images = resolvedFrame is not null
+                ? new[]
+                {
+                    new FrameAttachment(
+                        resolvedFrame.Jpeg,
+                        resolvedFrame.ImageWidth,
+                        resolvedFrame.ImageHeight,
+                        BuildInitialFrameCaption(resolvedFrame, seq: 0))
+                }
+                : Array.Empty<FrameAttachment>();
+
+            if (!IsStillValid())
+                return;
+
+            pending.Frame = resolvedFrame;
+            pending.PeekedMemoryNoticeCount = peekedNoticeCount;
+            pending.PeekedInterruptedActionSummary = peekedInterrupted;
+
+            var specRequest = new ModelTurnRequest(
+                Instructions: instructions,
+                UserText: framedUserText,
+                Images: images,
+                IsContinuation: false);
+
+            Guid? handleId = await _model.StartSpeculativeResponseAsync(specRequest, ct).ConfigureAwait(false);
+            if (handleId is null)
+            {
+                lock (_speculativeGate)
+                {
+                    if (ReferenceEquals(_pendingSpeculativeTurn, pending))
+                    {
+                        pending.LaunchStatus = SpeculativeLaunchStatus.Failed;
+                        pending.FailureReason = "speculative_failed";
+                    }
+                }
+                return;
+            }
+
+            if (!IsStillValid())
+            {
+                await _model.DiscardSpeculativeResponseAsync(handleId.Value).ConfigureAwait(false);
+                return;
+            }
+
+            lock (_speculativeGate)
+            {
+                if (ReferenceEquals(_pendingSpeculativeTurn, pending))
+                {
+                    pending.HandleId = handleId.Value;
+                    pending.LaunchStatus = SpeculativeLaunchStatus.Active;
+                }
+                else
+                {
+                    _ = _model.DiscardSpeculativeResponseAsync(handleId.Value);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on discard/interrupt.
+        }
+        catch
+        {
+            lock (_speculativeGate)
+            {
+                if (ReferenceEquals(_pendingSpeculativeTurn, pending))
+                {
+                    pending.LaunchStatus = SpeculativeLaunchStatus.Failed;
+                    pending.FailureReason = "speculative_failed";
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Evaluates context invariants <c>(frontmostPid, frontmostWindowHandle, liveDisplayHandle, memoryRevision)</c>.
+    /// Returns the miss reason string if any invariant diverged, or <c>null</c> when all match (PR #53).
+    /// </summary>
+    private string? VerifySpeculativeContextInvariants(PendingSpeculativeTurn pending)
+    {
+        int livePid = _desktop.ActiveExternalProcessId;
+        if (livePid != pending.FrontmostPid)
+            return "frontmost_changed";
+        if (CurrentFrontmostWindowHandle(livePid) != pending.FrontmostWindowHandle)
+            return "window_changed";
+        if (pending.DisplayHandle != 0)
+        {
+            nint liveDisplay = CurrentActiveDisplayHandle();
+            if (liveDisplay != 0 && liveDisplay != pending.DisplayHandle)
+                return "display_changed";
+        }
+        if (MemoryRevision != pending.MemoryRevision)
+            return "memory_changed";
+        return null;
+    }
+
+    private async Task<AgentTurnReport?> HandleFinalTranscriptWithPendingSpeculativeAsync(
+        string finalPrompt,
+        CancellationToken ct)
+    {
+        PendingSpeculativeTurn? pending;
+        lock (_speculativeGate)
+            pending = _pendingSpeculativeTurn;
+
+        if (pending is null)
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+
+        bool muted;
+        lock (_voiceStateGate)
+            muted = _voiceMuted;
+
+        if (TurnEpoch != pending.TurnEpoch || muted)
+        {
+            DiscardPendingSpeculative(reason: "cancelled");
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+        }
+
+        if (pending.LaunchStatus == SpeculativeLaunchStatus.Skipped)
+        {
+            lock (_speculativeGate)
+            {
+                if (ReferenceEquals(_pendingSpeculativeTurn, pending))
+                    _pendingSpeculativeTurn = null;
+            }
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+        }
+
+        // PR #53 Round-2 P1 fix: verify context invariants (app/window/display/memory) BEFORE strict text
+        // matching so a simultaneous text mismatch + window/display switch still invalidates stale speechOnset
+        // and forces a fresh post-switch screenshot!
+        if (VerifySpeculativeContextInvariants(pending) is { } contextMiss)
+        {
+            DiscardPendingSpeculative(reason: contextMiss);
+            ClearPrefetchedFrame();
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true).ConfigureAwait(false);
+        }
+
+        if (!PartialASRShadowEvaluator.MatchesForSpeculativePromotion(pending.PartialText, finalPrompt))
+        {
+            DiscardPendingSpeculative(reason: "text_mismatch");
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+        }
+
+        if (pending.LaunchStatus == SpeculativeLaunchStatus.Failed)
+        {
+            DiscardPendingSpeculative(reason: pending.FailureReason ?? "speculative_failed");
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+        }
+
+        double finalArrivedAtMonotonic = _monotonicNowProvider();
+        long verifyEpoch = TurnEpoch;
+        var promotionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        ulong promotionTaskId;
+
+        lock (_speculativeGate)
+        {
+            unchecked { _speculativePromotionTaskId++; }
+            promotionTaskId = _speculativePromotionTaskId;
+            TryCancel(_speculativePromotionCts);
+            _speculativePromotionCts = promotionCts;
+            _isPromotingSpeculative = true;
+        }
+
+        try
+        {
+            if (pending.LaunchStatus == SpeculativeLaunchStatus.Launching && pending.LaunchTask is { } launchTask)
+                await launchTask.WaitAsync(promotionCts.Token).ConfigureAwait(false);
+
+            bool stillMuted;
+            lock (_voiceStateGate)
+                stillMuted = _voiceMuted;
+
+            if (promotionCts.IsCancellationRequested || verifyEpoch != TurnEpoch || HasActiveTurn || stillMuted)
+            {
+                DiscardPendingSpeculative(reason: "cancelled");
+                return null;
+            }
+
+            PendingSpeculativeTurn? resolved;
+            lock (_speculativeGate)
+                resolved = ReferenceEquals(_pendingSpeculativeTurn, pending) ? pending : null;
+
+            if (resolved is null)
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+
+            if (resolved.LaunchStatus == SpeculativeLaunchStatus.Skipped)
+            {
+                lock (_speculativeGate)
+                {
+                    if (ReferenceEquals(_pendingSpeculativeTurn, resolved))
+                        _pendingSpeculativeTurn = null;
+                }
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+            }
+
+            if (VerifySpeculativeContextInvariants(resolved) is { } postAwaitContextMiss)
+            {
+                DiscardPendingSpeculative(reason: postAwaitContextMiss);
+                ClearPrefetchedFrame();
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true).ConfigureAwait(false);
+            }
+
+            lock (_speculativeGate)
+            {
+                if (ReferenceEquals(_pendingSpeculativeTurn, resolved))
+                    _pendingSpeculativeTurn = null;
+            }
+
+            if (resolved.LaunchStatus != SpeculativeLaunchStatus.Active || resolved.HandleId is not { } handleId)
+            {
+                _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId, new Dictionary<string, object?>
+                {
+                    ["hit"] = false,
+                    ["reason"] = resolved.FailureReason ?? "speculative_failed"
+                });
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+            }
+
+            SpeculativePromotionResult promotionResult = await _model.PromoteSpeculativeResponseAsync(handleId, promotionCts.Token)
+                .ConfigureAwait(false);
+
+            lock (_voiceStateGate)
+                stillMuted = _voiceMuted;
+
+            if (promotionCts.IsCancellationRequested || verifyEpoch != TurnEpoch || HasActiveTurn || stillMuted)
+            {
+                if (promotionResult.Promoted)
+                    await _model.CancelPromotedSpeculativeResponseAsync(handleId).ConfigureAwait(false);
+                return null;
+            }
+
+            if (!promotionResult.Promoted || promotionResult.Snapshot is not { } snapshot)
+            {
+                _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId, new Dictionary<string, object?>
+                {
+                    ["hit"] = false,
+                    ["reason"] = promotionResult.FailureReason ?? "speculative_failed"
+                });
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+            }
+
+            double headStartMs = Math.Round(Math.Max(0.0, (finalArrivedAtMonotonic - resolved.LaunchedAtMonotonic) * 1000.0), 1, MidpointRounding.AwayFromZero);
+            _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId + 1, new Dictionary<string, object?>
+            {
+                ["hit"] = true,
+                ["head_start_ms"] = headStartMs,
+                ["buffered_chars"] = snapshot.BufferedCharCount
+            });
+
+            var promotedContext = new PromotedSpeculativeContext(
+                snapshot,
+                resolved.Frame,
+                resolved.PeekedMemoryNoticeCount,
+                resolved.PeekedInterruptedActionSummary);
+
+            lock (_speculativeGate)
+            {
+                if (_speculativePromotionTaskId == promotionTaskId)
+                {
+                    _isPromotingSpeculative = false;
+                    _speculativePromotionCts = null;
+                }
+            }
+
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: promotedContext, forceFreshCapture: false)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (promotionCts.IsCancellationRequested)
+        {
+            DiscardPendingSpeculative(reason: "cancelled");
+            return null;
+        }
+        finally
+        {
+            lock (_speculativeGate)
+            {
+                if (_speculativePromotionTaskId == promotionTaskId)
+                {
+                    _isPromotingSpeculative = false;
+                    _speculativePromotionCts = null;
+                }
+            }
+            promotionCts.Dispose();
+        }
+    }
+}

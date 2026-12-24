@@ -35,6 +35,8 @@ public sealed class DesktopCanvasWindow : Window
     private readonly Canvas _cardLayer;
     private readonly InkCloseHoverController _inkCloseController;
     private readonly HashSet<string> _animatedLabelIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, double> _labelAppearTimesSec = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<LabelSceneItem>> _stashedFormalLabelsByStreamingId = new(StringComparer.OrdinalIgnoreCase);
     private int _activeWipeExits;
 
     public const int LeftToRightWipeExitDurationMs = 67;
@@ -81,6 +83,11 @@ public sealed class DesktopCanvasWindow : Window
     /// Raised when the user dismisses a floating label / ink text1 pill via the hover-close (`×`) button (PR #40).
     /// </summary>
     public event Action<string>? LabelDismissed;
+
+    /// <summary>
+    /// Raised when a live streaming <c>ink text1</c> pill is dismissed by user hover-close or click (PR #50).
+    /// </summary>
+    public event Action<string>? StreamingInkTextDismissed;
 
     /// <summary>
     /// Active captured display handle used to scope desktop shapes, labels, and platters per display
@@ -186,8 +193,11 @@ public sealed class DesktopCanvasWindow : Window
         var removed = _labels[idx];
         _labels.RemoveAt(idx);
         _animatedLabelIds.Remove(removed.Id);
-        StartWipeExitForLabelsOnUi([removed]);
+        _stashedFormalLabelsByStreamingId.Remove(removed.Id);
+        StartExitForLabelsOnUi([removed]);
         CommitSceneChangeOnUi();
+        if (removed.IsStreaming)
+            StreamingInkTextDismissed?.Invoke(removed.Id);
         return true;
     });
 
@@ -557,7 +567,8 @@ public sealed class DesktopCanvasWindow : Window
         double desktopLeft = 0,
         double desktopTop = 0,
         double desktopWidth = 1280,
-        double desktopHeight = 720) => RunOnUi(() =>
+        double desktopHeight = 720,
+        bool isStreaming = false) => RunOnUi(() =>
     {
         string id = string.IsNullOrWhiteSpace(action.Id) ? $"label-{_nextLabelSeq++}" : action.Id.Trim();
         string? effectiveCanvasId = !string.IsNullOrWhiteSpace(action.CanvasId)
@@ -598,14 +609,20 @@ public sealed class DesktopCanvasWindow : Window
             desktopTop,
             deskW,
             deskH,
-            DisplayHandle: effectiveCanvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null);
+            DisplayHandle: effectiveCanvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null,
+            IsStreaming: isStreaming);
 
-        // PR #25: overlap replacement for `ink text1` entries using estimated picture-space pill bounds,
-        // isolating desktop pills from canvas-scoped entries (and distinct canvases from each other).
+        // PR #25 + #50: overlap replacement for `ink text1` entries using estimated picture-space pill bounds.
+        // While streaming (`isStreaming == true`), stash overlapping formal committed labels rather than deleting them
+        // permanently so cancelling/aborting before finalization restores prior formal labels cleanly!
         if (item.IsInkText)
         {
             var newBounds = InkTextLayout.EstimatePictureBounds(
                 item.PictureX, item.PictureY, item.Text, item.PictureFontSize, item.BackgroundEnabled, item.PictureWidth);
+            List<LabelSceneItem>? stash = null;
+            if (isStreaming && _stashedFormalLabelsByStreamingId.TryGetValue(id, out var existingStash))
+                stash = existingStash;
+
             for (int i = _labels.Count - 1; i >= 0; i--)
             {
                 var existing = _labels[i];
@@ -613,14 +630,32 @@ public sealed class DesktopCanvasWindow : Window
                     continue;
                 if (!string.Equals(existing.CanvasId, item.CanvasId, StringComparison.OrdinalIgnoreCase))
                     continue;
+                if (existing.CanvasId is null && existing.DisplayHandle != item.DisplayHandle)
+                    continue;
 
                 var existingBounds = InkTextLayout.EstimatePictureBounds(
                     existing.PictureX, existing.PictureY, existing.Text, existing.PictureFontSize, existing.BackgroundEnabled, existing.PictureWidth);
                 if (existingBounds.Intersects(newBounds))
                 {
+                    if (isStreaming && !existing.IsStreaming)
+                    {
+                        stash ??= [];
+                        if (!stash.Any(s => string.Equals(s.Id, existing.Id, StringComparison.OrdinalIgnoreCase)))
+                            stash.Add(existing);
+                    }
                     _animatedLabelIds.Remove(existing.Id);
                     _labels.RemoveAt(i);
                 }
+            }
+
+            if (isStreaming)
+            {
+                if (stash is { Count: > 0 })
+                    _stashedFormalLabelsByStreamingId[id] = stash;
+            }
+            else
+            {
+                _stashedFormalLabelsByStreamingId.Remove(id);
             }
         }
 
@@ -628,13 +663,84 @@ public sealed class DesktopCanvasWindow : Window
             string.Equals(l.Id, id, StringComparison.OrdinalIgnoreCase) &&
             (l.CanvasId != null || l.DisplayHandle == item.DisplayHandle));
         if (existingIndex >= 0)
+        {
             _labels[existingIndex] = item;
+        }
         else
+        {
             _labels.Add(item);
+            if (!_labelAppearTimesSec.ContainsKey(id))
+                _labelAppearTimesSec[id] = MonotonicNowSeconds();
+        }
 
         CommitSceneChangeOnUi();
         return id;
     });
+
+    /// <summary>
+    /// Cancels a specific unfinalized streaming <c>ink text1</c> label (<c>IsStreaming == true</c>),
+    /// restores any overlapping formal labels stashed when that preview started, and fades out smoothly (PR #50).
+    /// </summary>
+    public bool CancelStreamingInkText(string id) => RunOnUi(() =>
+    {
+        if (string.IsNullOrWhiteSpace(id))
+            return false;
+        string trimmed = id.Trim();
+        var departing = _labels.Where(l => l.IsStreaming && string.Equals(l.Id, trimmed, StringComparison.OrdinalIgnoreCase)).ToList();
+        bool hadStash = _stashedFormalLabelsByStreamingId.ContainsKey(trimmed);
+        if (departing.Count == 0 && !hadStash)
+            return false;
+
+        foreach (var item in departing)
+        {
+            _labels.Remove(item);
+            _animatedLabelIds.Remove(item.Id);
+        }
+        RestoreStashedFormalLabelsOnUi(trimmed);
+        if (departing.Count > 0)
+            StartExitForLabelsOnUi(departing);
+        CommitSceneChangeOnUi();
+        return true;
+    });
+
+    /// <summary>
+    /// Cancels all unfinalized streaming <c>ink text1</c> previews across all displays and restores
+    /// any stashed formal labels without disturbing already-finalized pills (PR #50).
+    /// </summary>
+    public IReadOnlyList<string> CancelAllStreamingInkTexts() => RunOnUi(() =>
+    {
+        var departing = _labels.Where(static l => l.IsStreaming).ToList();
+        var stashOnlyIds = _stashedFormalLabelsByStreamingId.Keys.ToList();
+        if (departing.Count == 0 && stashOnlyIds.Count == 0)
+            return (IReadOnlyList<string>)Array.Empty<string>();
+
+        var removedIds = new List<string>(departing.Count);
+        foreach (var item in departing)
+        {
+            _labels.Remove(item);
+            _animatedLabelIds.Remove(item.Id);
+            removedIds.Add(item.Id);
+            RestoreStashedFormalLabelsOnUi(item.Id);
+        }
+        foreach (string orphanId in stashOnlyIds)
+            RestoreStashedFormalLabelsOnUi(orphanId);
+
+        if (departing.Count > 0)
+            StartExitForLabelsOnUi(departing);
+        CommitSceneChangeOnUi();
+        return (IReadOnlyList<string>)removedIds;
+    });
+
+    private void RestoreStashedFormalLabelsOnUi(string streamingId)
+    {
+        if (!_stashedFormalLabelsByStreamingId.Remove(streamingId, out var stashed) || stashed.Count == 0)
+            return;
+        foreach (var prior in stashed)
+        {
+            if (!_labels.Any(l => string.Equals(l.Id, prior.Id, StringComparison.OrdinalIgnoreCase)))
+                _labels.Add(prior);
+        }
+    }
 
     /// <summary>
     /// Clears stale desktop-scoped `ink text1` entries across all displays while preserving non-text strokes,
@@ -642,6 +748,17 @@ public sealed class DesktopCanvasWindow : Window
     /// </summary>
     public IReadOnlyList<string> ClearDesktopInkTexts() => RunOnUi(() =>
     {
+        foreach (string key in _stashedFormalLabelsByStreamingId.Keys.ToArray())
+        {
+            var keptStashed = _stashedFormalLabelsByStreamingId[key]
+                .Where(static l => !l.IsInkText || !string.IsNullOrWhiteSpace(l.CanvasId))
+                .ToList();
+            if (keptStashed.Count == 0)
+                _stashedFormalLabelsByStreamingId.Remove(key);
+            else
+                _stashedFormalLabelsByStreamingId[key] = keptStashed;
+        }
+
         var departing = _labels.Where(static l => l.IsInkText && string.IsNullOrWhiteSpace(l.CanvasId)).ToList();
         if (departing.Count == 0)
             return (IReadOnlyList<string>)Array.Empty<string>();
@@ -651,10 +768,11 @@ public sealed class DesktopCanvasWindow : Window
         {
             _labels.Remove(item);
             _animatedLabelIds.Remove(item.Id);
+            _stashedFormalLabelsByStreamingId.Remove(item.Id);
             removedIds.Add(item.Id);
         }
 
-        StartWipeExitForLabelsOnUi(departing);
+        StartExitForLabelsOnUi(departing);
         CommitSceneChangeOnUi();
         return (IReadOnlyList<string>)removedIds;
     });
@@ -683,8 +801,11 @@ public sealed class DesktopCanvasWindow : Window
             {
                 _labels.RemoveAt(i);
                 _animatedLabelIds.Remove(entry.Id);
-                StartWipeExitForLabelsOnUi([entry]);
+                _stashedFormalLabelsByStreamingId.Remove(entry.Id);
+                StartExitForLabelsOnUi([entry]);
                 CommitSceneChangeOnUi();
+                if (entry.IsStreaming)
+                    StreamingInkTextDismissed?.Invoke(entry.Id);
                 return entry.Id;
             }
         }
@@ -721,8 +842,11 @@ public sealed class DesktopCanvasWindow : Window
             {
                 _labels.RemoveAt(i);
                 _animatedLabelIds.Remove(entry.Id);
-                StartWipeExitForLabelsOnUi([entry]);
+                _stashedFormalLabelsByStreamingId.Remove(entry.Id);
+                StartExitForLabelsOnUi([entry]);
                 CommitSceneChangeOnUi();
+                if (entry.IsStreaming)
+                    StreamingInkTextDismissed?.Invoke(entry.Id);
                 return entry.Id;
             }
         }
@@ -752,11 +876,12 @@ public sealed class DesktopCanvasWindow : Window
     public int ClearLabels() => RunOnUi(() =>
     {
         int removed = _labels.Count;
+        _stashedFormalLabelsByStreamingId.Clear();
         if (removed == 0) return 0;
         var departing = _labels.ToList();
         _labels.Clear();
         _animatedLabelIds.Clear();
-        StartWipeExitForLabelsOnUi(departing);
+        StartExitForLabelsOnUi(departing);
         CommitSceneChangeOnUi();
         return removed;
     });
@@ -1083,11 +1208,13 @@ public sealed class DesktopCanvasWindow : Window
             case "all":
                 removed = _highlights.Count + _cards.Count + _labels.Count + _shapes.Count + _platters.Count + _canvases.Count;
                 if (_labels.Count > 0)
-                    StartWipeExitForLabelsOnUi(_labels.ToList());
+                    StartExitForLabelsOnUi(_labels.ToList());
                 _highlights.Clear();
                 _cards.Clear();
                 _labels.Clear();
                 _animatedLabelIds.Clear();
+                _labelAppearTimesSec.Clear();
+                _stashedFormalLabelsByStreamingId.Clear();
                 _shapes.Clear();
                 _platters.Clear();
                 _canvases.Clear();
@@ -1109,9 +1236,11 @@ public sealed class DesktopCanvasWindow : Window
             case "text":
                 removed = _labels.Count;
                 if (_labels.Count > 0)
-                    StartWipeExitForLabelsOnUi(_labels.ToList());
+                    StartExitForLabelsOnUi(_labels.ToList());
                 _labels.Clear();
                 _animatedLabelIds.Clear();
+                _labelAppearTimesSec.Clear();
+                _stashedFormalLabelsByStreamingId.Clear();
                 break;
 
             case "platters":
@@ -2072,10 +2201,12 @@ public sealed class DesktopCanvasWindow : Window
             : ParseOverlayColor(item.Color, defaultTextColor);
 
         // Fit-content max width scales past 520pt for enlarged fonts up to 120pt (macOS 2263f1f & b14129f).
+        // Empty streaming pill uses a single-space blueprint height while entrance choreography plays (PR #50).
         double maxTextWidth = Math.Max(520.0, fontSize * 8.0);
+        string displayText = item.IsStreaming && string.IsNullOrEmpty(item.Text) ? " " : item.Text;
         var textBlock = new TextBlock
         {
-            Text = item.Text,
+            Text = displayText,
             FontFamily = UiFontFamily,
             FontSize = fontSize,
             FontWeight = fontWeight,
@@ -2151,41 +2282,75 @@ public sealed class DesktopCanvasWindow : Window
         return (visual, pos);
     }
 
+    private static double MonotonicNowSeconds() =>
+        System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
+
     /// <summary>
-    /// Plays macOS c3d93d0 crisp 67ms left-to-right clip-mask wipe sweep when labels are removed or cleared.
+    /// Plays macOS c3d93d0 crisp 67ms left-to-right clip-mask wipe sweep for settled labels,
+    /// OR clean fade+shrink exit without snapping to settled full text when an early <c>&lt;265ms</c>
+    /// or live streaming <c>ink text1</c> pill is cancelled before finalization (PR #50).
     /// </summary>
-    private void StartWipeExitForLabelsOnUi(List<LabelSceneItem> departing)
+    private void StartExitForLabelsOnUi(List<LabelSceneItem> departing)
     {
         if (departing.Count == 0 || !IsVisible)
             return;
 
+        double now = MonotonicNowSeconds();
         var (m11, m22) = GetDeviceToDipScaleOnUi();
         foreach (var item in departing)
         {
+            double? appearTime = _labelAppearTimesSec.Remove(item.Id, out double firstSeen) ? firstSeen : null;
+            double elapsedAtCancel = appearTime.HasValue ? Math.Max(0.0, now - appearTime.Value) : 0.0;
+            bool useStreamingCancelFade = item.IsStreaming ||
+                (item.IsInkText && appearTime.HasValue && elapsedAtCancel < InkTextPillTiming.Default.MiniPillEnd);
+
             var (visual, pos) = BuildLabelVisual(item, m11, m22);
             visual.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             double w = Math.Max(24.0, visual.DesiredSize.Width + 16.0);
             double h = Math.Max(16.0, visual.DesiredSize.Height + 16.0);
 
-            var clip = new RectangleGeometry(new Rect(0, 0, w, h));
-            visual.Clip = clip;
             Canvas.SetLeft(visual, pos.X);
             Canvas.SetTop(visual, pos.Y);
             _exitingLabelLayer.Children.Add(visual);
             _activeWipeExits++;
 
-            var wipe = new RectAnimation(
-                new Rect(0, 0, w, h),
-                new Rect(w, 0, 0, h),
-                new Duration(TimeSpan.FromMilliseconds(LeftToRightWipeExitDurationMs)));
-            wipe.Completed += (_, _) =>
+            if (useStreamingCancelFade)
             {
-                _exitingLabelLayer.Children.Remove(visual);
-                _activeWipeExits = Math.Max(0, _activeWipeExits - 1);
-                if (!_isDisposed && !HasAnyVisibleItems() && _activeWipeExits == 0 && IsVisible)
-                    Hide();
-            };
-            clip.BeginAnimation(RectangleGeometry.RectProperty, wipe);
+                var scale = new ScaleTransform(1.0, 1.0);
+                visual.RenderTransformOrigin = new Point(0.0, 0.5);
+                visual.RenderTransform = scale;
+                var dur = new Duration(TimeSpan.FromMilliseconds(LeftToRightWipeExitDurationMs));
+                var fade = new DoubleAnimation(1.0, 0.0, dur);
+                var shrinkX = new DoubleAnimation(1.0, 0.88, dur);
+                var shrinkY = new DoubleAnimation(1.0, 0.88, dur);
+                fade.Completed += (_, _) =>
+                {
+                    _exitingLabelLayer.Children.Remove(visual);
+                    _activeWipeExits = Math.Max(0, _activeWipeExits - 1);
+                    if (!_isDisposed && !HasAnyVisibleItems() && _activeWipeExits == 0 && IsVisible)
+                        Hide();
+                };
+                visual.BeginAnimation(OpacityProperty, fade);
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrinkX);
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrinkY);
+            }
+            else
+            {
+                var clip = new RectangleGeometry(new Rect(0, 0, w, h));
+                visual.Clip = clip;
+                var wipe = new RectAnimation(
+                    new Rect(0, 0, w, h),
+                    new Rect(w, 0, 0, h),
+                    new Duration(TimeSpan.FromMilliseconds(LeftToRightWipeExitDurationMs)));
+                wipe.Completed += (_, _) =>
+                {
+                    _exitingLabelLayer.Children.Remove(visual);
+                    _activeWipeExits = Math.Max(0, _activeWipeExits - 1);
+                    if (!_isDisposed && !HasAnyVisibleItems() && _activeWipeExits == 0 && IsVisible)
+                        Hide();
+                };
+                clip.BeginAnimation(RectangleGeometry.RectProperty, wipe);
+            }
         }
     }
 

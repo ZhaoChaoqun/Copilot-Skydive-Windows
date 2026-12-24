@@ -42,7 +42,7 @@ public sealed class AzureResponses : IDisposable
         if (string.IsNullOrWhiteSpace(question) || question.Length > 4000)
             throw new AssistantException("请填写 1 到 4000 个字符的问题。");
         if (image != null) ValidateImage(image);
-        var authorization = await connection.AuthorizeAsync(cancellation).ConfigureAwait(false);
+        var authHeaders = await connection.GetWebSocketAuthHeadersAsync(cancellation).ConfigureAwait(false);
         if (screen != null)
         {
             screen.RequireCurrent(cancellation);
@@ -60,7 +60,14 @@ public sealed class AzureResponses : IDisposable
         for (int attempt = 0; ; attempt++)
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
-            request.Headers.Authorization = authorization;
+            foreach (var (key, value) in authHeaders)
+            {
+                if (key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) &&
+                    AuthenticationHeaderValue.TryParse(value, out var parsedAuth))
+                    request.Headers.Authorization = parsedAuth;
+                else
+                    request.Headers.TryAddWithoutValidation(key, value);
+            }
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
             request.Content = new ByteArrayContent(body);
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");

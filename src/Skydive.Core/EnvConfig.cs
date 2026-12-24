@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 
 namespace Skydive.Core;
 
@@ -10,11 +11,18 @@ public enum TerraImageDetail
 }
 
 /// <summary>
-/// Centralized, testable runtime environment configuration parser aligned with macOS EnvConfig
-/// (PR #33 capture width &amp; image detail, PR #39 far-field/active-turn VAD floors, PR #42 pointer marker &amp; overlay capturable).
+/// Centralized, testable runtime environment configuration &amp; <c>.env</c> loader aligned 1:1 with macOS <c>EnvConfig</c>
+/// (dotenv parsing &amp; search-path precedence, <c>AZURE_OPENAI_ENDPOINT</c> / <c>AZURE_OPENAI_API_KEY</c>,
+/// PR #33 capture width &amp; image detail, PR #39 far-field/active-turn VAD floors, PR #42 pointer marker &amp; overlay capturable,
+/// PR #48 stepped Smart-Turn, PR #49 KV warmup, PR #53 speculative Partial ASR).
 /// </summary>
 public static class SkydiveEnvConfig
 {
+    public const string AzureEndpointEnvVar = "AZURE_OPENAI_ENDPOINT";
+    public const string AzureApiKeyEnvVar = "AZURE_OPENAI_API_KEY";
+    public const string TerraModelEnvVar = "SKYDIVE_TERRA_MODEL";
+    public const string TranscriptionModelEnvVar = "SKYDIVE_TRANSCRIPTION_MODEL";
+    public const string TranscriptionUrlEnvVar = "SKYDIVE_TRANSCRIPTION_URL";
     public const string CaptureMaxWidthEnvVar = "SKYDIVE_CAPTURE_MAX_WIDTH";
     public const string ImageDetailEnvVar = "SKYDIVE_IMAGE_DETAIL";
     public const string VadMinUtterancePeakRmsEnvVar = "SKYDIVE_VAD_MIN_UTTERANCE_PEAK_RMS";
@@ -25,6 +33,7 @@ public static class SkydiveEnvConfig
     public const string SmartTurnEarlyMinSilenceMsEnvVar = "SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS";
     public const string SmartTurnEarlyThresholdEnvVar = "SKYDIVE_SMART_TURN_EARLY_THRESHOLD";
     public const string KvWarmupEnvVar = "SKYDIVE_KV_WARMUP";
+    public const string SpeculativePartialAsrEnvVar = "SKYDIVE_SPECULATIVE_PARTIAL_ASR";
 
     /// <summary>Phase 0 benchmark sweet spot (`1056px`): cuts uncached vision tokens ~42% while preserving coordinate accuracy (PR #33).</summary>
     public const int DefaultCaptureMaxWidth = 1056;
@@ -41,9 +50,293 @@ public static class SkydiveEnvConfig
     /// <summary>High-confidence completion probability threshold in [0, 1] required for early stepped Smart-Turn commits (PR #48).</summary>
     public const double DefaultSmartTurnEarlyThreshold = 0.92;
 
+    private static readonly object DotEnvGate = new();
+    private static IReadOnlyDictionary<string, string>? _cachedDotEnv;
+    private static IReadOnlyList<string>? _dotEnvSearchPathsOverride;
+
+    /// <summary>
+    /// Returns the default <c>.env</c> search paths in low-to-high precedence order:
+    /// 1. <c>%LocalAppData%\CopilotSkydive\.env</c>
+    /// 2. <c>AppContext.BaseDirectory\.env</c>
+    /// 3. Parent of current working directory <c>.env</c>
+    /// 4. Current working directory <c>.env</c>
+    /// Process environment variables (<see cref="Environment.GetEnvironmentVariable(string)"/>) always take highest precedence.
+    /// </summary>
+    public static IReadOnlyList<string> DefaultDotEnvSearchPaths(
+        string? localAppDataDir = null,
+        string? baseDirectory = null,
+        string? currentDirectory = null)
+    {
+        var paths = new List<string>(4);
+        string localAppData = string.IsNullOrWhiteSpace(localAppDataDir)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+            : localAppDataDir;
+        if (!string.IsNullOrWhiteSpace(localAppData))
+            AddUniquePath(paths, Path.Combine(localAppData, "CopilotSkydive", ".env"));
+
+        string baseDir = string.IsNullOrWhiteSpace(baseDirectory) ? AppContext.BaseDirectory : baseDirectory;
+        if (!string.IsNullOrWhiteSpace(baseDir))
+            AddUniquePath(paths, Path.Combine(baseDir, ".env"));
+
+        string cwd = string.IsNullOrWhiteSpace(currentDirectory) ? Environment.CurrentDirectory : currentDirectory;
+        if (!string.IsNullOrWhiteSpace(cwd))
+        {
+            string? parent = Directory.GetParent(cwd)?.FullName;
+            if (!string.IsNullOrWhiteSpace(parent))
+                AddUniquePath(paths, Path.Combine(parent, ".env"));
+            AddUniquePath(paths, Path.Combine(cwd, ".env"));
+        }
+
+        return paths;
+    }
+
+    private static void AddUniquePath(List<string> list, string candidate)
+    {
+        try
+        {
+            string full = Path.GetFullPath(candidate);
+            if (!list.Any(existing => string.Equals(existing, full, StringComparison.OrdinalIgnoreCase)))
+                list.Add(full);
+        }
+        catch
+        {
+            // Ignore malformed path segments.
+        }
+    }
+
+    /// <summary>
+    /// Parses a standard <c>.env</c> file following macOS <c>EnvConfig.parseDotEnv</c> rules:
+    /// skips blank and <c>#</c> comment lines, strips optional leading <c>export </c>, preserves internal <c>#</c>
+    /// and escapes in quoted values, and strips whitespace-preceded inline <c>#</c> comments in unquoted values
+    /// while preserving hex colors (<c>COLOR=#00ff00</c>) and URL fragments.
+    /// </summary>
+    public static Dictionary<string, string> ParseDotEnv(string? content)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (string.IsNullOrEmpty(content))
+            return result;
+
+        using var reader = new StringReader(content);
+        string? rawLine;
+        while ((rawLine = reader.ReadLine()) is not null)
+        {
+            string line = rawLine.Trim();
+            if (line.Length == 0 || line[0] == '#')
+                continue;
+
+            string cleanLine = line.StartsWith("export ", StringComparison.Ordinal)
+                ? line[7..]
+                : line;
+            int eq = cleanLine.IndexOf('=');
+            if (eq <= 0)
+                continue;
+
+            string key = cleanLine[..eq].Trim();
+            if (key.Length == 0)
+                continue;
+
+            string rawVal = cleanLine[(eq + 1)..];
+            result[key] = ParseDotEnvValue(rawVal);
+        }
+
+        return result;
+    }
+
+    internal static string ParseDotEnvValue(string raw)
+    {
+        string trimmed = raw.Trim();
+        if (trimmed.Length == 0)
+            return string.Empty;
+
+        char first = trimmed[0];
+        if (first is '"' or '\'')
+        {
+            char quote = first;
+            var sb = new StringBuilder(trimmed.Length);
+            bool closed = false;
+            for (int i = 1; i < trimmed.Length; i++)
+            {
+                char ch = trimmed[i];
+                if (quote == '"' && ch == '\\' && i + 1 < trimmed.Length)
+                {
+                    char esc = trimmed[++i];
+                    switch (esc)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'r': sb.Append('\r'); break;
+                        default:
+                            sb.Append('\\');
+                            sb.Append(esc);
+                            break;
+                    }
+                    continue;
+                }
+                if (ch == quote)
+                {
+                    closed = true;
+                    break;
+                }
+                sb.Append(ch);
+            }
+            return closed ? sb.ToString() : trimmed;
+        }
+
+        if (trimmed == "#" || trimmed.StartsWith("# ", StringComparison.Ordinal) || trimmed.StartsWith("#\t", StringComparison.Ordinal))
+            return string.Empty;
+
+        bool prevWasWhitespace = false;
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char ch = raw[i];
+            if (ch == '#' && prevWasWhitespace)
+                return raw[..i].Trim();
+            prevWasWhitespace = ch is ' ' or '\t';
+        }
+        return trimmed;
+    }
+
+    /// <summary>
+    /// Loads and merges <c>.env</c> files from <paramref name="searchPaths"/> in low-to-high precedence order
+    /// (later files override earlier files; unreadable or missing files are skipped cleanly).
+    /// </summary>
+    public static Dictionary<string, string> LoadDotEnvValues(IEnumerable<string>? searchPaths = null)
+    {
+        var merged = new Dictionary<string, string>(StringComparer.Ordinal);
+        IEnumerable<string> paths = searchPaths ?? DefaultDotEnvSearchPaths();
+        foreach (string path in paths)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                continue;
+            try
+            {
+                if (!File.Exists(path))
+                    continue;
+                string content = File.ReadAllText(path, Encoding.UTF8);
+                foreach (var kv in ParseDotEnv(content))
+                    merged[kv.Key] = kv.Value;
+            }
+            catch
+            {
+                // Ignore unreadable .env files safely.
+            }
+        }
+        return merged;
+    }
+
+    /// <summary>
+    /// Creates a deterministic environment reader that layers <paramref name="searchPaths"/> (low-to-high)
+    /// beneath <paramref name="processEnvReader"/> (highest precedence).
+    /// </summary>
+    public static Func<string, string?> CreateReader(
+        IEnumerable<string> searchPaths,
+        Func<string, string?>? processEnvReader = null)
+    {
+        var dotEnv = LoadDotEnvValues(searchPaths);
+        return key =>
+        {
+            if (processEnvReader is not null)
+            {
+                string? procVal = processEnvReader(key);
+                if (!string.IsNullOrEmpty(procVal))
+                    return procVal;
+            }
+            return dotEnv.TryGetValue(key, out string? fileVal) && !string.IsNullOrEmpty(fileVal)
+                ? fileVal
+                : null;
+        };
+    }
+
+    internal static void SetDotEnvSearchPathsForTesting(IReadOnlyList<string>? paths)
+    {
+        lock (DotEnvGate)
+        {
+            _dotEnvSearchPathsOverride = paths;
+            _cachedDotEnv = null;
+        }
+    }
+
+    internal static void ReloadDotEnvCache()
+    {
+        lock (DotEnvGate)
+            _cachedDotEnv = null;
+    }
+
+    /// <summary>
+    /// Unified runtime lookup checking process environment variables FIRST (highest precedence),
+    /// then lazily cached <c>.env</c> files from <see cref="DefaultDotEnvSearchPaths"/>.
+    /// Under test harnesses, ambient host <c>.env</c> files are skipped unless an explicit override was installed via
+    /// <see cref="SetDotEnvSearchPathsForTesting"/> so developer-local <c>.env</c> files never pollute offline tests.
+    /// </summary>
+    public static string? GetValue(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+            return null;
+
+        string? procVal = Environment.GetEnvironmentVariable(key);
+        if (!string.IsNullOrEmpty(procVal))
+            return procVal;
+
+        IReadOnlyDictionary<string, string> dotEnv;
+        lock (DotEnvGate)
+        {
+            if (_cachedDotEnv is null)
+            {
+                if (_dotEnvSearchPathsOverride is not null)
+                    _cachedDotEnv = LoadDotEnvValues(_dotEnvSearchPathsOverride);
+                else if (TelemetryLogger.IsRunningUnderTestHarness)
+                    _cachedDotEnv = new Dictionary<string, string>(StringComparer.Ordinal);
+                else
+                    _cachedDotEnv = LoadDotEnvValues(DefaultDotEnvSearchPaths());
+            }
+            dotEnv = _cachedDotEnv;
+        }
+
+        return dotEnv.TryGetValue(key, out string? fileVal) && !string.IsNullOrEmpty(fileVal)
+            ? fileVal
+            : null;
+    }
+
+    public static string? ResolveAzureEndpoint(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(AzureEndpointEnvVar);
+        return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+    }
+
+    public static string? ResolveAzureApiKey(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(AzureApiKeyEnvVar);
+        return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+    }
+
+    public static string ResolveTerraModel(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(TerraModelEnvVar);
+        return string.IsNullOrWhiteSpace(raw) ? AzureConnection.DefaultChatModel : raw.Trim();
+    }
+
+    public static string ResolveTranscriptionModel(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(TranscriptionModelEnvVar);
+        return string.IsNullOrWhiteSpace(raw) ? AzureConnection.DefaultSpeechModel : raw.Trim();
+    }
+
+    public static string? ResolveTranscriptionUrl(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(TranscriptionUrlEnvVar);
+        return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+    }
+
     public static int ResolveCaptureMaxWidth(Func<string, string?>? envReader = null)
     {
-        envReader ??= Environment.GetEnvironmentVariable;
+        envReader ??= GetValue;
         return ParseCaptureMaxWidth(envReader(CaptureMaxWidthEnvVar));
     }
 
@@ -59,7 +352,7 @@ public static class SkydiveEnvConfig
 
     public static TerraImageDetail ResolveImageDetail(Func<string, string?>? envReader = null)
     {
-        envReader ??= Environment.GetEnvironmentVariable;
+        envReader ??= GetValue;
         return ParseImageDetail(envReader(ImageDetailEnvVar));
     }
 
@@ -86,13 +379,13 @@ public static class SkydiveEnvConfig
 
     public static double ResolveVadMinUtterancePeakRms(Func<string, string?>? envReader = null)
     {
-        envReader ??= Environment.GetEnvironmentVariable;
+        envReader ??= GetValue;
         return ParseVadPeakRms(envReader(VadMinUtterancePeakRmsEnvVar), DefaultVadMinUtterancePeakRms);
     }
 
     public static double ResolveVadActiveTurnMinPeakRms(Func<string, string?>? envReader = null)
     {
-        envReader ??= Environment.GetEnvironmentVariable;
+        envReader ??= GetValue;
         return ParseVadPeakRms(envReader(VadActiveTurnMinPeakRmsEnvVar), DefaultVadActiveTurnMinPeakRms);
     }
 
@@ -109,13 +402,13 @@ public static class SkydiveEnvConfig
 
     public static bool ResolvePointerMarkerEnabled(Func<string, string?>? envReader = null)
     {
-        envReader ??= Environment.GetEnvironmentVariable;
+        envReader ??= GetValue;
         return ParseBoolDefaultTrue(envReader(PointerMarkerEnvVar));
     }
 
     public static bool ResolveOverlayCapturable(Func<string, string?>? envReader = null)
     {
-        envReader ??= Environment.GetEnvironmentVariable;
+        envReader ??= GetValue;
         return ParseBoolDefaultTrue(envReader(OverlayCapturableEnvVar));
     }
 
@@ -126,7 +419,7 @@ public static class SkydiveEnvConfig
     /// </summary>
     public static ClickEffectStyle? ResolveClickEffectStyle(Func<string, string?>? envReader = null)
     {
-        envReader ??= Environment.GetEnvironmentVariable;
+        envReader ??= GetValue;
         string? raw = envReader(ClickEffectStyleEnvVar);
         return ClickEffectStyleExtensions.TryParse(raw, out var style) ? style : null;
     }
@@ -137,7 +430,7 @@ public static class SkydiveEnvConfig
     /// </summary>
     public static int? ResolveSmartTurnEarlyMinSilenceMsOverride(Func<string, string?>? envReader = null)
     {
-        envReader ??= Environment.GetEnvironmentVariable;
+        envReader ??= GetValue;
         string? raw = envReader(SmartTurnEarlyMinSilenceMsEnvVar);
         if (string.IsNullOrWhiteSpace(raw))
             return null;
@@ -167,7 +460,7 @@ public static class SkydiveEnvConfig
     /// </summary>
     public static double? ResolveSmartTurnEarlyThresholdOverride(Func<string, string?>? envReader = null)
     {
-        envReader ??= Environment.GetEnvironmentVariable;
+        envReader ??= GetValue;
         string? raw = envReader(SmartTurnEarlyThresholdEnvVar);
         if (string.IsNullOrWhiteSpace(raw))
             return null;
@@ -189,8 +482,21 @@ public static class SkydiveEnvConfig
     /// </summary>
     public static bool ResolveKvWarmupEnabled(Func<string, string?>? envReader = null)
     {
-        envReader ??= Environment.GetEnvironmentVariable;
+        envReader ??= GetValue;
         return ParseBoolDefaultTrue(envReader(KvWarmupEnvVar));
+    }
+
+    /// <summary>
+    /// Enables isolated Partial ASR speculative inference with a Final verification gate
+    /// (<c>SKYDIVE_SPECULATIVE_PARTIAL_ASR</c>, default <c>true</c>; <c>"0"</c>/<c>"false"</c>/<c>"off"</c>/<c>"no"</c>/<c>"disabled"</c> disables) (PR #53).
+    /// </summary>
+    public static bool ResolveSpeculativePartialAsrEnabled(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(SpeculativePartialAsrEnvVar);
+        if (string.IsNullOrWhiteSpace(raw))
+            return true;
+        return raw.Trim().ToLowerInvariant() is not ("0" or "false" or "off" or "no" or "disabled");
     }
 
     private static bool ParseBoolDefaultTrue(string? raw)

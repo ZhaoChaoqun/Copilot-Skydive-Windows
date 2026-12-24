@@ -485,6 +485,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             "clear_shapes" => new WireCommand(lineIndex, line, "clear_shapes", ParseNoArgs(line, "clear_shapes", static () => new ClearOverlayAction("shapes"))),
             "style_answer" => new WireCommand(lineIndex, line, "style_answer", ParseStyleAnswer(rest)),
             "bg" => new WireCommand(lineIndex, line, "ink_bg", ParseInkBackground(rest)),
+            "selection" => new WireCommand(lineIndex, line, "ink_selection", ParseInkSelection(rest)),
+            "text1" => new WireCommand(lineIndex, line, "label", ParseInkText1(rest)),
             "ink" => ParseInkPrefixed(lineIndex, line, rest),
             "rect" or "box" or "fill" => new WireCommand(lineIndex, line, "draw_shape", ParseBoxShape(verb, rest)),
             "circle" => new WireCommand(lineIndex, line, "draw_shape", ParseCircle(rest)),
@@ -890,20 +892,20 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         return true;
     }
 
-    private static LabelAction ParseInkText1(string rest)
+    private readonly record struct ParsedInkText1Header(
+        double X,
+        double Y,
+        string? Color,
+        double? Size,
+        bool Emphasized,
+        string? Background,
+        string? Id,
+        string? CanvasId);
+
+    private static ParsedInkText1Header ParseInkText1Header(
+        string header,
+        (double Width, double Height)? pictureBounds = null)
     {
-        if (string.IsNullOrWhiteSpace(rest))
-            throw new AssistantException("ink text1 requires coordinates and ':TEXT'.");
-
-        int colonIdx = rest.IndexOf(':');
-        if (colonIdx < 0)
-            throw new AssistantException("ink text1 requires ':TEXT' separator (e.g. ink text1 white 24 640,360:Hello).");
-
-        string header = rest[..colonIdx].Trim();
-        string text = rest[(colonIdx + 1)..].Trim();
-        if (string.IsNullOrWhiteSpace(text))
-            throw new AssistantException("ink text1 text after ':' cannot be empty.");
-
         var tokens = TokenizeRespectingQuotes(header);
         if (tokens.Count == 0)
             throw new AssistantException("ink text1 requires X,Y coordinates.");
@@ -920,10 +922,12 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         for (int i = 0; i < tokens.Count; i++)
         {
             string t = tokens[i].Text;
-            if (!tokens[i].WasQuoted && x is null && TryParseCoordinatePair(t, out var pt))
+            if (!tokens[i].WasQuoted && x is null && TryParseInkPoint(t, out var inkPt))
             {
-                x = pt.X;
-                y = pt.Y;
+                if (!inkPt.IsAbsolute)
+                    throw new AssistantException("ink text1 requires absolute X,Y coordinates (signed relative offsets are not allowed).");
+                x = inkPt.X;
+                y = inkPt.Y;
                 continue;
             }
             if (t.Equals("emphasized", StringComparison.OrdinalIgnoreCase) ||
@@ -942,7 +946,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             {
                 // If followed by another bare number and coords not set yet, treat as X Y pair.
                 if (x is null && i + 1 < tokens.Count && !tokens[i + 1].WasQuoted &&
-                    TryParseStrictNumber(tokens[i + 1].Text, out double nextNum))
+                    TryParseStrictNumber(tokens[i + 1].Text, out double nextNum) &&
+                    t[0] is not ('+' or '-') && tokens[i + 1].Text[0] is not ('+' or '-'))
                 {
                     x = bareNum;
                     y = nextNum;
@@ -973,21 +978,45 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (x is null || y is null)
             throw new AssistantException("ink text1 requires X,Y coordinates before ':TEXT'.");
 
+        if (pictureBounds is { } bounds &&
+            (x.Value < 0.0 || y.Value < 0.0 || x.Value > bounds.Width || y.Value > bounds.Height))
+        {
+            throw new AssistantException("ink text1 absolute coordinates are out of picture bounds.");
+        }
+
+        return new ParsedInkText1Header(x.Value, y.Value, color, size, emphasized, bg, id, canvasId);
+    }
+
+    private static LabelAction ParseInkText1(string rest)
+    {
+        if (string.IsNullOrWhiteSpace(rest))
+            throw new AssistantException("ink text1 requires coordinates and ':TEXT'.");
+
+        int colonIdx = rest.IndexOf(':');
+        if (colonIdx < 0)
+            throw new AssistantException("ink text1 requires ':TEXT' separator (e.g. ink text1 white 24 640,360:Hello).");
+
+        string header = rest[..colonIdx].Trim();
+        string text = rest[(colonIdx + 1)..].Trim();
+        if (string.IsNullOrWhiteSpace(text))
+            throw new AssistantException("ink text1 text after ':' cannot be empty.");
+
+        var parsed = ParseInkText1Header(header);
         return new LabelAction(
-            x.Value,
-            y.Value,
+            parsed.X,
+            parsed.Y,
             text,
-            Color: color,
+            Color: parsed.Color,
             Style: null,
-            Size: size,
-            Emphasized: emphasized,
-            Background: bg,
-            Id: id,
-            CanvasId: canvasId,
-            HasExplicitPixelSize: size.HasValue,
+            Size: parsed.Size,
+            Emphasized: parsed.Emphasized,
+            Background: parsed.Background,
+            Id: parsed.Id,
+            CanvasId: parsed.CanvasId,
+            HasExplicitPixelSize: parsed.Size.HasValue,
             IsInkText: true,
-            BackgroundEnabled: !string.Equals(bg, "off", StringComparison.OrdinalIgnoreCase),
-            ExplicitBackground: !string.IsNullOrWhiteSpace(bg) && !string.Equals(bg, "off", StringComparison.OrdinalIgnoreCase));
+            BackgroundEnabled: !string.Equals(parsed.Background, "off", StringComparison.OrdinalIgnoreCase),
+            ExplicitBackground: !string.IsNullOrWhiteSpace(parsed.Background) && !string.Equals(parsed.Background, "off", StringComparison.OrdinalIgnoreCase));
     }
 
     internal static string BuildUsageHint(string rawLine)
@@ -3142,7 +3171,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
 
     private static readonly HashSet<string> KnownCommandVerbs = new(StringComparer.Ordinal)
     {
-        "move", "click", "hold", "release", "text", "press", "hotkey", "scroll",
+        "move", "click", "hold", "release", "text", "press", "hotkey", "scroll", "angle",
+        "confirm", "confirm.cancel", "hangup",
         "list_windows", "focus_window", "see_screen", "zoom", "recall_screen",
         "sleep", "inspect", "task.activate", "task.dismiss", "task.finish",
         "read_clipboard", "write_clipboard", "read_memory", "patch_memory",
@@ -3150,9 +3180,268 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         "label", "clear_labels", "eraser", "platter", "canvas", "canvas.list",
         "move_shapes", "scale_shapes", "copy_shapes", "paste_shapes", "undo_shape",
         "clear", "annotations.clear", "clear_annotations", "clear_shapes", "style_answer",
-        "bg", "ink", "rect", "box", "fill", "circle", "arc", "line", "arrow", "polyline",
+        "bg", "selection", "text1", "ink", "rect", "box", "fill", "circle", "arc", "line", "arrow", "polyline",
         "pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7"
     };
+
+    /// <summary>
+    /// All canonical command verbs, direct ink tool verbs, and retired legacy verbs that must NEVER
+    /// stream as plain narration prose before newline (aligned with macOS PR #50).
+    /// </summary>
+    public static IReadOnlySet<string> CanonicalCommandFirstTokens => KnownCommandVerbs;
+
+    private static readonly HashSet<string> AllNonProseFirstTokensSet = new(
+        KnownCommandVerbs.Concat(DeprecatedVerbs),
+        StringComparer.OrdinalIgnoreCase);
+
+    public static IReadOnlySet<string> AllNonProseFirstTokens => AllNonProseFirstTokensSet;
+
+    /// <summary>
+    /// Parses a partial (pre-newline) line for a validated <c>ink text1 [COLOR] [SIZE] X,Y:[TEXT]</c> or
+    /// <c>text1 [COLOR] [SIZE] X,Y:[TEXT]</c> header through <c>:</c>. Returns <c>null</c> for malformed
+    /// headers, relative or out-of-bounds points, missing colon, or any non-<c>text1</c> command (PR #50).
+    /// </summary>
+    public static PartialInkText1Preview? ParsePartialInkText1(
+        string? rawPartialLine,
+        (double Width, double Height)? pictureBounds = null)
+    {
+        if (string.IsNullOrEmpty(rawPartialLine) ||
+            rawPartialLine.Contains('\n') ||
+            rawPartialLine.Contains('\r'))
+        {
+            return null;
+        }
+
+        string leadingTrimmed = rawPartialLine.TrimStart();
+        if (leadingTrimmed.Length == 0)
+            return null;
+
+        var (head, rest) = SplitFirstTokenPreservingTrailing(leadingTrimmed);
+        string lowerHead = head.ToLowerInvariant();
+
+        string text1Rest;
+        if (lowerHead == "ink")
+        {
+            var (toolTok, afterTool) = SplitFirstTokenPreservingTrailing(rest);
+            if (!toolTok.Equals("text1", StringComparison.OrdinalIgnoreCase))
+                return null;
+            text1Rest = afterTool;
+        }
+        else if (lowerHead == "text1")
+        {
+            text1Rest = rest;
+        }
+        else
+        {
+            return null;
+        }
+
+        int colonIdx = text1Rest.IndexOf(':');
+        if (colonIdx < 0)
+            return null;
+
+        string header = text1Rest[..colonIdx].Trim();
+        string textPayload = text1Rest[(colonIdx + 1)..];
+        try
+        {
+            var parsed = ParseInkText1Header(header, pictureBounds);
+            return new PartialInkText1Preview(
+                Color: parsed.Color,
+                Size: parsed.Size,
+                X: parsed.X,
+                Y: parsed.Y,
+                Text: textPayload,
+                Emphasized: parsed.Emphasized,
+                Background: parsed.Background,
+                Id: parsed.Id,
+                CanvasId: parsed.CanvasId);
+        }
+        catch (AssistantException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Classifies an incomplete (pre-newline) SSE line for safe incremental visual streaming (PR #50):
+    /// <list type="bullet">
+    ///   <item><see cref="PartialLinePreviewKind.InkText1"/>: ONLY when a complete validated <c>ink text1</c> / <c>text1</c> header through <c>:</c> is present.</item>
+    ///   <item><see cref="PartialLinePreviewKind.Prose"/>: ONLY when definitively plain narration prose (starts with CJK, or first
+    ///     whitespace-delimited ASCII token is verified not to be any command verb, compact prefix, dotted namespace, fence, JSON, or <c>***</c>),
+    ///     holding back trailing ambiguous inline command prefixes and unclosed double-quote segments.</item>
+    ///   <item><see cref="PartialLinePreviewKind.None"/>: ambiguous ASCII prefixes, non-<c>text1</c> commands, patch blocks, code fences, or empty buffers.</item>
+    /// </list>
+    /// </summary>
+    public static PartialLinePreview ClassifyPartialLine(
+        string? rawPartialLine,
+        (double Width, double Height)? pictureBounds = null,
+        bool insidePatch = false,
+        bool insideCodeFence = false)
+    {
+        if (insidePatch || insideCodeFence || string.IsNullOrEmpty(rawPartialLine) ||
+            rawPartialLine.Contains('\n') || rawPartialLine.Contains('\r'))
+        {
+            return PartialLinePreview.None;
+        }
+
+        string leadingTrimmed = rawPartialLine.TrimStart();
+        string trimmed = rawPartialLine.Trim();
+        if (trimmed.Length == 0)
+            return PartialLinePreview.None;
+
+        if (ParsePartialInkText1(leadingTrimmed, pictureBounds) is { } inkPreview)
+            return PartialLinePreview.FromInkText1(inkPreview);
+
+        char firstChar = trimmed[0];
+        if (firstChar is '*' or '`' or '{' or '-' or '•')
+            return PartialLinePreview.None;
+        if (char.IsAsciiDigit(firstChar))
+            return PartialLinePreview.None;
+
+        bool isDefinitiveProseStart;
+        if (IsCjkOrFullwidthChar(trimmed, 0))
+        {
+            isDefinitiveProseStart = true;
+        }
+        else
+        {
+            int wsIdx = FindFirstWhitespace(trimmed);
+            if (wsIdx < 0)
+                return PartialLinePreview.None;
+
+            string lowerHead = trimmed[..wsIdx].ToLowerInvariant();
+            if (AllNonProseFirstTokensSet.Contains(lowerHead))
+                return PartialLinePreview.None;
+            if (IsCompactCommandPrefixToken(lowerHead))
+                return PartialLinePreview.None;
+            if (LooksLikeDottedCommandNamespace(lowerHead))
+                return PartialLinePreview.None;
+            if (lowerHead.StartsWith("***", StringComparison.Ordinal) ||
+                lowerHead.StartsWith("```", StringComparison.Ordinal))
+            {
+                return PartialLinePreview.None;
+            }
+            isDefinitiveProseStart = true;
+        }
+
+        if (!isDefinitiveProseStart)
+            return PartialLinePreview.None;
+
+        string safeProse = StripTrailingAmbiguousInlineCommand(trimmed);
+        return safeProse.Length == 0 ? PartialLinePreview.None : PartialLinePreview.FromProse(safeProse);
+    }
+
+    private static bool IsCompactCommandPrefixToken(string lowerToken)
+    {
+        if (lowerToken.StartsWith("move", StringComparison.Ordinal) && lowerToken.Length > 4)
+        {
+            char next = lowerToken[4];
+            if (char.IsAsciiDigit(next) || next is '+' or '-') return true;
+        }
+        if (lowerToken.StartsWith("scroll", StringComparison.Ordinal) && lowerToken.Length > 6)
+        {
+            char next = lowerToken[6];
+            if (char.IsAsciiDigit(next) || next is '+' or '-') return true;
+        }
+        if (lowerToken.StartsWith("sleep", StringComparison.Ordinal) && lowerToken.Length > 5)
+        {
+            char next = lowerToken[5];
+            if (char.IsAsciiDigit(next) || next is '+' or '-' or '.') return true;
+        }
+        return false;
+    }
+
+    private static bool LooksLikeDottedCommandNamespace(string lowerToken) =>
+        lowerToken.Contains('.') &&
+        char.IsLetter(lowerToken[0]) &&
+        char.IsLetter(lowerToken[^1]) &&
+        lowerToken.All(static c => char.IsLetterOrDigit(c) || c is '.' or '_');
+
+    /// <summary>
+    /// Holds back any trailing lowercase ASCII command prefix or unclosed double-quote segment concatenated after
+    /// sentence/clause punctuation or CJK whitespace so inline commands never flash in the bottom narration capsule (PR #50).
+    /// </summary>
+    private static string StripTrailingAmbiguousInlineCommand(string trimmed)
+    {
+        bool inDoubleQuote = false;
+        int unclosedQuoteStart = -1;
+
+        for (int idx = 0; idx < trimmed.Length; idx++)
+        {
+            char ch = trimmed[idx];
+            if (ch == '"')
+            {
+                inDoubleQuote = !inDoubleQuote;
+                unclosedQuoteStart = inDoubleQuote ? idx : -1;
+                continue;
+            }
+
+            if (inDoubleQuote)
+                continue;
+
+            int? prefixEnd = null;
+            if (ch is '。' or '！' or '？' or '：' or '；' or '.' or '!' or '?' or ':' or ';')
+            {
+                prefixEnd = idx + 1;
+            }
+            else if (char.IsWhiteSpace(ch) && idx > 0 && IsCjkOrFullwidthChar(trimmed, idx - 1))
+            {
+                prefixEnd = idx;
+            }
+
+            if (prefixEnd is { } endIdx)
+            {
+                int suffixStart = endIdx;
+                while (suffixStart < trimmed.Length && char.IsWhiteSpace(trimmed[suffixStart]))
+                    suffixStart++;
+                if (suffixStart < trimmed.Length)
+                {
+                    string suffix = trimmed[suffixStart..];
+                    if (LooksLikeTrailingInlineCommandPrefix(suffix))
+                        return trimmed[..endIdx].Trim();
+                }
+            }
+        }
+
+        if (inDoubleQuote && unclosedQuoteStart >= 0)
+            return trimmed[..unclosedQuoteStart].Trim();
+
+        return trimmed;
+    }
+
+    private static bool LooksLikeTrailingInlineCommandPrefix(string suffix)
+    {
+        int sp = FindFirstWhitespace(suffix);
+        string head = sp < 0 ? suffix : suffix[..sp];
+        string rest = sp < 0 ? string.Empty : suffix[(sp + 1)..].TrimStart();
+        if (head.Length == 0 || head[0] is < 'a' or > 'z')
+            return false;
+        for (int i = 0; i < head.Length; i++)
+        {
+            if (head[i] is >= 'A' and <= 'Z')
+                return false;
+        }
+        if (IsCompactCommandPrefixToken(head))
+            return true;
+        if (rest.Length == 0)
+        {
+            foreach (string token in KnownCommandVerbs)
+            {
+                if (token.StartsWith(head, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+        return KnownCommandVerbs.Contains(head);
+    }
+
+    private static (string Head, string Tail) SplitFirstTokenPreservingTrailing(string str)
+    {
+        int idx = FindFirstWhitespace(str);
+        if (idx >= 0)
+            return (str[..idx], str[idx..].TrimStart());
+        return (str, string.Empty);
+    }
 
     /// <summary>
     /// Conservatively detects when a prose line ends with a concatenated canonical Skydive command
@@ -3405,13 +3694,41 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
 }
 
-public sealed class SkydiveWireStreamParser(bool resilient = false) : IWireStreamParser
+public sealed class SkydiveWireStreamParser(bool resilient = false, (double Width, double Height)? pictureBounds = null) : IWireStreamParser
 {
     private readonly StringBuilder _buffer = new();
     private StringBuilder? _patchBuffer;
     private bool _pendingCr;
     private bool _doneSeen;
+    private bool _insideCodeFence;
     private int _lineIndex;
+
+    public (double Width, double Height)? PictureBounds { get; set; } = pictureBounds;
+    public string PartialLine => _buffer.ToString();
+    public bool InsidePatch => _patchBuffer is not null;
+    public bool InsideCodeFence => _insideCodeFence;
+
+    public PartialLinePreview GetCurrentPartialPreview((double Width, double Height)? pictureBoundsOverride = null) =>
+        SkydiveWireProtocol.ClassifyPartialLine(
+            _buffer.ToString(),
+            pictureBoundsOverride ?? PictureBounds,
+            insidePatch: _patchBuffer is not null,
+            insideCodeFence: _insideCodeFence);
+
+    public string? DiscardIncompleteTrailingBuffer()
+    {
+        string discardedLine = _buffer.ToString().Trim();
+        string discardedPatch = _patchBuffer is not null ? _patchBuffer.ToString().Trim() : string.Empty;
+        _buffer.Clear();
+        _patchBuffer = null;
+        _pendingCr = false;
+        _insideCodeFence = false;
+        if (discardedLine.Length > 0 && discardedPatch.Length > 0)
+            return $"{discardedPatch}\n{discardedLine}";
+        if (discardedLine.Length > 0)
+            return discardedLine;
+        return discardedPatch.Length > 0 ? discardedPatch : null;
+    }
 
     public IReadOnlyList<WireCommand> Feed(string delta)
     {
@@ -3451,6 +3768,7 @@ public sealed class SkydiveWireStreamParser(bool resilient = false) : IWireStrea
     public IReadOnlyList<WireCommand> Finish()
     {
         _pendingCr = false;
+        _insideCodeFence = false;
         List<WireCommand>? emitted = null;
         FlushLine(ref emitted);
         return emitted ?? (IReadOnlyList<WireCommand>)[];
@@ -3477,10 +3795,17 @@ public sealed class SkydiveWireStreamParser(bool resilient = false) : IWireStrea
             return;
         }
 
-        if (raw.Trim() == "*** Begin Patch")
+        string trimmedRaw = raw.Trim();
+        if (trimmedRaw == "*** Begin Patch")
         {
             _patchBuffer = new StringBuilder();
             _patchBuffer.AppendLine("*** Begin Patch");
+            return;
+        }
+
+        if (resilient && trimmedRaw.StartsWith("```", StringComparison.Ordinal))
+        {
+            _insideCodeFence = !_insideCodeFence;
             return;
         }
 

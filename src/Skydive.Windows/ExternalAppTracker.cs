@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -17,8 +18,12 @@ public sealed class ExternalAppTracker : IDisposable
     private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
     private const int PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
+    // Single process-rooted WinEventDelegate prevents CallbackOnCollectedDelegate even if an instance
+    // is finalized while an out-of-context WinEvent message is already queued in the Win32 message loop.
+    private static readonly ConcurrentDictionary<nint, WeakReference<ExternalAppTracker>> ActiveHooks = new();
+    private static readonly WinEventDelegate StaticWinEventCallback = OnStaticForegroundChanged;
+
     private readonly object _gate = new();
-    private readonly WinEventDelegate _winEventCallback;
     private nint _winEventHook;
     private int _disposed;
 
@@ -31,18 +36,22 @@ public sealed class ExternalAppTracker : IDisposable
 
     public ExternalAppTracker()
     {
-        _winEventCallback = OnForegroundChanged;
-        _winEventHook = SetWinEventHook(
+        nint hook = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
             0,
-            _winEventCallback,
+            StaticWinEventCallback,
             0,
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        _winEventHook = hook;
+        if (hook != 0)
+            ActiveHooks[hook] = new WeakReference<ExternalAppTracker>(this);
 
         RememberCurrentForeground();
     }
+
+    ~ExternalAppTracker() => Dispose();
 
     public bool IsSelfForeground()
     {
@@ -201,10 +210,14 @@ public sealed class ExternalAppTracker : IDisposable
 
         nint hook = Interlocked.Exchange(ref _winEventHook, 0);
         if (hook != 0)
+        {
+            ActiveHooks.TryRemove(hook, out _);
             _ = UnhookWinEvent(hook);
+        }
+        GC.SuppressFinalize(this);
     }
 
-    private void OnForegroundChanged(
+    private static void OnStaticForegroundChanged(
         nint hWinEventHook,
         uint eventType,
         nint hwnd,
@@ -212,6 +225,22 @@ public sealed class ExternalAppTracker : IDisposable
         int idChild,
         uint idEventThread,
         uint dwmsEventTime)
+    {
+        if (hwnd == 0)
+            return;
+        if (ActiveHooks.TryGetValue(hWinEventHook, out var weak))
+        {
+            if (weak.TryGetTarget(out var tracker))
+            {
+                tracker.OnForegroundChanged(hwnd);
+                return;
+            }
+            ActiveHooks.TryRemove(hWinEventHook, out _);
+            _ = UnhookWinEvent(hWinEventHook);
+        }
+    }
+
+    private void OnForegroundChanged(nint hwnd)
     {
         if (Volatile.Read(ref _disposed) != 0 || hwnd == 0)
             return;

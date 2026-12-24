@@ -46,6 +46,11 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     public int ActiveExternalProcessId => AppTracker.GetActiveExternalAppPid() ?? 0;
 
+    public nint ActiveExternalWindowHandle => AppTracker.GetCurrentForegroundInfo().Hwnd;
+
+    public nint ActiveDisplayHandle =>
+        ScreenCaptureService.GetActiveMonitorHandle(CaptureService.TargetMonitorHandle, AppTracker.GetCurrentForegroundInfo().Hwnd);
+
     public bool IsForegroundSelf => AppTracker.IsSelfForeground();
 
     public IReadOnlyList<string> HeldInputs => Actions.HeldInputs;

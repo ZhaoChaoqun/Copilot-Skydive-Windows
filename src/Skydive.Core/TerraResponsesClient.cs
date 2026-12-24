@@ -14,7 +14,7 @@ public delegate Task<HttpResponseMessage> TerraStreamExecutor(HttpRequestMessage
 
 public sealed record TerraClientOptions(
     bool EnableChaining = true,
-    string Model = AzureConnection.ChatModel,
+    string Model = AzureConnection.DefaultChatModel,
     int MaxOutputTokens = 4096,
     int ImageHighWatermark = TerraConversationWindow.DefaultImageWatermarkThreshold,
     int ImageTargetAfterPrune = TerraConversationWindow.DefaultImageWatermarkRetainCount,
@@ -31,7 +31,8 @@ public sealed record TerraClientOptions(
     public const string ImageWatermarkRetainEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN";
 
     /// <summary>
-    /// Resolves <see cref="TerraClientOptions"/> applying `SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD` (default 24),
+    /// Resolves <see cref="TerraClientOptions"/> applying `SKYDIVE_TERRA_MODEL`,
+    /// `SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD` (default 24),
     /// `SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN` (default 8, clamped strictly below threshold, PR #24),
     /// `SKYDIVE_IMAGE_DETAIL` (`auto`|`low`|`high`, default `auto`, PR #33), and
     /// `SKYDIVE_KV_WARMUP` (default `true`, PR #49).
@@ -39,20 +40,23 @@ public sealed record TerraClientOptions(
     public static TerraClientOptions FromEnvironment(
         Func<string, string?>? envReader = null,
         bool enableChaining = true,
-        string model = AzureConnection.ChatModel,
+        string? model = null,
         int maxOutputTokens = 4096,
         TimeSpan? requestTimeout = null,
         string? defaultReasoningEffort = null,
         int? maxRetainedScreenshots = null)
     {
-        envReader ??= Environment.GetEnvironmentVariable;
+        envReader ??= SkydiveEnvConfig.GetValue;
+        string resolvedModel = string.IsNullOrWhiteSpace(model)
+            ? SkydiveEnvConfig.ResolveTerraModel(envReader)
+            : model.Trim();
         int threshold = ResolveWatermarkThreshold(envReader(ImageWatermarkThresholdEnvVar));
         int retain = ResolveWatermarkRetainCount(envReader(ImageWatermarkRetainEnvVar), threshold);
         TerraImageDetail imageDetail = SkydiveEnvConfig.ResolveImageDetail(envReader);
         bool kvWarmupEnabled = SkydiveEnvConfig.ResolveKvWarmupEnabled(envReader);
         return new TerraClientOptions(
             EnableChaining: enableChaining,
-            Model: model,
+            Model: resolvedModel,
             MaxOutputTokens: maxOutputTokens,
             ImageHighWatermark: threshold,
             ImageTargetAfterPrune: retain,
@@ -217,6 +221,31 @@ public sealed class TerraConversationWindow
     public string? PreviousResponseId { get; private set; }
     public bool ChainInvalidated { get; private set; }
     public bool HasPendingTurn => _pendingTurn is not null;
+
+    /// <summary>
+    /// Creates an isolated deep snapshot of the formal conversation window for TTFT-4 speculative inference
+    /// so unpromoted speculative requests NEVER mutate formal items, pruning counters, or chain state (PR #53).
+    /// </summary>
+    public TerraConversationWindow CloneSnapshot()
+    {
+        var clone = new TerraConversationWindow(
+            highWatermark: HighWatermark,
+            targetAfterPrune: TargetAfterPrune,
+            itemHighWatermark: ItemHighWatermark,
+            itemTargetAfterPrune: ItemTargetAfterPrune,
+            maxRetainedScreenshots: MaxRetainedScreenshots,
+            sessionId: PromptCacheKey);
+        clone.PromptCacheKey = PromptCacheKey;
+        foreach (var item in _items)
+            clone._items.Add(new MessageItem(item.Role, [.. item.Parts], item.IsContinuation));
+        clone.PrunedItemCount = PrunedItemCount;
+        clone.PrunedScreenshotCount = PrunedScreenshotCount;
+        clone.LastPrunedScreenshotCount = 0;
+        clone.PreviousResponseId = PreviousResponseId;
+        clone.ChainInvalidated = ChainInvalidated;
+        clone._pendingTurn = null;
+        return clone;
+    }
 
     public bool AppendUserTurn(
         string userText,
@@ -567,13 +596,56 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     private readonly string? _userCustomInstructions;
     private readonly Func<string?>? _memorySnapshotLoader;
 
+    private sealed class SpeculativeEntry(
+        Guid id,
+        ModelTurnRequest request,
+        ulong baseVersion,
+        KvWarmupPrefixKey turnPrefixKey,
+        string? reasoningEffort,
+        CancellationTokenSource cts)
+    {
+        public Guid Id { get; } = id;
+        public ModelTurnRequest Request { get; } = request;
+        public ulong BaseVersion { get; } = baseVersion;
+        public KvWarmupPrefixKey TurnPrefixKey { get; } = turnPrefixKey;
+        public string? ReasoningEffort { get; } = reasoningEffort;
+        public CancellationTokenSource Cts { get; } = cts;
+        public Task? StreamTask { get; set; }
+
+        public bool IsDiscarded { get; set; }
+        public bool IsPromoted { get; set; }
+        public ulong? PromotedGeneration { get; set; }
+
+        public bool ReceivedResponseCreated { get; set; }
+        public string? ResponseId { get; set; }
+        public List<string> BufferedDeltas { get; } = [];
+        public string? FullAssistantTextIfNoDeltas { get; set; }
+        public StringBuilder AccumulatedText { get; } = new();
+        public ModelTokenUsage? Usage { get; set; }
+        public bool IsCompleted { get; set; }
+        public bool IsIncomplete { get; set; }
+        public bool SawError { get; set; }
+        public string? ErrorMessage { get; set; }
+
+        // Post-promotion live FIFO handoff
+        public List<string> PostPromoteDeltas { get; } = [];
+        public Action<string>? LiveDeltaCallback { get; set; }
+        public TaskCompletionSource<ModelTurnOutcome> CompletionTcs { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
     private HttpClient? _client;
     private HttpMessageHandler? _ownedLiveHandler;
     private string? _frozenMemorySnapshot;
     private string _currentInstructions;
     private string? _reasoningEffort;
     private CancellationTokenSource? _activeTurnCts;
+    private long _generationCounter;
     private ulong _activeStreamGeneration;
+    private ulong _conversationStateVersion;
+    private SpeculativeEntry? _activeSpeculativeEntry;
+    private Guid? _activePromotedSpeculativeId;
+    private readonly Dictionary<Guid, SpeculativeEntry> _promotedEntries = [];
     private bool _isExplicitlyDisconnected;
     private bool _isPreparingResponse;
     private bool _disposed;
@@ -771,7 +843,37 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     public int PrewarmExecutionCount { get { lock (_turnGate) return _prewarmRunCount; } }
     public int KvWarmupExecutionCount { get { lock (_turnGate) return _kvWarmupRunCount; } }
     public bool HasCompletedRealTurnInConversation { get { lock (_turnGate) return _completedRealTurnInConversation; } }
+    public bool SupportsSpeculativeResponses => true;
     internal bool HasActiveHttpClientForTesting { get { lock (_turnGate) return _client is not null; } }
+    internal bool HasPendingSpeculativeResponseForTesting { get { lock (_turnGate) return _activeSpeculativeEntry is not null; } }
+    internal ulong ActiveStreamGenerationForTesting { get { lock (_turnGate) return _activeStreamGeneration; } }
+
+    public ulong? ReserveResponseGeneration() => NextGeneration();
+
+    private ulong NextGeneration()
+    {
+        ulong next = unchecked((ulong)Interlocked.Increment(ref _generationCounter));
+        if (next == 0)
+            next = unchecked((ulong)Interlocked.Increment(ref _generationCounter));
+        return next;
+    }
+
+    public bool MatchesSyncedPictureGeometry(
+        int pictureWidth,
+        int pictureHeight,
+        double displayPointsPerPixel,
+        CursorSpeedPreset cursorSpeedPreset)
+    {
+        lock (_turnGate)
+        {
+            if (_syncedPictureWidth <= 0 || _syncedPictureHeight <= 0)
+                return true;
+            return _syncedPictureWidth == Math.Max(1, pictureWidth) &&
+                   _syncedPictureHeight == Math.Max(1, pictureHeight) &&
+                   Math.Abs(_syncedPointsPerPixel - displayPointsPerPixel) < 0.01 &&
+                   _syncedCursorSpeedPreset == cursorSpeedPreset;
+        }
+    }
 
     public bool HasCompletedRealTurnForCurrentPrefix()
     {
@@ -796,12 +898,18 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     {
         string? normalized = NormalizeReasoningEffort(effort);
         CancellationTokenSource? toCancel = null;
+        CancellationTokenSource? specToCancel = null;
         lock (_turnGate)
         {
+            if (string.Equals(normalized, _reasoningEffort, StringComparison.Ordinal))
+                return;
             _reasoningEffort = normalized;
+            unchecked { _conversationStateVersion++; }
+            specToCancel = DetachUnpromotedSpeculativeLocked();
             if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != CurrentKvWarmupPrefixKeyLocked())
                 toCancel = DetachKvWarmupLocked();
         }
+        TryCancel(specToCancel);
         TryCancelAndDispose(toCancel);
     }
 
@@ -812,17 +920,21 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     {
         string next = instructions ?? string.Empty;
         CancellationTokenSource? toCancel = null;
+        CancellationTokenSource? specToCancel = null;
         bool changed;
         lock (_turnGate)
         {
             if (string.Equals(next, _currentInstructions, StringComparison.Ordinal))
                 return false;
             _currentInstructions = next;
+            unchecked { _conversationStateVersion++; }
+            specToCancel = DetachUnpromotedSpeculativeLocked();
             _window.InvalidateChain();
             changed = true;
             if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != CurrentKvWarmupPrefixKeyLocked())
                 toCancel = DetachKvWarmupLocked();
         }
+        TryCancel(specToCancel);
         TryCancelAndDispose(toCancel);
         return changed;
     }
@@ -830,7 +942,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     public async Task ConnectAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _ = await _connection.AuthorizeAsync(ct).ConfigureAwait(false);
+        _ = await _connection.GetWebSocketAuthHeadersAsync(ct).ConfigureAwait(false);
         lock (_turnGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -843,6 +955,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     public void Disconnect()
     {
         CancellationTokenSource? turnToCancel;
+        CancellationTokenSource? specToCancel;
         CancellationTokenSource? prewarmToCancel;
         CancellationTokenSource? kvToCancel;
         HttpClient? clientToDispose;
@@ -852,9 +965,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         {
             _isExplicitlyDisconnected = true;
             _isPreparingResponse = false;
-            _activeStreamGeneration++;
+            _activeStreamGeneration = NextGeneration();
+            _activePromotedSpeculativeId = null;
             turnToCancel = _activeTurnCts;
             _activeTurnCts = null;
+            specToCancel = DetachUnpromotedSpeculativeLocked();
             prewarmToCancel = DetachPrewarmConnectionLocked();
             kvToCancel = DetachKvWarmupLocked();
             _lastConnectionActivityAt = null;
@@ -865,6 +980,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             _ownedLiveHandler = null;
         }
 
+        TryCancel(specToCancel);
         TryCancel(turnToCancel);
         TryCancelAndDispose(prewarmToCancel);
         TryCancelAndDispose(kvToCancel);
@@ -889,10 +1005,13 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     {
         CancelInFlightTurn();
         CancellationTokenSource? kvToCancel = null;
+        CancellationTokenSource? specToCancel = null;
         lock (_turnGate)
         {
             _isExplicitlyDisconnected = false;
+            specToCancel = DetachUnpromotedSpeculativeLocked();
             _window.Clear(rotateCacheKey);
+            unchecked { _conversationStateVersion++; }
             _completedRealTurnInConversation = false;
             if (rotateCacheKey &&
                 _kvWarmupInFlightPrefix is { } inFlightRotate &&
@@ -925,6 +1044,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 }
             }
         }
+        TryCancel(specToCancel);
         TryCancelAndDispose(kvToCancel);
     }
 
@@ -946,6 +1066,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         out int? promptChars)
     {
         CancellationTokenSource? kvToCancel = null;
+        CancellationTokenSource? specToCancel = null;
         bool changed = false;
         lock (_turnGate)
         {
@@ -965,6 +1086,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 if (!string.Equals(updated, _currentInstructions, StringComparison.Ordinal))
                 {
                     _currentInstructions = updated;
+                    unchecked { _conversationStateVersion++; }
+                    specToCancel = DetachUnpromotedSpeculativeLocked();
                     _window.InvalidateChain();
                     changed = true;
                     if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != CurrentKvWarmupPrefixKeyLocked())
@@ -973,6 +1096,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             }
             promptChars = _currentInstructions.Length;
         }
+        TryCancel(specToCancel);
         TryCancelAndDispose(kvToCancel);
         return changed;
     }
@@ -1143,7 +1267,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
             var token = timeoutCts.Token;
 
-            var auth = await _connection.AuthorizeAsync(token).ConfigureAwait(false);
+            var authHeaders = await _connection.GetWebSocketAuthHeadersAsync(token).ConfigureAwait(false);
 
             if (TryCheckKvWarmupAbort(generation, prefixKey, checkPrefix: true, warmupToken, out TerraKvWarmupOutcome abortPostAuth))
             {
@@ -1177,7 +1301,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             }
 
             using var request = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
-            request.Headers.Authorization = auth;
+            ApplyAuthHeaders(request, authHeaders);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             request.Content = new ByteArrayContent(bodyBytes);
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
@@ -1375,12 +1499,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
             var token = timeoutCts.Token;
 
-            var auth = await _connection.AuthorizeAsync(token).ConfigureAwait(false);
+            var authHeaders = await _connection.GetWebSocketAuthHeadersAsync(token).ConfigureAwait(false);
             if (IsPrewarmConnectionAborted(generation, prewarmToken))
                 return false;
 
             using var probe = new HttpRequestMessage(HttpMethod.Head, AzureConnection.Responses);
-            probe.Headers.Authorization = auth;
+            ApplyAuthHeaders(probe, authHeaders);
 
             int statusCode;
             if (_prewarmHandlerOverride is not null)
@@ -1724,21 +1848,39 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     public void CancelInFlightTurn()
     {
         CancellationTokenSource? toCancel;
+        CancellationTokenSource? specToCancel;
         lock (_turnGate)
         {
-            _activeStreamGeneration++;
+            _activeStreamGeneration = NextGeneration();
             _isPreparingResponse = false;
+            _activePromotedSpeculativeId = null;
             toCancel = _activeTurnCts;
             _activeTurnCts = null;
+            specToCancel = DetachUnpromotedSpeculativeLocked();
         }
+        TryCancel(specToCancel);
         TryCancel(toCancel);
+    }
+
+    private CancellationTokenSource? DetachUnpromotedSpeculativeLocked()
+    {
+        var entry = _activeSpeculativeEntry;
+        if (entry is null)
+            return null;
+        entry.IsDiscarded = true;
+        _activeSpeculativeEntry = null;
+        return entry.Cts;
     }
 
     private void RollbackPendingTurnWithTelemetry()
     {
         TerraConversationWindow.TurnRollbackStats stats;
         lock (_turnGate)
+        {
             stats = _window.RollbackIncompleteTurnWithStats();
+            if (stats.RolledBack)
+                unchecked { _conversationStateVersion++; }
+        }
 
         if (stats.RolledBack)
         {
@@ -1752,9 +1894,599 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         }
     }
 
+    // MARK: - Isolated Partial ASR Speculative Responses (TTFT-4, PR #53)
+
+    public Task<Guid?> StartSpeculativeResponseAsync(ModelTurnRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (ct.IsCancellationRequested)
+            return Task.FromResult<Guid?>(null);
+
+        if (string.IsNullOrWhiteSpace(request.UserText) && (request.Images is null || request.Images.Count == 0))
+            return Task.FromResult<Guid?>(null);
+
+        if (request.Images is { Count: > 0 })
+        {
+            foreach (var img in request.Images)
+                ValidateAttachment(img);
+        }
+
+        CancelPrewarmTasks();
+
+        SpeculativeEntry entry;
+        byte[] requestBody;
+        CancellationTokenSource? replacedSpecCts;
+
+        lock (_turnGate)
+        {
+            if (_disposed || _isExplicitlyDisconnected || _isPreparingResponse || _activeTurnCts is not null)
+                return Task.FromResult<Guid?>(null);
+
+            replacedSpecCts = DetachUnpromotedSpeculativeLocked();
+
+            // Strictly immutable snapshot of the formal conversation window — NEVER mutates _window!
+            TerraConversationWindow snapshotWindow = _window.CloneSnapshot();
+            snapshotWindow.AppendUserTurn(
+                request.UserText ?? string.Empty,
+                request.Images,
+                request.IsContinuation,
+                _options.ImageDetail);
+
+            bool useDeltaChain = _options.EnableChaining &&
+                                 !string.IsNullOrEmpty(snapshotWindow.PreviousResponseId) &&
+                                 !snapshotWindow.ChainInvalidated;
+
+            string effectiveInstructions = string.IsNullOrEmpty(request.Instructions)
+                ? _currentInstructions
+                : request.Instructions;
+            string? reasoningEffort = NormalizeReasoningEffort(request.ReasoningEffort ?? _reasoningEffort ?? _options.DefaultReasoningEffort);
+            KvWarmupPrefixKey turnPrefixKey = BuildPrefixKey(effectiveInstructions, snapshotWindow.PromptCacheKey, reasoningEffort);
+            requestBody = BuildRequestBodyForWindow(snapshotWindow, effectiveInstructions, useDeltaChain, reasoningEffort);
+
+            var specCts = new CancellationTokenSource();
+            entry = new SpeculativeEntry(
+                Guid.NewGuid(),
+                request,
+                _conversationStateVersion,
+                turnPrefixKey,
+                reasoningEffort,
+                specCts);
+            _activeSpeculativeEntry = entry;
+        }
+
+        TryCancel(replacedSpecCts);
+        entry.StreamTask = Task.Run(() => RunSpeculativeStreamAsync(entry, requestBody), CancellationToken.None);
+        return Task.FromResult<Guid?>(entry.Id);
+    }
+
+    public Task<SpeculativePromotionResult> PromoteSpeculativeResponseAsync(Guid id, CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested)
+            return Task.FromResult(SpeculativePromotionResult.Failed("cancelled"));
+
+        CancellationTokenSource? toCancelOnFail = null;
+        ModelTokenUsage? completedUsageToLog = null;
+        string? completedEffort = null;
+        int retainedImagesAfterCommit = 0;
+        SpeculativePromotionResult result;
+
+        lock (_turnGate)
+        {
+            var entry = _activeSpeculativeEntry;
+            if (entry is null || entry.Id != id)
+                return Task.FromResult(SpeculativePromotionResult.Failed("speculative_failed"));
+
+            if (entry.IsDiscarded || entry.IsPromoted)
+            {
+                _activeSpeculativeEntry = null;
+                return Task.FromResult(SpeculativePromotionResult.Failed("cancelled"));
+            }
+
+            if (entry.SawError || entry.IsIncomplete)
+            {
+                string failReason = entry.SawError ? "speculative_failed" : "speculative_incomplete";
+                entry.IsDiscarded = true;
+                _activeSpeculativeEntry = null;
+                toCancelOnFail = entry.Cts;
+                result = SpeculativePromotionResult.Failed(failReason);
+            }
+            else if (entry.BaseVersion != _conversationStateVersion ||
+                     _disposed ||
+                     _isExplicitlyDisconnected ||
+                     _isPreparingResponse ||
+                     _activeTurnCts is not null)
+            {
+                entry.IsDiscarded = true;
+                _activeSpeculativeEntry = null;
+                toCancelOnFail = entry.Cts;
+                result = SpeculativePromotionResult.Failed("speculative_failed");
+            }
+            else
+            {
+                // Atomically commit speculative user turn + screenshot(s) into formal _window (preserving rollback checkpoint across 160->80 compaction!).
+                if (_window.HasPendingTurn)
+                    _window.RollbackIncompleteTurnWithStats();
+                _window.AppendUserTurn(
+                    entry.Request.UserText ?? string.Empty,
+                    entry.Request.Images,
+                    entry.Request.IsContinuation,
+                    _options.ImageDetail);
+                unchecked { _conversationStateVersion++; }
+
+                ulong promotedGeneration = NextGeneration();
+                var snapshot = new SpeculativePromotionSnapshot(
+                    Id: entry.Id,
+                    ReceivedResponseCreated: entry.ReceivedResponseCreated,
+                    BufferedDeltas: entry.BufferedDeltas.ToArray(),
+                    FullAssistantTextIfNoDeltas: entry.FullAssistantTextIfNoDeltas,
+                    IsCompleted: entry.IsCompleted,
+                    IsIncomplete: entry.IsIncomplete,
+                    ResponseId: entry.ResponseId,
+                    Usage: entry.Usage,
+                    ResponseGeneration: promotedGeneration);
+                entry.BufferedDeltas.Clear();
+                entry.FullAssistantTextIfNoDeltas = null;
+
+                if (entry.IsCompleted)
+                {
+                    if (!entry.IsIncomplete && !entry.SawError)
+                    {
+                        _window.CommitAssistantTurn(
+                            entry.AccumulatedText.ToString(),
+                            _options.EnableChaining ? entry.ResponseId : null);
+                        _completedRealTurnInConversation = true;
+                        RecordCompletedRealTurnPrefixLocked(entry.TurnPrefixKey);
+                        completedUsageToLog = entry.Usage;
+                        completedEffort = entry.ReasoningEffort;
+                        retainedImagesAfterCommit = _window.ImageCount;
+                    }
+                    else
+                    {
+                        _window.RollbackIncompleteTurnWithStats();
+                        _window.InvalidateChain();
+                    }
+
+                    _activeStreamGeneration = promotedGeneration;
+                    entry.IsPromoted = true;
+                    entry.PromotedGeneration = promotedGeneration;
+                    _activeSpeculativeEntry = null;
+                }
+                else
+                {
+                    _activeStreamGeneration = promotedGeneration;
+                    entry.IsPromoted = true;
+                    entry.PromotedGeneration = promotedGeneration;
+                    _activePromotedSpeculativeId = entry.Id;
+                    _activeTurnCts = entry.Cts;
+                    _activeSpeculativeEntry = null;
+                    _promotedEntries[entry.Id] = entry;
+                }
+
+                result = SpeculativePromotionResult.Success(snapshot);
+            }
+        }
+
+        TryCancel(toCancelOnFail);
+        if (completedUsageToLog is { } usage)
+        {
+            _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
+            {
+                ["model"] = _options.Model,
+                ["reasoning_effort"] = completedEffort ?? "none",
+                ["input_tokens"] = usage.InputTokens,
+                ["cached_tokens"] = usage.CachedTokens,
+                ["output_tokens"] = usage.OutputTokens,
+                ["reasoning_tokens"] = usage.ReasoningTokens,
+                ["active_image_count"] = retainedImagesAfterCommit
+            });
+        }
+
+        return Task.FromResult(result);
+    }
+
+    public async Task<ModelTurnOutcome> AwaitPromotedSpeculativeResponseAsync(
+        Guid id,
+        Action<string> onTextDelta,
+        ulong? expectedGeneration,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(onTextDelta);
+
+        SpeculativeEntry? entry;
+        string[] queuedDeltas;
+        lock (_turnGate)
+        {
+            if (!_promotedEntries.TryGetValue(id, out entry))
+                throw new AssistantException("Promoted speculative stream was not found.");
+
+            if (expectedGeneration is { } exp && entry.PromotedGeneration != exp)
+                throw new OperationCanceledException(ct);
+
+            queuedDeltas = entry.PostPromoteDeltas.Count > 0 ? entry.PostPromoteDeltas.ToArray() : [];
+            entry.PostPromoteDeltas.Clear();
+            entry.LiveDeltaCallback = delta =>
+            {
+                if (expectedGeneration is { } gen)
+                {
+                    lock (_turnGate)
+                    {
+                        if (_activeStreamGeneration != gen)
+                            return;
+                    }
+                }
+                onTextDelta(delta);
+            };
+        }
+
+        // Flush any live deltas that arrived between PromoteSpeculativeResponseAsync and AwaitPromotedSpeculativeResponseAsync in strict FIFO order.
+        foreach (string delta in queuedDeltas)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (expectedGeneration is { } gen)
+            {
+                lock (_turnGate)
+                {
+                    if (_activeStreamGeneration != gen)
+                        throw new OperationCanceledException(ct);
+                }
+            }
+            onTextDelta(delta);
+        }
+
+        using var reg = ct.Register(() =>
+        {
+            _ = CancelPromotedSpeculativeResponseAsync(id);
+        });
+
+        try
+        {
+            return await entry.CompletionTcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_turnGate)
+                _promotedEntries.Remove(id);
+        }
+    }
+
+    public Task DiscardSpeculativeResponseAsync(Guid id)
+    {
+        CancellationTokenSource? toCancel = null;
+        lock (_turnGate)
+        {
+            if (_activeSpeculativeEntry is { } entry && entry.Id == id)
+            {
+                entry.IsDiscarded = true;
+                _activeSpeculativeEntry = null;
+                toCancel = entry.Cts;
+            }
+        }
+        TryCancel(toCancel);
+        return Task.CompletedTask;
+    }
+
+    public Task CancelPromotedSpeculativeResponseAsync(Guid id)
+    {
+        CancellationTokenSource? toCancel = null;
+        bool shouldRollback = false;
+        lock (_turnGate)
+        {
+            if (_activeSpeculativeEntry is { } unpromoted && unpromoted.Id == id)
+            {
+                unpromoted.IsDiscarded = true;
+                _activeSpeculativeEntry = null;
+                toCancel = unpromoted.Cts;
+            }
+            else if (_activePromotedSpeculativeId == id)
+            {
+                _activeStreamGeneration = NextGeneration();
+                _activePromotedSpeculativeId = null;
+                toCancel = _activeTurnCts;
+                _activeTurnCts = null;
+                shouldRollback = _window.HasPendingTurn;
+            }
+        }
+        TryCancel(toCancel);
+        if (shouldRollback)
+            RollbackPendingTurnWithTelemetry();
+        return Task.CompletedTask;
+    }
+
+    private async Task RunSpeculativeStreamAsync(SpeculativeEntry entry, byte[] requestBody)
+    {
+        var token = entry.Cts.Token;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(_options.RequestTimeout ?? TimeSpan.FromSeconds(60));
+        var linkedToken = deadline.Token;
+
+        try
+        {
+            var authHeaders = await _connection.GetWebSocketAuthHeadersAsync(linkedToken).ConfigureAwait(false);
+            linkedToken.ThrowIfCancellationRequested();
+
+            HttpClient? httpClient = null;
+            lock (_turnGate)
+            {
+                if (entry.IsDiscarded || _disposed || _isExplicitlyDisconnected)
+                    return;
+                if (entry.IsPromoted && entry.PromotedGeneration is { } gen && _activeStreamGeneration != gen)
+                    return;
+                if (_streamExecutorOverride is null)
+                    httpClient = EnsureHttpClientLocked();
+            }
+
+            using var httpRequest = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
+            ApplyAuthHeaders(httpRequest, authHeaders);
+            httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+            httpRequest.Content = new ByteArrayContent(requestBody);
+            httpRequest.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+
+            using var response = _streamExecutorOverride is not null
+                ? await _streamExecutorOverride(httpRequest, linkedToken).ConfigureAwait(false)
+                : await httpClient!.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, linkedToken)
+                    .ConfigureAwait(false);
+
+            lock (_turnGate)
+                UpdateLastConnectionActivityLocked(_nowProvider());
+
+            if (!response.IsSuccessStatusCode)
+            {
+                string detail = await ReadBoundedStringAsync(response.Content, 4096, linkedToken).ConfigureAwait(false);
+                HandleSpeculativeFailure(entry, ServiceError(response.StatusCode, _options.Model).Message, detail);
+                return;
+            }
+
+            if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream",
+                StringComparison.OrdinalIgnoreCase))
+            {
+                HandleSpeculativeFailure(entry, "Azure Responses did not return a text/event-stream payload.");
+                return;
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync(linkedToken).ConfigureAwait(false);
+            var decoder = new TerraSseDecoder(delta => HandleSpeculativeDelta(entry, delta));
+            bool receivedTerminal = false;
+
+            await foreach (var item in SseParser.Create(stream).EnumerateAsync(linkedToken).ConfigureAwait(false))
+            {
+                linkedToken.ThrowIfCancellationRequested();
+                lock (_turnGate)
+                {
+                    if (entry.IsDiscarded)
+                        return;
+                    if (entry.IsPromoted && entry.PromotedGeneration is { } gen && _activeStreamGeneration != gen)
+                        return;
+                }
+
+                if (item.Data == "[DONE]")
+                    break;
+
+                if (item.Data.Contains("\"response.created\"", StringComparison.Ordinal))
+                {
+                    lock (_turnGate)
+                        entry.ReceivedResponseCreated = true;
+                }
+
+                if (decoder.Read(item.Data) is { } outcome)
+                {
+                    receivedTerminal = true;
+                    HandleSpeculativeTerminalOutcome(entry, outcome);
+                    return;
+                }
+            }
+
+            if (!receivedTerminal)
+                HandleSpeculativeFailure(entry, "Promoted speculative stream ended before completion.");
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            HandleSpeculativeCancelled(entry);
+        }
+        catch (OperationCanceledException)
+        {
+            HandleSpeculativeFailure(entry, "Azure Responses request timed out.");
+        }
+        catch (Exception ex)
+        {
+            HandleSpeculativeFailure(entry, ex is AssistantException ? ex.Message : $"Speculative stream error: {ex.Message}");
+        }
+        finally
+        {
+            lock (_turnGate)
+            {
+                if (entry.IsPromoted && entry.PromotedGeneration is { } gen && _activeStreamGeneration == gen)
+                {
+                    if (ReferenceEquals(_activeTurnCts, entry.Cts))
+                        _activeTurnCts = null;
+                    if (_activePromotedSpeculativeId == entry.Id)
+                        _activePromotedSpeculativeId = null;
+                }
+            }
+            try { entry.Cts.Dispose(); } catch { }
+        }
+    }
+
+    private void HandleSpeculativeDelta(SpeculativeEntry entry, string delta)
+    {
+        if (string.IsNullOrEmpty(delta))
+            return;
+
+        Action<string>? liveCallback = null;
+        lock (_turnGate)
+        {
+            if (entry.IsDiscarded)
+                return;
+            entry.AccumulatedText.Append(delta);
+            if (!entry.IsPromoted)
+            {
+                entry.BufferedDeltas.Add(delta);
+                return;
+            }
+            if (entry.PromotedGeneration is { } gen && _activeStreamGeneration != gen)
+                return;
+            if (entry.LiveDeltaCallback is not null)
+                liveCallback = entry.LiveDeltaCallback;
+            else
+                entry.PostPromoteDeltas.Add(delta);
+        }
+
+        liveCallback?.Invoke(delta);
+    }
+
+    private void HandleSpeculativeTerminalOutcome(SpeculativeEntry entry, ModelTurnOutcome outcome)
+    {
+        ModelTokenUsage? usageToLog = null;
+        int retainedImages = 0;
+        ModelTurnOutcome finalOutcome;
+
+        lock (_turnGate)
+        {
+            if (entry.IsDiscarded)
+                return;
+
+            entry.ResponseId = outcome.ResponseId;
+            entry.Usage = outcome.Usage;
+            entry.IsIncomplete = outcome.IsIncomplete;
+            entry.IsCompleted = true;
+            if (entry.AccumulatedText.Length == 0 && !string.IsNullOrEmpty(outcome.FullText))
+            {
+                entry.AccumulatedText.Append(outcome.FullText);
+                if (!entry.IsPromoted && entry.BufferedDeltas.Count == 0)
+                    entry.FullAssistantTextIfNoDeltas = outcome.FullText;
+            }
+
+            if (!entry.IsPromoted)
+            {
+                if (!outcome.CompletedCleanly && !outcome.IsIncomplete)
+                {
+                    entry.SawError = true;
+                    entry.ErrorMessage = $"Speculative response ended with status '{outcome.Status}'.";
+                }
+                return;
+            }
+
+            if (entry.PromotedGeneration is { } gen && _activeStreamGeneration != gen)
+            {
+                entry.CompletionTcs.TrySetCanceled();
+                return;
+            }
+
+            if (outcome.CompletedCleanly)
+            {
+                _window.CommitAssistantTurn(
+                    outcome.FullText,
+                    _options.EnableChaining ? outcome.ResponseId : null);
+                _completedRealTurnInConversation = true;
+                RecordCompletedRealTurnPrefixLocked(entry.TurnPrefixKey);
+                UpdateLastConnectionActivityLocked(_nowProvider());
+                usageToLog = outcome.Usage;
+                retainedImages = _window.ImageCount;
+            }
+            else if (outcome.IsIncomplete)
+            {
+                // PR #53: response.incomplete resets server chain cleanly without emitting a duplicate error at EOF.
+                _window.CommitAssistantTurn(outcome.FullText, responseId: null);
+                _window.InvalidateChain();
+                _completedRealTurnInConversation = true;
+                RecordCompletedRealTurnPrefixLocked(entry.TurnPrefixKey);
+                UpdateLastConnectionActivityLocked(_nowProvider());
+                usageToLog = outcome.Usage;
+                retainedImages = _window.ImageCount;
+            }
+            else
+            {
+                _window.RollbackIncompleteTurnWithStats();
+                _window.InvalidateChain();
+            }
+
+            if (ReferenceEquals(_activeTurnCts, entry.Cts))
+                _activeTurnCts = null;
+            if (_activePromotedSpeculativeId == entry.Id)
+                _activePromotedSpeculativeId = null;
+
+            finalOutcome = outcome with { ResponseGeneration = entry.PromotedGeneration };
+        }
+
+        if (usageToLog is { } usage)
+        {
+            _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
+            {
+                ["model"] = _options.Model,
+                ["reasoning_effort"] = entry.ReasoningEffort ?? "none",
+                ["input_tokens"] = usage.InputTokens,
+                ["cached_tokens"] = usage.CachedTokens,
+                ["output_tokens"] = usage.OutputTokens,
+                ["reasoning_tokens"] = usage.ReasoningTokens,
+                ["active_image_count"] = retainedImages
+            });
+        }
+
+        entry.CompletionTcs.TrySetResult(finalOutcome);
+    }
+
+    private void HandleSpeculativeFailure(SpeculativeEntry entry, string message, string? detail = null)
+    {
+        _ = detail;
+        bool wasPromoted = false;
+        bool shouldRollback = false;
+        lock (_turnGate)
+        {
+            if (entry.IsDiscarded)
+                return;
+            if (!entry.IsPromoted)
+            {
+                entry.SawError = true;
+                entry.ErrorMessage = message;
+                entry.IsCompleted = true;
+                return;
+            }
+            wasPromoted = true;
+            if (entry.PromotedGeneration is { } gen && _activeStreamGeneration == gen)
+            {
+                shouldRollback = _window.HasPendingTurn;
+                _window.InvalidateChain();
+                if (ReferenceEquals(_activeTurnCts, entry.Cts))
+                    _activeTurnCts = null;
+                if (_activePromotedSpeculativeId == entry.Id)
+                    _activePromotedSpeculativeId = null;
+            }
+        }
+
+        if (shouldRollback)
+            RollbackPendingTurnWithTelemetry();
+        if (wasPromoted)
+            entry.CompletionTcs.TrySetException(new AssistantException(message));
+    }
+
+    private void HandleSpeculativeCancelled(SpeculativeEntry entry)
+    {
+        bool shouldRollback = false;
+        lock (_turnGate)
+        {
+            if (entry.IsPromoted && entry.PromotedGeneration is { } gen && _activeStreamGeneration == gen)
+            {
+                shouldRollback = _window.HasPendingTurn;
+                if (ReferenceEquals(_activeTurnCts, entry.Cts))
+                    _activeTurnCts = null;
+                if (_activePromotedSpeculativeId == entry.Id)
+                    _activePromotedSpeculativeId = null;
+            }
+        }
+        if (shouldRollback)
+            RollbackPendingTurnWithTelemetry();
+        entry.CompletionTcs.TrySetCanceled();
+    }
+
+    public Task<ModelTurnOutcome> StreamTurnAsync(
+        ModelTurnRequest request,
+        Action<string> onTextDelta,
+        CancellationToken ct) =>
+        StreamTurnAsync(request, onTextDelta, responseGeneration: null, ct);
+
     public async Task<ModelTurnOutcome> StreamTurnAsync(
         ModelTurnRequest request,
         Action<string> onTextDelta,
+        ulong? responseGeneration,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -1774,7 +2506,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         lock (_turnGate)
             reasoningEffort = NormalizeReasoningEffort(request.ReasoningEffort ?? _reasoningEffort ?? _options.DefaultReasoningEffort);
 
-        // PR #49: cancel any in-flight KV warmup & HEAD connection prewarm cleanly, then cancel prior turn & rollback orphans.
+        // PR #49 + #53: cancel any in-flight KV warmup, HEAD prewarm, unpromoted speculative turn, and prior formal turn.
         CancelPrewarmTasks();
         CancelInFlightTurn();
         if (_window.HasPendingTurn)
@@ -1786,7 +2518,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _isExplicitlyDisconnected = false;
-            streamGeneration = ++_activeStreamGeneration;
+            streamGeneration = responseGeneration ?? NextGeneration();
+            _activeStreamGeneration = streamGeneration;
             _isPreparingResponse = true;
             _activeTurnCts = linkedTurnCts;
         }
@@ -1803,9 +2536,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
         try
         {
-            // PR #49 P1 fix: _isPreparingResponse stays true across AuthorizeAsync() so concurrent
+            // PR #49 P1 fix: _isPreparingResponse stays true across auth resolution so concurrent
             // PrewarmKvCacheAsync() / PreWarmConnectionAsync() calls never slip through during auth await.
-            var authorization = await _connection.AuthorizeAsync(token).ConfigureAwait(false);
+            var authHeaders = await _connection.GetWebSocketAuthHeadersAsync(token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
 
             CancelPrewarmTasks();
@@ -1815,6 +2548,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 if (_window.HasPendingTurn)
                     _window.RollbackIncompleteTurnWithStats();
                 _window.AppendUserTurn(request.UserText ?? string.Empty, request.Images, request.IsContinuation, _options.ImageDetail);
+                unchecked { _conversationStateVersion++; }
                 appendedCurrentTurn = true;
                 if (_activeStreamGeneration == streamGeneration)
                     _isPreparingResponse = false;
@@ -1848,7 +2582,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                                     !_window.ChainInvalidated;
 
                     // PR #49 P1 fix: capture turnPrefixKey synchronously alongside the serialized payload
-                    // AFTER AuthorizeAsync() so prefix accounting matches the exact instructions sent over the wire.
+                    // AFTER auth resolution so prefix accounting matches the exact instructions sent over the wire.
                     string effectiveInstructions = string.IsNullOrEmpty(request.Instructions)
                         ? _currentInstructions
                         : request.Instructions;
@@ -1859,7 +2593,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 }
 
                 using var httpRequest = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
-                httpRequest.Headers.Authorization = authorization;
+                ApplyAuthHeaders(httpRequest, authHeaders);
                 httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
                 httpRequest.Content = new ByteArrayContent(body);
                 httpRequest.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
@@ -1904,7 +2638,15 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     }
 
                     await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-                    var decoder = new TerraSseDecoder(onTextDelta);
+                    var decoder = new TerraSseDecoder(delta =>
+                    {
+                        lock (_turnGate)
+                        {
+                            if (_activeStreamGeneration != streamGeneration)
+                                return;
+                        }
+                        onTextDelta(delta);
+                    });
 
                     await foreach (var item in SseParser.Create(stream).EnumerateAsync(token).ConfigureAwait(false))
                     {
@@ -1947,7 +2689,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                             {
                                 RollbackPendingTurnWithTelemetry();
                             }
-                            return outcome;
+                            return outcome with { ResponseGeneration = streamGeneration };
                         }
                     }
 
@@ -2004,21 +2746,45 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         }
     }
 
-    private byte[] BuildRequestBodyLocked(string instructions, bool useDeltaChain, string? reasoningEffort)
+    private static void ApplyAuthHeaders(HttpRequestMessage request, IReadOnlyDictionary<string, string> headers)
+    {
+        foreach (var (key, value) in headers)
+        {
+            if (key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) &&
+                AuthenticationHeaderValue.TryParse(value, out var auth))
+            {
+                request.Headers.Authorization = auth;
+            }
+            else
+            {
+                request.Headers.Remove(key);
+                request.Headers.TryAddWithoutValidation(key, value);
+            }
+        }
+    }
+
+    private byte[] BuildRequestBodyLocked(string instructions, bool useDeltaChain, string? reasoningEffort) =>
+        BuildRequestBodyForWindow(_window, instructions, useDeltaChain, reasoningEffort);
+
+    private byte[] BuildRequestBodyForWindow(
+        TerraConversationWindow window,
+        string instructions,
+        bool useDeltaChain,
+        string? reasoningEffort)
     {
         var payload = new Dictionary<string, object>(StringComparer.Ordinal)
         {
             ["model"] = _options.Model,
             ["instructions"] = instructions,
-            ["input"] = _window.BuildPayloadInput(deltaOnly: useDeltaChain),
+            ["input"] = window.BuildPayloadInput(deltaOnly: useDeltaChain),
             ["stream"] = true,
             ["store"] = _options.EnableChaining,
             ["max_output_tokens"] = _options.MaxOutputTokens,
-            ["prompt_cache_key"] = _window.PromptCacheKey
+            ["prompt_cache_key"] = window.PromptCacheKey
         };
 
-        if (useDeltaChain && !string.IsNullOrEmpty(_window.PreviousResponseId))
-            payload["previous_response_id"] = _window.PreviousResponseId;
+        if (useDeltaChain && !string.IsNullOrEmpty(window.PreviousResponseId))
+            payload["previous_response_id"] = window.PreviousResponseId;
 
         if (reasoningEffort is not null)
             payload["reasoning"] = new { effort = reasoningEffort };
@@ -2229,7 +2995,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     return new ModelTurnOutcome(_text.ToString(), _responseId, "failed", CompletedCleanly: false);
 
                 case "response.incomplete":
-                    return new ModelTurnOutcome(_text.ToString(), _responseId, "incomplete", CompletedCleanly: false);
+                    return new ModelTurnOutcome(_text.ToString(), _responseId, "incomplete", CompletedCleanly: false, Usage: ParseUsage(response));
 
                 case "response.cancelled":
                     return new ModelTurnOutcome(_text.ToString(), _responseId, "cancelled", CompletedCleanly: false);

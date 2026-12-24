@@ -260,6 +260,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     public event Action<IReadOnlySet<string>>? ShapeGroupDismissed;
     public event Action<string>? LabelDismissed;
+    public event Action<string>? StreamingInkTextDismissed;
 
     /// <summary>
     /// Controls whether overlay windows (desktop canvas and agent cursor) are visible to screen capture/recording
@@ -696,7 +697,140 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
         string trimmed = labelId.Trim();
         _pillContrastCache.Remove(trimmed);
+        _inkLayer.RemoveTextBySyncId(trimmed);
         return _canvas?.RemoveLabel(trimmed) ?? false;
+    }
+
+    public bool ProjectStreamingInkText1(Guid streamingId, PartialInkText1Preview preview, CapturedFrame? activeFrame)
+    {
+        if (_disposed || preview is null || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return false;
+
+        ScreenshotMap? map = ResolveScreenshotMap(activeFrame);
+        if (map is { ImageWidth: > 0, ImageHeight: > 0 } m)
+            _inkLayer.PictureSize = (m.ImageWidth, m.ImageHeight);
+        else if (activeFrame is { ImageWidth: > 0, ImageHeight: > 0 } f)
+            _inkLayer.PictureSize = (f.ImageWidth, f.ImageHeight);
+
+        try
+        {
+            _inkLayer.BeginOrUpdateStreamingText1(
+                id: streamingId,
+                x: preview.X,
+                y: preview.Y,
+                text: preview.Text,
+                color: preview.Color,
+                size: preview.Size,
+                explicitCanvasId: preview.CanvasId,
+                explicitBackground: preview.Background);
+        }
+        catch
+        {
+            return false;
+        }
+
+        string canonicalId = InkTextRecord.FormatSyncId(streamingId);
+        var syntheticAction = new LabelAction(
+            X: preview.X,
+            Y: preview.Y,
+            Text: preview.Text,
+            Color: preview.Color,
+            Style: null,
+            Size: preview.Size,
+            Emphasized: preview.Emphasized,
+            Background: preview.Background,
+            Id: canonicalId,
+            CanvasId: preview.CanvasId,
+            HasExplicitPixelSize: preview.Size.HasValue,
+            IsInkText: true,
+            BackgroundEnabled: !string.Equals(preview.Background, "off", StringComparison.OrdinalIgnoreCase),
+            ExplicitBackground: !string.IsNullOrWhiteSpace(preview.Background) && !string.Equals(preview.Background, "off", StringComparison.OrdinalIgnoreCase));
+
+        bool ApplyOnUi()
+        {
+            if (_disposed)
+                return false;
+            ApplyLabelOnUi(syntheticAction, map, activeFrame, isStreaming: true);
+            return true;
+        }
+
+        return _dispatcher.CheckAccess() ? ApplyOnUi() : _dispatcher.Invoke(ApplyOnUi);
+    }
+
+    public async Task<ToolExecutionResult> FinalizeStreamingInkText1Async(
+        Guid streamingId,
+        WireCommand command,
+        CapturedFrame? activeFrame,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ct.ThrowIfCancellationRequested();
+
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return ToolExecutionResult.Failure("overlay_disposed", "Overlay presenter is no longer active.");
+
+        if (command.Action is not LabelAction { IsInkText: true } label)
+            return await ApplyOverlayAsync(command, activeFrame, ct).ConfigureAwait(false);
+
+        ScreenshotMap? map = ResolveScreenshotMap(activeFrame);
+        if (map is { ImageWidth: > 0, ImageHeight: > 0 } m)
+            _inkLayer.PictureSize = (m.ImageWidth, m.ImageHeight);
+        else if (activeFrame is { ImageWidth: > 0, ImageHeight: > 0 } f)
+            _inkLayer.PictureSize = (f.ImageWidth, f.ImageHeight);
+
+        string canonicalId = InkTextRecord.FormatSyncId(streamingId);
+        try
+        {
+            _inkLayer.FinalizeStreamingText1(
+                id: streamingId,
+                x: label.X,
+                y: label.Y,
+                text: label.Text,
+                color: label.Color,
+                size: label.Size,
+                explicitCanvasId: label.CanvasId,
+                explicitBackground: label.Background);
+        }
+        catch (Exception ex)
+        {
+            CancelStreamingInkText1(streamingId);
+            return ToolExecutionResult.Failure("ink_text1.finalize_failed", ex.Message);
+        }
+
+        var finalizedLabel = label with { Id = canonicalId };
+        return await InvokeOnUiAsync(() => ApplyLabelOnUi(finalizedLabel, map, activeFrame, isStreaming: false), ct)
+            .ConfigureAwait(false);
+    }
+
+    public bool CancelStreamingInkText1(Guid streamingId)
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return false;
+
+        string canonicalId = InkTextRecord.FormatSyncId(streamingId);
+        bool removedLayer = _inkLayer.CancelStreamingText1(streamingId);
+        _pillContrastCache.Remove(canonicalId);
+
+        bool Execute() => _canvas?.CancelStreamingInkText(canonicalId) ?? false;
+        bool removedCanvas = _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
+        return removedLayer || removedCanvas;
+    }
+
+    public int CancelAllStreamingInkTexts()
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return 0;
+
+        var removedLayer = _inkLayer.CancelAllStreamingTexts();
+        foreach (var entry in removedLayer)
+            _pillContrastCache.Remove(entry.SyncId);
+
+        IReadOnlyList<string> Execute() => _canvas?.CancelAllStreamingInkTexts() ?? Array.Empty<string>();
+        var removedCanvas = _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
+        foreach (string id in removedCanvas)
+            _pillContrastCache.Remove(id);
+
+        return Math.Max(removedLayer.Count, removedCanvas.Count);
     }
 
     public bool RemovePlatter(string platterId)
@@ -935,144 +1069,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             }
 
             case LabelAction label:
-            {
-                var canvas = EnsureCanvasOnUi();
-                var dpi = VisualTreeHelper.GetDpi(canvas);
-                double dpiScale = Math.Max(1.0, (dpi.DpiScaleX + dpi.DpiScaleY) * 0.5);
-                var pos = MapPoint(label.X, label.Y, map);
-
-                // Resolve enclosing floating canvas frame if `ink text1` has no explicit canvas ID (PR #25).
-                string? effectiveCanvasId = !string.IsNullOrWhiteSpace(label.CanvasId)
-                    ? label.CanvasId.Trim()
-                    : (label.IsInkText ? canvas.FindEnclosingCanvasId(pos.X, pos.Y) : null);
-                bool targetCanvasPresent = !string.IsNullOrWhiteSpace(effectiveCanvasId);
-
-                // Picture-pixel to screen-point font scaling (aligned with macOS c68257b):
-                // scale explicit numeric pixel sizes (`ink text1` / `label size N` without named style);
-                // keep bare default `label` at native 17pt and default `ink text1` baseline at 20pt.
-                double? resolvedSize = label.Size;
-                if (label.HasExplicitPixelSize && label.Size is { } rawPxSize && map is { ImageWidth: > 0, DesktopWidth: > 0 } m)
-                {
-                    double ptScale = (m.DesktopWidth / dpiScale) / m.ImageWidth;
-                    resolvedSize = Math.Clamp(rawPxSize * ptScale, 8.0, 120.0);
-                }
-                else if (label.IsInkText && !label.Size.HasValue)
-                {
-                    resolvedSize = 20.0;
-                }
-
-                string? resolvedColor = label.Color;
-                string? resolvedBg = label.Background;
-                bool bgEnabled = label.BackgroundEnabled;
-                if (label.IsInkText)
-                {
-                    bool explicitBg;
-                    if (!string.IsNullOrWhiteSpace(label.Background))
-                    {
-                        bgEnabled = !string.Equals(label.Background, "off", StringComparison.OrdinalIgnoreCase);
-                        explicitBg = bgEnabled;
-                    }
-                    else if (_inkBgOn)
-                    {
-                        bgEnabled = true;
-                        resolvedBg = _inkBgColor ?? (string.Equals(label.Color, "black", StringComparison.OrdinalIgnoreCase) ? "white" : "black");
-                        // Bare `ink bg on` (no explicit color) keeps auto-contrast enabled (PR #8 review fix).
-                        explicitBg = _inkBgColor != null;
-                    }
-                    else if (_inkBgExplicitOff)
-                    {
-                        bgEnabled = false;
-                        resolvedBg = "off";
-                        explicitBg = false;
-                    }
-                    else
-                    {
-                        bgEnabled = true;
-                        resolvedBg = string.Equals(label.Color, "black", StringComparison.OrdinalIgnoreCase) ? "white" : "black";
-                        explicitBg = false;
-                    }
-
-                    string? cacheKey = string.IsNullOrWhiteSpace(label.Id) ? null : label.Id.Trim();
-                    if (cacheKey != null && _pillContrastCache.TryGetValue(cacheKey, out var cached) && !explicitBg && bgEnabled)
-                    {
-                        (resolvedColor, resolvedBg) = cached;
-                    }
-                    else
-                    {
-                        double nx = map is { ImageWidth: > 0 } mw
-                            ? (label.X <= 1.0 && label.X >= 0.0 && mw.ImageWidth > 1 && (label.X > 0 && label.X < 1) ? label.X : label.X / mw.ImageWidth)
-                            : 0.5;
-                        double ny = map is { ImageHeight: > 0 } mh
-                            ? (label.Y <= 1.0 && label.Y >= 0.0 && mh.ImageHeight > 1 && (label.Y > 0 && label.Y < 1) ? label.Y : label.Y / mh.ImageHeight)
-                            : 0.5;
-
-                        (resolvedColor, resolvedBg) = BackdropContrastResolver.ResolvePillContrast(
-                            resolvedColor,
-                            resolvedBg,
-                            backgroundEnabled: bgEnabled,
-                            explicitBackground: explicitBg,
-                            targetCanvasPresent: targetCanvasPresent,
-                            backdropJpeg: activeFrame?.EffectiveBackdropJpeg,
-                            normalizedX: nx,
-                            normalizedY: ny);
-
-                        if (cacheKey != null && bgEnabled && !explicitBg)
-                            _pillContrastCache[cacheKey] = (resolvedColor, resolvedBg);
-                    }
-                }
-
-                // PR #25: scope desktop `ink text1` pills to creation-time frontmost external app PID
-                // (never binding canvas-scoped pills or Skydive's own PID).
-                int? attachedPid = null;
-                if (label.IsInkText && !targetCanvasPresent)
-                {
-                    int? resolvedPid = ExternalAppPidProvider?.Invoke() ?? _activeExternalAppPid;
-                    if (resolvedPid is > 0 && resolvedPid != Environment.ProcessId)
-                        attachedPid = resolvedPid;
-                }
-
-                double picW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : 1280.0;
-                double picH = map is { ImageHeight: > 0 } pmh ? pmh.ImageHeight : 720.0;
-                double picX = (label.X >= 0 && label.X <= 1 && (label.X is > 0 and < 1)) ? label.X * picW : label.X;
-                double picY = (label.Y >= 0 && label.Y <= 1 && (label.Y is > 0 and < 1)) ? label.Y * picH : label.Y;
-                double picFont = label.Size ?? (label.IsInkText ? 17.0 : 17.0);
-
-                var translated = label with
-                {
-                    X = pos.X,
-                    Y = pos.Y,
-                    Size = resolvedSize,
-                    Color = resolvedColor,
-                    Background = resolvedBg,
-                    CanvasId = effectiveCanvasId,
-                    BackgroundEnabled = bgEnabled
-                };
-                string id = canvas.AddLabel(
-                    translated,
-                    attachedAppPid: attachedPid,
-                    pictureX: picX,
-                    pictureY: picY,
-                    pictureWidth: picW,
-                    pictureHeight: picH,
-                    pictureFontSize: picFont,
-                    desktopLeft: map?.DesktopLeft ?? 0,
-                    desktopTop: map?.DesktopTop ?? 0,
-                    desktopWidth: map?.DesktopWidth ?? picW,
-                    desktopHeight: map?.DesktopHeight ?? picH);
-                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
-                {
-                    ok = true,
-                    tool = "label",
-                    id,
-                    x = pos.X,
-                    y = pos.Y,
-                    color = resolvedColor,
-                    bg = resolvedBg,
-                    size = resolvedSize,
-                    canvas = effectiveCanvasId,
-                    attached_pid = attachedPid
-                }));
-            }
+                return ApplyLabelOnUi(label, map, activeFrame, isStreaming: false);
 
             case ClearLabelsAction:
             {
@@ -1357,6 +1354,146 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         }
     }
 
+    private ToolExecutionResult ApplyLabelOnUi(
+        LabelAction label,
+        ScreenshotMap? map,
+        CapturedFrame? activeFrame,
+        bool isStreaming)
+    {
+        var canvas = EnsureCanvasOnUi();
+        var dpi = VisualTreeHelper.GetDpi(canvas);
+        double dpiScale = Math.Max(1.0, (dpi.DpiScaleX + dpi.DpiScaleY) * 0.5);
+        var pos = MapPoint(label.X, label.Y, map);
+
+        // Resolve enclosing floating canvas frame if `ink text1` has no explicit canvas ID (PR #25).
+        string? effectiveCanvasId = !string.IsNullOrWhiteSpace(label.CanvasId)
+            ? label.CanvasId.Trim()
+            : (label.IsInkText ? canvas.FindEnclosingCanvasId(pos.X, pos.Y) : null);
+        bool targetCanvasPresent = !string.IsNullOrWhiteSpace(effectiveCanvasId);
+
+        double? resolvedSize = label.Size;
+        if (label.HasExplicitPixelSize && label.Size is { } rawPxSize && map is { ImageWidth: > 0, DesktopWidth: > 0 } m)
+        {
+            double ptScale = (m.DesktopWidth / dpiScale) / m.ImageWidth;
+            resolvedSize = Math.Clamp(rawPxSize * ptScale, 8.0, 120.0);
+        }
+        else if (label.IsInkText && !label.Size.HasValue)
+        {
+            resolvedSize = 20.0;
+        }
+
+        string? resolvedColor = label.Color;
+        string? resolvedBg = label.Background;
+        bool bgEnabled = label.BackgroundEnabled;
+        if (label.IsInkText)
+        {
+            bool explicitBg;
+            if (!string.IsNullOrWhiteSpace(label.Background))
+            {
+                bgEnabled = !string.Equals(label.Background, "off", StringComparison.OrdinalIgnoreCase);
+                explicitBg = bgEnabled;
+            }
+            else if (_inkBgOn)
+            {
+                bgEnabled = true;
+                resolvedBg = _inkBgColor ?? (string.Equals(label.Color, "black", StringComparison.OrdinalIgnoreCase) ? "white" : "black");
+                explicitBg = _inkBgColor != null;
+            }
+            else if (_inkBgExplicitOff)
+            {
+                bgEnabled = false;
+                resolvedBg = "off";
+                explicitBg = false;
+            }
+            else
+            {
+                bgEnabled = true;
+                resolvedBg = string.Equals(label.Color, "black", StringComparison.OrdinalIgnoreCase) ? "white" : "black";
+                explicitBg = false;
+            }
+
+            string? cacheKey = string.IsNullOrWhiteSpace(label.Id) ? null : label.Id.Trim();
+            if (cacheKey != null && _pillContrastCache.TryGetValue(cacheKey, out var cached) && !explicitBg && bgEnabled)
+            {
+                (resolvedColor, resolvedBg) = cached;
+            }
+            else
+            {
+                double nx = map is { ImageWidth: > 0 } mw
+                    ? (label.X <= 1.0 && label.X >= 0.0 && mw.ImageWidth > 1 && (label.X > 0 && label.X < 1) ? label.X : label.X / mw.ImageWidth)
+                    : 0.5;
+                double ny = map is { ImageHeight: > 0 } mh
+                    ? (label.Y <= 1.0 && label.Y >= 0.0 && mh.ImageHeight > 1 && (label.Y > 0 && label.Y < 1) ? label.Y : label.Y / mh.ImageHeight)
+                    : 0.5;
+
+                (resolvedColor, resolvedBg) = BackdropContrastResolver.ResolvePillContrast(
+                    resolvedColor,
+                    resolvedBg,
+                    backgroundEnabled: bgEnabled,
+                    explicitBackground: explicitBg,
+                    targetCanvasPresent: targetCanvasPresent,
+                    backdropJpeg: activeFrame?.EffectiveBackdropJpeg,
+                    normalizedX: nx,
+                    normalizedY: ny);
+
+                if (cacheKey != null && bgEnabled && !explicitBg)
+                    _pillContrastCache[cacheKey] = (resolvedColor, resolvedBg);
+            }
+        }
+
+        int? attachedPid = null;
+        if (label.IsInkText && !targetCanvasPresent)
+        {
+            int? resolvedPid = ExternalAppPidProvider?.Invoke() ?? _activeExternalAppPid;
+            if (resolvedPid is > 0 && resolvedPid != Environment.ProcessId)
+                attachedPid = resolvedPid;
+        }
+
+        double picW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : 1280.0;
+        double picH = map is { ImageHeight: > 0 } pmh ? pmh.ImageHeight : 720.0;
+        double picX = (label.X >= 0 && label.X <= 1 && (label.X is > 0 and < 1)) ? label.X * picW : label.X;
+        double picY = (label.Y >= 0 && label.Y <= 1 && (label.Y is > 0 and < 1)) ? label.Y * picH : label.Y;
+        double picFont = label.Size ?? 17.0;
+
+        var translated = label with
+        {
+            X = pos.X,
+            Y = pos.Y,
+            Size = resolvedSize,
+            Color = resolvedColor,
+            Background = resolvedBg,
+            CanvasId = effectiveCanvasId,
+            BackgroundEnabled = bgEnabled
+        };
+        string id = canvas.AddLabel(
+            translated,
+            attachedAppPid: attachedPid,
+            pictureX: picX,
+            pictureY: picY,
+            pictureWidth: picW,
+            pictureHeight: picH,
+            pictureFontSize: picFont,
+            desktopLeft: map?.DesktopLeft ?? 0,
+            desktopTop: map?.DesktopTop ?? 0,
+            desktopWidth: map?.DesktopWidth ?? picW,
+            desktopHeight: map?.DesktopHeight ?? picH,
+            isStreaming: isStreaming);
+        return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+        {
+            ok = true,
+            tool = "label",
+            id,
+            x = pos.X,
+            y = pos.Y,
+            color = resolvedColor,
+            bg = resolvedBg,
+            size = resolvedSize,
+            canvas = effectiveCanvasId,
+            attached_pid = attachedPid,
+            streaming = isStreaming
+        }));
+    }
+
     private DesktopCanvasWindow EnsureCanvasOnUi()
     {
         var canvas = _canvas;
@@ -1371,6 +1508,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             };
             canvas.ShapeGroupDismissed += OnCanvasShapeGroupDismissed;
             canvas.LabelDismissed += OnCanvasLabelDismissed;
+            canvas.StreamingInkTextDismissed += id => StreamingInkTextDismissed?.Invoke(id);
             _canvas = canvas;
         }
         return canvas;

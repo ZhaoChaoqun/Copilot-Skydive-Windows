@@ -26,6 +26,14 @@ public sealed class AgentSessionOptions
     public int SearchLauncherVerificationPollIntervalMs { get; set; } = 25;
     /// <summary>Whether post-click screenshots annotate a red crosshair marker (default true, `SKYDIVE_POINTER_MARKER`).</summary>
     public bool PointerMarkerEnabled { get; set; } = SkydiveEnvConfig.ResolvePointerMarkerEnabled();
+    /// <summary>Enables isolated Partial ASR speculative inference with Final verification gate (default true, `SKYDIVE_SPECULATIVE_PARTIAL_ASR`, PR #53).</summary>
+    public bool SpeculativePartialAsrEnabled { get; set; } = SkydiveEnvConfig.ResolveSpeculativePartialAsrEnabled();
+    /// <summary>Whether telemetry events may include short raw text previews (false redacts `discarded_preview` as `&lt;redacted:N&gt;`, PR #53).</summary>
+    public bool KeepTelemetryText { get; set; } = true;
+    /// <summary>Near-field utterance peak linear RMS floor for voice/speculative gating (PR #39 / #53).</summary>
+    public double VadMinUtterancePeakRms { get; set; } = SkydiveEnvConfig.ResolveVadMinUtterancePeakRms();
+    /// <summary>Stricter near-field peak RMS floor required to barge in on an active turn (PR #39).</summary>
+    public double VadActiveTurnMinPeakRms { get; set; } = SkydiveEnvConfig.ResolveVadActiveTurnMinPeakRms();
 }
 
 public sealed record AgentTurnReport(
@@ -38,7 +46,7 @@ public sealed record AgentTurnReport(
     int ToolCallsExecuted,
     string? StopReason);
 
-public sealed class AgentSession : IDisposable
+public sealed partial class AgentSession : IDisposable
 {
     private static readonly HashSet<string> DesktopControlToolNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -71,18 +79,22 @@ public sealed class AgentSession : IDisposable
     private readonly string? _userCustomInstructions;
     private readonly AgentSessionOptions _options;
     private readonly Func<DateTimeOffset> _clock;
+    private readonly Func<double> _monotonicNowProvider;
     private readonly Stopwatch _sessionClock = Stopwatch.StartNew();
     private readonly TaskQueueState _tasks = new();
     private readonly TurnEpochCoordinator _epochCoordinator = new();
     private readonly AdaptiveWaitController _waitController;
     private readonly SessionCaptureCoordinator _captureCoordinator;
     private readonly DesktopOverlayProjector _overlayProjector;
+    private readonly TranscriptHudModel _transcriptFeedback = new();
 
     public TaskQueueState Tasks => _tasks;
     public AdaptiveWaitController WaitController => _waitController;
     public SessionCaptureCoordinator CaptureCoordinator => _captureCoordinator;
     public DesktopOverlayProjector OverlayProjector => _overlayProjector;
     public MemoryConsolidator? MemoryConsolidator => _memoryConsolidator;
+    /// <summary>Leaf observable for immediate &lt;200ms live transcript &amp; turn acknowledgement HUD feedback (zero SnapshotChanged fanout, PR #50).</summary>
+    public TranscriptHudModel TranscriptFeedback => _transcriptFeedback;
 
     private readonly object _turnControlGate = new();
     private readonly object _snapshotGate = new();
@@ -127,6 +139,28 @@ public sealed class AgentSession : IDisposable
     private DateTimeOffset? _activeTurnStartedAtUtc;
     private string? _activeTurnTaskId;
 
+    // PR #50: Monotonic TTFT latency telemetry milestones & live streaming ink text1 dismissal state
+    private readonly object _latencyGate = new();
+    private double? _activeTurnLatencyOrigin;
+    private double? _lastSpeechStoppedAtMonotonic;
+    private double _activeTurnLastMilestoneMs;
+    private bool _activeTurnLoggedTtfAcknowledge;
+    private bool _activeTurnLoggedTtfMeaningful;
+    private bool _activeTurnLoggedTtfAction;
+
+    // PR #50: Active streaming ink text1 tracking across live SSE deltas + user dismissal non-resurrection
+    private readonly object _streamingPreviewGate = new();
+    private Guid? _activeStreamingInkTextId;
+    private PartialInkText1Preview? _activeStreamingInkTextLastPreview;
+    private bool _dismissedStreamingText1;
+    private string? _streamedPartialProse;
+
+    // PR #53: Deterministic monotonic responseGeneration tracking & promoted speculative handle scoping
+    private ulong? _activeResponseGeneration;
+    private Guid? _activePromotedSpeculativeId;
+
+    internal ulong? ActiveResponseGenerationForTesting { get { lock (_turnControlGate) return _activeResponseGeneration; } }
+
     public AgentSession(
         IAgentModelClient model,
         IWireProtocol wire,
@@ -139,7 +173,8 @@ public sealed class AgentSession : IDisposable
         Func<byte[], int, int, double, double, byte[]>? crosshairAnnotator = null,
         Func<DateTimeOffset>? clock = null,
         MemoryConsolidator? memoryConsolidator = null,
-        string? userCustomInstructions = null)
+        string? userCustomInstructions = null,
+        Func<double>? monotonicNowProvider = null)
     {
         _model = model ?? throw new ArgumentNullException(nameof(model));
         _wire = wire ?? throw new ArgumentNullException(nameof(wire));
@@ -152,9 +187,11 @@ public sealed class AgentSession : IDisposable
         _userCustomInstructions = string.IsNullOrWhiteSpace(userCustomInstructions) ? null : userCustomInstructions.Trim();
         _options = options ?? new AgentSessionOptions();
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _monotonicNowProvider = monotonicNowProvider ?? DefaultMonotonicSeconds;
         _waitController = new AdaptiveWaitController(_epochCoordinator, _desktop, _telemetry, _options);
         _captureCoordinator = new SessionCaptureCoordinator(_desktop, _overlay, _telemetry, _options, crosshairAnnotator, _clock);
         _overlayProjector = new DesktopOverlayProjector(_overlay);
+        _overlayProjector.StreamingInkTextDismissed += HandleStreamingInkTextDismissed;
 
         if (_memory is VFSMemoryStore vfs)
         {
@@ -206,6 +243,7 @@ public sealed class AgentSession : IDisposable
             return;
         lock (_memoryGate)
         {
+            bool addedAny = false;
             foreach (string raw in notices)
             {
                 string trimmed = (raw ?? string.Empty).Trim();
@@ -215,10 +253,31 @@ public sealed class AgentSession : IDisposable
                     !string.Equals(_pendingMemoryUpdateNotices[^1], trimmed, StringComparison.Ordinal))
                 {
                     _pendingMemoryUpdateNotices.Add(trimmed);
+                    addedAny = true;
                 }
             }
+            if (addedAny)
+                unchecked { _memoryRevision++; }
             if (_pendingMemoryUpdateNotices.Count > 12)
                 _pendingMemoryUpdateNotices.RemoveRange(0, _pendingMemoryUpdateNotices.Count - 12);
+        }
+    }
+
+    internal (IReadOnlyList<string> Notices, int Count) PeekMemoryUpdateNotices()
+    {
+        lock (_memoryGate)
+            return (_pendingMemoryUpdateNotices.ToArray(), _pendingMemoryUpdateNotices.Count);
+    }
+
+    internal void ConsumePeekedMemoryUpdateNotices(int count)
+    {
+        if (count <= 0)
+            return;
+        lock (_memoryGate)
+        {
+            int remove = Math.Min(count, _pendingMemoryUpdateNotices.Count);
+            if (remove > 0)
+                _pendingMemoryUpdateNotices.RemoveRange(0, remove);
         }
     }
 
@@ -293,6 +352,12 @@ public sealed class AgentSession : IDisposable
             _activeTurnRawVoicePrompt = null;
             _activeTurnStartedAtUtc = null;
         }
+
+        _voiceSessionActive = false;
+        _voiceMuted = false;
+        DiscardPendingSpeculative(reason: "cancelled");
+        CancelSpeculativePromotionInFlight();
+        ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: !hadActive);
 
         if (hadActive)
             RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
@@ -580,8 +645,9 @@ public sealed class AgentSession : IDisposable
         _captureCoordinator.PreFetchVoiceFrameAsync(Snapshot.TurnId, () => ScreenAccessEnabled, ct);
 
     /// <summary>
-    /// Handles an empty final transcript (`completed("")`) cleanly (aligned with macOS 00e911e):
-    /// logs `transcription.empty_completed`, clears stale prefetched voice frame, and restores HUD state when idle.
+    /// Handles an empty final transcript (`completed("")`) cleanly (aligned with macOS 00e911e + PR #50/#53):
+    /// logs `transcription.empty_completed`, clears stale prefetched voice frame &amp; TranscriptFeedback,
+    /// discards pending speculation with reason <c>"empty_final"</c>, and restores HUD state when idle.
     /// </summary>
     public void HandleEmptyVoiceTranscript(int rawLength = 0, bool voiceActive = true)
     {
@@ -589,7 +655,18 @@ public sealed class AgentSession : IDisposable
         lock (_turnControlGate)
             hadActiveTurn = _activeTurn is not null;
 
+        DiscardPendingSpeculative(reason: "empty_final");
         ClearPrefetchedFrame();
+        lock (_voiceStateGate)
+        {
+            _awaitingVoiceUtteranceFinal = false;
+            _voiceUtteranceActive = false;
+            _activeUtteranceId = null;
+            _transcriptBuffer = string.Empty;
+        }
+        lock (_latencyGate)
+            _lastSpeechStoppedAtMonotonic = null;
+
         _telemetry.RecordEvent("transcription.empty_completed", Snapshot.TurnId, new Dictionary<string, object?>
         {
             ["raw_length"] = rawLength,
@@ -598,6 +675,7 @@ public sealed class AgentSession : IDisposable
 
         if (!hadActiveTurn)
         {
+            _transcriptFeedback.Clear();
             UpdateSnapshot(s => s with
             {
                 State = voiceActive ? AgentSessionState.Listening : AgentSessionState.Idle,
@@ -605,6 +683,23 @@ public sealed class AgentSession : IDisposable
                 LiveTranscript = string.Empty,
                 VoiceActive = voiceActive
             });
+        }
+    }
+
+    private string? PeekInterruptedActionSummary()
+    {
+        lock (_externalActionGate)
+            return _lastInterruptedActionSummary;
+    }
+
+    private void ConsumePeekedInterruptedActionSummary(string? expected)
+    {
+        if (expected is null)
+            return;
+        lock (_externalActionGate)
+        {
+            if (string.Equals(_lastInterruptedActionSummary, expected, StringComparison.Ordinal))
+                _lastInterruptedActionSummary = null;
         }
     }
 
@@ -670,28 +765,44 @@ public sealed class AgentSession : IDisposable
         _ = _model.SyncPictureGeometry(w, h, ppp, _desktop.CursorSpeed);
     }
 
-    public async Task<AgentTurnReport> SubmitTurnAsync(
+    public Task<AgentTurnReport> SubmitTurnAsync(
         string userInput,
         bool fromVoice,
-        CancellationToken externalCt = default)
+        CancellationToken externalCt = default) =>
+        SubmitTurnCoreAsync(userInput, fromVoice, externalCt, promotedSpeculative: null, forceFreshCapture: false);
+
+    private async Task<AgentTurnReport> SubmitTurnCoreAsync(
+        string userInput,
+        bool fromVoice,
+        CancellationToken externalCt,
+        PromotedSpeculativeContext? promotedSpeculative,
+        bool forceFreshCapture)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         userInput ??= string.Empty;
 
-        // PR #49: cancel any background KV/HEAD prewarm tasks cleanly on real turn submission via IAgentModelClient.
+        // PR #49 + #53: cancel any background KV/HEAD prewarm tasks and unpromoted speculation cleanly on real turn submission.
         _model.CancelPrewarmTasks();
+        if (promotedSpeculative is null)
+        {
+            DiscardPendingSpeculative(reason: "cancelled");
+            CancelSpeculativePromotionInFlight();
+        }
 
         var turnStopwatch = Stopwatch.StartNew();
         DateTimeOffset nowUtc = _clock();
         string trimmedInput = userInput.Trim();
         TurnRunState? previousTurn;
         TurnRunState currentTurn;
-        bool invalidatedPrewarmedFrame = false;
+        Guid? previousPromotedSpeculativeId;
+        bool invalidatedPrewarmedFrame = forceFreshCapture;
         string effectivePrompt;
 
         lock (_turnControlGate)
         {
             previousTurn = _activeTurn;
+            previousPromotedSpeculativeId = _activePromotedSpeculativeId;
+            _activePromotedSpeculativeId = null;
             bool previousWasUnactedVoiceTurn = false;
             string? previousRawVoicePrompt = _activeTurnRawVoicePrompt;
             DateTimeOffset? previousStartedAtUtc = _activeTurnStartedAtUtc;
@@ -790,6 +901,17 @@ public sealed class AgentSession : IDisposable
             _activeTurn = currentTurn;
         }
 
+        lock (_voiceStateGate)
+        {
+            _awaitingVoiceUtteranceFinal = false;
+            _voiceUtteranceActive = false;
+            _transcriptBuffer = string.Empty;
+        }
+        ResetStreamingPreviewState();
+        ResetTurnLatencyMilestones(origin: _monotonicNowProvider());
+        string turnSource = fromVoice ? "voice" : "text";
+        _transcriptFeedback.ShowAcknowledged(trimmedInput, turnSource);
+
         lock (_memoryGate)
         {
             _activeTurnUserPrompt = effectivePrompt;
@@ -805,7 +927,11 @@ public sealed class AgentSession : IDisposable
         if (previousTurn is not null)
         {
             TryCancel(previousTurn.Cts);
-            _model.CancelInFlightTurn();
+            _overlayProjector.CancelAllStreamingInkTextsSafe();
+            if (previousPromotedSpeculativeId is { } prevPromoted)
+                await _model.CancelPromotedSpeculativeResponseAsync(prevPromoted).ConfigureAwait(false);
+            else
+                _model.CancelInFlightTurn();
             _telemetry.RecordEvent("turn.interrupted", previousTurn.TurnId, new Dictionary<string, object?>
             {
                 ["reason"] = previousTurn.InterruptReason ?? "new_turn",
@@ -856,12 +982,15 @@ public sealed class AgentSession : IDisposable
                 startFields["speech_end"] = nowIso;
                 startFields["stt_final"] = nowIso;
             }
+            if (promotedSpeculative is not null)
+                startFields["speculative"] = true;
             _telemetry.RecordEvent("turn.start", currentTurn.TurnId, startFields);
+            EmitTurnTtfAcknowledgeIfNeeded(currentTurn.TurnId, turnSource);
 
             UpdateSnapshot(s => s with
             {
                 State = AgentSessionState.Thinking,
-                StatusText = "Preparing turn...",
+                StatusText = promotedSpeculative is not null ? "思考中…" : "Preparing turn...",
                 LiveSayText = string.Empty,
                 LiveTranscript = fromVoice ? userInput : s.LiveTranscript,
                 TurnId = currentTurn.TurnId,
@@ -872,21 +1001,53 @@ public sealed class AgentSession : IDisposable
 
             // Restore external window focus when the prompt came from the text HUD,
             // or on a voice turn if Skydive's own window still holds foreground focus (e.g. after clicking the HUD mic).
-            if (!fromVoice || _desktop.IsForegroundSelf)
+            if (promotedSpeculative is null && (!fromVoice || _desktop.IsForegroundSelf))
             {
                 await _desktop.RestoreExternalFocusAsync(turnCt).ConfigureAwait(false);
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
             }
 
-            // Capture initial frame (or reuse fresh non-stale prefetched voice frame, Issue #27 & #29).
+            // Capture initial frame (or commit confirmed speculative frame / reuse fresh non-stale prefetched voice frame).
             CapturedFrame? activeFrame = null;
             List<FrameAttachment> nextImages = [];
-            if (ScreenAccessEnabled && _options.EnableAutoCaptureOnTurnStart)
+            if (promotedSpeculative is not null)
+            {
+                // PR #53: apply speculative frame & consume peeked notices ONLY upon confirmed promotion!
+                ClearPrefetchedFrame();
+                if (promotedSpeculative.Frame is { } specFrame)
+                {
+                    activeFrame = _captureCoordinator.FinalizeCapturedFrame(specFrame);
+                    SyncTransportPictureGeometryIfNeeded(activeFrame);
+                    int seq = _archive.RecordFrame(
+                        activeFrame.Jpeg,
+                        activeFrame.ImageWidth,
+                        activeFrame.ImageHeight,
+                        activeFrame.ActiveApp,
+                        activeFrame.ActiveWindowTitle,
+                        "turn_start",
+                        TruncateHint(userInput));
+                    _telemetry.SaveFrame(currentTurn.TurnId, 0, "initial", activeFrame.Jpeg);
+                    _telemetry.RecordEvent("capture.initial", currentTurn.TurnId, new Dictionary<string, object?>
+                    {
+                        ["capture_ms"] = 0,
+                        ["reused_prefetch"] = true,
+                        ["speculative"] = true,
+                        ["frame_seq"] = seq,
+                        ["width"] = activeFrame.ImageWidth,
+                        ["height"] = activeFrame.ImageHeight,
+                        ["app"] = activeFrame.ActiveApp,
+                        ["window"] = activeFrame.ActiveWindowTitle
+                    });
+                }
+                ConsumePeekedMemoryUpdateNotices(promotedSpeculative.PeekedMemoryNoticeCount);
+                ConsumePeekedInterruptedActionSummary(promotedSpeculative.PeekedInterruptedActionSummary);
+            }
+            else if (ScreenAccessEnabled && _options.EnableAutoCaptureOnTurnStart)
             {
                 var captureSw = Stopwatch.StartNew();
                 bool reusedPrefetch = false;
-                if (fromVoice && _captureCoordinator.TryConsumeFreshPrefetchedFrame(invalidatedPrewarmedFrame, out CapturedFrame? prefetched, out double ageMs))
+                if (fromVoice && !forceFreshCapture && _captureCoordinator.TryConsumeFreshPrefetchedFrame(invalidatedPrewarmedFrame, out CapturedFrame? prefetched, out double ageMs))
                 {
                     activeFrame = prefetched;
                     reusedPrefetch = true;
@@ -1029,6 +1190,10 @@ public sealed class AgentSession : IDisposable
                     IsContinuation: isContinuation);
 
                 IWireStreamParser parser = _wire.CreateResilientStreamParser();
+                (double Width, double Height)? stepPictureBounds = activeFrame is { ImageWidth: > 0, ImageHeight: > 0 }
+                    ? (activeFrame.ImageWidth, activeFrame.ImageHeight)
+                    : null;
+                ResetStreamingPreviewState();
                 var parsedCommands = new List<WireCommand>();
                 var stepProseLines = new List<string>();
                 string? latestStepProse = null;
@@ -1038,10 +1203,106 @@ public sealed class AgentSession : IDisposable
                 string lastEmittedSay = string.Empty;
 
                 // Live SSE streaming FIFO dispatch for pure overlay/drawing commands (e.g. pen/circle/label),
-                // so drawing begins stroke-by-stroke the instant the first line arrives without waiting for response.completed.
+                // with strict FIFO barrier across ALL overlay commands so incremental `ink text1` previews never
+                // overtake queued prior strokes, clears, or overlapping pills (PR #50).
                 bool liveOverlayStreamingActive = true;
+                int pendingOverlayChainCount = 0;
                 Task liveOverlayChain = Task.CompletedTask;
                 var streamedOverlayResults = new Dictionary<int, Task<ToolExecutionResult>>();
+                var overlayChainGate = new object();
+
+                bool CanStreamInkText1PreviewNow()
+                {
+                    if (!liveOverlayStreamingActive)
+                        return false;
+                    lock (overlayChainGate)
+                    {
+                        if (pendingOverlayChainCount > 0)
+                            return false;
+                    }
+                    return true;
+                }
+
+                void UpdatePartialLineStreamingPreview()
+                {
+                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                        return;
+
+                    PartialLinePreview preview = parser.GetCurrentPartialPreview(stepPictureBounds);
+                    switch (preview.Kind)
+                    {
+                        case PartialLinePreviewKind.InkText1 when preview.InkText1 is { } inkPreview:
+                        {
+                            Guid streamingId;
+                            lock (_streamingPreviewGate)
+                            {
+                                if (_dismissedStreamingText1 || !CanStreamInkText1PreviewNow())
+                                    return;
+                                if (_activeStreamingInkTextId is { } existingId)
+                                {
+                                    if (_activeStreamingInkTextLastPreview == inkPreview)
+                                        return;
+                                    streamingId = existingId;
+                                }
+                                else
+                                {
+                                    streamingId = Guid.NewGuid();
+                                }
+                            }
+
+                            if (_overlayProjector.ProjectStreamingInkText1Safe(streamingId, inkPreview, activeFrame))
+                            {
+                                lock (_streamingPreviewGate)
+                                {
+                                    if (!_dismissedStreamingText1)
+                                    {
+                                        _activeStreamingInkTextId = streamingId;
+                                        _activeStreamingInkTextLastPreview = inkPreview;
+                                    }
+                                }
+                                turnHasFormalVisualAnswer = true;
+                                if (!string.IsNullOrWhiteSpace(inkPreview.Text))
+                                    EmitTurnTtfMeaningfulIfNeeded(currentTurn.TurnId, kind: "ink_text1", streamed: true);
+                            }
+                            break;
+                        }
+
+                        case PartialLinePreviewKind.Prose when !string.IsNullOrWhiteSpace(preview.ProseText):
+                        {
+                            string trimmedPartial = preview.ProseText!.Trim();
+                            if (trimmedPartial.Length == 0)
+                                return;
+                            lock (_streamingPreviewGate)
+                            {
+                                if (string.Equals(_streamedPartialProse, trimmedPartial, StringComparison.Ordinal))
+                                    return;
+                                _streamedPartialProse = trimmedPartial;
+                            }
+                            EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
+                                text: trimmedPartial,
+                                isStreaming: true,
+                                hasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                                isTurnContinuing: true,
+                                activeFrame: activeFrame,
+                                uncomposedBackdropJpeg: _captureCoordinator.LatestBackdropJpeg));
+                            EmitTurnTtfMeaningfulIfNeeded(currentTurn.TurnId, kind: "prose", streamed: true);
+                            break;
+                        }
+                    }
+                }
+
+                void CancelActiveStreamingInkPreviewIfAny()
+                {
+                    Guid? activeId;
+                    lock (_streamingPreviewGate)
+                    {
+                        activeId = _activeStreamingInkTextId;
+                        _activeStreamingInkTextId = null;
+                        _activeStreamingInkTextLastPreview = null;
+                    }
+                    if (activeId is { } id)
+                        _overlayProjector.CancelStreamingInkText1Safe(id);
+                }
 
                 var modelSw = Stopwatch.StartNew();
                 long stepTtfbMs = -1;
@@ -1050,25 +1311,81 @@ public sealed class AgentSession : IDisposable
                 {
                     foreach (WireCommand cmd in newlyParsed)
                     {
-                        parsedCommands.Add(cmd);
-
                         if (cmd.Action is ProseNarrationAction prose)
                         {
+                            string? previouslyStreamed;
+                            lock (_streamingPreviewGate)
+                            {
+                                _dismissedStreamingText1 = false;
+                                previouslyStreamed = _streamedPartialProse;
+                                _streamedPartialProse = null;
+                            }
+                            CancelActiveStreamingInkPreviewIfAny();
+                            parsedCommands.Add(cmd);
+
                             string trimmedProse = prose.Text.Trim();
                             if (!string.IsNullOrEmpty(trimmedProse))
                             {
                                 stepProseLines.Add(trimmedProse);
                                 latestStepProse = trimmedProse;
-                                EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
-                                    text: trimmedProse,
-                                    isStreaming: true,
-                                    hasFormalVisualAnswer: turnHasFormalVisualAnswer,
-                                    isTurnContinuing: true,
-                                    activeFrame: activeFrame,
-                                    uncomposedBackdropJpeg: _captureCoordinator.LatestBackdropJpeg));
+                                if (!string.Equals(previouslyStreamed, trimmedProse, StringComparison.Ordinal))
+                                {
+                                    EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
+                                        text: trimmedProse,
+                                        isStreaming: true,
+                                        hasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                                        isTurnContinuing: true,
+                                        activeFrame: activeFrame,
+                                        uncomposedBackdropJpeg: _captureCoordinator.LatestBackdropJpeg));
+                                }
+                                EmitTurnTtfMeaningfulIfNeeded(currentTurn.TurnId, kind: "prose", streamed: previouslyStreamed is not null);
                             }
                             continue;
                         }
+
+                        if (cmd.Action is ApplyPatchAction or InvalidCommandAction)
+                        {
+                            lock (_streamingPreviewGate)
+                            {
+                                _dismissedStreamingText1 = false;
+                                _streamedPartialProse = null;
+                            }
+                            CancelActiveStreamingInkPreviewIfAny();
+                            parsedCommands.Add(cmd);
+                            if (cmd.Action is InvalidCommandAction)
+                                liveOverlayStreamingActive = false;
+                            continue;
+                        }
+
+                        bool wasDismissedStreamingText1;
+                        Guid? matchedStreamingInkId = null;
+                        lock (_streamingPreviewGate)
+                        {
+                            _streamedPartialProse = null;
+                            wasDismissedStreamingText1 = _dismissedStreamingText1;
+                            _dismissedStreamingText1 = false;
+                            if (!wasDismissedStreamingText1 &&
+                                cmd.Action is LabelAction { IsInkText: true } &&
+                                _activeStreamingInkTextId is { } activeStreamId)
+                            {
+                                matchedStreamingInkId = activeStreamId;
+                                _activeStreamingInkTextId = null;
+                                _activeStreamingInkTextLastPreview = null;
+                            }
+                        }
+
+                        // PR #50: If the user explicitly dismissed this in-flight streaming `ink text1` pill mid-line,
+                        // do NOT resurrect it when the terminating newline arrives.
+                        if (wasDismissedStreamingText1 && cmd.Action is LabelAction { IsInkText: true })
+                        {
+                            CancelActiveStreamingInkPreviewIfAny();
+                            continue;
+                        }
+
+                        if (matchedStreamingInkId is null)
+                            CancelActiveStreamingInkPreviewIfAny();
+
+                        parsedCommands.Add(cmd);
 
                         if (cmd.Action is LabelAction { IsInkText: true } or PlatterAction)
                             turnHasFormalVisualAnswer = true;
@@ -1077,8 +1394,11 @@ public sealed class AgentSession : IDisposable
                         {
                             WireCommand overlayCmd = cmd;
                             CapturedFrame? overlayFrame = activeFrame;
+                            Guid? finalizeId = matchedStreamingInkId;
                             var tcs = new TaskCompletionSource<ToolExecutionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
                             streamedOverlayResults[overlayCmd.LineIndex] = tcs.Task;
+                            lock (overlayChainGate)
+                                pendingOverlayChainCount++;
                             Task previous = liveOverlayChain;
                             liveOverlayChain = Task.Run(async () =>
                             {
@@ -1090,7 +1410,16 @@ public sealed class AgentSession : IDisposable
                                         tcs.TrySetCanceled(turnCt);
                                         return;
                                     }
-                                    var overlayRes = await _overlayProjector.ExecuteOverlaySafeAsync(overlayCmd, overlayFrame, turnCt).ConfigureAwait(false);
+                                    var overlayRes = finalizeId is { } sid
+                                        ? await _overlayProjector.FinalizeStreamingInkText1SafeAsync(sid, overlayCmd, overlayFrame, turnCt).ConfigureAwait(false)
+                                        : await _overlayProjector.ExecuteOverlaySafeAsync(overlayCmd, overlayFrame, turnCt).ConfigureAwait(false);
+                                    if (overlayRes.Ok && overlayCmd.Action is LabelAction lbl && !string.IsNullOrWhiteSpace(lbl.Text))
+                                    {
+                                        EmitTurnTtfMeaningfulIfNeeded(
+                                            currentTurn.TurnId,
+                                            kind: lbl.IsInkText ? "ink_text1" : "label",
+                                            streamed: finalizeId.HasValue);
+                                    }
                                     tcs.TrySetResult(overlayRes);
                                 }
                                 catch (OperationCanceledException)
@@ -1100,6 +1429,17 @@ public sealed class AgentSession : IDisposable
                                 catch (Exception ex)
                                 {
                                     tcs.TrySetResult(ToolExecutionResult.Failure("overlay.error", ex.Message));
+                                }
+                                finally
+                                {
+                                    bool drained;
+                                    lock (overlayChainGate)
+                                    {
+                                        pendingOverlayChainCount = Math.Max(0, pendingOverlayChainCount - 1);
+                                        drained = pendingOverlayChainCount == 0;
+                                    }
+                                    if (drained && IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                        UpdatePartialLineStreamingPreview();
                                 }
                             });
                         }
@@ -1139,72 +1479,168 @@ public sealed class AgentSession : IDisposable
                 }
 
                 var stepRawWire = new StringBuilder();
-                ModelTurnOutcome outcome = await _model.StreamTurnAsync(
-                    request,
-                    delta =>
+                ulong? stepGeneration;
+                if (step == 0 && promotedSpeculative is not null)
+                {
+                    stepGeneration = promotedSpeculative.Snapshot.ResponseGeneration;
+                    lock (_turnControlGate)
                     {
-                        if (stepTtfbMs < 0 && !string.IsNullOrEmpty(delta))
-                        {
-                            stepTtfbMs = modelSw.ElapsedMilliseconds;
-                            if (firstTtfbMs < 0)
-                                firstTtfbMs = stepTtfbMs;
-                            _telemetry.RecordEvent("protocol.timing", currentTurn.TurnId, new Dictionary<string, object?>
-                            {
-                                ["stage"] = "first_token",
-                                ["command_protocol"] = SkydiveWireProtocol.CanonicalProtocolLabel,
-                                ["latency_ms"] = stepTtfbMs,
-                                ["schema_prompt_chars"] = instructions.Length
-                            });
-                        }
+                        _activeResponseGeneration = stepGeneration;
+                        _activePromotedSpeculativeId = promotedSpeculative.Snapshot.IsCompleted
+                            ? null
+                            : promotedSpeculative.Snapshot.Id;
+                    }
+                }
+                else
+                {
+                    stepGeneration = _model.ReserveResponseGeneration();
+                    lock (_turnControlGate)
+                        _activeResponseGeneration = stepGeneration;
+                }
 
+                void HandleIncomingModelDelta(string delta)
+                {
+                    if (stepGeneration is { } expectedGen && !IsResponseGenerationCurrent(expectedGen))
+                        return;
+
+                    if (stepTtfbMs < 0 && !string.IsNullOrEmpty(delta))
+                    {
+                        stepTtfbMs = modelSw.ElapsedMilliseconds;
+                        if (firstTtfbMs < 0)
+                            firstTtfbMs = stepTtfbMs;
+                        _telemetry.RecordEvent("protocol.timing", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["stage"] = "first_token",
+                            ["command_protocol"] = SkydiveWireProtocol.CanonicalProtocolLabel,
+                            ["latency_ms"] = stepTtfbMs,
+                            ["schema_prompt_chars"] = instructions.Length
+                        });
+                    }
+
+                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                        return;
+
+                    if (stepRawWire.Length < 16_384 && !string.IsNullOrEmpty(delta))
+                        stepRawWire.Append(delta);
+
+                    try
+                    {
+                        IReadOnlyList<WireCommand> cmds = parser.Feed(delta);
+                        if (cmds.Count > 0)
+                            ProcessStreamedCommands(cmds);
+                        UpdatePartialLineStreamingPreview();
+                    }
+                    catch (Exception parseEx)
+                    {
+                        _telemetry.RecordEvent("wire.parse_error", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["step"] = step + 1,
+                            ["error"] = parseEx.Message,
+                            ["raw_wire"] = stepRawWire.ToString()
+                        });
+                        throw;
+                    }
+                }
+
+                ModelTurnOutcome outcome;
+                if (step == 0 && promotedSpeculative is not null)
+                {
+                    var snap = promotedSpeculative.Snapshot;
+                    foreach (string bufferedDelta in snap.BufferedDeltas)
+                    {
                         if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
-                            return;
+                            break;
+                        HandleIncomingModelDelta(bufferedDelta);
+                    }
+                    if (snap.BufferedDeltas.Count == 0 &&
+                        !string.IsNullOrEmpty(snap.FullAssistantTextIfNoDeltas) &&
+                        IsCurrentTurn(currentTurn.Epoch, turnCt))
+                    {
+                        HandleIncomingModelDelta(snap.FullAssistantTextIfNoDeltas);
+                    }
 
-                        if (stepRawWire.Length < 16_384 && !string.IsNullOrEmpty(delta))
-                            stepRawWire.Append(delta);
-
-                        try
+                    if (snap.IsCompleted)
+                    {
+                        string replayedText = stepRawWire.ToString();
+                        outcome = new ModelTurnOutcome(
+                            FullText: replayedText,
+                            ResponseId: snap.ResponseId,
+                            Status: snap.IsIncomplete ? "incomplete" : "completed",
+                            CompletedCleanly: !snap.IsIncomplete,
+                            Usage: snap.Usage,
+                            ResponseGeneration: snap.ResponseGeneration);
+                    }
+                    else
+                    {
+                        outcome = await _model.AwaitPromotedSpeculativeResponseAsync(
+                            snap.Id,
+                            HandleIncomingModelDelta,
+                            stepGeneration,
+                            turnCt).ConfigureAwait(false);
+                        lock (_turnControlGate)
                         {
-                            IReadOnlyList<WireCommand> cmds = parser.Feed(delta);
-                            if (cmds.Count > 0)
-                                ProcessStreamedCommands(cmds);
+                            if (_activePromotedSpeculativeId == snap.Id)
+                                _activePromotedSpeculativeId = null;
                         }
-                        catch (Exception parseEx)
-                        {
-                            _telemetry.RecordEvent("wire.parse_error", currentTurn.TurnId, new Dictionary<string, object?>
-                            {
-                                ["step"] = step + 1,
-                                ["error"] = parseEx.Message,
-                                ["raw_wire"] = stepRawWire.ToString()
-                            });
-                            throw;
-                        }
-                    },
-                    turnCt).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    outcome = await _model.StreamTurnAsync(
+                        request,
+                        HandleIncomingModelDelta,
+                        stepGeneration,
+                        turnCt).ConfigureAwait(false);
+                }
 
                 modelSw.Stop();
                 lastModelRttSeconds = modelSw.Elapsed.TotalSeconds;
 
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                {
+                    _overlayProjector.CancelAllStreamingInkTextsSafe();
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                }
 
-                IReadOnlyList<WireCommand> trailing;
-                try
+                if (outcome.IsIncomplete)
                 {
-                    trailing = parser.Finish();
-                }
-                catch (Exception parseEx)
-                {
-                    _telemetry.RecordEvent("wire.parse_error", currentTurn.TurnId, new Dictionary<string, object?>
+                    // PR #53 Hygiene Fix #3: response.incomplete MUST discard any unfinalized partial line or
+                    // unterminated patch block instead of flushing half-line commands through parser.Finish().
+                    CancelActiveStreamingInkPreviewIfAny();
+                    string? discarded = parser.DiscardIncompleteTrailingBuffer();
+                    if (!string.IsNullOrEmpty(discarded))
                     {
-                        ["step"] = step + 1,
-                        ["error"] = parseEx.Message,
-                        ["raw_wire"] = stepRawWire.ToString()
-                    });
-                    throw;
+                        string preview = _options.KeepTelemetryText
+                            ? (discarded.Length <= 80 ? discarded : discarded[..80])
+                            : $"<redacted:{discarded.Length}>";
+                        _telemetry.RecordEvent("response.incomplete_trailing_discarded", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["discarded_chars"] = discarded.Length,
+                            ["discarded_preview"] = preview
+                        });
+                    }
                 }
-                if (trailing.Count > 0)
-                    ProcessStreamedCommands(trailing);
+                else
+                {
+                    IReadOnlyList<WireCommand> trailing;
+                    try
+                    {
+                        trailing = parser.Finish();
+                    }
+                    catch (Exception parseEx)
+                    {
+                        _overlayProjector.CancelAllStreamingInkTextsSafe();
+                        _telemetry.RecordEvent("wire.parse_error", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["step"] = step + 1,
+                            ["error"] = parseEx.Message,
+                            ["raw_wire"] = stepRawWire.ToString()
+                        });
+                        throw;
+                    }
+                    if (trailing.Count > 0)
+                        ProcessStreamedCommands(trailing);
+                }
 
                 _telemetry.RecordEvent("model.turn", currentTurn.TurnId, new Dictionary<string, object?>
                 {
@@ -1464,9 +1900,17 @@ public sealed class AgentSession : IDisposable
                     else if (_wire.IsOverlayTool(cmd.ToolName))
                     {
                         totalToolCalls++;
-                        result = streamedOverlayResults.TryGetValue(cmd.LineIndex, out var preStarted)
-                            ? await preStarted.ConfigureAwait(false)
+                        bool wasStreamed = streamedOverlayResults.TryGetValue(cmd.LineIndex, out var preStarted);
+                        result = wasStreamed
+                            ? await preStarted!.ConfigureAwait(false)
                             : await _overlayProjector.ExecuteOverlaySafeAsync(cmd, activeFrame, turnCt).ConfigureAwait(false);
+                        if (!wasStreamed && result.Ok && cmd.Action is LabelAction lbl && !string.IsNullOrWhiteSpace(lbl.Text))
+                        {
+                            EmitTurnTtfMeaningfulIfNeeded(
+                                currentTurn.TurnId,
+                                kind: lbl.IsInkText ? "ink_text1" : "label",
+                                streamed: false);
+                        }
                     }
                     else if (cmd.Action is ApplyPatchAction applyPatch)
                     {
@@ -1905,6 +2349,8 @@ public sealed class AgentSession : IDisposable
                             {
                                 if (result.Ok)
                                 {
+                                    // PR #50: emit turn.ttf_action strictly AFTER successful external action execution!
+                                    EmitTurnTtfActionIfNeeded(currentTurn.TurnId, cmd.ToolName);
                                     _captureCoordinator.RecordExternalOsActionExecuted();
                                     lock (_turnControlGate)
                                         _unactedVoiceBuffer.Clear();
@@ -2040,6 +2486,8 @@ public sealed class AgentSession : IDisposable
                     if (!result.Ok)
                     {
                         anyFailed = true;
+                        ResetStreamingPreviewState();
+                        _overlayProjector.CancelAllStreamingInkTextsSafe();
                         if (i + 1 < parsedCommands.Count)
                             batchTruncated = true;
                         break;
@@ -2421,10 +2869,17 @@ public sealed class AgentSession : IDisposable
         }
         catch (OperationCanceledException) when (currentTurn.Cts.IsCancellationRequested || currentTurn.Epoch != TurnEpoch)
         {
+            ResetStreamingPreviewState();
+            _overlayProjector.CancelAllStreamingInkTextsSafe();
+            _transcriptFeedback.Clear();
             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
         }
         catch (Exception ex)
         {
+            ResetStreamingPreviewState();
+            _overlayProjector.CancelAllStreamingInkTextsSafe();
+            _transcriptFeedback.Clear();
+            ResetTurnLatencyMilestones();
             RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
             ClearActiveTurnExternalActionState();
             lock (_turnControlGate)
@@ -2432,6 +2887,8 @@ public sealed class AgentSession : IDisposable
                 _unactedVoiceBuffer.Clear();
                 _activeTurnRawVoicePrompt = null;
                 _activeTurnStartedAtUtc = null;
+                _activePromotedSpeculativeId = null;
+                _activeResponseGeneration = _model.ReserveResponseGeneration();
                 _epochCoordinator.Advance();
             }
             _telemetry.RecordEvent("turn.error", currentTurn.TurnId, new Dictionary<string, object?>
@@ -2487,6 +2944,8 @@ public sealed class AgentSession : IDisposable
     public async Task InterruptAsync(string reason = "user_stop")
     {
         TurnRunState? active;
+        Guid? promotedToCancel;
+        bool wasActive;
         lock (_turnControlGate)
         {
             _unactedVoiceBuffer.Clear();
@@ -2494,18 +2953,32 @@ public sealed class AgentSession : IDisposable
             _activeTurnStartedAtUtc = null;
             _ = HandleInterruptedExternalActionsIfNeeded();
             active = _activeTurn;
+            wasActive = active is not null;
+            promotedToCancel = _activePromotedSpeculativeId;
+            _activePromotedSpeculativeId = null;
             if (active is not null)
             {
                 RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
                 active.InterruptReason ??= reason;
                 _activeTurn = null;
             }
+            _activeResponseGeneration = _model.ReserveResponseGeneration();
             _epochCoordinator.Advance();
         }
 
+        DiscardPendingSpeculative(reason: "cancelled");
+        CancelSpeculativePromotionInFlight();
+        ResetStreamingPreviewState();
+        _overlayProjector.CancelAllStreamingInkTextsSafe();
+        ResetTurnLatencyMilestones();
+        ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: !wasActive);
+
         if (active is not null)
             TryCancel(active.Cts);
-        _model.CancelInFlightTurn();
+        if (promotedToCancel is { } promId)
+            await _model.CancelPromotedSpeculativeResponseAsync(promId).ConfigureAwait(false);
+        else
+            _model.CancelInFlightTurn();
 
         if (_desktop.HeldInputs.Count > 0)
             await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
@@ -2526,13 +2999,15 @@ public sealed class AgentSession : IDisposable
     }
 
     /// <summary>
-    /// Aborts any active turn immediately upon unrecoverable transport/response failure (PR #47):
+    /// Aborts any active turn immediately upon unrecoverable transport/response failure (PR #47 + #50 + #53):
     /// records interrupted trajectory, bumps turnEpoch, cancels active turn CTS + model request,
-    /// clears un-acted voice buffer, releases held inputs, and updates snapshot to Error.
+    /// cleans up streaming ink previews &amp; pending speculation, releases held inputs, and updates snapshot to Error.
     /// </summary>
     public async Task FailActiveTurnAsync(string message)
     {
         TurnRunState? active;
+        Guid? promotedToCancel;
+        bool wasActive;
         lock (_turnControlGate)
         {
             _unactedVoiceBuffer.Clear();
@@ -2540,18 +3015,44 @@ public sealed class AgentSession : IDisposable
             _activeTurnStartedAtUtc = null;
             ClearActiveTurnExternalActionState();
             active = _activeTurn;
+            wasActive = active is not null;
+            promotedToCancel = _activePromotedSpeculativeId;
+            _activePromotedSpeculativeId = null;
             if (active is not null)
             {
                 RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
                 active.InterruptReason ??= $"failed:{message}";
                 _activeTurn = null;
             }
+            _activeResponseGeneration = _model.ReserveResponseGeneration();
             _epochCoordinator.Advance();
+        }
+
+        if (!wasActive)
+            DiscardPendingSpeculative(reason: "cancelled");
+        CancelSpeculativePromotionInFlight();
+        ResetStreamingPreviewState();
+        _overlayProjector.CancelAllStreamingInkTextsSafe();
+        ResetTurnLatencyMilestones();
+        lock (_voiceStateGate)
+        {
+            if (!wasActive && _pendingAnonymousCancelledFinalCount > 0 && !_voiceUtteranceActive && !_awaitingVoiceUtteranceFinal)
+                _pendingAnonymousCancelledFinalCount--;
+        }
+        ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: false);
+        lock (_voiceStateGate)
+        {
+            _awaitingVoiceUtteranceFinal = false;
+            _voiceUtteranceActive = false;
+            _activeUtteranceId = null;
         }
 
         if (active is not null)
             TryCancel(active.Cts);
-        _model.CancelInFlightTurn();
+        if (promotedToCancel is { } promId)
+            await _model.CancelPromotedSpeculativeResponseAsync(promId).ConfigureAwait(false);
+        else
+            _model.CancelInFlightTurn();
 
         if (_desktop.HeldInputs.Count > 0)
             await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
@@ -2580,6 +3081,8 @@ public sealed class AgentSession : IDisposable
             _activeTurnRawVoicePrompt = null;
             _activeTurnStartedAtUtc = null;
             _activeTurnInputSource = null;
+            _activePromotedSpeculativeId = null;
+            _activeResponseGeneration = _model.ReserveResponseGeneration();
             _epochCoordinator.Advance();
             active = _activeTurn;
             if (active is not null)
@@ -2588,6 +3091,20 @@ public sealed class AgentSession : IDisposable
                 _activeTurn = null;
             }
         }
+
+        DiscardPendingSpeculative(reason: null);
+        CancelSpeculativePromotionInFlight();
+        ResetStreamingPreviewState();
+        _overlayProjector.CancelAllStreamingInkTextsSafe();
+        ResetTurnLatencyMilestones();
+        ResetCancelledUtteranceTracking();
+        lock (_voiceStateGate)
+        {
+            _awaitingVoiceUtteranceFinal = false;
+            _voiceUtteranceActive = false;
+            _transcriptBuffer = string.Empty;
+        }
+        _transcriptFeedback.Clear();
 
         if (active is not null)
             TryCancel(active.Cts);
@@ -2663,6 +3180,9 @@ public sealed class AgentSession : IDisposable
 
         if (active is not null)
             TryCancel(active.Cts);
+        DiscardPendingSpeculative(reason: null);
+        CancelSpeculativePromotionInFlight();
+        _overlayProjector.StreamingInkTextDismissed -= HandleStreamingInkTextDismissed;
         _model.CancelPrewarmTasks();
         _model.CancelInFlightTurn();
 
@@ -2702,11 +3222,16 @@ public sealed class AgentSession : IDisposable
         long turnDoneMs)
     {
         ClearActiveTurnExternalActionState();
+        ResetStreamingPreviewState();
+        _overlayProjector.CancelAllStreamingInkTextsSafe();
+        ResetTurnLatencyMilestones();
+        _transcriptFeedback.Clear();
         lock (_turnControlGate)
         {
             _unactedVoiceBuffer.Clear();
             _activeTurnRawVoicePrompt = null;
             _activeTurnStartedAtUtc = null;
+            _activePromotedSpeculativeId = null;
         }
         RecordActiveTurnTrajectoryIfNonEmpty(interrupted: false);
         _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);
@@ -3175,8 +3700,10 @@ public sealed class AgentSession : IDisposable
         return true;
     }
 
-    private static void TryCancel(CancellationTokenSource cts)
+    private static void TryCancel(CancellationTokenSource? cts)
     {
+        if (cts is null)
+            return;
         try
         {
             cts.Cancel();

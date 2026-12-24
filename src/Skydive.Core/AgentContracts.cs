@@ -284,7 +284,103 @@ public sealed record ModelTurnOutcome(
     string? ResponseId,
     string Status,
     bool CompletedCleanly,
-    ModelTokenUsage? Usage = null);
+    ModelTokenUsage? Usage = null,
+    ulong? ResponseGeneration = null)
+{
+    public bool IsIncomplete => string.Equals(Status, "incomplete", StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>
+/// Validated partial `ink text1` (or direct `text1`) preview available as soon as the header colon `:` arrives,
+/// allowing the ~265ms pill entrance animation and glyphs to stream before `\n` (aligned with macOS PR #50).
+/// </summary>
+public sealed record PartialInkText1Preview(
+    string? Color,
+    double? Size,
+    double X,
+    double Y,
+    string Text,
+    bool Emphasized = false,
+    string? Background = null,
+    string? Id = null,
+    string? CanvasId = null);
+
+public enum PartialLinePreviewKind
+{
+    None,
+    InkText1,
+    Prose
+}
+
+public readonly record struct PartialLinePreview(
+    PartialLinePreviewKind Kind,
+    PartialInkText1Preview? InkText1 = null,
+    string? ProseText = null)
+{
+    public static PartialLinePreview None => new(PartialLinePreviewKind.None);
+    public static PartialLinePreview FromInkText1(PartialInkText1Preview preview) =>
+        new(PartialLinePreviewKind.InkText1, InkText1: preview);
+    public static PartialLinePreview FromProse(string prose) =>
+        new(PartialLinePreviewKind.Prose, ProseText: prose);
+}
+
+/// <summary>
+/// Buffered SSE snapshot handed off atomically when an isolated speculative response passes the Final
+/// Verification Gate and promotes into the active formal turn (aligned 1:1 with macOS PR #53).
+/// </summary>
+public sealed record SpeculativePromotionSnapshot(
+    Guid Id,
+    bool ReceivedResponseCreated,
+    IReadOnlyList<string> BufferedDeltas,
+    string? FullAssistantTextIfNoDeltas,
+    bool IsCompleted,
+    bool IsIncomplete = false,
+    string? ResponseId = null,
+    ModelTokenUsage? Usage = null,
+    ulong? ResponseGeneration = null)
+{
+    public int BufferedCharCount
+    {
+        get
+        {
+            int deltaChars = 0;
+            foreach (string d in BufferedDeltas)
+                deltaChars += d.Length;
+            if (deltaChars > 0)
+                return deltaChars;
+            return FullAssistantTextIfNoDeltas?.Length ?? 0;
+        }
+    }
+}
+
+/// <summary>Result of attempting to promote an isolated speculative response into the formal turn (PR #53).</summary>
+public sealed record SpeculativePromotionResult(
+    bool Promoted,
+    SpeculativePromotionSnapshot? Snapshot,
+    string? FailureReason)
+{
+    public static SpeculativePromotionResult Success(SpeculativePromotionSnapshot snapshot) =>
+        new(true, snapshot, null);
+
+    public static SpeculativePromotionResult Failed(string reason) =>
+        new(false, null, reason);
+}
+
+public enum ModelStreamEventKind
+{
+    ResponseCreated,
+    AssistantTextDelta,
+    AssistantTextDone,
+    ResponseDone,
+    ResponseIncomplete,
+    Error
+}
+
+public sealed record ModelStreamEvent(
+    ModelStreamEventKind Kind,
+    string? Text = null,
+    ulong? ResponseGeneration = null,
+    string? ErrorMessage = null);
 
 public enum AgentSessionState
 {
@@ -314,6 +410,12 @@ public interface IDesktopEnvironment
     string ActiveAppName { get; }
     string ActiveWindowTitle { get; }
     int ActiveExternalProcessId => 0;
+    /// <summary>Live frontmost external window handle (HWND) for same-app window-switch detection (PR #53).</summary>
+    nint ActiveExternalWindowHandle => 0;
+    /// <summary>Live active display monitor handle (HMONITOR) for display-switch verification (PR #53).</summary>
+    nint ActiveDisplayHandle => TargetMonitorHandle ?? 0;
+    /// <summary>True when a multi-display transition/peek is currently in progress so speculative launches skip safely (PR #53).</summary>
+    bool IsInUnstableDisplayTransition => false;
     bool IsForegroundSelf => false;
     IReadOnlyList<string> HeldInputs { get; }
     CursorSpeedPreset CursorSpeed { get => CursorSpeedPreset.Balanced; set { } }
@@ -398,6 +500,30 @@ public interface IOverlayPresenter
     /// the projected picture-space coordinate without touching canvas-scoped pills (PR #25).
     /// </summary>
     bool TryDismissDesktopInkTextAt(double imageX, double imageY, CapturedFrame? activeFrame, double tolerance = 8.0) => false;
+    /// <summary>
+    /// Raised when a live streaming `ink text1` pill is dismissed by user interaction (hover-close or click)
+    /// so <see cref="AgentSession"/> marks the line dismissed and never resurrects it on same-line deltas or newline (PR #50).
+    /// </summary>
+    event Action<string>? StreamingInkTextDismissed { add { } remove { } }
+    /// <summary>
+    /// Starts or incrementally updates a live-streaming `ink text1` overlay in place with a stable canonical ID
+    /// (`ink_text_{streamingId:N}[..8]`), stashing any overlapping formal labels until finalized (PR #50).
+    /// </summary>
+    bool ProjectStreamingInkText1(Guid streamingId, PartialInkText1Preview preview, CapturedFrame? activeFrame) => false;
+    /// <summary>
+    /// Finalizes a previously started streaming `ink text1` pill in place on newline/completion without allocating
+    /// a duplicate overlay, discarding stashed formal labels on success or restoring them on failure (PR #50).
+    /// </summary>
+    Task<ToolExecutionResult> FinalizeStreamingInkText1Async(
+        Guid streamingId,
+        WireCommand command,
+        CapturedFrame? activeFrame,
+        CancellationToken ct) =>
+        ApplyOverlayAsync(command, activeFrame, ct);
+    /// <summary>Cancels a specific unfinalized streaming `ink text1` preview and restores any stashed formal labels (PR #50).</summary>
+    bool CancelStreamingInkText1(Guid streamingId) => false;
+    /// <summary>Cancels all unfinalized streaming `ink text1` previews across all displays and restores stashed formal labels (PR #50).</summary>
+    int CancelAllStreamingInkTexts() => 0;
 }
 
 public interface ITelemetrySink
@@ -474,6 +600,16 @@ public static class TerraKvWarmupOutcomeExtensions
 public interface IAgentModelClient
 {
     Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct);
+    /// <summary>
+    /// Generation-tagged turn streaming overload (PR #53 Round-2 P0 fix): carries a deterministic monotonic
+    /// <paramref name="responseGeneration"/> so <see cref="AgentSession"/> filters superseded stream events cleanly.
+    /// </summary>
+    Task<ModelTurnOutcome> StreamTurnAsync(
+        ModelTurnRequest request,
+        Action<string> onTextDelta,
+        ulong? responseGeneration,
+        CancellationToken ct) =>
+        StreamTurnAsync(request, onTextDelta, ct);
     void ResetConversation();
     void ResetConversation(bool rotateCacheKey) => ResetConversation();
     /// <summary>
@@ -494,6 +630,48 @@ public interface IAgentModelClient
         promptChars = SyncPictureGeometry(pictureWidth, pictureHeight, displayPointsPerPixel, cursorSpeedPreset);
         return false;
     }
+    /// <summary>
+    /// Pure read-only check whether the client's currently synced Tier-1 picture geometry already matches the
+    /// candidate frame so speculative launches NEVER mutate live instructions or reset the server chain (PR #53).
+    /// </summary>
+    bool MatchesSyncedPictureGeometry(
+        int pictureWidth,
+        int pictureHeight,
+        double displayPointsPerPixel,
+        CursorSpeedPreset cursorSpeedPreset) => true;
+    /// <summary>Synchronously allocates a fresh monotonic response generation token, or returns <c>null</c> on stateless mocks (PR #53).</summary>
+    ulong? ReserveResponseGeneration() => null;
+    /// <summary>Whether this client supports isolated speculative Partial ASR inference (PR #53).</summary>
+    bool SupportsSpeculativeResponses => false;
+    /// <summary>
+    /// Launches an isolated speculative response built from an immutable snapshot of conversation state over the
+    /// shared HTTP/2 socket without mutating formal history or emitting formal events (PR #53).
+    /// </summary>
+    Task<Guid?> StartSpeculativeResponseAsync(ModelTurnRequest request, CancellationToken ct = default) =>
+        Task.FromResult<Guid?>(null);
+    /// <summary>
+    /// Atomically commits an unpromoted speculative response into formal conversation state and adopts its
+    /// buffered/live stream, returning a generation-tagged <see cref="SpeculativePromotionSnapshot"/> (PR #53).
+    /// </summary>
+    Task<SpeculativePromotionResult> PromoteSpeculativeResponseAsync(Guid id, CancellationToken ct = default) =>
+        Task.FromResult(SpeculativePromotionResult.Failed("unsupported"));
+    /// <summary>
+    /// Awaits the remaining live SSE chunks of an already-promoted in-flight speculative response in strict FIFO order
+    /// after buffered snapshot deltas have been replayed (PR #53).
+    /// </summary>
+    Task<ModelTurnOutcome> AwaitPromotedSpeculativeResponseAsync(
+        Guid id,
+        Action<string> onTextDelta,
+        ulong? expectedGeneration,
+        CancellationToken ct = default) =>
+        throw new NotSupportedException("Speculative response awaiting is not supported by this model client.");
+    /// <summary>Cancels and discards an unpromoted speculative response, leaving formal state 100% untouched (PR #53).</summary>
+    Task DiscardSpeculativeResponseAsync(Guid id) => Task.CompletedTask;
+    /// <summary>
+    /// Cancels a previously promoted speculative response ONLY if <paramref name="id"/> is still the active stream,
+    /// guaranteeing late cleanup from Turn A can never cancel Turn B (PR #53 Round-1 P0 fix).
+    /// </summary>
+    Task CancelPromotedSpeculativeResponseAsync(Guid id) => Task.CompletedTask;
     void CancelInFlightTurn() { }
     /// <summary>
     /// Runs an isolated, non-mutating 1-token Tier-1 KV Prompt Cache warmup when supported (PR #49).
@@ -514,6 +692,18 @@ public interface IWireStreamParser
 {
     IReadOnlyList<WireCommand> Feed(string delta);
     IReadOnlyList<WireCommand> Finish();
+    /// <summary>Exposes the current unfinalized pre-newline line buffer (PR #50).</summary>
+    string PartialLine => string.Empty;
+    bool InsidePatch => false;
+    bool InsideCodeFence => false;
+    /// <summary>Classifies the current incomplete pre-newline line for safe visual streaming (PR #50).</summary>
+    PartialLinePreview GetCurrentPartialPreview((double Width, double Height)? pictureBounds = null) =>
+        PartialLinePreview.None;
+    /// <summary>
+    /// Discards any unfinalized partial line or unterminated patch block when a response terminates with
+    /// <c>response.incomplete</c> so truncated half-line commands are never executed (PR #53 Hygiene Fix #3).
+    /// </summary>
+    string? DiscardIncompleteTrailingBuffer() => null;
 }
 
 public interface IWireProtocol

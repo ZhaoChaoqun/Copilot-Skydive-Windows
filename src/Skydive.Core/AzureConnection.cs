@@ -1,16 +1,211 @@
 using System.Net.Http.Headers;
+using System.Text;
 
 namespace Skydive.Core;
 
-public sealed class AzureConnection(Func<CancellationToken, ValueTask<string>> acquireToken)
+public sealed class AzureConnection(
+    Func<CancellationToken, ValueTask<string>> acquireToken,
+    Func<string, string?>? envReader = null)
 {
-    public const string Resource = "voice-live-tip-resource";
-    public const string ChatModel = "gpt-6.1-terra";
-    public const string SpeechModel = "mai-transcribe-2-streaming";
-    internal static readonly Uri Responses = new($"https://{Resource}.openai.azure.com/openai/v1/responses");
-    internal static readonly Uri VoiceLive = new(
-        $"wss://{Resource}.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription");
+    public const string DefaultResource = "voice-live-tip-resource";
+    public const string DefaultChatModel = "gpt-6.1-terra";
+    public const string DefaultSpeechModel = "mai-transcribe-2-streaming";
+
+    private const string ResponsesPathSuffix = "/openai/v1/responses";
+    private const string OpenAiV1Suffix = "/openai/v1";
+    private const string VoiceLiveRealtimePath = "/voice-live/realtime";
+
+    public static string Resource => ResolveResource();
+    public static string ChatModel => SkydiveEnvConfig.ResolveTerraModel();
+    public static string SpeechModel => SkydiveEnvConfig.ResolveTranscriptionModel();
+    public static Uri Responses => ResolveResponsesUri();
+    public static Uri VoiceLive => ResolveVoiceLiveUri();
+
     internal const string AccessDenied = "当前 Azure CLI 账号无法访问此服务，请用有资源权限的工作账号重新登录。";
+
+    /// <summary>
+    /// Extracts the Azure resource host prefix from <c>AZURE_OPENAI_ENDPOINT</c>
+    /// (e.g. <c>https://chaoqun-skydive-jpe.cognitiveservices.azure.com</c> -&gt; <c>chaoqun-skydive-jpe</c>),
+    /// falling back to <see cref="DefaultResource"/> when unset or invalid.
+    /// </summary>
+    public static string ResolveResource(Func<string, string?>? reader = null)
+    {
+        string? raw = SkydiveEnvConfig.ResolveAzureEndpoint(reader);
+        if (string.IsNullOrWhiteSpace(raw))
+            return DefaultResource;
+
+        string candidate = raw.Contains("://", StringComparison.Ordinal) ? raw : "https://" + raw;
+        if (Uri.TryCreate(candidate, UriKind.Absolute, out Uri? uri) && !string.IsNullOrWhiteSpace(uri.Host))
+        {
+            string host = uri.Host.Trim();
+            int dot = host.IndexOf('.');
+            string prefix = dot > 0 ? host[..dot] : host;
+            if (!string.IsNullOrWhiteSpace(prefix))
+                return prefix;
+        }
+
+        return DefaultResource;
+    }
+
+    /// <summary>
+    /// Resolves the Azure OpenAI Responses API URI from <c>AZURE_OPENAI_ENDPOINT</c>
+    /// (normalizing <c>.cognitiveservices.azure.com</c> -&gt; <c>.openai.azure.com</c> and appending
+    /// <c>/openai/v1/responses</c> without double-appending), falling back to <see cref="DefaultResource"/>.
+    /// </summary>
+    public static Uri ResolveResponsesUri(Func<string, string?>? reader = null)
+    {
+        string? raw = SkydiveEnvConfig.ResolveAzureEndpoint(reader);
+        if (string.IsNullOrWhiteSpace(raw))
+            return new Uri($"https://{DefaultResource}.openai.azure.com{ResponsesPathSuffix}");
+
+        return NormalizeResponsesEndpoint(raw);
+    }
+
+    public static Uri NormalizeResponsesEndpoint(string rawEndpoint)
+    {
+        if (string.IsNullOrWhiteSpace(rawEndpoint))
+            return new Uri($"https://{DefaultResource}.openai.azure.com{ResponsesPathSuffix}");
+
+        string trimmed = rawEndpoint.Trim();
+        string withScheme = trimmed.Contains("://", StringComparison.Ordinal) ? trimmed : "https://" + trimmed;
+        if (!Uri.TryCreate(withScheme, UriKind.Absolute, out Uri? parsed) || string.IsNullOrWhiteSpace(parsed.Host))
+            return new Uri($"https://{DefaultResource}.openai.azure.com{ResponsesPathSuffix}");
+
+        var builder = new UriBuilder(parsed);
+        if (string.IsNullOrWhiteSpace(builder.Scheme))
+            builder.Scheme = "https";
+
+        const string cogSuffix = ".cognitiveservices.azure.com";
+        if (builder.Host.EndsWith(cogSuffix, StringComparison.OrdinalIgnoreCase))
+        {
+            string prefix = builder.Host[..^cogSuffix.Length];
+            builder.Host = prefix + ".openai.azure.com";
+        }
+
+        // Preserve default HTTPS port omission so AbsoluteUri stays canonical without `:443`.
+        if ((string.Equals(builder.Scheme, "https", StringComparison.OrdinalIgnoreCase) && builder.Port == 443) ||
+            (string.Equals(builder.Scheme, "http", StringComparison.OrdinalIgnoreCase) && builder.Port == 80))
+        {
+            builder.Port = -1;
+        }
+
+        string path = builder.Path ?? string.Empty;
+        while (path.Length > 1 && path.EndsWith('/'))
+            path = path[..^1];
+
+        string lowerPath = path.ToLowerInvariant();
+        if (path.Length == 0 || path == "/")
+            builder.Path = ResponsesPathSuffix;
+        else if (lowerPath.EndsWith(ResponsesPathSuffix, StringComparison.Ordinal) ||
+                 lowerPath.EndsWith("/responses", StringComparison.Ordinal))
+            builder.Path = path;
+        else if (lowerPath.EndsWith(OpenAiV1Suffix, StringComparison.Ordinal))
+            builder.Path = path + "/responses";
+        else
+            builder.Path = path + ResponsesPathSuffix;
+
+        return builder.Uri;
+    }
+
+    /// <summary>
+    /// Resolves the Azure Voice Live WebSocket URI from <c>SKYDIVE_TRANSCRIPTION_URL</c> or
+    /// <c>AZURE_OPENAI_ENDPOINT</c> (normalizing <c>https://</c> -&gt; <c>wss://</c>,
+    /// <c>.openai.azure.com</c> / <c>.services.ai.azure.com</c> -&gt; <c>.cognitiveservices.azure.com</c>,
+    /// and path <c>/voice-live/realtime?api-version=v1&amp;intent=transcription</c>),
+    /// falling back to <see cref="DefaultResource"/>.
+    /// </summary>
+    public static Uri ResolveVoiceLiveUri(Func<string, string?>? reader = null)
+    {
+        string? customUrl = SkydiveEnvConfig.ResolveTranscriptionUrl(reader);
+        if (!string.IsNullOrWhiteSpace(customUrl))
+            return NormalizeVoiceLiveEndpoint(customUrl, preserveCustomPath: true);
+
+        string? rawEndpoint = SkydiveEnvConfig.ResolveAzureEndpoint(reader);
+        if (!string.IsNullOrWhiteSpace(rawEndpoint))
+            return NormalizeVoiceLiveEndpoint(rawEndpoint, preserveCustomPath: false);
+
+        return new Uri($"wss://{DefaultResource}.cognitiveservices.azure.com{VoiceLiveRealtimePath}?api-version=v1&intent=transcription");
+    }
+
+    public static Uri NormalizeVoiceLiveEndpoint(string rawEndpoint, bool preserveCustomPath = false)
+    {
+        if (string.IsNullOrWhiteSpace(rawEndpoint))
+            return new Uri($"wss://{DefaultResource}.cognitiveservices.azure.com{VoiceLiveRealtimePath}?api-version=v1&intent=transcription");
+
+        string trimmed = rawEndpoint.Trim();
+        string withScheme = trimmed.Contains("://", StringComparison.Ordinal) ? trimmed : "wss://" + trimmed;
+        if (!Uri.TryCreate(withScheme, UriKind.Absolute, out Uri? parsed) || string.IsNullOrWhiteSpace(parsed.Host))
+            return new Uri($"wss://{DefaultResource}.cognitiveservices.azure.com{VoiceLiveRealtimePath}?api-version=v1&intent=transcription");
+
+        var builder = new UriBuilder(parsed);
+        if (string.Equals(builder.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+            builder.Scheme = "wss";
+        else if (string.Equals(builder.Scheme, "http", StringComparison.OrdinalIgnoreCase))
+            builder.Scheme = "ws";
+        else if (!string.Equals(builder.Scheme, "wss", StringComparison.OrdinalIgnoreCase) &&
+                 !string.Equals(builder.Scheme, "ws", StringComparison.OrdinalIgnoreCase))
+            builder.Scheme = "wss";
+
+        const string openAiSuffix = ".openai.azure.com";
+        const string aiServicesSuffix = ".services.ai.azure.com";
+        if (builder.Host.EndsWith(openAiSuffix, StringComparison.OrdinalIgnoreCase))
+            builder.Host = builder.Host[..^openAiSuffix.Length] + ".cognitiveservices.azure.com";
+        else if (builder.Host.EndsWith(aiServicesSuffix, StringComparison.OrdinalIgnoreCase))
+            builder.Host = builder.Host[..^aiServicesSuffix.Length] + ".cognitiveservices.azure.com";
+
+        if ((string.Equals(builder.Scheme, "wss", StringComparison.OrdinalIgnoreCase) && builder.Port == 443) ||
+            (string.Equals(builder.Scheme, "ws", StringComparison.OrdinalIgnoreCase) && builder.Port == 80))
+        {
+            builder.Port = -1;
+        }
+
+        string path = builder.Path ?? string.Empty;
+        while (path.Length > 1 && path.EndsWith('/'))
+            path = path[..^1];
+        if (!preserveCustomPath || path.Length == 0 || path == "/")
+            builder.Path = VoiceLiveRealtimePath;
+        else
+            builder.Path = path;
+
+        // Ensure api-version=v1 & intent=transcription while stripping any model= query param
+        // (model belongs exclusively in session.update).
+        var queryPairs = new List<(string Key, string Value)>();
+        bool hasApiVersion = false;
+        bool hasIntent = false;
+        string existingQuery = (builder.Query ?? string.Empty).TrimStart('?');
+        if (existingQuery.Length > 0)
+        {
+            foreach (string part in existingQuery.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eq = part.IndexOf('=');
+                string k = eq >= 0 ? part[..eq] : part;
+                string v = eq >= 0 ? part[(eq + 1)..] : string.Empty;
+                if (k.Equals("model", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (k.Equals("api-version", StringComparison.OrdinalIgnoreCase))
+                    hasApiVersion = true;
+                else if (k.Equals("intent", StringComparison.OrdinalIgnoreCase))
+                    hasIntent = true;
+                queryPairs.Add((k, v));
+            }
+        }
+        if (!hasApiVersion)
+            queryPairs.Insert(0, ("api-version", "v1"));
+        if (!hasIntent)
+            queryPairs.Add(("intent", "transcription"));
+
+        var qb = new StringBuilder();
+        for (int i = 0; i < queryPairs.Count; i++)
+        {
+            if (i > 0) qb.Append('&');
+            qb.Append(queryPairs[i].Key);
+            if (!string.IsNullOrEmpty(queryPairs[i].Value))
+                qb.Append('=').Append(queryPairs[i].Value);
+        }
+        builder.Query = qb.ToString();
+
+        return builder.Uri;
+    }
 
     internal static SocketsHttpHandler CreateHandler() => new()
     {
@@ -19,6 +214,45 @@ public sealed class AzureConnection(Func<CancellationToken, ValueTask<string>> a
         ConnectTimeout = TimeSpan.FromSeconds(10),
         PooledConnectionLifetime = TimeSpan.FromMinutes(5)
     };
+
+    /// <summary>
+    /// Applies authentication to an outgoing HTTP request: uses optional <c>AZURE_OPENAI_API_KEY</c> (<c>api-key</c> header)
+    /// when non-empty in <c>.env</c>/environment, otherwise acquires an Entra ID Bearer token via <c>az login</c>.
+    /// </summary>
+    internal async ValueTask ApplyAuthAsync(HttpRequestMessage request, CancellationToken cancellation)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        string? apiKey = SkydiveEnvConfig.ResolveAzureApiKey(envReader);
+        if (!string.IsNullOrWhiteSpace(apiKey))
+        {
+            request.Headers.Remove("api-key");
+            request.Headers.TryAddWithoutValidation("api-key", apiKey);
+            return;
+        }
+        request.Headers.Authorization = await AuthorizeAsync(cancellation).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Resolves WebSocket handshake auth headers: uses optional <c>AZURE_OPENAI_API_KEY</c> (<c>api-key</c>) when set,
+    /// otherwise acquires an Entra ID Bearer <c>Authorization</c> header.
+    /// </summary>
+    internal async ValueTask<IReadOnlyDictionary<string, string>> GetWebSocketAuthHeadersAsync(CancellationToken cancellation)
+    {
+        string? apiKey = SkydiveEnvConfig.ResolveAzureApiKey(envReader);
+        if (!string.IsNullOrWhiteSpace(apiKey))
+        {
+            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["api-key"] = apiKey
+            };
+        }
+
+        var auth = await AuthorizeAsync(cancellation).ConfigureAwait(false);
+        return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Authorization"] = auth.ToString()
+        };
+    }
 
     internal async ValueTask<AuthenticationHeaderValue> AuthorizeAsync(CancellationToken cancellation)
     {

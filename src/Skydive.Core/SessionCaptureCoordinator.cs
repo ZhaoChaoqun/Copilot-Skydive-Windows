@@ -327,6 +327,36 @@ public sealed class SessionCaptureCoordinator
         }
     }
 
+    /// <summary>
+    /// Pure read-only peek of a fresh non-stale prefetched voice frame without consuming or mutating session state
+    /// (used by TTFT-4 speculative inference launch so a speculative miss preserves the valid onset frame for fallback, PR #53).
+    /// </summary>
+    public bool TryPeekFreshPrefetchedFrame(out CapturedFrame? frame, out double ageMs)
+    {
+        frame = null;
+        ageMs = double.PositiveInfinity;
+
+        PrefetchedFrame? candidate;
+        DateTimeOffset lastExternalAt;
+        lock (_prefetchGate)
+        {
+            candidate = _prefetchedFrame;
+            lastExternalAt = _lastExternalActionAtUtc;
+        }
+
+        if (candidate is null)
+            return false;
+        if (candidate.CapturedAtUtc < lastExternalAt || candidate.Frame.CapturedAtUtc < lastExternalAt)
+            return false;
+
+        ageMs = (_clock() - candidate.CapturedAtUtc).TotalMilliseconds;
+        if (ageMs < 0 || ageMs >= _options.PrefetchedFrameMaxAgeMs)
+            return false;
+
+        frame = candidate.Frame;
+        return true;
+    }
+
     public bool TryConsumeFreshPrefetchedFrame(
         bool invalidatedByInterruptedTurn,
         out CapturedFrame? frame,
