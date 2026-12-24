@@ -525,26 +525,28 @@ public sealed partial class AgentSession
             MaybeLaunchSpeculativeInference(trimmedPartial, utteranceMetrics, SpeculativeTriggerSource.SpeechStopped);
     }
 
+    private CancellationTokenSource? DetachSpeechStoppedWatchdogLocked()
+    {
+        unchecked { _speechStoppedWatchdogGeneration++; }
+        var toCancel = _speechStoppedWatchdogCts;
+        _speechStoppedWatchdogCts = null;
+        return toCancel;
+    }
+
     private void CancelSpeechStoppedWatchdog()
     {
         CancellationTokenSource? toCancel;
         lock (_voiceStateGate)
-        {
-            unchecked { _speechStoppedWatchdogGeneration++; }
-            toCancel = _speechStoppedWatchdogCts;
-            _speechStoppedWatchdogCts = null;
-        }
-        if (toCancel is not null)
-        {
-            TryCancel(toCancel);
-            toCancel.Dispose();
-        }
+            toCancel = DetachSpeechStoppedWatchdogLocked();
+        // Cancel ONLY; the owning Task.Run's finally disposes its CTS so concurrent reads never hit ObjectDisposedException.
+        TryCancel(toCancel);
     }
 
     private void ArmSpeechStoppedWatchdog()
     {
         CancellationTokenSource? previous;
         CancellationTokenSource cts;
+        CancellationToken token;
         ulong generation;
         double timeoutSeconds = Math.Max(0.01, SpeechStoppedFinalTimeoutSeconds);
 
@@ -552,34 +554,36 @@ public sealed partial class AgentSession
         {
             if (_disposed)
                 return;
-            unchecked { _speechStoppedWatchdogGeneration++; }
+            previous = DetachSpeechStoppedWatchdogLocked();
             generation = _speechStoppedWatchdogGeneration;
-            previous = _speechStoppedWatchdogCts;
             cts = new CancellationTokenSource();
+            token = cts.Token;
             _speechStoppedWatchdogCts = cts;
         }
 
-        if (previous is not null)
-        {
-            TryCancel(previous);
-            previous.Dispose();
-        }
+        TryCancel(previous);
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(timeoutSeconds), cts.Token).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(timeoutSeconds), token).ConfigureAwait(false);
+                if (!token.IsCancellationRequested && !_disposed)
+                    HandleSpeechStoppedWatchdogTimeout(generation, timeoutSeconds);
             }
             catch (OperationCanceledException)
             {
-                return;
+                // Expected when superseded by Final, SpeechStarted, mute, or session stop.
             }
-
-            if (cts.IsCancellationRequested || _disposed)
-                return;
-
-            HandleSpeechStoppedWatchdogTimeout(generation, timeoutSeconds);
+            finally
+            {
+                lock (_voiceStateGate)
+                {
+                    if (ReferenceEquals(_speechStoppedWatchdogCts, cts))
+                        _speechStoppedWatchdogCts = null;
+                }
+                cts.Dispose();
+            }
         });
     }
 
@@ -591,9 +595,7 @@ public sealed partial class AgentSession
         {
             if (_disposed || _speechStoppedWatchdogGeneration != expectedGeneration)
                 return;
-            var expiredCts = _speechStoppedWatchdogCts;
             _speechStoppedWatchdogCts = null;
-            expiredCts?.Dispose();
 
             if (!_awaitingVoiceUtteranceFinal || HasActiveTurn || IsPromotingSpeculative || _voiceUtteranceActive)
                 return;
@@ -614,6 +616,17 @@ public sealed partial class AgentSession
         ClearPrefetchedFrame();
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = null;
+
+        // Re-verify generation after speculative cleanup so a brand-new utterance started concurrently
+        // is never overwritten by the timed-out utterance's HUD restore!
+        lock (_voiceStateGate)
+        {
+            if (_disposed || _speechStoppedWatchdogGeneration != expectedGeneration)
+                return;
+            activeVoice = _voiceSessionActive;
+            muted = _voiceMuted;
+        }
+
         _transcriptFeedback.Clear();
         UpdateSnapshot(s => s with
         {
@@ -724,6 +737,7 @@ public sealed partial class AgentSession
             bool belongsToActiveUtterance;
             bool activeVoice;
             bool muted;
+            CancellationTokenSource? watchdogToCancel = null;
             lock (_voiceStateGate)
             {
                 if (normalizedItemId is not null)
@@ -744,6 +758,7 @@ public sealed partial class AgentSession
                     _voiceUtteranceActive = false;
                     _activeUtteranceId = null;
                     _transcriptBuffer = string.Empty;
+                    watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
                 }
                 activeVoice = _voiceSessionActive;
                 muted = _voiceMuted;
@@ -759,7 +774,7 @@ public sealed partial class AgentSession
             if (!belongsToActiveUtterance)
                 return null;
 
-            CancelSpeechStoppedWatchdog();
+            TryCancel(watchdogToCancel);
             DiscardPendingSpeculative(reason: "empty_final");
             ClearPrefetchedFrame();
             lock (_latencyGate)
@@ -779,8 +794,9 @@ public sealed partial class AgentSession
             return null;
         }
 
-        // 3. Non-empty final transcript: clear active utterance lock if it belongs to current utterance.
-        bool clearedAwaiting = false;
+        // 3. Non-empty final transcript: atomically detach matching utterance's watchdog under _voiceStateGate
+        // so a stale final can never cancel a newer utterance's watchdog (PR #65 Codex P1).
+        CancellationTokenSource? matchedWatchdog = null;
         lock (_voiceStateGate)
         {
             bool belongsToCurrent = normalizedItemId is null ||
@@ -791,12 +807,11 @@ public sealed partial class AgentSession
                 _awaitingVoiceUtteranceFinal = false;
                 _voiceUtteranceActive = false;
                 _activeUtteranceId = null;
-                clearedAwaiting = true;
+                matchedWatchdog = DetachSpeechStoppedWatchdogLocked();
             }
             _transcriptBuffer = text;
         }
-        if (clearedAwaiting)
-            CancelSpeechStoppedWatchdog();
+        TryCancel(matchedWatchdog);
 
         // 4. Active-turn barge-in guard (PR #39).
         if (HasActiveTurn)

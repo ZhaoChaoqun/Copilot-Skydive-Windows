@@ -1553,8 +1553,25 @@ internal static class DesktopAgentChecks
                                         summaryAfterCloseAll.Contains("cv1:\"Alpha\"", StringComparison.Ordinal) &&
                                         summaryAfterCloseAll.Contains("cv2 [focused]:\"Beta\"", StringComparison.Ordinal);
 
-            Check(hasFocusedAndBounds && cv1ClearedOnly && literalAllClosedOnly,
-                "v1.17 PR66: Live WPF canvas clear isolates target canvas, literal 'all' close preserves siblings, and summary reports [focused] bounds");
+            // Repeat explicit `canvas close id all` -> MUST NOT wipe cv1 or cv2 (Codex P1)!
+            await canvasOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas close id all"), canvasFrame, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            string summaryAfterRepeatExplicit = canvasOverlay.DescribeVisibleOverlays();
+            bool repeatExplicitPreservedSiblings = summaryAfterRepeatExplicit.Contains("cv1:\"Alpha\"", StringComparison.Ordinal) &&
+                                                   summaryAfterRepeatExplicit.Contains("cv2 [focused]:\"Beta\"", StringComparison.Ordinal);
+
+            // Default `canvas open` on a 200% DPI frame (2880x1920 desktop -> 1056x704 picture) unmaps back to picture bounds (Claude P1)!
+            var hiDpiFrame = new CapturedFrame(
+                100, DateTimeOffset.UtcNow, CreateSolidJpeg(1056, 704, 20, 24, 30),
+                1056, 704, new PixelRect(0, 0, 2880, 1920), 101, 2001, "Notepad", "HiDPI");
+            await canvasOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas open hi \"HiDpiBoard\""), hiDpiFrame, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            string hiDpiSummary = canvasOverlay.DescribeVisibleOverlays();
+            bool hiDpiBoundsInPictureSpace = hiDpiSummary.Contains("hi [focused]:\"HiDpiBoard\" (", StringComparison.Ordinal) &&
+                                             !hiDpiSummary.Contains("1728x", StringComparison.Ordinal);
+
+            Check(hasFocusedAndBounds && cv1ClearedOnly && literalAllClosedOnly && repeatExplicitPreservedSiblings && hiDpiBoundsInPictureSpace,
+                "v1.17 PR66: Live WPF canvas clear isolates target, repeated `close id all` preserves siblings, and default hi-DPI open reports picture bounds");
         }
     }
 

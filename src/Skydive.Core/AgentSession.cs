@@ -3643,7 +3643,7 @@ public sealed partial class AgentSession : IDisposable
         InkBackgroundAction => true,
         InkSelectionAction => true,
         EraserAction => true,
-        DrawShapeAction draw => draw.Gesture is InkGestureKind.Down or InkGestureKind.Move,
+        DrawShapeAction => true,
         _ => false
     };
 

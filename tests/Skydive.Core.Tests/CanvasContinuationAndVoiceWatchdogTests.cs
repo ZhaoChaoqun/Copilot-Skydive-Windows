@@ -63,12 +63,15 @@ public static class CanvasContinuationAndVoiceWatchdogTests
             [Parse("canvas close id cv1")],
             wire, anyFailed: false, batchTruncated: false);
 
-        // 7. Terminal visual answer (`ink text1`) alone terminates, but trailing non-terminal prep (`canvas open`) continues
+        // 7. Terminal visual answer (`ink text1`) alone terminates, while trailing prep or drawing stroke continues
         bool inkTextAloneTerminates = !AgentSession.ShouldContinueAfterResponse(
             [Parse("ink text1 white 20 200,100:答案是 42")],
             wire, anyFailed: false, batchTruncated: false);
         bool inkTextThenCanvasOpenContinues = AgentSession.ShouldContinueAfterResponse(
             [Parse("ink text1 white 20 200,100:准备画图"), Parse("canvas open cv2")],
+            wire, anyFailed: false, batchTruncated: false);
+        bool inkTextThenPenStrokeContinues = AgentSession.ShouldContinueAfterResponse(
+            [Parse("ink text1 white 20 200,100:步骤一"), Parse("pen 100,100 200,200")],
             wire, anyFailed: false, batchTruncated: false);
 
         // 8. Unclosed ink gesture (`pen down` without `up`, or active ink tool flag) continues
@@ -91,6 +94,7 @@ public static class CanvasContinuationAndVoiceWatchdogTests
               canvasOpenWithStopTerminates && canvasOpenWithHangupTerminates &&
               clickWithDoneStillContinues && pureProseTerminates && prosePlusPatchTerminates &&
               canvasCloseOnlyTerminates && inkTextAloneTerminates && inkTextThenCanvasOpenContinues &&
+              inkTextThenPenStrokeContinues &&
               unclosedPenDownContinues && activeInkToolContinues &&
               taskFinishNextActiveContinues && taskFinishQueueEmptyTerminates,
             "PR66: ShouldContinueAfterResponse enforces all 8 continuation priority rules");

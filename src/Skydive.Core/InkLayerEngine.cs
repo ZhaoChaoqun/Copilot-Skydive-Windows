@@ -606,9 +606,90 @@ public sealed class InkLayerEngine
                 if (removedStrokeIds.Count > 0)
                     st.SelectedStrokeIds.ExceptWith(removedStrokeIds);
 
+                // PR #66 P1 (Codex): also cancel any active in-progress stroke owned by targetId so a trailing
+                // `up` gesture can never commit a stroke onto a cleared/closed canvas.
+                if (st.ActiveStroke is not null &&
+                    string.Equals(st.ActiveStroke.CanvasId, targetId, StringComparison.OrdinalIgnoreCase))
+                {
+                    st.ActiveTool = null;
+                    st.ActiveStroke = null;
+                    st.ActiveStrokePoints.Clear();
+                    st.Cursor = st.Cursor with { ActiveTool = null };
+                }
+
                 for (int i = st.Texts.Count - 1; i >= 0; i--)
                 {
                     if (string.Equals(st.Texts[i].CanvasId, targetId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Guid removedId = st.Texts[i].Id;
+                        st.Texts.RemoveAt(i);
+                        textsRemoved++;
+                        if (_stashedTextsByStreamingId.TryGetValue(display, out var map))
+                        {
+                            map.Remove(removedId);
+                            if (map.Count == 0)
+                                _stashedTextsByStreamingId.Remove(display);
+                        }
+                    }
+                }
+            }
+            return (strokesRemoved, textsRemoved);
+        }
+    }
+
+    /// <summary>
+    /// Clears ALL canvas-scoped strokes, active canvas strokes, and canvas-scoped <c>ink text1</c> entries
+    /// across EVERY display without disturbing desktop-scoped annotations (<c>CanvasId == null</c>) (PR #66 multi-display fix).
+    /// </summary>
+    public (int StrokesRemoved, int TextsRemoved) ClearAllCanvasInk()
+    {
+        lock (_gate)
+        {
+            int strokesRemoved = 0;
+            int textsRemoved = 0;
+            foreach (nint display in _statesByDisplay.Keys.Union(_stashedTextsByStreamingId.Keys).ToArray())
+            {
+                if (_stashedTextsByStreamingId.TryGetValue(display, out var stashMap))
+                {
+                    foreach (Guid streamId in stashMap.Keys.ToArray())
+                    {
+                        var kept = stashMap[streamId].Where(static t => string.IsNullOrWhiteSpace(t.CanvasId)).ToList();
+                        if (kept.Count == 0)
+                            stashMap.Remove(streamId);
+                        else
+                            stashMap[streamId] = kept;
+                    }
+                    if (stashMap.Count == 0)
+                        _stashedTextsByStreamingId.Remove(display);
+                }
+
+                if (!_statesByDisplay.TryGetValue(display, out var st))
+                    continue;
+
+                var removedStrokeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = st.Strokes.Count - 1; i >= 0; i--)
+                {
+                    if (!string.IsNullOrWhiteSpace(st.Strokes[i].CanvasId))
+                    {
+                        removedStrokeIds.Add(st.Strokes[i].Id);
+                        st.Strokes.RemoveAt(i);
+                        strokesRemoved++;
+                    }
+                }
+                if (removedStrokeIds.Count > 0)
+                    st.SelectedStrokeIds.ExceptWith(removedStrokeIds);
+
+                if (st.ActiveStroke is not null && !string.IsNullOrWhiteSpace(st.ActiveStroke.CanvasId))
+                {
+                    st.ActiveTool = null;
+                    st.ActiveStroke = null;
+                    st.ActiveStrokePoints.Clear();
+                    st.Cursor = st.Cursor with { ActiveTool = null };
+                }
+
+                for (int i = st.Texts.Count - 1; i >= 0; i--)
+                {
+                    if (!string.IsNullOrWhiteSpace(st.Texts[i].CanvasId))
                     {
                         Guid removedId = st.Texts[i].Id;
                         st.Texts.RemoveAt(i);

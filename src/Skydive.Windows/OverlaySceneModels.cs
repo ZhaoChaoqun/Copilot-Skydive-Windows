@@ -41,7 +41,13 @@ public sealed record CanvasDescriptor(
         double.IsFinite(value) ? Math.Clamp(value, 0.0, 100_000.0) : 0.0;
 }
 
-public sealed record CanvasOperationResult(string Operation, string? CanvasId, IReadOnlyList<CanvasDescriptor> Canvases);
+public sealed record CanvasOperationResult(
+    string Operation,
+    string? CanvasId,
+    IReadOnlyList<CanvasDescriptor> Canvases,
+    CanvasDescriptor? PreviousCanvas = null,
+    CanvasDescriptor? UpdatedCanvas = null,
+    bool ClosedAll = false);
 
 /// <summary>
 /// Shared overlay color parser extracted from <see cref="DesktopCanvasWindow"/> (PR #40 overlay modularity).

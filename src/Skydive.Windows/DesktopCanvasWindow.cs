@@ -964,10 +964,32 @@ public sealed class DesktopCanvasWindow : Window
         double? pictureX = null,
         double? pictureY = null,
         double? pictureWidth = null,
-        double? pictureHeight = null) => RunOnUi(() =>
+        double? pictureHeight = null,
+        Func<double, double, double, double, (double X, double Y, double W, double H)>? physicalToPictureRect = null) => RunOnUi(() =>
     {
         string op = string.IsNullOrWhiteSpace(action.Operation) ? "list" : action.Operation.Trim().ToLowerInvariant();
         nint? activeDisplay = _activeDisplayHandle != 0 ? _activeDisplayHandle : null;
+
+        CanvasDescriptor ToDescriptor(CanvasSceneItem c) => new(
+            c.Id, c.Title, c.X, c.Y, c.Width, c.Height,
+            c.IsFocused, c.DisplayHandle,
+            c.PictureX, c.PictureY, c.PictureWidth, c.PictureHeight);
+
+        (double PicX, double PicY, double PicW, double PicH) ResolvePictureBounds(
+            double physX, double physY, double physW, double physH,
+            double? explicitPicX, double? explicitPicY, double? explicitPicW, double? explicitPicH)
+        {
+            if (explicitPicX.HasValue && explicitPicY.HasValue && explicitPicW.HasValue && explicitPicH.HasValue)
+                return (explicitPicX.Value, explicitPicY.Value, explicitPicW.Value, explicitPicH.Value);
+            var unmapped = physicalToPictureRect is not null
+                ? physicalToPictureRect(physX, physY, physW, physH)
+                : (physX, physY, physW, physH);
+            return (
+                explicitPicX ?? unmapped.Item1,
+                explicitPicY ?? unmapped.Item2,
+                explicitPicW ?? unmapped.Item3,
+                explicitPicH ?? unmapped.Item4);
+        }
 
         CanvasSceneItem? ResolveTargetCanvas(string? requestedId)
         {
@@ -1009,16 +1031,18 @@ public sealed class DesktopCanvasWindow : Window
                     ? action.Y.Value
                     : work.Top + Math.Round((work.Height - h) / 2.0);
 
+                var (picX, picY, picW, picH) = ResolvePictureBounds(x, y, w, h, pictureX, pictureY, pictureWidth, pictureHeight);
+
                 string id = string.IsNullOrWhiteSpace(action.Id) ? $"canvas-{_nextCanvasSeq++}" : action.Id.Trim();
                 string title = string.IsNullOrWhiteSpace(action.Title) ? "Whiteboard" : action.Title.Trim();
                 var item = new CanvasSceneItem(
                     id, title, x, y, w, h,
                     IsFocused: true,
                     DisplayHandle: activeDisplay,
-                    PictureX: pictureX,
-                    PictureY: pictureY,
-                    PictureWidth: pictureWidth,
-                    PictureHeight: pictureHeight);
+                    PictureX: picX,
+                    PictureY: picY,
+                    PictureWidth: picW,
+                    PictureHeight: picH);
 
                 int existing = _canvases.FindIndex(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
                 if (existing >= 0)
@@ -1028,7 +1052,7 @@ public sealed class DesktopCanvasWindow : Window
 
                 FocusOnly(id);
                 CommitSceneChangeOnUi();
-                return new CanvasOperationResult("open", id, GetCanvasDescriptorsOnUi());
+                return new CanvasOperationResult("open", id, GetCanvasDescriptorsOnUi(), UpdatedCanvas: ToDescriptor(item));
             }
 
             case "clear":
@@ -1051,7 +1075,7 @@ public sealed class DesktopCanvasWindow : Window
                     }
                     _platters.RemoveAll(p => string.Equals(p.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
                     CommitSceneChangeOnUi();
-                    return new CanvasOperationResult("clear", target.Id, GetCanvasDescriptorsOnUi());
+                    return new CanvasOperationResult("clear", target.Id, GetCanvasDescriptorsOnUi(), UpdatedCanvas: ToDescriptor(target));
                 }
 
                 return new CanvasOperationResult("clear", targetId, GetCanvasDescriptorsOnUi());
@@ -1063,11 +1087,12 @@ public sealed class DesktopCanvasWindow : Window
                 CanvasSceneItem? target = ResolveTargetCanvas(targetId);
                 if (target != null)
                 {
+                    var focused = target with { IsFocused = true };
                     _canvases.Remove(target);
-                    _canvases.Add(target with { IsFocused = true });
+                    _canvases.Add(focused);
                     FocusOnly(target.Id);
                     CommitSceneChangeOnUi();
-                    return new CanvasOperationResult("focus", target.Id, GetCanvasDescriptorsOnUi());
+                    return new CanvasOperationResult("focus", target.Id, GetCanvasDescriptorsOnUi(), UpdatedCanvas: ToDescriptor(focused));
                 }
                 return new CanvasOperationResult("focus", targetId, GetCanvasDescriptorsOnUi());
             }
@@ -1078,11 +1103,12 @@ public sealed class DesktopCanvasWindow : Window
                 CanvasSceneItem? target = ResolveTargetCanvas(targetId);
                 if (target != null && !string.IsNullOrWhiteSpace(action.Title))
                 {
+                    var updated = target with { Title = action.Title.Trim() };
                     int idx = _canvases.IndexOf(target);
                     if (idx >= 0)
-                        _canvases[idx] = target with { Title = action.Title.Trim() };
+                        _canvases[idx] = updated;
                     CommitSceneChangeOnUi();
-                    return new CanvasOperationResult("rename", target.Id, GetCanvasDescriptorsOnUi());
+                    return new CanvasOperationResult("rename", target.Id, GetCanvasDescriptorsOnUi(), ToDescriptor(target), ToDescriptor(updated));
                 }
                 return new CanvasOperationResult("rename", targetId, GetCanvasDescriptorsOnUi());
             }
@@ -1096,17 +1122,23 @@ public sealed class DesktopCanvasWindow : Window
                 {
                     double dx = action.X.Value - target.X;
                     double dy = action.Y.Value - target.Y;
+                    nint? destDisplay = activeDisplay ?? target.DisplayHandle;
+                    var (picX, picY, picW, picH) = ResolvePictureBounds(
+                        action.X.Value, action.Y.Value, target.Width, target.Height,
+                        pictureX, pictureY, target.PictureWidth, target.PictureHeight);
+                    var updated = target with
+                    {
+                        X = action.X.Value,
+                        Y = action.Y.Value,
+                        DisplayHandle = destDisplay,
+                        PictureX = picX,
+                        PictureY = picY,
+                        PictureWidth = picW,
+                        PictureHeight = picH
+                    };
                     int idx = _canvases.IndexOf(target);
                     if (idx >= 0)
-                    {
-                        _canvases[idx] = target with
-                        {
-                            X = action.X.Value,
-                            Y = action.Y.Value,
-                            PictureX = pictureX ?? target.PictureX,
-                            PictureY = pictureY ?? target.PictureY
-                        };
-                    }
+                        _canvases[idx] = updated;
                     foreach (var s in _shapes.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
                     {
                         for (int p = 0; p < s.Points.Count; p++)
@@ -1129,7 +1161,7 @@ public sealed class DesktopCanvasWindow : Window
                             };
                     }
                     CommitSceneChangeOnUi();
-                    return new CanvasOperationResult("move", target.Id, GetCanvasDescriptorsOnUi());
+                    return new CanvasOperationResult("move", target.Id, GetCanvasDescriptorsOnUi(), ToDescriptor(target), ToDescriptor(updated));
                 }
                 return new CanvasOperationResult("move", targetId, GetCanvasDescriptorsOnUi());
             }
@@ -1141,19 +1173,52 @@ public sealed class DesktopCanvasWindow : Window
                 if (target != null && action.Width is > 40 && action.Height is > 40 &&
                     double.IsFinite(action.Width.Value) && double.IsFinite(action.Height.Value))
                 {
+                    double sx = target.Width > 0 ? action.Width.Value / target.Width : 1.0;
+                    double sy = target.Height > 0 ? action.Height.Value / target.Height : 1.0;
+                    nint? destDisplay = activeDisplay ?? target.DisplayHandle;
+                    var (picX, picY, picW, picH) = ResolvePictureBounds(
+                        target.X, target.Y, action.Width.Value, action.Height.Value,
+                        target.PictureX, target.PictureY, pictureWidth, pictureHeight);
+                    var updated = target with
+                    {
+                        Width = action.Width.Value,
+                        Height = action.Height.Value,
+                        DisplayHandle = destDisplay,
+                        PictureX = picX,
+                        PictureY = picY,
+                        PictureWidth = picW,
+                        PictureHeight = picH
+                    };
                     int idx = _canvases.IndexOf(target);
                     if (idx >= 0)
+                        _canvases[idx] = updated;
+                    foreach (var s in _shapes.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
                     {
-                        _canvases[idx] = target with
-                        {
-                            Width = action.Width.Value,
-                            Height = action.Height.Value,
-                            PictureWidth = pictureWidth ?? target.PictureWidth,
-                            PictureHeight = pictureHeight ?? target.PictureHeight
-                        };
+                        for (int p = 0; p < s.Points.Count; p++)
+                            s.Points[p] = (target.X + (s.Points[p].X - target.X) * sx, target.Y + (s.Points[p].Y - target.Y) * sy);
+                    }
+                    for (int l = 0; l < _labels.Count; l++)
+                    {
+                        if (string.Equals(_labels[l].CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
+                            _labels[l] = _labels[l] with
+                            {
+                                X = target.X + (_labels[l].X - target.X) * sx,
+                                Y = target.Y + (_labels[l].Y - target.Y) * sy
+                            };
+                    }
+                    for (int pl = 0; pl < _platters.Count; pl++)
+                    {
+                        if (string.Equals(_platters[pl].CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
+                            _platters[pl] = _platters[pl] with
+                            {
+                                X1 = target.X + (_platters[pl].X1 - target.X) * sx,
+                                Y1 = target.Y + (_platters[pl].Y1 - target.Y) * sy,
+                                X2 = target.X + (_platters[pl].X2 - target.X) * sx,
+                                Y2 = target.Y + (_platters[pl].Y2 - target.Y) * sy
+                            };
                     }
                     CommitSceneChangeOnUi();
-                    return new CanvasOperationResult("resize", target.Id, GetCanvasDescriptorsOnUi());
+                    return new CanvasOperationResult("resize", target.Id, GetCanvasDescriptorsOnUi(), ToDescriptor(target), ToDescriptor(updated));
                 }
                 return new CanvasOperationResult("resize", targetId, GetCanvasDescriptorsOnUi());
             }
@@ -1163,13 +1228,16 @@ public sealed class DesktopCanvasWindow : Window
             case "delete":
             {
                 string? targetId = string.IsNullOrWhiteSpace(action.Id) ? null : action.Id.Trim();
-                // PR #66 collision fix: if a canvas is literally named "all", close ONLY that single canvas
-                // rather than wiping every open floating canvas!
+                // PR #66 collision fix (Codex P1):
+                // 1) If a canvas literally named `targetId` exists, close ONLY that single canvas.
+                // 2) Only bare `canvas close all` (ExplicitId == false) triggers bulk close-all;
+                //    explicit `canvas close id all` / `canvas close id=all` when no "all" canvas exists
+                //    MUST NOT wipe sibling canvases on a repeated call!
                 CanvasSceneItem? exactMatch = targetId != null
                     ? _canvases.FirstOrDefault(c => string.Equals(c.Id, targetId, StringComparison.OrdinalIgnoreCase))
                     : null;
 
-                if (exactMatch is null && string.Equals(targetId, "all", StringComparison.OrdinalIgnoreCase))
+                if (exactMatch is null && !action.ExplicitId && string.Equals(targetId, "all", StringComparison.OrdinalIgnoreCase))
                 {
                     if (_shapes.Any(s => s.CanvasId != null))
                         PushShapeUndoSnapshotOnUi();
@@ -1178,7 +1246,7 @@ public sealed class DesktopCanvasWindow : Window
                     _labels.RemoveAll(l => l.CanvasId != null);
                     _platters.RemoveAll(p => p.CanvasId != null);
                     CommitSceneChangeOnUi();
-                    return new CanvasOperationResult("close", "all", GetCanvasDescriptorsOnUi());
+                    return new CanvasOperationResult("close", "all", GetCanvasDescriptorsOnUi(), ClosedAll: true);
                 }
 
                 CanvasSceneItem? target = exactMatch ?? (targetId is null ? ResolveTargetCanvas(null) : null);
@@ -1194,7 +1262,7 @@ public sealed class DesktopCanvasWindow : Window
                     if (_canvases.Count > 0 && !_canvases.Any(c => c.IsFocused))
                         _canvases[^1] = _canvases[^1] with { IsFocused = true };
                     CommitSceneChangeOnUi();
-                    return new CanvasOperationResult("close", target.Id, GetCanvasDescriptorsOnUi());
+                    return new CanvasOperationResult("close", target.Id, GetCanvasDescriptorsOnUi(), PreviousCanvas: ToDescriptor(target));
                 }
 
                 return new CanvasOperationResult("close", targetId, GetCanvasDescriptorsOnUi());
