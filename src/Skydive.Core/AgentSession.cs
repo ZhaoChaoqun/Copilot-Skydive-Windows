@@ -2974,7 +2974,10 @@ public sealed partial class AgentSession : IDisposable
                 _unactedVoiceBuffer.Clear();
                 _activeTurnRawVoicePrompt = null;
                 _activeTurnStartedAtUtc = null;
-                _activePromotedSpeculativeId = null;
+                // Do NOT null _activePromotedSpeculativeId here if it belongs to this turn's unconsumed
+                // promotedSpeculative; finally inspects & cancels it before clearing.
+                if (promotedSpeculative is null || _activePromotedSpeculativeId != promotedSpeculative.Snapshot.Id)
+                    _activePromotedSpeculativeId = null;
                 _activeResponseGeneration = _model.ReserveResponseGeneration();
                 _epochCoordinator.Advance();
             }

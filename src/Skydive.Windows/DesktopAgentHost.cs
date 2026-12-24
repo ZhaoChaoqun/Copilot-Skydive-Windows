@@ -801,6 +801,13 @@ public sealed class DesktopAgentHost : IDisposable
             _session.DesktopControlEnabled = _desktopControlEnabled;
             _session.SnapshotChanged += snap =>
             {
+                // Ensure any open streaming narration capsule exits streaming mode (stopping its 60ms hover timer)
+                // when a turn ends via Error / Interrupted / Idle without emitting a final non-streaming narration event.
+                if (_lastStreamingProseText is not null &&
+                    snap.State is AgentSessionState.Error or AgentSessionState.Idle or AgentSessionState.Listening)
+                {
+                    InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
+                }
                 var merged = snap with { VoiceActive = _voiceActive };
                 SnapshotChanged?.Invoke(merged);
             };
@@ -927,6 +934,7 @@ public sealed class DesktopAgentHost : IDisposable
 
     private void CompleteNarrationStream(bool hasVisualAnswer, bool isMidTask)
     {
+        _lastStreamingProseText = null;
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 

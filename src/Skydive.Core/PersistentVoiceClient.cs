@@ -199,6 +199,7 @@ public sealed class PersistentVoiceClient : IDisposable
     private bool _serverVadSpeechActive;
     private bool _localAudioLoopSpeaking;
     private double _localAudioLoopTrailingSilenceMs;
+    private SpeechUtteranceMetrics? _localAudioLoopUtteranceMetrics;
     private CancellationTokenSource? _directDormancyCts;
 
     private UtteranceContext? _activeStreamingUtterance;
@@ -1103,6 +1104,7 @@ public sealed class PersistentVoiceClient : IDisposable
                             _currentAudioUtteranceId = utteranceId;
                             _localAudioLoopSpeaking = true;
                             _localAudioLoopTrailingSilenceMs = 0.0;
+                            _localAudioLoopUtteranceMetrics = null;
                             _activeShadow.Reset();
                             _activeShadow.RecordVoicedFrame(frameNow);
                         }
@@ -1140,6 +1142,7 @@ public sealed class PersistentVoiceClient : IDisposable
                         {
                             _localAudioLoopSpeaking = true;
                             _localAudioLoopTrailingSilenceMs = decision.TrailingSilenceMs;
+                            _localAudioLoopUtteranceMetrics = decision.UtteranceMetrics;
                             if (decision.IsVoiced)
                             {
                                 _activeShadow.RecordVoicedFrame(frameNow);
@@ -2445,18 +2448,35 @@ public sealed class PersistentVoiceClient : IDisposable
         if (trimmed.Length == 0)
             return null;
 
-        if (_turnDetectionMode == AzureTurnDetectionMode.ClientEnergyVad && _hybridVad is not null)
+        if (_turnDetectionMode == AzureTurnDetectionMode.ClientEnergyVad)
         {
-            var metrics = _hybridVad.CurrentUtteranceMetrics;
-            if (metrics is null)
+            if (_hybridVad is not null)
+            {
+                var metrics = _hybridVad.CurrentUtteranceMetrics;
+                if (metrics is null)
+                    return null;
+                double minSpeechMs = _hybridVad.Configuration.MinSpeechMs;
+                if (metrics.SpeechDurationMs + 1e-6 < minSpeechMs)
+                    return null;
+                double minPeakRms = _hybridVad.Configuration.MinUtterancePeakRms;
+                if (minPeakRms > 0.0 && metrics.PeakRms < minPeakRms)
+                    return null;
+                return (trimmed, itemId, metrics);
+            }
+
+            // Production RunAsync path (_hybridVad == null): enforce the exact same MinSpeechMs &
+            // MinUtterancePeakRms gates using live AcousticTurnDetector metrics so ReceiveLoopAsync
+            // delta/intermediate arrivals can NEVER bypass far-field or short-burst filtering.
+            if (_localAudioLoopUtteranceMetrics is { } localMetrics)
+            {
+                if (_turnOptions.MinSpeechMs > 0 && localMetrics.SpeechDurationMs + 1e-6 < _turnOptions.MinSpeechMs)
+                    return null;
+                if (_turnOptions.MinUtterancePeakRms > 0.0 && localMetrics.PeakRms < _turnOptions.MinUtterancePeakRms)
+                    return null;
+                return (trimmed, itemId, localMetrics);
+            }
+            if (_localAudioLoopSpeaking)
                 return null;
-            double minSpeechMs = _hybridVad.Configuration.MinSpeechMs;
-            if (metrics.SpeechDurationMs + 1e-6 < minSpeechMs)
-                return null;
-            double minPeakRms = _hybridVad.Configuration.MinUtterancePeakRms;
-            if (minPeakRms > 0.0 && metrics.PeakRms < minPeakRms)
-                return null;
-            return (trimmed, itemId, metrics);
         }
 
         return (trimmed, itemId, null);
