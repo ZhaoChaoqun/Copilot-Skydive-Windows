@@ -35,7 +35,7 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
 
     private static readonly HashSet<string> ReservedFieldKeys = new(StringComparer.Ordinal)
     {
-        "ts", "sid", "turn", "elapsed_ms", "event"
+        "ts", "sid", "turn", "elapsed_ms", "mono_ns", "event"
     };
 
     internal static bool? IsRunningUnderTestHarnessOverride { get; set; }
@@ -143,6 +143,7 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
 
         DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
         long elapsedMs = _stopwatch.ElapsedMilliseconds;
+        long monoNs = QAAudioFixtureSource.MonotonicNowNs();
         var copiedFields = new Dictionary<string, object?>(StringComparer.Ordinal);
         if (fields is not null)
         {
@@ -153,7 +154,7 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
             }
         }
 
-        string jsonLine = SerializeEventLine(nowUtc, SessionId, turn, elapsedMs, eventType, copiedFields);
+        string jsonLine = SerializeEventLine(nowUtc, SessionId, turn, elapsedMs, monoNs, eventType, copiedFields);
 
         lock (_gate)
         {
@@ -536,6 +537,7 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
         string sid,
         int turn,
         long elapsedMs,
+        long monoNs,
         string eventType,
         Dictionary<string, object?> fields)
     {
@@ -547,6 +549,7 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
             writer.WriteString("sid", sid);
             writer.WriteNumber("turn", turn);
             writer.WriteNumber("elapsed_ms", elapsedMs);
+            writer.WriteNumber("mono_ns", monoNs);
             writer.WriteString("event", eventType);
 
             foreach (var kv in fields)

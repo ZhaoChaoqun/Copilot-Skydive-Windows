@@ -56,6 +56,13 @@ public sealed class AudioCaptureEngine
     private static readonly Guid KsDataFormatSubtypeIeeeFloat = new("00000003-0000-0010-8000-00aa00389b71");
     private static readonly Guid KsDataFormatSubtypePcm = new("00000001-0000-0010-8000-00aa00389b71");
 
+    private readonly Func<CancellationToken, IAsyncEnumerable<byte[]>>? _chunkSourceOverride;
+
+    public AudioCaptureEngine(Func<CancellationToken, IAsyncEnumerable<byte[]>>? chunkSourceOverride = null)
+    {
+        _chunkSourceOverride = chunkSourceOverride;
+    }
+
     public string? ActiveDeviceName { get; private set; }
     public string? NativeFormatSummary { get; private set; }
 
@@ -98,6 +105,32 @@ public sealed class AudioCaptureEngine
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+
+        // Opt-in QA fixture audio source override (PR #69): bypasses physical microphone hardware while
+        // feeding 24kHz mono 40ms PCM16 chunks through the exact production RMS/Peak & LevelChanged pipeline.
+        if (_chunkSourceOverride is not null)
+        {
+            ActiveDeviceName = "QA Audio Fixture Source";
+            NativeFormatSummary = $"{TargetSampleRate}Hz 1ch 16-bit PCM (QA Fixture)";
+            float overrideSmoothed = 0f;
+            try
+            {
+                await foreach (byte[] chunk in _chunkSourceOverride(ct).WithCancellation(ct).ConfigureAwait(false))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    (double rms, double peak) = PcmResampler.ComputeRmsAndPeak(chunk);
+                    overrideSmoothed = StepSmoothedVisualLevel(overrideSmoothed, (float)rms);
+                    double peakOut = Math.Min(1.0, peak * 1.4);
+                    LevelChanged?.Invoke(overrideSmoothed, peakOut);
+                    yield return chunk;
+                }
+            }
+            finally
+            {
+                LevelChanged?.Invoke(0, 0);
+            }
+            yield break;
+        }
 
         int hotPlugRetries = 0;
 

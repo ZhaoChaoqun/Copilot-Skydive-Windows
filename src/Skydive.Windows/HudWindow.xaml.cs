@@ -32,6 +32,7 @@ public partial class HudWindow : Window
     private TrayController? _tray;
     private TranscriptFeedbackWindow? _transcriptFeedbackWindow;
     private ComposerFlightController? _flightController;
+    private QAAudioFixtureBridge? _qaBridge;
     private bool _isAwaitingRevealFlight;
     private TranscriptHudSnapshot _latestTranscriptFeedback;
     private bool _isLayoutTransitioning;
@@ -124,7 +125,8 @@ public partial class HudWindow : Window
         // (isolated test harnesses inject a custom AssistantPane).
         if (assistant == null)
         {
-            _agentHost = new DesktopAgentHost(Dispatcher);
+            var qaConfig = QAAudioFixtureConfiguration.Resolve();
+            _agentHost = new DesktopAgentHost(Dispatcher, qaConfig: qaConfig);
             _agentHost.ComposerBoundsProvider = GetPhysicalBounds;
             _agentHost.SnapshotChanged += OnAgentSnapshotChanged;
             _agentHost.TranscriptFeedbackChanged += feedback => Dispatcher.InvokeAsync(() => ApplyTranscriptFeedback(feedback));
@@ -134,6 +136,12 @@ public partial class HudWindow : Window
             _agentHost.AudioLevelChanged += (rms, peak) => Dispatcher.InvokeAsync(() => UpdateAudioReactivity(rms, peak));
             _agentHost.VoiceDormancyChanged += dormant => Dispatcher.InvokeAsync(() => SetVoiceDormant(dormant));
             SourceInitialized += OnHudSourceInitialized;
+
+            if (qaConfig is not null)
+            {
+                _qaBridge = new QAAudioFixtureBridge(qaConfig, new HudQARpcHostAdapter(this, _agentHost, qaConfig));
+                _qaBridge.Start();
+            }
         }
         else
         {
@@ -1396,6 +1404,8 @@ public partial class HudWindow : Window
         _transcriptFeedbackWindow = null;
         _flightController?.Dispose();
         _flightController = null;
+        _qaBridge?.Dispose();
+        _qaBridge = null;
         _tray?.Dispose();
         _tray = null;
         _hotKeys?.Dispose();
@@ -1406,6 +1416,77 @@ public partial class HudWindow : Window
         Assistant.HudMessage -= ShowMessage;
         if (!_panelClosed) Panel.Close();
         base.OnClosed(e);
+    }
+
+    internal QAUISnapshot CaptureQAUISnapshotOnUi(bool sandboxMode) => new(
+        HudMode: CurrentHudModeForTesting.ToString(),
+        VoiceActive: _agentHost?.VoiceActive ?? _agentVoiceActive,
+        VoiceMuted: _agentHost?.VoiceMuted ?? _agentVoiceMuted,
+        AgentState: (_agentHost?.CurrentAgentState ?? AgentSessionState.Idle).ToString(),
+        StatusPillVisible: BlossomStatusPill.Visibility == Visibility.Visible,
+        StatusPillLabel: BlossomPillLabel.Text ?? string.Empty,
+        StopButtonVisible: BlossomStopButton.Visibility == Visibility.Visible,
+        UnmuteButtonVisible: BlossomUnmuteButton.Visibility == Visibility.Visible,
+        ErrorCardVisible: Card.Visibility == Visibility.Visible,
+        ErrorText: Card.Visibility == Visibility.Visible ? (Reply.Text ?? string.Empty) : string.Empty,
+        TranscriptFeedbackVisible: IsTranscriptFeedbackVisibleForTesting,
+        TranscriptFeedbackText: _latestTranscriptFeedback.Text ?? string.Empty,
+        EditorVisible: Editor.Visibility == Visibility.Visible,
+        VisibleOverlaySummary: _agentHost?.VisibleOverlaySummary ?? string.Empty,
+        SandboxMode: sandboxMode,
+        MonoNs: QAAudioFixtureSource.MonotonicNowNs());
+
+    private sealed class HudQARpcHostAdapter(
+        HudWindow hud,
+        DesktopAgentHost host,
+        QAAudioFixtureConfiguration config) : IQARpcHostActions
+    {
+        public bool SandboxMode => config.SandboxMode;
+        public string? TelemetryEventsPath => host.TelemetryEventsPath;
+        public string? IsolatedVfsDirectory => host.IsolatedVfsDirectory;
+
+        public Task StartVoiceAsync(CancellationToken ct) =>
+            hud.Dispatcher.InvokeAsync(async () =>
+            {
+                hud.CancelFlightAndShowImmediate();
+                hud.SetEditor(false);
+                await host.StartVoiceAsync();
+            }).Task.Unwrap();
+
+        public Task StopVoiceAsync(CancellationToken ct) => host.StopVoiceAsync();
+
+        public async Task<bool> ToggleMuteAsync(CancellationToken ct)
+        {
+            bool next = !host.VoiceMuted;
+            host.VoiceMuted = next;
+            await hud.Dispatcher.InvokeAsync(hud.SyncHudMode);
+            return next;
+        }
+
+        public Task InterruptAsync(CancellationToken ct) => host.EmergencyStopAsync("qa_interrupt");
+
+        public Task StopAllAsync(CancellationToken ct) => host.EmergencyStopAsync("qa_stop_all");
+
+        public Task ResetSessionAsync(CancellationToken ct)
+        {
+            host.ResetConversation();
+            return Task.CompletedTask;
+        }
+
+        public async Task<QAUISnapshot> CaptureUISnapshotAsync(CancellationToken ct) =>
+            await hud.Dispatcher.InvokeAsync(() => hud.CaptureQAUISnapshotOnUi(config.SandboxMode));
+
+        public async Task<QAPlaybackOutcome> PlayWavAsync(string wavPath, string playbackId, CancellationToken ct)
+        {
+            if (host.QaAudioSource is not { } source)
+                throw new InvalidOperationException("QA audio fixture source is not active.");
+            byte[] raw = await System.IO.File.ReadAllBytesAsync(wavPath, ct).ConfigureAwait(false);
+            var chunks = QAWavFixtureDecoder.DecodeTo24kMono40msChunks(raw);
+            return await source.EnqueueWavChunks(playbackId, chunks).ConfigureAwait(false);
+        }
+
+        public bool CancelPlayback(string playbackId) =>
+            host.QaAudioSource?.CancelPlayback(playbackId) ?? false;
     }
 
     private const int WmImeStartComposition = 0x010D;

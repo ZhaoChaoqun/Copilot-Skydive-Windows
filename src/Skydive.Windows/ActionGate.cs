@@ -310,6 +310,34 @@ public sealed class ActionGate
         return CheckUiaFocusedElementBounded();
     }
 
+    /// <summary>Opt-in QA safety sandbox fence active strictly under <c>--qa-sandbox-mode</c> (PR #69).</summary>
+    public QASandboxPolicy? QaSandboxPolicy { get; set; }
+
+    /// <summary>Raised whenever <see cref="QaSandboxPolicy"/> denies an action (process/target, reason).</summary>
+    public event Action<string, string>? SandboxBlocked;
+
+    public GateDecision VerifyTextContentAllowed(string text)
+    {
+        if (QaSandboxPolicy is not { IsEnabled: true } policy)
+            return GateDecision.Allow;
+
+        nint fg = GetForegroundWindow();
+        string effectiveName = string.Empty;
+        if (fg != 0 && GetWindowThreadProcessId(fg, out int pid) != 0 && pid > 0)
+        {
+            (_, effectiveName) = ExternalAppTracker.ResolveEffectiveApp(fg, pid);
+        }
+
+        var check = policy.CheckTextTyping(text, effectiveName);
+        if (!check.Allowed)
+        {
+            string reason = check.Reason ?? "QA sandbox blocked text input.";
+            SandboxBlocked?.Invoke(effectiveName, reason);
+            return GateDecision.Deny("qa.sandbox_blocked", reason);
+        }
+        return GateDecision.Allow;
+    }
+
     public bool IsTargetElevatedBlocked(int pid)
     {
         if (SelfElevated || pid <= 0 || pid == Environment.ProcessId)
@@ -338,6 +366,17 @@ public sealed class ActionGate
             return GateDecision.Deny(
                 "target.forbidden_process",
                 $"Control of sensitive process '{name}' is blocked for security.");
+        }
+
+        if (QaSandboxPolicy is { IsEnabled: true } qaPolicy)
+        {
+            var qaDecision = qaPolicy.CheckTargetProcess(name);
+            if (!qaDecision.Allowed)
+            {
+                string reason = qaDecision.Reason ?? $"QA sandbox blocked target process '{name}'.";
+                SandboxBlocked?.Invoke(name, reason);
+                return GateDecision.Deny("qa.sandbox_blocked", reason);
+            }
         }
 
         if (IsTargetElevatedBlocked(pid))

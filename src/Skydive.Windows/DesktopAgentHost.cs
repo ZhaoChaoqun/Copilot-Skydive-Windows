@@ -22,6 +22,11 @@ public sealed class DesktopAgentHost : IDisposable
     private readonly VoiceForwardingGate _voiceForwardingGate = new();
     private readonly VoicePartialTranscriptTracker _partialTranscriptTracker = new();
     private readonly VoiceCueSoundPlayer _voiceCuePlayer = new();
+    private readonly QAAudioFixtureConfiguration? _qaConfig;
+    private readonly QAAudioFixtureSource? _qaAudioSource;
+    private readonly QASandboxPolicy? _qaSandboxPolicy;
+    private readonly string? _qaIsolatedVfsDir;
+    private readonly string? _qaIsolatedTelemetryDir;
     private long _voiceCueGeneration;
     private Task? _activeEmergencyStopTask;
     private Task _stopVoiceTask = Task.CompletedTask;
@@ -71,11 +76,29 @@ public sealed class DesktopAgentHost : IDisposable
     public TranscriptHudSnapshot CurrentTranscriptFeedback =>
         _session?.TranscriptFeedback.Snapshot ?? default;
 
-    public DesktopAgentHost(Dispatcher? dispatcher = null, bool telemetryEnabled = true)
+    public DesktopAgentHost(
+        Dispatcher? dispatcher = null,
+        bool telemetryEnabled = true,
+        QAAudioFixtureConfiguration? qaConfig = null)
     {
         _dispatcher = dispatcher ?? Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
         _telemetryEnabled = telemetryEnabled;
+        _qaConfig = qaConfig;
+        if (qaConfig is not null)
+        {
+            _qaAudioSource = new QAAudioFixtureSource();
+            _qaSandboxPolicy = new QASandboxPolicy(qaConfig.SandboxMode);
+            _qaIsolatedVfsDir = QAAudioFixtureConfiguration.MakeIsolatedVfsDirectory();
+            _qaIsolatedTelemetryDir = QAAudioFixtureConfiguration.MakeIsolatedTelemetryDirectory();
+        }
     }
+
+    public QAAudioFixtureSource? QaAudioSource => _qaAudioSource;
+    public QASandboxPolicy? QaSandboxPolicy => _qaSandboxPolicy;
+    public string? IsolatedVfsDirectory => _qaIsolatedVfsDir;
+    public string? TelemetryEventsPath => _telemetry?.EventsFilePath;
+    public string VisibleOverlaySummary => _overlay?.DescribeVisibleOverlays() ?? string.Empty;
+    public AgentSessionState CurrentAgentState => _session?.Snapshot.State ?? AgentSessionState.Idle;
 
     public bool DesktopAgentMode
     {
@@ -319,7 +342,8 @@ public sealed class DesktopAgentHost : IDisposable
         if (_disposed || !_voiceForwardingGate.IsCurrent(generation))
             return;
 
-        AudioCaptureEngine.RequireInputDevice();
+        if (_qaAudioSource is null)
+            AudioCaptureEngine.RequireInputDevice();
         var session = EnsureSession();
         session.ScreenAccessEnabled = _screenAccessEnabled;
         session.DesktopControlEnabled = _desktopControlEnabled;
@@ -334,7 +358,9 @@ public sealed class DesktopAgentHost : IDisposable
         _audioMeterDispatchGate.Reset();
         VoiceDormancyChanged?.Invoke(false);
 
-        var audio = new AudioCaptureEngine();
+        var audio = _qaAudioSource is not null
+            ? new AudioCaptureEngine(_qaAudioSource.Capture40msChunksAsync)
+            : new AudioCaptureEngine();
         audio.LevelChanged += (rms, peak) =>
         {
             if (!_voiceForwardingGate.IsEnabled(generation))
@@ -787,7 +813,7 @@ public sealed class DesktopAgentHost : IDisposable
         {
             if (_session != null) return _session;
 
-            string telemetryDir = Path.Combine(
+            string telemetryDir = _qaIsolatedTelemetryDir ?? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "CopilotSkydive", "telemetry");
 
@@ -796,7 +822,9 @@ public sealed class DesktopAgentHost : IDisposable
                 : null;
             ITelemetrySink sink = _telemetry != null ? _telemetry : NullTelemetrySink.Instance;
 
-            _memory ??= new VFSMemoryStore();
+            _memory ??= _qaIsolatedVfsDir is not null
+                ? new VFSMemoryStore(_qaIsolatedVfsDir)
+                : new VFSMemoryStore();
             if (_memoryNotesController is null)
             {
                 _memoryNotesController = new MemoryNotesWindowController(_memory, _dispatcher);
@@ -834,9 +862,19 @@ public sealed class DesktopAgentHost : IDisposable
                 _memory,
                 _connection,
                 sink,
-                enabled: MemoryConsolidator.ResolveEnabledFromEnvironment(),
+                enabled: _qaConfig is null && MemoryConsolidator.ResolveEnabledFromEnvironment(),
                 rateLimitGate: _model.RateLimitGate);
             _desktop ??= new DesktopEnvironmentAdapter(_dispatcher);
+            if (_qaSandboxPolicy is not null)
+            {
+                _desktop.ActionGate.QaSandboxPolicy = _qaSandboxPolicy;
+                _desktop.ActionGate.SandboxBlocked += (target, reason) =>
+                    _telemetry?.RecordEvent("qa.sandbox_blocked", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+                    {
+                        ["target"] = target,
+                        ["reason"] = reason
+                    });
+            }
             _desktop.CursorSpeed = _cursorSpeed;
             _desktop.TargetMonitorHandle = _targetMonitorHandle;
             _desktop.ComposerBoundsProvider = _composerBoundsProvider;
