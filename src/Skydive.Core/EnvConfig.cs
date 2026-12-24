@@ -22,6 +22,9 @@ public static class SkydiveEnvConfig
     public const string PointerMarkerEnvVar = "SKYDIVE_POINTER_MARKER";
     public const string OverlayCapturableEnvVar = "SKYDIVE_OVERLAY_CAPTURABLE";
     public const string ClickEffectStyleEnvVar = "SKYDIVE_CLICK_EFFECT_STYLE";
+    public const string SmartTurnEarlyMinSilenceMsEnvVar = "SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS";
+    public const string SmartTurnEarlyThresholdEnvVar = "SKYDIVE_SMART_TURN_EARLY_THRESHOLD";
+    public const string KvWarmupEnvVar = "SKYDIVE_KV_WARMUP";
 
     /// <summary>Phase 0 benchmark sweet spot (`1056px`): cuts uncached vision tokens ~42% while preserving coordinate accuracy (PR #33).</summary>
     public const int DefaultCaptureMaxWidth = 1056;
@@ -33,6 +36,10 @@ public static class SkydiveEnvConfig
     /// <summary>Stricter near-field utterance peak linear RMS floor required to barge in on an active turn (PR #39 review).</summary>
     public const double DefaultVadActiveTurnMinPeakRms = 0.024;
     public const double MaxVadPeakRmsThreshold = 0.5;
+    /// <summary>Minimum trailing silence (ms) before running a stepped high-confidence early Smart-Turn probe (PR #48).</summary>
+    public const int DefaultSmartTurnEarlyMinSilenceMs = 220;
+    /// <summary>High-confidence completion probability threshold in [0, 1] required for early stepped Smart-Turn commits (PR #48).</summary>
+    public const double DefaultSmartTurnEarlyThreshold = 0.92;
 
     public static int ResolveCaptureMaxWidth(Func<string, string?>? envReader = null)
     {
@@ -122,6 +129,68 @@ public static class SkydiveEnvConfig
         envReader ??= Environment.GetEnvironmentVariable;
         string? raw = envReader(ClickEffectStyleEnvVar);
         return ClickEffectStyleExtensions.TryParse(raw, out var style) ? style : null;
+    }
+
+    /// <summary>
+    /// Explicit environment override for <c>SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS</c>, or <c>null</c> when unset/invalid.
+    /// Accepts <c>"0"</c>, <c>"off"</c>, <c>"false"</c>, <c>"none"</c>, or <c>"disabled"</c> to disable early stepped Smart-Turn probing (PR #48).
+    /// </summary>
+    public static int? ResolveSmartTurnEarlyMinSilenceMsOverride(Func<string, string?>? envReader = null)
+    {
+        envReader ??= Environment.GetEnvironmentVariable;
+        string? raw = envReader(SmartTurnEarlyMinSilenceMsEnvVar);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        string trimmed = raw.Trim();
+        switch (trimmed.ToLowerInvariant())
+        {
+            case "0":
+            case "off":
+            case "false":
+            case "none":
+            case "disabled":
+                return 0;
+            default:
+                if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) && parsed >= 0)
+                    return parsed;
+                return null;
+        }
+    }
+
+    public static int ResolveSmartTurnEarlyMinSilenceMs(Func<string, string?>? envReader = null) =>
+        ResolveSmartTurnEarlyMinSilenceMsOverride(envReader) ?? DefaultSmartTurnEarlyMinSilenceMs;
+
+    /// <summary>
+    /// Explicit environment override for <c>SKYDIVE_SMART_TURN_EARLY_THRESHOLD</c>, clamped to <c>[0, 1]</c>,
+    /// or <c>null</c> when unset/invalid (PR #48).
+    /// </summary>
+    public static double? ResolveSmartTurnEarlyThresholdOverride(Func<string, string?>? envReader = null)
+    {
+        envReader ??= Environment.GetEnvironmentVariable;
+        string? raw = envReader(SmartTurnEarlyThresholdEnvVar);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        if (double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) &&
+            double.IsFinite(parsed))
+        {
+            return Math.Clamp(parsed, 0.0, 1.0);
+        }
+        return null;
+    }
+
+    public static double ResolveSmartTurnEarlyThreshold(Func<string, string?>? envReader = null) =>
+        ResolveSmartTurnEarlyThresholdOverride(envReader) ?? DefaultSmartTurnEarlyThreshold;
+
+    /// <summary>
+    /// Enables isolated 1-token Tier-1 KV Prompt Cache warmup on <c>/openai/v1/responses</c>
+    /// (<c>SKYDIVE_KV_WARMUP</c>, default <c>true</c>; <c>"0"</c>/<c>"false"</c>/<c>"no"</c>/<c>"off"</c> disables) (PR #49).
+    /// </summary>
+    public static bool ResolveKvWarmupEnabled(Func<string, string?>? envReader = null)
+    {
+        envReader ??= Environment.GetEnvironmentVariable;
+        return ParseBoolDefaultTrue(envReader(KvWarmupEnvVar));
     }
 
     private static bool ParseBoolDefaultTrue(string? raw)

@@ -1289,6 +1289,36 @@ internal static class DesktopAgentChecks
                   cloakedRejected is null,
                 "PR47: DesktopEnvironmentAdapter classifies ClassicSearch vs ModernOverlay and enforces multi-display bounds & cloak guards");
         }
+
+        // 18. Wave 2 v1.15 macOS parity (PR #49 live display geometry prediction + test-harness guard & PR #51 DesktopAgentHost partial buffer lifecycle)
+        {
+            // Under Skydive.Windows.Tests, live display prediction returns null (test-harness guard)
+            var guardedPrediction = ScreenCaptureService.PredictLiveActiveDisplayPictureGeometry();
+            Check(TelemetryLogger.IsRunningUnderTestHarness && guardedPrediction is null,
+                "PR49: ScreenCaptureService.PredictLiveActiveDisplayPictureGeometry returns null under test harness");
+
+            // Outside test harness, predicts live active display picture geometry matching StandardMaxWidth
+            (int Width, int Height, double DisplayPointsPerPixel)? livePrediction;
+            TelemetryLogger.IsRunningUnderTestHarnessOverride = false;
+            try
+            {
+                livePrediction = ScreenCaptureService.PredictLiveActiveDisplayPictureGeometry();
+            }
+            finally
+            {
+                TelemetryLogger.IsRunningUnderTestHarnessOverride = null;
+            }
+            Check(livePrediction is { Width: > 0, Height: > 0, DisplayPointsPerPixel: >= 0.05 } &&
+                  Math.Max(livePrediction.Value.Width, livePrediction.Value.Height) <= ScreenCaptureService.StandardMaxWidth,
+                $"PR49: ScreenCaptureService.PredictLiveActiveDisplayPictureGeometry predicts live display geometry ({livePrediction?.Width}x{livePrediction?.Height}, ppp={livePrediction?.DisplayPointsPerPixel:F2})");
+
+            using var hostWave2 = new DesktopAgentHost(Dispatcher.CurrentDispatcher, telemetryEnabled: false);
+            Check(hostWave2.CurrentPartialTranscriptBufferForTesting.IsEmpty,
+                "PR51: DesktopAgentHost initializes with empty StreamingPartialTranscriptBuffer");
+            hostWave2.ResetConversation();
+            Check(hostWave2.CurrentPartialTranscriptBufferForTesting.IsEmpty,
+                "PR51: DesktopAgentHost keeps StreamingPartialTranscriptBuffer clean across ResetConversation");
+        }
     }
 
     private static byte[] CreateSplitDarkLightJpeg(int width, int height)

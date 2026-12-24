@@ -242,6 +242,42 @@ public sealed class ScreenCaptureService : IDisposable
         return new DesktopPixel(960, 540);
     }
 
+    /// <summary>
+    /// Predicts live display picture geometry <c>(Width, Height, DisplayPointsPerPixel)</c> before the first screenshot
+    /// so cold-start Tier-1 KV Cache warmup matches Turn 1's instructions byte-for-byte (aligned with macOS PR #49
+    /// <c>predictLiveMainDisplayPictureGeometry</c>). Prefers the display under the current cursor, falling back to
+    /// <paramref name="targetMonitorHandle"/> then primary display. Returns <c>null</c> under test harnesses.
+    /// </summary>
+    public static (int Width, int Height, double DisplayPointsPerPixel)? PredictLiveActiveDisplayPictureGeometry(
+        nint? targetMonitorHandle = null,
+        int? captureMaxWidth = null)
+    {
+        if (TelemetryLogger.IsRunningUnderTestHarness)
+            return null;
+
+        PixelRect bounds = default;
+        if (GetCursorPos(out var cursorPt))
+        {
+            nint cursorMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
+            bounds = GetMonitorBounds(cursorMon);
+        }
+
+        if (!bounds.IsValid && targetMonitorHandle is { } pinned && pinned != 0)
+            bounds = GetMonitorBounds(pinned);
+
+        if (!bounds.IsValid)
+        {
+            nint primary = MonitorFromPoint(new NativePoint(0, 0), MONITOR_DEFAULTTOPRIMARY);
+            bounds = GetMonitorBounds(primary);
+        }
+
+        if (!bounds.IsValid)
+            return null;
+
+        int maxW = captureMaxWidth ?? SkydiveEnvConfig.ResolveCaptureMaxWidth();
+        return TerraResponsesClient.PredictPictureGeometry(bounds.Width, bounds.Height, maxW);
+    }
+
     public static bool ExcludeWindowFromCapture(nint hwnd) =>
         ApplyOverlayCaptureAffinity(hwnd, capturable: false);
 

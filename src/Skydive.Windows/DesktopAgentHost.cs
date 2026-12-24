@@ -20,10 +20,12 @@ public sealed class DesktopAgentHost : IDisposable
     private readonly bool _telemetryEnabled;
     private readonly AudioMeterDispatchGate _audioMeterDispatchGate = new();
     private readonly VoiceForwardingGate _voiceForwardingGate = new();
+    private readonly VoicePartialTranscriptTracker _partialTranscriptTracker = new();
     private Task _stopVoiceTask = Task.CompletedTask;
 
     private AzureConnection? _connection;
     private TerraResponsesClient? _model;
+    private ModelPrewarmCoordinator? _prewarmCoordinator;
     private DesktopEnvironmentAdapter? _desktop;
     private OverlayPresenter? _overlay;
     private TelemetryLogger? _telemetry;
@@ -144,6 +146,15 @@ public sealed class DesktopAgentHost : IDisposable
             if (_desktop != null)
                 _desktop.TargetMonitorHandle = _targetMonitorHandle;
             _narrationCapsule?.SetTargetMonitor(_targetMonitorHandle);
+            if (_prewarmCoordinator is not null &&
+                ScreenCaptureService.PredictLiveActiveDisplayPictureGeometry(_targetMonitorHandle) is { } predicted)
+            {
+                _ = _prewarmCoordinator.SyncPictureGeometryAndRewarmIfNeeded(
+                    predicted.Width,
+                    predicted.Height,
+                    predicted.DisplayPointsPerPixel,
+                    _cursorSpeed);
+            }
         }
     }
 
@@ -206,8 +217,9 @@ public sealed class DesktopAgentHost : IDisposable
 
     /// <summary>
     /// Deduplicated best-effort warm-up triggered on explicit user intent (voice start or hotkey compose):
-    /// warms Entra ID token, Azure Responses HTTPS/HTTP2 socket pool, and optionally the local D3D11/WGC frame pool.
-    /// Zero user content or model tokens are sent.
+    /// warms Entra ID token, Tier-1 KV Prompt Cache (1-token isolated probe) + outcome-gated HTTP/2 socket pool,
+    /// and optionally the local D3D11/WGC frame pool (aligned with macOS PR #49).
+    /// Zero user content is mutated or persisted.
     /// </summary>
     public void PreWarmOnUserIntent(bool includeScreen = false)
     {
@@ -218,7 +230,7 @@ public sealed class DesktopAgentHost : IDisposable
             try
             {
                 EnsureSession();
-                var httpWarm = _model!.PreWarmConnectionAsync();
+                var httpWarm = _prewarmCoordinator!.PrewarmResponsesConnectionAsync();
                 Task screenWarm = includeScreen && _screenAccessEnabled && _desktop != null
                     ? _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, CancellationToken.None)
                     : Task.CompletedTask;
@@ -238,10 +250,14 @@ public sealed class DesktopAgentHost : IDisposable
         });
     }
 
+    internal StreamingPartialTranscriptBuffer CurrentPartialTranscriptBufferForTesting =>
+        _partialTranscriptTracker.CurrentBuffer;
+
     public async Task<AgentTurnReport> SubmitTextAsync(string prompt, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var session = EnsureSession();
+        _prewarmCoordinator?.CancelAllPrewarmTasks();
         session.ScreenAccessEnabled = _screenAccessEnabled;
         session.DesktopControlEnabled = _desktopControlEnabled;
         InterruptNarration(NarrationInterruptReason.NewTask);
@@ -308,14 +324,16 @@ public sealed class DesktopAgentHost : IDisposable
         };
         audio.DiagnosticMessage += msg => DispatchError(msg);
 
-        // Pre-warm Entra token, Azure Responses HTTP/2 pool, and local WGC D3D11 pool in parallel while connecting STT.
+        // Pre-warm Entra token, Tier-1 KV Cache + HTTP/2 pool, and local WGC D3D11 pool in parallel while connecting STT.
+        _prewarmCoordinator?.OnVoiceConnect();
         PreWarmOnUserIntent(includeScreen: _screenAccessEnabled);
 
         double vadMinPeakRms = SkydiveEnvConfig.ResolveVadMinUtterancePeakRms();
         double vadActiveTurnMinPeakRms = SkydiveEnvConfig.ResolveVadActiveTurnMinPeakRms();
         var bargeInGuard = new ActiveTurnBargeInGuard(vadMinPeakRms, vadActiveTurnMinPeakRms);
 
-        // Balanced single-word VAD (minSpeechMs=140, 7/11 voiced onset=140ms) + near-field peak RMS floor (PR #39) + 60s dormancy.
+        // Balanced single-word VAD (minSpeechMs=140, 7/11 voiced onset=140ms) + near-field peak RMS floor (PR #39)
+        // + Partial ASR shadow telemetry (PR #48) + Voice Live v1 two-buffer partial parsing (PR #51) + 60s dormancy.
         var voice = new PersistentVoiceClient(
             _connection!,
             turnOptions: new AcousticTurnOptions
@@ -325,10 +343,19 @@ public sealed class DesktopAgentHost : IDisposable
                 MinSpeechMs = 140,
                 MinUtterancePeakRms = vadMinPeakRms
             },
-            connectOnStart: true)
+            connectOnStart: true,
+            telemetry: _telemetry)
         {
             IdleDormancyTimeout = TimeSpan.FromSeconds(60),
             Muted = _voiceMuted
+        };
+
+        voice.ConnectionStateChanged += state =>
+        {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
+            if (state == VoiceConnectionState.Disconnected)
+                _partialTranscriptTracker.Reset(clearSpeechActive: true);
         };
 
         voice.TranscriptionConnected += (model, activeVad) =>
@@ -370,15 +397,32 @@ public sealed class DesktopAgentHost : IDisposable
             });
         };
 
-        voice.UtteranceMetricsCommitted += metrics =>
+        voice.SpeechStopped += (_, _, _) =>
         {
-            _telemetry?.RecordEvent("vad.utterance_metrics", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
-            {
-                ["peak_rms"] = Math.Round(metrics.PeakRms, 4),
-                ["mean_rms"] = Math.Round(metrics.MeanRms, 4),
-                ["duration_ms"] = Math.Round(metrics.SpeechDurationMs, 1),
-                ["frame_count"] = metrics.FrameCount
-            });
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
+            _partialTranscriptTracker.OnSpeechStopped();
+        };
+
+        voice.IntermediateHypothesisReceived += (text, itemId) =>
+        {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
+            _ = _partialTranscriptTracker.OnIntermediate(text, itemId);
+        };
+
+        voice.DeltaReceived += (text, itemId) =>
+        {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
+            _ = _partialTranscriptTracker.OnDelta(text, itemId);
+        };
+
+        voice.TranscriptionErrorReceived += (_, _, itemId) =>
+        {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
+            _ = _partialTranscriptTracker.OnError(itemId);
         };
 
         voice.EmptyTranscriptCompleted += rawLen =>
@@ -393,6 +437,8 @@ public sealed class DesktopAgentHost : IDisposable
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
 
+            _partialTranscriptTracker.OnSpeechStarted();
+
             _telemetry?.RecordEvent("voice.speech_started", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
             {
                 ["utterance_id"] = utteranceId
@@ -401,6 +447,9 @@ public sealed class DesktopAgentHost : IDisposable
             // PR #39 review fix: skip prewarm screenshot capture & HUD phase transition while an active turn is running!
             if (IsAgentTurnActive)
                 return;
+
+            // PR #49: re-warm KV Cache (if idle > 240s before Turn 1) and pooled HTTP/2 socket silently while speaking.
+            _prewarmCoordinator?.OnSpeechStarted();
 
             InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
 
@@ -435,6 +484,8 @@ public sealed class DesktopAgentHost : IDisposable
                 return;
             }
 
+            _ = _partialTranscriptTracker.OnCompleted(ev.ItemId);
+
             if (string.IsNullOrWhiteSpace(ev.Text))
                 return;
 
@@ -468,6 +519,7 @@ public sealed class DesktopAgentHost : IDisposable
                 return;
             }
 
+            _prewarmCoordinator?.CancelAllPrewarmTasks();
             InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
             string finalTranscript = ev.Text.Trim();
             _ = Task.Run(async () =>
@@ -569,6 +621,7 @@ public sealed class DesktopAgentHost : IDisposable
             _stopVoiceTask = stopOp;
 
         _audioMeterDispatchGate.Reset();
+        _partialTranscriptTracker.Reset(clearSpeechActive: true);
         AudioLevelChanged?.Invoke(0.0, 0.0);
         VoiceDormancyChanged?.Invoke(false);
 
@@ -585,6 +638,7 @@ public sealed class DesktopAgentHost : IDisposable
     public async Task EmergencyStopAsync(string reason = "user_emergency_stop")
     {
         InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
+        _prewarmCoordinator?.CancelAllPrewarmTasks();
         await StopVoiceAsync().ConfigureAwait(false);
         if (_session != null)
             await _session.InterruptAsync(reason).ConfigureAwait(false);
@@ -604,6 +658,8 @@ public sealed class DesktopAgentHost : IDisposable
     public void ResetConversation()
     {
         InterruptNarration(NarrationInterruptReason.ClearCommand);
+        _partialTranscriptTracker.Reset(clearSpeechActive: true);
+        _prewarmCoordinator?.CancelAllPrewarmTasks();
         _session?.ResetSession();
         RaiseSnapshot("已开启新对话");
     }
@@ -676,13 +732,31 @@ public sealed class DesktopAgentHost : IDisposable
             }
 
             _connection ??= AzureCliSignIn.Connect();
-            _model ??= new TerraResponsesClient(
-                _connection,
-                TerraClientOptions.FromEnvironment(
-                    enableChaining: true,
-                    defaultReasoningEffort: "none"),
-                sink,
-                vfsMemory: _memory);
+            if (_model is null)
+            {
+                _model = new TerraResponsesClient(
+                    _connection,
+                    TerraClientOptions.FromEnvironment(
+                        enableChaining: true,
+                        defaultReasoningEffort: "none"),
+                    sink,
+                    vfsMemory: _memory);
+                // PR #49: predict live active display picture geometry (cursor display -> pinned -> primary,
+                // skipped under test harnesses) so cold-start Tier-1 KV Cache warmup matches Turn 1 byte-for-byte.
+                if (ScreenCaptureService.PredictLiveActiveDisplayPictureGeometry(_targetMonitorHandle) is { } predicted)
+                {
+                    _ = _model.SyncPictureGeometry(
+                        predicted.Width,
+                        predicted.Height,
+                        predicted.DisplayPointsPerPixel,
+                        _cursorSpeed);
+                }
+            }
+            if (_prewarmCoordinator is null)
+            {
+                _prewarmCoordinator = new ModelPrewarmCoordinator(_model);
+                _prewarmCoordinator.MarkConnected(triggerBackgroundPrewarm: true);
+            }
             _memoryConsolidator ??= new MemoryConsolidator(
                 _memory,
                 _connection,
@@ -892,6 +966,9 @@ public sealed class DesktopAgentHost : IDisposable
         try { _voiceCts?.Cancel(); } catch { }
         try { _voiceClient?.Dispose(); } catch { }
         try { _voiceCts?.Dispose(); } catch { }
+        _partialTranscriptTracker.Reset(clearSpeechActive: true);
+        try { _prewarmCoordinator?.Disconnect(); } catch { }
+        try { _prewarmCoordinator?.Dispose(); } catch { }
         try { _narrationCapsule?.Dispose(); } catch { }
         try { _memoryNotesController?.Dispose(); } catch { }
         try { _session?.Dispose(); } catch { }

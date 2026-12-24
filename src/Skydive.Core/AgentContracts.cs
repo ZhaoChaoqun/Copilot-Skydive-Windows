@@ -421,6 +421,56 @@ public interface IMemoryStore
     string PatchMemory(string fileName, string content, string mode);
 }
 
+/// <summary>
+/// Explicit outcome of <see cref="IAgentModelClient.PrewarmKvCacheAsync"/> so callers can decide
+/// whether falling through to TCP/TLS <c>HEAD</c> connection prewarm is appropriate (aligned 1:1 with macOS PR #49).
+/// </summary>
+public enum TerraKvWarmupOutcome
+{
+    Warmed,
+    SkippedDisabled,
+    SkippedTestHarness,
+    SkippedCooldown,
+    SkippedRealTurnCompleted,
+    SkippedActiveTurn,
+    CoalescedInFlight,
+    Cancelled,
+    Disconnected,
+    Failed
+}
+
+public static class TerraKvWarmupOutcomeExtensions
+{
+    public static string ToWireReason(this TerraKvWarmupOutcome outcome) => outcome switch
+    {
+        TerraKvWarmupOutcome.Warmed => "warmed",
+        TerraKvWarmupOutcome.SkippedDisabled => "disabled",
+        TerraKvWarmupOutcome.SkippedTestHarness => "xctest_disabled",
+        TerraKvWarmupOutcome.SkippedCooldown => "already_warm",
+        TerraKvWarmupOutcome.SkippedRealTurnCompleted => "real_turn_completed",
+        TerraKvWarmupOutcome.SkippedActiveTurn => "active_turn",
+        TerraKvWarmupOutcome.CoalescedInFlight => "in_flight",
+        TerraKvWarmupOutcome.Cancelled => "cancelled",
+        TerraKvWarmupOutcome.Disconnected => "disconnected",
+        TerraKvWarmupOutcome.Failed => "failed",
+        _ => "failed"
+    };
+
+    /// <summary>
+    /// Returns <c>false</c> when KV warmup already warmed the shared pooled HttpClient (<c>Warmed</c>) or aborted
+    /// because a real turn is active/preparing, the warmup was cancelled, or the client was explicitly disconnected —
+    /// in which case callers must NOT fall through to a <c>HEAD</c> connection prewarm.
+    /// </summary>
+    public static bool ShouldAllowConnectionPrewarmFallback(this TerraKvWarmupOutcome outcome) => outcome switch
+    {
+        TerraKvWarmupOutcome.Warmed or
+        TerraKvWarmupOutcome.SkippedActiveTurn or
+        TerraKvWarmupOutcome.Cancelled or
+        TerraKvWarmupOutcome.Disconnected => false,
+        _ => true
+    };
+}
+
 public interface IAgentModelClient
 {
     Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct);
@@ -431,7 +481,33 @@ public interface IAgentModelClient
     /// Returns updated prompt character count, or <c>null</c> when unsupported.
     /// </summary>
     int? SyncPictureGeometry(int pictureWidth, int pictureHeight, double displayPointsPerPixel, CursorSpeedPreset cursorSpeedPreset) => null;
+    /// <summary>
+    /// Synchronizes transport geometry metadata and reports whether Tier-1 instructions actually changed (PR #49).
+    /// </summary>
+    bool SyncPictureGeometryCheckingChange(
+        int pictureWidth,
+        int pictureHeight,
+        double displayPointsPerPixel,
+        CursorSpeedPreset cursorSpeedPreset,
+        out int? promptChars)
+    {
+        promptChars = SyncPictureGeometry(pictureWidth, pictureHeight, displayPointsPerPixel, cursorSpeedPreset);
+        return false;
+    }
     void CancelInFlightTurn() { }
+    /// <summary>
+    /// Runs an isolated, non-mutating 1-token Tier-1 KV Prompt Cache warmup when supported (PR #49).
+    /// </summary>
+    Task<TerraKvWarmupOutcome> PrewarmKvCacheAsync(double maxIdleSeconds = 240.0, CancellationToken ct = default) =>
+        Task.FromResult(TerraKvWarmupOutcome.SkippedDisabled);
+    /// <summary>
+    /// Prewarms auth headers and the pooled HTTP/2 + TLS connection when supported (PR #49).
+    /// </summary>
+    Task<bool> PreWarmConnectionAsync(double maxIdleSeconds = 45.0, CancellationToken ct = default) =>
+        Task.FromResult(false);
+    void CancelPrewarmTasks() { }
+    void Disconnect() { }
+    bool ShouldAutoRewarmAfterInstructionChange() => false;
 }
 
 public interface IWireStreamParser
@@ -536,5 +612,8 @@ public readonly record struct AcousticFrameDecision(
     int DiscardedSpeechMs = 0,
     int MinSpeechThresholdMs = 0,
     SpeechUtteranceMetrics? UtteranceMetrics = null,
-    bool RejectedAsFarField = false);
+    bool RejectedAsFarField = false,
+    SmartTurnProbeResult? SmartTurnProbe = null,
+    double? EndpointLatencyMs = null,
+    double TrailingSilenceMs = 0.0);
 

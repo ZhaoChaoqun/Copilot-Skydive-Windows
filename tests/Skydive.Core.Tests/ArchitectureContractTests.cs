@@ -271,7 +271,8 @@ public static class ArchitectureContractTests
                 "AgentSession.cs",
                 "SessionCaptureCoordinator.cs",
                 "AdaptiveWaitController.cs",
-                "DesktopOverlayProjector.cs"
+                "DesktopOverlayProjector.cs",
+                "ModelPrewarmCoordinator.cs"
             ];
             foreach (string file in coordinatorFiles)
             {
