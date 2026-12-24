@@ -843,11 +843,11 @@ public static class WireAndTerraTests
                 "zero retry after first SSE event and pending turn rolled back");
         }
 
-        // 7. response.failed, response.incomplete, response.cancelled return CompletedCleanly = false and roll back
+        // 7. response.failed and response.cancelled return CompletedCleanly = false and roll back;
+        //    response.incomplete preserves user turn, commits only newline-terminated prefix, and invalidates chain (PR #53 unified semantics).
         foreach (var (eventType, expectedStatus) in new[]
         {
             ("response.failed", "failed"),
-            ("response.incomplete", "incomplete"),
             ("response.cancelled", "cancelled")
         })
         {
@@ -861,6 +861,20 @@ public static class WireAndTerraTests
             check(!outcome.CompletedCleanly && outcome.Status == expectedStatus && outcome.FullText == "partial" &&
                   client.Window.ItemCount == 0 && client.Window.PreviousResponseId is null,
                 $"TerraResponsesClient distinguishes {eventType} and rolls back window");
+        }
+        {
+            var hInc = new FakeHandler((_, _) => SseResponse(
+                """{"type":"response.created","response":{"id":"r_inc"}}""",
+                Delta("move 10,20\ncli"),
+                """{"type":"response.incomplete","response":{"id":"r_inc","status":"incomplete"}}"""));
+
+            using var client = new TerraResponsesClient(FakeConnection, hInc);
+            var outcome = await client.StreamTurnAsync(new ModelTurnRequest("inst", "Test incomplete", []), _ => { }, default);
+            var msgs = client.Window.GetMessages();
+            check(!outcome.CompletedCleanly && outcome.IsIncomplete && outcome.Status == "incomplete" &&
+                  msgs.Count == 2 && msgs[1].Role == "assistant" && msgs[1].TextParts[0] == "move 10,20\n" &&
+                  client.Window.PreviousResponseId is null && client.Window.ChainInvalidated,
+                "TerraResponsesClient distinguishes response.incomplete, commits newline-terminated prefix, and invalidates chain");
         }
 
         // 8. error event, response ID mismatch, and no raw error leak on HTTP 401

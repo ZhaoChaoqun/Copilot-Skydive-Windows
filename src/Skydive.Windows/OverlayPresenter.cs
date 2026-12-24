@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -221,7 +222,7 @@ public static class BackdropContrastResolver
 public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 {
     private readonly Dispatcher _dispatcher;
-    private readonly Dictionary<string, (string? Color, string? Background)> _pillContrastCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (string? Color, string? Background)> _pillContrastCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ClickEffectRippleStore _clickRippleStore = new(ClickEffectStyle.Aurora);
     private readonly InkLayerEngine _inkLayer = new();
     private volatile DesktopCanvasWindow? _canvas;
@@ -274,6 +275,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             _overlayCapturable = value;
             if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
                 return;
+            if (_canvas is null && _cursor is null)
+                return;
 
             void Propagate()
             {
@@ -286,7 +289,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             if (_dispatcher.CheckAccess())
                 Propagate();
             else
-                _dispatcher.Invoke(Propagate);
+                _ = _dispatcher.BeginInvoke(Propagate);
         }
     }
 
@@ -696,7 +699,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         }
 
         string trimmed = labelId.Trim();
-        _pillContrastCache.Remove(trimmed);
+        _pillContrastCache.TryRemove(trimmed, out _);
         _inkLayer.RemoveTextBySyncId(trimmed);
         return _canvas?.RemoveLabel(trimmed) ?? false;
     }
@@ -809,7 +812,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
         string canonicalId = InkTextRecord.FormatSyncId(streamingId);
         bool removedLayer = _inkLayer.CancelStreamingText1(streamingId);
-        _pillContrastCache.Remove(canonicalId);
+        _pillContrastCache.TryRemove(canonicalId, out _);
 
         bool Execute() => _canvas?.CancelStreamingInkText(canonicalId) ?? false;
         bool removedCanvas = _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
@@ -823,12 +826,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
         var removedLayer = _inkLayer.CancelAllStreamingTexts();
         foreach (var entry in removedLayer)
-            _pillContrastCache.Remove(entry.SyncId);
+            _pillContrastCache.TryRemove(entry.SyncId, out _);
 
         IReadOnlyList<string> Execute() => _canvas?.CancelAllStreamingInkTexts() ?? Array.Empty<string>();
         var removedCanvas = _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
         foreach (string id in removedCanvas)
-            _pillContrastCache.Remove(id);
+            _pillContrastCache.TryRemove(id, out _);
 
         return Math.Max(removedLayer.Count, removedCanvas.Count);
     }
@@ -866,7 +869,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 return 0;
             var removedIds = canvas.ClearDesktopInkTexts();
             foreach (string id in removedIds)
-                _pillContrastCache.Remove(id);
+                _pillContrastCache.TryRemove(id, out _);
             return removedIds.Count;
         }
 
@@ -904,7 +907,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             }
             if (dismissedId is not null)
             {
-                _pillContrastCache.Remove(dismissedId);
+                _pillContrastCache.TryRemove(dismissedId, out _);
                 return true;
             }
             return false;
@@ -1298,7 +1301,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 }
                 else if (!string.IsNullOrWhiteSpace(clear.Scope))
                 {
-                    _pillContrastCache.Remove(clear.Scope.Trim());
+                    _pillContrastCache.TryRemove(clear.Scope.Trim(), out _);
                 }
                 int removed = _canvas?.ClearOverlay(clear.Scope) ?? 0;
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new

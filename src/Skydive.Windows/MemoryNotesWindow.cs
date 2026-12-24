@@ -90,16 +90,8 @@ public sealed class MemoryNotesWindowController : IDisposable
 
     public string ReadRawContent(VfsVirtualFile file) => VfsMemory.Read(file);
 
-    public (string Content, ulong Generation) ReadRawContentWithGeneration(VfsVirtualFile file)
-    {
-        var snap = VfsMemory.SnapshotForConsolidation();
-        return file switch
-        {
-            VfsVirtualFile.Memory => (snap.Memory, snap.Generation),
-            VfsVirtualFile.Preferences => (snap.Preferences, snap.Generation),
-            _ => (VfsMemory.Read(file), VfsMemory.CurrentGeneration())
-        };
-    }
+    public (string Content, ulong Generation) ReadRawContentWithGeneration(VfsVirtualFile file) =>
+        VfsMemory.ReadWithFileGeneration(file);
 
     public IReadOnlyList<string> AddMemoryEntry(string rawText, VfsVirtualFile file)
     {
@@ -137,11 +129,13 @@ public sealed class MemoryNotesWindowController : IDisposable
 
     /// <summary>
     /// Saves raw Markdown content to <paramref name="file"/>. When <paramref name="expectedGeneration"/> is supplied
-    /// and the store's generation changed concurrently, aborts without overwriting and returns <c>false</c>.
+    /// and that file's generation changed concurrently, aborts without overwriting and returns <c>false</c>.
     /// </summary>
     public bool SaveRawContent(string content, VfsVirtualFile file, ulong? expectedGeneration = null)
     {
-        var outcome = VfsMemory.Transform(file, _ => content ?? string.Empty, expectedGeneration);
+        var outcome = expectedGeneration.HasValue
+            ? VfsMemory.TransformFileIfGenerationMatches(file, expectedGeneration.Value, _ => content ?? string.Empty)
+            : VfsMemory.Transform(file, _ => content ?? string.Empty);
         RefreshMemoryFromDisk();
         if (!outcome.Applied)
             return false;
@@ -154,13 +148,12 @@ public sealed class MemoryNotesWindowController : IDisposable
 
     public void ClearAllMemory()
     {
-        MemoryCleared?.Invoke();
-        bool hadMemory = VfsMemory.ReadEntries(VfsVirtualFile.Memory).Count > 0;
-        bool hadPrefs = VfsMemory.ReadEntries(VfsVirtualFile.Preferences).Count > 0;
-
-        VfsMemory.Delete(VfsVirtualFile.Memory);
-        VfsMemory.Delete(VfsVirtualFile.Preferences);
+        // Atomically clear both files FIRST (bumping _longTermGeneration under VFSMemoryStore._gate so any
+        // racing background consolidator/patch is deterministically rejected), then fire MemoryCleared ONCE
+        // to cancel in-flight tasks, clear pending notices, and drop the frozen memory snapshot.
+        var (hadMemory, hadPrefs) = VfsMemory.ClearLongTermMemory();
         RefreshMemoryFromDisk();
+        MemoryCleared?.Invoke();
 
         var notices = new List<string>(2);
         if (hadMemory) notices.Add("Cleared memory.md");
@@ -903,8 +896,19 @@ public sealed class MemoryNotesWindow : Window
             string candidate = _addInput.Text;
             if (string.IsNullOrWhiteSpace(candidate))
                 return;
-            _addInput.Text = string.Empty;
-            _owner.Controller?.AddMemoryEntry(candidate, _file);
+            var controller = _owner.Controller;
+            if (controller is null)
+                return;
+            try
+            {
+                controller.AddMemoryEntry(candidate, _file);
+                _addInput.Text = string.Empty;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                _conflictText.Text = $"添加失败：{ex.Message}";
+                _conflictText.Visibility = Visibility.Visible;
+            }
         }
 
         private void SaveRaw()
@@ -913,17 +917,35 @@ public sealed class MemoryNotesWindow : Window
             if (controller is null)
                 return;
 
-            bool saved = controller.SaveRawContent(_rawEditor.Text, _file, _rawBaseGeneration);
-            if (saved)
+            string draft = _rawEditor.Text ?? string.Empty;
+            int byteCount = System.Text.Encoding.UTF8.GetByteCount(draft);
+            int maxBytes = controller.VfsMemory.MaxFileBytes;
+            if (byteCount > maxBytes)
             {
-                SetRawMode(false);
+                _conflictText.Text = $"内容超出大小上限（{byteCount:N0} / {maxBytes:N0} 字节），已保留草稿，请精简后再保存。";
+                _conflictText.Visibility = Visibility.Visible;
+                return;
             }
-            else
+
+            try
             {
-                var latest = controller.ReadRawContentWithGeneration(_file);
-                _rawEditor.Text = latest.Content;
-                _rawBaseGeneration = latest.Generation;
-                _conflictText.Text = "磁盘内容已在后台更新，已为你刷新最新内容，请确认后再次保存。";
+                bool saved = controller.SaveRawContent(draft, _file, _rawBaseGeneration);
+                if (saved)
+                {
+                    SetRawMode(false);
+                }
+                else
+                {
+                    var latest = controller.ReadRawContentWithGeneration(_file);
+                    _rawBaseGeneration = latest.Generation;
+                    // Preserve the user's draft rather than overwriting it on conflict; next click saves over latest generation.
+                    _conflictText.Text = "该文件已在后台更新，已保留你的当前草稿；再次点击「保存」将覆盖最新磁盘版本，或点击「取消」放弃修改。";
+                    _conflictText.Visibility = Visibility.Visible;
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                _conflictText.Text = $"保存失败（已保留草稿）：{ex.Message}";
                 _conflictText.Visibility = Visibility.Visible;
             }
         }

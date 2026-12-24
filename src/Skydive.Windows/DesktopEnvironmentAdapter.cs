@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Windows.Threading;
 using Skydive.Core;
 
 namespace Skydive.Windows;
@@ -15,9 +16,9 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     public ScreenCaptureService CaptureService { get; }
     public DesktopActions Actions { get; }
 
-    public DesktopEnvironmentAdapter()
+    public DesktopEnvironmentAdapter(Dispatcher? uiDispatcher = null)
     {
-        AppTracker = new ExternalAppTracker();
+        AppTracker = new ExternalAppTracker(uiDispatcher);
         ActionGate = new ActionGate();
         CaptureService = new ScreenCaptureService(ActionGate, AppTracker);
         Actions = new DesktopActions(ActionGate, AppTracker);

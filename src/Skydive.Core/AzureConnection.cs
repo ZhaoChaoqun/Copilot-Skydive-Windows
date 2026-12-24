@@ -168,11 +168,13 @@ public sealed class AzureConnection(
             builder.Path = path;
 
         // Ensure api-version=v1 & intent=transcription while stripping any model= query param
-        // (model belongs exclusively in session.update).
+        // (model belongs exclusively in session.update). When deriving from AZURE_OPENAI_ENDPOINT
+        // (preserveCustomPath == false), discard Responses-specific query params (e.g. api-version=2025-...)
+        // so Voice Live always receives canonical api-version=v1&intent=transcription.
         var queryPairs = new List<(string Key, string Value)>();
         bool hasApiVersion = false;
         bool hasIntent = false;
-        string existingQuery = (builder.Query ?? string.Empty).TrimStart('?');
+        string existingQuery = preserveCustomPath ? (builder.Query ?? string.Empty).TrimStart('?') : string.Empty;
         if (existingQuery.Length > 0)
         {
             foreach (string part in existingQuery.Split('&', StringSplitOptions.RemoveEmptyEntries))

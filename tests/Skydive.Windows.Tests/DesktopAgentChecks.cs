@@ -1250,6 +1250,12 @@ internal static class DesktopAgentChecks
                 bool tabAndHistoryOk = win.SelectedTab == NotesWindowTab.History && controller.HistoryEntries.Count == 1;
                 win.SelectTab(NotesWindowTab.Memory);
 
+                // Per-file generation isolation: saving memory.md MUST NOT falsely conflict with concurrent preferences.md edit
+                var memSnap = controller.ReadRawContentWithGeneration(VfsVirtualFile.Memory);
+                var prefSnap = controller.ReadRawContentWithGeneration(VfsVirtualFile.Preferences);
+                bool memSaveIndependent = controller.SaveRawContent("- Entry A updated\n", VfsVirtualFile.Memory, expectedGeneration: memSnap.Generation);
+                bool prefSaveIndependent = controller.SaveRawContent("- Pref updated concurrently\n", VfsVirtualFile.Preferences, expectedGeneration: prefSnap.Generation);
+
                 // Clear All memory fires MemoryCleared & empties disk
                 controller.ClearAllMemory();
                 bool clearOk = clearCallbacks == 1 &&
@@ -1261,8 +1267,9 @@ internal static class DesktopAgentChecks
                 controller.Close();
                 controller.Dispose();
 
-                Check(addOk && delOk && staleSaveRejected && preservedAfterStale && tabAndHistoryOk && clearOk,
-                    "PR45: MemoryNotesWindowController supports two-tab Memory/History UI, exact-entry add/delete, generation-guarded raw save, and Clear All");
+                Check(addOk && delOk && staleSaveRejected && preservedAfterStale && tabAndHistoryOk &&
+                      memSaveIndependent && prefSaveIndependent && clearOk,
+                    "PR45: MemoryNotesWindowController supports two-tab Memory/History UI, exact-entry add/delete, generation-guarded raw save, per-file isolation, and Clear All");
             }
             finally
             {

@@ -41,6 +41,8 @@ public sealed class DesktopAgentHost : IDisposable
     private volatile NarrationCapsuleWindow? _narrationCapsule;
     private string? _lastStreamingProseText;
     private string? _lastShownNarrationText;
+    private byte[]? _lastNarrationBackdropRef;
+    private bool _lastNarrationUsesLightPill;
 
     private bool _desktopAgentMode = true;
     private bool _screenAccessEnabled = true;
@@ -385,15 +387,21 @@ public sealed class DesktopAgentHost : IDisposable
 
         voice.ShortBurstDiscarded += (discardedMs, thresholdMs) =>
         {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
             _telemetry?.RecordEvent("vad.short_burst_discarded", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
             {
                 ["discarded_speech_ms"] = discardedMs,
                 ["min_speech_threshold_ms"] = thresholdMs
             });
+            _partialTranscriptTracker.Reset(clearSpeechActive: true);
+            session.OnVoiceUtteranceRejected("short_burst");
         };
 
         voice.FarFieldRejected += metrics =>
         {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
             _telemetry?.RecordEvent("vad.far_field_rejected", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
             {
                 ["min_peak_rms"] = Math.Round(vadMinPeakRms, 4),
@@ -402,6 +410,8 @@ public sealed class DesktopAgentHost : IDisposable
                 ["duration_ms"] = Math.Round(metrics.SpeechDurationMs, 1),
                 ["frame_count"] = metrics.FrameCount
             });
+            _partialTranscriptTracker.Reset(clearSpeechActive: true);
+            session.OnVoiceUtteranceRejected("far_field");
         };
 
         voice.SpeechStopped += (_, metrics, _) =>
@@ -745,7 +755,7 @@ public sealed class DesktopAgentHost : IDisposable
                 _connection,
                 sink,
                 enabled: MemoryConsolidator.ResolveEnabledFromEnvironment());
-            _desktop ??= new DesktopEnvironmentAdapter();
+            _desktop ??= new DesktopEnvironmentAdapter(_dispatcher);
             _desktop.CursorSpeed = _cursorSpeed;
             _desktop.TargetMonitorHandle = _targetMonitorHandle;
             _desktop.ComposerBoundsProvider = _composerBoundsProvider;
@@ -858,6 +868,19 @@ public sealed class DesktopAgentHost : IDisposable
         SnapshotChanged?.Invoke(snap);
     }
 
+    private bool ResolveCachedNarrationUsesLightPill(byte[]? backdrop)
+    {
+        if (backdrop is null || backdrop.Length == 0)
+            return false;
+        if (ReferenceEquals(backdrop, _lastNarrationBackdropRef))
+            return _lastNarrationUsesLightPill;
+
+        bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
+        _lastNarrationBackdropRef = backdrop;
+        _lastNarrationUsesLightPill = usesLightPill;
+        return usesLightPill;
+    }
+
     private void OnSessionNarrationUpdated(ProseNarrationEvent ev)
     {
         if (_disposed || string.IsNullOrWhiteSpace(ev.Text))
@@ -868,7 +891,7 @@ public sealed class DesktopAgentHost : IDisposable
         if (ev.IsStreaming)
         {
             _lastStreamingProseText = trimmed;
-            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
+            bool usesLightPill = ResolveCachedNarrationUsesLightPill(backdrop);
             ShowNarration(trimmed, ev.HasFormalVisualAnswer, ev.IsTurnContinuing, usesLightPill, isStreaming: true);
         }
         else if (string.Equals(_lastStreamingProseText, trimmed, StringComparison.Ordinal))
@@ -878,7 +901,7 @@ public sealed class DesktopAgentHost : IDisposable
         else
         {
             _lastStreamingProseText = trimmed;
-            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
+            bool usesLightPill = ResolveCachedNarrationUsesLightPill(backdrop);
             ShowNarration(trimmed, ev.HasFormalVisualAnswer, ev.IsTurnContinuing, usesLightPill, isStreaming: false);
         }
     }
@@ -904,7 +927,7 @@ public sealed class DesktopAgentHost : IDisposable
 
     private void CompleteNarrationStream(bool hasVisualAnswer, bool isMidTask)
     {
-        if (_disposed || _narrationCapsule == null || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 
         _ = _dispatcher.InvokeAsync(() =>
@@ -918,7 +941,7 @@ public sealed class DesktopAgentHost : IDisposable
     {
         _lastStreamingProseText = null;
         _lastShownNarrationText = null;
-        if (_disposed || _narrationCapsule == null || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 
         _ = _dispatcher.InvokeAsync(() =>

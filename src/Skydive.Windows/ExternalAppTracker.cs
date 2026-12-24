@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Windows;
+using System.Windows.Threading;
 using Microsoft.Win32.SafeHandles;
 using Skydive.Core;
 
@@ -24,6 +26,8 @@ public sealed class ExternalAppTracker : IDisposable
     private static readonly WinEventDelegate StaticWinEventCallback = OnStaticForegroundChanged;
 
     private readonly object _gate = new();
+    private readonly Dispatcher? _hookDispatcher;
+    private int _hookThreadId;
     private nint _winEventHook;
     private int _disposed;
 
@@ -34,24 +38,62 @@ public sealed class ExternalAppTracker : IDisposable
     /// <summary>Raised when the active external (non-Skydive) foreground application PID changes (PR #25).</summary>
     public event Action<int>? ActiveExternalAppChanged;
 
-    public ExternalAppTracker()
+    public ExternalAppTracker(Dispatcher? uiDispatcher = null)
     {
-        nint hook = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            0,
-            StaticWinEventCallback,
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        _winEventHook = hook;
-        if (hook != 0)
-            ActiveHooks[hook] = new WeakReference<ExternalAppTracker>(this);
-
+        _hookDispatcher = uiDispatcher ?? Application.Current?.Dispatcher;
+        InstallWinEventHook();
         RememberCurrentForeground();
     }
 
-    ~ExternalAppTracker() => Dispose();
+    private void InstallWinEventHook()
+    {
+        void InstallOnCurrentThread()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return;
+            nint hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                0,
+                StaticWinEventCallback,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            if (hook != 0)
+            {
+                _hookThreadId = Environment.CurrentManagedThreadId;
+                if (Interlocked.CompareExchange(ref _winEventHook, hook, 0) == 0 &&
+                    Volatile.Read(ref _disposed) == 0)
+                {
+                    ActiveHooks[hook] = new WeakReference<ExternalAppTracker>(this);
+                }
+                else
+                {
+                    _ = UnhookWinEvent(hook);
+                }
+            }
+        }
+
+        // WINEVENT_OUTOFCONTEXT hooks ONLY deliver callbacks to the message pump of the thread that called
+        // SetWinEventHook. When constructed from a ThreadPool prewarm thread, dispatch asynchronously onto
+        // the WPF UI Dispatcher thread (never Invoke synchronously, avoiding lock-inversion deadlocks).
+        if (_hookDispatcher is { HasShutdownStarted: false, HasShutdownFinished: false } dispatcher &&
+            !dispatcher.CheckAccess())
+        {
+            _ = dispatcher.BeginInvoke(InstallOnCurrentThread);
+        }
+        else
+        {
+            InstallOnCurrentThread();
+        }
+    }
+
+    ~ExternalAppTracker()
+    {
+        // Never call UnhookWinEvent from the GC Finalizer thread (Win32 requires the installing thread);
+        // ActiveHooks weak reference + OnStaticForegroundChanged self-unhooks on the UI message pump.
+        Interlocked.Exchange(ref _disposed, 1);
+    }
 
     public bool IsSelfForeground()
     {
@@ -212,7 +254,15 @@ public sealed class ExternalAppTracker : IDisposable
         if (hook != 0)
         {
             ActiveHooks.TryRemove(hook, out _);
-            _ = UnhookWinEvent(hook);
+            if (_hookDispatcher is { HasShutdownStarted: false, HasShutdownFinished: false } dispatcher &&
+                !dispatcher.CheckAccess())
+            {
+                _ = dispatcher.BeginInvoke(() => { _ = UnhookWinEvent(hook); });
+            }
+            else if (_hookThreadId == 0 || Environment.CurrentManagedThreadId == _hookThreadId)
+            {
+                _ = UnhookWinEvent(hook);
+            }
         }
         GC.SuppressFinalize(this);
     }

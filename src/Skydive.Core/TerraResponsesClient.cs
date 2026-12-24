@@ -1849,6 +1849,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     {
         CancellationTokenSource? toCancel;
         CancellationTokenSource? specToCancel;
+        List<SpeculativeEntry>? promotedToCancel = null;
         lock (_turnGate)
         {
             _activeStreamGeneration = NextGeneration();
@@ -1857,9 +1858,22 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             toCancel = _activeTurnCts;
             _activeTurnCts = null;
             specToCancel = DetachUnpromotedSpeculativeLocked();
+            if (_promotedEntries.Count > 0)
+            {
+                promotedToCancel = new List<SpeculativeEntry>(_promotedEntries.Values);
+                _promotedEntries.Clear();
+            }
         }
         TryCancel(specToCancel);
         TryCancel(toCancel);
+        if (promotedToCancel is not null)
+        {
+            foreach (var pe in promotedToCancel)
+            {
+                TryCancel(pe.Cts);
+                pe.CompletionTcs.TrySetCanceled();
+            }
+        }
     }
 
     private CancellationTokenSource? DetachUnpromotedSpeculativeLocked()
@@ -1872,26 +1886,87 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         return entry.Cts;
     }
 
-    private void RollbackPendingTurnWithTelemetry()
+    private TerraConversationWindow.TurnRollbackStats RollbackPendingTurnLocked(ulong? expectedGeneration = null)
+    {
+        if (expectedGeneration is { } exp && _activeStreamGeneration != exp)
+            return default;
+        var stats = _window.RollbackIncompleteTurnWithStats();
+        if (stats.RolledBack)
+            unchecked { _conversationStateVersion++; }
+        return stats;
+    }
+
+    private void EmitRollbackTelemetry(TerraConversationWindow.TurnRollbackStats stats)
+    {
+        if (!stats.RolledBack)
+            return;
+        _telemetry.RecordEvent("terra.aborted_turn_rollback", 0, new Dictionary<string, object?>
+        {
+            ["rolled_back_items"] = stats.RemovedItems,
+            ["rolled_back_images"] = stats.RemovedImages,
+            ["retained_items"] = stats.RetainedItems,
+            ["preserved_chain"] = stats.PreservedChain
+        });
+    }
+
+    private void RollbackPendingTurnWithTelemetry(ulong? expectedGeneration = null)
     {
         TerraConversationWindow.TurnRollbackStats stats;
         lock (_turnGate)
-        {
-            stats = _window.RollbackIncompleteTurnWithStats();
-            if (stats.RolledBack)
-                unchecked { _conversationStateVersion++; }
-        }
+            stats = RollbackPendingTurnLocked(expectedGeneration);
+        EmitRollbackTelemetry(stats);
+    }
 
-        if (stats.RolledBack)
+    private void CommitTerminalOutcomeLocked(
+        ModelTurnOutcome outcome,
+        KvWarmupPrefixKey turnPrefixKey,
+        out ModelTokenUsage? usageToLog,
+        out int retainedImages,
+        out TerraConversationWindow.TurnRollbackStats rollbackStats)
+    {
+        usageToLog = null;
+        retainedImages = 0;
+        rollbackStats = default;
+
+        if (outcome.CompletedCleanly)
         {
-            _telemetry.RecordEvent("terra.aborted_turn_rollback", 0, new Dictionary<string, object?>
-            {
-                ["rolled_back_items"] = stats.RemovedItems,
-                ["rolled_back_images"] = stats.RemovedImages,
-                ["retained_items"] = stats.RetainedItems,
-                ["preserved_chain"] = stats.PreservedChain
-            });
+            _window.CommitAssistantTurn(
+                outcome.FullText,
+                _options.EnableChaining ? outcome.ResponseId : null);
+            _completedRealTurnInConversation = true;
+            RecordCompletedRealTurnPrefixLocked(turnPrefixKey);
+            UpdateLastConnectionActivityLocked(_nowProvider());
+            usageToLog = outcome.Usage;
+            retainedImages = _window.ImageCount;
         }
+        else if (outcome.IsIncomplete)
+        {
+            // PR #53 + Grok P0: response.incomplete commits only newline-terminated completed lines
+            // (matching AgentSession's DiscardIncompleteTrailingBuffer), breaks server chain cleanly, and logs usage.
+            string committedIncomplete = TrimIncompleteTrailingLine(outcome.FullText);
+            _window.CommitAssistantTurn(committedIncomplete, responseId: null);
+            _window.InvalidateChain();
+            _completedRealTurnInConversation = true;
+            RecordCompletedRealTurnPrefixLocked(turnPrefixKey);
+            UpdateLastConnectionActivityLocked(_nowProvider());
+            usageToLog = outcome.Usage;
+            retainedImages = _window.ImageCount;
+        }
+        else
+        {
+            rollbackStats = RollbackPendingTurnLocked();
+            _window.InvalidateChain();
+        }
+    }
+
+    private static string TrimIncompleteTrailingLine(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
+        if (text.EndsWith('\n') || text.EndsWith('\r'))
+            return text;
+        int lastNewline = text.LastIndexOf('\n');
+        return lastNewline >= 0 ? text[..(lastNewline + 1)] : string.Empty;
     }
 
     // MARK: - Isolated Partial ASR Speculative Responses (TTFT-4, PR #53)
@@ -2093,44 +2168,59 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         ArgumentNullException.ThrowIfNull(onTextDelta);
 
         SpeculativeEntry? entry;
-        string[] queuedDeltas;
-        lock (_turnGate)
+
+        // Strictly drain PostPromoteDeltas in FIFO order BEFORE installing LiveDeltaCallback inside the same
+        // _turnGate acquisition so the SSE thread and caller thread NEVER invoke onTextDelta concurrently or out of order.
+        while (true)
         {
-            if (!_promotedEntries.TryGetValue(id, out entry))
-                throw new AssistantException("Promoted speculative stream was not found.");
-
-            if (expectedGeneration is { } exp && entry.PromotedGeneration != exp)
-                throw new OperationCanceledException(ct);
-
-            queuedDeltas = entry.PostPromoteDeltas.Count > 0 ? entry.PostPromoteDeltas.ToArray() : [];
-            entry.PostPromoteDeltas.Clear();
-            entry.LiveDeltaCallback = delta =>
+            string[]? queuedBatch = null;
+            lock (_turnGate)
             {
+                if (!_promotedEntries.TryGetValue(id, out entry))
+                    throw new AssistantException("Promoted speculative stream was not found.");
+
+                if (expectedGeneration is { } exp &&
+                    (entry.PromotedGeneration != exp || _activeStreamGeneration != exp))
+                {
+                    throw new OperationCanceledException(ct);
+                }
+
+                if (entry.PostPromoteDeltas.Count > 0)
+                {
+                    queuedBatch = entry.PostPromoteDeltas.ToArray();
+                    entry.PostPromoteDeltas.Clear();
+                }
+                else
+                {
+                    entry.LiveDeltaCallback = delta =>
+                    {
+                        if (expectedGeneration is { } gen)
+                        {
+                            lock (_turnGate)
+                            {
+                                if (_activeStreamGeneration != gen)
+                                    return;
+                            }
+                        }
+                        onTextDelta(delta);
+                    };
+                    break;
+                }
+            }
+
+            foreach (string delta in queuedBatch)
+            {
+                ct.ThrowIfCancellationRequested();
                 if (expectedGeneration is { } gen)
                 {
                     lock (_turnGate)
                     {
                         if (_activeStreamGeneration != gen)
-                            return;
+                            throw new OperationCanceledException(ct);
                     }
                 }
                 onTextDelta(delta);
-            };
-        }
-
-        // Flush any live deltas that arrived between PromoteSpeculativeResponseAsync and AwaitPromotedSpeculativeResponseAsync in strict FIFO order.
-        foreach (string delta in queuedDeltas)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (expectedGeneration is { } gen)
-            {
-                lock (_turnGate)
-                {
-                    if (_activeStreamGeneration != gen)
-                        throw new OperationCanceledException(ct);
-                }
             }
-            onTextDelta(delta);
         }
 
         using var reg = ct.Register(() =>
@@ -2140,7 +2230,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
         try
         {
-            return await entry.CompletionTcs.Task.ConfigureAwait(false);
+            return await entry.CompletionTcs.Task.WaitAsync(ct).ConfigureAwait(false);
         }
         finally
         {
@@ -2168,7 +2258,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     public Task CancelPromotedSpeculativeResponseAsync(Guid id)
     {
         CancellationTokenSource? toCancel = null;
-        bool shouldRollback = false;
+        SpeculativeEntry? removedPromoted = null;
+        TerraConversationWindow.TurnRollbackStats rollbackStats = default;
+
         lock (_turnGate)
         {
             if (_activeSpeculativeEntry is { } unpromoted && unpromoted.Id == id)
@@ -2179,16 +2271,27 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             }
             else if (_activePromotedSpeculativeId == id)
             {
+                if (_window.HasPendingTurn)
+                    rollbackStats = RollbackPendingTurnLocked();
                 _activeStreamGeneration = NextGeneration();
                 _activePromotedSpeculativeId = null;
                 toCancel = _activeTurnCts;
                 _activeTurnCts = null;
-                shouldRollback = _window.HasPendingTurn;
+                if (_promotedEntries.Remove(id, out var pe))
+                {
+                    removedPromoted = pe;
+                    toCancel ??= pe.Cts;
+                }
+            }
+            else if (_promotedEntries.Remove(id, out var orphan))
+            {
+                removedPromoted = orphan;
+                toCancel = orphan.Cts;
             }
         }
         TryCancel(toCancel);
-        if (shouldRollback)
-            RollbackPendingTurnWithTelemetry();
+        removedPromoted?.CompletionTcs.TrySetCanceled();
+        EmitRollbackTelemetry(rollbackStats);
         return Task.CompletedTask;
     }
 
@@ -2301,7 +2404,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     if (_activePromotedSpeculativeId == entry.Id)
                         _activePromotedSpeculativeId = null;
                 }
+                if (entry.IsDiscarded || (entry.IsPromoted && entry.PromotedGeneration is { } g2 && _activeStreamGeneration != g2))
+                    _promotedEntries.Remove(entry.Id);
             }
+            // Guarantee any waiter on CompletionTcs can NEVER hang if an early return bypassed Catch/Terminal handlers.
+            entry.CompletionTcs.TrySetCanceled();
             try { entry.Cts.Dispose(); } catch { }
         }
     }
@@ -2337,6 +2444,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     {
         ModelTokenUsage? usageToLog = null;
         int retainedImages = 0;
+        TerraConversationWindow.TurnRollbackStats rollbackStats = default;
         ModelTurnOutcome finalOutcome;
 
         lock (_turnGate)
@@ -2371,33 +2479,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 return;
             }
 
-            if (outcome.CompletedCleanly)
-            {
-                _window.CommitAssistantTurn(
-                    outcome.FullText,
-                    _options.EnableChaining ? outcome.ResponseId : null);
-                _completedRealTurnInConversation = true;
-                RecordCompletedRealTurnPrefixLocked(entry.TurnPrefixKey);
-                UpdateLastConnectionActivityLocked(_nowProvider());
-                usageToLog = outcome.Usage;
-                retainedImages = _window.ImageCount;
-            }
-            else if (outcome.IsIncomplete)
-            {
-                // PR #53: response.incomplete resets server chain cleanly without emitting a duplicate error at EOF.
-                _window.CommitAssistantTurn(outcome.FullText, responseId: null);
-                _window.InvalidateChain();
-                _completedRealTurnInConversation = true;
-                RecordCompletedRealTurnPrefixLocked(entry.TurnPrefixKey);
-                UpdateLastConnectionActivityLocked(_nowProvider());
-                usageToLog = outcome.Usage;
-                retainedImages = _window.ImageCount;
-            }
-            else
-            {
-                _window.RollbackIncompleteTurnWithStats();
-                _window.InvalidateChain();
-            }
+            CommitTerminalOutcomeLocked(outcome, entry.TurnPrefixKey, out usageToLog, out retainedImages, out rollbackStats);
 
             if (ReferenceEquals(_activeTurnCts, entry.Cts))
                 _activeTurnCts = null;
@@ -2407,6 +2489,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             finalOutcome = outcome with { ResponseGeneration = entry.PromotedGeneration };
         }
 
+        EmitRollbackTelemetry(rollbackStats);
         if (usageToLog is { } usage)
         {
             _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
@@ -2428,7 +2511,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     {
         _ = detail;
         bool wasPromoted = false;
-        bool shouldRollback = false;
+        TerraConversationWindow.TurnRollbackStats rollbackStats = default;
         lock (_turnGate)
         {
             if (entry.IsDiscarded)
@@ -2443,7 +2526,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             wasPromoted = true;
             if (entry.PromotedGeneration is { } gen && _activeStreamGeneration == gen)
             {
-                shouldRollback = _window.HasPendingTurn;
+                if (_window.HasPendingTurn)
+                    rollbackStats = RollbackPendingTurnLocked(gen);
                 _window.InvalidateChain();
                 if (ReferenceEquals(_activeTurnCts, entry.Cts))
                     _activeTurnCts = null;
@@ -2452,28 +2536,27 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             }
         }
 
-        if (shouldRollback)
-            RollbackPendingTurnWithTelemetry();
+        EmitRollbackTelemetry(rollbackStats);
         if (wasPromoted)
             entry.CompletionTcs.TrySetException(new AssistantException(message));
     }
 
     private void HandleSpeculativeCancelled(SpeculativeEntry entry)
     {
-        bool shouldRollback = false;
+        TerraConversationWindow.TurnRollbackStats rollbackStats = default;
         lock (_turnGate)
         {
             if (entry.IsPromoted && entry.PromotedGeneration is { } gen && _activeStreamGeneration == gen)
             {
-                shouldRollback = _window.HasPendingTurn;
+                if (_window.HasPendingTurn)
+                    rollbackStats = RollbackPendingTurnLocked(gen);
                 if (ReferenceEquals(_activeTurnCts, entry.Cts))
                     _activeTurnCts = null;
                 if (_activePromotedSpeculativeId == entry.Id)
                     _activePromotedSpeculativeId = null;
             }
         }
-        if (shouldRollback)
-            RollbackPendingTurnWithTelemetry();
+        EmitRollbackTelemetry(rollbackStats);
         entry.CompletionTcs.TrySetCanceled();
     }
 
@@ -2545,13 +2628,14 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
             lock (_turnGate)
             {
+                if (_activeStreamGeneration != streamGeneration)
+                    throw new OperationCanceledException(token);
                 if (_window.HasPendingTurn)
                     _window.RollbackIncompleteTurnWithStats();
                 _window.AppendUserTurn(request.UserText ?? string.Empty, request.Images, request.IsContinuation, _options.ImageDetail);
                 unchecked { _conversationStateVersion++; }
                 appendedCurrentTurn = true;
-                if (_activeStreamGeneration == streamGeneration)
-                    _isPreparingResponse = false;
+                _isPreparingResponse = false;
             }
 
             if (_window.LastPrunedScreenshotCount > 0)
@@ -2659,35 +2743,29 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         if (decoder.Read(item.Data) is { } outcome)
                         {
                             token.ThrowIfCancellationRequested();
-                            if (outcome.CompletedCleanly)
+                            ModelTokenUsage? usageToLog = null;
+                            int retainedImages = 0;
+                            TerraConversationWindow.TurnRollbackStats rollbackStats = default;
+                            lock (_turnGate)
                             {
-                                lock (_turnGate)
-                                {
-                                    _window.CommitAssistantTurn(
-                                        outcome.FullText,
-                                        _options.EnableChaining ? outcome.ResponseId : null);
-                                    _completedRealTurnInConversation = true;
-                                    RecordCompletedRealTurnPrefixLocked(turnPrefixKey);
-                                    UpdateLastConnectionActivityLocked(_nowProvider());
-                                }
-
-                                if (outcome.Usage is { } usage)
-                                {
-                                    _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
-                                    {
-                                        ["model"] = _options.Model,
-                                        ["reasoning_effort"] = reasoningEffort ?? "none",
-                                        ["input_tokens"] = usage.InputTokens,
-                                        ["cached_tokens"] = usage.CachedTokens,
-                                        ["output_tokens"] = usage.OutputTokens,
-                                        ["reasoning_tokens"] = usage.ReasoningTokens,
-                                        ["active_image_count"] = _window.ImageCount
-                                    });
-                                }
+                                if (_activeStreamGeneration != streamGeneration)
+                                    throw new OperationCanceledException(token);
+                                CommitTerminalOutcomeLocked(outcome, turnPrefixKey, out usageToLog, out retainedImages, out rollbackStats);
                             }
-                            else
+
+                            EmitRollbackTelemetry(rollbackStats);
+                            if (usageToLog is { } usage)
                             {
-                                RollbackPendingTurnWithTelemetry();
+                                _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
+                                {
+                                    ["model"] = _options.Model,
+                                    ["reasoning_effort"] = reasoningEffort ?? "none",
+                                    ["input_tokens"] = usage.InputTokens,
+                                    ["cached_tokens"] = usage.CachedTokens,
+                                    ["output_tokens"] = usage.OutputTokens,
+                                    ["reasoning_tokens"] = usage.ReasoningTokens,
+                                    ["active_image_count"] = retainedImages
+                                });
                             }
                             return outcome with { ResponseGeneration = streamGeneration };
                         }
@@ -2707,31 +2785,31 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         catch (OperationCanceledException) when (ct.IsCancellationRequested || linkedTurnCts.IsCancellationRequested)
         {
             if (appendedCurrentTurn)
-                RollbackPendingTurnWithTelemetry();
+                RollbackPendingTurnWithTelemetry(streamGeneration);
             throw;
         }
         catch (OperationCanceledException)
         {
             if (appendedCurrentTurn)
-                RollbackPendingTurnWithTelemetry();
+                RollbackPendingTurnWithTelemetry(streamGeneration);
             throw new AssistantException("Azure Responses request timed out.");
         }
         catch (AssistantException)
         {
             if (appendedCurrentTurn)
-                RollbackPendingTurnWithTelemetry();
+                RollbackPendingTurnWithTelemetry(streamGeneration);
             throw;
         }
         catch (JsonException)
         {
             if (appendedCurrentTurn)
-                RollbackPendingTurnWithTelemetry();
+                RollbackPendingTurnWithTelemetry(streamGeneration);
             throw new AssistantException("Failed to decode an event from Azure Responses.");
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException)
         {
             if (appendedCurrentTurn)
-                RollbackPendingTurnWithTelemetry();
+                RollbackPendingTurnWithTelemetry(streamGeneration);
             throw new AssistantException("Unable to complete Azure Responses request. Check network connectivity and retry.");
         }
         finally

@@ -219,16 +219,18 @@ public static class ApplyPatchProcessor
     public static Task<PatchSummary> ApplyAsync(
         string patchText,
         VFSMemoryStore store,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        ulong? expectedLongTermGeneration = null)
     {
         ArgumentNullException.ThrowIfNull(store);
-        return Task.Run(() => Apply(patchText, store, ct), ct);
+        return Task.Run(() => Apply(patchText, store, ct, expectedLongTermGeneration), ct);
     }
 
     public static PatchSummary Apply(
         string patchText,
         VFSMemoryStore store,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        ulong? expectedLongTermGeneration = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         var ops = Parse(patchText);
@@ -236,6 +238,27 @@ public static class ApplyPatchProcessor
         var updated = new List<string>();
         var deleted = new List<string>();
         var memoryNotices = new List<string>();
+
+        // Stage ALL file operations in memory first so a later hunk/context/size failure NEVER leaves
+        // earlier operations partially committed on disk.
+        var stagedVfs = new Dictionary<VfsVirtualFile, (string Before, string Current, string Path)>();
+        var stagedOther = new Dictionary<string, (bool Delete, string Content)>(StringComparer.OrdinalIgnoreCase);
+
+        string GetStagedVfsCurrent(VfsVirtualFile file, string rawPath)
+        {
+            if (stagedVfs.TryGetValue(file, out var entry))
+                return entry.Current;
+            string initial = store.Read(file);
+            stagedVfs[file] = (initial, initial, rawPath);
+            return initial;
+        }
+
+        string GetStagedOtherCurrent(string rawPath)
+        {
+            if (stagedOther.TryGetValue(rawPath, out var entry))
+                return entry.Delete ? string.Empty : entry.Content;
+            return ReadFile(rawPath, store);
+        }
 
         foreach (var op in ops)
         {
@@ -246,26 +269,27 @@ public static class ApplyPatchProcessor
                 {
                     if (TryGetLongTermMemoryFile(addOp.Path, out var vfsFile))
                     {
-                        var result = store.Transform(vfsFile, existing =>
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            string sanitizedIncoming = SanitizeLongTermMemoryText(addOp.Content);
-                            if (!string.IsNullOrWhiteSpace(existing))
-                            {
-                                string merged = MergeAdditiveLines(existing, sanitizedIncoming);
-                                return CapLongTermMemoryEntries(merged);
-                            }
-                            return CapLongTermMemoryEntries(sanitizedIncoming);
-                        });
-                        if (!string.IsNullOrWhiteSpace(result.Before))
+                        string existing = GetStagedVfsCurrent(vfsFile, addOp.Path);
+                        string sanitizedIncoming = SanitizeLongTermMemoryText(addOp.Content);
+                        string next = !string.IsNullOrWhiteSpace(existing)
+                            ? CapLongTermMemoryEntries(MergeAdditiveLines(existing, sanitizedIncoming))
+                            : CapLongTermMemoryEntries(sanitizedIncoming);
+                        stagedVfs[vfsFile] = (stagedVfs[vfsFile].Before, next, addOp.Path);
+                        if (!string.IsNullOrWhiteSpace(existing))
                             updated.Add(addOp.Path);
                         else
                             added.Add(addOp.Path);
-                        memoryNotices.AddRange(DiffMemoryNotices(addOp.Path, result.Before, result.After));
+                    }
+                    else if (VfsVirtualFileExtensions.TryParse(addOp.Path, out var otherVfs))
+                    {
+                        _ = GetStagedVfsCurrent(otherVfs, addOp.Path);
+                        stagedVfs[otherVfs] = (stagedVfs[otherVfs].Before, addOp.Content, addOp.Path);
+                        added.Add(addOp.Path);
                     }
                     else
                     {
-                        WriteFile(addOp.Path, addOp.Content, store);
+                        _ = ResolveSubPath(addOp.Path, store.RootDirectory);
+                        stagedOther[addOp.Path] = (Delete: false, addOp.Content);
                         added.Add(addOp.Path);
                     }
                     break;
@@ -275,21 +299,25 @@ public static class ApplyPatchProcessor
                 {
                     if (TryGetLongTermMemoryFile(updateOp.Path, out var vfsFile))
                     {
-                        var result = store.Transform(vfsFile, current =>
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            string patched = ApplyHunks(updateOp.Hunks, current, updateOp.Path);
-                            string sanitized = SanitizeNewlyAddedLines(current, patched);
-                            return CapLongTermMemoryEntries(sanitized);
-                        });
+                        string current = GetStagedVfsCurrent(vfsFile, updateOp.Path);
+                        string patched = ApplyHunks(updateOp.Hunks, current, updateOp.Path);
+                        string sanitized = SanitizeNewlyAddedLines(current, patched);
+                        string next = CapLongTermMemoryEntries(sanitized);
+                        stagedVfs[vfsFile] = (stagedVfs[vfsFile].Before, next, updateOp.Path);
                         updated.Add(updateOp.Path);
-                        memoryNotices.AddRange(DiffMemoryNotices(updateOp.Path, result.Before, result.After));
+                    }
+                    else if (VfsVirtualFileExtensions.TryParse(updateOp.Path, out var otherVfs))
+                    {
+                        string current = GetStagedVfsCurrent(otherVfs, updateOp.Path);
+                        string patched = ApplyHunks(updateOp.Hunks, current, updateOp.Path);
+                        stagedVfs[otherVfs] = (stagedVfs[otherVfs].Before, patched, updateOp.Path);
+                        updated.Add(updateOp.Path);
                     }
                     else
                     {
-                        string current = ReadFile(updateOp.Path, store);
+                        string current = GetStagedOtherCurrent(updateOp.Path);
                         string patched = ApplyHunks(updateOp.Hunks, current, updateOp.Path);
-                        WriteFile(updateOp.Path, patched, store);
+                        stagedOther[updateOp.Path] = (Delete: false, patched);
                         updated.Add(updateOp.Path);
                     }
                     break;
@@ -299,23 +327,57 @@ public static class ApplyPatchProcessor
                 {
                     if (TryGetLongTermMemoryFile(deleteOp.Path, out var vfsFile))
                     {
-                        var result = store.Transform(vfsFile, _ =>
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            return string.Empty;
-                        });
+                        _ = GetStagedVfsCurrent(vfsFile, deleteOp.Path);
+                        stagedVfs[vfsFile] = (stagedVfs[vfsFile].Before, string.Empty, deleteOp.Path);
                         deleted.Add(deleteOp.Path);
-                        if (!string.IsNullOrWhiteSpace(result.Before))
-                            memoryNotices.Add($"Cleared {deleteOp.Path}");
+                    }
+                    else if (VfsVirtualFileExtensions.TryParse(deleteOp.Path, out var otherVfs))
+                    {
+                        _ = GetStagedVfsCurrent(otherVfs, deleteOp.Path);
+                        stagedVfs[otherVfs] = (stagedVfs[otherVfs].Before, string.Empty, deleteOp.Path);
+                        deleted.Add(deleteOp.Path);
                     }
                     else
                     {
-                        DeleteFile(deleteOp.Path, store);
+                        _ = ResolveSubPath(deleteOp.Path, store.RootDirectory);
+                        stagedOther[deleteOp.Path] = (Delete: true, string.Empty);
                         deleted.Add(deleteOp.Path);
                     }
                     break;
                 }
             }
+        }
+
+        ct.ThrowIfCancellationRequested();
+
+        // Commit VFS files atomically under VFSMemoryStore._gate with optional long-term generation fence.
+        if (stagedVfs.Count > 0)
+        {
+            var vfsWrites = stagedVfs
+                .Select(kv => (kv.Key, kv.Value.Current))
+                .ToList();
+            bool committed = store.TryCommitAtomicVfsBatch(vfsWrites, expectedLongTermGeneration);
+            if (!committed)
+                throw new OperationCanceledException("Long-term memory generation changed before patch commit.");
+
+            foreach (var kv in stagedVfs)
+            {
+                if (kv.Key is VfsVirtualFile.Memory or VfsVirtualFile.Preferences)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Value.Current) && !string.IsNullOrWhiteSpace(kv.Value.Before))
+                        memoryNotices.Add($"Cleared {kv.Value.Path}");
+                    else
+                        memoryNotices.AddRange(DiffMemoryNotices(kv.Value.Path, kv.Value.Before, kv.Value.Current));
+                }
+            }
+        }
+
+        foreach (var kv in stagedOther)
+        {
+            if (kv.Value.Delete)
+                DeleteFile(kv.Key, store);
+            else
+                WriteFile(kv.Key, kv.Value.Content, store);
         }
 
         return new PatchSummary(added, updated, deleted, memoryNotices);
@@ -420,7 +482,23 @@ public static class ApplyPatchProcessor
         return false;
     }
 
-    private static string SanitizeLongTermMemoryText(string content)
+    private static readonly HashSet<string> AllowedCanonicalMemoryHeadings = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "# Memory",
+        "# User Memory",
+        "# General Memory",
+        "# Preferences",
+        "# User Preferences",
+        "## Memory",
+        "## User Memory",
+        "## Preferences",
+        "## User Preferences"
+    };
+
+    private static bool IsAllowedCanonicalHeading(string trimmedLine) =>
+        AllowedCanonicalMemoryHeadings.Contains(trimmedLine);
+
+    internal static string SanitizeLongTermMemoryText(string content)
     {
         string[] lines = (content ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal)
             .Split('\n', StringSplitOptions.RemoveEmptyEntries);
@@ -430,9 +508,9 @@ public static class ApplyPatchProcessor
             string trimmed = line.Trim();
             if (trimmed.Length == 0)
                 continue;
-            if (trimmed.StartsWith('#'))
+            if (IsAllowedCanonicalHeading(trimmed))
                 kept.Add(trimmed);
-            else if (MemoryConsolidator.SanitizeCandidate(trimmed) is { } sanitized)
+            else if (MemoryConsolidator.SanitizeCandidate(trimmed.TrimStart('#').Trim()) is { } sanitized)
                 kept.Add("- " + sanitized);
         }
         return kept.Count == 0 ? string.Empty : string.Join('\n', kept) + "\n";
@@ -448,22 +526,28 @@ public static class ApplyPatchProcessor
         foreach (string line in lines)
         {
             string trimmed = line.Trim();
-            if (trimmed.Length == 0 || trimmed.StartsWith('#'))
+            if (trimmed.Length == 0)
             {
                 kept.Add(line);
                 continue;
             }
-            string key = VFSMemoryStore.NormalizedComparisonKey(trimmed);
+            if (IsAllowedCanonicalHeading(trimmed))
+            {
+                kept.Add(trimmed);
+                continue;
+            }
+            string candidateRaw = trimmed.StartsWith('#') ? trimmed.TrimStart('#').Trim() : trimmed;
+            string key = VFSMemoryStore.NormalizedComparisonKey(candidateRaw);
             if (existingKeys.Contains(key))
                 kept.Add(line);
-            else if (MemoryConsolidator.SanitizeCandidate(trimmed) is { } sanitized)
+            else if (MemoryConsolidator.SanitizeCandidate(candidateRaw) is { } sanitized)
                 kept.Add("- " + sanitized);
         }
         var nonEmpty = kept.Where(static l => !string.IsNullOrWhiteSpace(l)).ToList();
         return nonEmpty.Count == 0 ? string.Empty : string.Join('\n', nonEmpty) + "\n";
     }
 
-    private static string CapLongTermMemoryEntries(string content, int maxEntries = VFSMemoryStore.DefaultMaxEntriesPerFile)
+    internal static string CapLongTermMemoryEntries(string content, int maxEntries = VFSMemoryStore.DefaultMaxEntriesPerFile)
     {
         int cap = Math.Max(1, maxEntries);
         var entries = VFSMemoryStore.ParseEntries(content);
