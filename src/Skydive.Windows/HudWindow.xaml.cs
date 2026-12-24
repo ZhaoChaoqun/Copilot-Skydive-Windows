@@ -55,6 +55,11 @@ public partial class HudWindow : Window
     private Point _orbDownPos;
     private double _orbDragStartLeft;
     private double _orbDragStartTop;
+    private double _orbDragStartPhysLeft;
+    private double _orbDragStartPhysTop;
+    private int _orbDragStartPhysWidth;
+    private int _orbDragStartPhysHeight;
+    private bool _orbHasPhysStartRect;
     private Point _orbLastScreenPos;
     private long _orbLastMoveTicks;
     private double _orbLastVelDipX;
@@ -796,12 +801,26 @@ public partial class HudWindow : Window
             Show();
     }
 
+    private (double ScaleX, double ScaleY) ResolveMonitorDpiScale(nint hMonitor)
+    {
+        if (hMonitor != nint.Zero)
+        {
+            try
+            {
+                if (GetDpiForMonitor(hMonitor, MdtEffectiveDpi, out uint dpiX, out uint dpiY) == 0 && dpiX >= 48 && dpiY >= 48)
+                    return (dpiX / 96.0, dpiY / 96.0);
+            }
+            catch
+            {
+                // Fall back to window DPI on environments without shcore per-monitor DPI.
+            }
+        }
+        var dpi = VisualTreeHelper.GetDpi(this);
+        return (dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0, dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0);
+    }
+
     private (OverlayRect MonitorRect, OverlayRect WorkRect) ResolveCurrentMonitorBoundsInDip(Point? physicalPoint = null)
     {
-        var dpi = VisualTreeHelper.GetDpi(this);
-        double scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
-        double scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
-
         nint hMonitor = nint.Zero;
         if (physicalPoint is { } pt)
         {
@@ -821,6 +840,7 @@ public partial class HudWindow : Window
             var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
             if (GetMonitorInfoW(hMonitor, ref info))
             {
+                var (scaleX, scaleY) = ResolveMonitorDpiScale(hMonitor);
                 var mon = new OverlayRect(
                     info.Monitor.Left / scaleX,
                     info.Monitor.Top / scaleY,
@@ -909,6 +929,21 @@ public partial class HudWindow : Window
         if (e.LeftButton != MouseButtonState.Pressed) return;
         _orbDragStartLeft = Left;
         _orbDragStartTop = Top;
+        nint hwnd = Volatile.Read(ref _hwnd);
+        if (hwnd == nint.Zero)
+            hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != nint.Zero && GetWindowRect(hwnd, out var startRect))
+        {
+            _orbHasPhysStartRect = true;
+            _orbDragStartPhysLeft = startRect.Left;
+            _orbDragStartPhysTop = startRect.Top;
+            _orbDragStartPhysWidth = Math.Max(1, startRect.Right - startRect.Left);
+            _orbDragStartPhysHeight = Math.Max(1, startRect.Bottom - startRect.Top);
+        }
+        else
+        {
+            _orbHasPhysStartRect = false;
+        }
         _orbDownPos = PointToScreen(e.GetPosition(this));
         _orbLastScreenPos = _orbDownPos;
         _orbLastMoveTicks = Stopwatch.GetTimestamp();
@@ -935,12 +970,13 @@ public partial class HudWindow : Window
         }
 
         Point curScreen = PointToScreen(e.GetPosition(this));
-        var dpi = VisualTreeHelper.GetDpi(this);
-        double scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
-        double scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+        nint targetMon = MonitorFromPoint(new NativePoint { X = (int)Math.Round(curScreen.X), Y = (int)Math.Round(curScreen.Y) }, MonitorDefaultToNearest);
+        var (scaleX, scaleY) = ResolveMonitorDpiScale(targetMon);
 
-        double totalDxDip = (curScreen.X - _orbDownPos.X) / scaleX;
-        double totalDyDip = (curScreen.Y - _orbDownPos.Y) / scaleY;
+        double totalDxPhys = curScreen.X - _orbDownPos.X;
+        double totalDyPhys = curScreen.Y - _orbDownPos.Y;
+        double totalDxDip = totalDxPhys / scaleX;
+        double totalDyDip = totalDyPhys / scaleY;
         if (!_orbDragged && (Math.Abs(totalDxDip) > 4.0 || Math.Abs(totalDyDip) > 4.0))
             _orbDragged = true;
 
@@ -958,17 +994,32 @@ public partial class HudWindow : Window
 
         if (_orbDragged)
         {
-            // Clamp against full multi-monitor virtual desktop + destination monitor work area so Blossom
-            // drags freely across all monitors (Claude + Codex P1).
-            var (_, targetWork) = ResolveCurrentMonitorBoundsInDip(curScreen);
-            double vLeft = Math.Min(SystemParameters.VirtualScreenLeft, targetWork.Left);
-            double vTop = Math.Min(SystemParameters.VirtualScreenTop, targetWork.Top);
-            double vRight = Math.Max(SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth, targetWork.Right);
-            double vBottom = Math.Max(SystemParameters.VirtualScreenTop + SystemParameters.VirtualScreenHeight, targetWork.Bottom);
-            double newLeft = Math.Clamp(_orbDragStartLeft + totalDxDip, vLeft, Math.Max(vLeft, vRight - ActualWidth));
-            double newTop = Math.Clamp(_orbDragStartTop + totalDyDip, vTop, Math.Max(vTop, vBottom - ActualHeight));
-            Left = newLeft;
-            Top = newTop;
+            // Codex R2 mixed-DPI fix: move strictly in physical pixels and clamp directly to the destination
+            // monitor's rcWork so mixed-DPI jumps never occur and uneven/staggered screens never push Stop off-screen.
+            nint hwnd = Volatile.Read(ref _hwnd);
+            if (hwnd == nint.Zero)
+                hwnd = new WindowInteropHelper(this).Handle;
+
+            var monInfo = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+            if (_orbHasPhysStartRect && hwnd != nint.Zero && targetMon != nint.Zero && GetMonitorInfoW(targetMon, ref monInfo))
+            {
+                int physW = GetWindowRect(hwnd, out var curRect) ? Math.Max(1, curRect.Right - curRect.Left) : _orbDragStartPhysWidth;
+                int physH = curRect.Bottom > curRect.Top ? Math.Max(1, curRect.Bottom - curRect.Top) : _orbDragStartPhysHeight;
+                int maxLeft = Math.Max(monInfo.Work.Left, monInfo.Work.Right - physW);
+                int maxTop = Math.Max(monInfo.Work.Top, monInfo.Work.Bottom - physH);
+                int clampedPhysX = (int)Math.Clamp(Math.Round(_orbDragStartPhysLeft + totalDxPhys), monInfo.Work.Left, maxLeft);
+                int clampedPhysY = (int)Math.Clamp(Math.Round(_orbDragStartPhysTop + totalDyPhys), monInfo.Work.Top, maxTop);
+                _ = SetWindowPos(hwnd, nint.Zero, clampedPhysX, clampedPhysY, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate);
+            }
+            else
+            {
+                var (_, targetWork) = ResolveCurrentMonitorBoundsInDip(curScreen);
+                double newLeft = Math.Clamp(_orbDragStartLeft + totalDxDip, targetWork.Left, Math.Max(targetWork.Left, targetWork.Right - ActualWidth));
+                double newTop = Math.Clamp(_orbDragStartTop + totalDyDip, targetWork.Top, Math.Max(targetWork.Top, targetWork.Bottom - ActualHeight));
+                Left = newLeft;
+                Top = newTop;
+            }
+
             _center = Left + ActualWidth / 2.0;
             _anchorTop = Top;
             SyncTranscriptFeedbackWindow();
@@ -1370,6 +1421,10 @@ public partial class HudWindow : Window
     }
 
     private const uint MonitorDefaultToNearest = 2;
+    private const int MdtEffectiveDpi = 0;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint
@@ -1404,6 +1459,12 @@ public partial class HudWindow : Window
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern bool GetMonitorInfoW(nint hMonitor, ref MonitorInfo lpmi);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool SetWindowPos(nint hwnd, nint hwndInsertAfter, int x, int y, int cx, int cy, uint flags);
+
+    [DllImport("shcore.dll", ExactSpelling = true)]
+    private static extern int GetDpiForMonitor(nint hMonitor, int dpiType, out uint dpiX, out uint dpiY);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool IsWindowVisible(nint hwnd);
