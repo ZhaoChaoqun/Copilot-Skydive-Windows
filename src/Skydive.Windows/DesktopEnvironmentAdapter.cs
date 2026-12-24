@@ -53,6 +53,9 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     /// <summary>Optional deterministic override for Windows Search launcher visibility tests (PR #32 Issue #29).</summary>
     public Func<bool>? SearchLauncherVisibleOverride { get; set; }
 
+    /// <summary>Optional deterministic override for hardened pre/post-hotkey search launcher window snapshot tests (PR #47).</summary>
+    public Func<SearchLauncherWindowSnapshot?>? SearchLauncherSnapshotOverride { get; set; }
+
     public CursorSpeedPreset CursorSpeed
     {
         get => Actions.SpeedPreset;
@@ -76,6 +79,15 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         SearchLauncherVisibleOverride is not null
             ? SearchLauncherVisibleOverride()
             : IsWindowsSearchOverlayVisibleLive();
+
+    public (bool Active, SearchLauncherWindowSnapshot? Snapshot) CaptureSearchLauncherSnapshot()
+    {
+        if (SearchLauncherSnapshotOverride is not null)
+            return (true, SearchLauncherSnapshotOverride());
+        if (SearchLauncherVisibleOverride is not null)
+            return (false, null);
+        return (true, CaptureWindowsSearchLauncherSnapshotLive());
+    }
 
     public StreamThumbnailSample? GetLatestStreamThumbnail() =>
         CaptureService.GetLatestStreamThumbnailSample(CaptureService.TargetMonitorHandle);
@@ -634,6 +646,18 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         return true;
     }
 
+    private static readonly HashSet<string> ClassicWindowsSearchProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SearchApp",
+        "SearchUI"
+    };
+
+    private static readonly HashSet<string> ModernWindowsSearchOverlayProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SearchHost",
+        "StartMenuExperienceHost"
+    };
+
     private static readonly HashSet<string> WindowsSearchLauncherProcessNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "SearchHost",
@@ -644,55 +668,113 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     /// <summary>
     /// Pure classifier for whether a top-level Windows window represents an actively open Windows Search /
-    /// Start launcher overlay (equivalent to macOS PR #32 `isSpotlightWindowEntry`).
-    /// Fails closed on cloaked, invisible, invalid, or tiny helper windows (&lt; 200x40).
+    /// Start launcher overlay (equivalent to macOS PR #32 + PR #47 `spotlightWindowMatch`).
+    /// Fails closed on cloaked, invisible, invalid, tiny helper windows (&lt; 200x40), or multi-display bounds mismatch.
     /// </summary>
-    public static bool IsSearchLauncherWindowEntry(string? processName, bool isVisible, bool isCloaked, PixelRect bounds)
+    public static bool IsSearchLauncherWindowEntry(
+        string? processName,
+        bool isVisible,
+        bool isCloaked,
+        PixelRect bounds,
+        IReadOnlyList<PixelRect>? displayBounds = null) =>
+        ClassifySearchLauncherWindow(0, processName, isVisible, isCloaked, bounds, displayBounds) is not null;
+
+    public static SearchLauncherWindowMatch? ClassifySearchLauncherWindow(
+        nint hwnd,
+        string? processName,
+        bool isVisible,
+        bool isCloaked,
+        PixelRect bounds,
+        IReadOnlyList<PixelRect>? displayBounds = null)
     {
         if (string.IsNullOrWhiteSpace(processName) || !isVisible || isCloaked)
-            return false;
-        if (!WindowsSearchLauncherProcessNames.Contains(processName.Trim()))
-            return false;
-        return bounds.IsValid && bounds.Width >= 200 && bounds.Height >= 40;
+            return null;
+
+        string trimmed = processName.Trim();
+        SearchLauncherWindowSource source;
+        if (ClassicWindowsSearchProcessNames.Contains(trimmed))
+            source = SearchLauncherWindowSource.ClassicSearch;
+        else if (ModernWindowsSearchOverlayProcessNames.Contains(trimmed))
+            source = SearchLauncherWindowSource.ModernOverlay;
+        else
+            return null;
+
+        if (!bounds.IsValid || bounds.Width < 200 || bounds.Height < 40)
+            return null;
+
+        if (displayBounds is { Count: > 0 })
+        {
+            int centerX = bounds.Left + bounds.Width / 2;
+            int centerY = bounds.Top + bounds.Height / 2;
+            bool insideAnyDisplay = false;
+            foreach (var display in displayBounds)
+            {
+                if (display.IsValid &&
+                    centerX >= display.Left && centerX < display.Right &&
+                    centerY >= display.Top && centerY < display.Bottom)
+                {
+                    insideAnyDisplay = true;
+                    break;
+                }
+            }
+            if (!insideAnyDisplay)
+                return null;
+        }
+
+        return new SearchLauncherWindowMatch(hwnd, source);
+    }
+
+    /// <summary>
+    /// Captures a live Win32 snapshot of visible Windows Search / Start launcher window handles,
+    /// returning <c>null</c> if Win32 window enumeration fails transiently (PR #47 fail-closed guard).
+    /// </summary>
+    public static SearchLauncherWindowSnapshot? CaptureWindowsSearchLauncherSnapshotLive(
+        IReadOnlyList<PixelRect>? displayBounds = null)
+    {
+        var resolvedDisplays = displayBounds ?? ScreenCaptureService.EnumerateDisplays().Select(static d => d.Bounds).ToArray();
+        var classic = new HashSet<nint>();
+        var overlay = new HashSet<nint>();
+
+        bool ok = EnumWindows((hwnd, _) =>
+        {
+            var match = InspectHwndForSearchLauncher(hwnd, resolvedDisplays);
+            if (match is not null)
+            {
+                if (match.Source == SearchLauncherWindowSource.ClassicSearch)
+                    classic.Add(match.Handle);
+                else
+                    overlay.Add(match.Handle);
+            }
+            return true;
+        }, 0);
+
+        if (!ok)
+            return null;
+
+        return new SearchLauncherWindowSnapshot(classic, overlay);
     }
 
     /// <summary>
     /// Queries live Win32 window state for an on-screen Windows Search / Start Menu overlay window.
     /// </summary>
-    public static bool IsWindowsSearchOverlayVisibleLive()
-    {
-        nint fg = GetForegroundWindow();
-        if (fg != 0 && CheckHwndIsSearchLauncher(fg))
-            return true;
+    public static bool IsWindowsSearchOverlayVisibleLive() =>
+        CaptureWindowsSearchLauncherSnapshotLive()?.IsVisible ?? false;
 
-        bool found = false;
-        _ = EnumWindows((hwnd, _) =>
-        {
-            if (CheckHwndIsSearchLauncher(hwnd))
-            {
-                found = true;
-                return false;
-            }
-            return true;
-        }, 0);
-        return found;
-    }
-
-    private static bool CheckHwndIsSearchLauncher(nint hwnd)
+    private static SearchLauncherWindowMatch? InspectHwndForSearchLauncher(nint hwnd, IReadOnlyList<PixelRect>? displayBounds)
     {
         if (hwnd == 0 || !IsWindowVisible(hwnd))
-            return false;
+            return null;
         if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
-            return false;
+            return null;
         if (GetWindowThreadProcessId(hwnd, out int pid) == 0 || pid <= 0 || pid == Environment.ProcessId)
-            return false;
+            return null;
 
         string procName = ExternalAppTracker.ResolveProcessName(pid);
         if (!WindowsSearchLauncherProcessNames.Contains(procName))
-            return false;
+            return null;
 
         PixelRect bounds = ExternalAppTracker.GetWindowBounds(hwnd);
-        return IsSearchLauncherWindowEntry(procName, isVisible: true, isCloaked: false, bounds);
+        return ClassifySearchLauncherWindow(hwnd, procName, isVisible: true, isCloaked: false, bounds, displayBounds);
     }
 
     private const int DWMWA_CLOAKED = 14;

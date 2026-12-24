@@ -157,19 +157,19 @@ public static class AgentLoopAndStorageTests
         var toolWire = new FakeWireProtocol();
         var toolModel = new FakeModelClient(
             (_, _) => Task.FromResult("patch_memory prefs.md append theme=dark\nread_memory prefs.md\n"),
-            (_, _) => Task.FromResult("wait 250\n"),
+            (_, _) => Task.FromResult("sleep 250\n"),
             (_, _) => Task.FromResult("recall_screen frames 1\n"),
             (_, _) => Task.FromResult("say \"All non-desktop tools succeeded.\"\ndone\n"));
 
         using (var session = new AgentSession(toolModel, toolWire, toolDesktop, overlay, NullTelemetrySink.Instance, archive, memory, clock: clock.Now))
         {
-            AgentTurnReport r = await session.SubmitTurnAsync("memory wait recall", fromVoice: true);
+            AgentTurnReport r = await session.SubmitTurnAsync("memory sleep recall", fromVoice: true);
             check(r.Completed && r.StepsExecuted == 4 && toolDesktop.ExecutedCommands.Count == 0,
-                "memory, wait, and recall_screen execute with zero desktop input actions");
+                "memory, sleep, and recall_screen execute with zero desktop input actions");
         }
 
         check(toolDesktop.WaitCalls.Count == 1 && toolDesktop.WaitCalls[0] == 250,
-            "wait delegates to WaitForSettleAsync with requested duration");
+            "sleep delegates to WaitForEarlyExitAsync with requested duration");
 
         check(memory.ReadMemory("prefs.md").Contains("theme=dark", StringComparison.Ordinal) &&
               toolWire.FormatCalls.Count == 3 &&
@@ -1214,7 +1214,7 @@ public static class AgentLoopAndStorageTests
         {
             "move", "click", "hold", "release", "text", "press_keys", "hotkey", "scroll",
             "open_app", "open_url", "list_windows", "focus_window", "read_clipboard", "write_clipboard",
-            "see_screen", "zoom", "recall_screen", "wait", "read_memory", "patch_memory",
+            "see_screen", "zoom", "recall_screen", "sleep", "read_memory", "patch_memory",
             "highlight", "show_card", "clear_cards", "clear_highlights", "label", "clear_overlay",
             "say", "done"
         };
@@ -1351,7 +1351,7 @@ public static class AgentLoopAndStorageTests
                     "hold" => new WireCommand(idx, line, "hold", new HoldAction(parts.Length > 1 ? parts[1] : "left")),
                     "release" => new WireCommand(idx, line, "release", new ReleaseAction()),
                     "text" => new WireCommand(idx, line, "text", new TextAction(line.Length > 5 ? line[5..] : string.Empty)),
-                    "wait" => new WireCommand(idx, line, "wait", new WaitAction(int.Parse(parts[1], CultureInfo.InvariantCulture))),
+                    "sleep" => new WireCommand(idx, line, "sleep", new SleepAction(int.Parse(parts[1], CultureInfo.InvariantCulture), parts.Length > 2 && parts[2].Equals("hard", StringComparison.OrdinalIgnoreCase))),
                     "see_screen" => new WireCommand(idx, line, "see_screen", new SeeScreenAction(parts.Length > 1 && parts[1] == "high")),
                     "zoom" => new WireCommand(idx, line, "zoom", new ZoomAction(
                         double.Parse(parts[1], CultureInfo.InvariantCulture),

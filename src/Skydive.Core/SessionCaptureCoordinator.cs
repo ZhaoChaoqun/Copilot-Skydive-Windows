@@ -2,11 +2,31 @@ using System.Diagnostics;
 
 namespace Skydive.Core;
 
+public enum SearchLauncherWindowSource
+{
+    ClassicSearch,
+    ModernOverlay
+}
+
+public sealed record SearchLauncherWindowMatch(nint Handle, SearchLauncherWindowSource Source);
+
+public sealed record SearchLauncherWindowSnapshot(
+    IReadOnlySet<nint> ClassicWindowHandles,
+    IReadOnlySet<nint> OverlayWindowHandles)
+{
+    public static SearchLauncherWindowSnapshot Empty { get; } = new(
+        new HashSet<nint>(),
+        new HashSet<nint>());
+
+    public bool IsVisible => ClassicWindowHandles.Count > 0 || OverlayWindowHandles.Count > 0;
+}
+
 /// <summary>
 /// Focused coordinator for frame capture, atomic Issue #35 display-switch synchronization,
 /// uncomposed backdrop preservation (#27), prewarmed voice frame staleness/race protection (#29),
-/// Windows Search launcher (`Win+S` / `search`) focus verification (#29), multi-display continuation strip
-/// cadence (#31), and batch screenshot selection (aligned with macOS PR #41 `SessionCaptureCoordinator`).
+/// Windows Search launcher (`Win+S` / `search`) pre-hotkey snapshot focus verification (#29 + PR #47),
+/// multi-display continuation strip cadence (#31), and batch screenshot selection
+/// (aligned with macOS PR #41 + PR #47 `SessionCaptureCoordinator`).
 /// </summary>
 public sealed class SessionCaptureCoordinator
 {
@@ -121,7 +141,7 @@ public sealed class SessionCaptureCoordinator
             return false;
         if (current is MoveAction && next is ClickAction or HoldAction)
             return true;
-        if (next is WaitAction && current is not (WaitAction or InspectAction))
+        if (next is SleepAction && current is not (SleepAction or InspectAction))
         {
             string? toolName = current switch
             {
@@ -340,25 +360,93 @@ public sealed class SessionCaptureCoordinator
     }
 
     /// <summary>
+    /// Guard 2 (aligned 1:1 with macOS PR #47 `isSpotlightVisibleAfterHotkey`):
+    /// Evaluates post-hotkey search launcher visibility against the pre-hotkey snapshot so a
+    /// pre-existing unrelated modern overlay window cannot trigger a false positive when
+    /// `hotkey search` failed to open a new overlay, while fresh opens and already-open classic search pass cleanly.
+    /// Fails closed for modern overlay windows when <paramref name="preSnapshot"/> is <c>null</c>
+    /// (pre-hotkey Win32 window enumeration failed).
+    /// </summary>
+    public static bool IsSearchLauncherVisibleAfterHotkey(
+        SearchLauncherWindowSnapshot? preSnapshot,
+        SearchLauncherWindowSnapshot postSnapshot)
+    {
+        ArgumentNullException.ThrowIfNull(postSnapshot);
+        if (postSnapshot.ClassicWindowHandles.Count > 0)
+            return true;
+        if (preSnapshot is null)
+            return false;
+
+        foreach (nint handle in postSnapshot.OverlayWindowHandles)
+        {
+            if (!preSnapshot.OverlayWindowHandles.Contains(handle))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Deterministic polling verification that Windows Search overlay (`Win+S` / `hotkey search`) visibly opened
-    /// before trailing keyboard/text commands run in the same batch (PR #32 Issue #29).
+    /// before trailing keyboard/text commands run in the same batch (PR #32 Issue #29 + PR #47 Guard 2 snapshot).
     /// Returns <c>null</c> when verification is not active (e.g. minimal headless desktop mocks),
     /// <c>true</c> when the launcher overlay became visible, or <c>false</c> when timed out or cancelled.
     /// </summary>
     public async Task<bool?> VerifySearchLauncherVisibleAsync(
         AdaptiveWaitController waitController,
         long epoch,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool usePreHotkeySnapshot = false,
+        SearchLauncherWindowSnapshot? preHotkeySnapshot = null)
     {
+        int pollMs = Math.Max(1, _options.SearchLauncherVerificationPollIntervalMs);
+        int timeoutMs = Math.Max(pollMs, _options.SearchLauncherVerificationTimeoutMs);
+        int maxIntervals = Math.Max(1, timeoutMs / pollMs);
+
+        if (usePreHotkeySnapshot)
+        {
+            var remainingPreOverlay = preHotkeySnapshot is not null
+                ? new HashSet<nint>(preHotkeySnapshot.OverlayWindowHandles)
+                : null;
+
+            for (int attempt = 0; attempt <= maxIntervals; attempt++)
+            {
+                if (ct.IsCancellationRequested || waitController.EpochCoordinator.CurrentEpoch != epoch)
+                    return false;
+
+                var (active, current) = _desktop.CaptureSearchLauncherSnapshot();
+                if (!active)
+                    return null;
+
+                if (current is not null)
+                {
+                    // Only intersect when Win32 enumeration succeeded; a transient null query failure must never
+                    // wipe remainingPreOverlay and misclassify a pre-existing overlay window as newly opened!
+                    if (remainingPreOverlay is not null)
+                        remainingPreOverlay.IntersectWith(current.OverlayWindowHandles);
+
+                    SearchLauncherWindowSnapshot? effectivePre = preHotkeySnapshot is not null
+                        ? new SearchLauncherWindowSnapshot(preHotkeySnapshot.ClassicWindowHandles, remainingPreOverlay!)
+                        : null;
+                    if (IsSearchLauncherVisibleAfterHotkey(effectivePre, current))
+                        return true;
+                }
+
+                if (attempt < maxIntervals)
+                {
+                    bool completed = await waitController.SleepCheckingEpochAsync(pollMs, epoch, ct).ConfigureAwait(false);
+                    if (!completed)
+                        return false;
+                }
+            }
+
+            return false;
+        }
+
         bool? initial = _desktop.CheckSearchLauncherVisible();
         if (initial is null)
             return null;
         if (initial.Value)
             return true;
-
-        int pollMs = Math.Max(1, _options.SearchLauncherVerificationPollIntervalMs);
-        int timeoutMs = Math.Max(pollMs, _options.SearchLauncherVerificationTimeoutMs);
-        int maxIntervals = Math.Max(1, timeoutMs / pollMs);
 
         for (int attempt = 1; attempt <= maxIntervals; attempt++)
         {

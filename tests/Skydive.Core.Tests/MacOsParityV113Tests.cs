@@ -44,7 +44,7 @@ public static class MacOsParityV113Tests
             ("正在打开应用 hotkey spotlight", "正在打开应用", "hotkey", "hotkey spotlight"),
             ("Ready! press enter", "Ready!", "press", "press enter"),
             ("Clicking target: click left", "Clicking target:", "click", "click left"),
-            ("Waiting briefly. sleep 250", "Waiting briefly.", "wait", "sleep 250"),
+            ("Waiting briefly. sleep 250", "Waiting briefly.", "sleep", "sleep 250"),
             ("Typing query. text Notes", "Typing query.", "text", "text Notes"),
             ("我先打开应用。text Notes", "我先打开应用。", "text", "text Notes"),
             ("现在输入：text Notes", "现在输入：", "text", "text Notes"),

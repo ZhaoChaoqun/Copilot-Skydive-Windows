@@ -223,6 +223,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     private readonly Dispatcher _dispatcher;
     private readonly Dictionary<string, (string? Color, string? Background)> _pillContrastCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ClickEffectRippleStore _clickRippleStore = new(ClickEffectStyle.Aurora);
+    private readonly InkLayerEngine _inkLayer = new();
     private volatile DesktopCanvasWindow? _canvas;
     private volatile AgentCursorWindow? _cursor;
     private volatile bool _overlayCapturable = ScreenCaptureService.DefaultOverlayCapturable;
@@ -236,6 +237,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     private bool _disposed;
 
     public nint ActiveDisplayHandle => _activeDisplayHandle;
+    public InkLayerEngine InkLayer => _inkLayer;
     public ClickEffectRippleStore ClickRipples => _clickRippleStore;
     public ClickEffectStyle ClickEffectStyle
     {
@@ -312,8 +314,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             return ToolExecutionResult.Failure("overlay_disposed", "Overlay presenter is no longer active.");
 
         ScreenshotMap? map = ResolveScreenshotMap(activeFrame);
+        if (map is { ImageWidth: > 0, ImageHeight: > 0 } m)
+            _inkLayer.PictureSize = (m.ImageWidth, m.ImageHeight);
+        else if (activeFrame is { ImageWidth: > 0, ImageHeight: > 0 } f)
+            _inkLayer.PictureSize = (f.ImageWidth, f.ImageHeight);
 
-        if (AnimateStrokes && command.Action is DrawShapeAction shape)
+        if (AnimateStrokes && command.Action is DrawShapeAction { Gesture: InkGestureKind.Stroke } shape)
             return await ApplyAnimatedShapeAsync(shape, map, ct).ConfigureAwait(false);
 
         return await InvokeOnUiAsync(() => ApplyOverlayOnUi(command, map, activeFrame), ct).ConfigureAwait(false);
@@ -648,6 +654,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     public void SetActiveDisplay(nint displayHandle)
     {
         _activeDisplayHandle = displayHandle;
+        _inkLayer.ActiveDisplayHandle = displayHandle;
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 
@@ -675,6 +682,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             return false;
         }
 
+        _inkLayer.RemoveStrokesById(shapeIds);
         return _canvas?.RemoveShapeGroup(shapeIds) ?? false;
     }
 
@@ -777,6 +785,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         _inkBgExplicitOff = false;
         _inkBgColor = null;
         _pillContrastCache.Clear();
+        _inkLayer.ResetAll();
     }
 
     public void ClearAll()
@@ -856,6 +865,38 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
             case InkBackgroundAction inkBg:
             {
+                if (inkBg.Gesture is InkGestureKind.Down or InkGestureKind.Move or InkGestureKind.Up)
+                {
+                    var outcome = _inkLayer.Execute(new InkCommandRequest(
+                        InkToolKind.Bg,
+                        inkBg.Gesture,
+                        inkBg.InkPoints ?? [],
+                        Color: inkBg.Color,
+                        Size: inkBg.Size,
+                        Speed: inkBg.Speed));
+                    var strokeToProject = outcome.CommittedStroke ?? outcome.ActiveStroke;
+                    if (strokeToProject is not null && strokeToProject.Points.Count > 0)
+                    {
+                        var mappedPts = strokeToProject.Points.Select(p => MapPoint(p.X, p.Y, map)).ToList();
+                        var shapeAction = new DrawShapeAction(
+                            Kind: "pen",
+                            Points: mappedPts,
+                            Color: strokeToProject.Color ?? "white",
+                            StrokeWidth: strokeToProject.LineWidth,
+                            Id: strokeToProject.Id,
+                            Group: strokeToProject.Group,
+                            CanvasId: strokeToProject.CanvasId);
+                        EnsureCanvasOnUi().DrawShape(shapeAction, pushUndo: outcome.CommittedStroke is not null);
+                    }
+                    return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                    {
+                        ok = true,
+                        tool = "ink_bg",
+                        gesture = inkBg.Gesture.ToString().ToLowerInvariant(),
+                        summary = outcome.Summary
+                    }));
+                }
+
                 if (inkBg.Enabled)
                 {
                     _inkBgOn = true;
@@ -874,6 +915,22 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     tool = "ink_bg",
                     enabled = inkBg.Enabled,
                     color = _inkBgColor
+                }));
+            }
+
+            case InkSelectionAction selection:
+            {
+                var outcome = _inkLayer.Execute(new InkCommandRequest(
+                    InkToolKind.Selection,
+                    selection.Gesture,
+                    selection.Points));
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    tool = "ink_selection",
+                    gesture = selection.Gesture.ToString().ToLowerInvariant(),
+                    selected = _inkLayer.Selection.SelectedStrokeIds.Count,
+                    summary = outcome.Summary
                 }));
             }
 
@@ -1026,6 +1083,53 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
             case DrawShapeAction shape:
             {
+                if (shape.Gesture != InkGestureKind.Stroke && InkLayerEngine.TryParsePenTool(shape.Kind, out var penTool))
+                {
+                    var inkPoints = shape.InkPoints ?? shape.Points.Select(static p => new InkPoint(p.X, p.Y)).ToArray();
+                    var outcome = _inkLayer.Execute(new InkCommandRequest(
+                        penTool,
+                        shape.Gesture,
+                        inkPoints,
+                        Color: shape.Color,
+                        Size: shape.StrokeWidth,
+                        Speed: shape.Speed,
+                        Id: shape.Id,
+                        Group: shape.Group,
+                        CanvasId: shape.CanvasId));
+
+                    var stroke = outcome.CommittedStroke ?? outcome.ActiveStroke;
+                    string? projectedId = stroke?.Id;
+                    int pointCount = stroke?.Points.Count ?? 0;
+                    if (stroke is not null && stroke.Points.Count > 0)
+                    {
+                        var mappedStrokePts = new List<(double X, double Y)>(stroke.Points.Count);
+                        foreach (var pt in stroke.Points)
+                            mappedStrokePts.Add(MapPoint(pt.X, pt.Y, map));
+
+                        var translatedStroke = new DrawShapeAction(
+                            Kind: InkLayerEngine.ToolName(stroke.Tool),
+                            Points: mappedStrokePts,
+                            Color: stroke.Color,
+                            StrokeWidth: stroke.LineWidth,
+                            Id: stroke.Id,
+                            Group: stroke.Group,
+                            CanvasId: stroke.CanvasId,
+                            Speed: stroke.Speed);
+                        projectedId = EnsureCanvasOnUi().DrawShape(translatedStroke, pushUndo: outcome.CommittedStroke is not null);
+                    }
+
+                    return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                    {
+                        ok = true,
+                        tool = "draw_shape",
+                        id = projectedId,
+                        kind = shape.Kind,
+                        gesture = shape.Gesture.ToString().ToLowerInvariant(),
+                        points = pointCount,
+                        summary = outcome.Summary
+                    }));
+                }
+
                 var mappedPoints = new List<(double X, double Y)>(shape.Points.Count);
                 foreach (var pt in shape.Points)
                     mappedPoints.Add(MapPoint(pt.X, pt.Y, map));
@@ -1046,6 +1150,38 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
             case EraserAction eraser:
             {
+                if (eraser.Gesture != InkGestureKind.Stroke)
+                {
+                    var inkPts = eraser.InkPoints ?? eraser.Points.Select(static p => new InkPoint(p.X, p.Y)).ToArray();
+                    var outcome = _inkLayer.Execute(new InkCommandRequest(
+                        InkToolKind.Eraser,
+                        eraser.Gesture,
+                        inkPts,
+                        Size: eraser.Width,
+                        CanvasId: eraser.CanvasId));
+                    int removedCount = 0;
+                    if (outcome.ErasedStrokeIds is { Count: > 0 } ids)
+                    {
+                        var idSet = new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
+                        if (_canvas?.RemoveShapeGroup(idSet) == true)
+                            removedCount += ids.Count;
+                    }
+                    if (eraser.Points.Count > 0)
+                    {
+                        var mappedEraserPts = eraser.Points.Select(p => MapPoint(p.X, p.Y, map)).ToList();
+                        double mappedW = MapScalarLength(eraser.Width, map);
+                        removedCount += _canvas?.Erase(eraser with { Points = mappedEraserPts, Width = mappedW }) ?? 0;
+                    }
+                    return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                    {
+                        ok = true,
+                        tool = "eraser",
+                        gesture = eraser.Gesture.ToString().ToLowerInvariant(),
+                        erased = removedCount,
+                        summary = outcome.Summary
+                    }));
+                }
+
                 var mappedPoints = new List<(double X, double Y)>(eraser.Points.Count);
                 foreach (var pt in eraser.Points)
                     mappedPoints.Add(MapPoint(pt.X, pt.Y, map));

@@ -86,11 +86,12 @@ public sealed record RecallScreenAction(
     int? LastSeconds = null,
     string? StartTime = null,
     string? EndTime = null) : WireAction;
-public sealed record WaitAction(int Milliseconds) : WireAction;
+public sealed record SleepAction(int Milliseconds, bool Hard = false) : WireAction;
 public sealed record ReadClipboardAction() : WireAction;
 public sealed record WriteClipboardAction(string Text) : WireAction;
 public sealed record ReadMemoryAction(string? FileName = null) : WireAction;
 public sealed record PatchMemoryAction(string FileName, string Content, string Mode = "append") : WireAction;
+public sealed record ApplyPatchAction(string PatchText) : WireAction;
 
 public sealed record SayAction(
     string Text,
@@ -128,7 +129,42 @@ public sealed record LabelAction(
     bool IsInkText = false,
     bool BackgroundEnabled = true,
     bool ExplicitBackground = false) : WireAction;
-public sealed record InkBackgroundAction(bool Enabled, string? Color = null) : WireAction;
+public enum InkToolKind
+{
+    Pen,
+    Pen2,
+    Pen3,
+    Pen4,
+    Pen5,
+    Pen6,
+    Pen7,
+    Eraser,
+    Bg,
+    Selection
+}
+
+public enum InkGestureKind
+{
+    Stroke,
+    Down,
+    Move,
+    Up,
+    On,
+    Off
+}
+
+public readonly record struct InkPoint(double X, double Y, bool RelativeX = false, bool RelativeY = false)
+{
+    public bool IsAbsolute => !RelativeX && !RelativeY;
+}
+
+public sealed record InkBackgroundAction(
+    bool Enabled,
+    string? Color = null,
+    InkGestureKind Gesture = InkGestureKind.On,
+    IReadOnlyList<InkPoint>? InkPoints = null,
+    double? Size = null,
+    double? Speed = null) : WireAction;
 public sealed record ClearLabelsAction() : WireAction;
 public sealed record DrawShapeAction(
     string Kind,
@@ -142,12 +178,19 @@ public sealed record DrawShapeAction(
     string? Id = null,
     string? Group = null,
     string? CanvasId = null,
-    double? Speed = null) : WireAction;
+    double? Speed = null,
+    InkGestureKind Gesture = InkGestureKind.Stroke,
+    IReadOnlyList<InkPoint>? InkPoints = null) : WireAction;
 public sealed record EraserAction(
     IReadOnlyList<(double X, double Y)> Points,
     double Width = 18.0,
     string? TargetIdOrGroup = null,
-    string? CanvasId = null) : WireAction;
+    string? CanvasId = null,
+    InkGestureKind Gesture = InkGestureKind.Stroke,
+    IReadOnlyList<InkPoint>? InkPoints = null) : WireAction;
+public sealed record InkSelectionAction(
+    InkGestureKind Gesture,
+    IReadOnlyList<InkPoint> Points) : WireAction;
 public sealed record PlatterAction(
     double X1,
     double Y1,
@@ -283,6 +326,13 @@ public interface IDesktopEnvironment
     /// </summary>
     bool? CheckSearchLauncherVisible() => null;
     /// <summary>
+    /// Optional pre/post-hotkey search launcher window snapshot for hardened Guard 2 verification (PR #47).
+    /// Returns <c>(Active: false, Snapshot: null)</c> when snapshot verification is not configured,
+    /// <c>(Active: true, Snapshot: null)</c> when Win32 enumeration transiently failed (fails closed for overlays),
+    /// or <c>(Active: true, Snapshot: snapshot)</c> when a valid window snapshot was captured.
+    /// </summary>
+    (bool Active, SearchLauncherWindowSnapshot? Snapshot) CaptureSearchLauncherSnapshot() => (false, null);
+    /// <summary>
     /// Returns the latest fresh 32x20 luma thumbnail sample from the live capture stream without forcing JPEG encoding,
     /// or <c>null</c> when stream thumbnails are unavailable.
     /// </summary>
@@ -396,6 +446,14 @@ public interface IWireProtocol
     IWireStreamParser CreateStreamParser();
     IWireStreamParser CreateResilientStreamParser() => CreateStreamParser();
     string BuildSystemPrompt(IReadOnlyCollection<string> enabledTools, int imageWidth, int imageHeight, string? visibleOverlaysSummary = null);
+    string BuildSystemPrompt(
+        IReadOnlyCollection<string> enabledTools,
+        int imageWidth,
+        int imageHeight,
+        string? visibleOverlaysSummary,
+        string? memorySnapshot,
+        string? userCustomInstructions = null) =>
+        BuildSystemPrompt(enabledTools, imageWidth, imageHeight, visibleOverlaysSummary);
     string BuildTurnHeader(
         DateTimeOffset nowUtc,
         double monotonicSeconds,
@@ -408,7 +466,8 @@ public interface IWireProtocol
         string? inputSource = null,
         PixelRect? composerPictureRect = null,
         string? multiDisplaySummary = null,
-        string? interruptedActionsSummary = null) => string.Empty;
+        string? interruptedActionsSummary = null,
+        IReadOnlyList<string>? memoryUpdateNotices = null) => string.Empty;
     string FormatWireResults(
         IReadOnlyList<WireLineResult> results,
         bool hasScreenshot,

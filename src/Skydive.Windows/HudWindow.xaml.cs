@@ -14,6 +14,14 @@ using Skydive.Core;
 
 namespace Skydive.Windows;
 
+public enum SkydiveHudMode
+{
+    IdleCapsule,
+    Composing,
+    ListeningOrb,
+    WorkingOrb
+}
+
 public partial class HudWindow : Window
 {
     internal MainWindow Panel { get; }
@@ -35,6 +43,8 @@ public partial class HudWindow : Window
     private SkydiveOrbRenderCadence _currentOrbCadence = SkydiveOrbRenderCadence.Paused;
     private DateTimeOffset _lastEscUtc = DateTimeOffset.MinValue;
     private double _center;
+    private double _anchorTop;
+    private ulong _layoutTransitionGeneration;
     private bool _panelClosed;
     private Point _orbDownPos;
     private bool _orbDragged;
@@ -58,7 +68,8 @@ public partial class HudWindow : Window
             Interval = TimeSpan.FromSeconds(1.0 / SkydiveOrbRenderCadence.ActiveFps)
         };
         _orbFrameTimer.Tick += OnOrbFrameTick;
-        Top = work.Top + 8;
+        _anchorTop = work.Top + 8;
+        Top = _anchorTop;
         Panel = assistant == null ? new MainWindow() : new MainWindow(assistant);
         // Keep the existing display/suspend hooks active even before the tools are first shown.
         new WindowInteropHelper(Panel).EnsureHandle();
@@ -170,6 +181,7 @@ public partial class HudWindow : Window
         _tray.DisplaySelectionChanged += hMonitor => Dispatcher.InvokeAsync(() => _agentHost.TargetMonitorHandle = hMonitor);
         _tray.EmergencyStopRequested += () => Dispatcher.InvokeAsync(async () => await HandleStopAsync());
         _tray.ClearOverlaysRequested += () => Dispatcher.InvokeAsync(() => _ = _agentHost.ClearOverlaysAsync());
+        _tray.OpenMemoryNotesRequested += () => Dispatcher.InvokeAsync(() => _agentHost.OpenMemoryNotesWindow());
         _tray.OpenLogsRequested += () => Dispatcher.InvokeAsync(() => _agentHost.OpenLogsAndReplayFolder());
         _tray.OpenFullPanelRequested += () => Dispatcher.InvokeAsync(() => OpenPanel());
         _tray.ExitRequested += () => Dispatcher.InvokeAsync(Close);
@@ -258,6 +270,21 @@ public partial class HudWindow : Window
     internal SkydiveOrbRenderCadence CurrentOrbCadence => _currentOrbCadence;
     internal bool IsOrbAnimationTimerRunning => _orbFrameTimer.IsEnabled;
     internal double CurrentOrbSmoothedAudioForTesting => _audioEma.Smoothed;
+    internal Rect CurrentHudBoundsForTesting => new(Left, Top, ActualWidth, ActualHeight);
+    internal double AnchorCenterXForTesting => _center;
+    internal double AnchorTopYForTesting => _anchorTop;
+    internal SkydiveHudMode CurrentHudModeForTesting
+    {
+        get
+        {
+            if (Editor.Visibility == Visibility.Visible)
+                return SkydiveHudMode.Composing;
+            if (ActiveOrbHost.Visibility == Visibility.Visible)
+                return _orbWorkingVisual ? SkydiveHudMode.WorkingOrb : SkydiveHudMode.ListeningOrb;
+            return SkydiveHudMode.IdleCapsule;
+        }
+    }
+    internal void SetEditorForTesting(bool open) => SetEditor(open);
 
     internal void ApplyAudioLevelForTesting(float rms, float peak) => UpdateAudioReactivity(rms, peak);
     internal void SetVoiceDormantForTesting(bool dormant) => SetVoiceDormant(dormant);
@@ -453,6 +480,46 @@ public partial class HudWindow : Window
         }
 
         UpdateActions();
+        ReconcileHudLayoutSynchronously();
+    }
+
+    /// <summary>
+    /// Synchronously resolves WPF layout &amp; top-center bounds whenever HUD mode changes
+    /// (aligned with macOS PR #44 ComposerPanelController synchronous expansion on `.workingOrb -> .idleCapsule`),
+    /// eliminating transient narrow orb clipping while keeping top-center anchor invariant.
+    /// </summary>
+    private void ReconcileHudLayoutSynchronously()
+    {
+        unchecked { _layoutTransitionGeneration++; }
+        ulong generation = _layoutTransitionGeneration;
+
+        if (IsVisible)
+        {
+            InvalidateMeasure();
+            UpdateLayout();
+            AlignHudAroundAnchor();
+        }
+
+        _ = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            if (_layoutTransitionGeneration != generation || !IsVisible)
+                return;
+            AlignHudAroundAnchor();
+        });
+    }
+
+    private void AlignHudAroundAnchor()
+    {
+        double width = ActualWidth;
+        if (!double.IsFinite(width) || width <= 0)
+            return;
+
+        var work = SystemParameters.WorkArea;
+        double clampedLeft = Math.Clamp(_center - width / 2.0, work.Left, Math.Max(work.Left, work.Right - width));
+        if (Math.Abs(Left - clampedLeft) > 0.25)
+            Left = clampedLeft;
+        if (double.IsFinite(_anchorTop) && Math.Abs(Top - _anchorTop) > 0.25)
+            Top = _anchorTop;
     }
 
     private void SyncSchemeB1OrbVisual(bool isWorking, bool isMuted)
@@ -556,6 +623,8 @@ public partial class HudWindow : Window
     {
         var work = SystemParameters.WorkArea;
         Left = Math.Clamp(_center - e.NewSize.Width / 2, work.Left, Math.Max(work.Left, work.Right - e.NewSize.Width));
+        if (double.IsFinite(_anchorTop) && Math.Abs(Top - _anchorTop) > 0.25)
+            Top = _anchorTop;
     }
 
     private void DragOrb(object sender, MouseButtonEventArgs e)
@@ -563,6 +632,7 @@ public partial class HudWindow : Window
         if (e.LeftButton != MouseButtonState.Pressed) return;
         DragMove();
         _center = Left + ActualWidth / 2;
+        _anchorTop = Top;
     }
 
     private async void OrbMouseDown(object sender, MouseButtonEventArgs e)
@@ -580,6 +650,7 @@ public partial class HudWindow : Window
             _orbDragged = true;
         }
         _center = Left + ActualWidth / 2;
+        _anchorTop = Top;
         if (!_orbDragged)
             await HandleStopAsync();
     }
@@ -797,6 +868,8 @@ public partial class HudWindow : Window
     }
 
     private void ClearOverlays(object sender, RoutedEventArgs e) => _ = _agentHost?.ClearOverlaysAsync();
+
+    private void OpenMemoryNotes(object sender, RoutedEventArgs e) => _agentHost?.OpenMemoryNotesWindow();
 
     private void OpenLogs(object sender, RoutedEventArgs e) => _agentHost?.OpenLogsAndReplayFolder();
 

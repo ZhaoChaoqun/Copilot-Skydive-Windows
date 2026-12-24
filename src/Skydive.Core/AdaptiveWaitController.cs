@@ -62,8 +62,8 @@ public sealed class TurnEpochCoordinator
 }
 
 /// <summary>
-/// Pure, app-agnostic early-exit detector for long `sleep` / `wait` durations (&gt;= 500ms)
-/// using only foreground PID transitions and 32x20 luma thumbnail MAD (aligned 1:1 with macOS PR #41 `EarlyExitWaitDetector`).
+/// Pure, app-agnostic early-exit detector for long `sleep` durations (&gt;= 500ms)
+/// using only foreground PID transitions and 32x20 luma thumbnail MAD (aligned 1:1 with macOS PR #41 + PR #47 `EarlyExitWaitDetector`).
 /// </summary>
 public struct EarlyExitWaitDetector
 {
@@ -162,10 +162,44 @@ public struct EarlyExitWaitDetector
     }
 }
 
+public enum SleepExitReason
+{
+    Completed,
+    EarlyExit,
+    Cancelled
+}
+
+public sealed record SleepExecutionOutcome(
+    double RequestedMs,
+    double ActualMs,
+    bool RequestedHard,
+    bool EffectiveHard,
+    bool EarlyExited,
+    SleepExitReason ExitReason)
+{
+    public string ExitReasonTag => ExitReason switch
+    {
+        SleepExitReason.EarlyExit => "early_exit",
+        SleepExitReason.Cancelled => "cancelled",
+        _ => "completed"
+    };
+
+    public Dictionary<string, object?> ToTelemetryFields() => new()
+    {
+        ["requested_mode"] = RequestedHard ? "hard" : "soft",
+        ["effective_mode"] = EffectiveHard ? "hard" : "soft",
+        ["requested_ms"] = (int)Math.Round(RequestedMs),
+        ["actual_ms"] = (int)Math.Round(ActualMs),
+        ["saved_ms"] = Math.Max(0, (int)Math.Round(RequestedMs - ActualMs)),
+        ["early_exited"] = EarlyExited,
+        ["exit_reason"] = ExitReasonTag
+    };
+}
+
 /// <summary>
-/// Focused coordinator for turn-epoch sleeps, deduplicated 25ms/30ms/80ms inter-command pacing,
+/// Focused coordinator for turn-epoch sleeps, `sleep &lt;ms&gt; [hard]` execution, deduplicated 25ms/30ms/80ms inter-command pacing,
 /// motion-stabilized early post-action capture, and guarded rapid-press micro-batch watchdog state
-/// (aligned with macOS PR #36 + PR #41 `AdaptiveWaitController`).
+/// (aligned with macOS PR #36 + PR #41 + PR #47 `AdaptiveWaitController`).
 /// </summary>
 public sealed class AdaptiveWaitController
 {
@@ -208,7 +242,7 @@ public sealed class AdaptiveWaitController
         WireAction next,
         IReadOnlyCollection<string>? heldInputs = null)
     {
-        if (next is WaitAction or SayAction or DoneAction or TaskActivateAction or TaskDismissAction or TaskFinishAction)
+        if (next is SleepAction or SayAction or DoneAction or TaskActivateAction or TaskDismissAction or TaskFinishAction)
             return 0;
 
         if (current is MoveAction && next is ClickAction or HoldAction or ReleaseAction)
@@ -289,6 +323,127 @@ public sealed class AdaptiveWaitController
         {
             _epochCoordinator.UnregisterCancelHandler(token.Value);
         }
+    }
+
+    /// <summary>
+    /// Executes an epoch-interruptible `sleep &lt;ms&gt; [hard]` (aligned 1:1 with macOS PR #47 `performAdaptiveSleep`):
+    /// - When <paramref name="hard"/> is <c>true</c> OR <paramref name="requestedMs"/> &lt; 500ms, performs strict literal
+    ///   sleep via <see cref="SleepCheckingEpochAsync"/> and NEVER invokes <see cref="EarlyExitWaitDetector"/>.
+    /// - When <paramref name="hard"/> is <c>false</c> AND <paramref name="requestedMs"/> &gt;= 500ms, polls
+    ///   <see cref="EarlyExitWaitDetector"/> every 100ms using only foreground PID + 32x20 luma thumbnails.
+    /// </summary>
+    public async Task<SleepExecutionOutcome> PerformAdaptiveSleepAsync(
+        int requestedMs,
+        bool hard,
+        long expectedEpoch,
+        CancellationToken ct,
+        Func<int?>? frontmostPidProvider = null,
+        Func<byte[]?>? streamThumbnailProvider = null)
+    {
+        double reqMs = Math.Max(0.0, requestedMs);
+        bool effectiveHard = hard || reqMs < EarlyExitWaitDetector.ActivationThresholdMs;
+        bool IsAborted() => ct.IsCancellationRequested || _epochCoordinator.CurrentEpoch != expectedEpoch;
+
+        if (IsAborted())
+        {
+            return new SleepExecutionOutcome(
+                RequestedMs: reqMs,
+                ActualMs: 0.0,
+                RequestedHard: hard,
+                EffectiveHard: effectiveHard,
+                EarlyExited: false,
+                ExitReason: SleepExitReason.Cancelled);
+        }
+
+        var sw = Stopwatch.StartNew();
+        if (effectiveHard)
+        {
+            bool completed = requestedMs > 0
+                ? await SleepCheckingEpochAsync(requestedMs, expectedEpoch, ct).ConfigureAwait(false)
+                : !IsAborted();
+            double actualMs = sw.Elapsed.TotalMilliseconds;
+            return new SleepExecutionOutcome(
+                RequestedMs: reqMs,
+                ActualMs: actualMs,
+                RequestedHard: hard,
+                EffectiveHard: true,
+                EarlyExited: false,
+                ExitReason: (completed && !IsAborted()) ? SleepExitReason.Completed : SleepExitReason.Cancelled);
+        }
+
+        Func<int?> resolvePid = frontmostPidProvider ?? (() =>
+        {
+            int pid = _desktop.ActiveExternalProcessId;
+            return pid > 0 ? pid : null;
+        });
+        Func<byte[]?> resolveThumb = streamThumbnailProvider ?? (() => _desktop.GetLatestStreamThumbnail()?.Thumbnail);
+
+        int? basePid = resolvePid();
+        if (IsAborted())
+        {
+            return new SleepExecutionOutcome(
+                RequestedMs: reqMs,
+                ActualMs: sw.Elapsed.TotalMilliseconds,
+                RequestedHard: hard,
+                EffectiveHard: false,
+                EarlyExited: false,
+                ExitReason: SleepExitReason.Cancelled);
+        }
+
+        byte[]? baseThumb = resolveThumb();
+        var detector = new EarlyExitWaitDetector(basePid, baseThumb);
+        int pollMs = (int)EarlyExitWaitDetector.PollIntervalMs;
+
+        bool earlyExited = false;
+        bool cancelled = false;
+
+        while (!IsAborted())
+        {
+            double elapsedMs = sw.Elapsed.TotalMilliseconds;
+            double remainingMs = reqMs - elapsedMs;
+            if (remainingMs <= 0.5)
+                break;
+
+            int stepMs = Math.Max(1, Math.Min(pollMs, (int)Math.Ceiling(remainingMs)));
+            bool completedStep = await SleepCheckingEpochAsync(stepMs, expectedEpoch, ct).ConfigureAwait(false);
+            if (!completedStep || IsAborted())
+            {
+                cancelled = true;
+                break;
+            }
+
+            double nowElapsedMs = sw.Elapsed.TotalMilliseconds;
+            if (nowElapsedMs >= reqMs)
+                break;
+
+            int? curPid = resolvePid();
+            if (IsAborted())
+            {
+                cancelled = true;
+                break;
+            }
+
+            byte[]? curThumb = resolveThumb();
+            if (detector.Observe(nowElapsedMs, curPid, curThumb))
+            {
+                earlyExited = true;
+                break;
+            }
+        }
+
+        if (IsAborted() && !earlyExited)
+            cancelled = true;
+
+        var exitReason = earlyExited
+            ? SleepExitReason.EarlyExit
+            : (cancelled ? SleepExitReason.Cancelled : SleepExitReason.Completed);
+        return new SleepExecutionOutcome(
+            RequestedMs: reqMs,
+            ActualMs: sw.Elapsed.TotalMilliseconds,
+            RequestedHard: hard,
+            EffectiveHard: false,
+            EarlyExited: earlyExited,
+            ExitReason: exitReason);
     }
 
     /// <summary>
