@@ -415,13 +415,21 @@ public sealed partial class AgentSession
             if (!HasActiveTurn && !IsPromotingSpeculative)
             {
                 bool preemptedAwaitingFinal = _awaitingVoiceUtteranceFinal;
+                bool preemptedPriorUtterance = preemptedAwaitingFinal || _voiceUtteranceActive;
                 if (!string.IsNullOrEmpty(_activeUtteranceId))
                 {
                     RecordStoppedOrSupersededUtteranceIdLocked(_activeUtteranceId);
-                    if (preemptedAwaitingFinal)
+                    if (preemptedPriorUtterance)
                         RecordPreemptedUtteranceIdLocked(_activeUtteranceId);
                 }
-                else if (preemptedAwaitingFinal)
+                if (!string.IsNullOrEmpty(_activeVoiceTelemetryUtteranceId) &&
+                    !string.Equals(_activeVoiceTelemetryUtteranceId, assignedTelemetryUid, StringComparison.Ordinal))
+                {
+                    RecordStoppedOrSupersededUtteranceIdLocked(_activeVoiceTelemetryUtteranceId);
+                    if (preemptedPriorUtterance)
+                        RecordPreemptedUtteranceIdLocked(_activeVoiceTelemetryUtteranceId);
+                }
+                else if (preemptedAwaitingFinal && string.IsNullOrEmpty(_activeUtteranceId))
                 {
                     _pendingAnonymousPreemptedFinalCount++;
                 }
@@ -715,20 +723,33 @@ public sealed partial class AgentSession
         {
             if (!_voiceSessionActive || _voiceMuted)
                 return;
-            _voiceUtteranceActive = false;
-            shouldTransition = !HasActiveTurn && !IsPromotingSpeculative;
-            if (shouldTransition)
+            bool isStaleOrSuperseded = normalizedItemId is not null &&
+                (_stoppedOrSupersededUtteranceIds.Contains(normalizedItemId) ||
+                 _cancelledUtteranceIds.Contains(normalizedItemId) ||
+                 (_activeUtteranceId is not null && !string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal)));
+            if (isStaleOrSuperseded)
             {
-                _awaitingVoiceUtteranceFinal = true;
-                if (normalizedItemId is not null &&
-                    !_stoppedOrSupersededUtteranceIds.Contains(normalizedItemId) &&
-                    !_cancelledUtteranceIds.Contains(normalizedItemId))
-                {
-                    _activeUtteranceId = normalizedItemId;
-                }
+                // Out-of-order delayed stop for older utterance A after newer utterance B already started:
+                // emit voice.speech_stopped under A's own utterance_id without clobbering B's active state!
+                stoppedTelemetryUid = normalizedItemId;
+                shouldTransition = false;
+                currentPartial = string.Empty;
             }
-            stoppedTelemetryUid = _activeVoiceTelemetryUtteranceId ?? normalizedItemId;
-            currentPartial = _transcriptBuffer;
+            else
+            {
+                _voiceUtteranceActive = false;
+                shouldTransition = !HasActiveTurn && !IsPromotingSpeculative;
+                if (shouldTransition)
+                {
+                    _awaitingVoiceUtteranceFinal = true;
+                    if (normalizedItemId is not null)
+                        _activeUtteranceId = normalizedItemId;
+                }
+                stoppedTelemetryUid = (_activeUtteranceId is null && _activeVoiceTelemetryUtteranceId is not null)
+                    ? _activeVoiceTelemetryUtteranceId
+                    : (normalizedItemId ?? _activeVoiceTelemetryUtteranceId);
+                currentPartial = _transcriptBuffer;
+            }
         }
 
         if (!string.IsNullOrEmpty(stoppedTelemetryUid))
@@ -1078,8 +1099,8 @@ public sealed partial class AgentSession
             else
             {
                 bool matchesCurrent = normalizedItemId is null ||
-                                      _activeUtteranceId is null ||
-                                      string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal);
+                                      (_activeUtteranceId is not null &&
+                                       string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal));
                 immutableTelemetryUid = matchesCurrent
                     ? (_activeVoiceTelemetryUtteranceId ?? normalizedItemId)
                     : (normalizedItemId ?? _activeVoiceTelemetryUtteranceId);

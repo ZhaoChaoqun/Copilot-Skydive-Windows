@@ -252,6 +252,37 @@ internal static class V122TelemetryLineageTests
             check(finalReportC is { Completed: true } && uids is not null && uids.SequenceEqual(["u001", "u003"]),
                 "v1.22 PR96 R2 P1 #2: replayed deferred A(u001) after noise B(u002) barged-in by C(u003) preserves exact [u001, u003] lineage");
         }
+
+        // 6. Out-of-order delayed OnVoiceSpeechStopped(u001) after OnVoiceSpeechStarted(u002) MUST emit u001 without clobbering B(u002)!
+        {
+            var oooEvents = new List<(string Event, int Turn, Dictionary<string, object?> Fields)>();
+            using var oooSession = new AgentSession(
+                new V122Model((_, _) => Task.FromResult("say \"OK\"\ndone\n")),
+                SkydiveWireProtocol.Default,
+                new V122Desktop(),
+                new V122Overlay(),
+                new V122Telemetry(oooEvents),
+                new V122Archive(),
+                new V122Memory(),
+                new AgentSessionOptions { EnableInterCommandPacing = false });
+            oooSession.OnVoiceSessionStarted();
+            oooSession.OnVoiceSpeechStarted("u001");
+            oooSession.OnVoiceSpeechStarted("u002"); // B starts before A's async SpeechStopped callback fires!
+            oooSession.OnVoiceSpeechStopped(itemId: "u001"); // Delayed stop for A
+            var delayedStop = oooEvents.LastOrDefault(e => e.Event == "voice.speech_stopped");
+            bool delayedStopOk = delayedStop.Fields is not null && Equals(delayedStop.Fields["utterance_id"], "u001") &&
+                                 oooSession.ActiveUtteranceIdForTesting is null; // B stays active without being clobbered by A!
+            await oooSession.HandleVoiceFinalTranscriptAsync("Delayed A", itemId: "u001"); // Deferred as u001!
+            oooSession.OnVoiceSpeechStopped(itemId: "u002");
+            var stopB = oooEvents.LastOrDefault(e => e.Event == "voice.speech_stopped");
+            bool stopBOk = stopB.Fields is not null && Equals(stopB.Fields["utterance_id"], "u002") &&
+                           oooSession.ActiveUtteranceIdForTesting == "u002";
+            var bReport = await oooSession.HandleVoiceFinalTranscriptAsync("Hello B", itemId: "u002");
+            var bStart = oooEvents.LastOrDefault(e => e.Event == "turn.start");
+            var bUids = bStart.Fields?.GetValueOrDefault("utterance_ids") as IReadOnlyList<string>;
+            check(delayedStopOk && stopBOk && bReport is { Completed: true } && bUids is not null && bUids.SequenceEqual(["u001", "u002"]),
+                "v1.22 PR96 R2B: out-of-order delayed SpeechStopped(u001) after SpeechStarted(u002) emits u001, defers A(u001), and preserves active B(u002)");
+        }
     }
 
     private sealed class V122Desktop : IDesktopEnvironment
