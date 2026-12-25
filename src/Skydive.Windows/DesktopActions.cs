@@ -367,17 +367,19 @@ public sealed class DesktopActions
         if (IsInputAborted?.Invoke() == true)
             return ToolExecutionResult.Failure("input.user_takeover", "Aborted click after cursor warp due to physical user takeover.");
 
-        // PR #91 Round-1 P1: Re-verify live cursor stayed on target & target window remained safe right before button down
-        // so even a sub-threshold 10px user nudge during the 10ms settle never clicks the wrong control!
-        if (TryGetCurrentCursorPixel(out var liveAtClick) &&
-            (Math.Abs(liveAtClick.X - at.X) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx ||
-             Math.Abs(liveAtClick.Y - at.Y) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx))
+        // PR #91 Round-1/2 P1: Fail-closed live cursor check + target gate + final abort check right before button down!
+        if (!TryGetCurrentCursorPixel(out var liveAtClick) ||
+            Math.Abs(liveAtClick.X - at.X) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx ||
+            Math.Abs(liveAtClick.Y - at.Y) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx)
         {
-            return ToolExecutionResult.Failure("input.cursor_drifted", "Aborted click because cursor moved away from target before dispatch.");
+            return ToolExecutionResult.Failure("input.cursor_drifted", "Aborted click because cursor position could not be verified on target before dispatch.");
         }
         var postWarpGate = _actionGate.VerifyTargetAtPoint(at);
         if (!postWarpGate.Allowed)
             return ToolExecutionResult.Failure(postWarpGate.Code, postWarpGate.Message);
+        ct.ThrowIfCancellationRequested();
+        if (IsInputAborted?.Invoke() == true)
+            return ToolExecutionResult.Failure("input.user_takeover", "Aborted click right before dispatch due to physical user takeover or environment change.");
 
         var (downFlag, upFlag) = GetMouseButtonFlags(normalizedButton);
         SendMouseButtons(downFlag, upFlag);
@@ -425,15 +427,18 @@ public sealed class DesktopActions
                 ct.ThrowIfCancellationRequested();
                 if (IsInputAborted?.Invoke() == true)
                     return ToolExecutionResult.Failure("input.user_takeover", "Aborted hold after cursor warp due to physical user takeover.");
-                if (TryGetCurrentCursorPixel(out var liveAtHold) &&
-                    (Math.Abs(liveAtHold.X - pixel.X) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx ||
-                     Math.Abs(liveAtHold.Y - pixel.Y) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx))
+                if (!TryGetCurrentCursorPixel(out var liveAtHold) ||
+                    Math.Abs(liveAtHold.X - pixel.X) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx ||
+                    Math.Abs(liveAtHold.Y - pixel.Y) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx)
                 {
-                    return ToolExecutionResult.Failure("input.cursor_drifted", "Aborted hold because cursor moved away from target before dispatch.");
+                    return ToolExecutionResult.Failure("input.cursor_drifted", "Aborted hold because cursor position could not be verified on target before dispatch.");
                 }
                 var postHoldGate = _actionGate.VerifyTargetAtPoint(pixel);
                 if (!postHoldGate.Allowed)
                     return ToolExecutionResult.Failure(postHoldGate.Code, postHoldGate.Message);
+                ct.ThrowIfCancellationRequested();
+                if (IsInputAborted?.Invoke() == true)
+                    return ToolExecutionResult.Failure("input.user_takeover", "Aborted hold right before dispatch due to physical user takeover or environment change.");
             }
 
             var (downFlag, _) = GetMouseButtonFlags(normalizedButton);
@@ -815,15 +820,18 @@ public sealed class DesktopActions
             ct.ThrowIfCancellationRequested();
             if (IsInputAborted?.Invoke() == true)
                 return ToolExecutionResult.Failure("input.user_takeover", "Aborted scroll after cursor warp due to physical user takeover.");
-            if (TryGetCurrentCursorPixel(out var liveAtScroll) &&
-                (Math.Abs(liveAtScroll.X - target.X) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx ||
-                 Math.Abs(liveAtScroll.Y - target.Y) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx))
+            if (!TryGetCurrentCursorPixel(out var liveAtScroll) ||
+                Math.Abs(liveAtScroll.X - target.X) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx ||
+                Math.Abs(liveAtScroll.Y - target.Y) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx)
             {
-                return ToolExecutionResult.Failure("input.cursor_drifted", "Aborted scroll because cursor moved away from target before dispatch.");
+                return ToolExecutionResult.Failure("input.cursor_drifted", "Aborted scroll because cursor position could not be verified on target before dispatch.");
             }
             var postScrollGate = _actionGate.VerifyTargetAtPoint(target);
             if (!postScrollGate.Allowed)
                 return ToolExecutionResult.Failure(postScrollGate.Code, postScrollGate.Message);
+            ct.ThrowIfCancellationRequested();
+            if (IsInputAborted?.Invoke() == true)
+                return ToolExecutionResult.Failure("input.user_takeover", "Aborted scroll right before dispatch due to physical user takeover or environment change.");
         }
 
         // macOS Wire convention: positive dy scrolls DOWN; Win32 MOUSEEVENTF_WHEEL negative delta scrolls DOWN.

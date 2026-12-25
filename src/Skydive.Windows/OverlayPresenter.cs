@@ -415,6 +415,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             double totalMs = Math.Clamp(circumference / speedPxPerSec * 1000.0, 80.0, 1500.0);
             int steps = Math.Clamp((int)Math.Round(totalMs / frameMs), 5, 60);
             string shapeId = string.IsNullOrWhiteSpace(translated.Id) ? $"shape-anim-{Guid.NewGuid():N}"[..18] : translated.Id.Trim();
+            long animCursorEpoch = Volatile.Read(ref _cursorDismissEpoch);
 
             for (int step = 1; step <= steps; step++)
             {
@@ -431,7 +432,6 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     : translated with { Id = shapeId, Kind = "arc", StartAngle = -90.0, EndAngle = -90.0 + sweepDeg };
 
                 bool pushUndo = step == 1;
-                long animCursorEpoch = Volatile.Read(ref _cursorDismissEpoch);
                 await InvokeOnUiAsync(() =>
                 {
                     if (_disposed) return;
@@ -718,7 +718,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
         void HideBothOnUi()
         {
-            if (_disposed)
+            if (_disposed || Volatile.Read(ref _cursorDismissEpoch) > newEpoch)
                 return;
             _cursor?.HideCursor();
             _userCursorAnchor?.HideAnchor();

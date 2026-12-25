@@ -13,15 +13,21 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
 {
     private sealed record TakeoverBinding(long TurnEpoch, Action Handler);
 
+    /// <summary>Per-Start isolated worker state so a slow-exiting prior thread can NEVER touch a newer run's hook.</summary>
+    private sealed class HookRunState
+    {
+        public Thread? Worker;
+        public uint ThreadId;
+        public nint HookHandle;
+        public LowLevelMouseProc? PinnedCallback;
+        public volatile bool Running;
+        public volatile bool StopRequested;
+    }
+
     private readonly PhysicalMouseTakeoverTracker _tracker;
     private readonly object _lifecycleGate = new();
 
-    private Thread? _hookThread;
-    private uint _hookThreadId;
-    private nint _hookHandle;
-    private LowLevelMouseProc? _pinnedCallback;
-    private volatile bool _running;
-    private volatile bool _stopRequested;
+    private HookRunState? _currentRun;
     private bool _disposed;
     private TakeoverBinding? _activeBinding;
 
@@ -30,12 +36,12 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
         _tracker = tracker ?? throw new ArgumentNullException(nameof(tracker));
     }
 
-    public bool IsRunning => _running;
+    public bool IsRunning { get { lock (_lifecycleGate) return _currentRun?.Running == true; } }
 
     /// <summary>
     /// Installs <c>WH_MOUSE_LL</c> on a dedicated message-pumping thread and binds <paramref name="onTakeover"/>
-    /// strictly to <paramref name="turnEpoch"/>. Returns <see langword="false"/> if the hook could not be installed
-    /// cleanly (callers MUST fail closed and avoid borrowing the OS mouse).
+    /// strictly to <paramref name="turnEpoch"/>. Fails closed (<see langword="false"/>) if an earlier worker has
+    /// not yet exited cleanly or if hook installation fails.
     /// </summary>
     public bool Start(long turnEpoch, Action onTakeover)
     {
@@ -47,24 +53,26 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                 return false;
 
             Volatile.Write(ref _activeBinding, new TakeoverBinding(turnEpoch, onTakeover));
-            if (_running && _hookHandle != nint.Zero)
+            if (_currentRun is { Running: true } existing && existing.HookHandle != nint.Zero)
                 return true;
 
-            StopLocked();
+            if (!StopLocked())
+            {
+                Volatile.Write(ref _activeBinding, null);
+                return false;
+            }
 
-            _stopRequested = false;
+            var run = new HookRunState();
             var readyTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            LowLevelMouseProc localCallback = HookCallback;
-            _pinnedCallback = localCallback;
+            LowLevelMouseProc localCallback = (nCode, wParam, lParam) => HookCallback(run, nCode, wParam, lParam);
+            run.PinnedCallback = localCallback;
 
             var thread = new Thread(() =>
             {
                 uint tid = GetCurrentThreadId();
-                // Force creation of the Win32 thread message queue BEFORE SetWindowsHookExW and BEFORE
-                // signaling readiness so Stop()'s PostThreadMessageW(WM_QUIT) can NEVER be dropped!
                 _ = PeekMessageW(out _, nint.Zero, WM_USER, WM_USER, PM_NOREMOVE);
 
-                if (_stopRequested)
+                if (run.StopRequested)
                 {
                     readyTcs.TrySetResult(false);
                     return;
@@ -78,21 +86,21 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                     return;
                 }
 
-                if (_stopRequested)
+                if (run.StopRequested)
                 {
                     _ = UnhookWindowsHookEx(hook);
                     readyTcs.TrySetResult(false);
                     return;
                 }
 
-                _hookThreadId = tid;
-                _hookHandle = hook;
-                _running = true;
+                run.ThreadId = tid;
+                run.HookHandle = hook;
+                run.Running = true;
                 readyTcs.TrySetResult(true);
 
                 try
                 {
-                    while (!_stopRequested && GetMessageW(out MSG msg, nint.Zero, 0, 0) > 0)
+                    while (!run.StopRequested && GetMessageW(out MSG msg, nint.Zero, 0, 0) > 0)
                     {
                         if (msg.message == WM_QUIT)
                             break;
@@ -100,11 +108,11 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                 }
                 finally
                 {
-                    _running = false;
-                    nint toUnhook = Interlocked.Exchange(ref _hookHandle, nint.Zero);
+                    run.Running = false;
+                    nint toUnhook = Interlocked.Exchange(ref run.HookHandle, nint.Zero);
                     if (toUnhook != nint.Zero)
                         _ = UnhookWindowsHookEx(toUnhook);
-                    _hookThreadId = 0;
+                    run.ThreadId = 0;
                 }
             })
             {
@@ -112,13 +120,14 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                 IsBackground = true
             };
 
-            _hookThread = thread;
+            run.Worker = thread;
+            _currentRun = run;
             thread.Start();
 
             bool signaled = readyTcs.Task.Wait(TimeSpan.FromMilliseconds(500));
             if (!signaled || !readyTcs.Task.Result)
             {
-                StopLocked();
+                _ = StopLocked();
                 Volatile.Write(ref _activeBinding, null);
                 return false;
             }
@@ -133,17 +142,18 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
         lock (_lifecycleGate)
         {
             Volatile.Write(ref _activeBinding, null);
-            StopLocked();
+            _ = StopLocked();
         }
     }
 
-    private void StopLocked()
+    private bool StopLocked()
     {
-        _stopRequested = true;
-        uint tid = _hookThreadId;
-        Thread? threadToJoin = _hookThread;
-        _hookThread = null;
+        HookRunState? run = _currentRun;
+        if (run is null)
+            return true;
 
+        run.StopRequested = true;
+        uint tid = run.ThreadId;
         if (tid != 0)
         {
             for (int attempt = 0; attempt < 3; attempt++)
@@ -154,10 +164,13 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
             }
         }
 
-        if (threadToJoin is not null && Thread.CurrentThread.ManagedThreadId != threadToJoin.ManagedThreadId)
-            _ = threadToJoin.Join(TimeSpan.FromMilliseconds(400));
+        bool exited = true;
+        if (run.Worker is { IsAlive: true } worker && Thread.CurrentThread.ManagedThreadId != worker.ManagedThreadId)
+            exited = worker.Join(TimeSpan.FromMilliseconds(400));
 
-        _running = false;
+        if (exited)
+            _currentRun = null;
+        return exited;
     }
 
     public void Dispose()
@@ -168,14 +181,14 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                 return;
             _disposed = true;
             Volatile.Write(ref _activeBinding, null);
-            StopLocked();
+            _ = StopLocked();
         }
         GC.SuppressFinalize(this);
     }
 
-    private nint HookCallback(int nCode, nint wParam, nint lParam)
+    private nint HookCallback(HookRunState run, int nCode, nint wParam, nint lParam)
     {
-        if (nCode >= 0 && lParam != nint.Zero && !_stopRequested)
+        if (nCode >= 0 && lParam != nint.Zero && !run.StopRequested)
         {
             int msg = unchecked((int)wParam);
             var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);

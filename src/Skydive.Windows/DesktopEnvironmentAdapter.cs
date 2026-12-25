@@ -48,7 +48,11 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     private void WireVirtualCursorCallbacks()
     {
         Actions.OnProgrammaticWarp = target => _cursorSession.RecordProgrammaticWarp(target);
-        Actions.IsInputAborted = () => _cursorSession.TakeoverTracker.IsTakenOver;
+        // Abort real OS input on physical takeover OR system environment dismissal (display unplug / power suspend-resume).
+        Actions.IsInputAborted = () =>
+            _cursorSession.TakeoverTracker.IsTakenOver ||
+            (_cursorSession.HasBorrowedOsCursor && !_cursorSession.IsTurnActive) ||
+            (!_cursorSession.IsTurnActive && _cursorSession.CursorDismissEpoch > 0 && _cursorSession.ActiveTurnEpoch > 0);
     }
 
     public VirtualCursorSessionController CursorSession => _cursorSession;

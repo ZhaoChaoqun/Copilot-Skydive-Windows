@@ -353,6 +353,7 @@ public sealed partial class AgentSession
         CancelSpeechStoppedWatchdog();
         bool activeVoice;
         bool muted;
+        ulong capturedGen;
         lock (_voiceStateGate)
         {
             _voiceUtteranceActive = false;
@@ -361,6 +362,7 @@ public sealed partial class AgentSession
             _transcriptBuffer = string.Empty;
             activeVoice = _voiceSessionActive;
             muted = _voiceMuted;
+            capturedGen = _speechStoppedWatchdogGeneration;
         }
         DiscardPendingSpeculative(reason: reason);
         ClearPrefetchedFrame();
@@ -374,6 +376,19 @@ public sealed partial class AgentSession
             LiveTranscript = string.Empty,
             VoiceActive = activeVoice
         });
+        if (activeVoice && !muted)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await FlushDeferredVoiceFragmentsIfNeededAsync(
+                        "newer_utterance_rejected",
+                        expectedWatchdogGeneration: capturedGen).ConfigureAwait(false);
+                }
+                catch { }
+            });
+        }
     }
 
     public void OnVoiceSpeechStarted(string? utteranceId = null)
@@ -534,17 +549,22 @@ public sealed partial class AgentSession
             _hasDeferredPreemptedVoiceFragments = false;
         }
 
-        // Re-check right before submitting in case Utterance C began speaking during the micro-window;
-        // if so, re-queue cleanly without dropping the fragment or clobbering Utterance C's live HUD!
-        bool supersededByNewSpeech;
+        // Re-check right before submitting: discard cleanly on mute/disconnect/dispose (NEVER re-queue!);
+        // ONLY re-queue when a brand-new active utterance C preempted inside the same live unmuted session!
+        bool sessionClosedOrMuted;
+        bool preemptedByNewUtterance;
         lock (_voiceStateGate)
         {
-            supersededByNewSpeech = _disposed || !_voiceSessionActive || _voiceMuted || _voiceUtteranceActive || _awaitingVoiceUtteranceFinal ||
-                                    (expectedWatchdogGeneration is { } g && _speechStoppedWatchdogGeneration != g);
-            if (!supersededByNewSpeech)
+            sessionClosedOrMuted = _disposed || !_voiceSessionActive || _voiceMuted;
+            preemptedByNewUtterance = !sessionClosedOrMuted &&
+                                      (_voiceUtteranceActive || _awaitingVoiceUtteranceFinal ||
+                                       (expectedWatchdogGeneration is { } g && _speechStoppedWatchdogGeneration != g));
+            if (!sessionClosedOrMuted && !preemptedByNewUtterance)
                 _transcriptBuffer = composedPrompt!;
         }
-        if (supersededByNewSpeech)
+        if (sessionClosedOrMuted)
+            return null;
+        if (preemptedByNewUtterance)
         {
             lock (_turnControlGate)
             {

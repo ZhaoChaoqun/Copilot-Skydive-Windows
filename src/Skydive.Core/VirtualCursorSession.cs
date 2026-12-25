@@ -186,6 +186,7 @@ public sealed class VirtualCursorSessionController
 
     public long ActiveTurnEpoch { get { lock (_gate) return _activeTurnEpoch; } }
     public long CursorDismissEpoch { get { lock (_gate) return _cursorDismissEpoch; } }
+    public bool IsTurnActive { get { lock (_gate) return _turnActive; } }
     public bool HasBorrowedOsCursor { get { lock (_gate) return _hasBorrowedOsCursor; } }
     public bool RestoreEligible { get { lock (_gate) return _restoreEligible && !TakeoverTracker.HasPhysicalMovement && !TakeoverTracker.IsTakenOver; } }
     public DesktopPixel? SavedUserCursorPixel { get { lock (_gate) return _savedUserCursorPixel; } }
