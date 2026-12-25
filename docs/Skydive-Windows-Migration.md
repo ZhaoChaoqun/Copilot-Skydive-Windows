@@ -1,3 +1,5 @@
+> 🌐 Language: [English](./Skydive-Windows-Migration.en.md) | **简体中文**
+
 # Copilot Skydive：macOS 源码分析与 Windows 迁移设计
 
 **设计基线：** 2026-12-22 · [原始双栈版本 `836b813`][base] · [当前协议对照 `1e46cd8`][current] · [Windows 运行说明](../README.md)
