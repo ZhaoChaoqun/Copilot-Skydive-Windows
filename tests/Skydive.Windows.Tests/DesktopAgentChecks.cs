@@ -1595,8 +1595,9 @@ internal static class DesktopAgentChecks
                 double grownEditorW = blossomHud.Editor.Width;
                 blossomHud.Draft.Text = "第一行\n第二行\n第三行\n第四行\n第五行超出四行开启滚动";
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                bool multiLineExpanded = grownEditorW > emptyEditorW &&
-                                         grownEditorW <= 292.5 &&
+                bool multiLineExpanded = blossomHud.Bar.MinWidth == 248.0 &&
+                                         grownEditorW > emptyEditorW &&
+                                         grownEditorW <= 316.5 &&
                                          blossomHud.Draft.VerticalScrollBarVisibility == System.Windows.Controls.ScrollBarVisibility.Auto;
                 blossomHud.Draft.Clear();
                 blossomHud.SetEditorForTesting(false);

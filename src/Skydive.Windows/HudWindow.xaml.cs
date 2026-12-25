@@ -67,6 +67,16 @@ public partial class HudWindow : Window
     private double _orbLastVelDipY;
     private bool _isOrbPointerCaptured;
     private bool _orbDragged;
+    private bool _isCapsulePointerCaptured;
+    private bool _capsuleDragged;
+    private Point _capsuleDownPos;
+    private double _capsuleDragStartLeft;
+    private double _capsuleDragStartTop;
+    private double _capsuleDragStartPhysLeft;
+    private double _capsuleDragStartPhysTop;
+    private int _capsuleDragStartPhysWidth;
+    private int _capsuleDragStartPhysHeight;
+    private bool _capsuleHasPhysStartRect;
     private nint _hwnd;
 
     private static readonly SolidColorBrush IdleBorderBrush = Freeze(new SolidColorBrush(Color.FromArgb(0xE8, 0xFF, 0xFF, 0xFF)));
@@ -145,9 +155,10 @@ public partial class HudWindow : Window
         }
         else
         {
-            AgentModeMenuItem.IsChecked = false;
-            AgentModeMenuItem.IsEnabled = false;
+            SyncContextMenuChecks(agentMode: false, voiceCues: SkydiveEnvConfig.ResolveVoiceCueSoundsEnabled());
         }
+        if (assistant == null && _agentHost != null)
+            SyncContextMenuChecks(agentMode: _agentHost.DesktopAgentMode, voiceCues: _agentHost.VoiceCueSoundsEnabled);
     }
 
     private static T Freeze<T>(T freezable) where T : Freezable
@@ -207,7 +218,11 @@ public partial class HudWindow : Window
         });
         _tray.DesktopAgentModeToggled += enabled => Dispatcher.InvokeAsync(() => SetAgentMode(enabled));
         _tray.OverlayCapturableToggled += enabled => Dispatcher.InvokeAsync(() => ApplyCaptureAffinity(enabled));
-        _tray.VoiceCueSoundsToggled += enabled => Dispatcher.InvokeAsync(() => _agentHost.VoiceCueSoundsEnabled = enabled);
+        _tray.VoiceCueSoundsToggled += enabled => Dispatcher.InvokeAsync(() =>
+        {
+            _agentHost.VoiceCueSoundsEnabled = enabled;
+            SyncContextMenuChecks(agentMode: _agentHost.DesktopAgentMode, voiceCues: enabled);
+        });
         _tray.CursorSpeedSelected += preset => Dispatcher.InvokeAsync(() => _agentHost.CursorSpeed = preset);
         _tray.ClickEffectStyleSelected += style => Dispatcher.InvokeAsync(() => _agentHost.SetClickEffectStyle(style, persist: true));
         _tray.PreviewClickEffectRequested += () => Dispatcher.InvokeAsync(() => _agentHost.PreviewClickEffect());
@@ -602,8 +617,8 @@ public partial class HudWindow : Window
 
             double probeEditorWidth = Math.Clamp(
                 longestUnwrappedWidth + GrowingComposerPolicy.DefaultCaretBreathingMarginDip,
-                216.0,
-                292.0);
+                240.0,
+                316.0);
             var wrappedFt = new FormattedText(
                 normalized.EndsWith('\n') ? normalized + " " : normalized,
                 CultureInfo.CurrentUICulture,
@@ -618,7 +633,8 @@ public partial class HudWindow : Window
             lineCount = Math.Max(1, (int)Math.Ceiling(wrappedFt.Height / Math.Max(12.0, lineHeight)));
         }
 
-        const double chromeInsetDip = 92.0;
+        // Exact 1:1 macOS GrowingComposerMetrics chrome budget (68 DIP = 18 left + 8 gap + 30 right button + 8 right + 4 border).
+        const double chromeInsetDip = GrowingComposerPolicy.DefaultChromeHorizontalInsetDip;
         var layout = GrowingComposerPolicy.ComputeLayoutFromMeasurements(
             isEmpty: isEmpty,
             longestUnwrappedLineWidthDip: longestUnwrappedWidth,
@@ -626,8 +642,8 @@ public partial class HudWindow : Window
             lineHeightDip: lineHeight,
             chromeHorizontalInsetDip: chromeInsetDip);
 
-        // Map outer capsule width (308..384 DIP) to inner Editor width (216..292 DIP) using exact chrome budget.
-        double innerEditorWidth = Math.Clamp(layout.WidthDip - chromeInsetDip, 216.0, 292.0);
+        // Map outer capsule width (308..384 DIP) cleanly to inner Editor width (240..316 DIP).
+        double innerEditorWidth = Math.Clamp(layout.WidthDip - chromeInsetDip, 240.0, 316.0);
         if (Math.Abs(Editor.Width - innerEditorWidth) > 0.5)
             Editor.Width = innerEditorWidth;
         Draft.MaxHeight = Math.Max(40.0, layout.VisibleLineCount * layout.LineHeightDip + 12.0);
@@ -782,13 +798,108 @@ public partial class HudWindow : Window
             Top = _anchorTop;
     }
 
-    private void DragOrb(object sender, MouseButtonEventArgs e)
+    private void CapsuleAreaMouseDown(object sender, MouseButtonEventArgs e)
     {
         if (e.LeftButton != MouseButtonState.Pressed) return;
-        DragMove();
-        _center = Left + ActualWidth / 2;
-        _anchorTop = Top;
-        SyncTranscriptFeedbackWindow();
+        _capsuleDragStartLeft = Left;
+        _capsuleDragStartTop = Top;
+        nint hwnd = Volatile.Read(ref _hwnd);
+        if (hwnd == nint.Zero)
+            hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != nint.Zero && GetWindowRect(hwnd, out var startRect))
+        {
+            _capsuleHasPhysStartRect = true;
+            _capsuleDragStartPhysLeft = startRect.Left;
+            _capsuleDragStartPhysTop = startRect.Top;
+            _capsuleDragStartPhysWidth = Math.Max(1, startRect.Right - startRect.Left);
+            _capsuleDragStartPhysHeight = Math.Max(1, startRect.Bottom - startRect.Top);
+        }
+        else
+        {
+            _capsuleHasPhysStartRect = false;
+        }
+        _capsuleDownPos = PointToScreen(e.GetPosition(this));
+        _capsuleDragged = false;
+        _isCapsulePointerCaptured = ComposeButton.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void CapsuleAreaMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_isCapsulePointerCaptured)
+            return;
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            _isCapsulePointerCaptured = false;
+            _capsuleDragged = false;
+            ComposeButton.ReleaseMouseCapture();
+            return;
+        }
+
+        Point curScreen = PointToScreen(e.GetPosition(this));
+        nint targetMon = MonitorFromPoint(new NativePoint { X = (int)Math.Round(curScreen.X), Y = (int)Math.Round(curScreen.Y) }, MonitorDefaultToNearest);
+        var (scaleX, scaleY) = ResolveMonitorDpiScale(targetMon);
+        double totalDxPhys = curScreen.X - _capsuleDownPos.X;
+        double totalDyPhys = curScreen.Y - _capsuleDownPos.Y;
+        double totalDxDip = totalDxPhys / scaleX;
+        double totalDyDip = totalDyPhys / scaleY;
+
+        if (!_capsuleDragged && (Math.Abs(totalDxDip) > 4.0 || Math.Abs(totalDyDip) > 4.0))
+            _capsuleDragged = true;
+
+        if (_capsuleDragged)
+        {
+            nint hwnd = Volatile.Read(ref _hwnd);
+            if (hwnd == nint.Zero)
+                hwnd = new WindowInteropHelper(this).Handle;
+            var monInfo = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+            if (_capsuleHasPhysStartRect && hwnd != nint.Zero && targetMon != nint.Zero && GetMonitorInfoW(targetMon, ref monInfo))
+            {
+                int physW = GetWindowRect(hwnd, out var curRect) ? Math.Max(1, curRect.Right - curRect.Left) : _capsuleDragStartPhysWidth;
+                int physH = curRect.Bottom > curRect.Top ? Math.Max(1, curRect.Bottom - curRect.Top) : _capsuleDragStartPhysHeight;
+                int maxLeft = Math.Max(monInfo.Work.Left, monInfo.Work.Right - physW);
+                int maxTop = Math.Max(monInfo.Work.Top, monInfo.Work.Bottom - physH);
+                int clampedPhysX = (int)Math.Clamp(Math.Round(_capsuleDragStartPhysLeft + totalDxPhys), monInfo.Work.Left, maxLeft);
+                int clampedPhysY = (int)Math.Clamp(Math.Round(_capsuleDragStartPhysTop + totalDyPhys), monInfo.Work.Top, maxTop);
+                _ = SetWindowPos(hwnd, nint.Zero, clampedPhysX, clampedPhysY, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate);
+            }
+            else
+            {
+                var (_, targetWork) = ResolveCurrentMonitorBoundsInDip(curScreen);
+                Left = Math.Clamp(_capsuleDragStartLeft + totalDxDip, targetWork.Left, Math.Max(targetWork.Left, targetWork.Right - ActualWidth));
+                Top = Math.Clamp(_capsuleDragStartTop + totalDyDip, targetWork.Top, Math.Max(targetWork.Top, targetWork.Bottom - ActualHeight));
+            }
+            _center = Left + ActualWidth / 2.0;
+            _anchorTop = Top;
+            SyncTranscriptFeedbackWindow();
+        }
+    }
+
+    private void CapsuleAreaMouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isCapsulePointerCaptured)
+            return;
+
+        Point releaseScreen = PointToScreen(e.GetPosition(this));
+        nint targetMon = MonitorFromPoint(new NativePoint { X = (int)Math.Round(releaseScreen.X), Y = (int)Math.Round(releaseScreen.Y) }, MonitorDefaultToNearest);
+        var (scaleX, scaleY) = ResolveMonitorDpiScale(targetMon);
+        bool movedPastThreshold = Math.Abs((releaseScreen.X - _capsuleDownPos.X) / scaleX) > 4.0 ||
+                                  Math.Abs((releaseScreen.Y - _capsuleDownPos.Y) / scaleY) > 4.0;
+        bool wasDragged = _capsuleDragged || movedPastThreshold;
+
+        _isCapsulePointerCaptured = false;
+        _capsuleDragged = false;
+        ComposeButton.ReleaseMouseCapture();
+        e.Handled = true;
+
+        if (!wasDragged)
+            SetEditor(true);
+    }
+
+    private void CapsuleAreaLostMouseCapture(object sender, MouseEventArgs e)
+    {
+        _isCapsulePointerCaptured = false;
+        _capsuleDragged = false;
     }
 
     private ComposerFlightController EnsureFlightControllerOnUi()
@@ -1095,6 +1206,8 @@ public partial class HudWindow : Window
         ComposeButton.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
         SyncHudMode();
         if (!open) return;
+        if (IsVisible && !IsActive && !TelemetryLogger.IsRunningUnderTestHarness)
+            Activate();
         Draft.Focus();
         Draft.CaretIndex = Draft.Text.Length;
     }
@@ -1103,7 +1216,6 @@ public partial class HudWindow : Window
     {
         bool busy = Assistant.StopButton.IsEnabled || _agentBusy;
         bool hasDraft = !string.IsNullOrWhiteSpace(Draft.Text);
-        More.IsEnabled = !busy;
         SendButton.Visibility = !busy && Editor.Visibility == Visibility.Visible && hasDraft
             ? Visibility.Visible : Visibility.Collapsed;
         Mic.Visibility = Editor.Visibility == Visibility.Visible && hasDraft
@@ -1312,37 +1424,46 @@ public partial class HudWindow : Window
         }
     }
 
-    private void ShowMenu(object sender, RoutedEventArgs e)
-    {
-        More.ContextMenu.PlacementTarget = More;
-        More.ContextMenu.IsOpen = true;
-    }
-
-    private void ToggleAgentMode(object sender, RoutedEventArgs e) =>
-        SetAgentMode(AgentModeMenuItem.IsChecked);
-
     private void ToggleAgentModeFromContext(object sender, RoutedEventArgs e)
     {
         if (sender is MenuItem item)
             SetAgentMode(item.IsChecked);
     }
 
+    private void ToggleVoiceCuesFromContext(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem item && _agentHost != null)
+        {
+            _agentHost.VoiceCueSoundsEnabled = item.IsChecked;
+            if (_tray != null)
+                _tray.VoiceCueSoundsEnabled = item.IsChecked;
+        }
+    }
+
+    private void SyncContextMenuChecks(bool agentMode, bool voiceCues)
+    {
+        if (Resources["HudContextMenu"] is not ContextMenu ctx)
+            return;
+        foreach (var ctxItem in ctx.Items.OfType<MenuItem>())
+        {
+            if (ctxItem.Name == "CtxAgentMode")
+            {
+                ctxItem.IsChecked = agentMode;
+                ctxItem.IsEnabled = _agentHost != null;
+            }
+            else if (ctxItem.Name == "CtxVoiceCues")
+            {
+                ctxItem.IsChecked = voiceCues;
+                ctxItem.IsEnabled = _agentHost != null;
+            }
+        }
+    }
+
     private void SetAgentMode(bool enabled)
     {
         if (_agentHost == null) return;
         _agentHost.DesktopAgentMode = enabled;
-        AgentModeMenuItem.IsChecked = enabled;
-        if (Resources["HudContextMenu"] is ContextMenu ctx)
-        {
-            foreach (var ctxItem in ctx.Items.OfType<MenuItem>())
-            {
-                if (ctxItem.Name == "CtxAgentMode")
-                {
-                    ctxItem.IsChecked = enabled;
-                    break;
-                }
-            }
-        }
+        SyncContextMenuChecks(agentMode: enabled, voiceCues: _agentHost.VoiceCueSoundsEnabled);
         if (_tray != null) _tray.DesktopAgentModeEnabled = enabled;
         SyncHudMode();
     }

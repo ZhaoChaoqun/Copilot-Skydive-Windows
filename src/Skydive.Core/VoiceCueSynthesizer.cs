@@ -66,25 +66,28 @@ public static class VoiceCueSynthesizer
         switch (cue)
         {
             case VoiceCueKind.StartListening:
-                // Ultra-short (~80ms) rising crystalline two-tone chime (D5 587.33 Hz -> A5 880.0 Hz)
-                AddChimeTone(buffer, sampleRate, 0.000, 0.044, 587.33, [(1.0, 1.0), (2.0, 0.24), (3.0, 0.07)], 0.004, 48.0, 0.17);
-                AddChimeTone(buffer, sampleRate, 0.030, 0.050, 880.00, [(1.0, 1.0), (2.0, 0.26), (3.0, 0.08)], 0.004, 44.0, 0.19);
+                // Warm, rounded rising two-tone chime (D5 587.33 Hz -> A5 880.0 Hz) with softer upper harmonic
+                AddChimeTone(buffer, sampleRate, 0.000, 0.048, 587.33, [(1.0, 1.0), (2.0, 0.16), (3.0, 0.02)], 0.007, 34.0, 0.15);
+                AddChimeTone(buffer, sampleRate, 0.028, 0.052, 880.00, [(1.0, 1.0), (2.0, 0.14), (3.0, 0.02)], 0.008, 30.0, 0.16);
                 break;
 
             case VoiceCueKind.StopListening:
-                // Soft descending two-tone chime (G5 783.99 Hz -> C5 523.25 Hz)
-                AddChimeTone(buffer, sampleRate, 0.000, 0.084, 783.99, [(1.0, 1.0), (2.0, 0.22), (3.0, 0.05)], 0.007, 26.0, 0.23);
-                AddChimeTone(buffer, sampleRate, 0.056, 0.094, 523.25, [(1.0, 1.0), (2.0, 0.18), (3.0, 0.04)], 0.007, 24.0, 0.22);
+                // Soft warm descending two-tone chime (G5 783.99 Hz -> C5 523.25 Hz)
+                AddChimeTone(buffer, sampleRate, 0.000, 0.088, 783.99, [(1.0, 1.0), (2.0, 0.14), (3.0, 0.015)], 0.010, 20.0, 0.19);
+                AddChimeTone(buffer, sampleRate, 0.052, 0.098, 523.25, [(1.0, 1.0), (2.0, 0.12), (3.0, 0.01)], 0.010, 18.0, 0.18);
                 break;
 
             case VoiceCueKind.Interrupt:
-                // Crisp muted percussive double-pulse tap
-                AddMutedTapPulse(buffer, sampleRate, 0.000, 0.032, 340.0, 215.0, 0.002, 115.0, 0.29);
-                AddMutedTapPulse(buffer, sampleRate, 0.050, 0.056, 285.0, 185.0, 0.002, 88.0, 0.25);
+                // Soft muted woody double-pulse tap
+                AddMutedTapPulse(buffer, sampleRate, 0.000, 0.036, 320.0, 205.0, 0.004, 92.0, 0.22);
+                AddMutedTapPulse(buffer, sampleRate, 0.048, 0.060, 265.0, 175.0, 0.004, 72.0, 0.19);
                 break;
         }
 
-        ApplyEdgeFade(buffer, sampleRate, 0.0025);
+        // Gentle 1-pole low-pass warmth (~3.4kHz) + subtle air-room echo tap (+14ms @ 16%)
+        // so Windows near-field speakers sound smooth and rounded rather than dry/beepy.
+        ApplyWarmRoomFinish(buffer, sampleRate);
+        ApplyEdgeFade(buffer, sampleRate, 0.0035);
 
         var pcm = new short[totalSamples];
         for (int i = 0; i < totalSamples; i++)
@@ -223,6 +226,35 @@ public static class VoiceCueSynthesizer
 
             double body = Math.Sin(phase) + 0.22 * Math.Sin(phase * 2.0);
             buffer[idx] += gain * env * (body / 1.22);
+        }
+    }
+
+    private static void ApplyWarmRoomFinish(double[] buffer, int sampleRate)
+    {
+        if (buffer.Length == 0)
+            return;
+
+        // Subtle short room-reflection blend (+13ms @ 16%, +24ms @ 8%) before soft low-pass smoothing.
+        int tap1 = Math.Max(1, (int)Math.Round(0.013 * sampleRate));
+        int tap2 = Math.Max(1, (int)Math.Round(0.024 * sampleRate));
+        var wet = new double[buffer.Length];
+        for (int i = 0; i < buffer.Length; i++)
+        {
+            double v = buffer[i];
+            if (i >= tap1) v += 0.16 * buffer[i - tap1];
+            if (i >= tap2) v += 0.08 * buffer[i - tap2];
+            wet[i] = v;
+        }
+
+        // First-order gentle low-pass filter (~3.4 kHz cutoff) to tame harsh treble on laptop speakers.
+        double rc = 1.0 / (2.0 * Math.PI * 3400.0);
+        double dt = 1.0 / Math.Max(8_000, sampleRate);
+        double alpha = dt / (rc + dt);
+        double prev = 0.0;
+        for (int i = 0; i < buffer.Length; i++)
+        {
+            prev += alpha * (wet[i] - prev);
+            buffer[i] = prev;
         }
     }
 

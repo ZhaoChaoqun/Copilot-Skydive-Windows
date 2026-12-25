@@ -19,6 +19,8 @@
             <Separator />
             <MenuItem x:Name="CtxAgentMode" Header="桌面 Agent 模式（看屏+控制）" IsCheckable="True"
                       IsChecked="True" Click="ToggleAgentModeFromContext" />
+            <MenuItem x:Name="CtxVoiceCues" Header="语音启停提示音" IsCheckable="True"
+                      IsChecked="True" Click="ToggleVoiceCuesFromContext" />
             <MenuItem Header="清除桌面标注" Click="ClearOverlays" />
             <MenuItem Header="历史记录与长期记忆" Click="OpenMemoryNotes" />
             <MenuItem Header="打开日志与回放" Click="OpenLogs" />
@@ -88,8 +90,8 @@
 
     <Grid>
     <StackPanel Margin="12,8,12,14" ContextMenu="{StaticResource HudContextMenu}">
-        <!-- State A (Idle Capsule) & State B (Focused Blue-Ring Growing Multi-Line Composing Capsule, PR #57/#59) -->
-        <Border x:Name="Bar" HorizontalAlignment="Center" MinHeight="44" Padding="10,4,7,4" CornerRadius="22"
+        <!-- State A (248x44 Idle Capsule: Control computer + Mic) & State B (308..384 Growing Multi-Line Composing Capsule, 1:1 macOS parity) -->
+        <Border x:Name="Bar" HorizontalAlignment="Center" MinWidth="248" MinHeight="44" Padding="18,4,8,4" CornerRadius="22"
                 BorderBrush="#E8FFFFFF" BorderThickness="1.2" Effect="{StaticResource GlassShadow}">
             <Border.Background>
                 <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
@@ -97,24 +99,27 @@
                     <GradientStop Color="#EBF4F8FF" Offset="1" />
                 </LinearGradientBrush>
             </Border.Background>
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <!-- Draggable macOS Liquid Glass Brand Mark -->
-                <Grid x:Name="MiniBrandMark" Width="26" Height="26" Margin="0,0,6,0" Cursor="SizeAll"
-                      ToolTip="拖动悬浮条" MouseLeftButtonDown="DragOrb">
-                    <Image Source="pack://application:,,,/Skydive.Windows;component/Assets/brand_mark.png"
-                           RenderOptions.BitmapScalingMode="HighQuality" Stretch="Uniform" />
-                </Grid>
+            <Grid VerticalAlignment="Center">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
 
-                <!-- State A: Idle placeholder button ("Control computer") -->
-                <Button x:Name="ComposeButton" Click="Compose" Height="34" Padding="2,0,10,0"
+                <!-- State A: Idle tap-to-compose + drag-to-move area (no left icon, 1:1 macOS HUDDraggableTapArea) -->
+                <Button x:Name="ComposeButton" Grid.Column="0" Click="Compose" Height="36" Padding="0"
+                        HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
                         Background="Transparent" BorderThickness="0" Cursor="Hand"
                         Foreground="#64748B" FontSize="13.5" FontWeight="Normal"
-                        ToolTip="点击输入指令 (Ctrl+Alt+K)" AutomationProperties.Name="输入问题">
+                        PreviewMouseLeftButtonDown="CapsuleAreaMouseDown"
+                        PreviewMouseMove="CapsuleAreaMouseMove"
+                        PreviewMouseLeftButtonUp="CapsuleAreaMouseUp"
+                        LostMouseCapture="CapsuleAreaLostMouseCapture"
+                        ToolTip="点击输入指令 (Ctrl+Alt+K) · 按住拖拽移动 · 右键菜单" AutomationProperties.Name="输入问题">
                     <Button.Template>
                         <ControlTemplate TargetType="Button">
                             <Border x:Name="Bg" Background="Transparent" Padding="{TemplateBinding Padding}" CornerRadius="14">
                                 <TextBlock x:Name="Lbl" Text="Control computer" VerticalAlignment="Center"
-                                           Foreground="{TemplateBinding Foreground}" />
+                                           HorizontalAlignment="Left" Foreground="{TemplateBinding Foreground}" />
                             </Border>
                             <ControlTemplate.Triggers>
                                 <Trigger Property="IsMouseOver" Value="True">
@@ -126,12 +131,12 @@
                 </Button>
 
                 <!-- State B: Inline Growing Multi-Line Text Composing Field (308..384 DIP outer / 1..4 lines + scroll + CJK IME guard) -->
-                <Grid x:Name="Editor" Width="216" Margin="2,0,6,0" Visibility="Collapsed" VerticalAlignment="Center">
+                <Grid x:Name="Editor" Grid.Column="0" Width="240" Margin="0,0,8,0" Visibility="Collapsed" VerticalAlignment="Center">
                     <TextBox x:Name="Draft" Background="Transparent" Foreground="#0F172A" BorderThickness="0"
-                             Padding="1,4" VerticalContentAlignment="Center" MaxLength="4000" MaxHeight="96"
+                             Padding="0,4" VerticalContentAlignment="Center" MaxLength="4000" MaxHeight="96"
                              TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Hidden"
                              IsUndoEnabled="False" AutomationProperties.Name="问题" IsEnabled="{Binding IsEnabled}" />
-                    <TextBlock x:Name="DraftPlaceholder" IsHitTestVisible="False" Margin="3,0" VerticalAlignment="Center"
+                    <TextBlock x:Name="DraftPlaceholder" IsHitTestVisible="False" Margin="2,0" VerticalAlignment="Center"
                                Text="Control computer" Foreground="#94A3B8">
                         <TextBlock.Style>
                             <Style TargetType="TextBlock">
@@ -146,55 +151,37 @@
                     </TextBlock>
                 </Grid>
 
-                <!-- Send Arrow (State B when text non-empty) -->
-                <Button x:Name="SendButton" Click="Send" Width="28" Height="28" Margin="2,0"
-                        Visibility="Collapsed" Cursor="Hand" ToolTip="发送 (Enter)" AutomationProperties.Name="发送文字">
-                    <Button.Template>
-                        <ControlTemplate TargetType="Button">
-                            <Border x:Name="Circle" CornerRadius="14" Background="#2563EB">
-                                <Path Data="M 1,7 L 6.5,1.5 L 12,7 M 6.5,1.5 L 6.5,13" Stroke="White"
-                                      StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                                      StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="Circle" Property="Background" Value="#1D4ED8" />
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Button.Template>
-                </Button>
+                <!-- Right Slot: Send Arrow (when composing with non-empty text) OR clean Mic Button (no 3-dot More button, 1:1 macOS) -->
+                <Grid Grid.Column="1" VerticalAlignment="Bottom" Height="36">
+                    <Button x:Name="SendButton" Click="Send" Width="26" Height="26"
+                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                            Visibility="Collapsed" Cursor="Hand" ToolTip="发送 (Enter · Shift+Enter 换行)" AutomationProperties.Name="发送文字">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="Circle" CornerRadius="13" Background="#2563EB">
+                                    <Path Data="M 1,6.5 L 6,1.5 L 11,6.5 M 6,1.5 L 6,12" Stroke="White"
+                                          StrokeThickness="1.9" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="Circle" Property="Background" Value="#1D4ED8" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
 
-                <!-- Mic Button (matches macOS clean mic icon) -->
-                <Button x:Name="Mic" Click="Speak" ClickMode="Press" Style="{StaticResource HudIconButton}"
-                        IsEnabled="{Binding IsEnabled}" ToolTip="{Binding ToolTip}"
-                        AutomationProperties.Name="{Binding Content}">
-                    <Path Stroke="#334155" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                          Data="M 5.5,3.5 A 2.5,2.5 0 0 1 10.5,3.5 L 10.5,8.5 A 2.5,2.5 0 0 1 5.5,8.5 Z M 2.5,8 A 5.5,5.5 0 0 0 13.5,8 M 8,13.5 L 8,16.5" />
-                </Button>
-
-                <!-- Subtle More Menu Button -->
-                <Button x:Name="More" Click="ShowMenu" Style="{StaticResource HudIconButton}"
-                        Width="24" MinWidth="24" ToolTip="更多选项" AutomationProperties.Name="更多">
-                    <Path Fill="#64748B" Data="M 1,1.5 A 1.3,1.3 0 1 1 3.6,1.5 A 1.3,1.3 0 1 1 1,1.5 M 6.2,1.5 A 1.3,1.3 0 1 1 8.8,1.5 A 1.3,1.3 0 1 1 6.2,1.5 M 11.4,1.5 A 1.3,1.3 0 1 1 14,1.5 A 1.3,1.3 0 1 1 11.4,1.5" />
-                    <Button.ContextMenu>
-                        <ContextMenu Placement="Bottom">
-                            <MenuItem x:Name="AgentModeMenuItem" Header="桌面 Agent 模式（看屏+控制）" IsCheckable="True"
-                                      IsChecked="True" Click="ToggleAgentMode" />
-                            <MenuItem Header="清除桌面标注" Click="ClearOverlays" />
-                            <MenuItem Header="打开日志与回放" Click="OpenLogs" />
-                            <Separator />
-                            <MenuItem Header="完整面板" Click="ShowPanel" />
-                            <MenuItem Header="附加窗口画面" Click="Attach" />
-                            <MenuItem Header="本地定位" Click="Locate" />
-                            <Separator />
-                            <MenuItem Header="新对话" Click="Reset" />
-                            <MenuItem Header="收起" Click="Collapse" InputGestureText="Esc" />
-                            <MenuItem Header="退出 Skydive" Click="Exit" />
-                        </ContextMenu>
-                    </Button.ContextMenu>
-                </Button>
-            </StackPanel>
+                    <Button x:Name="Mic" Click="Speak" ClickMode="Press" Style="{StaticResource HudIconButton}"
+                            Width="30" Height="30" MinWidth="30" Padding="0"
+                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                            IsEnabled="{Binding IsEnabled}" ToolTip="{Binding ToolTip}"
+                            AutomationProperties.Name="{Binding Content}">
+                        <Path Stroke="#334155" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              Data="M 5.5,3.5 A 2.5,2.5 0 0 1 10.5,3.5 L 10.5,8.5 A 2.5,2.5 0 0 1 5.5,8.5 Z M 2.5,8 A 5.5,5.5 0 0 0 13.5,8 M 8,13.5 L 8,16.5" />
+                    </Button>
+                </Grid>
+            </Grid>
         </Border>
 
         <!-- State C/D: Native WPF 6-Petal Blossom Continuous Surface (PR #58/#59/#65) + Minimalist Status/Stop Pill -->

@@ -31,7 +31,9 @@ public sealed class VoiceCueSoundPlayer : IDisposable
     private readonly Task _workerTask;
 
     private bool _isEnabled;
-    private float _volume = 0.85f;
+    // Windows shared-mode WASAPI Multimedia plays at full media gain (unlike macOS NSSound alert attenuation);
+    // keep default tactile cue volume subtle and non-intrusive (~0.34f).
+    private float _volume = 0.34f;
     private ulong _playbackGeneration;
     private double _visualMeterGuardUntil;
     private double _echoGuardUntil;
