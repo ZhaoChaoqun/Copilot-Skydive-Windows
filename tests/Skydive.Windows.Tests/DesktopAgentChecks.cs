@@ -1609,11 +1609,20 @@ internal static class DesktopAgentChecks
                 blossomHud.SubmittedInkOverlayForTesting.Stop();
                 bool inkStoppedCleanly = inkStoppedOnHide && !blossomHud.SubmittedInkOverlayForTesting.IsAnimatingForTesting;
 
-                // 22b. BlossomStatusPill concise command/status labels + Muted Unmute + Stop visible even on error (PR #65) + live WPF hit-test
+                // 22b. BlossomStatusPill concise command/status labels + Muted Unmute + Stop visible even on error (PR #65) + tight contact shadow (PR #79) + live WPF hit-test
                 blossomHud.ApplyAgentSnapshot(new AgentHudSnapshot(AgentSessionState.Listening, "Listening", "", "", 1, 0, [], true, true, true));
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 bool orbStageHitTestable = VisualTreeHelper.HitTest(blossomHud.OrbStage, new System.Windows.Point(48, 48)) is not null;
+                bool pillShadowTight = blossomHud.BlossomStatusPill.Effect is System.Windows.Media.Effects.DropShadowEffect pillFx &&
+                                       pillFx.BlurRadius <= BlossomStatusPillLayout.PillShadowWpfBlurRadius + 0.01 &&
+                                       pillFx.ShadowDepth <= BlossomStatusPillLayout.PillShadowOffsetY + 0.01 &&
+                                       blossomHud.BlossomStatusPill.Margin.Top >= BlossomStatusPillLayout.GapBelowBlossom - 0.01;
+                bool fgFocusHelperOk = DesktopEnvironmentAdapter.IsForegroundMatchForSearchLauncher(9001, 9001) &&
+                                       DesktopEnvironmentAdapter.IsForegroundMatchForSearchLauncher(9001, 9002, foregroundRootHwnd: 9001) &&
+                                       !DesktopEnvironmentAdapter.IsForegroundMatchForSearchLauncher(9001, 9002, foregroundRootHwnd: 9003);
                 bool listeningPill = orbStageHitTestable &&
+                                     pillShadowTight &&
+                                     fgFocusHelperOk &&
                                      blossomHud.BlossomStatusPill.Visibility == Visibility.Visible &&
                                      blossomHud.BlossomPillLabel.Text == "Listening" &&
                                      blossomHud.BlossomStopButton.Visibility == Visibility.Visible &&

@@ -95,6 +95,16 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         return (true, CaptureWindowsSearchLauncherSnapshotLive());
     }
 
+    public ToolExecutionResult? CheckHotkeyPolicy(string chord)
+    {
+        var gate = ActionGate.VerifyHotkeyAllowed(chord);
+        return gate.Allowed
+            ? null
+            : ToolExecutionResult.Failure(
+                string.IsNullOrWhiteSpace(gate.Code) ? "policy.denied" : gate.Code,
+                string.IsNullOrWhiteSpace(gate.Message) ? "Hotkey blocked by safety policy." : gate.Message);
+    }
+
     public StreamThumbnailSample? GetLatestStreamThumbnail() =>
         CaptureService.GetLatestStreamThumbnailSample(CaptureService.TargetMonitorHandle);
 
@@ -736,8 +746,21 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     }
 
     /// <summary>
-    /// Captures a live Win32 snapshot of visible Windows Search / Start launcher window handles,
-    /// returning <c>null</c> if Win32 window enumeration fails transiently (PR #47 fail-closed guard).
+    /// Pure helper determining whether a matched Windows Search / Start launcher window currently holds
+    /// Win32 foreground keyboard focus (either directly or via its owned root ancestor).
+    /// </summary>
+    public static bool IsForegroundMatchForSearchLauncher(
+        nint candidateHwnd,
+        nint foregroundHwnd,
+        nint foregroundRootHwnd = 0) =>
+        candidateHwnd != 0 &&
+        foregroundHwnd != 0 &&
+        (candidateHwnd == foregroundHwnd || (foregroundRootHwnd != 0 && candidateHwnd == foregroundRootHwnd));
+
+    /// <summary>
+    /// Captures a live Win32 snapshot of visible Windows Search / Start launcher window handles and
+    /// active foreground focus ownership (PR #47 + PR #80 + Windows 11 reused SearchHost HWND fix),
+    /// returning <c>null</c> if Win32 window enumeration fails transiently (fail-closed guard).
     /// </summary>
     public static SearchLauncherWindowSnapshot? CaptureWindowsSearchLauncherSnapshotLive(
         IReadOnlyList<PixelRect>? displayBounds = null)
@@ -745,6 +768,9 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         var resolvedDisplays = displayBounds ?? ScreenCaptureService.EnumerateDisplays().Select(static d => d.Bounds).ToArray();
         var classic = new HashSet<nint>();
         var overlay = new HashSet<nint>();
+        nint fgHwnd = GetForegroundWindow();
+        nint fgRoot = fgHwnd != 0 ? GetAncestor(fgHwnd, GA_ROOT) : 0;
+        SearchLauncherQueryFocus? queryFocus = null;
 
         bool ok = EnumWindows((hwnd, _) =>
         {
@@ -755,6 +781,9 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
                     classic.Add(match.Handle);
                 else
                     overlay.Add(match.Handle);
+
+                if (queryFocus is null && IsForegroundMatchForSearchLauncher(match.Handle, fgHwnd, fgRoot))
+                    queryFocus = new SearchLauncherQueryFocus(match.Handle);
             }
             return true;
         }, 0);
@@ -762,7 +791,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         if (!ok)
             return null;
 
-        return new SearchLauncherWindowSnapshot(classic, overlay);
+        return new SearchLauncherWindowSnapshot(classic, overlay, queryFocus);
     }
 
     /// <summary>
@@ -789,6 +818,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     }
 
     private const int DWMWA_CLOAKED = 14;
+    private const uint GA_ROOT = 2;
     private delegate bool EnumWindowsCallback(nint hwnd, nint lParam);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -803,6 +833,9 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint GetAncestor(nint hwnd, uint gaFlags);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool IsWindowVisible(nint hwnd);

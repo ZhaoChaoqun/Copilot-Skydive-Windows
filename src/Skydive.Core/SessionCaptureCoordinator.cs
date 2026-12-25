@@ -10,15 +10,23 @@ public enum SearchLauncherWindowSource
 
 public sealed record SearchLauncherWindowMatch(nint Handle, SearchLauncherWindowSource Source);
 
+/// <summary>
+/// Active keyboard focus ownership inside a verified Windows Search / Start launcher window (macOS PR #80).
+/// Only populated when the launcher window actually owns foreground keyboard focus, distinguishing a live
+/// Search box from a pre-warmed background <c>SearchHost</c> window.
+/// </summary>
+public sealed record SearchLauncherQueryFocus(nint WindowHandle, bool IsInjected = false);
+
 public sealed record SearchLauncherWindowSnapshot(
     IReadOnlySet<nint> ClassicWindowHandles,
-    IReadOnlySet<nint> OverlayWindowHandles)
+    IReadOnlySet<nint> OverlayWindowHandles,
+    SearchLauncherQueryFocus? QueryFocus = null)
 {
     public static SearchLauncherWindowSnapshot Empty { get; } = new(
         new HashSet<nint>(),
         new HashSet<nint>());
 
-    public bool IsVisible => ClassicWindowHandles.Count > 0 || OverlayWindowHandles.Count > 0;
+    public bool IsVisible => ClassicWindowHandles.Count > 0 || OverlayWindowHandles.Count > 0 || QueryFocus is not null;
 }
 
 /// <summary>
@@ -95,6 +103,22 @@ public sealed class SessionCaptureCoordinator
 
     public static bool IsLauncherGuardedFollowUp(WireAction action) =>
         action is TextAction or PressKeysAction or HoldAction;
+
+    /// <summary>
+    /// Escape can dismiss a failed or stale Search overlay; it must pass through pending launcher verification
+    /// without authorizing subsequent text or submit keys (aligned with macOS PR #80).
+    /// </summary>
+    public static bool IsEscapeKeyPress(WireAction action) =>
+        action is PressKeysAction press &&
+        !string.IsNullOrWhiteSpace(press.Key) &&
+        (press.Key.Trim().Equals("esc", StringComparison.OrdinalIgnoreCase) ||
+         press.Key.Trim().Equals("escape", StringComparison.OrdinalIgnoreCase));
+
+    public static bool IsSubmitKeyPress(WireAction action) =>
+        action is PressKeysAction press &&
+        !string.IsNullOrWhiteSpace(press.Key) &&
+        (press.Key.Trim().Equals("return", StringComparison.OrdinalIgnoreCase) ||
+         press.Key.Trim().Equals("enter", StringComparison.OrdinalIgnoreCase));
 
     public static bool IsExternalOsAction(WireAction action) =>
         action is MoveAction or ClickAction or ScrollAction or PressKeysAction or HoldAction or ReleaseAction or TextAction or HotkeyAction;
@@ -390,18 +414,29 @@ public sealed class SessionCaptureCoordinator
     }
 
     /// <summary>
-    /// Guard 2 (aligned 1:1 with macOS PR #47 `isSpotlightVisibleAfterHotkey`):
+    /// Guard 2 (aligned with macOS PR #47 + PR #80 + Windows 11 SearchHost foreground reuse):
     /// Evaluates post-hotkey search launcher visibility against the pre-hotkey snapshot so a
-    /// pre-existing unrelated modern overlay window cannot trigger a false positive when
-    /// `hotkey search` failed to open a new overlay, while fresh opens and already-open classic search pass cleanly.
-    /// Fails closed for modern overlay windows when <paramref name="preSnapshot"/> is <c>null</c>
-    /// (pre-hotkey Win32 window enumeration failed).
+    /// pre-existing unfocused modern overlay window cannot trigger a false positive when
+    /// `hotkey search` failed to open, while:
+    /// 1) Reused focused query (<c>preSnapshot.QueryFocus != null</c>) strictly requires the SAME
+    ///    focused launcher window to still own keyboard focus;
+    /// 2) Fresh <c>hotkey search</c> where Windows 11 activated &amp; focused a reused <c>SearchHost</c>
+    ///    window (<c>postSnapshot.QueryFocus != null</c>) passes cleanly instead of false-negativing;
+    /// 3) Unfocused classic search or newly created modern overlay window handles pass as before,
+    ///    and <c>preSnapshot == null</c> fails closed for unfocused overlays.
     /// </summary>
     public static bool IsSearchLauncherVisibleAfterHotkey(
         SearchLauncherWindowSnapshot? preSnapshot,
         SearchLauncherWindowSnapshot postSnapshot)
     {
         ArgumentNullException.ThrowIfNull(postSnapshot);
+
+        if (preSnapshot?.QueryFocus is { } reusedFocus)
+            return postSnapshot.QueryFocus == reusedFocus;
+
+        if (postSnapshot.QueryFocus is not null)
+            return true;
+
         if (postSnapshot.ClassicWindowHandles.Count > 0)
             return true;
         if (preSnapshot is null)
@@ -417,9 +452,9 @@ public sealed class SessionCaptureCoordinator
 
     /// <summary>
     /// Deterministic polling verification that Windows Search overlay (`Win+S` / `hotkey search`) visibly opened
-    /// before trailing keyboard/text commands run in the same batch (PR #32 Issue #29 + PR #47 Guard 2 snapshot).
+    /// (or retained reused query focus per PR #80) before trailing keyboard/text commands run in the same batch.
     /// Returns <c>null</c> when verification is not active (e.g. minimal headless desktop mocks),
-    /// <c>true</c> when the launcher overlay became visible, or <c>false</c> when timed out or cancelled.
+    /// <c>true</c> when the launcher overlay became visible / remained focused, or <c>false</c> when timed out or cancelled.
     /// </summary>
     public async Task<bool?> VerifySearchLauncherVisibleAsync(
         AdaptiveWaitController waitController,
@@ -434,6 +469,18 @@ public sealed class SessionCaptureCoordinator
 
         if (usePreHotkeySnapshot)
         {
+            if (preHotkeySnapshot?.QueryFocus is { } reusedFocus)
+            {
+                // PR #80: No toggle occurred when reusing focused Search. A different/new window is not evidence
+                // of continued focus — verify immediately that the exact focused query still owns keyboard focus.
+                if (ct.IsCancellationRequested || waitController.EpochCoordinator.CurrentEpoch != epoch)
+                    return false;
+                var (reuseActive, reuseCurrent) = _desktop.CaptureSearchLauncherSnapshot();
+                if (!reuseActive)
+                    return null;
+                return reuseCurrent?.QueryFocus == reusedFocus;
+            }
+
             var remainingPreOverlay = preHotkeySnapshot is not null
                 ? new HashSet<nint>(preHotkeySnapshot.OverlayWindowHandles)
                 : null;

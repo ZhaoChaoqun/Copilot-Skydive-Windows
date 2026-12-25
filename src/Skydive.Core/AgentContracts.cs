@@ -429,12 +429,19 @@ public interface IDesktopEnvironment
     /// </summary>
     bool? CheckSearchLauncherVisible() => null;
     /// <summary>
-    /// Optional pre/post-hotkey search launcher window snapshot for hardened Guard 2 verification (PR #47).
+    /// Optional pre/post-hotkey search launcher window snapshot for hardened Guard 2 verification (PR #47 + PR #80).
     /// Returns <c>(Active: false, Snapshot: null)</c> when snapshot verification is not configured,
     /// <c>(Active: true, Snapshot: null)</c> when Win32 enumeration transiently failed (fails closed for overlays),
     /// or <c>(Active: true, Snapshot: snapshot)</c> when a valid window snapshot was captured.
     /// </summary>
     (bool Active, SearchLauncherWindowSnapshot? Snapshot) CaptureSearchLauncherSnapshot() => (false, null);
+    /// <summary>
+    /// Optional safety/policy pre-check for a hotkey chord before substituting idempotent reuse keys
+    /// (preserving <c>ActionGate</c> / QA sandbox / password-field guards when reusing an already-focused
+    /// Windows Search box instead of toggling <c>Win+S</c>, aligned with macOS PR #80).
+    /// Returns <c>null</c> when allowed, or a failed <see cref="ToolExecutionResult"/> when blocked.
+    /// </summary>
+    ToolExecutionResult? CheckHotkeyPolicy(string chord) => null;
     /// <summary>
     /// Returns the latest fresh 32x20 luma thumbnail sample from the live capture stream without forcing JPEG encoding,
     /// or <c>null</c> when stream thumbnails are unavailable.

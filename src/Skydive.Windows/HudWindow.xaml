@@ -10,7 +10,8 @@
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="VisibleWhenTrue" />
         <DropShadowEffect x:Key="GlassShadow" BlurRadius="22" ShadowDepth="6" Opacity="0.22" Color="#0F172A" />
-        <DropShadowEffect x:Key="OrbShadow" BlurRadius="24" ShadowDepth="8" Opacity="0.28" Color="#0F172A" />
+        <DropShadowEffect x:Key="OrbShadow" BlurRadius="10" ShadowDepth="2.5" Opacity="0.20" Color="#0F172A" />
+        <DropShadowEffect x:Key="BlossomPillShadow" BlurRadius="6" ShadowDepth="1.5" Opacity="0.26" Color="#020617" />
         <DropShadowEffect x:Key="PillShadow" BlurRadius="14" ShadowDepth="4" Opacity="0.34" Color="#020617" />
         <DropShadowEffect x:Key="FocusGlow" BlurRadius="18" ShadowDepth="3" Opacity="0.28" Color="#2563EB" />
 
@@ -89,7 +90,7 @@
     </Window.Resources>
 
     <Grid>
-    <StackPanel Margin="12,8,12,14" ContextMenu="{StaticResource HudContextMenu}">
+    <StackPanel Margin="16,12,16,14" ContextMenu="{StaticResource HudContextMenu}">
         <!-- State A (248x44 Idle Capsule: Control computer + Mic) & State B (308..384 Growing Multi-Line Composing Capsule, 1:1 macOS parity) -->
         <Border x:Name="Bar" HorizontalAlignment="Center" MinWidth="248" MinHeight="44" Padding="18,4,8,4" CornerRadius="22"
                 BorderBrush="#E8FFFFFF" BorderThickness="1.2" Effect="{StaticResource GlassShadow}">
@@ -218,10 +219,10 @@
                 </Border>
             </Grid>
 
-            <!-- Minimalist Blossom Status + Unmute/Stop Pill (PR #59 + #65: concise command/status ONLY, never prose) -->
-            <Border x:Name="BlossomStatusPill" HorizontalAlignment="Center" Margin="0,2,0,0" Height="28"
+            <!-- Minimalist Blossom Status + Unmute/Stop Pill (PR #59 + #65 + #79 tight contact shadow inside panel pad) -->
+            <Border x:Name="BlossomStatusPill" HorizontalAlignment="Center" Margin="0,8,0,0" Height="28"
                     Padding="10,0,4,0" CornerRadius="14" Background="#E6111827"
-                    BorderBrush="#38FFFFFF" BorderThickness="1" Effect="{StaticResource PillShadow}"
+                    BorderBrush="#38FFFFFF" BorderThickness="1" Effect="{StaticResource BlossomPillShadow}"
                     Visibility="Collapsed">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock x:Name="BlossomPillLabel" VerticalAlignment="Center" Foreground="#F8FAFC"

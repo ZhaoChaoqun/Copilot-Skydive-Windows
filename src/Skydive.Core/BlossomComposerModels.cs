@@ -1,6 +1,41 @@
 namespace Skydive.Core;
 
-// MARK: - Minimalist Blossom Status + Stop Pill Model (PR #59 + PR #65)
+// MARK: - Minimalist Blossom Status + Stop Pill Model & Tight Contact Shadow Layout (PR #59 + PR #65 + PR #79)
+
+/// <summary>
+/// Pure geometry &amp; contact-shadow invariants for the Blossom Status Pill (aligned 1:1 with macOS PR #79
+/// <c>BlossomStatusPillLayout</c>), ensuring the status pill's full 2σ shadow reach stays strictly inside
+/// the HUD panel padding (zero clipped grey rectangle edges) and the Blossom orb shadow stays tight above the 8 DIP gap.
+/// </summary>
+public static class BlossomStatusPillLayout
+{
+    public const double PillHeight = 28.0;
+    public const double MinPillWidth = 94.0;
+    public const double MaxPillWidth = 268.0;
+    public const double PanelPadX = 16.0;
+    public const double PanelPadY = 12.0;
+    public const double GapBelowBlossom = 8.0;
+
+    /// <summary>Tight 1σ contact shadow radius (3 DIP; 2σ WPF DropShadowEffect BlurRadius = 6 DIP).</summary>
+    public const double PillShadowRadius = 3.0;
+    public const double PillShadowOffsetY = 1.5;
+    public const double PillShadowTailMultiplier = 2.0;
+    public const double PillShadowWpfBlurRadius = PillShadowRadius * PillShadowTailMultiplier;
+
+    /// <summary>Softened Blossom orb contact shadow to avoid darkening the 8 DIP Blossom-to-pill gap.</summary>
+    public const double BlossomContactShadowBlurRadius = 10.0;
+    public const double BlossomContactShadowDepth = 2.5;
+    public const double BlossomContactShadowOpacity = 0.20;
+
+    public static double PillShadowHorizontalReach => PillShadowRadius * PillShadowTailMultiplier;
+    public static double PillShadowTopReach => Math.Max(0.0, PillShadowRadius * PillShadowTailMultiplier - PillShadowOffsetY);
+    public static double PillShadowBottomReach => PillShadowOffsetY + PillShadowRadius * PillShadowTailMultiplier;
+
+    public static bool IsShadowWithinPadding(double padX = PanelPadX, double padY = PanelPadY) =>
+        PillShadowHorizontalReach <= padX &&
+        PillShadowTopReach <= padY &&
+        PillShadowBottomReach <= padY;
+}
 
 public enum BlossomHudSurfaceMode
 {

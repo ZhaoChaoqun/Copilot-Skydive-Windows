@@ -1209,10 +1209,12 @@ public sealed partial class AgentSession : IDisposable
             double? lastModelRttSeconds = null;
             bool turnHasFormalVisualAnswer = false;
             string? pendingInterruptedSummary = ConsumeInterruptedActionSummary();
-            // PR #47: Preserve search launcher verification state & pre-hotkey snapshot across continuation turns.
+            // PR #47 + PR #80: Preserve search launcher verification state & pre-hotkey snapshot across continuation turns.
             bool awaitingLauncherVerification = false;
             bool launcherVerificationUsesSnapshot = false;
             SearchLauncherWindowSnapshot? preHotkeyLauncherSnapshot = null;
+            // PR #80: One transition recheck budget per transition kind per user turn (at most two).
+            var checkedTransitions = new HashSet<TransitionRecheckKind>();
             // PR #62: Track last outbound screenshot snapshot to deduplicate unchanged pure-sleep continuation frames.
             SessionCaptureCoordinator.SleepScreenSnapshot? lastSentScreenSnapshot =
                 SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
@@ -1888,10 +1890,14 @@ public sealed partial class AgentSession : IDisposable
                         break;
                     }
 
-                    // PR #32 Issue #29 + PR #47 Guard 2: Deterministic Windows Search (`hotkey search` / `win+s`) focus verification
-                    // before firing trailing keyboard/text commands (including across continuation turns!).
-                    if (awaitingLauncherVerification && SessionCaptureCoordinator.IsLauncherGuardedFollowUp(cmd.Action))
+                    // PR #32 Issue #29 + PR #47 Guard 2 + PR #80: Deterministic Windows Search (`hotkey search` / `win+s`) focus verification
+                    // before firing trailing keyboard/text commands (including across continuation turns).
+                    // Escape passes through pending verification to dismiss a failed Search without authorizing trailing text/submit.
+                    if (awaitingLauncherVerification &&
+                        !SessionCaptureCoordinator.IsEscapeKeyPress(cmd.Action) &&
+                        SessionCaptureCoordinator.IsLauncherGuardedFollowUp(cmd.Action))
                     {
+                        bool reusedQueryFocus = preHotkeyLauncherSnapshot?.QueryFocus is not null;
                         bool? launcherVisible = await _captureCoordinator
                             .VerifySearchLauncherVisibleAsync(
                                 _waitController,
@@ -1902,9 +1908,13 @@ public sealed partial class AgentSession : IDisposable
                             .ConfigureAwait(false);
                         if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                        awaitingLauncherVerification = false;
-                        launcherVerificationUsesSnapshot = false;
-                        preHotkeyLauncherSnapshot = null;
+                        // PR #80: A reused Search query must still own the keyboard when submitting trailing `press return` after `text`.
+                        if (launcherVisible == false || cmd.Action is not TextAction || !reusedQueryFocus)
+                        {
+                            awaitingLauncherVerification = false;
+                            launcherVerificationUsesSnapshot = false;
+                            preHotkeyLauncherSnapshot = null;
+                        }
                         if (launcherVisible == false)
                         {
                             int skippedCount = parsedCommands.Count - i;
@@ -2438,12 +2448,72 @@ public sealed partial class AgentSession : IDisposable
 
                             try
                             {
-                                result = await _desktop.ExecuteDesktopActionAsync(
-                                    cmd,
-                                    frameForAction,
-                                    anchoredPixel,
-                                    anchoredImagePoint,
-                                    turnCt).ConfigureAwait(false);
+                                if (isLauncherHotkey &&
+                                    capturedSnapshotActive &&
+                                    capturedPreHotkeySnapshot?.QueryFocus is { } reuseFocus &&
+                                    cmd.Action is HotkeyAction launcherHk)
+                                {
+                                    // PR #80: Win+S is a toggle. Keep an already-focused Windows Search box open and clear its query,
+                                    // preserving ActionGate/QA sandbox policy, held-input checks, and per-key focus revalidation.
+                                    ToolExecutionResult? policyBlock = _desktop.CheckHotkeyPolicy(launcherHk.Chord);
+                                    if (policyBlock is not null)
+                                    {
+                                        result = policyBlock;
+                                    }
+                                    else if (_desktop.HeldInputs.Count > 0)
+                                    {
+                                        result = ToolExecutionResult.Failure(
+                                            "input.held_inputs_active",
+                                            "Cannot reuse Windows Search while held inputs are active; call release first.");
+                                    }
+                                    else
+                                    {
+                                        WireCommand[] clearSteps =
+                                        [
+                                            new WireCommand(cmd.LineIndex, "hotkey ctrl+a", "hotkey", new HotkeyAction("ctrl+a")),
+                                            new WireCommand(cmd.LineIndex, "press backspace", "press", new PressKeysAction("backspace", 1))
+                                        ];
+                                        ToolExecutionResult? clearFailure = null;
+                                        foreach (WireCommand clearStep in clearSteps)
+                                        {
+                                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+
+                                            var (_, liveSnap) = _desktop.CaptureSearchLauncherSnapshot();
+                                            if (liveSnap?.QueryFocus != reuseFocus)
+                                            {
+                                                clearFailure = ToolExecutionResult.Failure(
+                                                    "launcher.focus_lost",
+                                                    "Windows Search lost query focus; stopped before modifying text.");
+                                                break;
+                                            }
+
+                                            ToolExecutionResult stepRes = await _desktop.ExecuteDesktopActionAsync(
+                                                clearStep,
+                                                frameForAction,
+                                                anchoredPixel,
+                                                anchoredImagePoint,
+                                                turnCt).ConfigureAwait(false);
+                                            if (!stepRes.Ok)
+                                            {
+                                                clearFailure = stepRes;
+                                                break;
+                                            }
+                                        }
+
+                                        result = clearFailure ?? ToolExecutionResult.Success(
+                                            "{\"ok\":true,\"reused_focused_search\":true,\"message\":\"Reused focused Windows Search and cleared its query.\"}");
+                                    }
+                                }
+                                else
+                                {
+                                    result = await _desktop.ExecuteDesktopActionAsync(
+                                        cmd,
+                                        frameForAction,
+                                        anchoredPixel,
+                                        anchoredImagePoint,
+                                        turnCt).ConfigureAwait(false);
+                                }
                             }
                             catch
                             {
@@ -2684,8 +2754,25 @@ public sealed partial class AgentSession : IDisposable
                     consecutiveParseErrorSteps = 0;
                 }
 
-                // Canonical 8-level post-response continuation priority rules (PR #66 + anti-premature-stop 26dfda9).
-                bool shouldContinue = ShouldContinueAfterResponse(
+                // PR #80: Check for premature `done` after an unresolved Windows Search or trailing soft sleep
+                // (at most once per transition kind per user turn, independent budgets).
+                TransitionRecheckKind? transitionRecheck = EvaluateUnverifiedTransitionAtDone(
+                    executedCommands: executedCommands,
+                    checkedTransitions: checkedTransitions,
+                    anyFailed: anyFailed,
+                    batchTruncated: batchTruncated,
+                    hasSayReply: batchSayLines.Count > 0,
+                    isExplicitCancelOrStopUtterance: ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmedInput),
+                    isSearchLauncherVisible: () =>
+                    {
+                        var (active, snap) = _desktop.CaptureSearchLauncherSnapshot();
+                        if (active)
+                            return snap?.IsVisible == true;
+                        return _desktop.CheckSearchLauncherVisible() == true;
+                    });
+
+                // Canonical 8-level post-response continuation priority rules (PR #66 + anti-premature-stop 26dfda9 + PR #80).
+                bool shouldContinue = transitionRecheck is not null || ShouldContinueAfterResponse(
                     executedCommands: executedCommands,
                     wire: _wire,
                     anyFailed: anyFailed,
@@ -2878,6 +2965,41 @@ public sealed partial class AgentSession : IDisposable
                     settledAttachment,
                     Math.Max(1, _options.MaxContinuationScreenshots));
 
+                // PR #80: On an unverified transition recheck (unresolved Search or trailing soft sleep + done),
+                // ensure a fresh screenshot is always captured if none was attached yet, and never dedupe screenshots.
+                if (transitionRecheck is not null && continuationImages.Count == 0 && ScreenAccessEnabled)
+                {
+                    var recheckCapSw = Stopwatch.StartNew();
+                    CapturedFrame freshRecheck = await _desktop
+                        .CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt)
+                        .ConfigureAwait(false);
+                    recheckCapSw.Stop();
+                    totalCaptureMs += recheckCapSw.ElapsedMilliseconds;
+
+                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+
+                    activeFrame = _captureCoordinator.FinalizeCapturedFrame(freshRecheck);
+                    SyncTransportPictureGeometryIfNeeded(activeFrame);
+                    InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
+
+                    int recheckSeq = _archive.RecordFrame(
+                        activeFrame.Jpeg,
+                        activeFrame.ImageWidth,
+                        activeFrame.ImageHeight,
+                        activeFrame.ActiveApp,
+                        activeFrame.ActiveWindowTitle,
+                        "recheck",
+                        "fresh");
+                    _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "recheck", activeFrame.Jpeg);
+
+                    continuationImages.Add(new FrameAttachment(
+                        activeFrame.Jpeg,
+                        activeFrame.ImageWidth,
+                        activeFrame.ImageHeight,
+                        BuildFrameCaption(activeFrame, recheckSeq, changed: true, settled: true, clickPoint: null)));
+                }
+
                 // PR #62 (Codex P1 #2 + Claude P1 #1): When an entire batch consists solely of clean `sleep`
                 // commands (single or consecutive) and EVERY post-sleep screenshot matches the previously sent
                 // screen (max_block_mad < 2.0), omit the duplicate sleep screenshot attachments and annotate
@@ -2891,6 +3013,7 @@ public sealed partial class AgentSession : IDisposable
                         : null;
 
                 bool canOmitUnchangedSleepScreenshot =
+                    transitionRecheck is null &&
                     executedCommands.Count > 0 &&
                     executedCommands.All(static c => c.Action is SleepAction) &&
                     !anyFailed &&
@@ -2958,10 +3081,35 @@ public sealed partial class AgentSession : IDisposable
                     heldInputs: _desktop.HeldInputs);
                 if (omittedUnchangedSleepScreenshot)
                     nextUserText += "\n[Screen unchanged after sleep]";
-                if (prematureCompletionSuppressed)
+                if (transitionRecheck is { } recheckKind)
+                {
+                    checkedTransitions.Add(recheckKind);
+                    _telemetry.RecordEvent("turn.unverified_transition_recheck", currentTurn.TurnId, new Dictionary<string, object?>
+                    {
+                        ["step"] = step + 1,
+                        ["reason"] = recheckKind == TransitionRecheckKind.SearchLauncherUnresolved
+                            ? "search_unresolved"
+                            : "trailing_soft_sleep",
+                        ["recheck_index"] = checkedTransitions.Count
+                    });
+                    nextUserText += "\n[Transition recheck] You emitted `done` before observing the result. Verify the user's original goal against this new screenshot. " +
+                                    "If complete, reply with `say` + `done`. Otherwise continue only the remaining steps without `done`. " +
+                                    "Never repeat a send or submission; ask if its outcome is unclear.";
+                }
+                else if (prematureCompletionSuppressed)
                 {
                     nextUserText += "\n[Notice: premature say/task.finish/done from your previous action turn was suppressed. Inspect the attached fresh screenshot carefully to verify the actual screen state; if the goal is not yet achieved, emit the next action commands, and only once verified emit say + task.finish + done.]";
                 }
+
+                // PR #80: A fresh Search launch may still need its first verification after yielding.
+                // Reused query focus is valid only for the current batch, and a transition recheck always starts clean.
+                if (transitionRecheck is not null || preHotkeyLauncherSnapshot?.QueryFocus is not null)
+                {
+                    awaitingLauncherVerification = false;
+                    launcherVerificationUsesSnapshot = false;
+                    preHotkeyLauncherSnapshot = null;
+                }
+
                 nextImages = continuationImages;
                 isContinuation = true;
             }
@@ -3532,6 +3680,86 @@ public sealed partial class AgentSession : IDisposable
 
     private bool CommandForcesContinuation(WireCommand cmd) =>
         _wire.RequiresPostActionObservation(cmd.ToolName) || !_wire.IsOverlayTool(cmd.ToolName);
+
+    /// <summary>
+    /// Unverified transition kinds that trigger a dedicated fresh-frame recheck when the model emits <c>done</c>
+    /// before observing the outcome (aligned 1:1 with macOS PR #80 <c>TransitionRecheck</c>, independent once-per-turn budgets).
+    /// </summary>
+    public enum TransitionRecheckKind
+    {
+        SearchLauncherUnresolved,
+        TrailingSoftSleep
+    }
+
+    /// <summary>
+    /// Pure PR #80 transition-recheck evaluator: returns a <see cref="TransitionRecheckKind"/> when a clean batch
+    /// ended with an executed <c>done</c> (without a visual <c>say</c> reply and without an explicit cancel/stop user
+    /// utterance) immediately after an unresolved Windows Search launch or a trailing soft <c>sleep</c> following
+    /// external OS actions. Independent per-turn budgets guarantee each kind fires at most once per user turn.
+    /// </summary>
+    public static TransitionRecheckKind? EvaluateUnverifiedTransitionAtDone(
+        IReadOnlyList<WireCommand> executedCommands,
+        IReadOnlySet<TransitionRecheckKind> checkedTransitions,
+        bool anyFailed,
+        bool batchTruncated,
+        bool hasSayReply,
+        bool isExplicitCancelOrStopUtterance,
+        Func<bool> isSearchLauncherVisible)
+    {
+        ArgumentNullException.ThrowIfNull(executedCommands);
+        ArgumentNullException.ThrowIfNull(checkedTransitions);
+        ArgumentNullException.ThrowIfNull(isSearchLauncherVisible);
+
+        if (anyFailed || batchTruncated || hasSayReply || isExplicitCancelOrStopUtterance)
+            return null;
+        if (executedCommands.Count < 2 || executedCommands[^1].Action is not DoneAction)
+            return null;
+
+        int preDoneCount = executedCommands.Count - 1;
+
+        if (!checkedTransitions.Contains(TransitionRecheckKind.SearchLauncherUnresolved))
+        {
+            int lastLauncherIdx = -1;
+            for (int i = preDoneCount - 1; i >= 0; i--)
+            {
+                if (executedCommands[i].Action is HotkeyAction hk &&
+                    SessionCaptureCoordinator.IsSearchLauncherHotkey(hk))
+                {
+                    lastLauncherIdx = i;
+                    break;
+                }
+            }
+
+            if (lastLauncherIdx >= 0)
+            {
+                bool submitted = false;
+                for (int i = lastLauncherIdx + 1; i < preDoneCount; i++)
+                {
+                    if (SessionCaptureCoordinator.IsSubmitKeyPress(executedCommands[i].Action))
+                    {
+                        submitted = true;
+                        break;
+                    }
+                }
+
+                if (!submitted || isSearchLauncherVisible())
+                    return TransitionRecheckKind.SearchLauncherUnresolved;
+            }
+        }
+
+        if (!checkedTransitions.Contains(TransitionRecheckKind.TrailingSoftSleep) &&
+            executedCommands[preDoneCount - 1].Action is SleepAction trailingSleep &&
+            !trailingSleep.Hard)
+        {
+            for (int i = 0; i < preDoneCount; i++)
+            {
+                if (SessionCaptureCoordinator.IsExternalOsAction(executedCommands[i].Action))
+                    return TransitionRecheckKind.TrailingSoftSleep;
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>
     /// Pure, unit-testable post-response continuation decision implementing the canonical 8-level priority
