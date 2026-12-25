@@ -1047,11 +1047,21 @@ public sealed partial class AgentSession : IDisposable
         long totalCaptureMs = 0;
         long firstTtfbMs = -1;
         long totalToolExecMs = 0;
+        VirtualCursorSessionController? cursorSession = _desktop.CursorSession;
+        long pointerDismissEpoch = 0;
+        bool pointerTurnStarted = false;
+        bool physicalMouseMonitorStarted = false;
+        bool turnCompletedCleanly = false;
 
         try
         {
             await _turnExecutionLock.WaitAsync(currentTurn.Cts.Token).ConfigureAwait(false);
             lockAcquired = true;
+            if (cursorSession is not null)
+            {
+                pointerDismissEpoch = cursorSession.BeginPointerTurn(currentTurn.Epoch);
+                pointerTurnStarted = true;
+            }
 
             CancellationToken turnCt = currentTurn.Cts.Token;
             if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
@@ -2396,9 +2406,10 @@ public sealed partial class AgentSession : IDisposable
                         }
                         else
                         {
-                            // Pre-action guard 3: User takeover detection via GetLastInputTick.
+                            // Pre-action guard 3: User takeover detection via real-time WH_MOUSE_LL tracker OR GetLastInputTick.
                             uint currentTick = _desktop.GetLastInputTick();
-                            if (currentTick != lastKnownInputTick)
+                            bool physicalMouseTakeover = cursorSession?.TakeoverTracker.IsTakenOver == true;
+                            if (physicalMouseTakeover || currentTick != lastKnownInputTick)
                             {
                                 currentTurn.InterruptReason = "user.interrupted";
                                 _telemetry.RecordEvent("turn.user_interrupted", currentTurn.TurnId, new Dictionary<string, object?>
@@ -2406,7 +2417,8 @@ public sealed partial class AgentSession : IDisposable
                                     ["step"] = step + 1,
                                     ["tool"] = cmd.ToolName,
                                     ["previous_tick"] = lastKnownInputTick,
-                                    ["current_tick"] = currentTick
+                                    ["current_tick"] = currentTick,
+                                    ["physical_mouse_takeover"] = physicalMouseTakeover
                                 });
 
                                 if (_desktop.HeldInputs.Count > 0)
@@ -2471,10 +2483,85 @@ public sealed partial class AgentSession : IDisposable
                                 _captureCoordinator.RecordExternalOsActionExecuted();
                             }
 
+                            // PR #91: Action-semantic virtual move vs temporary OS cursor borrow with stationary user anchor.
+                            WireAction? nextActionInBatch = i + 1 < parsedCommands.Count ? parsedCommands[i + 1].Action : null;
+                            bool isMouseButtonHeld = _desktop.HeldInputs.Any(static h =>
+                                h.Equals("left", StringComparison.OrdinalIgnoreCase) ||
+                                h.Equals("right", StringComparison.OrdinalIgnoreCase) ||
+                                h.Equals("middle", StringComparison.OrdinalIgnoreCase));
+                            bool isVirtualMove =
+                                cursorSession is not null &&
+                                cmd.Action is MoveAction moveAction &&
+                                VirtualCursorSessionController.ShouldVirtualizeMove(moveAction, nextActionInBatch, isMouseButtonHeld);
+                            bool borrowsRealOsPointer =
+                                cursorSession is not null &&
+                                !isVirtualMove &&
+                                cmd.Action is MoveAction or ClickAction or ScrollAction or HoldAction;
+
                             bool executedAnyOsMutation = false;
                             try
                             {
-                                if (isLauncherHotkey &&
+                                if (isVirtualMove)
+                                {
+                                    result = await _desktop.ExecuteVirtualMoveAsync(
+                                        cmd,
+                                        frameForAction,
+                                        anchoredPixel,
+                                        anchoredImagePoint,
+                                        turnCt).ConfigureAwait(false);
+                                    if (result.Ok)
+                                        executedAnyOsMutation = true;
+                                }
+                                else if (borrowsRealOsPointer && cursorSession is not null)
+                                {
+                                    if (!physicalMouseMonitorStarted)
+                                    {
+                                        physicalMouseMonitorStarted = true;
+                                        _desktop.StartPhysicalMouseMonitor(() =>
+                                        {
+                                            currentTurn.InterruptReason = "user.interrupted";
+                                            long takeoverEpoch = cursorSession.Dismiss(CursorDismissReason.PhysicalTakeover, out _);
+                                            _overlay.DismissCursorsForEpoch(takeoverEpoch);
+                                            try { currentTurn.Cts.Cancel(); } catch { }
+                                        });
+                                    }
+
+                                    bool borrowOk = cursorSession.TryAcquireOsBorrow(
+                                        currentTurn.Epoch,
+                                        pointerDismissEpoch,
+                                        () => _desktop.TryGetLiveCursorPixel(out var px) ? px : null,
+                                        out DesktopPixel? newlyPinnedAnchor);
+                                    if (!borrowOk)
+                                    {
+                                        result = ToolExecutionResult.Failure(
+                                            "input.cursor_unavailable",
+                                            "Pointer action aborted because user took over input or cursor position could not be read.");
+                                    }
+                                    else
+                                    {
+                                        if (newlyPinnedAnchor is { } anchorPx)
+                                            await _overlay.ShowUserCursorAnchorAsync(anchorPx, pointerDismissEpoch, turnCt).ConfigureAwait(false);
+
+                                        if (!cursorSession.IsAuthorized(currentTurn.Epoch, pointerDismissEpoch) || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                        {
+                                            result = ToolExecutionResult.Failure(
+                                                "input.user_takeover",
+                                                "Pointer action aborted due to physical user takeover.");
+                                        }
+                                        else
+                                        {
+                                            result = await _desktop.ExecuteDesktopActionAsync(
+                                                cmd,
+                                                frameForAction,
+                                                anchoredPixel,
+                                                anchoredImagePoint,
+                                                turnCt).ConfigureAwait(false);
+                                            if (result.Ok)
+                                                executedAnyOsMutation = true;
+                                        }
+                                    }
+                                }
+                                else if (isLauncherHotkey &&
                                     capturedSnapshotActive &&
                                     capturedPreHotkeySnapshot?.QueryFocus is { } reuseFocus &&
                                     cmd.Action is HotkeyAction launcherHk)
@@ -2607,8 +2694,9 @@ public sealed partial class AgentSession : IDisposable
                                 }
                             }
 
-                            // Record tick immediately after our own action so injected input is not treated as user takeover.
-                            lastKnownInputTick = _desktop.GetLastInputTick();
+                            // Record tick immediately after real OS actions (never on pure virtual moves so user input is never swallowed, PR #91).
+                            if (!isVirtualMove)
+                                lastKnownInputTick = _desktop.GetLastInputTick();
 
                             if (result.Ok)
                             {
@@ -2881,6 +2969,7 @@ public sealed partial class AgentSession : IDisposable
                         EmitSay(finalSay);
 
                     _tasks.MarkFinishedIfStillActive(turnTaskId);
+                    turnCompletedCleanly = true;
 
                     return CompleteTurn(
                         currentTurn,
@@ -3376,6 +3465,32 @@ public sealed partial class AgentSession : IDisposable
         }
         finally
         {
+            // PR #91: Guaranteed pointer session dismissal, WH_MOUSE_LL teardown, and conditional OS cursor restoration
+            // (ONLY on clean non-takeover completion; NEVER snaps back when user moved the mouse!).
+            if (physicalMouseMonitorStarted)
+            {
+                try { _desktop.StopPhysicalMouseMonitor(); } catch { }
+            }
+            if (cursorSession is not null && pointerTurnStarted)
+            {
+                CursorDismissReason dismissReason =
+                    cursorSession.TakeoverTracker.IsTakenOver ? CursorDismissReason.PhysicalTakeover :
+                    turnCompletedCleanly ? CursorDismissReason.TurnCompleted :
+                    currentTurn.Cts.IsCancellationRequested ? CursorDismissReason.Cancelled :
+                    CursorDismissReason.Interrupted;
+
+                long newDismissEpoch = cursorSession.Dismiss(
+                    dismissReason,
+                    out DesktopPixel? pixelToRestore,
+                    verifyCurrentCursorPixel: () => _desktop.TryGetLiveCursorPixel(out var px) ? px : null);
+                _overlay.DismissCursorsForEpoch(newDismissEpoch);
+
+                if (pixelToRestore is { } restorePx)
+                {
+                    try { _desktop.RestoreUserCursorPixel(restorePx); } catch { }
+                }
+            }
+
             // Guarantee any unconsumed promoted speculative handle is ALWAYS cancelled if this turn exited
             // early (cancelled/thrown before step == 0 consumed it).
             Guid? orphanedPromotedId = null;

@@ -227,6 +227,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     private readonly InkLayerEngine _inkLayer = new();
     private volatile DesktopCanvasWindow? _canvas;
     private volatile AgentCursorWindow? _cursor;
+    private volatile UserCursorAnchorWindow? _userCursorAnchor;
+    private long _cursorDismissEpoch;
+    private bool _systemEventsSubscribed;
     private volatile bool _overlayCapturable = ScreenCaptureService.DefaultOverlayCapturable;
     private int? _activeExternalAppPid;
     private nint _activeDisplayHandle;
@@ -275,7 +278,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             _overlayCapturable = value;
             if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
                 return;
-            if (_canvas is null && _cursor is null)
+            if (_canvas is null && _cursor is null && _userCursorAnchor is null)
                 return;
 
             void Propagate()
@@ -284,6 +287,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     return;
                 _canvas?.ApplyCaptureAffinity(value);
                 _cursor?.ApplyCaptureAffinity(value);
+                _userCursorAnchor?.ApplyCaptureAffinity(value);
             }
 
             if (_dispatcher.CheckAccess())
@@ -300,10 +304,36 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     public double DefaultStrokeSpeedPtPerSec { get; set; } = 800.0;
 
     public event Action<StyleAnswerAction>? AnswerStyleChanged;
+    public event Action<CursorDismissReason>? SystemEnvironmentCursorDismissed;
 
     public OverlayPresenter(Dispatcher? dispatcher = null)
     {
         _dispatcher = dispatcher ?? Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
+        try
+        {
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnSystemDisplaySettingsChanged;
+            Microsoft.Win32.SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
+            _systemEventsSubscribed = true;
+        }
+        catch
+        {
+            _systemEventsSubscribed = false;
+        }
+    }
+
+    private void OnSystemDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        DismissCursorsForEpoch(Interlocked.Increment(ref _cursorDismissEpoch));
+        SystemEnvironmentCursorDismissed?.Invoke(CursorDismissReason.SystemEnvironmentChanged);
+    }
+
+    private void OnSystemPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        if (e.Mode is Microsoft.Win32.PowerModes.Suspend or Microsoft.Win32.PowerModes.Resume)
+        {
+            DismissCursorsForEpoch(Interlocked.Increment(ref _cursorDismissEpoch));
+            SystemEnvironmentCursorDismissed?.Invoke(CursorDismissReason.SystemEnvironmentChanged);
+        }
     }
 
     public async Task<ToolExecutionResult> ApplyOverlayAsync(
@@ -543,12 +573,13 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             ? f.DesktopBounds
             : null;
 
+        long capturedEpoch = Volatile.Read(ref _cursorDismissEpoch);
         await InvokeOnUiAsync(() =>
         {
-            if (_disposed)
+            if (_disposed || Volatile.Read(ref _cursorDismissEpoch) != capturedEpoch)
                 return;
             var cursor = EnsureCursorOnUi();
-            cursor.MoveToPixel(pixel, clickPulse);
+            cursor.MoveToPixel(pixel, clickPulse, capturedEpoch);
             if (ripple is not null)
                 EnsureCanvasOnUi().TriggerClickRipple(ripple, owningDisplayBounds);
         }, ct).ConfigureAwait(false);
@@ -625,22 +656,86 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 
+        long targetEpoch = Volatile.Read(ref _cursorDismissEpoch);
         await InvokeOnUiAsync(() =>
         {
-            _cursor?.HideCursor();
+            _cursor?.HideCursor(targetEpoch);
         }, ct).ConfigureAwait(false);
+    }
+
+    public async Task ShowUserCursorAnchorAsync(DesktopPixel pixel, long dismissEpoch, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        long currentEpoch = Volatile.Read(ref _cursorDismissEpoch);
+        if (dismissEpoch < currentEpoch)
+            return;
+
+        await InvokeOnUiAsync(() =>
+        {
+            if (_disposed || Volatile.Read(ref _cursorDismissEpoch) > dismissEpoch)
+                return;
+            EnsureUserCursorAnchorOnUi().PinAtPixel(pixel, dismissEpoch);
+        }, ct).ConfigureAwait(false);
+    }
+
+    public async Task HideUserCursorAnchorAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        await InvokeOnUiAsync(() =>
+        {
+            _userCursorAnchor?.HideAnchor();
+        }, ct).ConfigureAwait(false);
+    }
+
+    public void DismissCursorsForEpoch(long newEpoch)
+    {
+        long observed;
+        do
+        {
+            observed = Volatile.Read(ref _cursorDismissEpoch);
+            if (newEpoch <= observed)
+                break;
+        }
+        while (Interlocked.CompareExchange(ref _cursorDismissEpoch, newEpoch, observed) != observed);
+
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        void HideBothOnUi()
+        {
+            if (_disposed)
+                return;
+            _cursor?.HideCursor();
+            _userCursorAnchor?.HideAnchor();
+        }
+
+        if (_dispatcher.CheckAccess())
+            HideBothOnUi();
+        else
+            _ = _dispatcher.BeginInvoke(HideBothOnUi);
     }
 
     public string DescribeVisibleOverlays() => _canvas?.DescribeVisibleOverlays() ?? string.Empty;
 
     internal DesktopCanvasWindow? CanvasWindowForTesting => _canvas;
     internal AgentCursorWindow? CursorWindowForTesting => _cursor;
+    internal UserCursorAnchorWindow? UserCursorAnchorWindowForTesting => _userCursorAnchor;
+    internal bool SystemEventsSubscribedForTesting => _systemEventsSubscribed;
 
     internal DesktopCanvasWindow EnsureCanvasForTesting() =>
         _dispatcher.CheckAccess() ? EnsureCanvasOnUi() : _dispatcher.Invoke(EnsureCanvasOnUi);
 
     internal AgentCursorWindow EnsureCursorForTesting() =>
         _dispatcher.CheckAccess() ? EnsureCursorOnUi() : _dispatcher.Invoke(EnsureCursorOnUi);
+
+    internal UserCursorAnchorWindow EnsureUserCursorAnchorForTesting() =>
+        _dispatcher.CheckAccess() ? EnsureUserCursorAnchorOnUi() : _dispatcher.Invoke(EnsureUserCursorAnchorOnUi);
 
     public void UpdateCoordinateSpace(CapturedFrame frame)
     {
@@ -1604,6 +1699,17 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         return cursor;
     }
 
+    private UserCursorAnchorWindow EnsureUserCursorAnchorOnUi()
+    {
+        var anchor = _userCursorAnchor;
+        if (anchor == null)
+        {
+            anchor = new UserCursorAnchorWindow { Capturable = _overlayCapturable };
+            _userCursorAnchor = anchor;
+        }
+        return anchor;
+    }
+
     /// <summary>
     /// Resolves the active frame's ScreenshotMap, respecting ROI zoom whether DesktopBounds was
     /// pre-cropped to the zoomed region or still carries full-monitor bounds.
@@ -1781,6 +1887,13 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             return;
         _disposed = true;
 
+        if (_systemEventsSubscribed)
+        {
+            _systemEventsSubscribed = false;
+            try { Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnSystemDisplaySettingsChanged; } catch { }
+            try { Microsoft.Win32.SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged; } catch { }
+        }
+
         void CloseWindows()
         {
             var canvas = _canvas;
@@ -1795,6 +1908,13 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             if (cursor != null)
             {
                 try { cursor.Close(); } catch { }
+            }
+
+            var anchor = _userCursorAnchor;
+            _userCursorAnchor = null;
+            if (anchor != null)
+            {
+                try { anchor.Close(); } catch { }
             }
         }
 

@@ -30,6 +30,7 @@ public sealed class AgentCursorWindow : Window
     private bool _capturable = ScreenCaptureService.DefaultOverlayCapturable;
     private bool _hwndConfigured;
     private bool _isDisposed;
+    private long _visibleEpoch;
 
     public AgentCursorWindow()
     {
@@ -122,7 +123,7 @@ public sealed class AgentCursorWindow : Window
         {
             Interval = AutoHideDelay
         };
-        _autoHideTimer.Tick += (_, _) => HideCursorOnUi();
+        _autoHideTimer.Tick += (_, _) => HideCursorOnUi(_visibleEpoch);
     }
 
     public bool Capturable
@@ -164,38 +165,47 @@ public sealed class AgentCursorWindow : Window
 
     /// <summary>
     /// Snaps the cursor hotspot immediately to the specified physical desktop pixel and optionally pulses a click ripple.
+    /// Positions and styles the HWND strictly BEFORE <c>Show()</c> (PR #91 zero first-frame jump).
     /// </summary>
-    public void MoveToPixel(DesktopPixel pixel, bool clickPulse)
+    public void MoveToPixel(DesktopPixel pixel, bool clickPulse, long? epoch = null)
     {
         if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished || _isDisposed)
             return;
 
         if (Dispatcher.CheckAccess())
-            MoveToPixelOnUi(pixel, clickPulse);
+            MoveToPixelOnUi(pixel, clickPulse, epoch);
         else
-            Dispatcher.Invoke(() => MoveToPixelOnUi(pixel, clickPulse));
+            Dispatcher.Invoke(() => MoveToPixelOnUi(pixel, clickPulse, epoch));
     }
 
-    public void HideCursor()
+    public void HideCursor(long? requiredEpoch = null)
     {
         if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished || _isDisposed)
             return;
 
         if (Dispatcher.CheckAccess())
-            HideCursorOnUi();
+            HideCursorOnUi(requiredEpoch);
         else
-            Dispatcher.Invoke(HideCursorOnUi);
+            Dispatcher.Invoke(() => HideCursorOnUi(requiredEpoch));
     }
 
-    private void MoveToPixelOnUi(DesktopPixel pixel, bool clickPulse)
+    private void MoveToPixelOnUi(DesktopPixel pixel, bool clickPulse, long? epoch)
     {
         if (_isDisposed)
             return;
+        if (epoch is { } e)
+            _visibleEpoch = e;
 
-        var hwnd = EnsureCursorWindowReadyOnUi();
+        var hwnd = EnsureCursorHandleConfiguredOnUi();
 
         var (m11, m22) = ResolveTargetDeviceToDipScale(pixel);
         PositionWindowForPixel(hwnd, pixel, m11, m22);
+
+        if (!IsVisible)
+        {
+            Show();
+            ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, _capturable);
+        }
 
         // If moving onto a monitor with a different DPI updated the window's TransformFromDevice, align once more.
         var (actualM11, actualM22) = GetWindowDeviceToDipScale();
@@ -209,8 +219,10 @@ public sealed class AgentCursorWindow : Window
         _autoHideTimer.Start();
     }
 
-    private void HideCursorOnUi()
+    private void HideCursorOnUi(long? requiredEpoch = null)
     {
+        if (requiredEpoch is { } req && _visibleEpoch != req)
+            return;
         _autoHideTimer.Stop();
         if (_isDisposed)
             return;
@@ -218,7 +230,7 @@ public sealed class AgentCursorWindow : Window
             Hide();
     }
 
-    private nint EnsureCursorWindowReadyOnUi()
+    private nint EnsureCursorHandleConfiguredOnUi()
     {
         var hwnd = new WindowInteropHelper(this).EnsureHandle();
         if (!_hwndConfigured)
@@ -231,13 +243,17 @@ public sealed class AgentCursorWindow : Window
             ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, _capturable);
             _hwndConfigured = true;
         }
+        return hwnd;
+    }
 
+    private nint EnsureCursorWindowReadyOnUi()
+    {
+        var hwnd = EnsureCursorHandleConfiguredOnUi();
         if (!IsVisible)
         {
             Show();
             ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, _capturable);
         }
-
         return hwnd;
     }
 

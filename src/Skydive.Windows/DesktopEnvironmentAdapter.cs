@@ -9,6 +9,9 @@ namespace Skydive.Windows;
 public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 {
     private readonly bool _ownsServices;
+    private readonly VirtualCursorSessionController _cursorSession = new();
+    private readonly PhysicalMouseHookMonitor _mouseHookMonitor;
+    private Action? _activeTakeoverHandler;
     private int _disposed;
 
     public ExternalAppTracker AppTracker { get; }
@@ -22,6 +25,8 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         ActionGate = new ActionGate();
         CaptureService = new ScreenCaptureService(ActionGate, AppTracker);
         Actions = new DesktopActions(ActionGate, AppTracker);
+        _mouseHookMonitor = new PhysicalMouseHookMonitor(_cursorSession.TakeoverTracker);
+        WireVirtualCursorCallbacks();
         _ownsServices = true;
     }
 
@@ -36,7 +41,72 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         Actions = actions ?? throw new ArgumentNullException(nameof(actions));
         ActionGate = actionGate ?? throw new ArgumentNullException(nameof(actionGate));
         AppTracker = appTracker ?? throw new ArgumentNullException(nameof(appTracker));
+        _mouseHookMonitor = new PhysicalMouseHookMonitor(_cursorSession.TakeoverTracker);
+        WireVirtualCursorCallbacks();
         _ownsServices = ownsServices;
+    }
+
+    private void WireVirtualCursorCallbacks()
+    {
+        Actions.OnProgrammaticWarp = target => _cursorSession.RecordProgrammaticWarp(target);
+        Actions.IsInputAborted = () => _cursorSession.TakeoverTracker.IsTakenOver;
+        _mouseHookMonitor.TakeoverDetected += () => Volatile.Read(ref _activeTakeoverHandler)?.Invoke();
+    }
+
+    public VirtualCursorSessionController CursorSession => _cursorSession;
+
+    public bool TryGetLiveCursorPixel(out DesktopPixel pixel) => Actions.TryGetCurrentCursorPixel(out pixel);
+
+    public void RestoreUserCursorPixel(DesktopPixel target) => Actions.SendSyntheticCursorWarp(target);
+
+    public void StartPhysicalMouseMonitor(Action onTakeover)
+    {
+        Volatile.Write(ref _activeTakeoverHandler, onTakeover);
+        _ = _mouseHookMonitor.Start();
+    }
+
+    public void StopPhysicalMouseMonitor()
+    {
+        Volatile.Write(ref _activeTakeoverHandler, null);
+        _mouseHookMonitor.Stop();
+    }
+
+    public async Task<ToolExecutionResult> ExecuteVirtualMoveAsync(
+        WireCommand command,
+        CapturedFrame activeFrame,
+        DesktopPixel? anchoredPixel,
+        (double X, double Y)? anchoredImagePoint,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(activeFrame);
+        ct.ThrowIfCancellationRequested();
+
+        if (command.Action is not MoveAction move)
+            return await ExecuteDesktopActionAsync(command, activeFrame, anchoredPixel, anchoredImagePoint, ct).ConfigureAwait(false);
+
+        (double X, double Y)? effectiveAnchor = anchoredImagePoint;
+        if ((move.RelativeX || move.RelativeY) && effectiveAnchor is null && TryGetLiveCursorImagePoint(activeFrame, out var liveCursorImg))
+            effectiveAnchor = liveCursorImg;
+
+        if (!TryMapImagePointToDesktop(
+                activeFrame,
+                move.X,
+                move.Y,
+                move.RelativeX,
+                move.RelativeY,
+                move.Normalized,
+                effectiveAnchor,
+                out var pixel,
+                out var imgPoint,
+                out var errCode,
+                out var errMsg))
+        {
+            return ToolExecutionResult.Failure(errCode, errMsg);
+        }
+
+        var res = await Actions.MoveMouseAsync(pixel, move.Speed, ct, virtualOnly: true).ConfigureAwait(false);
+        return res.Ok ? res with { LandedPixel = pixel, LandedImagePoint = imgPoint } : res;
     }
 
     private readonly SemaphoreSlim _inspectGate = new(1, 1);
@@ -301,9 +371,10 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
             {
                 case MoveAction move:
                 {
-                    // Prefer live OS cursor ahead of stale cached anchor for relative moves in live mode (macOS 903fbb3).
+                    // PR #91 (3/3 Playbook A consensus): Prefer valid logical anchor ahead of live OS cursor so
+                    // relative moves after virtual moves or cursor restoration never drift back to the user's anchor.
                     (double X, double Y)? effectiveAnchor = anchoredImagePoint;
-                    if ((move.RelativeX || move.RelativeY) && TryGetLiveCursorImagePoint(activeFrame, out var liveCursorImg))
+                    if ((move.RelativeX || move.RelativeY) && effectiveAnchor is null && TryGetLiveCursorImagePoint(activeFrame, out var liveCursorImg))
                         effectiveAnchor = liveCursorImg;
 
                     if (!TryMapImagePointToDesktop(
@@ -518,6 +589,10 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+
+        Volatile.Write(ref _activeTakeoverHandler, null);
+        _mouseHookMonitor.Dispose();
+        _cursorSession.Dismiss(CursorDismissReason.Disposed, out _);
 
         try
         {

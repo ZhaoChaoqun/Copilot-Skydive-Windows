@@ -1805,6 +1805,40 @@ internal static class DesktopAgentChecks
                   qaHost.IsolatedVfsDirectory is not null && qaHost.IsolatedVfsDirectory.Contains("skydive-qa-sandbox", StringComparison.OrdinalIgnoreCase),
                 "v1.19 PR69: Live Windows Named Pipe + AF_UNIX QAAudioFixtureBridge RPC, socket unlink, isolated VFS, and mic-free AudioCaptureEngine override");
         }
+
+        // 24. PR #91: Live WPF UserCursorAnchorWindow Contract 1, exact mixed-DPI (0,0) tip alignment,
+        // WDA OverlayCapturable propagation, and SystemEvents symmetric Dispose cleanup!
+        {
+            const int GWL_EXSTYLE = -20;
+            const int WS_EX_TRANSPARENT = 0x00000020;
+            const int WS_EX_TOOLWINDOW = 0x00000080;
+            const int WS_EX_NOACTIVATE = 0x08000000;
+            const int requiredExStyle = WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+            using var cursorPresenter = new OverlayPresenter(Dispatcher.CurrentDispatcher);
+            var anchorWin = cursorPresenter.EnsureUserCursorAnchorForTesting();
+            nint anchorHwnd = anchorWin.EnsureHandleForTesting();
+            int anchorEx = GetWindowLongW(anchorHwnd, GWL_EXSTYLE);
+            bool contract1Ok = anchorHwnd != nint.Zero &&
+                               (anchorEx & requiredExStyle) == requiredExStyle &&
+                               !anchorWin.ShowActivated &&
+                               !anchorWin.ShowInTaskbar &&
+                               !anchorWin.Focusable &&
+                               !anchorWin.IsHitTestVisible;
+            var (l100, t100) = UserCursorAnchorWindow.ComputePhysicalTopLeft(new DesktopPixel(500, 300), 1.0);
+            var (l150, t150) = UserCursorAnchorWindow.ComputePhysicalTopLeft(new DesktopPixel(-1000, 200), 1.5);
+            bool dpiMathOk = l100 == 496 && t100 == 296 && l150 == -1006 && t150 == 194;
+            cursorPresenter.OverlayCapturable = false;
+            bool wdaOff = !anchorWin.Capturable;
+            cursorPresenter.OverlayCapturable = true;
+            bool wdaOn = anchorWin.Capturable;
+            bool subscribedBeforeDispose = cursorPresenter.SystemEventsSubscribedForTesting;
+            cursorPresenter.Dispose();
+            bool unsubscribedAfterDispose = !cursorPresenter.SystemEventsSubscribedForTesting;
+
+            Check(contract1Ok && dpiMathOk && wdaOff && wdaOn && subscribedBeforeDispose && unsubscribedAfterDispose,
+                "v1.21 PR91: Live WPF UserCursorAnchorWindow enforces Contract 1, exact mixed-DPI tip alignment, WDA sync, and SystemEvents Dispose cleanup");
+        }
     }
 
     private sealed class TestQARpcHost(DesktopAgentHost host, QAAudioFixtureSource source) : IQARpcHostActions

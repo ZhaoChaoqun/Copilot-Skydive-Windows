@@ -196,7 +196,30 @@ public sealed class DesktopActions
         return FriendlyApps.TryGetValue(trimmed, out var alias) ? alias.LaunchTarget : trimmed;
     }
 
-    public async Task<ToolExecutionResult> MoveMouseAsync(DesktopPixel target, double? speed, CancellationToken ct)
+    /// <summary>Notified immediately before every programmatic OS cursor warp (PR #91).</summary>
+    public Action<DesktopPixel>? OnProgrammaticWarp { get; set; }
+
+    /// <summary>Optional real-time physical-takeover abort check consulted immediately before OS mouse injection (PR #91).</summary>
+    public Func<bool>? IsInputAborted { get; set; }
+
+    public bool TryGetCurrentCursorPixel(out DesktopPixel pixel)
+    {
+        if (GetCursorPos(out var pt))
+        {
+            pixel = new DesktopPixel(pt.X, pt.Y);
+            return true;
+        }
+        pixel = default;
+        return false;
+    }
+
+    public void SendSyntheticCursorWarp(DesktopPixel target)
+    {
+        OnProgrammaticWarp?.Invoke(target);
+        SendAbsoluteMouseMove(target.X, target.Y);
+    }
+
+    public async Task<ToolExecutionResult> MoveMouseAsync(DesktopPixel target, double? speed, CancellationToken ct, bool virtualOnly = false)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -206,16 +229,32 @@ public sealed class DesktopActions
             isDragging = _heldMouseButton is not null;
         }
 
+        if (virtualOnly && !isDragging)
+        {
+            // PR #91 (3/3 Playbook A consensus): pre-click/scroll/hold move updates logical target and
+            // AgentCursorWindow cleanly without hijacking the real OS hardware cursor!
+            return ToolExecutionResult.Success(
+                JsonSerializer.Serialize(new { ok = true, x = target.X, y = target.Y, dragging = false, virtualMove = true }),
+                visualChange: false,
+                mutatesDesktop: false,
+                landedPixel: target);
+        }
+
+        if (IsInputAborted?.Invoke() == true)
+            return ToolExecutionResult.Failure("input.user_takeover", "Aborted pointer movement due to physical user takeover.");
+
         if (isDragging)
         {
             var start = GetCurrentCursorPixel();
             for (int step = 1; step <= DragInterpolationSteps; step++)
             {
                 ct.ThrowIfCancellationRequested();
+                if (IsInputAborted?.Invoke() == true)
+                    return ToolExecutionResult.Failure("input.user_takeover", "Aborted drag movement due to physical user takeover.");
                 double t = step / (double)DragInterpolationSteps;
                 int ix = (int)Math.Round(start.X + (target.X - start.X) * t);
                 int iy = (int)Math.Round(start.Y + (target.Y - start.Y) * t);
-                SendAbsoluteMouseMove(ix, iy);
+                SendTrackedAbsoluteMouseMove(ix, iy);
                 if (step < DragInterpolationSteps)
                     await Task.Delay(12, ct).ConfigureAwait(false);
             }
@@ -224,7 +263,7 @@ public sealed class DesktopActions
         {
             if (speed.Value > 6000.0)
             {
-                SendAbsoluteMouseMove(target.X, target.Y);
+                SendTrackedAbsoluteMouseMove(target.X, target.Y);
             }
             else
             {
@@ -236,10 +275,12 @@ public sealed class DesktopActions
                 for (int step = 1; step <= steps; step++)
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (IsInputAborted?.Invoke() == true)
+                        return ToolExecutionResult.Failure("input.user_takeover", "Aborted pointer movement due to physical user takeover.");
                     double t = step / (double)steps;
                     int ix = (int)Math.Round(start.X + (target.X - start.X) * t);
                     int iy = (int)Math.Round(start.Y + (target.Y - start.Y) * t);
-                    SendAbsoluteMouseMove(ix, iy);
+                    SendTrackedAbsoluteMouseMove(ix, iy);
                     if (step < steps)
                         await Task.Delay(stepDelayMs, ct).ConfigureAwait(false);
                 }
@@ -252,7 +293,7 @@ public sealed class DesktopActions
             double dist = double.Hypot(target.X - start.X, target.Y - start.Y);
             if (dist < 18.0)
             {
-                SendAbsoluteMouseMove(target.X, target.Y);
+                SendTrackedAbsoluteMouseMove(target.X, target.Y);
             }
             else
             {
@@ -266,10 +307,12 @@ public sealed class DesktopActions
                 for (int step = 1; step <= steps; step++)
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (IsInputAborted?.Invoke() == true)
+                        return ToolExecutionResult.Failure("input.user_takeover", "Aborted pointer movement due to physical user takeover.");
                     double t = step / (double)steps;
                     int ix = (int)Math.Round(start.X + (target.X - start.X) * t);
                     int iy = (int)Math.Round(start.Y + (target.Y - start.Y) * t);
-                    SendAbsoluteMouseMove(ix, iy);
+                    SendTrackedAbsoluteMouseMove(ix, iy);
                     if (step < steps)
                         await Task.Delay(stepDelayMs, ct).ConfigureAwait(false);
                 }
@@ -277,7 +320,7 @@ public sealed class DesktopActions
         }
         else
         {
-            SendAbsoluteMouseMove(target.X, target.Y);
+            SendTrackedAbsoluteMouseMove(target.X, target.Y);
         }
 
         return ToolExecutionResult.Success(
@@ -285,6 +328,12 @@ public sealed class DesktopActions
             visualChange: isDragging,
             mutatesDesktop: isDragging,
             landedPixel: target);
+    }
+
+    private void SendTrackedAbsoluteMouseMove(int x, int y)
+    {
+        OnProgrammaticWarp?.Invoke(new DesktopPixel(x, y));
+        SendAbsoluteMouseMove(x, y);
     }
 
     public async Task<ToolExecutionResult> ClickAsync(DesktopPixel at, string button, CancellationToken ct)
@@ -309,8 +358,14 @@ public sealed class DesktopActions
         if (!gate.Allowed)
             return ToolExecutionResult.Failure(gate.Code, gate.Message);
 
-        SendAbsoluteMouseMove(at.X, at.Y);
+        if (IsInputAborted?.Invoke() == true)
+            return ToolExecutionResult.Failure("input.user_takeover", "Aborted click due to physical user takeover.");
+
+        SendTrackedAbsoluteMouseMove(at.X, at.Y);
         await Task.Delay(10, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (IsInputAborted?.Invoke() == true)
+            return ToolExecutionResult.Failure("input.user_takeover", "Aborted click after cursor warp due to physical user takeover.");
 
         var (downFlag, upFlag) = GetMouseButtonFlags(normalizedButton);
         SendMouseButtons(downFlag, upFlag);
@@ -350,8 +405,13 @@ public sealed class DesktopActions
 
             if (at.HasValue)
             {
-                SendAbsoluteMouseMove(pixel.X, pixel.Y);
+                if (IsInputAborted?.Invoke() == true)
+                    return ToolExecutionResult.Failure("input.user_takeover", "Aborted hold due to physical user takeover.");
+                SendTrackedAbsoluteMouseMove(pixel.X, pixel.Y);
                 await Task.Delay(10, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                if (IsInputAborted?.Invoke() == true)
+                    return ToolExecutionResult.Failure("input.user_takeover", "Aborted hold after cursor warp due to physical user takeover.");
             }
 
             var (downFlag, _) = GetMouseButtonFlags(normalizedButton);
@@ -725,8 +785,13 @@ public sealed class DesktopActions
 
         if (at.HasValue)
         {
-            SendAbsoluteMouseMove(target.X, target.Y);
+            if (IsInputAborted?.Invoke() == true)
+                return ToolExecutionResult.Failure("input.user_takeover", "Aborted scroll due to physical user takeover.");
+            SendTrackedAbsoluteMouseMove(target.X, target.Y);
             await Task.Delay(10, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (IsInputAborted?.Invoke() == true)
+                return ToolExecutionResult.Failure("input.user_takeover", "Aborted scroll after cursor warp due to physical user takeover.");
         }
 
         // macOS Wire convention: positive dy scrolls DOWN; Win32 MOUSEEVENTF_WHEEL negative delta scrolls DOWN.
@@ -1344,8 +1409,20 @@ public sealed class DesktopActions
     private static void SendInputs(INPUT[] inputs)
     {
         if (inputs.Length == 0) return;
+
+        // PR #91: Stamp Skydive's 64-bit magic tag onto every injected OS input so WH_MOUSE_LL cleanly
+        // distinguishes Skydive warps/clicks/restores from genuine physical user input.
+        nuint tag = unchecked((nuint)PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag);
+        for (int i = 0; i < inputs.Length; i++)
+        {
+            if (inputs[i].Type == INPUT_MOUSE)
+                inputs[i].Union.Mouse.ExtraInfo = tag;
+            else if (inputs[i].Type == INPUT_KEYBOARD)
+                inputs[i].Union.Keyboard.ExtraInfo = tag;
+        }
+
         uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
-        if (sent == 0)
+        if (sent != (uint)inputs.Length)
         {
             int err = Marshal.GetLastWin32Error();
             if (err != 0)

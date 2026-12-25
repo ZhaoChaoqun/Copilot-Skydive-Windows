@@ -443,6 +443,22 @@ public interface IDesktopEnvironment
     /// </summary>
     ToolExecutionResult? CheckHotkeyPolicy(string chord) => null;
     /// <summary>
+    /// Optional authoritative virtual cursor decoupling controller (PR #91).
+    /// Returns <c>null</c> for minimal headless test environments that do not emulate OS cursor anchoring.
+    /// </summary>
+    VirtualCursorSessionController? CursorSession => null;
+    bool TryGetLiveCursorPixel(out DesktopPixel pixel) { pixel = default; return false; }
+    void RestoreUserCursorPixel(DesktopPixel target) { }
+    void StartPhysicalMouseMonitor(Action onTakeover) { }
+    void StopPhysicalMouseMonitor() { }
+    Task<ToolExecutionResult> ExecuteVirtualMoveAsync(
+        WireCommand command,
+        CapturedFrame activeFrame,
+        DesktopPixel? anchoredPixel,
+        (double X, double Y)? anchoredImagePoint,
+        CancellationToken ct) =>
+        ExecuteDesktopActionAsync(command, activeFrame, anchoredPixel, anchoredImagePoint, ct);
+    /// <summary>
     /// Executes a synthetic keyboard command while re-verifying right before <c>SendInput</c> that
     /// <paramref name="expectedTargetHwnd"/> still owns Win32 foreground focus (eliminating focus-switch races
     /// during UIA policy checks when clearing a reused Windows Search box, PR #80).
@@ -485,6 +501,12 @@ public interface IOverlayPresenter
     Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CapturedFrame? activeFrame, CancellationToken ct) =>
         ShowAgentCursorAsync(pixel, clickPulse, ct);
     Task HideAgentCursorAsync(CancellationToken ct);
+    /// <summary>Pins the stationary click-through user cursor anchor at <paramref name="pixel"/> (PR #91).</summary>
+    Task ShowUserCursorAnchorAsync(DesktopPixel pixel, long dismissEpoch, CancellationToken ct) => Task.CompletedTask;
+    /// <summary>Hides the stationary user cursor anchor window (PR #91).</summary>
+    Task HideUserCursorAnchorAsync(CancellationToken ct) => Task.CompletedTask;
+    /// <summary>Synchronously invalidates any pending cursor UI work for prior epochs and hides both cursor overlays (PR #91).</summary>
+    void DismissCursorsForEpoch(long newEpoch) { }
     string DescribeVisibleOverlays();
     void ResetInkBackground() { }
     /// <summary>
