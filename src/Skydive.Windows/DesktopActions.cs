@@ -576,7 +576,7 @@ public sealed class DesktopActions
         return virtualKeys.Count > 0;
     }
 
-    public async Task<ToolExecutionResult> PressKeyAsync(string key, int repeat, CancellationToken ct)
+    public async Task<ToolExecutionResult> PressKeyAsync(string key, int repeat, CancellationToken ct, nint expectedForegroundHwnd = 0)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -617,6 +617,9 @@ public sealed class DesktopActions
         if (!gate.Allowed)
             return ToolExecutionResult.Failure(gate.Code, gate.Message);
 
+        if (expectedForegroundHwnd != 0 && !IsExpectedForegroundTargetActive(expectedForegroundHwnd))
+            return ToolExecutionResult.Failure("launcher.focus_lost", "Target window lost foreground focus before key dispatch.");
+
         // PR #36: Deduplicated ~25ms/key pacing (10ms hold + 15ms settle) for rapid unmodified regular keys
         // without double-sleeping in AgentSession, while preserving full ~42ms pacing (18ms + 24ms) for
         // UI-boundary keys (return/enter, tab, escape) and modified chords.
@@ -642,7 +645,7 @@ public sealed class DesktopActions
             mutatesDesktop: true);
     }
 
-    public async Task<ToolExecutionResult> HotkeyAsync(string chord, CancellationToken ct)
+    public async Task<ToolExecutionResult> HotkeyAsync(string chord, CancellationToken ct, nint expectedForegroundHwnd = 0)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -671,6 +674,9 @@ public sealed class DesktopActions
         var gate = _actionGate.VerifyHotkeyAllowed(resolvedChord);
         if (!gate.Allowed)
             return ToolExecutionResult.Failure(gate.Code, gate.Message);
+
+        if (expectedForegroundHwnd != 0 && !IsExpectedForegroundTargetActive(expectedForegroundHwnd))
+            return ToolExecutionResult.Failure("launcher.focus_lost", "Target window lost foreground focus before hotkey dispatch.");
 
         var pressed = new List<KeySpec>(keys.Count);
         try
@@ -1667,8 +1673,20 @@ public sealed class DesktopActions
     [DllImport("user32.dll")]
     private static extern nint GetShellWindow();
 
+    private const uint GA_ROOT = 2;
+
+    private static bool IsExpectedForegroundTargetActive(nint expectedForegroundHwnd)
+    {
+        nint currentFg = GetForegroundWindow();
+        nint currentRoot = currentFg != 0 ? GetAncestor(currentFg, GA_ROOT) : 0;
+        return DesktopEnvironmentAdapter.IsForegroundMatchForSearchLauncher(expectedForegroundHwnd, currentFg, currentRoot);
+    }
+
     [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint GetAncestor(nint hwnd, uint gaFlags);
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(nint hwnd);

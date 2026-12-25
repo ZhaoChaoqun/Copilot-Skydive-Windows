@@ -733,6 +733,7 @@ public partial class HudWindow : Window
     private void AlignHudAroundAnchor()
     {
         double width = ActualWidth;
+        double height = ActualHeight;
         if (!double.IsFinite(width) || width <= 0)
             return;
 
@@ -740,8 +741,14 @@ public partial class HudWindow : Window
         double clampedLeft = Math.Clamp(_center - width / 2.0, work.Left, Math.Max(work.Left, work.Right - width));
         if (Math.Abs(Left - clampedLeft) > 0.25)
             Left = clampedLeft;
-        if (double.IsFinite(_anchorTop) && Math.Abs(Top - _anchorTop) > 0.25)
-            Top = _anchorTop;
+        if (double.IsFinite(_anchorTop))
+        {
+            double clampedTop = double.IsFinite(height) && height > 0
+                ? Math.Clamp(_anchorTop, work.Top, Math.Max(work.Top, work.Bottom - height))
+                : _anchorTop;
+            if (Math.Abs(Top - clampedTop) > 0.25)
+                Top = clampedTop;
+        }
     }
 
     private void OrbMouseEnter(object sender, MouseEventArgs e)
@@ -794,8 +801,14 @@ public partial class HudWindow : Window
     {
         var (_, work) = ResolveCurrentMonitorBoundsInDip();
         Left = Math.Clamp(_center - e.NewSize.Width / 2, work.Left, Math.Max(work.Left, work.Right - e.NewSize.Width));
-        if (double.IsFinite(_anchorTop) && Math.Abs(Top - _anchorTop) > 0.25)
-            Top = _anchorTop;
+        if (double.IsFinite(_anchorTop))
+        {
+            double clampedTop = double.IsFinite(e.NewSize.Height) && e.NewSize.Height > 0
+                ? Math.Clamp(_anchorTop, work.Top, Math.Max(work.Top, work.Bottom - e.NewSize.Height))
+                : _anchorTop;
+            if (Math.Abs(Top - clampedTop) > 0.25)
+                Top = clampedTop;
+        }
     }
 
     private void CapsuleAreaMouseDown(object sender, MouseButtonEventArgs e)

@@ -1884,6 +1884,12 @@ public sealed partial class AgentSession : IDisposable
                         awaitingLauncherVerification = false;
                         launcherVerificationUsesSnapshot = false;
                         preHotkeyLauncherSnapshot = null;
+                        // PR #80: Keep done/stop's held-input release intact even if a transition recheck continues!
+                        if (_desktop.HeldInputs.Count > 0)
+                        {
+                            await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                            lastKnownInputTick = _desktop.GetLastInputTick();
+                        }
                         executedCommands.Add(cmd);
                         ResetStreamingPreviewState();
                         _overlayProjector.CancelAllStreamingInkTextsSafe();
@@ -1897,7 +1903,6 @@ public sealed partial class AgentSession : IDisposable
                         !SessionCaptureCoordinator.IsEscapeKeyPress(cmd.Action) &&
                         SessionCaptureCoordinator.IsLauncherGuardedFollowUp(cmd.Action))
                     {
-                        bool reusedQueryFocus = preHotkeyLauncherSnapshot?.QueryFocus is not null;
                         bool? launcherVisible = await _captureCoordinator
                             .VerifySearchLauncherVisibleAsync(
                                 _waitController,
@@ -1908,8 +1913,8 @@ public sealed partial class AgentSession : IDisposable
                             .ConfigureAwait(false);
                         if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                        // PR #80: A reused Search query must still own the keyboard when submitting trailing `press return` after `text`.
-                        if (launcherVisible == false || cmd.Action is not TextAction || !reusedQueryFocus)
+                        // PR #80: Keep verification armed after `text` so trailing `press return` also verifies focus before submitting.
+                        if (launcherVisible == false || cmd.Action is not TextAction)
                         {
                             awaitingLauncherVerification = false;
                             launcherVerificationUsesSnapshot = false;
@@ -2446,6 +2451,7 @@ public sealed partial class AgentSession : IDisposable
                                 _captureCoordinator.RecordExternalOsActionExecuted();
                             }
 
+                            bool executedAnyOsMutation = false;
                             try
                             {
                                 if (isLauncherHotkey &&
@@ -2454,7 +2460,7 @@ public sealed partial class AgentSession : IDisposable
                                     cmd.Action is HotkeyAction launcherHk)
                                 {
                                     // PR #80: Win+S is a toggle. Keep an already-focused Windows Search box open and clear its query,
-                                    // preserving ActionGate/QA sandbox policy, held-input checks, and per-key focus revalidation.
+                                    // preserving ActionGate/QA sandbox policy, held-input checks, and pre-SendInput focus revalidation.
                                     ToolExecutionResult? policyBlock = _desktop.CheckHotkeyPolicy(launcherHk.Chord);
                                     if (policyBlock is not null)
                                     {
@@ -2477,7 +2483,19 @@ public sealed partial class AgentSession : IDisposable
                                         foreach (WireCommand clearStep in clearSteps)
                                         {
                                             if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                            {
+                                                if (!executedAnyOsMutation && recordedExternalIdx is { } cancelIdx)
+                                                {
+                                                    lock (_externalActionGate)
+                                                    {
+                                                        if (cancelIdx < _activeTurnExternalActionDescriptions.Count)
+                                                            _activeTurnExternalActionDescriptions.RemoveAt(cancelIdx);
+                                                        if (_activeTurnExternalActionDescriptions.Count == 0)
+                                                            _activeTurnExecutedExternalAction = false;
+                                                    }
+                                                }
                                                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                            }
 
                                             var (_, liveSnap) = _desktop.CaptureSearchLauncherSnapshot();
                                             if (liveSnap?.QueryFocus != reuseFocus)
@@ -2488,8 +2506,9 @@ public sealed partial class AgentSession : IDisposable
                                                 break;
                                             }
 
-                                            ToolExecutionResult stepRes = await _desktop.ExecuteDesktopActionAsync(
+                                            ToolExecutionResult stepRes = await _desktop.ExecuteFocusedTargetKeyAsync(
                                                 clearStep,
+                                                reuseFocus.WindowHandle,
                                                 frameForAction,
                                                 anchoredPixel,
                                                 anchoredImagePoint,
@@ -2499,10 +2518,14 @@ public sealed partial class AgentSession : IDisposable
                                                 clearFailure = stepRes;
                                                 break;
                                             }
+                                            executedAnyOsMutation = true;
+                                            lastKnownInputTick = _desktop.GetLastInputTick();
                                         }
 
                                         result = clearFailure ?? ToolExecutionResult.Success(
-                                            "{\"ok\":true,\"reused_focused_search\":true,\"message\":\"Reused focused Windows Search and cleared its query.\"}");
+                                            "{\"ok\":true,\"reused_focused_search\":true,\"message\":\"Reused focused Windows Search and cleared its query.\"}",
+                                            visualChange: true,
+                                            mutatesDesktop: true);
                                     }
                                 }
                                 else
@@ -2513,11 +2536,13 @@ public sealed partial class AgentSession : IDisposable
                                         anchoredPixel,
                                         anchoredImagePoint,
                                         turnCt).ConfigureAwait(false);
+                                    if (result.Ok)
+                                        executedAnyOsMutation = true;
                                 }
                             }
                             catch
                             {
-                                if (recordedExternalIdx is { } failedIdx)
+                                if (!executedAnyOsMutation && recordedExternalIdx is { } failedIdx)
                                 {
                                     lock (_externalActionGate)
                                     {
@@ -2532,11 +2557,13 @@ public sealed partial class AgentSession : IDisposable
 
                             if (isExternalOsAction)
                             {
-                                if (result.Ok)
+                                if (result.Ok || executedAnyOsMutation)
                                 {
                                     // PR #50: emit turn.ttf_action strictly AFTER successful external action execution!
                                     EmitTurnTtfActionIfNeeded(currentTurn.TurnId, cmd.ToolName);
                                     _captureCoordinator.RecordExternalOsActionExecuted();
+                                    if (!result.Ok)
+                                        needsPostActionSettle = true;
                                     lock (_turnControlGate)
                                         _unactedVoiceBuffer.Clear();
                                 }
@@ -2755,21 +2782,25 @@ public sealed partial class AgentSession : IDisposable
                 }
 
                 // PR #80: Check for premature `done` after an unresolved Windows Search or trailing soft sleep
-                // (at most once per transition kind per user turn, independent budgets).
-                TransitionRecheckKind? transitionRecheck = EvaluateUnverifiedTransitionAtDone(
-                    executedCommands: executedCommands,
-                    checkedTransitions: checkedTransitions,
-                    anyFailed: anyFailed,
-                    batchTruncated: batchTruncated,
-                    hasSayReply: batchSayLines.Count > 0,
-                    isExplicitCancelOrStopUtterance: ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmedInput),
-                    isSearchLauncherVisible: () =>
-                    {
-                        var (active, snap) = _desktop.CaptureSearchLauncherSnapshot();
-                        if (active)
-                            return snap?.IsVisible == true;
-                        return _desktop.CheckSearchLauncherVisible() == true;
-                    });
+                // (at most once per transition kind per user turn, independent budgets; skipped when ScreenAccessEnabled == false
+                // or explicit `hangup`; only treats active QueryFocus/ClassicSearch as open so Windows 11 pre-warmed SearchHost
+                // never false-triggers after `press return` closes Search!).
+                TransitionRecheckKind? transitionRecheck = ScreenAccessEnabled
+                    ? EvaluateUnverifiedTransitionAtDone(
+                        executedCommands: executedCommands,
+                        checkedTransitions: checkedTransitions,
+                        anyFailed: anyFailed,
+                        batchTruncated: batchTruncated,
+                        hasSayReply: batchSayLines.Count > 0,
+                        isExplicitCancelOrStopUtterance: ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmedInput),
+                        isSearchLauncherVisible: () =>
+                        {
+                            var (active, snap) = _desktop.CaptureSearchLauncherSnapshot();
+                            if (active)
+                                return snap is not null && (snap.QueryFocus is not null || snap.ClassicWindowHandles.Count > 0);
+                            return _desktop.CheckSearchLauncherVisible() == true;
+                        })
+                    : null;
 
                 // Canonical 8-level post-response continuation priority rules (PR #66 + anti-premature-stop 26dfda9 + PR #80).
                 bool shouldContinue = transitionRecheck is not null || ShouldContinueAfterResponse(
@@ -2959,45 +2990,75 @@ public sealed partial class AgentSession : IDisposable
                     lastClickImagePoint = null;
                 }
 
-                List<FrameAttachment> continuationImages = SessionCaptureCoordinator.SelectContinuationScreenshots(
-                    recalledAttachments,
-                    explicitAttachments,
-                    settledAttachment,
-                    Math.Max(1, _options.MaxContinuationScreenshots));
-
-                // PR #80: On an unverified transition recheck (unresolved Search or trailing soft sleep + done),
-                // ensure a fresh screenshot is always captured if none was attached yet, and never dedupe screenshots.
-                if (transitionRecheck is not null && continuationImages.Count == 0 && ScreenAccessEnabled)
+                List<FrameAttachment> continuationImages;
+                if (transitionRecheck is not null)
                 {
-                    var recheckCapSw = Stopwatch.StartNew();
-                    CapturedFrame freshRecheck = await _desktop
-                        .CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt)
-                        .ConfigureAwait(false);
-                    recheckCapSw.Stop();
-                    totalCaptureMs += recheckCapSw.ElapsedMilliseconds;
+                    // PR #80: A pre-done screenshot (recall_screen / earlier sleep) may predate the wait or UI transition.
+                    // Verify strictly against ONE fresh post-batch frame — reuse settledAttachment only if it was just captured
+                    // at the end of this batch, otherwise always force a brand-new full-screen capture!
+                    continuationImages = new List<FrameAttachment>(1);
+                    if (settledAttachment is not null && settledAttachment.Jpeg.Length > 0)
+                    {
+                        continuationImages.Add(settledAttachment);
+                    }
+                    else
+                    {
+                        var recheckCapSw = Stopwatch.StartNew();
+                        CapturedFrame freshRecheck = await _desktop
+                            .CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt)
+                            .ConfigureAwait(false);
+                        recheckCapSw.Stop();
+                        totalCaptureMs += recheckCapSw.ElapsedMilliseconds;
 
-                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
-                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                    activeFrame = _captureCoordinator.FinalizeCapturedFrame(freshRecheck);
-                    SyncTransportPictureGeometryIfNeeded(activeFrame);
-                    InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
+                        if (freshRecheck.Jpeg is null || freshRecheck.Jpeg.Length == 0)
+                        {
+                            const string failMsg = "无法获取操作后的屏幕画面，已暂停验证。";
+                            EmitSay(failMsg);
+                            return CompleteTurn(
+                                currentTurn,
+                                completed: false,
+                                budgetExhausted: false,
+                                finalSay: failMsg,
+                                stepsExecuted: stepsExecuted,
+                                totalToolCalls: totalToolCalls,
+                                stopReason: "recheck_capture_unavailable",
+                                totalCaptureMs: totalCaptureMs,
+                                firstTtfbMs: firstTtfbMs,
+                                totalToolExecMs: totalToolExecMs,
+                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                        }
 
-                    int recheckSeq = _archive.RecordFrame(
-                        activeFrame.Jpeg,
-                        activeFrame.ImageWidth,
-                        activeFrame.ImageHeight,
-                        activeFrame.ActiveApp,
-                        activeFrame.ActiveWindowTitle,
-                        "recheck",
-                        "fresh");
-                    _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "recheck", activeFrame.Jpeg);
+                        activeFrame = _captureCoordinator.FinalizeCapturedFrame(freshRecheck);
+                        SyncTransportPictureGeometryIfNeeded(activeFrame);
+                        InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
 
-                    continuationImages.Add(new FrameAttachment(
-                        activeFrame.Jpeg,
-                        activeFrame.ImageWidth,
-                        activeFrame.ImageHeight,
-                        BuildFrameCaption(activeFrame, recheckSeq, changed: true, settled: true, clickPoint: null)));
+                        int recheckSeq = _archive.RecordFrame(
+                            activeFrame.Jpeg,
+                            activeFrame.ImageWidth,
+                            activeFrame.ImageHeight,
+                            activeFrame.ActiveApp,
+                            activeFrame.ActiveWindowTitle,
+                            "recheck",
+                            "fresh");
+                        _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "recheck", activeFrame.Jpeg);
+
+                        continuationImages.Add(new FrameAttachment(
+                            activeFrame.Jpeg,
+                            activeFrame.ImageWidth,
+                            activeFrame.ImageHeight,
+                            BuildFrameCaption(activeFrame, recheckSeq, changed: true, settled: true, clickPoint: null)));
+                    }
+                }
+                else
+                {
+                    continuationImages = SessionCaptureCoordinator.SelectContinuationScreenshots(
+                        recalledAttachments,
+                        explicitAttachments,
+                        settledAttachment,
+                        Math.Max(1, _options.MaxContinuationScreenshots));
                 }
 
                 // PR #62 (Codex P1 #2 + Claude P1 #1): When an entire batch consists solely of clean `sleep`
@@ -3712,7 +3773,7 @@ public sealed partial class AgentSession : IDisposable
 
         if (anyFailed || batchTruncated || hasSayReply || isExplicitCancelOrStopUtterance)
             return null;
-        if (executedCommands.Count < 2 || executedCommands[^1].Action is not DoneAction)
+        if (executedCommands.Count < 2 || executedCommands[^1].Action is not DoneAction done || done.IsHangup)
             return null;
 
         int preDoneCount = executedCommands.Count - 1;

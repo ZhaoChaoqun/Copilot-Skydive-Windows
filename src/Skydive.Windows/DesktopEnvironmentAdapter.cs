@@ -105,6 +105,24 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
                 string.IsNullOrWhiteSpace(gate.Message) ? "Hotkey blocked by safety policy." : gate.Message);
     }
 
+    public Task<ToolExecutionResult> ExecuteFocusedTargetKeyAsync(
+        WireCommand command,
+        nint expectedTargetHwnd,
+        CapturedFrame activeFrame,
+        DesktopPixel? anchoredPixel,
+        (double X, double Y)? anchoredImagePoint,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ct.ThrowIfCancellationRequested();
+        return command.Action switch
+        {
+            HotkeyAction hk => Actions.HotkeyAsync(hk.Chord, ct, expectedTargetHwnd),
+            PressKeysAction press => Actions.PressKeyAsync(press.Key, press.Repeat, ct, expectedTargetHwnd),
+            _ => ExecuteDesktopActionAsync(command, activeFrame, anchoredPixel, anchoredImagePoint, ct)
+        };
+    }
+
     public StreamThumbnailSample? GetLatestStreamThumbnail() =>
         CaptureService.GetLatestStreamThumbnailSample(CaptureService.TargetMonitorHandle);
 
@@ -687,6 +705,19 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         "StartMenuExperienceHost"
     };
 
+    // Dedicated Search query hosts eligible for idempotent QueryFocus reuse (`Ctrl+A` + `Backspace`).
+    // Strictly excludes `StartMenuExperienceHost` so an open Start Menu focused on an app tile or power button
+    // never skips `Win+S` or receives blind query-clearing keystrokes (PR #80 safety parity).
+    private static readonly HashSet<string> DedicatedSearchQueryProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SearchHost",
+        "SearchApp",
+        "SearchUI"
+    };
+
+    public static bool IsDedicatedSearchQueryProcess(string? processName) =>
+        !string.IsNullOrWhiteSpace(processName) && DedicatedSearchQueryProcessNames.Contains(processName.Trim());
+
     /// <summary>
     /// Pure classifier for whether a top-level Windows window represents an actively open Windows Search /
     /// Start launcher overlay (equivalent to macOS PR #32 + PR #47 `spotlightWindowMatch`).
@@ -774,7 +805,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
         bool ok = EnumWindows((hwnd, _) =>
         {
-            var match = InspectHwndForSearchLauncher(hwnd, resolvedDisplays);
+            var (match, procName) = InspectHwndForSearchLauncherWithProcess(hwnd, resolvedDisplays);
             if (match is not null)
             {
                 if (match.Source == SearchLauncherWindowSource.ClassicSearch)
@@ -782,8 +813,12 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
                 else
                     overlay.Add(match.Handle);
 
-                if (queryFocus is null && IsForegroundMatchForSearchLauncher(match.Handle, fgHwnd, fgRoot))
+                if (queryFocus is null &&
+                    IsDedicatedSearchQueryProcess(procName) &&
+                    IsForegroundMatchForSearchLauncher(match.Handle, fgHwnd, fgRoot))
+                {
                     queryFocus = new SearchLauncherQueryFocus(match.Handle);
+                }
             }
             return true;
         }, 0);
@@ -800,21 +835,23 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     public static bool IsWindowsSearchOverlayVisibleLive() =>
         CaptureWindowsSearchLauncherSnapshotLive()?.IsVisible ?? false;
 
-    private static SearchLauncherWindowMatch? InspectHwndForSearchLauncher(nint hwnd, IReadOnlyList<PixelRect>? displayBounds)
+    private static (SearchLauncherWindowMatch? Match, string? ProcessName) InspectHwndForSearchLauncherWithProcess(
+        nint hwnd,
+        IReadOnlyList<PixelRect>? displayBounds)
     {
         if (hwnd == 0 || !IsWindowVisible(hwnd))
-            return null;
+            return (null, null);
         if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
-            return null;
+            return (null, null);
         if (GetWindowThreadProcessId(hwnd, out int pid) == 0 || pid <= 0 || pid == Environment.ProcessId)
-            return null;
+            return (null, null);
 
         string procName = ExternalAppTracker.ResolveProcessName(pid);
         if (!WindowsSearchLauncherProcessNames.Contains(procName))
-            return null;
+            return (null, null);
 
         PixelRect bounds = ExternalAppTracker.GetWindowBounds(hwnd);
-        return ClassifySearchLauncherWindow(hwnd, procName, isVisible: true, isCloaked: false, bounds, displayBounds);
+        return (ClassifySearchLauncherWindow(hwnd, procName, isVisible: true, isCloaked: false, bounds, displayBounds), procName);
     }
 
     private const int DWMWA_CLOAKED = 14;

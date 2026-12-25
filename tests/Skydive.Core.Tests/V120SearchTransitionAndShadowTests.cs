@@ -59,10 +59,11 @@ internal static class V120SearchTransitionAndShadowTests
         check(
             SessionCaptureCoordinator.IsSearchLauncherVisibleAfterHotkey(preUnfocused, postFocusedSameHwnd) &&
             !SessionCaptureCoordinator.IsSearchLauncherVisibleAfterHotkey(preUnfocused, postStillUnfocusedSameHwnd) &&
+            !SessionCaptureCoordinator.IsSearchLauncherVisibleAfterHotkey(null, postFocusedSameHwnd) &&
             SessionCaptureCoordinator.IsSearchLauncherVisibleAfterHotkey(preReused, postFocusedSameHwnd) &&
             !SessionCaptureCoordinator.IsSearchLauncherVisibleAfterHotkey(preReused, postDifferentFocus) &&
             !SessionCaptureCoordinator.IsSearchLauncherVisibleAfterHotkey(preReused, postLostFocus),
-            "v1.20 PR80+Win11: SearchHost reused-HWND foreground focus passes fresh Win+S while unfocused pre-existing overlay still fails closed and reused focus requires exact HWND match");
+            "v1.20 PR80+Win11: SearchHost reused-HWND foreground focus passes fresh Win+S, preSnapshot==null fails closed even when focused, and reused focus requires exact HWND match");
     }
 
     private static async Task TestIdempotentSearchReuseAndGuardsAsync(Action<bool, string> check)
@@ -108,7 +109,23 @@ internal static class V120SearchTransitionAndShadowTests
                 "v1.20 PR80: idempotent hotkey search preserves CheckHotkeyPolicy/QA sandbox gate before substituting ctrl+a");
         }
 
-        // 3. Mid-clear focus loss: Search loses focus between Ctrl+A and Backspace -> stops before Backspace and aborts trailing text!
+        // 3. HeldInputs guard: active held inputs block idempotent Search reuse before emitting ctrl+a!
+        var heldDesktop = new V120FakeDesktop
+        {
+            SnapshotProvider = () => (true, focusedSnap),
+            HeldInputs = ["left"]
+        };
+        var heldModel = new V120ScriptedModel(
+            (_, _) => Task.FromResult("hotkey search\ntext Secret\n"),
+            (_, _) => Task.FromResult("say \"Blocked held\"\ndone\n"));
+        using (var session = CreateSession(heldModel, heldDesktop, NullTelemetrySink.Instance))
+        {
+            var report = await session.SubmitTurnAsync("Search while holding mouse", fromVoice: false);
+            check(report.Completed && heldDesktop.ExecutedRawLines.Count == 0,
+                "v1.20 PR80: idempotent hotkey search blocks reuse while HeldInputs are active");
+        }
+
+        // 4. Mid-clear focus loss: Search loses focus between Ctrl+A and Backspace -> stops before Backspace and aborts trailing text!
         int snapCalls = 0;
         var lostFocusDesktop = new V120FakeDesktop
         {
@@ -127,8 +144,10 @@ internal static class V120SearchTransitionAndShadowTests
         using (var session = CreateSession(lostModel, lostFocusDesktop, NullTelemetrySink.Instance))
         {
             var report = await session.SubmitTurnAsync("Retype query", fromVoice: false);
-            check(report.Completed && lostFocusDesktop.ExecutedRawLines.SequenceEqual(["hotkey ctrl+a"]),
-                "v1.20 PR80: idempotent hotkey search revalidates focus before each clear key and stops before Backspace/text on focus loss");
+            check(report.Completed &&
+                  lostFocusDesktop.ExecutedRawLines.SequenceEqual(["hotkey ctrl+a"]) &&
+                  lostFocusDesktop.FocusedTargetHwnds.SequenceEqual([9001]),
+                "v1.20 PR80: idempotent hotkey search dispatches via ExecuteFocusedTargetKeyAsync(expectedHwnd), revalidates before Backspace, and stops on focus loss");
         }
     }
 
@@ -247,32 +266,78 @@ internal static class V120SearchTransitionAndShadowTests
         var rSoftStillAllowed = AgentSession.EvaluateUnverifiedTransitionAtDone(
             clickSoftSleepDone, searchConsumed, false, false, false, false, () => false);
 
+        // Pure evaluator: hangup bypasses EvaluateUnverifiedTransitionAtDone
+        WireCommand[] clickSoftSleepHangup =
+        [
+            new(1, "click", "click", new ClickAction("left")),
+            new(2, "sleep 800", "sleep", new SleepAction(800, Hard: false)),
+            new(3, "hangup", "done", new DoneAction(IsHangup: true))
+        ];
+        var rHangup = AgentSession.EvaluateUnverifiedTransitionAtDone(
+            clickSoftSleepHangup, emptyChecked, false, false, false, false, () => false);
+
         check(
             rSearch == AgentSession.TransitionRecheckKind.SearchLauncherUnresolved &&
             rSoft == AgentSession.TransitionRecheckKind.TrailingSoftSleep &&
             rHard is null &&
             rWithSay is null &&
             rCancel is null &&
+            rHangup is null &&
             rSearchSecond is null &&
             rSoftStillAllowed == AgentSession.TransitionRecheckKind.TrailingSoftSleep,
-            "v1.20 PR80: EvaluateUnverifiedTransitionAtDone enforces independent per-turn budgets and bypasses hard sleep / say / explicit cancel");
+            "v1.20 PR80: EvaluateUnverifiedTransitionAtDone enforces independent per-turn budgets and bypasses hard sleep / say / hangup / explicit cancel");
 
-        // End-to-end AgentSession test: `click + sleep 50 + done` triggers `[Transition recheck]` + telemetry event with fresh frame!
+        // End-to-end 1: `hold left + click + sleep 50 + done` releases HeldInputs on done, discards stale sleep attachment,
+        // captures a fresh post-batch recheck frame (distinct capture count), and emits turn.unverified_transition_recheck!
         var events = new List<(string Event, Dictionary<string, object?> Fields)>();
-        var desktop = new V120FakeDesktop();
+        var desktop = new V120FakeDesktop { HeldInputs = ["left"] };
         var model = new V120ScriptedModel(
             (_, _) => Task.FromResult("move 100,100\nclick\nsleep 50\ndone\n"),
             (_, _) => Task.FromResult("say \"Verified\"\ndone\n"));
-        using var session = CreateSession(model, desktop, new V120Telemetry(events));
-        var report = await session.SubmitTurnAsync("Open settings", fromVoice: false);
-        bool loggedRecheck = events.Any(e => e.Event == "turn.unverified_transition_recheck" &&
-                                             Equals(e.Fields["reason"], "trailing_soft_sleep") &&
-                                             Equals(e.Fields["recheck_index"], 1));
-        bool sentRecheckPrompt = model.UserTexts.Count >= 2 &&
-                                 model.UserTexts[1].Contains("[Transition recheck]", StringComparison.Ordinal);
-        bool attachedFreshImage = model.ImageCounts.Count >= 2 && model.ImageCounts[1] >= 1;
-        check(report.Completed && loggedRecheck && sentRecheckPrompt && attachedFreshImage,
-            "v1.20 PR80: end-to-end sleep+done emits turn.unverified_transition_recheck, attaches fresh frame, and prompts [Transition recheck]");
+        using (var session = CreateSession(model, desktop, new V120Telemetry(events)))
+        {
+            var report = await session.SubmitTurnAsync("Open settings", fromVoice: false);
+            bool loggedRecheck = events.Any(e => e.Event == "turn.unverified_transition_recheck" &&
+                                                 Equals(e.Fields["reason"], "trailing_soft_sleep") &&
+                                                 Equals(e.Fields["recheck_index"], 1));
+            bool sentRecheckPrompt = model.UserTexts.Count >= 2 &&
+                                     model.UserTexts[1].Contains("[Transition recheck]", StringComparison.Ordinal);
+            bool attachedSingleFreshFrame = model.ImageCounts.Count >= 2 &&
+                                            model.ImageCounts[1] == 1 &&
+                                            desktop.CaptureCount >= 2 &&
+                                            model.LastImageFirstBytes.Count >= 2 &&
+                                            model.LastImageFirstBytes[1] != model.LastImageFirstBytes[0];
+            bool releasedHeldOnDone = desktop.ReleaseAllCalls >= 1 && desktop.HeldInputs.Count == 0;
+            check(report.Completed && loggedRecheck && sentRecheckPrompt && attachedSingleFreshFrame && releasedHeldOnDone,
+                "v1.20 PR80: end-to-end sleep+done releases HeldInputs immediately, replaces pre-done attachments with 1 fresh recheck frame, and logs turn.unverified_transition_recheck");
+        }
+
+        // End-to-end 2: Windows 11 pre-warmed SearchHost (OverlayWindowHandles=[9001], QueryFocus=null after press return)
+        // does NOT falsely fire SearchLauncherUnresolved on `hotkey search -> text App -> press return -> done`!
+        int win11Probe = 0;
+        var win11Events = new List<(string Event, Dictionary<string, object?> Fields)>();
+        var win11Desktop = new V120FakeDesktop
+        {
+            SnapshotProvider = () =>
+            {
+                win11Probe++;
+                // Call 1: preflight (unfocused pre-warmed 9001); Calls 2-3: focused during text & return; Call 4+: closed back to unfocused 9001!
+                return win11Probe is 2 or 3
+                    ? (true, new SearchLauncherWindowSnapshot(new HashSet<nint>(), new HashSet<nint>([9001]), new SearchLauncherQueryFocus(9001)))
+                    : (true, new SearchLauncherWindowSnapshot(new HashSet<nint>(), new HashSet<nint>([9001]), QueryFocus: null));
+            }
+        };
+        var win11Model = new V120ScriptedModel(
+            (_, _) => Task.FromResult("hotkey search\ntext Calc\npress return\ndone\n"),
+            (_, _) => Task.FromResult("say \"Opened\"\ndone\n"));
+        using (var session = CreateSession(win11Model, win11Desktop, new V120Telemetry(win11Events)))
+        {
+            var report = await session.SubmitTurnAsync("Open Calc", fromVoice: false);
+            bool noFalseSearchRecheck = !win11Events.Any(e => e.Event == "turn.unverified_transition_recheck" &&
+                                                              Equals(e.Fields["reason"], "search_unresolved"));
+            check(report.Completed && noFalseSearchRecheck,
+                "v1.20 PR80+Win11: background pre-warmed SearchHost HWND after press return does not falsely fire search_unresolved transition recheck");
+        }
     }
 
     private static void TestBlossomStatusPillShadowInvariantsAndPromptGuidance(Action<bool, string> check)
@@ -315,8 +380,6 @@ internal static class V120SearchTransitionAndShadowTests
                 SearchLauncherVerificationPollIntervalMs = 10
             });
 
-    private static readonly byte[] FakeJpeg = [0xFF, 0xD8, 0xFF, 0xD9];
-
     private sealed class V120FakeDesktop : IDesktopEnvironment
     {
         public string ActiveAppName => "TestApp";
@@ -325,16 +388,36 @@ internal static class V120SearchTransitionAndShadowTests
         public Func<(bool Active, SearchLauncherWindowSnapshot? Snapshot)>? SnapshotProvider { get; set; }
         public Func<string, ToolExecutionResult?>? HotkeyPolicyOverride { get; set; }
         public List<string> ExecutedRawLines { get; } = [];
+        public List<nint> FocusedTargetHwnds { get; } = [];
+        public int CaptureCount { get; private set; }
+        public int ReleaseAllCalls { get; private set; }
 
         public (bool Active, SearchLauncherWindowSnapshot? Snapshot) CaptureSearchLauncherSnapshot() =>
             SnapshotProvider is not null ? SnapshotProvider() : (false, null);
 
         public ToolExecutionResult? CheckHotkeyPolicy(string chord) => HotkeyPolicyOverride?.Invoke(chord);
+
+        public Task<ToolExecutionResult> ExecuteFocusedTargetKeyAsync(
+            WireCommand command,
+            nint expectedTargetHwnd,
+            CapturedFrame activeFrame,
+            DesktopPixel? anchoredPixel,
+            (double X, double Y)? anchoredImagePoint,
+            CancellationToken ct)
+        {
+            FocusedTargetHwnds.Add(expectedTargetHwnd);
+            return ExecuteDesktopActionAsync(command, activeFrame, anchoredPixel, anchoredImagePoint, ct);
+        }
+
         public uint GetLastInputTick() => 1;
         public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
 
-        public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct) =>
-            Task.FromResult(new CapturedFrame(1, DateTimeOffset.UtcNow, FakeJpeg, 1056, 704, new PixelRect(0, 0, 1920, 1080), 101, 1, ActiveAppName, ActiveWindowTitle));
+        public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct)
+        {
+            int seq = ++CaptureCount;
+            byte[] distinctJpeg = [(byte)(0x10 + seq), 0xD8, 0xFF, 0xD9];
+            return Task.FromResult(new CapturedFrame(seq, DateTimeOffset.UtcNow, distinctJpeg, 1056, 704, new PixelRect(0, 0, 1920, 1080), 101, 1, ActiveAppName, ActiveWindowTitle));
+        }
 
         public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(
             CapturedFrame baseline, int maxWaitMs, CancellationToken ct) =>
@@ -348,7 +431,14 @@ internal static class V120SearchTransitionAndShadowTests
             return Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}", landedPixel: new DesktopPixel(100, 100), landedImagePoint: (100, 100)));
         }
 
-        public Task<int> ReleaseAllHeldInputsAsync() => Task.FromResult(0);
+        public Task<int> ReleaseAllHeldInputsAsync()
+        {
+            ReleaseAllCalls++;
+            int count = HeldInputs.Count;
+            HeldInputs = [];
+            return Task.FromResult(count);
+        }
+
         public Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<WindowDescriptor>>([]);
     }
 
@@ -357,11 +447,13 @@ internal static class V120SearchTransitionAndShadowTests
         private int _index;
         public List<string> UserTexts { get; } = [];
         public List<int> ImageCounts { get; } = [];
+        public List<byte> LastImageFirstBytes { get; } = [];
 
         public async Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct)
         {
             UserTexts.Add(request.UserText);
             ImageCounts.Add(request.Images.Count);
+            LastImageFirstBytes.Add(request.Images.Count > 0 && request.Images[^1].Jpeg.Length > 0 ? request.Images[^1].Jpeg[0] : (byte)0);
             int idx = Math.Min(_index++, turns.Length - 1);
             string text = await turns[idx](request, ct);
             onTextDelta(text);

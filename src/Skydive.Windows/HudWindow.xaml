@@ -10,8 +10,8 @@
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="VisibleWhenTrue" />
         <DropShadowEffect x:Key="GlassShadow" BlurRadius="22" ShadowDepth="6" Opacity="0.22" Color="#0F172A" />
-        <DropShadowEffect x:Key="OrbShadow" BlurRadius="10" ShadowDepth="2.5" Opacity="0.20" Color="#0F172A" />
-        <DropShadowEffect x:Key="BlossomPillShadow" BlurRadius="6" ShadowDepth="1.5" Opacity="0.26" Color="#020617" />
+        <DropShadowEffect x:Key="OrbShadow" BlurRadius="10" ShadowDepth="2.5" Direction="270" Opacity="0.20" Color="#0F172A" />
+        <DropShadowEffect x:Key="BlossomPillShadow" BlurRadius="6" ShadowDepth="1.5" Direction="270" Opacity="0.26" Color="#020617" />
         <DropShadowEffect x:Key="PillShadow" BlurRadius="14" ShadowDepth="4" Opacity="0.34" Color="#020617" />
         <DropShadowEffect x:Key="FocusGlow" BlurRadius="18" ShadowDepth="3" Opacity="0.28" Color="#2563EB" />
 

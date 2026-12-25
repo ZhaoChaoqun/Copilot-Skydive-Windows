@@ -1616,10 +1616,16 @@ internal static class DesktopAgentChecks
                 bool pillShadowTight = blossomHud.BlossomStatusPill.Effect is System.Windows.Media.Effects.DropShadowEffect pillFx &&
                                        pillFx.BlurRadius <= BlossomStatusPillLayout.PillShadowWpfBlurRadius + 0.01 &&
                                        pillFx.ShadowDepth <= BlossomStatusPillLayout.PillShadowOffsetY + 0.01 &&
+                                       Math.Abs(pillFx.Direction - 270.0) < 0.01 &&
+                                       blossomHud.BlossomSurfaceForTesting.Effect is System.Windows.Media.Effects.DropShadowEffect orbFx &&
+                                       Math.Abs(orbFx.Direction - 270.0) < 0.01 &&
                                        blossomHud.BlossomStatusPill.Margin.Top >= BlossomStatusPillLayout.GapBelowBlossom - 0.01;
                 bool fgFocusHelperOk = DesktopEnvironmentAdapter.IsForegroundMatchForSearchLauncher(9001, 9001) &&
                                        DesktopEnvironmentAdapter.IsForegroundMatchForSearchLauncher(9001, 9002, foregroundRootHwnd: 9001) &&
-                                       !DesktopEnvironmentAdapter.IsForegroundMatchForSearchLauncher(9001, 9002, foregroundRootHwnd: 9003);
+                                       !DesktopEnvironmentAdapter.IsForegroundMatchForSearchLauncher(9001, 9002, foregroundRootHwnd: 9003) &&
+                                       DesktopEnvironmentAdapter.IsDedicatedSearchQueryProcess("SearchHost") &&
+                                       DesktopEnvironmentAdapter.IsDedicatedSearchQueryProcess("SearchApp") &&
+                                       !DesktopEnvironmentAdapter.IsDedicatedSearchQueryProcess("StartMenuExperienceHost");
                 bool listeningPill = orbStageHitTestable &&
                                      pillShadowTight &&
                                      fgFocusHelperOk &&

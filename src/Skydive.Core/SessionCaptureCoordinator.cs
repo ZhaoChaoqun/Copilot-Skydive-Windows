@@ -434,13 +434,16 @@ public sealed class SessionCaptureCoordinator
         if (preSnapshot?.QueryFocus is { } reusedFocus)
             return postSnapshot.QueryFocus == reusedFocus;
 
-        if (postSnapshot.QueryFocus is not null)
-            return true;
-
         if (postSnapshot.ClassicWindowHandles.Count > 0)
             return true;
+
+        // PR #47 fail-closed guard: when pre-hotkey Win32 window enumeration transiently failed
+        // (preSnapshot == null), never trust a modern overlay window (even if focused, it could be pre-existing).
         if (preSnapshot is null)
             return false;
+
+        if (postSnapshot.QueryFocus is not null)
+            return true;
 
         foreach (nint handle in postSnapshot.OverlayWindowHandles)
         {

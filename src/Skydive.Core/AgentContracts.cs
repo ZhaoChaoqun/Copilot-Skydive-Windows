@@ -101,7 +101,7 @@ public sealed record SayAction(
     double? Size = null,
     bool Bold = false,
     string? Background = null) : WireAction;
-public sealed record DoneAction() : WireAction;
+public sealed record DoneAction(bool IsHangup = false) : WireAction;
 
 public sealed record ShowCardAction(string Title, string Body, string? Badge = null, string? Id = null) : WireAction;
 public sealed record ClearCardsAction() : WireAction;
@@ -442,6 +442,19 @@ public interface IDesktopEnvironment
     /// Returns <c>null</c> when allowed, or a failed <see cref="ToolExecutionResult"/> when blocked.
     /// </summary>
     ToolExecutionResult? CheckHotkeyPolicy(string chord) => null;
+    /// <summary>
+    /// Executes a synthetic keyboard command while re-verifying right before <c>SendInput</c> that
+    /// <paramref name="expectedTargetHwnd"/> still owns Win32 foreground focus (eliminating focus-switch races
+    /// during UIA policy checks when clearing a reused Windows Search box, PR #80).
+    /// </summary>
+    Task<ToolExecutionResult> ExecuteFocusedTargetKeyAsync(
+        WireCommand command,
+        nint expectedTargetHwnd,
+        CapturedFrame activeFrame,
+        DesktopPixel? anchoredPixel,
+        (double X, double Y)? anchoredImagePoint,
+        CancellationToken ct) =>
+        ExecuteDesktopActionAsync(command, activeFrame, anchoredPixel, anchoredImagePoint, ct);
     /// <summary>
     /// Returns the latest fresh 32x20 luma thumbnail sample from the live capture stream without forcing JPEG encoding,
     /// or <c>null</c> when stream thumbnails are unavailable.
