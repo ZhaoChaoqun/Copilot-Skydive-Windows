@@ -87,8 +87,9 @@ internal static class V120SearchTransitionAndShadowTests
             var report = await session.SubmitTurnAsync("Open Chrome", fromVoice: false);
             bool replacedToggleWithClear = desktop.ExecutedRawLines.SequenceEqual(
                 ["hotkey ctrl+a", "press backspace", "text Chrome", "press return"]);
-            check(report.Completed && replacedToggleWithClear,
-                "v1.20 PR80: idempotent hotkey search reuses focused Windows Search via ctrl+a + backspace instead of toggling Win+S closed");
+            bool allStepsTargetBound = desktop.FocusedTargetHwnds.SequenceEqual([9001, 9001, 9001, 9001]);
+            check(report.Completed && replacedToggleWithClear && allStepsTargetBound,
+                "v1.20 PR80: idempotent hotkey search reuses focused Windows Search via ctrl+a + backspace and binds expectedTargetHwnd across ctrl+a, backspace, text, and press return");
         }
 
         // 2. Policy guard: CheckHotkeyPolicy blocking `search` must block reuse before emitting Ctrl+A!
@@ -275,6 +276,8 @@ internal static class V120SearchTransitionAndShadowTests
         ];
         var rHangup = AgentSession.EvaluateUnverifiedTransitionAtDone(
             clickSoftSleepHangup, emptyChecked, false, false, false, false, () => false);
+        bool hangupTerminates = !AgentSession.ShouldContinueAfterResponse(
+            clickSoftSleepHangup, SkydiveWireProtocol.Default, anyFailed: false, batchTruncated: false);
 
         check(
             rSearch == AgentSession.TransitionRecheckKind.SearchLauncherUnresolved &&
@@ -283,9 +286,10 @@ internal static class V120SearchTransitionAndShadowTests
             rWithSay is null &&
             rCancel is null &&
             rHangup is null &&
+            hangupTerminates &&
             rSearchSecond is null &&
             rSoftStillAllowed == AgentSession.TransitionRecheckKind.TrailingSoftSleep,
-            "v1.20 PR80: EvaluateUnverifiedTransitionAtDone enforces independent per-turn budgets and bypasses hard sleep / say / hangup / explicit cancel");
+            "v1.20 PR80: EvaluateUnverifiedTransitionAtDone enforces independent per-turn budgets, bypasses hard sleep / say / hangup / explicit cancel, and hangup terminates cleanly");
 
         // End-to-end 1: `hold left + click + sleep 50 + done` releases HeldInputs on done, discards stale sleep attachment,
         // captures a fresh post-batch recheck frame (distinct capture count), and emits turn.unverified_transition_recheck!

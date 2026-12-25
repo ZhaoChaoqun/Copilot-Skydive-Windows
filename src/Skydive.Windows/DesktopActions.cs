@@ -453,7 +453,7 @@ public sealed class DesktopActions
         return Task.FromResult(released);
     }
 
-    public async Task<ToolExecutionResult> TypeTextAsync(string literal, CancellationToken ct)
+    public async Task<ToolExecutionResult> TypeTextAsync(string literal, CancellationToken ct, nint expectedForegroundHwnd = 0)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -488,6 +488,9 @@ public sealed class DesktopActions
         var gate = _actionGate.VerifyTextInputAllowed();
         if (!gate.Allowed)
             return ToolExecutionResult.Failure(gate.Code, gate.Message);
+
+        if (expectedForegroundHwnd != 0 && !IsExpectedForegroundTargetActive(expectedForegroundHwnd))
+            return ToolExecutionResult.Failure("launcher.focus_lost", "Target window lost foreground focus before text dispatch.");
 
         // Windows 11 UWP Calculator (CalculatorApp) listens to virtual keydowns rather than KEYEVENTF_UNICODE.
         // Dispatch calculator expressions via numpad/digit VKs (immune to Chinese IME) when Calculator is foreground.

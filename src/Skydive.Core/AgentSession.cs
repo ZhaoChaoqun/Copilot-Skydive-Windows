@@ -1899,10 +1899,12 @@ public sealed partial class AgentSession : IDisposable
                     // PR #32 Issue #29 + PR #47 Guard 2 + PR #80: Deterministic Windows Search (`hotkey search` / `win+s`) focus verification
                     // before firing trailing keyboard/text commands (including across continuation turns).
                     // Escape passes through pending verification to dismiss a failed Search without authorizing trailing text/submit.
+                    nint verifiedSearchTargetHwnd = 0;
                     if (awaitingLauncherVerification &&
                         !SessionCaptureCoordinator.IsEscapeKeyPress(cmd.Action) &&
                         SessionCaptureCoordinator.IsLauncherGuardedFollowUp(cmd.Action))
                     {
+                        nint expectedFocusHwnd = preHotkeyLauncherSnapshot?.QueryFocus?.WindowHandle ?? 0;
                         bool? launcherVisible = await _captureCoordinator
                             .VerifySearchLauncherVisibleAsync(
                                 _waitController,
@@ -1920,6 +1922,8 @@ public sealed partial class AgentSession : IDisposable
                             launcherVerificationUsesSnapshot = false;
                             preHotkeyLauncherSnapshot = null;
                         }
+                        if (launcherVisible == true && expectedFocusHwnd != 0)
+                            verifiedSearchTargetHwnd = expectedFocusHwnd;
                         if (launcherVisible == false)
                         {
                             int skippedCount = parsedCommands.Count - i;
@@ -2530,12 +2534,20 @@ public sealed partial class AgentSession : IDisposable
                                 }
                                 else
                                 {
-                                    result = await _desktop.ExecuteDesktopActionAsync(
-                                        cmd,
-                                        frameForAction,
-                                        anchoredPixel,
-                                        anchoredImagePoint,
-                                        turnCt).ConfigureAwait(false);
+                                    result = verifiedSearchTargetHwnd != 0
+                                        ? await _desktop.ExecuteFocusedTargetKeyAsync(
+                                            cmd,
+                                            verifiedSearchTargetHwnd,
+                                            frameForAction,
+                                            anchoredPixel,
+                                            anchoredImagePoint,
+                                            turnCt).ConfigureAwait(false)
+                                        : await _desktop.ExecuteDesktopActionAsync(
+                                            cmd,
+                                            frameForAction,
+                                            anchoredPixel,
+                                            anchoredImagePoint,
+                                            turnCt).ConfigureAwait(false);
                                     if (result.Ok)
                                         executedAnyOsMutation = true;
                                 }
@@ -3854,6 +3866,7 @@ public sealed partial class AgentSession : IDisposable
 
         bool hasObservation = false;
         bool hasExplicitDone = false;
+        bool hasExplicitHangup = false;
         bool hasTaskFinish = false;
         var substantive = new List<WireCommand>(executedCommands.Count);
 
@@ -3863,14 +3876,20 @@ public sealed partial class AgentSession : IDisposable
                 return true;
             if (wire.RequiresPostActionObservation(cmd.ToolName))
                 hasObservation = true;
-            if (cmd.Action is DoneAction)
+            if (cmd.Action is DoneAction doneAction)
+            {
                 hasExplicitDone = true;
+                if (doneAction.IsHangup)
+                    hasExplicitHangup = true;
+            }
             if (cmd.Action is TaskFinishAction)
                 hasTaskFinish = true;
             if (cmd.Action is not (ProseNarrationAction or ApplyPatchAction or DoneAction))
                 substantive.Add(cmd);
         }
 
+        if (hasExplicitHangup)
+            return false;
         if (hasObservation)
             return true;
         if (hasExplicitDone)

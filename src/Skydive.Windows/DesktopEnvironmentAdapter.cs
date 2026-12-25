@@ -119,8 +119,17 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         {
             HotkeyAction hk => Actions.HotkeyAsync(hk.Chord, ct, expectedTargetHwnd),
             PressKeysAction press => Actions.PressKeyAsync(press.Key, press.Repeat, ct, expectedTargetHwnd),
+            TextAction text => ExecuteFocusedTextAsync(text, expectedTargetHwnd, ct),
             _ => ExecuteDesktopActionAsync(command, activeFrame, anchoredPixel, anchoredImagePoint, ct)
         };
+    }
+
+    private Task<ToolExecutionResult> ExecuteFocusedTextAsync(TextAction text, nint expectedTargetHwnd, CancellationToken ct)
+    {
+        var sandboxCheck = ActionGate.VerifyTextContentAllowed(text.Literal);
+        if (!sandboxCheck.Allowed)
+            return Task.FromResult(ToolExecutionResult.Failure(sandboxCheck.Code ?? "qa.sandbox_blocked", sandboxCheck.Message ?? "Blocked by QA sandbox."));
+        return Actions.TypeTextAsync(text.Literal, ct, expectedTargetHwnd);
     }
 
     public StreamThumbnailSample? GetLatestStreamThumbnail() =>
