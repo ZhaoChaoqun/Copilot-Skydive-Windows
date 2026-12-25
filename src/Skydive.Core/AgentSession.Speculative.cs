@@ -617,7 +617,8 @@ public sealed partial class AgentSession
             ct,
             promotedSpeculative: null,
             forceFreshCapture: false,
-            explicitUtteranceIds: flushedUtteranceIds).ConfigureAwait(false);
+            explicitUtteranceIds: flushedUtteranceIds,
+            explicitVoiceFragments: claimedFragments).ConfigureAwait(false);
     }
 
     public void OnVoicePartialTranscript(string text, string? itemId = null)
@@ -726,7 +727,7 @@ public sealed partial class AgentSession
                     _activeUtteranceId = normalizedItemId;
                 }
             }
-            stoppedTelemetryUid = normalizedItemId ?? _activeVoiceTelemetryUtteranceId;
+            stoppedTelemetryUid = _activeVoiceTelemetryUtteranceId ?? normalizedItemId;
             currentPartial = _transcriptBuffer;
         }
 
@@ -1064,12 +1065,24 @@ public sealed partial class AgentSession
         string? immutableTelemetryUid;
         lock (_voiceStateGate)
         {
-            immutableTelemetryUid = normalizedItemId ?? _activeVoiceTelemetryUtteranceId;
             if (!HasActiveTurn && !IsPromotingSpeculative)
             {
                 isPreemptedOlderUtterance = ConsumePreemptedOlderUtteranceMatchLocked(normalizedItemId);
                 snapshotUtteranceActive = _voiceUtteranceActive;
                 snapshotAwaitingFinal = _awaitingVoiceUtteranceFinal;
+            }
+            if (isPreemptedOlderUtterance)
+            {
+                immutableTelemetryUid = normalizedItemId;
+            }
+            else
+            {
+                bool matchesCurrent = normalizedItemId is null ||
+                                      _activeUtteranceId is null ||
+                                      string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal);
+                immutableTelemetryUid = matchesCurrent
+                    ? (_activeVoiceTelemetryUtteranceId ?? normalizedItemId)
+                    : (normalizedItemId ?? _activeVoiceTelemetryUtteranceId);
             }
         }
         immutableTelemetryUid ??= _telemetry.AllocateUtteranceId();
@@ -1167,10 +1180,15 @@ public sealed partial class AgentSession
                 voiceUtteranceId: immutableTelemetryUid).ConfigureAwait(false);
         }
 
-        // 5. Idle noise-final drop (punctuation-only etc.) — also flush any deferred earlier voice fragment
-        // so punctuation noise in utterance B never strands or contaminates a later turn (Round-1 P1)!
+        // 5. Idle noise-final drop (punctuation-only etc.) — clear noise B's telemetry UID before flushing
+        // deferred earlier fragments so noise B can NEVER contaminate replayed fragment A's lineage!
         if (VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(finalPrompt, hasActiveTurn: false))
         {
+            lock (_voiceStateGate)
+            {
+                if (string.Equals(_activeVoiceTelemetryUtteranceId, immutableTelemetryUid, StringComparison.Ordinal))
+                    _activeVoiceTelemetryUtteranceId = null;
+            }
             var flushedNoise = await FlushDeferredVoiceFragmentsIfNeededAsync("noise_newer_final", expectedWatchdogGeneration: null, ct).ConfigureAwait(false);
             if (flushedNoise is not null)
                 return flushedNoise;

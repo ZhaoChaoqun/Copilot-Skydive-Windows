@@ -139,6 +139,7 @@ public sealed partial class AgentSession : IDisposable
     private string? _activeTurnInputSource;
     private string? _activeTurnRawVoicePrompt;
     private string? _activeTurnVoiceUtteranceId;
+    private List<UnactedVoiceFragment>? _activeTurnVoiceFragments;
     private DateTimeOffset? _activeTurnStartedAtUtc;
     private string? _activeTurnTaskId;
 
@@ -362,6 +363,8 @@ public sealed partial class AgentSession : IDisposable
             hadActive = _activeTurn is not null;
             _unactedVoiceBuffer.Clear();
             _activeTurnRawVoicePrompt = null;
+            _activeTurnVoiceUtteranceId = null;
+            _activeTurnVoiceFragments = null;
             _activeTurnStartedAtUtc = null;
         }
 
@@ -860,7 +863,8 @@ public sealed partial class AgentSession : IDisposable
         PromotedSpeculativeContext? promotedSpeculative,
         bool forceFreshCapture,
         string? voiceUtteranceId = null,
-        IReadOnlyList<string>? explicitUtteranceIds = null)
+        IReadOnlyList<string>? explicitUtteranceIds = null,
+        IReadOnlyList<UnactedVoiceFragment>? explicitVoiceFragments = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         userInput ??= string.Empty;
@@ -885,10 +889,12 @@ public sealed partial class AgentSession : IDisposable
 
         // PR #86 + PR #96: Clear preempted utterance IDs under _voiceStateGate, then atomically read & clear
         // _hasDeferredPreemptedVoiceFragments inside _turnControlGate right beside _unactedVoiceBuffer (zero race window!).
+        // Explicit replayed fragments/utteranceIds MUST NEVER steal or clear an unrelated global _activeVoiceTelemetryUtteranceId!
+        bool hasExplicitLineage = explicitUtteranceIds is { Count: > 0 } || explicitVoiceFragments is { Count: > 0 };
         string? resolvedVoiceUid = string.IsNullOrWhiteSpace(voiceUtteranceId) ? null : voiceUtteranceId.Trim();
         lock (_voiceStateGate)
         {
-            if (fromVoice && resolvedVoiceUid is null)
+            if (fromVoice && resolvedVoiceUid is null && !hasExplicitLineage)
             {
                 resolvedVoiceUid = _activeVoiceTelemetryUtteranceId;
                 _activeVoiceTelemetryUtteranceId = null;
@@ -902,7 +908,7 @@ public sealed partial class AgentSession : IDisposable
             _preemptedUtteranceOrder.Clear();
             _pendingAnonymousPreemptedFinalCount = 0;
         }
-        if (fromVoice && resolvedVoiceUid is null && (explicitUtteranceIds is null || explicitUtteranceIds.Count == 0))
+        if (fromVoice && resolvedVoiceUid is null && !hasExplicitLineage)
             resolvedVoiceUid = _telemetry.AllocateUtteranceId();
 
         lock (_turnControlGate)
@@ -919,6 +925,7 @@ public sealed partial class AgentSession : IDisposable
             bool previousWasUnactedVoiceTurn = false;
             string? previousRawVoicePrompt = _activeTurnRawVoicePrompt;
             string? previousVoiceUid = _activeTurnVoiceUtteranceId;
+            List<UnactedVoiceFragment>? previousVoiceFragments = _activeTurnVoiceFragments;
             DateTimeOffset? previousStartedAtUtc = _activeTurnStartedAtUtc;
 
             if (previousTurn is not null)
@@ -977,16 +984,43 @@ public sealed partial class AgentSession : IDisposable
                     turnUtteranceIds = explicitUtteranceIds is { Count: > 0 }
                         ? explicitUtteranceIds
                         : (resolvedVoiceUid is not null ? [resolvedVoiceUid] : []);
+                    _activeTurnVoiceFragments = null;
                 }
                 else
                 {
-                    if (previousWasUnactedVoiceTurn && !string.IsNullOrWhiteSpace(previousRawVoicePrompt))
+                    if (previousWasUnactedVoiceTurn)
                     {
-                        _unactedVoiceBuffer.Record(previousRawVoicePrompt, previousStartedAtUtc ?? nowUtc, nowUtc, previousVoiceUid);
+                        if (previousVoiceFragments is { Count: > 0 })
+                        {
+                            _unactedVoiceBuffer.Clear();
+                            foreach (var prevFrag in previousVoiceFragments)
+                                _unactedVoiceBuffer.Record(prevFrag.Text, prevFrag.CapturedAtUtc, nowUtc, prevFrag.UtteranceId);
+                        }
+                        else if (!string.IsNullOrWhiteSpace(previousRawVoicePrompt))
+                        {
+                            _unactedVoiceBuffer.Record(previousRawVoicePrompt, previousStartedAtUtc ?? nowUtc, nowUtc, previousVoiceUid);
+                        }
                     }
                     else if (!hadDeferredFragments)
                     {
                         _unactedVoiceBuffer.Clear();
+                    }
+
+                    // Preserve exact original fragments so secondary barge-in BEFORE any external action
+                    // restores every original fragment text + utterance_id verbatim without clobbering!
+                    if (explicitVoiceFragments is { Count: > 0 })
+                    {
+                        _activeTurnVoiceFragments = explicitVoiceFragments.ToList();
+                    }
+                    else
+                    {
+                        var turnFragments = new List<UnactedVoiceFragment>(_unactedVoiceBuffer.Entries.Count + 1);
+                        _unactedVoiceBuffer.PruneExpired(nowUtc);
+                        foreach (var bufferedFrag in _unactedVoiceBuffer.Entries)
+                            turnFragments.Add(bufferedFrag);
+                        if (!string.IsNullOrWhiteSpace(trimmedInput))
+                            turnFragments.Add(new UnactedVoiceFragment(trimmedInput, nowUtc, resolvedVoiceUid));
+                        _activeTurnVoiceFragments = turnFragments;
                     }
 
                     var composed = _unactedVoiceBuffer.ComposePromptWithLineage(trimmedInput, resolvedVoiceUid, nowUtc);
@@ -1014,6 +1048,7 @@ public sealed partial class AgentSession : IDisposable
                 _unactedVoiceBuffer.Clear();
                 _activeTurnRawVoicePrompt = null;
                 _activeTurnVoiceUtteranceId = null;
+                _activeTurnVoiceFragments = null;
                 effectivePrompt = trimmedInput;
             }
 
@@ -3548,6 +3583,8 @@ public sealed partial class AgentSession : IDisposable
             {
                 _unactedVoiceBuffer.Clear();
                 _activeTurnRawVoicePrompt = null;
+                _activeTurnVoiceUtteranceId = null;
+                _activeTurnVoiceFragments = null;
                 _activeTurnStartedAtUtc = null;
                 // Do NOT null _activePromotedSpeculativeId here if it belongs to this turn's unconsumed
                 // promotedSpeculative; finally inspects & cancels it before clearing.
@@ -3658,6 +3695,8 @@ public sealed partial class AgentSession : IDisposable
         {
             _unactedVoiceBuffer.Clear();
             _activeTurnRawVoicePrompt = null;
+            _activeTurnVoiceUtteranceId = null;
+            _activeTurnVoiceFragments = null;
             _activeTurnStartedAtUtc = null;
             _ = HandleInterruptedExternalActionsIfNeeded();
             active = _activeTurn;
@@ -3722,6 +3761,8 @@ public sealed partial class AgentSession : IDisposable
         {
             _unactedVoiceBuffer.Clear();
             _activeTurnRawVoicePrompt = null;
+            _activeTurnVoiceUtteranceId = null;
+            _activeTurnVoiceFragments = null;
             _activeTurnStartedAtUtc = null;
             ClearActiveTurnExternalActionState();
             active = _activeTurn;
@@ -3789,6 +3830,8 @@ public sealed partial class AgentSession : IDisposable
         {
             _unactedVoiceBuffer.Clear();
             _activeTurnRawVoicePrompt = null;
+            _activeTurnVoiceUtteranceId = null;
+            _activeTurnVoiceFragments = null;
             _activeTurnStartedAtUtc = null;
             _activeTurnInputSource = null;
             _activePromotedSpeculativeId = null;
@@ -3879,6 +3922,8 @@ public sealed partial class AgentSession : IDisposable
         {
             _unactedVoiceBuffer.Clear();
             _activeTurnRawVoicePrompt = null;
+            _activeTurnVoiceUtteranceId = null;
+            _activeTurnVoiceFragments = null;
             _activeTurnStartedAtUtc = null;
             _epochCoordinator.Advance();
             active = _activeTurn;
@@ -3942,6 +3987,8 @@ public sealed partial class AgentSession : IDisposable
         {
             _unactedVoiceBuffer.Clear();
             _activeTurnRawVoicePrompt = null;
+            _activeTurnVoiceUtteranceId = null;
+            _activeTurnVoiceFragments = null;
             _activeTurnStartedAtUtc = null;
             _activePromotedSpeculativeId = null;
         }

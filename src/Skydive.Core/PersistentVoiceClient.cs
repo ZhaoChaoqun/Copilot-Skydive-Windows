@@ -194,7 +194,7 @@ public sealed class PersistentVoiceClient : IDisposable
     private string? _lastSpeechStoppedItemId;
     private readonly Dictionary<string, string> _utteranceAliasMap = new(StringComparer.Ordinal);
     private readonly Queue<string> _utteranceAliasOrder = new();
-    private ulong _nextShadowUtteranceSeq;
+    private string? _activeDirectUtteranceId;
     private string? _lastCommittedItemId;
     private bool _serverVadSpeechActive;
     private bool _localAudioLoopSpeaking;
@@ -561,9 +561,13 @@ public sealed class PersistentVoiceClient : IDisposable
 
                 if (decision.DidStartSpeech)
                 {
-                    lock (_stateLock) CancelDirectDormancyTimerLocked();
-                    TouchActivity();
                     string utteranceId = _telemetry.AllocateUtteranceId();
+                    lock (_stateLock)
+                    {
+                        CancelDirectDormancyTimerLocked();
+                        _activeDirectUtteranceId = utteranceId;
+                    }
+                    TouchActivity();
                     SpeechStarted?.Invoke(utteranceId);
                     TranscriptReceived?.Invoke(new VoiceTranscriptEvent(
                         utteranceId,
@@ -589,6 +593,7 @@ public sealed class PersistentVoiceClient : IDisposable
                 }
                 else if (decision.ShouldClearBuffer)
                 {
+                    lock (_stateLock) _activeDirectUtteranceId = null;
                     if (decision.RejectedAsFarField && decision.UtteranceMetrics is { } farMetrics)
                         FarFieldRejected?.Invoke(farMetrics);
                     else if (decision.DiscardedSpeechMs is { } discarded && discarded > 0)
@@ -691,6 +696,7 @@ public sealed class PersistentVoiceClient : IDisposable
             _hybridVad?.Reset();
             _turnDetector.Reset();
             _activeShadow.Reset();
+            _activeDirectUtteranceId = null;
             _serverVadSpeechActive = false;
             _localAudioLoopSpeaking = false;
             _localAudioLoopTrailingSilenceMs = 0.0;
@@ -1347,7 +1353,11 @@ public sealed class PersistentVoiceClient : IDisposable
                         if (committing != null && committing.UtteranceId == cmd.UtteranceId && !committing.Cancelled)
                         {
                             committing.Metrics = cmd.Metrics;
-                            string resolvedUttId = AllocateShadowUtteranceIdLocked(committing.ItemId ?? cmd.UtteranceId);
+                            string resolvedUttId = !string.IsNullOrWhiteSpace(cmd.UtteranceId)
+                                ? cmd.UtteranceId.Trim()
+                                : AllocateShadowUtteranceIdLocked(committing.ItemId);
+                            if (!string.IsNullOrWhiteSpace(committing.ItemId))
+                                StoreUtteranceAliasLocked(committing.ItemId, resolvedUttId);
                             _activeStreamingUtterance = null;
                             _pendingCommitAck.Enqueue(committing);
                             EnqueuePendingCommitEntryLocked(commitToken, new CommittedTurnContext(resolvedUttId, cmd.Metrics, snapshot));
@@ -1707,6 +1717,7 @@ public sealed class PersistentVoiceClient : IDisposable
             lock (_stateLock)
             {
                 _serverVadSpeechActive = true;
+                _activeDirectUtteranceId = utteranceId;
                 _activeShadow.Reset();
                 _activeShadow.RecordVoicedFrame(now);
                 CancelDirectDormancyTimerLocked();
@@ -1732,8 +1743,14 @@ public sealed class PersistentVoiceClient : IDisposable
             lock (_stateLock)
             {
                 _serverVadSpeechActive = false;
-                string preferredId = rawServerItemId ?? _activeShadow.LatestItemId ?? string.Empty;
-                string utteranceId = AllocateShadowUtteranceIdLocked(preferredId.Length > 0 ? preferredId : null);
+                string? canonicalUid = _activeDirectUtteranceId;
+                _activeDirectUtteranceId = null;
+                string? serverItemId = rawServerItemId ?? _activeShadow.LatestItemId;
+                string utteranceId = !string.IsNullOrWhiteSpace(canonicalUid)
+                    ? canonicalUid
+                    : AllocateShadowUtteranceIdLocked(serverItemId);
+                if (!string.IsNullOrWhiteSpace(serverItemId))
+                    StoreUtteranceAliasLocked(serverItemId, utteranceId);
                 _lastSpeechStoppedItemId = utteranceId;
                 if (_turnDetectionMode != AzureTurnDetectionMode.ClientEnergyVad || _activeShadow.HasData)
                 {
@@ -1971,6 +1988,9 @@ public sealed class PersistentVoiceClient : IDisposable
                         if (trimmed.Length == 0 || trimmed.Length > MaxTranscriptChars)
                             break;
 
+                        if (!string.IsNullOrWhiteSpace(eventItemId) && !string.IsNullOrWhiteSpace(ctx.UtteranceId))
+                            StoreUtteranceAliasLocked(eventItemId, ctx.UtteranceId);
+
                         if (turnContext?.ShadowSnapshot is { } shadowSnapshot)
                         {
                             shadowEvalToEmit = PartialASRShadowEvaluator.Evaluate(shadowSnapshot, trimmed, completedAt);
@@ -2017,16 +2037,21 @@ public sealed class PersistentVoiceClient : IDisposable
                                 string trimmed = rawTranscript.Trim();
                                 if (trimmed.Length > 0 && trimmed.Length <= MaxTranscriptChars)
                                 {
+                                    string canonicalUid = !string.IsNullOrWhiteSpace(turnContext?.UtteranceId)
+                                        ? turnContext.UtteranceId
+                                        : (resolvedItemId.Length > 0 ? resolvedItemId : _telemetry.AllocateUtteranceId());
+                                    if (resolvedItemId.Length > 0)
+                                        StoreUtteranceAliasLocked(resolvedItemId, canonicalUid);
+
                                     if (turnContext?.ShadowSnapshot is { } shadowSnapshot)
                                     {
                                         shadowEvalToEmit = PartialASRShadowEvaluator.Evaluate(shadowSnapshot, trimmed, completedAt);
-                                        shadowEvalUtteranceId = !string.IsNullOrEmpty(resolvedItemId) ? resolvedItemId : turnContext.UtteranceId;
+                                        shadowEvalUtteranceId = canonicalUid;
                                     }
 
                                     completedToEmit = (resolvedItemId, trimmed, resolvedMetrics);
-                                    string uttId = resolvedItemId.Length > 0 ? resolvedItemId : _telemetry.AllocateUtteranceId();
                                     toEmit = new VoiceTranscriptEvent(
-                                        uttId,
+                                        canonicalUid,
                                         trimmed,
                                         IsFinal: true,
                                         UtteranceMetrics: resolvedMetrics,
@@ -2145,6 +2170,8 @@ public sealed class PersistentVoiceClient : IDisposable
             {
                 active.ItemId = itemId;
                 _byItemId[itemId] = active;
+                if (!string.IsNullOrWhiteSpace(active.UtteranceId))
+                    StoreUtteranceAliasLocked(itemId, active.UtteranceId);
                 return active;
             }
 
@@ -2156,6 +2183,8 @@ public sealed class PersistentVoiceClient : IDisposable
                     {
                         pending.ItemId = itemId;
                         _byItemId[itemId] = pending;
+                        if (!string.IsNullOrWhiteSpace(pending.UtteranceId))
+                            StoreUtteranceAliasLocked(itemId, pending.UtteranceId);
                         return pending;
                     }
                 }
@@ -2492,8 +2521,7 @@ public sealed class PersistentVoiceClient : IDisposable
     {
         if (!string.IsNullOrWhiteSpace(preferredServerItemId))
             return preferredServerItemId.Trim();
-        unchecked { _nextShadowUtteranceSeq++; }
-        return $"utt_{_nextShadowUtteranceSeq}";
+        return _telemetry.AllocateUtteranceId();
     }
 
     private void StoreUtteranceAliasLocked(string serverItemId, string utteranceId)
@@ -2592,6 +2620,7 @@ public sealed class PersistentVoiceClient : IDisposable
         _committedItemContexts.Clear();
         _utteranceAliasMap.Clear();
         _utteranceAliasOrder.Clear();
+        _activeDirectUtteranceId = null;
         _lastSpeechStoppedItemId = null;
         _activeShadow.Reset();
         _lastCommittedItemId = null;
@@ -2717,7 +2746,13 @@ public sealed class PersistentVoiceClient : IDisposable
         string utteranceId;
         lock (_stateLock)
         {
-            utteranceId = AllocateShadowUtteranceIdLocked(preferredItemId);
+            string? canonicalUid = _activeDirectUtteranceId;
+            _activeDirectUtteranceId = null;
+            utteranceId = !string.IsNullOrWhiteSpace(canonicalUid)
+                ? canonicalUid
+                : AllocateShadowUtteranceIdLocked(preferredItemId);
+            if (!string.IsNullOrWhiteSpace(preferredItemId))
+                StoreUtteranceAliasLocked(preferredItemId, utteranceId);
             EnqueuePendingCommitEntryLocked(token, new CommittedTurnContext(utteranceId, metrics, snapshot));
             _lastSpeechStoppedItemId = utteranceId;
             if (metrics is not null)

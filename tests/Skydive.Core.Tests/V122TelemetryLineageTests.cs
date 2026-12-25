@@ -182,6 +182,76 @@ internal static class V122TelemetryLineageTests
         var capReport = await capSession.SubmitTurnAsync("Click once", fromVoice: false);
         check(capReport.BudgetExhausted && !capEvents.Any(e => e.Event == "continuation.input"),
             "v1.22 PR96 P1: maxSteps budget exhaustion never emits a dangling continuation.input for a non-existent next round");
+
+        // 4. Codex Round-2 P1 #1: Server item_id arriving on speech_stopped / completed MUST stay aliased to immutable uNNN from speech_started!
+        {
+            var srvEvents = new List<(string Event, int Turn, Dictionary<string, object?> Fields)>();
+            var srvTelemetry = new V122Telemetry(srvEvents);
+            using var voice = new PersistentVoiceClient(
+                HybridVadConfiguration.Default,
+                AzureTurnDetectionMode.ServerVad,
+                telemetry: srvTelemetry,
+                outboundSenderOverride: _ => { });
+            string? startedUid = null;
+            voice.SpeechStarted += uid => startedUid = uid;
+            await voice.ConnectDirectAsync();
+            voice.HandleServerEventJson("""{"type":"session.updated"}""");
+            voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_started"}""");
+            voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_stopped","item_id":"item_srv_42"}""");
+            string? stoppedUid = voice.LastSpeechStoppedItemId;
+            string? resolvedFinalUid = null;
+            voice.CompletedTranscriptReceived += (itemId, _, _) => resolvedFinalUid = voice.ResolveUtteranceIdForCompletedItem(itemId);
+            voice.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_srv_42","transcript":"Open Chrome"}""");
+
+            check(startedUid == "u001" && stoppedUid == "u001" && resolvedFinalUid == "u001",
+                "v1.22 PR96 R2 P1 #1: early server item_id stays aliased to immutable u001 across speech_started, speech_stopped, and completed");
+        }
+
+        // 5. Codex Round-2 P1 #2: Deferred A(u001) -> noise B(u002) triggers replay of A -> C(u003) barges in before A acts -> turn.start MUST carry [u001, u003], NEVER [u002, u003]!
+        {
+            var replayEvents = new List<(string Event, int Turn, Dictionary<string, object?> Fields)>();
+            var turn1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseTurn1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var replayModel = new V122Model(
+                async (_, ct) =>
+                {
+                    turn1Entered.TrySetResult();
+                    await releaseTurn1.Task.WaitAsync(ct);
+                    return "say \"Turn 1\"\ndone\n";
+                },
+                (_, _) => Task.FromResult("say \"Merged A+C\"\ndone\n"));
+            using var replaySession = new AgentSession(
+                replayModel,
+                SkydiveWireProtocol.Default,
+                new V122Desktop(),
+                new V122Overlay(),
+                new V122Telemetry(replayEvents),
+                new V122Archive(),
+                new V122Memory(),
+                new AgentSessionOptions { EnableInterCommandPacing = false, MaxStepsPerTurn = 4 });
+
+            replaySession.OnVoiceSessionStarted();
+            replaySession.OnVoiceSpeechStarted("u001");
+            replaySession.OnVoiceSpeechStopped(itemId: "u001");
+            replaySession.OnVoiceSpeechStarted("u002");
+            // A finishes while B is active -> deferred as ("Open settings", u001)
+            await replaySession.HandleVoiceFinalTranscriptAsync("Open settings", itemId: "u001");
+            replaySession.OnVoiceSpeechStopped(itemId: "u002");
+            // B finishes as punctuation-only noise -> clears u002 & starts replaying A(u001)
+            Task<AgentTurnReport?> replayTaskA = replaySession.HandleVoiceFinalTranscriptAsync("...", itemId: "u002");
+            await turn1Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            // C(u003) barges in BEFORE A executes any external action!
+            replaySession.OnVoiceSpeechStarted("u003");
+            replaySession.OnVoiceSpeechStopped(itemId: "u003");
+            var finalReportC = await replaySession.HandleVoiceFinalTranscriptAsync("and toggle dark mode", itemId: "u003");
+            releaseTurn1.TrySetResult();
+            await replayTaskA;
+
+            var lastStart = replayEvents.LastOrDefault(e => e.Event == "turn.start");
+            var uids = lastStart.Fields?.GetValueOrDefault("utterance_ids") as IReadOnlyList<string>;
+            check(finalReportC is { Completed: true } && uids is not null && uids.SequenceEqual(["u001", "u003"]),
+                "v1.22 PR96 R2 P1 #2: replayed deferred A(u001) after noise B(u002) barged-in by C(u003) preserves exact [u001, u003] lineage");
+        }
     }
 
     private sealed class V122Desktop : IDesktopEnvironment
@@ -216,7 +286,9 @@ internal static class V122TelemetryLineageTests
 
     private sealed class V122Telemetry(List<(string Event, int Turn, Dictionary<string, object?> Fields)> events) : ITelemetrySink
     {
+        private long _uttSeq;
         public string? TelemetryDirectory => null;
+        public string AllocateUtteranceId() => TelemetryLogger.FormatUtteranceId(Interlocked.Increment(ref _uttSeq));
         public void RecordEvent(string eventName, int turnId, IReadOnlyDictionary<string, object?>? fields = null) =>
             events.Add((eventName, turnId, fields is null ? [] : new Dictionary<string, object?>(fields)));
         public string? SaveFrame(int turnId, int step, string tag, byte[] jpegBytes) => null;
