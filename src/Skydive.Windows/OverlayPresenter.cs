@@ -323,16 +323,20 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     private void OnSystemDisplaySettingsChanged(object? sender, EventArgs e)
     {
-        DismissCursorsForEpoch(Interlocked.Increment(ref _cursorDismissEpoch));
-        SystemEnvironmentCursorDismissed?.Invoke(CursorDismissReason.SystemEnvironmentChanged);
+        if (SystemEnvironmentCursorDismissed is { } handler)
+            handler(CursorDismissReason.SystemEnvironmentChanged);
+        else
+            DismissCursorsForEpoch(Interlocked.Increment(ref _cursorDismissEpoch));
     }
 
     private void OnSystemPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
     {
         if (e.Mode is Microsoft.Win32.PowerModes.Suspend or Microsoft.Win32.PowerModes.Resume)
         {
-            DismissCursorsForEpoch(Interlocked.Increment(ref _cursorDismissEpoch));
-            SystemEnvironmentCursorDismissed?.Invoke(CursorDismissReason.SystemEnvironmentChanged);
+            if (SystemEnvironmentCursorDismissed is { } handler)
+                handler(CursorDismissReason.SystemEnvironmentChanged);
+            else
+                DismissCursorsForEpoch(Interlocked.Increment(ref _cursorDismissEpoch));
         }
     }
 
@@ -427,11 +431,13 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     : translated with { Id = shapeId, Kind = "arc", StartAngle = -90.0, EndAngle = -90.0 + sweepDeg };
 
                 bool pushUndo = step == 1;
+                long animCursorEpoch = Volatile.Read(ref _cursorDismissEpoch);
                 await InvokeOnUiAsync(() =>
                 {
                     if (_disposed) return;
                     EnsureCanvasOnUi().DrawShape(frameAction, pushUndo);
-                    EnsureCursorOnUi().MoveToPixel(nib, clickPulse: false);
+                    if (Volatile.Read(ref _cursorDismissEpoch) == animCursorEpoch)
+                        EnsureCursorOnUi().MoveToPixel(nib, clickPulse: false, animCursorEpoch);
                 }, ct).ConfigureAwait(false);
 
                 if (step < steps)
@@ -474,6 +480,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             ? (ShapeSceneItem.IsPenKind(kind) ? $"ink_{Guid.NewGuid():N}"[..12] : $"shape-anim-{Guid.NewGuid():N}"[..18])
             : translated.Id.Trim();
 
+        long pathCursorEpoch = Volatile.Read(ref _cursorDismissEpoch);
         for (int step = 1; step <= totalSteps; step++)
         {
             ct.ThrowIfCancellationRequested();
@@ -487,7 +494,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             {
                 if (_disposed) return;
                 EnsureCanvasOnUi().DrawShape(partialAction, pushUndo);
-                EnsureCursorOnUi().MoveToPixel(tipPixel, clickPulse: false);
+                if (Volatile.Read(ref _cursorDismissEpoch) == pathCursorEpoch)
+                    EnsureCursorOnUi().MoveToPixel(tipPixel, clickPulse: false, pathCursorEpoch);
             }, ct).ConfigureAwait(false);
 
             if (step < totalSteps)
@@ -687,9 +695,10 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 
+        long targetEpoch = Volatile.Read(ref _cursorDismissEpoch);
         await InvokeOnUiAsync(() =>
         {
-            _userCursorAnchor?.HideAnchor();
+            _userCursorAnchor?.HideAnchor(targetEpoch);
         }, ct).ConfigureAwait(false);
     }
 

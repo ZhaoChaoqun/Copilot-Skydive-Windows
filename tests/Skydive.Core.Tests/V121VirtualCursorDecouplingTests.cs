@@ -68,6 +68,8 @@ internal static class V121VirtualCursorDecouplingTests
             VirtualCursorSessionController.ShouldVirtualizeMove(plainMove, new ClickAction("left"), isMouseButtonHeld: false) &&
             VirtualCursorSessionController.ShouldVirtualizeMove(plainMove, new ScrollAction(120, 0, null, null), isMouseButtonHeld: false) &&
             VirtualCursorSessionController.ShouldVirtualizeMove(plainMove, new HoldAction("left"), isMouseButtonHeld: false) &&
+            !VirtualCursorSessionController.ShouldVirtualizeMove(plainMove, new HoldAction("shift"), isMouseButtonHeld: false) &&
+            !VirtualCursorSessionController.ShouldVirtualizeMove(plainMove, new ScrollAction(120, 0, 100, 100), isMouseButtonHeld: false) &&
             !VirtualCursorSessionController.ShouldVirtualizeMove(plainMove, null, isMouseButtonHeld: false) &&
             !VirtualCursorSessionController.ShouldVirtualizeMove(plainMove, new SleepAction(500, false), isMouseButtonHeld: false) &&
             !VirtualCursorSessionController.ShouldVirtualizeMove(plainMove, new ClickAction("left"), isMouseButtonHeld: true) &&
@@ -147,6 +149,32 @@ internal static class V121VirtualCursorDecouplingTests
             check(abortedWithoutSnapback,
                 "v1.21 PR91: physical mouse takeover aborts active turn immediately, dismisses overlays, stops hook, and never snaps user cursor back");
         }
+
+        // 3. Hook install failure fails closed (refuses to borrow OS mouse), and window change after virtual move
+        //    blocks coordinate-less hold/scroll from falling back to user's real OS cursor!
+        var failHookDesktop = new CursorFakeDesktop(initialUserCursor: new DesktopPixel(77, 88)) { MonitorStartSucceeds = false };
+        var failHookOverlay = new CursorFakeOverlay();
+        var failHookModel = new CursorScriptedModel(
+            (_, _) => Task.FromResult("move 400,300\nclick\n"),
+            (_, _) => Task.FromResult("say \"Aborted\"\ndone\n"));
+        using (var session = CreateSession(failHookModel, failHookDesktop, failHookOverlay))
+        {
+            var r = await session.SubmitTurnAsync("Click when hook fails", fromVoice: false);
+            check(r.Completed && failHookDesktop.ClickCount == 0 && failHookOverlay.AnchorPins.Count == 0 && failHookDesktop.RestoredPixels.Count == 0,
+                "v1.21 PR91 P1: TryStartPhysicalMouseMonitor failure fails closed without borrowing OS cursor or dispatching clicks");
+        }
+
+        var driftTitleDesktop = new CursorFakeDesktop(initialUserCursor: new DesktopPixel(44, 55)) { MutateTitleAfterVirtualMove = true };
+        var driftTitleOverlay = new CursorFakeOverlay();
+        var driftTitleModel = new CursorScriptedModel(
+            (_, _) => Task.FromResult("move 400,300\nhold left\n"),
+            (_, _) => Task.FromResult("say \"Anchor invalidated\"\ndone\n"));
+        using (var session = CreateSession(driftTitleModel, driftTitleDesktop, driftTitleOverlay))
+        {
+            var r = await session.SubmitTurnAsync("Drag after window title change", fromVoice: false);
+            check(r.Completed && driftTitleDesktop.VirtualMoveCount == 1 && driftTitleDesktop.HoldCount == 0,
+                "v1.21 PR91 P1: window change after virtual move blocks anchorless mouse hold instead of pressing at user OS cursor");
+        }
     }
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, IOverlayPresenter overlay) =>
@@ -167,20 +195,31 @@ internal static class V121VirtualCursorDecouplingTests
 
         public VirtualCursorSessionController CursorSession { get; } = new();
         public bool SimulateTakeoverDuringClick { get; set; }
+        public bool MonitorStartSucceeds { get; set; } = true;
+        public bool MutateTitleAfterVirtualMove { get; set; }
         public int VirtualMoveCount { get; private set; }
         public int RealMoveCount { get; private set; }
         public int ClickCount { get; private set; }
+        public int HoldCount { get; private set; }
         public bool MonitorRunning { get; private set; }
         public List<DesktopPixel> RestoredPixels { get; } = [];
 
+        private string _windowTitle = "TestWindow";
         public string ActiveAppName => "TestApp";
-        public string ActiveWindowTitle => "TestWindow";
+        public string ActiveWindowTitle => _windowTitle;
         public IReadOnlyList<string> HeldInputs => [];
         public uint GetLastInputTick() => 1;
         public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
         public bool TryGetLiveCursorPixel(out DesktopPixel pixel) { pixel = _liveCursor; return true; }
         public void RestoreUserCursorPixel(DesktopPixel target) { RestoredPixels.Add(target); _liveCursor = target; }
-        public void StartPhysicalMouseMonitor(Action onTakeover) { MonitorRunning = true; _takeoverCallback = onTakeover; }
+        public bool TryStartPhysicalMouseMonitor(long turnEpoch, Action onTakeover)
+        {
+            _ = turnEpoch;
+            if (!MonitorStartSucceeds) return false;
+            MonitorRunning = true;
+            _takeoverCallback = onTakeover;
+            return true;
+        }
         public void StopPhysicalMouseMonitor() { MonitorRunning = false; _takeoverCallback = null; }
 
         public Task<ToolExecutionResult> ExecuteVirtualMoveAsync(
@@ -188,6 +227,8 @@ internal static class V121VirtualCursorDecouplingTests
             (double X, double Y)? anchoredImagePoint, CancellationToken ct)
         {
             VirtualMoveCount++;
+            if (MutateTitleAfterVirtualMove)
+                _windowTitle = "ChangedTitle";
             var move = (MoveAction)command.Action;
             var px = new DesktopPixel((int)move.X, (int)move.Y);
             return Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}", landedPixel: px, landedImagePoint: (move.X, move.Y)));
@@ -223,6 +264,11 @@ internal static class V121VirtualCursorDecouplingTests
                     _takeoverCallback?.Invoke();
                 }
                 return Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}", visualChange: true, mutatesDesktop: true, landedPixel: px, landedImagePoint: anchoredImagePoint));
+            }
+            if (command.Action is HoldAction)
+            {
+                HoldCount++;
+                return Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}"));
             }
             return Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}"));
         }

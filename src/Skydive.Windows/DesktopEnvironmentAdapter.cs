@@ -11,7 +11,6 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     private readonly bool _ownsServices;
     private readonly VirtualCursorSessionController _cursorSession = new();
     private readonly PhysicalMouseHookMonitor _mouseHookMonitor;
-    private Action? _activeTakeoverHandler;
     private int _disposed;
 
     public ExternalAppTracker AppTracker { get; }
@@ -50,7 +49,6 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     {
         Actions.OnProgrammaticWarp = target => _cursorSession.RecordProgrammaticWarp(target);
         Actions.IsInputAborted = () => _cursorSession.TakeoverTracker.IsTakenOver;
-        _mouseHookMonitor.TakeoverDetected += () => Volatile.Read(ref _activeTakeoverHandler)?.Invoke();
     }
 
     public VirtualCursorSessionController CursorSession => _cursorSession;
@@ -59,17 +57,10 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     public void RestoreUserCursorPixel(DesktopPixel target) => Actions.SendSyntheticCursorWarp(target);
 
-    public void StartPhysicalMouseMonitor(Action onTakeover)
-    {
-        Volatile.Write(ref _activeTakeoverHandler, onTakeover);
-        _ = _mouseHookMonitor.Start();
-    }
+    public bool TryStartPhysicalMouseMonitor(long turnEpoch, Action onTakeover) =>
+        _mouseHookMonitor.Start(turnEpoch, onTakeover);
 
-    public void StopPhysicalMouseMonitor()
-    {
-        Volatile.Write(ref _activeTakeoverHandler, null);
-        _mouseHookMonitor.Stop();
-    }
+    public void StopPhysicalMouseMonitor() => _mouseHookMonitor.Stop();
 
     public async Task<ToolExecutionResult> ExecuteVirtualMoveAsync(
         WireCommand command,
@@ -590,7 +581,6 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
-        Volatile.Write(ref _activeTakeoverHandler, null);
         _mouseHookMonitor.Dispose();
         _cursorSession.Dismiss(CursorDismissReason.Disposed, out _);
 

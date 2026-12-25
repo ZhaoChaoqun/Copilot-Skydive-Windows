@@ -879,12 +879,10 @@ public sealed partial class AgentSession : IDisposable
         bool invalidatedPrewarmedFrame = forceFreshCapture;
         string effectivePrompt;
 
-        // PR #86: Read & clear deferred preempted voice flag BEFORE acquiring _turnControlGate (zero lock nesting).
-        bool hadDeferredFragments = false;
+        // PR #86: Clear preempted utterance IDs under _voiceStateGate, then atomically read & clear
+        // _hasDeferredPreemptedVoiceFragments inside _turnControlGate right beside _unactedVoiceBuffer (zero race window!).
         lock (_voiceStateGate)
         {
-            hadDeferredFragments = _hasDeferredPreemptedVoiceFragments;
-            _hasDeferredPreemptedVoiceFragments = false;
             _preemptedUtteranceIds.Clear();
             _preemptedUtteranceOrder.Clear();
             _pendingAnonymousPreemptedFinalCount = 0;
@@ -892,6 +890,8 @@ public sealed partial class AgentSession : IDisposable
 
         lock (_turnControlGate)
         {
+            bool hadDeferredFragments = _hasDeferredPreemptedVoiceFragments;
+            _hasDeferredPreemptedVoiceFragments = false;
             previousTurn = _activeTurn;
             previousPromotedSpeculativeId = _activePromotedSpeculativeId;
             // Atomically register incoming promoted speculative handle so any intervening cancel/new-turn
@@ -1820,6 +1820,7 @@ public sealed partial class AgentSession : IDisposable
                             EmitSay(plainText);
                     }
 
+                    turnCompletedCleanly = true;
                     return CompleteTurn(
                         currentTurn,
                         completed: true,
@@ -1848,6 +1849,8 @@ public sealed partial class AgentSession : IDisposable
                 bool prematureCompletionSuppressed = false;
                 bool abortedOnBatchCap = false;
                 bool loggedFirstCommandDispatch = false;
+                bool anchorIsVirtualOnly = false;
+                bool invalidatedVirtualAnchor = false;
                 var rapidBurstState = new AdaptiveWaitController.RapidPressBurstBatchState();
                 int batchCommandsRun = 0;
                 (double X, double Y)? lastClickImagePoint = null;
@@ -2445,11 +2448,38 @@ public sealed partial class AgentSession : IDisposable
                                 (!string.Equals(preActionApp, anchorApp, StringComparison.Ordinal) ||
                                  !string.Equals(preActionTitle, anchorWindowTitle, StringComparison.Ordinal)))
                             {
+                                if (anchorIsVirtualOnly)
+                                    invalidatedVirtualAnchor = true;
+                                anchorIsVirtualOnly = false;
                                 InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                             }
 
                             CapturedFrame frameForAction = activeFrame ?? CreateSyntheticEmptyFrame(_desktop);
                             totalToolCalls++;
+
+                            // PR #91 (Round-1 P1/P2): Compute virtual move semantics BEFORE recording external OS actions
+                            // so pure virtual moves neither clear unacted voice fragments nor borrow the OS cursor.
+                            WireAction? nextActionInBatch = i + 1 < parsedCommands.Count ? parsedCommands[i + 1].Action : null;
+                            bool isMouseButtonHeld = _desktop.HeldInputs.Any(static h =>
+                                h.Equals("left", StringComparison.OrdinalIgnoreCase) ||
+                                h.Equals("right", StringComparison.OrdinalIgnoreCase) ||
+                                h.Equals("middle", StringComparison.OrdinalIgnoreCase));
+                            bool isVirtualMove =
+                                cursorSession is not null &&
+                                cmd.Action is MoveAction moveAction &&
+                                VirtualCursorSessionController.ShouldVirtualizeMove(moveAction, nextActionInBatch, isMouseButtonHeld);
+                            bool isAnchorConsumingMouseHold =
+                                cmd.Action is HoldAction holdCheck &&
+                                VirtualCursorSessionController.IsMouseHoldTarget(holdCheck.Target) &&
+                                !holdCheck.X.HasValue && !holdCheck.Y.HasValue;
+                            bool isAnchorConsumingScroll =
+                                cmd.Action is ScrollAction scrollCheck &&
+                                !scrollCheck.AtX.HasValue && !scrollCheck.AtY.HasValue;
+                            bool borrowsRealOsPointer =
+                                cursorSession is not null &&
+                                !isVirtualMove &&
+                                (cmd.Action is MoveAction or ClickAction or ScrollAction ||
+                                 VirtualCursorSessionController.IsMouseHoldAction(cmd.Action));
 
                             // PR #25: plain left-click dismisses hit desktop `ink text1` pill before/alongside click.
                             if (cmd.Action is ClickAction clickAct &&
@@ -2468,8 +2498,8 @@ public sealed partial class AgentSession : IDisposable
                                 (capturedSnapshotActive, capturedPreHotkeySnapshot) = _desktop.CaptureSearchLauncherSnapshot();
                             }
 
-                            // PR #32 Issue #29: track executed external OS actions & immediately invalidate prewarmed frames.
-                            bool isExternalOsAction = SessionCaptureCoordinator.IsExternalOsAction(cmd.Action);
+                            // PR #32 Issue #29: track executed external OS actions (excluding pure virtual moves!) & invalidate prewarmed frames.
+                            bool isExternalOsAction = !isVirtualMove && SessionCaptureCoordinator.IsExternalOsAction(cmd.Action);
                             int? recordedExternalIdx = null;
                             if (isExternalOsAction)
                             {
@@ -2483,25 +2513,18 @@ public sealed partial class AgentSession : IDisposable
                                 _captureCoordinator.RecordExternalOsActionExecuted();
                             }
 
-                            // PR #91: Action-semantic virtual move vs temporary OS cursor borrow with stationary user anchor.
-                            WireAction? nextActionInBatch = i + 1 < parsedCommands.Count ? parsedCommands[i + 1].Action : null;
-                            bool isMouseButtonHeld = _desktop.HeldInputs.Any(static h =>
-                                h.Equals("left", StringComparison.OrdinalIgnoreCase) ||
-                                h.Equals("right", StringComparison.OrdinalIgnoreCase) ||
-                                h.Equals("middle", StringComparison.OrdinalIgnoreCase));
-                            bool isVirtualMove =
-                                cursorSession is not null &&
-                                cmd.Action is MoveAction moveAction &&
-                                VirtualCursorSessionController.ShouldVirtualizeMove(moveAction, nextActionInBatch, isMouseButtonHeld);
-                            bool borrowsRealOsPointer =
-                                cursorSession is not null &&
-                                !isVirtualMove &&
-                                cmd.Action is MoveAction or ClickAction or ScrollAction or HoldAction;
-
                             bool executedAnyOsMutation = false;
                             try
                             {
-                                if (isVirtualMove)
+                                if (invalidatedVirtualAnchor && (isAnchorConsumingMouseHold || isAnchorConsumingScroll))
+                                {
+                                    // Round-1 P1: Do NOT fall back to user's real OS cursor after a virtual move's
+                                    // logical anchor was invalidated by a window/title change!
+                                    result = ToolExecutionResult.Failure(
+                                        "anchor.invalidated_after_virtual_move",
+                                        "Logical pointer anchor from preceding virtual move was invalidated by window change; refusing to act at user cursor position.");
+                                }
+                                else if (isVirtualMove)
                                 {
                                     result = await _desktop.ExecuteVirtualMoveAsync(
                                         cmd,
@@ -2510,54 +2533,72 @@ public sealed partial class AgentSession : IDisposable
                                         anchoredImagePoint,
                                         turnCt).ConfigureAwait(false);
                                     if (result.Ok)
-                                        executedAnyOsMutation = true;
+                                    {
+                                        anchorIsVirtualOnly = true;
+                                        invalidatedVirtualAnchor = false;
+                                    }
                                 }
                                 else if (borrowsRealOsPointer && cursorSession is not null)
                                 {
-                                    if (!physicalMouseMonitorStarted)
+                                    bool monitorReady = physicalMouseMonitorStarted;
+                                    if (!monitorReady)
                                     {
-                                        physicalMouseMonitorStarted = true;
-                                        _desktop.StartPhysicalMouseMonitor(() =>
+                                        monitorReady = _desktop.TryStartPhysicalMouseMonitor(currentTurn.Epoch, () =>
                                         {
                                             currentTurn.InterruptReason = "user.interrupted";
                                             long takeoverEpoch = cursorSession.Dismiss(CursorDismissReason.PhysicalTakeover, out _);
                                             _overlay.DismissCursorsForEpoch(takeoverEpoch);
                                             try { currentTurn.Cts.Cancel(); } catch { }
                                         });
+                                        if (monitorReady)
+                                            physicalMouseMonitorStarted = true;
                                     }
 
-                                    bool borrowOk = cursorSession.TryAcquireOsBorrow(
-                                        currentTurn.Epoch,
-                                        pointerDismissEpoch,
-                                        () => _desktop.TryGetLiveCursorPixel(out var px) ? px : null,
-                                        out DesktopPixel? newlyPinnedAnchor);
-                                    if (!borrowOk)
+                                    if (!monitorReady)
                                     {
                                         result = ToolExecutionResult.Failure(
-                                            "input.cursor_unavailable",
-                                            "Pointer action aborted because user took over input or cursor position could not be read.");
+                                            "input.monitor_unavailable",
+                                            "Unable to install physical mouse takeover monitor; refusing to borrow OS cursor.");
                                     }
                                     else
                                     {
-                                        if (newlyPinnedAnchor is { } anchorPx)
-                                            await _overlay.ShowUserCursorAnchorAsync(anchorPx, pointerDismissEpoch, turnCt).ConfigureAwait(false);
-
-                                        if (!cursorSession.IsAuthorized(currentTurn.Epoch, pointerDismissEpoch) || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                        bool borrowOk = cursorSession.TryAcquireOsBorrow(
+                                            currentTurn.Epoch,
+                                            pointerDismissEpoch,
+                                            () => _desktop.TryGetLiveCursorPixel(out var px) ? px : null,
+                                            out DesktopPixel? newlyPinnedAnchor);
+                                        if (!borrowOk)
                                         {
                                             result = ToolExecutionResult.Failure(
-                                                "input.user_takeover",
-                                                "Pointer action aborted due to physical user takeover.");
+                                                "input.cursor_unavailable",
+                                                "Pointer action aborted because user took over input or cursor position could not be read.");
                                         }
                                         else
                                         {
-                                            result = await _desktop.ExecuteDesktopActionAsync(
-                                                cmd,
-                                                frameForAction,
-                                                anchoredPixel,
-                                                anchoredImagePoint,
-                                                turnCt).ConfigureAwait(false);
-                                            if (result.Ok)
-                                                executedAnyOsMutation = true;
+                                            if (newlyPinnedAnchor is { } anchorPx)
+                                                await _overlay.ShowUserCursorAnchorAsync(anchorPx, pointerDismissEpoch, turnCt).ConfigureAwait(false);
+
+                                            if (!cursorSession.IsAuthorized(currentTurn.Epoch, pointerDismissEpoch) || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                            {
+                                                result = ToolExecutionResult.Failure(
+                                                    "input.user_takeover",
+                                                    "Pointer action aborted due to physical user takeover.");
+                                            }
+                                            else
+                                            {
+                                                result = await _desktop.ExecuteDesktopActionAsync(
+                                                    cmd,
+                                                    frameForAction,
+                                                    anchoredPixel,
+                                                    anchoredImagePoint,
+                                                    turnCt).ConfigureAwait(false);
+                                                if (result.Ok)
+                                                {
+                                                    executedAnyOsMutation = true;
+                                                    anchorIsVirtualOnly = false;
+                                                    invalidatedVirtualAnchor = false;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2918,12 +2959,17 @@ public sealed partial class AgentSession : IDisposable
                         })
                     : null;
 
-                // PR #93: Bounded 1-per-turn self-heal when `done`/`stop` follows command/parse errors
-                // (excluding explicit `hangup` and explicit user cancel/stop utterances).
+                // PR #93 + Round-1 P1: Bounded 1-per-turn self-heal when `done`/`stop` follows command/parse errors.
+                // Explicit `hangup` always terminates immediately even if an earlier command failed before `hangup`.
+                // A succeeded observing/OS command NEVER skips observation even if self-heal budget is exhausted.
+                bool batchHadHangup = parsedCommands.Any(static c => c.Action is DoneAction { IsHangup: true });
+                bool batchHadStop = parsedCommands.Any(static c => c.Action is DoneAction { IsHangup: false });
+                bool batchSucceededRealObservingCommand = lineResults.Any(r =>
+                    r.Ok && _wire.RequiresPostActionObservation(r.ToolName));
                 bool batchContainedStopWithError =
                     (anyFailed || batchTruncated) &&
-                    parsedCommands.Any(static c => c.Action is DoneAction { IsHangup: false }) &&
-                    !parsedCommands.Any(static c => c.Action is DoneAction { IsHangup: true }) &&
+                    batchHadStop &&
+                    !batchHadHangup &&
                     !ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmedInput);
                 bool stopErrorSelfHeal =
                     transitionRecheck is null &&
@@ -2931,17 +2977,15 @@ public sealed partial class AgentSession : IDisposable
                     batchContainedStopWithError;
 
                 // Canonical 8-level post-response continuation priority rules (PR #66 + anti-premature-stop 26dfda9 + PR #80 + PR #93).
-                bool shouldContinue = transitionRecheck is not null || ShouldContinueAfterResponse(
+                bool shouldContinue = !batchHadHangup && (transitionRecheck is not null || ShouldContinueAfterResponse(
                     executedCommands: executedCommands,
                     wire: _wire,
                     anyFailed: anyFailed,
                     batchTruncated: batchTruncated,
                     hasActiveTask: _tasks.ActiveTask is not null,
                     hasActiveInkTool: _overlayProjector.HasActiveInkTool,
-                    allowStopErrorSelfHeal: !batchContainedStopWithError || !stopErrorSelfHealUsedInTurn);
-                bool batchHasRealObservingCommand = parsedCommands.Any(c =>
-                    c.Action is not InvalidCommandAction && _wire.RequiresPostActionObservation(c.ToolName));
-                if (batchContainedStopWithError && stopErrorSelfHealUsedInTurn && !batchHasRealObservingCommand)
+                    allowStopErrorSelfHeal: !batchContainedStopWithError || !stopErrorSelfHealUsedInTurn));
+                if (batchContainedStopWithError && stopErrorSelfHealUsedInTurn && !batchSucceededRealObservingCommand)
                     shouldContinue = false;
                 bool terminalAllowed = !shouldContinue;
 
@@ -3309,9 +3353,10 @@ public sealed partial class AgentSession : IDisposable
                     nextUserText += "\n[Notice: premature say/task.finish/done from your previous action turn was suppressed. Inspect the attached fresh screenshot carefully to verify the actual screen state; if the goal is not yet achieved, emit the next action commands, and only once verified emit say + task.finish + done.]";
                 }
 
-                // PR #80 + PR #93: A fresh Search launch may still need its first verification after yielding.
-                // Reused query focus is valid only for the current batch, and a transition recheck or error self-heal always starts clean.
-                if (transitionRecheck is not null || stopErrorSelfHeal || preHotkeyLauncherSnapshot?.QueryFocus is not null)
+                // PR #80 + Round-1 P1: A fresh Search launch MUST retain verification even across `stopErrorSelfHeal`
+                // so `hotkey search -> bad ink -> done` never drops Search focus protection before the next batch's `text`.
+                // Reused query focus is valid only for the current batch, and a transition recheck starts clean.
+                if (transitionRecheck is not null || preHotkeyLauncherSnapshot?.QueryFocus is not null)
                 {
                     awaitingLauncherVerification = false;
                     launcherVerificationUsesSnapshot = false;
@@ -4037,7 +4082,7 @@ public sealed partial class AgentSession : IDisposable
                 if (doneAction.IsHangup)
                     hasExplicitHangup = true;
             }
-            if (wire.RequiresPostActionObservation(cmd.ToolName))
+            if (cmd.Action is not InvalidCommandAction && wire.RequiresPostActionObservation(cmd.ToolName))
                 hasObservation = true;
             if (cmd.Action is TaskFinishAction)
                 hasTaskFinish = true;
@@ -4047,14 +4092,14 @@ public sealed partial class AgentSession : IDisposable
 
         if (hasExplicitHangup)
             return false;
+        if (hasObservation)
+            return true;
         if (hasExplicitDone && (anyFailed || batchTruncated))
             return allowStopErrorSelfHeal;
         if (anyFailed || batchTruncated)
             return true;
         if (executedCommands.Any(static c => c.Action is InvalidCommandAction))
             return !hasExplicitDone || allowStopErrorSelfHeal;
-        if (hasObservation)
-            return true;
         if (hasExplicitDone)
             return false;
         if (substantive.Count == 0)

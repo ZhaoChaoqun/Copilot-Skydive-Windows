@@ -191,11 +191,27 @@ public sealed class VirtualCursorSessionController
     public DesktopPixel? SavedUserCursorPixel { get { lock (_gate) return _savedUserCursorPixel; } }
     public DesktopPixel? LastProgrammaticPixel { get { lock (_gate) return _lastProgrammaticPixel; } }
 
+    public static bool IsMouseHoldTarget(string? target)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+            return false;
+        return target.Trim().ToLowerInvariant() switch
+        {
+            "left" or "primary" or "lmb" or "right" or "secondary" or "rmb" or "middle" or "mmb" => true,
+            _ => false
+        };
+    }
+
+    public static bool IsMouseHoldAction(WireAction? action) =>
+        action is HoldAction hold && IsMouseHoldTarget(hold.Target);
+
     /// <summary>
-    /// Action-semantic rule (3/3 Playbook A consensus):
-    /// Pure virtual glide (skipping OS hardware warp) when moving without a held mouse button, without an explicit
-    /// speed override, and immediately followed by a click / scroll / hold in the same batch; real OS hover/drag
-    /// move otherwise so CSS <c>:hover</c>, cascading menus, tooltips, and drags keep 100% native fidelity.
+    /// Action-semantic rule (3/3 Playbook A consensus + Round-1 P1/P2 hardening):
+    /// Pure virtual glide (skipping OS hardware warp) ONLY when moving without a held mouse button, without an
+    /// explicit speed override, and immediately followed by an action that consumes the current logical anchor:
+    /// <see cref="ClickAction"/>, a coordinate-less mouse <see cref="HoldAction"/>, or a coordinate-less
+    /// <see cref="ScrollAction"/>. Keyboard holds (<c>hold shift</c>), explicit <c>scroll at=x,y</c>, standalone
+    /// hovers, and drags keep real OS movement.
     /// </summary>
     public static bool ShouldVirtualizeMove(MoveAction move, WireAction? nextActionInBatch, bool isMouseButtonHeld)
     {
@@ -204,7 +220,13 @@ public sealed class VirtualCursorSessionController
             return false;
         if (move.Speed is >= 1.0)
             return false;
-        return nextActionInBatch is ClickAction or ScrollAction or HoldAction;
+        return nextActionInBatch switch
+        {
+            ClickAction => true,
+            HoldAction hold when IsMouseHoldTarget(hold.Target) && !hold.X.HasValue && !hold.Y.HasValue => true,
+            ScrollAction scroll when !scroll.AtX.HasValue && !scroll.AtY.HasValue => true,
+            _ => false
+        };
     }
 
     public long BeginPointerTurn(long turnEpoch)

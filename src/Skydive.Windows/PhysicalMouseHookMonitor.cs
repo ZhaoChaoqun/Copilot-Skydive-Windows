@@ -11,65 +11,88 @@ namespace Skydive.Windows;
 /// </summary>
 public sealed class PhysicalMouseHookMonitor : IDisposable
 {
+    private sealed record TakeoverBinding(long TurnEpoch, Action Handler);
+
     private readonly PhysicalMouseTakeoverTracker _tracker;
-    private readonly object _gate = new();
+    private readonly object _lifecycleGate = new();
 
     private Thread? _hookThread;
     private uint _hookThreadId;
     private nint _hookHandle;
     private LowLevelMouseProc? _pinnedCallback;
-    private bool _running;
+    private volatile bool _running;
+    private volatile bool _stopRequested;
     private bool _disposed;
-
-    public event Action? TakeoverDetected;
+    private TakeoverBinding? _activeBinding;
 
     public PhysicalMouseHookMonitor(PhysicalMouseTakeoverTracker tracker)
     {
         _tracker = tracker ?? throw new ArgumentNullException(nameof(tracker));
     }
 
-    public bool IsRunning { get { lock (_gate) return _running; } }
+    public bool IsRunning => _running;
 
-    /// <summary>Starts the dedicated <c>WH_MOUSE_LL</c> message loop if not already running.</summary>
-    public bool Start()
+    /// <summary>
+    /// Installs <c>WH_MOUSE_LL</c> on a dedicated message-pumping thread and binds <paramref name="onTakeover"/>
+    /// strictly to <paramref name="turnEpoch"/>. Returns <see langword="false"/> if the hook could not be installed
+    /// cleanly (callers MUST fail closed and avoid borrowing the OS mouse).
+    /// </summary>
+    public bool Start(long turnEpoch, Action onTakeover)
     {
-        ManualResetEventSlim? ready = null;
-        Thread? threadToStart = null;
-        bool installed = false;
+        ArgumentNullException.ThrowIfNull(onTakeover);
 
-        lock (_gate)
+        lock (_lifecycleGate)
         {
             if (_disposed)
                 return false;
-            if (_running)
+
+            Volatile.Write(ref _activeBinding, new TakeoverBinding(turnEpoch, onTakeover));
+            if (_running && _hookHandle != nint.Zero)
                 return true;
 
-            ready = new ManualResetEventSlim(false);
-            _pinnedCallback = HookCallback;
-            var localReady = ready;
-            var localCallback = _pinnedCallback;
+            StopLocked();
 
-            threadToStart = new Thread(() =>
+            _stopRequested = false;
+            var readyTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            LowLevelMouseProc localCallback = HookCallback;
+            _pinnedCallback = localCallback;
+
+            var thread = new Thread(() =>
             {
                 uint tid = GetCurrentThreadId();
+                // Force creation of the Win32 thread message queue BEFORE SetWindowsHookExW and BEFORE
+                // signaling readiness so Stop()'s PostThreadMessageW(WM_QUIT) can NEVER be dropped!
+                _ = PeekMessageW(out _, nint.Zero, WM_USER, WM_USER, PM_NOREMOVE);
+
+                if (_stopRequested)
+                {
+                    readyTcs.TrySetResult(false);
+                    return;
+                }
+
                 nint hMod = GetModuleHandleW(null);
                 nint hook = SetWindowsHookExW(WH_MOUSE_LL, localCallback, hMod, 0);
-                bool ok = hook != nint.Zero;
-                lock (_gate)
+                if (hook == nint.Zero)
                 {
-                    _hookThreadId = ok ? tid : 0;
-                    _hookHandle = hook;
-                    installed = ok;
-                    _running = ok;
-                }
-                localReady.Set();
-
-                if (!ok)
+                    readyTcs.TrySetResult(false);
                     return;
+                }
+
+                if (_stopRequested)
+                {
+                    _ = UnhookWindowsHookEx(hook);
+                    readyTcs.TrySetResult(false);
+                    return;
+                }
+
+                _hookThreadId = tid;
+                _hookHandle = hook;
+                _running = true;
+                readyTcs.TrySetResult(true);
 
                 try
                 {
-                    while (GetMessageW(out MSG msg, nint.Zero, 0, 0) > 0)
+                    while (!_stopRequested && GetMessageW(out MSG msg, nint.Zero, 0, 0) > 0)
                     {
                         if (msg.message == WM_QUIT)
                             break;
@@ -77,16 +100,11 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                 }
                 finally
                 {
-                    lock (_gate)
-                    {
-                        if (_hookHandle != nint.Zero)
-                        {
-                            _ = UnhookWindowsHookEx(_hookHandle);
-                            _hookHandle = nint.Zero;
-                        }
-                        _hookThreadId = 0;
-                        _running = false;
-                    }
+                    _running = false;
+                    nint toUnhook = Interlocked.Exchange(ref _hookHandle, nint.Zero);
+                    if (toUnhook != nint.Zero)
+                        _ = UnhookWindowsHookEx(toUnhook);
+                    _hookThreadId = 0;
                 }
             })
             {
@@ -94,59 +112,70 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                 IsBackground = true
             };
 
-            _hookThread = threadToStart;
-        }
+            _hookThread = thread;
+            thread.Start();
 
-        // Start & wait strictly OUTSIDE _gate so the worker thread can acquire _gate without deadlocking.
-        try
-        {
-            threadToStart.Start();
-            ready.Wait(TimeSpan.FromMilliseconds(500));
-            lock (_gate)
-                return installed;
-        }
-        finally
-        {
-            ready.Dispose();
+            bool signaled = readyTcs.Task.Wait(TimeSpan.FromMilliseconds(500));
+            if (!signaled || !readyTcs.Task.Result)
+            {
+                StopLocked();
+                Volatile.Write(ref _activeBinding, null);
+                return false;
+            }
+
+            return true;
         }
     }
 
-    /// <summary>Stops and unhooks <c>WH_MOUSE_LL</c> promptly without blocking the WPF UI thread.</summary>
+    /// <summary>Stops and unhooks <c>WH_MOUSE_LL</c> cleanly under the lifecycle lock.</summary>
     public void Stop()
     {
-        Thread? threadToJoin;
-        uint tid;
-        lock (_gate)
+        lock (_lifecycleGate)
         {
-            if (!_running && _hookHandle == nint.Zero)
-                return;
-            tid = _hookThreadId;
-            threadToJoin = _hookThread;
-            _hookThread = null;
+            Volatile.Write(ref _activeBinding, null);
+            StopLocked();
         }
+    }
+
+    private void StopLocked()
+    {
+        _stopRequested = true;
+        uint tid = _hookThreadId;
+        Thread? threadToJoin = _hookThread;
+        _hookThread = null;
 
         if (tid != 0)
-            _ = PostThreadMessageW(tid, WM_QUIT, nint.Zero, nint.Zero);
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (PostThreadMessageW(tid, WM_QUIT, nint.Zero, nint.Zero))
+                    break;
+                Thread.Sleep(5);
+            }
+        }
 
         if (threadToJoin is not null && Thread.CurrentThread.ManagedThreadId != threadToJoin.ManagedThreadId)
-            _ = threadToJoin.Join(TimeSpan.FromMilliseconds(250));
+            _ = threadToJoin.Join(TimeSpan.FromMilliseconds(400));
+
+        _running = false;
     }
 
     public void Dispose()
     {
-        lock (_gate)
+        lock (_lifecycleGate)
         {
             if (_disposed)
                 return;
             _disposed = true;
+            Volatile.Write(ref _activeBinding, null);
+            StopLocked();
         }
-        Stop();
         GC.SuppressFinalize(this);
     }
 
     private nint HookCallback(int nCode, nint wParam, nint lParam)
     {
-        if (nCode >= 0 && lParam != nint.Zero)
+        if (nCode >= 0 && lParam != nint.Zero && !_stopRequested)
         {
             int msg = unchecked((int)wParam);
             var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
@@ -170,9 +199,16 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
 
             if (triggered)
             {
-                var handler = TakeoverDetected;
-                if (handler is not null)
-                    ThreadPool.UnsafeQueueUserWorkItem(static h => (h as Action)?.Invoke(), handler);
+                TakeoverBinding? bound = Volatile.Read(ref _activeBinding);
+                if (bound is not null)
+                {
+                    ThreadPool.UnsafeQueueUserWorkItem(state =>
+                    {
+                        var b = (TakeoverBinding)state!;
+                        if (ReferenceEquals(Volatile.Read(ref _activeBinding), b))
+                            b.Handler();
+                    }, bound);
+                }
             }
         }
 
@@ -182,6 +218,8 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
     private const int WH_MOUSE_LL = 14;
     private const uint LLMHF_INJECTED = 0x00000001;
     private const uint WM_QUIT = 0x0012;
+    private const uint WM_USER = 0x0400;
+    private const uint PM_NOREMOVE = 0x0000;
     private const int WM_MOUSEMOVE = 0x0200;
     private const int WM_LBUTTONDOWN = 0x0201;
     private const int WM_RBUTTONDOWN = 0x0204;
@@ -223,6 +261,9 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint CallNextHookEx(nint hhk, int nCode, nint wParam, nint lParam);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool PeekMessageW(out MSG lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern int GetMessageW(out MSG lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax);

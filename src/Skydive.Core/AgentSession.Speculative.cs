@@ -82,7 +82,7 @@ public sealed partial class AgentSession
     internal string? ActiveUtteranceIdForTesting { get { lock (_voiceStateGate) return _activeUtteranceId; } }
     internal IReadOnlySet<string> CancelledUtteranceIdsForTesting { get { lock (_voiceStateGate) return new HashSet<string>(_cancelledUtteranceIds, StringComparer.Ordinal); } }
     internal int PendingCancelledFinalCountForTesting { get { lock (_voiceStateGate) return _cancelledUtteranceIds.Count + _pendingAnonymousCancelledFinalCount; } }
-    internal bool HasDeferredPreemptedVoiceFragmentsForTesting { get { lock (_voiceStateGate) return _hasDeferredPreemptedVoiceFragments; } }
+    internal bool HasDeferredPreemptedVoiceFragmentsForTesting { get { lock (_turnControlGate) return _hasDeferredPreemptedVoiceFragments; } }
 
     /// <summary>Optional deterministic test override for live active display handle verification (PR #53).</summary>
     internal Func<nint>? ActiveDisplayHandleProviderForTesting { get; set; }
@@ -437,14 +437,14 @@ public sealed partial class AgentSession
     {
         lock (_voiceStateGate)
         {
-            _hasDeferredPreemptedVoiceFragments = false;
             _preemptedUtteranceIds.Clear();
             _preemptedUtteranceOrder.Clear();
             _pendingAnonymousPreemptedFinalCount = 0;
         }
-        if (clearBuffer)
+        lock (_turnControlGate)
         {
-            lock (_turnControlGate)
+            _hasDeferredPreemptedVoiceFragments = false;
+            if (clearBuffer)
                 _unactedVoiceBuffer.Clear();
         }
     }
@@ -487,43 +487,72 @@ public sealed partial class AgentSession
     }
 
     /// <summary>
-    /// Safety net (PR #86): if newer utterance B completes empty or times out on the speech-stopped watchdog
-    /// after earlier fragment(s) A were deferred into <see cref="_unactedVoiceBuffer"/>, flush A immediately so
-    /// real user speech is never swallowed.
+    /// Safety net (PR #86 + Round-1 P1 atomic claim &amp; generation guard): if newer utterance B completes empty,
+    /// noise-only, or times out on the speech-stopped watchdog after earlier fragment(s) A were deferred into
+    /// <see cref="_unactedVoiceBuffer"/>, atomically claim and flush A immediately — aborting cleanly and
+    /// preserving the buffer if a brand-new utterance C has started speaking or watchdog generation advanced!
     /// </summary>
-    private async Task<AgentTurnReport?> FlushDeferredVoiceFragmentsIfNeededAsync(string reason, CancellationToken ct = default)
+    private async Task<AgentTurnReport?> FlushDeferredVoiceFragmentsIfNeededAsync(
+        string reason,
+        ulong? expectedWatchdogGeneration = null,
+        CancellationToken ct = default)
     {
         lock (_voiceStateGate)
         {
-            if (!_hasDeferredPreemptedVoiceFragments || !_voiceSessionActive || _voiceMuted)
+            if (_disposed || !_voiceSessionActive || _voiceMuted || _voiceUtteranceActive || _awaitingVoiceUtteranceFinal)
+                return null;
+            if (expectedWatchdogGeneration is { } expectedGen && _speechStoppedWatchdogGeneration != expectedGen)
                 return null;
         }
         if (HasActiveTurn || IsPromotingSpeculative)
             return null;
 
-        string? latest;
-        int totalBuffered;
-        bool remaining;
+        // Atomically claim the entire deferred batch under _turnControlGate so concurrent watchdog + empty_final
+        // callers can NEVER double-pop or launch competing SubmitTurnAsync calls!
+        string? composedPrompt = null;
+        int totalBuffered = 0;
         lock (_turnControlGate)
         {
+            if (!_hasDeferredPreemptedVoiceFragments || _activeTurn is not null)
+                return null;
+
             DateTimeOffset now = _clock();
             _unactedVoiceBuffer.PruneExpired(now);
             totalBuffered = _unactedVoiceBuffer.Count;
-            latest = _unactedVoiceBuffer.PopLatest(now);
-            remaining = !_unactedVoiceBuffer.IsEmpty;
-        }
-
-        if (string.IsNullOrEmpty(latest))
-        {
-            lock (_voiceStateGate)
+            string? latest = _unactedVoiceBuffer.PopLatest(now);
+            if (string.IsNullOrEmpty(latest))
+            {
                 _hasDeferredPreemptedVoiceFragments = false;
-            return null;
+                return null;
+            }
+
+            // Re-compose remaining earlier entries ahead of latest and clear buffer atomically so no concurrent
+            // caller can steal a second fragment!
+            var composed = _unactedVoiceBuffer.ComposePrompt(latest, now);
+            composedPrompt = composed.Prompt;
+            _unactedVoiceBuffer.Clear();
+            _hasDeferredPreemptedVoiceFragments = false;
         }
 
+        // Re-check right before submitting in case Utterance C began speaking during the micro-window;
+        // if so, re-queue cleanly without dropping the fragment or clobbering Utterance C's live HUD!
+        bool supersededByNewSpeech;
         lock (_voiceStateGate)
         {
-            _hasDeferredPreemptedVoiceFragments = remaining;
-            _transcriptBuffer = latest;
+            supersededByNewSpeech = _disposed || !_voiceSessionActive || _voiceMuted || _voiceUtteranceActive || _awaitingVoiceUtteranceFinal ||
+                                    (expectedWatchdogGeneration is { } g && _speechStoppedWatchdogGeneration != g);
+            if (!supersededByNewSpeech)
+                _transcriptBuffer = composedPrompt!;
+        }
+        if (supersededByNewSpeech)
+        {
+            lock (_turnControlGate)
+            {
+                DateTimeOffset now = _clock();
+                _unactedVoiceBuffer.Record(composedPrompt!, now, now);
+                _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
+            }
+            return null;
         }
 
         _telemetry.RecordEvent("voice.deferred_fragments_flushed", Snapshot.TurnId, new Dictionary<string, object?>
@@ -531,7 +560,7 @@ public sealed partial class AgentSession
             ["reason"] = reason,
             ["fragment_count"] = totalBuffered
         });
-        return await SubmitTurnAsync(latest, fromVoice: true, ct).ConfigureAwait(false);
+        return await SubmitTurnAsync(composedPrompt!, fromVoice: true, ct).ConfigureAwait(false);
     }
 
     public void OnVoicePartialTranscript(string text, string? itemId = null)
@@ -780,7 +809,19 @@ public sealed partial class AgentSession
         {
             ["timeout_seconds"] = timeoutSeconds
         });
-        _ = Task.Run(() => FlushDeferredVoiceFragmentsIfNeededAsync("newer_speech_stopped_timeout"));
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await FlushDeferredVoiceFragmentsIfNeededAsync(
+                    "newer_speech_stopped_timeout",
+                    expectedWatchdogGeneration: expectedGeneration).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Never allow unobserved task exceptions from background watchdog flush.
+            }
+        });
     }
 
     /// <summary>
@@ -930,7 +971,7 @@ public sealed partial class AgentSession
 
             if (!HasActiveTurn)
             {
-                var flushed = await FlushDeferredVoiceFragmentsIfNeededAsync("empty_newer_final", ct).ConfigureAwait(false);
+                var flushed = await FlushDeferredVoiceFragmentsIfNeededAsync("empty_newer_final", expectedWatchdogGeneration: null, ct).ConfigureAwait(false);
                 if (flushed is not null)
                     return flushed;
 
@@ -967,9 +1008,10 @@ public sealed partial class AgentSession
             {
                 int discardedBuffered;
                 lock (_turnControlGate)
+                {
                     discardedBuffered = _unactedVoiceBuffer.ClearAndCount();
-                lock (_voiceStateGate)
                     _hasDeferredPreemptedVoiceFragments = false;
+                }
                 if (discardedBuffered > 0)
                 {
                     _telemetry.RecordEvent("voice.unacted_discarded", Snapshot.TurnId, new Dictionary<string, object?>
@@ -982,16 +1024,13 @@ public sealed partial class AgentSession
             else
             {
                 int bufferedCount;
-                bool nonEmpty;
                 lock (_turnControlGate)
                 {
                     DateTimeOffset now = _clock();
                     _unactedVoiceBuffer.Record(finalPrompt, now, now);
                     bufferedCount = _unactedVoiceBuffer.Count;
-                    nonEmpty = !_unactedVoiceBuffer.IsEmpty;
+                    _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
                 }
-                lock (_voiceStateGate)
-                    _hasDeferredPreemptedVoiceFragments = nonEmpty;
                 DiscardPendingSpeculative(reason: "cancelled");
                 _telemetry.RecordEvent("voice.fragment_deferred_while_speaking", Snapshot.TurnId, new Dictionary<string, object?>
                 {
@@ -1049,9 +1088,14 @@ public sealed partial class AgentSession
                 .ConfigureAwait(false);
         }
 
-        // 5. Idle noise-final drop (punctuation-only etc.) — also restore orb from Thinking ("转写中…") to Listening/Idle!
+        // 5. Idle noise-final drop (punctuation-only etc.) — also flush any deferred earlier voice fragment
+        // so punctuation noise in utterance B never strands or contaminates a later turn (Round-1 P1)!
         if (VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(finalPrompt, hasActiveTurn: false))
         {
+            var flushedNoise = await FlushDeferredVoiceFragmentsIfNeededAsync("noise_newer_final", expectedWatchdogGeneration: null, ct).ConfigureAwait(false);
+            if (flushedNoise is not null)
+                return flushedNoise;
+
             bool activeVoice;
             bool muted;
             lock (_voiceStateGate) { activeVoice = _voiceSessionActive; muted = _voiceMuted; }
@@ -1145,11 +1189,12 @@ public sealed partial class AgentSession
             _stoppedOrSupersededUtteranceIds.Clear();
             _stoppedOrSupersededUtteranceOrder.Clear();
             _pendingAnonymousCancelledFinalCount = 0;
-            _hasDeferredPreemptedVoiceFragments = false;
             _preemptedUtteranceIds.Clear();
             _preemptedUtteranceOrder.Clear();
             _pendingAnonymousPreemptedFinalCount = 0;
         }
+        lock (_turnControlGate)
+            _hasDeferredPreemptedVoiceFragments = false;
     }
 
     // MARK: - Isolated Partial ASR Speculative Inference & Context-First Final Verification Gate (PR #53)
@@ -1316,7 +1361,6 @@ public sealed partial class AgentSession
         bool muted;
         bool voiceUtteranceActive;
         bool awaitingFinal;
-        bool hasDeferredFragments;
         int anonCancelled;
         lock (_voiceStateGate)
         {
@@ -1324,7 +1368,6 @@ public sealed partial class AgentSession
             muted = _voiceMuted;
             voiceUtteranceActive = _voiceUtteranceActive;
             awaitingFinal = _awaitingVoiceUtteranceFinal;
-            hasDeferredFragments = _hasDeferredPreemptedVoiceFragments;
             anonCancelled = _pendingAnonymousCancelledFinalCount;
         }
 
@@ -1338,19 +1381,16 @@ public sealed partial class AgentSession
 
         // PR #86: When earlier fragment(s) from the same multi-clause utterance are buffered for coalescing,
         // skip speculating on the bare trailing partial so incomplete partials never waste tokens or trip cooldown.
-        if (hasDeferredFragments)
+        bool hasBufferedDeferred;
+        lock (_turnControlGate)
+            hasBufferedDeferred = _hasDeferredPreemptedVoiceFragments && !_unactedVoiceBuffer.IsEmpty;
+        if (hasBufferedDeferred)
         {
-            bool hasBuffered;
-            lock (_turnControlGate)
-                hasBuffered = !_unactedVoiceBuffer.IsEmpty;
-            if (hasBuffered)
+            _telemetry.RecordEvent("speculative.skipped", Snapshot.TurnId, new Dictionary<string, object?>
             {
-                _telemetry.RecordEvent("speculative.skipped", Snapshot.TurnId, new Dictionary<string, object?>
-                {
-                    ["reason"] = "deferred_voice_fragments"
-                });
-                return;
-            }
+                ["reason"] = "deferred_voice_fragments"
+            });
+            return;
         }
 
         if (_desktop.IsInUnstableDisplayTransition)

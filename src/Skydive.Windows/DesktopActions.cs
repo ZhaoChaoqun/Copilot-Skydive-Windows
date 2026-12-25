@@ -367,6 +367,18 @@ public sealed class DesktopActions
         if (IsInputAborted?.Invoke() == true)
             return ToolExecutionResult.Failure("input.user_takeover", "Aborted click after cursor warp due to physical user takeover.");
 
+        // PR #91 Round-1 P1: Re-verify live cursor stayed on target & target window remained safe right before button down
+        // so even a sub-threshold 10px user nudge during the 10ms settle never clicks the wrong control!
+        if (TryGetCurrentCursorPixel(out var liveAtClick) &&
+            (Math.Abs(liveAtClick.X - at.X) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx ||
+             Math.Abs(liveAtClick.Y - at.Y) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx))
+        {
+            return ToolExecutionResult.Failure("input.cursor_drifted", "Aborted click because cursor moved away from target before dispatch.");
+        }
+        var postWarpGate = _actionGate.VerifyTargetAtPoint(at);
+        if (!postWarpGate.Allowed)
+            return ToolExecutionResult.Failure(postWarpGate.Code, postWarpGate.Message);
+
         var (downFlag, upFlag) = GetMouseButtonFlags(normalizedButton);
         SendMouseButtons(downFlag, upFlag);
 
@@ -388,6 +400,9 @@ public sealed class DesktopActions
         string normalizedButton = NormalizeMouseButton(target);
         if (!string.IsNullOrEmpty(normalizedButton))
         {
+            if (IsInputAborted?.Invoke() == true)
+                return ToolExecutionResult.Failure("input.user_takeover", "Aborted hold due to physical user takeover.");
+
             var pixel = at ?? GetCurrentCursorPixel();
             var gate = _actionGate.VerifyTargetAtPoint(pixel);
             if (!gate.Allowed)
@@ -405,13 +420,20 @@ public sealed class DesktopActions
 
             if (at.HasValue)
             {
-                if (IsInputAborted?.Invoke() == true)
-                    return ToolExecutionResult.Failure("input.user_takeover", "Aborted hold due to physical user takeover.");
                 SendTrackedAbsoluteMouseMove(pixel.X, pixel.Y);
                 await Task.Delay(10, ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 if (IsInputAborted?.Invoke() == true)
                     return ToolExecutionResult.Failure("input.user_takeover", "Aborted hold after cursor warp due to physical user takeover.");
+                if (TryGetCurrentCursorPixel(out var liveAtHold) &&
+                    (Math.Abs(liveAtHold.X - pixel.X) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx ||
+                     Math.Abs(liveAtHold.Y - pixel.Y) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx))
+                {
+                    return ToolExecutionResult.Failure("input.cursor_drifted", "Aborted hold because cursor moved away from target before dispatch.");
+                }
+                var postHoldGate = _actionGate.VerifyTargetAtPoint(pixel);
+                if (!postHoldGate.Allowed)
+                    return ToolExecutionResult.Failure(postHoldGate.Code, postHoldGate.Message);
             }
 
             var (downFlag, _) = GetMouseButtonFlags(normalizedButton);
@@ -778,6 +800,9 @@ public sealed class DesktopActions
     {
         ct.ThrowIfCancellationRequested();
 
+        if (IsInputAborted?.Invoke() == true)
+            return ToolExecutionResult.Failure("input.user_takeover", "Aborted scroll due to physical user takeover.");
+
         var target = at ?? GetCurrentCursorPixel();
         var gate = _actionGate.VerifyTargetAtPoint(target);
         if (!gate.Allowed)
@@ -785,13 +810,20 @@ public sealed class DesktopActions
 
         if (at.HasValue)
         {
-            if (IsInputAborted?.Invoke() == true)
-                return ToolExecutionResult.Failure("input.user_takeover", "Aborted scroll due to physical user takeover.");
             SendTrackedAbsoluteMouseMove(target.X, target.Y);
             await Task.Delay(10, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             if (IsInputAborted?.Invoke() == true)
                 return ToolExecutionResult.Failure("input.user_takeover", "Aborted scroll after cursor warp due to physical user takeover.");
+            if (TryGetCurrentCursorPixel(out var liveAtScroll) &&
+                (Math.Abs(liveAtScroll.X - target.X) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx ||
+                 Math.Abs(liveAtScroll.Y - target.Y) > PhysicalMouseTakeoverTracker.ProgrammaticWarpMatchTolerancePx))
+            {
+                return ToolExecutionResult.Failure("input.cursor_drifted", "Aborted scroll because cursor moved away from target before dispatch.");
+            }
+            var postScrollGate = _actionGate.VerifyTargetAtPoint(target);
+            if (!postScrollGate.Allowed)
+                return ToolExecutionResult.Failure(postScrollGate.Code, postScrollGate.Message);
         }
 
         // macOS Wire convention: positive dy scrolls DOWN; Win32 MOUSEEVENTF_WHEEL negative delta scrolls DOWN.
@@ -1425,8 +1457,79 @@ public sealed class DesktopActions
         if (sent != (uint)inputs.Length)
         {
             int err = Marshal.GetLastWin32Error();
+            // Round-1 P1: Compensate any unpaired mouse/keyboard DOWN injected in the partial prefix before throwing!
+            if (sent > 0)
+                TryCompensatePartialPrefixDownInputs(inputs, (int)Math.Min(sent, (uint)inputs.Length), tag);
             if (err != 0)
                 throw new Win32Exception(err);
+            throw new InvalidOperationException($"SendInput injected only {sent}/{inputs.Length} events (blocked by UIPI or security boundary).");
+        }
+    }
+
+    private static void TryCompensatePartialPrefixDownInputs(INPUT[] inputs, int sentCount, nuint tag)
+    {
+        bool leftDown = false, rightDown = false, middleDown = false;
+        var heldKeys = new List<(ushort Vk, ushort Scan, uint Flags)>();
+
+        for (int i = 0; i < sentCount; i++)
+        {
+            if (inputs[i].Type == INPUT_MOUSE)
+            {
+                uint f = inputs[i].Union.Mouse.Flags;
+                if ((f & MOUSEEVENTF_LEFTDOWN) != 0) leftDown = true;
+                if ((f & MOUSEEVENTF_LEFTUP) != 0) leftDown = false;
+                if ((f & MOUSEEVENTF_RIGHTDOWN) != 0) rightDown = true;
+                if ((f & MOUSEEVENTF_RIGHTUP) != 0) rightDown = false;
+                if ((f & MOUSEEVENTF_MIDDLEDOWN) != 0) middleDown = true;
+                if ((f & MOUSEEVENTF_MIDDLEUP) != 0) middleDown = false;
+            }
+            else if (inputs[i].Type == INPUT_KEYBOARD)
+            {
+                var k = inputs[i].Union.Keyboard;
+                bool isUp = (k.Flags & KEYEVENTF_KEYUP) != 0;
+                if (!isUp)
+                {
+                    heldKeys.Add((k.VirtualKey, k.ScanCode, k.Flags));
+                }
+                else
+                {
+                    int idx = heldKeys.FindLastIndex(h => h.Vk == k.VirtualKey && h.Scan == k.ScanCode);
+                    if (idx >= 0) heldKeys.RemoveAt(idx);
+                }
+            }
+        }
+
+        var compensations = new List<INPUT>();
+        if (leftDown)
+            compensations.Add(new INPUT { Type = INPUT_MOUSE, Union = new InputUnion { Mouse = new MOUSEINPUT { Flags = MOUSEEVENTF_LEFTUP, ExtraInfo = tag } } });
+        if (rightDown)
+            compensations.Add(new INPUT { Type = INPUT_MOUSE, Union = new InputUnion { Mouse = new MOUSEINPUT { Flags = MOUSEEVENTF_RIGHTUP, ExtraInfo = tag } } });
+        if (middleDown)
+            compensations.Add(new INPUT { Type = INPUT_MOUSE, Union = new InputUnion { Mouse = new MOUSEINPUT { Flags = MOUSEEVENTF_MIDDLEUP, ExtraInfo = tag } } });
+
+        for (int i = heldKeys.Count - 1; i >= 0; i--)
+        {
+            var (vk, scan, flags) = heldKeys[i];
+            compensations.Add(new INPUT
+            {
+                Type = INPUT_KEYBOARD,
+                Union = new InputUnion
+                {
+                    Keyboard = new KEYBDINPUT
+                    {
+                        VirtualKey = vk,
+                        ScanCode = scan,
+                        Flags = flags | KEYEVENTF_KEYUP,
+                        ExtraInfo = tag
+                    }
+                }
+            });
+        }
+
+        if (compensations.Count > 0)
+        {
+            var arr = compensations.ToArray();
+            _ = SendInput((uint)arr.Length, arr, Marshal.SizeOf<INPUT>());
         }
     }
 

@@ -918,6 +918,14 @@ public sealed class DesktopAgentHost : IDisposable
             _overlay.SetActiveExternalAppPid(_desktop.AppTracker.GetActiveExternalAppPid());
             _desktop.AppTracker.ActiveExternalAppChanged += pid => _overlay?.SetActiveExternalAppPid(pid);
             _overlay.AnswerStyleChanged += style => AnswerStyleChanged?.Invoke(style);
+            _overlay.SystemEnvironmentCursorDismissed += reason =>
+            {
+                if (_desktop?.CursorSession is { } cs)
+                {
+                    long ep = cs.Dismiss(reason, out _);
+                    _overlay?.DismissCursorsForEpoch(ep);
+                }
+            };
 
             _archive ??= new ScreenHistoryArchive(Path.Combine(telemetryDir, "archive"));
 

@@ -2433,7 +2433,10 @@ public sealed class DesktopCanvasWindow : Window
             : baseSize;
         FontWeight fontWeight = item.Emphasized ? FontWeights.Bold : baseWeight;
 
-        string bgMode = string.IsNullOrWhiteSpace(item.Background) ? "glass" : item.Background.Trim().ToLowerInvariant();
+        string rawBgMode = string.IsNullOrWhiteSpace(item.Background) ? "glass" : item.Background.Trim().ToLowerInvariant();
+        string bgMode = rawBgMode is "glass" or "light" or "dark" or "off" or "none" or "transparent"
+            ? rawBgMode
+            : (SkydiveNamedColors.Resolve(rawBgMode)?.Canonical ?? rawBgMode);
         Color defaultTextColor = bgMode is "light" or "white"
             ? Color.FromRgb(0x0F, 0x17, 0x2A)
             : Color.FromRgb(0xF8, 0xFA, 0xFC);
