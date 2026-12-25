@@ -221,7 +221,6 @@ public sealed class PersistentVoiceClient : IDisposable
     private int _stopped;
     private int _disposed;
     private int _connectCount;
-    private long _utteranceSeq;
     private long _lastActivityUtcTicks;
 
     public PersistentVoiceClient(
@@ -564,7 +563,7 @@ public sealed class PersistentVoiceClient : IDisposable
                 {
                     lock (_stateLock) CancelDirectDormancyTimerLocked();
                     TouchActivity();
-                    string utteranceId = $"utt-{Interlocked.Increment(ref _utteranceSeq)}";
+                    string utteranceId = _telemetry.AllocateUtteranceId();
                     SpeechStarted?.Invoke(utteranceId);
                     TranscriptReceived?.Invoke(new VoiceTranscriptEvent(
                         utteranceId,
@@ -1096,7 +1095,7 @@ public sealed class PersistentVoiceClient : IDisposable
                     case AcousticState.SpeechStarted:
                     {
                         TouchActivity();
-                        string utteranceId = $"utt-{Interlocked.Increment(ref _utteranceSeq)}";
+                        string utteranceId = _telemetry.AllocateUtteranceId();
                         byte[] preRollPayload;
                         lock (_stateLock)
                         {
@@ -1375,10 +1374,6 @@ public sealed class PersistentVoiceClient : IDisposable
                                 LogUtteranceMetrics(committedMetrics, cmd.EndpointLatencyMs, cmd.SmartTurnProbe, cmd.UtteranceId);
                                 UtteranceMetricsCommitted?.Invoke(committedMetrics);
                             }
-                            _telemetry.RecordEvent("voice.speech_stopped", 0, new Dictionary<string, object?>
-                            {
-                                ["utterance_id"] = cmd.UtteranceId
-                            });
                             SpeechStopped?.Invoke(cmd.EndpointLatencyMs, cmd.Metrics, cmd.SmartTurnProbe);
                         }
                     }
@@ -1708,7 +1703,7 @@ public sealed class PersistentVoiceClient : IDisposable
         if (type == "input_audio_buffer.speech_started")
         {
             double now = _nowProvider();
-            string utteranceId = $"utt-{Interlocked.Increment(ref _utteranceSeq)}";
+            string utteranceId = _telemetry.AllocateUtteranceId();
             lock (_stateLock)
             {
                 _serverVadSpeechActive = true;
@@ -2029,7 +2024,7 @@ public sealed class PersistentVoiceClient : IDisposable
                                     }
 
                                     completedToEmit = (resolvedItemId, trimmed, resolvedMetrics);
-                                    string uttId = resolvedItemId.Length > 0 ? resolvedItemId : $"utt-{Interlocked.Increment(ref _utteranceSeq)}";
+                                    string uttId = resolvedItemId.Length > 0 ? resolvedItemId : _telemetry.AllocateUtteranceId();
                                     toEmit = new VoiceTranscriptEvent(
                                         uttId,
                                         trimmed,
@@ -2746,10 +2741,6 @@ public sealed class PersistentVoiceClient : IDisposable
                 LogUtteranceMetrics(metrics, endpointLatencyMs, smartTurnProbe, utteranceId);
                 UtteranceMetricsCommitted?.Invoke(metrics);
             }
-            _telemetry.RecordEvent("voice.speech_stopped", 0, new Dictionary<string, object?>
-            {
-                ["utterance_id"] = utteranceId
-            });
             SpeechStopped?.Invoke(endpointLatencyMs, metrics, smartTurnProbe);
         }
     }

@@ -511,11 +511,6 @@ public sealed class DesktopAgentHost : IDisposable
             _partialTranscriptTracker.OnSpeechStarted();
             session.OnVoiceSpeechStarted(utteranceId);
 
-            _telemetry?.RecordEvent("voice.speech_started", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
-            {
-                ["utterance_id"] = utteranceId
-            });
-
             // PR #39 review fix: skip prewarm screenshot capture & HUD phase transition while an active turn is running!
             if (IsAgentTurnActive)
                 return;

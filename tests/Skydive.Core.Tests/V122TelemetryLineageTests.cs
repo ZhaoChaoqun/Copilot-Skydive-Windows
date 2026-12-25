@@ -66,10 +66,21 @@ internal static class V122TelemetryLineageTests
 
             bool strictMonotonicSeq = seqs.SequenceEqual(Enumerable.Range(1, 32).Select(static i => (long)i));
             bool helpersOk = TelemetryLogger.FormatCallId(1, 2) == "t001-r02" &&
-                             TelemetryLogger.FormatUtteranceId(7) == "u007";
+                             TelemetryLogger.FormatUtteranceId(7) == "u007" &&
+                             logger.AllocateUtteranceId() == "u001" &&
+                             logger.AllocateUtteranceId() == "u002";
 
-            check(strictMonotonicSeq && domainElapsedPreserved && allHaveSessionElapsedAndTs && helpersOk,
-                "v1.22 PR96: TelemetryLogger emits strictly monotonic FIFO seq under concurrency, 0.1ms session_elapsed_ms, domain elapsed_ms preservation, and canonical IDs");
+            // Non-finite / non-numeric domain elapsed_ms falls back cleanly to session_elapsed_ms (never throws!)
+            logger.RecordEvent("guard.nan_elapsed", 1, new Dictionary<string, object?> { ["elapsed_ms"] = double.NaN });
+            logger.RecordEvent("guard.str_elapsed", 1, new Dictionary<string, object?> { ["elapsed_ms"] = "bad" });
+            string[] tailLines = await File.ReadAllLinesAsync(logger.EventsFilePath);
+            using var nanDoc = JsonDocument.Parse(tailLines[^2]);
+            using var strDoc = JsonDocument.Parse(tailLines[^1]);
+            bool domainGuardOk = nanDoc.RootElement.GetProperty("elapsed_ms").ValueKind == JsonValueKind.Number &&
+                                 strDoc.RootElement.GetProperty("elapsed_ms").ValueKind == JsonValueKind.Number;
+
+            check(strictMonotonicSeq && domainElapsedPreserved && allHaveSessionElapsedAndTs && helpersOk && domainGuardOk,
+                "v1.22 PR96: TelemetryLogger emits strictly monotonic FIFO seq under concurrency, session-scoped AllocateUtteranceId, finite domain elapsed_ms fallback, and canonical IDs");
         }
         finally
         {
@@ -149,8 +160,28 @@ internal static class V122TelemetryLineageTests
             events.Any(e => e.Event == "protocol.timing" && Equals(e.Fields["call_id"], "t001-r01")) &&
             events.Any(e => e.Event == "protocol.timing" && Equals(e.Fields["call_id"], "t001-r02"));
 
-        check(report is { Completed: true } && voiceLineageOk && roundLineageOk,
-            "v1.22 PR96: end-to-end telemetry records coalesced utterance_ids on turn.start and multi-round call_id (t001-r01 / t001-r02) across model.turn, tool.exec, protocol.timing, and continuation.input");
+        check(report is { Completed: true } && voiceLineageOk && roundLineageOk &&
+              events.Count(e => e.Event == "voice.speech_started") == 2 &&
+              events.Count(e => e.Event == "voice.speech_stopped") == 2,
+            "v1.22 PR96: end-to-end telemetry records exact single-emitted speech boundaries, coalesced utterance_ids on turn.start, and multi-round call_id (t001-r01 / t001-r02)");
+
+        // Budget exhaustion at maxSteps == 1 must NOT emit a dangling continuation.input for non-existent r02!
+        var capEvents = new List<(string Event, int Turn, Dictionary<string, object?> Fields)>();
+        var capModel = new V122Model(
+            (_, _) => Task.FromResult("move 200,200\nclick\n"),
+            (_, _) => Task.FromResult("say \"Budget summary\"\ndone\n"));
+        using var capSession = new AgentSession(
+            capModel,
+            SkydiveWireProtocol.Default,
+            new V122Desktop(),
+            new V122Overlay(),
+            new V122Telemetry(capEvents),
+            new V122Archive(),
+            new V122Memory(),
+            new AgentSessionOptions { EnableInterCommandPacing = false, MaxStepsPerTurn = 1 });
+        var capReport = await capSession.SubmitTurnAsync("Click once", fromVoice: false);
+        check(capReport.BudgetExhausted && !capEvents.Any(e => e.Event == "continuation.input"),
+            "v1.22 PR96 P1: maxSteps budget exhaustion never emits a dangling continuation.input for a non-existent next round");
     }
 
     private sealed class V122Desktop : IDesktopEnvironment

@@ -579,6 +579,7 @@ public interface ITelemetrySink
     void RecordEvent(string eventType, int turn, IReadOnlyDictionary<string, object?>? fields = null);
     string? SaveFrame(int turn, int step, string tag, byte[] jpeg);
     string? GenerateHtmlReport();
+    string AllocateUtteranceId() => TelemetryLogger.AllocateFallbackUtteranceId();
 }
 
 public interface IScreenArchive

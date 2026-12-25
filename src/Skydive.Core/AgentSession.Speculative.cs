@@ -54,7 +54,6 @@ public sealed partial class AgentSession
     private bool _awaitingVoiceUtteranceFinal;
     private string _transcriptBuffer = string.Empty;
     private string? _activeUtteranceId;
-    private long _telemetryUtteranceSeq;
     private string? _activeVoiceTelemetryUtteranceId;
     private readonly HashSet<string> _cancelledUtteranceIds = new(StringComparer.Ordinal);
     private readonly Queue<string> _cancelledUtteranceOrder = new();
@@ -245,7 +244,11 @@ public sealed partial class AgentSession
     {
         bool hadActive = HasActiveTurn;
         lock (_voiceStateGate)
+        {
             _voiceMuted = isMuted;
+            if (isMuted)
+                _activeVoiceTelemetryUtteranceId = null;
+        }
 
         if (isMuted)
         {
@@ -322,6 +325,7 @@ public sealed partial class AgentSession
                 _awaitingVoiceUtteranceFinal = false;
                 _voiceUtteranceActive = false;
                 _activeUtteranceId = null;
+                _activeVoiceTelemetryUtteranceId = null;
                 _transcriptBuffer = string.Empty;
                 activeVoice = _voiceSessionActive;
                 muted = _voiceMuted;
@@ -361,6 +365,7 @@ public sealed partial class AgentSession
             _voiceUtteranceActive = false;
             _awaitingVoiceUtteranceFinal = false;
             _activeUtteranceId = null;
+            _activeVoiceTelemetryUtteranceId = null;
             _transcriptBuffer = string.Empty;
             activeVoice = _voiceSessionActive;
             muted = _voiceMuted;
@@ -406,7 +411,7 @@ public sealed partial class AgentSession
             watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
             assignedTelemetryUid = !string.IsNullOrWhiteSpace(utteranceId)
                 ? utteranceId.Trim()
-                : TelemetryLogger.FormatUtteranceId(Interlocked.Increment(ref _telemetryUtteranceSeq));
+                : _telemetry.AllocateUtteranceId();
             if (!HasActiveTurn && !IsPromotingSpeculative)
             {
                 bool preemptedAwaitingFinal = _awaitingVoiceUtteranceFinal;
@@ -536,10 +541,11 @@ public sealed partial class AgentSession
         if (HasActiveTurn || IsPromotingSpeculative)
             return null;
 
-        // Atomically claim the entire deferred batch under _turnControlGate so concurrent watchdog + empty_final
-        // callers can NEVER double-pop or launch competing SubmitTurnAsync calls!
+        // Atomically claim the entire deferred batch under _turnControlGate (preserving exact original fragments
+        // so re-queuing on Utterance C preemption never drops earlier timestamps or utterance_ids!).
         string? composedPrompt = null;
         IReadOnlyList<string> flushedUtteranceIds = [];
+        List<UnactedVoiceFragment>? claimedFragments = null;
         int totalBuffered = 0;
         lock (_turnControlGate)
         {
@@ -549,6 +555,13 @@ public sealed partial class AgentSession
             DateTimeOffset now = _clock();
             _unactedVoiceBuffer.PruneExpired(now);
             totalBuffered = _unactedVoiceBuffer.Count;
+            if (totalBuffered == 0)
+            {
+                _hasDeferredPreemptedVoiceFragments = false;
+                return null;
+            }
+
+            claimedFragments = _unactedVoiceBuffer.Entries.ToList();
             UnactedVoiceFragment? latest = _unactedVoiceBuffer.PopLatestFragment(now);
             if (latest is null || string.IsNullOrEmpty(latest.Text))
             {
@@ -556,8 +569,6 @@ public sealed partial class AgentSession
                 return null;
             }
 
-            // Re-compose remaining earlier entries ahead of latest (preserving full utterance_id lineage!)
-            // and clear buffer atomically so no concurrent caller can steal a second fragment!
             var composed = _unactedVoiceBuffer.ComposePromptWithLineage(latest.Text, latest.UtteranceId, now);
             composedPrompt = composed.Prompt;
             flushedUtteranceIds = composed.UtteranceIds;
@@ -566,7 +577,7 @@ public sealed partial class AgentSession
         }
 
         // Re-check right before submitting: discard cleanly on mute/disconnect/dispose (NEVER re-queue!);
-        // ONLY re-queue when a brand-new active utterance C preempted inside the same live unmuted session!
+        // ONLY re-queue original fragments verbatim when a brand-new active utterance C preempted in the same unmuted session!
         bool sessionClosedOrMuted;
         bool preemptedByNewUtterance;
         lock (_voiceStateGate)
@@ -580,12 +591,13 @@ public sealed partial class AgentSession
         }
         if (sessionClosedOrMuted)
             return null;
-        if (preemptedByNewUtterance)
+        if (preemptedByNewUtterance && claimedFragments is not null)
         {
             lock (_turnControlGate)
             {
                 DateTimeOffset now = _clock();
-                _unactedVoiceBuffer.Record(composedPrompt!, now, now, flushedUtteranceIds.Count > 0 ? flushedUtteranceIds[^1] : null);
+                foreach (var frag in claimedFragments)
+                    _unactedVoiceBuffer.Record(frag.Text, frag.CapturedAtUtc, now, frag.UtteranceId);
                 _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
             }
             return null;
@@ -830,6 +842,7 @@ public sealed partial class AgentSession
 
             _awaitingVoiceUtteranceFinal = false;
             _activeUtteranceId = null;
+            _activeVoiceTelemetryUtteranceId = null;
             _transcriptBuffer = string.Empty;
             activeVoice = _voiceSessionActive;
             muted = _voiceMuted;
@@ -1059,7 +1072,7 @@ public sealed partial class AgentSession
                 snapshotAwaitingFinal = _awaitingVoiceUtteranceFinal;
             }
         }
-        immutableTelemetryUid ??= TelemetryLogger.FormatUtteranceId(Interlocked.Increment(ref _telemetryUtteranceSeq));
+        immutableTelemetryUid ??= _telemetry.AllocateUtteranceId();
 
         if (isPreemptedOlderUtterance)
         {
@@ -1339,7 +1352,7 @@ public sealed partial class AgentSession
         }
     }
 
-    private void RecordSpeculativeMiss(string reason)
+    private void RecordSpeculativeMiss(string reason, string? utteranceId = null)
     {
         double now = _monotonicNowProvider();
         lock (_speculativeGate)
@@ -1355,11 +1368,14 @@ public sealed partial class AgentSession
                 _speculativeMismatchStreak = 0;
             }
         }
-        _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId, new Dictionary<string, object?>
+        var missFields = new Dictionary<string, object?>
         {
             ["hit"] = false,
             ["reason"] = reason
-        });
+        };
+        if (!string.IsNullOrWhiteSpace(utteranceId))
+            missFields["utterance_id"] = utteranceId.Trim();
+        _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId, missFields);
     }
 
     private bool ShouldSkipSpeculation()
@@ -1393,7 +1409,7 @@ public sealed partial class AgentSession
         return true;
     }
 
-    private void DiscardPendingSpeculative(string? reason)
+    private void DiscardPendingSpeculative(string? reason, string? utteranceId = null)
     {
         PendingSpeculativeTurn? pending;
         SpeculativeLaunchStatus status;
@@ -1413,7 +1429,7 @@ public sealed partial class AgentSession
             _ = _model.DiscardSpeculativeResponseAsync(id);
 
         if (reason is not null && status != SpeculativeLaunchStatus.Skipped)
-            RecordSpeculativeMiss(reason);
+            RecordSpeculativeMiss(reason, utteranceId);
     }
 
     private void MaybeLaunchSpeculativeInference(
@@ -1804,8 +1820,8 @@ public sealed partial class AgentSession
 
         if (TurnEpoch != pending.TurnEpoch)
         {
-            DiscardPendingSpeculative(reason: "cancelled");
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+            DiscardPendingSpeculative(reason: "cancelled", utteranceId: voiceUtteranceId);
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
         }
 
         if (initialStatus == SpeculativeLaunchStatus.Skipped)
@@ -1815,7 +1831,7 @@ public sealed partial class AgentSession
                 if (ReferenceEquals(_pendingSpeculativeTurn, pending))
                     _pendingSpeculativeTurn = null;
             }
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
         }
 
         // PR #53 Round-2 P1 fix: verify context invariants (app/window/display/memory) BEFORE strict text
@@ -1823,21 +1839,21 @@ public sealed partial class AgentSession
         // and forces a fresh post-switch screenshot!
         if (VerifySpeculativeContextInvariants(pending) is { } contextMiss)
         {
-            DiscardPendingSpeculative(reason: contextMiss);
+            DiscardPendingSpeculative(reason: contextMiss, utteranceId: voiceUtteranceId);
             ClearPrefetchedFrame();
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true).ConfigureAwait(false);
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
         }
 
         if (!PartialASRShadowEvaluator.MatchesForSpeculativePromotion(pending.PartialText, finalPrompt))
         {
-            DiscardPendingSpeculative(reason: "text_mismatch");
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+            DiscardPendingSpeculative(reason: "text_mismatch", utteranceId: voiceUtteranceId);
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
         }
 
         if (initialStatus == SpeculativeLaunchStatus.Failed)
         {
-            DiscardPendingSpeculative(reason: initialFailureReason ?? "speculative_failed");
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+            DiscardPendingSpeculative(reason: initialFailureReason ?? "speculative_failed", utteranceId: voiceUtteranceId);
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
         }
 
         double finalArrivedAtMonotonic = _monotonicNowProvider();
@@ -1868,7 +1884,7 @@ public sealed partial class AgentSession
 
             if (promotionCts.IsCancellationRequested || verifyEpoch != TurnEpoch || HasActiveTurn || stillMuted)
             {
-                DiscardPendingSpeculative(reason: "cancelled");
+                DiscardPendingSpeculative(reason: "cancelled", utteranceId: voiceUtteranceId);
                 return null;
             }
 
@@ -1885,7 +1901,7 @@ public sealed partial class AgentSession
             }
 
             if (resolved is null)
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
 
             if (resolvedStatus == SpeculativeLaunchStatus.Skipped)
             {
@@ -1894,14 +1910,14 @@ public sealed partial class AgentSession
                     if (ReferenceEquals(_pendingSpeculativeTurn, resolved))
                         _pendingSpeculativeTurn = null;
                 }
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
 
             if (VerifySpeculativeContextInvariants(resolved) is { } postAwaitContextMiss)
             {
-                DiscardPendingSpeculative(reason: postAwaitContextMiss);
+                DiscardPendingSpeculative(reason: postAwaitContextMiss, utteranceId: voiceUtteranceId);
                 ClearPrefetchedFrame();
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true).ConfigureAwait(false);
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
 
             lock (_speculativeGate)
@@ -1912,8 +1928,8 @@ public sealed partial class AgentSession
 
             if (resolvedStatus != SpeculativeLaunchStatus.Active || resolvedHandleId is not { } handleId)
             {
-                RecordSpeculativeMiss(resolvedFailureReason ?? "speculative_failed");
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+                RecordSpeculativeMiss(resolvedFailureReason ?? "speculative_failed", voiceUtteranceId);
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
 
             resolvedHandleIdForCleanup = handleId;
@@ -1936,8 +1952,8 @@ public sealed partial class AgentSession
             if (!promotionResult.Promoted || promotionResult.Snapshot is not { } snapshot)
             {
                 resolvedHandleIdForCleanup = null;
-                RecordSpeculativeMiss(promotionResult.FailureReason ?? "speculative_failed");
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+                RecordSpeculativeMiss(promotionResult.FailureReason ?? "speculative_failed", voiceUtteranceId);
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
 
             ResetSpeculativeMismatchBackoff();

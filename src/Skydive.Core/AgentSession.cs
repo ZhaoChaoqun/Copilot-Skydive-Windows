@@ -889,14 +889,21 @@ public sealed partial class AgentSession : IDisposable
         lock (_voiceStateGate)
         {
             if (fromVoice && resolvedVoiceUid is null)
+            {
                 resolvedVoiceUid = _activeVoiceTelemetryUtteranceId;
-            _activeVoiceTelemetryUtteranceId = null;
+                _activeVoiceTelemetryUtteranceId = null;
+            }
+            else if (resolvedVoiceUid is not null &&
+                     string.Equals(_activeVoiceTelemetryUtteranceId, resolvedVoiceUid, StringComparison.Ordinal))
+            {
+                _activeVoiceTelemetryUtteranceId = null;
+            }
             _preemptedUtteranceIds.Clear();
             _preemptedUtteranceOrder.Clear();
             _pendingAnonymousPreemptedFinalCount = 0;
         }
         if (fromVoice && resolvedVoiceUid is null && (explicitUtteranceIds is null || explicitUtteranceIds.Count == 0))
-            resolvedVoiceUid = TelemetryLogger.FormatUtteranceId(Interlocked.Increment(ref _telemetryUtteranceSeq));
+            resolvedVoiceUid = _telemetry.AllocateUtteranceId();
 
         lock (_turnControlGate)
         {
@@ -1693,7 +1700,9 @@ public sealed partial class AgentSession : IDisposable
                     {
                         _telemetry.RecordEvent("wire.parse_error", currentTurn.TurnId, new Dictionary<string, object?>
                         {
-                            ["step"] = step + 1,
+                            ["step"] = round,
+                            ["round"] = round,
+                            ["call_id"] = callId,
                             ["error"] = parseEx.Message,
                             ["raw_wire"] = stepRawWire.ToString()
                         });
@@ -1800,7 +1809,9 @@ public sealed partial class AgentSession : IDisposable
                         _overlayProjector.CancelAllStreamingInkTextsSafe();
                         _telemetry.RecordEvent("wire.parse_error", currentTurn.TurnId, new Dictionary<string, object?>
                         {
-                            ["step"] = step + 1,
+                            ["step"] = round,
+                            ["round"] = round,
+                            ["call_id"] = callId,
                             ["error"] = parseEx.Message,
                             ["raw_wire"] = stepRawWire.ToString()
                         });
@@ -2056,7 +2067,9 @@ public sealed partial class AgentSession : IDisposable
                     {
                         _telemetry.RecordEvent("wire.parse_error", currentTurn.TurnId, new Dictionary<string, object?>
                         {
-                            ["step"] = step + 1,
+                            ["step"] = round,
+                            ["round"] = round,
+                            ["call_id"] = callId,
                             ["raw_line"] = cmd.RawLine,
                             ["error"] = invalidCmd.ErrorMessage,
                             ["hint"] = invalidCmd.UsageHint
@@ -3361,7 +3374,9 @@ public sealed partial class AgentSession : IDisposable
                     checkedTransitions.Add(recheckKind);
                     _telemetry.RecordEvent("turn.unverified_transition_recheck", currentTurn.TurnId, new Dictionary<string, object?>
                     {
-                        ["step"] = step + 1,
+                        ["step"] = round,
+                        ["round"] = round,
+                        ["call_id"] = callId,
                         ["reason"] = recheckKind == TransitionRecheckKind.SearchLauncherUnresolved
                             ? "search_unresolved"
                             : "trailing_soft_sleep",
@@ -3377,7 +3392,9 @@ public sealed partial class AgentSession : IDisposable
                     int errorCount = lineResults.Count(static r => !r.Ok);
                     _telemetry.RecordEvent("turn.stop_error_self_heal", currentTurn.TurnId, new Dictionary<string, object?>
                     {
-                        ["step"] = step + 1,
+                        ["step"] = round,
+                        ["round"] = round,
+                        ["call_id"] = callId,
                         ["error_count"] = errorCount
                     });
                     nextUserText += "\n[Self-heal after command errors] One or more commands failed before `done`. " +
@@ -3399,23 +3416,27 @@ public sealed partial class AgentSession : IDisposable
                     preHotkeyLauncherSnapshot = null;
                 }
 
-                // PR #96: Record structured continuation.input lineage event for the upcoming round (tNNN-rMM).
-                int nextRound = round + 1;
-                string nextCallId = TelemetryLogger.FormatCallId(currentTurn.TurnId, nextRound);
-                string contTrigger = transitionRecheck is not null
-                    ? "transition_recheck"
-                    : (stopErrorSelfHeal ? "stop_error_self_heal" : "continuation");
-                _telemetry.RecordEvent("continuation.input", currentTurn.TurnId, new Dictionary<string, object?>
+                // PR #96: Record structured continuation.input lineage event ONLY when another continuation round will execute
+                // (never emit a dangling continuation.input when step == maxSteps - 1 exits to budget_exhausted!).
+                if (step + 1 < maxSteps)
                 {
-                    ["round"] = nextRound,
-                    ["call_id"] = nextCallId,
-                    ["trigger"] = contTrigger,
-                    ["screenshot_count"] = continuationImages.Count,
-                    ["screenshot_deduped"] = omittedUnchangedSleepScreenshot,
-                    ["recalled_only"] = recalledOnly,
-                    ["picture_w"] = activeFrame?.ImageWidth ?? 0,
-                    ["picture_h"] = activeFrame?.ImageHeight ?? 0
-                });
+                    int nextRound = round + 1;
+                    string nextCallId = TelemetryLogger.FormatCallId(currentTurn.TurnId, nextRound);
+                    string contTrigger = transitionRecheck is not null
+                        ? "transition_recheck"
+                        : (stopErrorSelfHeal ? "stop_error_self_heal" : "continuation");
+                    _telemetry.RecordEvent("continuation.input", currentTurn.TurnId, new Dictionary<string, object?>
+                    {
+                        ["round"] = nextRound,
+                        ["call_id"] = nextCallId,
+                        ["trigger"] = contTrigger,
+                        ["screenshot_count"] = continuationImages.Count,
+                        ["screenshot_deduped"] = omittedUnchangedSleepScreenshot,
+                        ["recalled_only"] = recalledOnly,
+                        ["picture_w"] = activeFrame?.ImageWidth ?? 0,
+                        ["picture_h"] = activeFrame?.ImageHeight ?? 0
+                    });
+                }
 
                 nextImages = continuationImages;
                 isContinuation = true;

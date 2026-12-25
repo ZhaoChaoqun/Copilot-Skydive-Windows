@@ -38,6 +38,8 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
         "ts", "seq", "sid", "turn", "elapsed_ms", "session_elapsed_ms", "mono_ns", "event"
     };
 
+    private static long s_fallbackUtteranceSeq;
+
     /// <summary>Canonical multi-round LLM lineage call ID (<c>tNNN-rMM</c>, aligned 1:1 with macOS PR #96).</summary>
     public static string FormatCallId(int turn, int round) =>
         $"t{Math.Max(0, turn):000}-r{Math.Max(1, round):00}";
@@ -45,6 +47,9 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
     /// <summary>Canonical voice utterance lineage ID (<c>uNNN</c>, aligned 1:1 with macOS PR #96).</summary>
     public static string FormatUtteranceId(long sequence) =>
         $"u{Math.Max(1, sequence):000}";
+
+    internal static string AllocateFallbackUtteranceId() =>
+        FormatUtteranceId(Interlocked.Increment(ref s_fallbackUtteranceSeq));
 
     internal static bool? IsRunningUnderTestHarnessOverride { get; set; }
 
@@ -109,6 +114,7 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
     private readonly List<TelemetryEventEntry> _events = [];
     private readonly List<SavedFrameEntry> _frames = [];
     private long _seq;
+    private long _utteranceSeq;
     private bool _disposed;
 
     public TelemetryLogger(
@@ -146,6 +152,17 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
 
     public string HtmlReportPath { get; }
 
+    /// <summary>Session-scoped monotonic utterance ID allocator (never resets across voice client rebuilds, PR #96).</summary>
+    public string AllocateUtteranceId() => FormatUtteranceId(Interlocked.Increment(ref _utteranceSeq));
+
+    private static bool IsValidNumericDomainElapsed(object? value) => value switch
+    {
+        int or long or uint or ulong or short or ushort or byte or sbyte or decimal => true,
+        double d => double.IsFinite(d),
+        float f => float.IsFinite(f),
+        _ => false
+    };
+
     public void RecordEvent(string eventType, int turn, IReadOnlyDictionary<string, object?>? fields = null)
     {
         if (string.IsNullOrWhiteSpace(eventType))
@@ -167,7 +184,8 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
                     continue;
                 if (string.Equals(kv.Key, "elapsed_ms", StringComparison.Ordinal))
                 {
-                    domainElapsedMs = kv.Value;
+                    if (IsValidNumericDomainElapsed(kv.Value))
+                        domainElapsedMs = kv.Value;
                     continue;
                 }
                 if (!ReservedFieldKeys.Contains(kv.Key))
@@ -560,6 +578,7 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
         bool b => b ? "true" : "false",
         DateTimeOffset dto => dto.ToString("O"),
         DateTime dt => dt.ToString("O"),
+        IEnumerable<string> list => string.Join(", ", list),
         IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
         _ => value.ToString() ?? string.Empty
     };
