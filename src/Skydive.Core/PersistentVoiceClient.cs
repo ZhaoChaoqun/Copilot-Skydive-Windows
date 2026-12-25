@@ -556,7 +556,7 @@ public sealed class PersistentVoiceClient : IDisposable
 
                 if (decision.SmartTurnProbe is { } probe)
                 {
-                    LogSmartTurnProbe(probe);
+                    LogSmartTurnProbe(probe, shadowItemId);
                     SmartTurnProbed?.Invoke(probe);
                 }
 
@@ -1170,7 +1170,7 @@ public sealed class PersistentVoiceClient : IDisposable
 
                         if (decision.SmartTurnProbe is { } holdProbe)
                         {
-                            LogSmartTurnProbe(holdProbe);
+                            LogSmartTurnProbe(holdProbe, activeUtteranceId);
                             SmartTurnProbed?.Invoke(holdProbe);
                         }
 
@@ -1196,7 +1196,7 @@ public sealed class PersistentVoiceClient : IDisposable
 
                         if (decision.SmartTurnProbe is { } endProbe)
                         {
-                            LogSmartTurnProbe(endProbe);
+                            LogSmartTurnProbe(endProbe, activeUtteranceId);
                             SmartTurnProbed?.Invoke(endProbe);
                         }
 
@@ -1372,9 +1372,13 @@ public sealed class PersistentVoiceClient : IDisposable
                         {
                             if (cmd.Metrics is { } committedMetrics)
                             {
-                                LogUtteranceMetrics(committedMetrics, cmd.EndpointLatencyMs, cmd.SmartTurnProbe);
+                                LogUtteranceMetrics(committedMetrics, cmd.EndpointLatencyMs, cmd.SmartTurnProbe, cmd.UtteranceId);
                                 UtteranceMetricsCommitted?.Invoke(committedMetrics);
                             }
+                            _telemetry.RecordEvent("voice.speech_stopped", 0, new Dictionary<string, object?>
+                            {
+                                ["utterance_id"] = cmd.UtteranceId
+                            });
                             SpeechStopped?.Invoke(cmd.EndpointLatencyMs, cmd.Metrics, cmd.SmartTurnProbe);
                         }
                     }
@@ -1827,6 +1831,7 @@ public sealed class PersistentVoiceClient : IDisposable
         (string ItemId, string Transcript, SpeechUtteranceMetrics? Metrics)? completedToEmit = null;
         (string? Code, string Message, string? ItemId)? errorToEmit = null;
         PartialASRShadowEvaluation? shadowEvalToEmit = null;
+        string? shadowEvalUtteranceId = null;
         int? emptyCompletedRawLength = null;
         TaskCompletionSource? completedToSignal = null;
 
@@ -1972,7 +1977,10 @@ public sealed class PersistentVoiceClient : IDisposable
                             break;
 
                         if (turnContext?.ShadowSnapshot is { } shadowSnapshot)
+                        {
                             shadowEvalToEmit = PartialASRShadowEvaluator.Evaluate(shadowSnapshot, trimmed, completedAt);
+                            shadowEvalUtteranceId = !string.IsNullOrEmpty(ctx.UtteranceId) ? ctx.UtteranceId : eventItemId;
+                        }
 
                         completedToEmit = (eventItemId, trimmed, resolvedMetrics);
                         toEmit = new VoiceTranscriptEvent(
@@ -2015,7 +2023,10 @@ public sealed class PersistentVoiceClient : IDisposable
                                 if (trimmed.Length > 0 && trimmed.Length <= MaxTranscriptChars)
                                 {
                                     if (turnContext?.ShadowSnapshot is { } shadowSnapshot)
+                                    {
                                         shadowEvalToEmit = PartialASRShadowEvaluator.Evaluate(shadowSnapshot, trimmed, completedAt);
+                                        shadowEvalUtteranceId = !string.IsNullOrEmpty(resolvedItemId) ? resolvedItemId : turnContext.UtteranceId;
+                                    }
 
                                     completedToEmit = (resolvedItemId, trimmed, resolvedMetrics);
                                     string uttId = resolvedItemId.Length > 0 ? resolvedItemId : $"utt-{Interlocked.Increment(ref _utteranceSeq)}";
@@ -2093,7 +2104,7 @@ public sealed class PersistentVoiceClient : IDisposable
         {
             if (shadowEvalToEmit is { } shadowEval)
             {
-                LogPartialShadowEval(shadowEval);
+                LogPartialShadowEval(shadowEval, shadowEvalUtteranceId);
                 PartialShadowEvaluated?.Invoke(shadowEval);
             }
 
@@ -2732,9 +2743,13 @@ public sealed class PersistentVoiceClient : IDisposable
         {
             if (metrics is not null)
             {
-                LogUtteranceMetrics(metrics, endpointLatencyMs, smartTurnProbe);
+                LogUtteranceMetrics(metrics, endpointLatencyMs, smartTurnProbe, utteranceId);
                 UtteranceMetricsCommitted?.Invoke(metrics);
             }
+            _telemetry.RecordEvent("voice.speech_stopped", 0, new Dictionary<string, object?>
+            {
+                ["utterance_id"] = utteranceId
+            });
             SpeechStopped?.Invoke(endpointLatencyMs, metrics, smartTurnProbe);
         }
     }
@@ -2763,7 +2778,7 @@ public sealed class PersistentVoiceClient : IDisposable
         });
     }
 
-    private void LogSmartTurnProbe(SmartTurnProbeResult probe)
+    private void LogSmartTurnProbe(SmartTurnProbeResult probe, string? utteranceId = null)
     {
         var fields = new Dictionary<string, object?>
         {
@@ -2772,6 +2787,8 @@ public sealed class PersistentVoiceClient : IDisposable
             ["decision"] = probe.Decision,
             ["early_stepped_commit"] = probe.EarlySteppedCommit
         };
+        if (!string.IsNullOrWhiteSpace(utteranceId))
+            fields["utterance_id"] = utteranceId.Trim();
         if (probe.Probability is { } prob)
         {
             double rounded = Math.Round(prob, 4);
@@ -2784,7 +2801,8 @@ public sealed class PersistentVoiceClient : IDisposable
     private void LogUtteranceMetrics(
         SpeechUtteranceMetrics metrics,
         double? endpointLatencyMs,
-        SmartTurnProbeResult? smartTurnProbe)
+        SmartTurnProbeResult? smartTurnProbe,
+        string? utteranceId = null)
     {
         var fields = new Dictionary<string, object?>
         {
@@ -2795,6 +2813,8 @@ public sealed class PersistentVoiceClient : IDisposable
             ["frame_count"] = metrics.FrameCount,
             ["early_stepped_commit"] = smartTurnProbe?.EarlySteppedCommit ?? false
         };
+        if (!string.IsNullOrWhiteSpace(utteranceId))
+            fields["utterance_id"] = utteranceId.Trim();
         if (endpointLatencyMs is { } lat)
             fields["endpoint_latency_ms"] = Math.Round(lat, 1);
         double? trailing = smartTurnProbe?.TrailingSilenceMs ?? endpointLatencyMs;
@@ -2805,7 +2825,7 @@ public sealed class PersistentVoiceClient : IDisposable
         _telemetry.RecordEvent("vad.utterance_metrics", 0, fields);
     }
 
-    private void LogPartialShadowEval(PartialASRShadowEvaluation eval)
+    private void LogPartialShadowEval(PartialASRShadowEvaluation eval, string? utteranceId = null)
     {
         var fields = new Dictionary<string, object?>
         {
@@ -2815,6 +2835,8 @@ public sealed class PersistentVoiceClient : IDisposable
             ["prefix_match"] = eval.PrefixMatch,
             ["speculative_lead_ms"] = Math.Round(eval.SpeculativeLeadMs, 1)
         };
+        if (!string.IsNullOrWhiteSpace(utteranceId))
+            fields["utterance_id"] = utteranceId.Trim();
         if (eval.CommitToFinalMs is { } commitMs)
             fields["commit_to_final_ms"] = Math.Round(commitMs, 1);
         if (eval.LastVoicedToFinalMs is { } voicedMs)

@@ -35,8 +35,16 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
 
     private static readonly HashSet<string> ReservedFieldKeys = new(StringComparer.Ordinal)
     {
-        "ts", "sid", "turn", "elapsed_ms", "mono_ns", "event"
+        "ts", "seq", "sid", "turn", "elapsed_ms", "session_elapsed_ms", "mono_ns", "event"
     };
+
+    /// <summary>Canonical multi-round LLM lineage call ID (<c>tNNN-rMM</c>, aligned 1:1 with macOS PR #96).</summary>
+    public static string FormatCallId(int turn, int round) =>
+        $"t{Math.Max(0, turn):000}-r{Math.Max(1, round):00}";
+
+    /// <summary>Canonical voice utterance lineage ID (<c>uNNN</c>, aligned 1:1 with macOS PR #96).</summary>
+    public static string FormatUtteranceId(long sequence) =>
+        $"u{Math.Max(1, sequence):000}";
 
     internal static bool? IsRunningUnderTestHarnessOverride { get; set; }
 
@@ -76,7 +84,8 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
 
     private sealed record TelemetryEventEntry(
         DateTimeOffset TimestampUtc,
-        long ElapsedMs,
+        long Seq,
+        double ElapsedMs,
         int Turn,
         string EventType,
         Dictionary<string, object?> Fields);
@@ -89,7 +98,7 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
         string RelativePath,
         string FullPath,
         int ByteLength,
-        long ElapsedMs);
+        double ElapsedMs);
 
     private readonly object _gate = new();
     private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
@@ -99,6 +108,7 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
     private readonly string _framesDirName;
     private readonly List<TelemetryEventEntry> _events = [];
     private readonly List<SavedFrameEntry> _frames = [];
+    private long _seq;
     private bool _disposed;
 
     public TelemetryLogger(
@@ -141,27 +151,48 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
         if (string.IsNullOrWhiteSpace(eventType))
             return;
 
+        // PR #96 P1-1: Capture caller timestamp, monotonic ns, and 0.1ms session-relative elapsed on caller thread,
+        // preserving any caller-supplied domain `elapsed_ms` (e.g. sleep/warmup/settle durations) while always
+        // emitting `session_elapsed_ms`, then serialize `seq` allocation + JSON write strictly inside _gate for FIFO seq!
         DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
-        long elapsedMs = _stopwatch.ElapsedMilliseconds;
+        double sessionElapsedMs = Math.Round(_stopwatch.Elapsed.TotalMilliseconds, 1, MidpointRounding.AwayFromZero);
         long monoNs = QAAudioFixtureSource.MonotonicNowNs();
+        object? domainElapsedMs = null;
         var copiedFields = new Dictionary<string, object?>(StringComparer.Ordinal);
         if (fields is not null)
         {
             foreach (var kv in fields)
             {
-                if (!string.IsNullOrWhiteSpace(kv.Key) && !ReservedFieldKeys.Contains(kv.Key))
+                if (string.IsNullOrWhiteSpace(kv.Key))
+                    continue;
+                if (string.Equals(kv.Key, "elapsed_ms", StringComparison.Ordinal))
+                {
+                    domainElapsedMs = kv.Value;
+                    continue;
+                }
+                if (!ReservedFieldKeys.Contains(kv.Key))
                     copiedFields[kv.Key] = kv.Value;
             }
         }
-
-        string jsonLine = SerializeEventLine(nowUtc, SessionId, turn, elapsedMs, monoNs, eventType, copiedFields);
 
         lock (_gate)
         {
             if (_disposed)
                 return;
 
-            _events.Add(new TelemetryEventEntry(nowUtc, elapsedMs, turn, eventType, copiedFields));
+            long seq = ++_seq;
+            string jsonLine = SerializeEventLine(
+                nowUtc,
+                seq,
+                SessionId,
+                turn,
+                domainElapsedMs,
+                sessionElapsedMs,
+                monoNs,
+                eventType,
+                copiedFields);
+
+            _events.Add(new TelemetryEventEntry(nowUtc, seq, sessionElapsedMs, turn, eventType, copiedFields));
             Directory.CreateDirectory(_telemetryDirectory);
             byte[] lineBytes = Utf8NoBom.GetBytes(jsonLine + "\n");
             using var fs = new FileStream(
@@ -180,7 +211,7 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
             return null;
 
         string safeTag = SanitizeToken(tag, "frame");
-        long elapsedMs = _stopwatch.ElapsedMilliseconds;
+        double elapsedMs = Math.Round(_stopwatch.Elapsed.TotalMilliseconds, 1, MidpointRounding.AwayFromZero);
 
         lock (_gate)
         {
@@ -356,9 +387,10 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
             sb.AppendLine("</div>");
             if (turnEvents.Length > 0)
             {
-                long firstMs = turnEvents[0].ElapsedMs;
-                long lastMs = turnEvents[^1].ElapsedMs;
-                sb.AppendLine($"        <div class=\"meta\"><span>t+{firstMs}ms .. t+{lastMs}ms ({Math.Max(0, lastMs - firstMs)}ms)</span></div>");
+                double firstMs = turnEvents[0].ElapsedMs;
+                double lastMs = turnEvents[^1].ElapsedMs;
+                double spanMs = Math.Round(Math.Max(0.0, lastMs - firstMs), 1, MidpointRounding.AwayFromZero);
+                sb.AppendLine(FormattableString.Invariant($"        <div class=\"meta\"><span>t+{firstMs:0.#}ms .. t+{lastMs:0.#}ms ({spanMs:0.#}ms)</span></div>"));
             }
             sb.AppendLine("      </div>");
 
@@ -534,9 +566,11 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
 
     private static string SerializeEventLine(
         DateTimeOffset tsUtc,
+        long seq,
         string sid,
         int turn,
-        long elapsedMs,
+        object? domainElapsedMs,
+        double sessionElapsedMs,
         long monoNs,
         string eventType,
         Dictionary<string, object?> fields)
@@ -546,9 +580,15 @@ public sealed class TelemetryLogger : ITelemetrySink, IDisposable
         {
             writer.WriteStartObject();
             writer.WriteString("ts", tsUtc.ToString("O"));
+            writer.WriteNumber("seq", seq);
             writer.WriteString("sid", sid);
             writer.WriteNumber("turn", turn);
-            writer.WriteNumber("elapsed_ms", elapsedMs);
+            writer.WritePropertyName("elapsed_ms");
+            if (domainElapsedMs is not null)
+                WriteJsonValue(writer, domainElapsedMs, depth: 0);
+            else
+                writer.WriteNumberValue(sessionElapsedMs);
+            writer.WriteNumber("session_elapsed_ms", sessionElapsedMs);
             writer.WriteNumber("mono_ns", monoNs);
             writer.WriteString("event", eventType);
 

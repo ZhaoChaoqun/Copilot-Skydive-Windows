@@ -138,6 +138,7 @@ public sealed partial class AgentSession : IDisposable
     private readonly UnactedVoiceFragmentBuffer _unactedVoiceBuffer = new();
     private string? _activeTurnInputSource;
     private string? _activeTurnRawVoicePrompt;
+    private string? _activeTurnVoiceUtteranceId;
     private DateTimeOffset? _activeTurnStartedAtUtc;
     private string? _activeTurnTaskId;
 
@@ -857,7 +858,9 @@ public sealed partial class AgentSession : IDisposable
         bool fromVoice,
         CancellationToken externalCt,
         PromotedSpeculativeContext? promotedSpeculative,
-        bool forceFreshCapture)
+        bool forceFreshCapture,
+        string? voiceUtteranceId = null,
+        IReadOnlyList<string>? explicitUtteranceIds = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         userInput ??= string.Empty;
@@ -878,15 +881,22 @@ public sealed partial class AgentSession : IDisposable
         Guid? previousPromotedSpeculativeId;
         bool invalidatedPrewarmedFrame = forceFreshCapture;
         string effectivePrompt;
+        IReadOnlyList<string> turnUtteranceIds = [];
 
-        // PR #86: Clear preempted utterance IDs under _voiceStateGate, then atomically read & clear
+        // PR #86 + PR #96: Clear preempted utterance IDs under _voiceStateGate, then atomically read & clear
         // _hasDeferredPreemptedVoiceFragments inside _turnControlGate right beside _unactedVoiceBuffer (zero race window!).
+        string? resolvedVoiceUid = string.IsNullOrWhiteSpace(voiceUtteranceId) ? null : voiceUtteranceId.Trim();
         lock (_voiceStateGate)
         {
+            if (fromVoice && resolvedVoiceUid is null)
+                resolvedVoiceUid = _activeVoiceTelemetryUtteranceId;
+            _activeVoiceTelemetryUtteranceId = null;
             _preemptedUtteranceIds.Clear();
             _preemptedUtteranceOrder.Clear();
             _pendingAnonymousPreemptedFinalCount = 0;
         }
+        if (fromVoice && resolvedVoiceUid is null && (explicitUtteranceIds is null || explicitUtteranceIds.Count == 0))
+            resolvedVoiceUid = TelemetryLogger.FormatUtteranceId(Interlocked.Increment(ref _telemetryUtteranceSeq));
 
         lock (_turnControlGate)
         {
@@ -901,6 +911,7 @@ public sealed partial class AgentSession : IDisposable
                 : null;
             bool previousWasUnactedVoiceTurn = false;
             string? previousRawVoicePrompt = _activeTurnRawVoicePrompt;
+            string? previousVoiceUid = _activeTurnVoiceUtteranceId;
             DateTimeOffset? previousStartedAtUtc = _activeTurnStartedAtUtc;
 
             if (previousTurn is not null)
@@ -956,25 +967,32 @@ public sealed partial class AgentSession : IDisposable
                         });
                     }
                     effectivePrompt = trimmedInput;
+                    turnUtteranceIds = explicitUtteranceIds is { Count: > 0 }
+                        ? explicitUtteranceIds
+                        : (resolvedVoiceUid is not null ? [resolvedVoiceUid] : []);
                 }
                 else
                 {
                     if (previousWasUnactedVoiceTurn && !string.IsNullOrWhiteSpace(previousRawVoicePrompt))
                     {
-                        _unactedVoiceBuffer.Record(previousRawVoicePrompt, previousStartedAtUtc ?? nowUtc, nowUtc);
+                        _unactedVoiceBuffer.Record(previousRawVoicePrompt, previousStartedAtUtc ?? nowUtc, nowUtc, previousVoiceUid);
                     }
                     else if (!hadDeferredFragments)
                     {
                         _unactedVoiceBuffer.Clear();
                     }
 
-                    var composed = _unactedVoiceBuffer.ComposePrompt(trimmedInput, nowUtc);
+                    var composed = _unactedVoiceBuffer.ComposePromptWithLineage(trimmedInput, resolvedVoiceUid, nowUtc);
                     effectivePrompt = composed.Prompt;
+                    turnUtteranceIds = explicitUtteranceIds is { Count: > 0 }
+                        ? explicitUtteranceIds
+                        : composed.UtteranceIds;
                     if (composed.CoalescedCount > 0)
                     {
                         var coalesceFields = new Dictionary<string, object?>
                         {
-                            ["fragment_count"] = composed.CoalescedCount
+                            ["fragment_count"] = composed.CoalescedCount,
+                            ["utterance_ids"] = turnUtteranceIds
                         };
                         if (hadDeferredFragments)
                             coalesceFields["deferred_before_submit"] = true;
@@ -982,11 +1000,13 @@ public sealed partial class AgentSession : IDisposable
                     }
                 }
                 _activeTurnRawVoicePrompt = trimmedInput;
+                _activeTurnVoiceUtteranceId = resolvedVoiceUid ?? (turnUtteranceIds.Count > 0 ? turnUtteranceIds[^1] : null);
             }
             else
             {
                 _unactedVoiceBuffer.Clear();
                 _activeTurnRawVoicePrompt = null;
+                _activeTurnVoiceUtteranceId = null;
                 effectivePrompt = trimmedInput;
             }
 
@@ -1090,6 +1110,8 @@ public sealed partial class AgentSession : IDisposable
                 string nowIso = _clock().ToString("O");
                 startFields["speech_end"] = nowIso;
                 startFields["stt_final"] = nowIso;
+                if (turnUtteranceIds.Count > 0)
+                    startFields["utterance_ids"] = turnUtteranceIds;
             }
             if (promotedSpeculative is not null)
                 startFields["speculative"] = true;
@@ -1250,7 +1272,9 @@ public sealed partial class AgentSession : IDisposable
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                stepsExecuted = step + 1;
+                int round = step + 1;
+                string callId = TelemetryLogger.FormatCallId(currentTurn.TurnId, round);
+                stepsExecuted = round;
                 UpdateSnapshot(s => s with
                 {
                     State = AgentSessionState.Thinking,
@@ -1643,6 +1667,8 @@ public sealed partial class AgentSession : IDisposable
                             firstTtfbMs = stepTtfbMs;
                         _telemetry.RecordEvent("protocol.timing", currentTurn.TurnId, new Dictionary<string, object?>
                         {
+                            ["round"] = round,
+                            ["call_id"] = callId,
                             ["stage"] = "first_token",
                             ["command_protocol"] = SkydiveWireProtocol.CanonicalProtocolLabel,
                             ["latency_ms"] = stepTtfbMs,
@@ -1784,9 +1810,14 @@ public sealed partial class AgentSession : IDisposable
                         ProcessStreamedCommands(trailing);
                 }
 
+                string rawWireFull = stepRawWire.ToString();
+                bool rawWireTruncated = rawWireFull.Length > 4000;
+                string rawWireLogged = rawWireTruncated ? rawWireFull[..4000] : rawWireFull;
                 _telemetry.RecordEvent("model.turn", currentTurn.TurnId, new Dictionary<string, object?>
                 {
-                    ["step"] = step + 1,
+                    ["step"] = round,
+                    ["round"] = round,
+                    ["call_id"] = callId,
                     ["is_continuation"] = isContinuation,
                     ["ttfb_ms"] = stepTtfbMs >= 0 ? stepTtfbMs : modelSw.ElapsedMilliseconds,
                     ["model_ms"] = modelSw.ElapsedMilliseconds,
@@ -1794,7 +1825,8 @@ public sealed partial class AgentSession : IDisposable
                     ["response_id"] = outcome.ResponseId,
                     ["images_count"] = nextImages.Count,
                     ["commands_parsed"] = parsedCommands.Count,
-                    ["raw_wire"] = stepRawWire.ToString()
+                    ["raw_wire"] = rawWireLogged,
+                    ["raw_wire_truncated"] = rawWireTruncated
                 });
 
                 // Plain text / prose-only reply (zero non-prose Wire commands parsed).
@@ -1873,6 +1905,8 @@ public sealed partial class AgentSession : IDisposable
                         loggedFirstCommandDispatch = true;
                         _telemetry.RecordEvent("protocol.timing", currentTurn.TurnId, new Dictionary<string, object?>
                         {
+                            ["round"] = round,
+                            ["call_id"] = callId,
                             ["stage"] = "first_command_dispatch",
                             ["command_protocol"] = SkydiveWireProtocol.CanonicalProtocolLabel,
                             ["latency_ms"] = modelSw.ElapsedMilliseconds,
@@ -2841,7 +2875,9 @@ public sealed partial class AgentSession : IDisposable
 
                     _telemetry.RecordEvent("tool.exec", currentTurn.TurnId, new Dictionary<string, object?>
                     {
-                        ["step"] = step + 1,
+                        ["step"] = round,
+                        ["round"] = round,
+                        ["call_id"] = callId,
                         ["tool"] = cmd.ToolName,
                         ["raw_line"] = cmd.RawLine,
                         ["ok"] = result.Ok,
@@ -3362,6 +3398,24 @@ public sealed partial class AgentSession : IDisposable
                     launcherVerificationUsesSnapshot = false;
                     preHotkeyLauncherSnapshot = null;
                 }
+
+                // PR #96: Record structured continuation.input lineage event for the upcoming round (tNNN-rMM).
+                int nextRound = round + 1;
+                string nextCallId = TelemetryLogger.FormatCallId(currentTurn.TurnId, nextRound);
+                string contTrigger = transitionRecheck is not null
+                    ? "transition_recheck"
+                    : (stopErrorSelfHeal ? "stop_error_self_heal" : "continuation");
+                _telemetry.RecordEvent("continuation.input", currentTurn.TurnId, new Dictionary<string, object?>
+                {
+                    ["round"] = nextRound,
+                    ["call_id"] = nextCallId,
+                    ["trigger"] = contTrigger,
+                    ["screenshot_count"] = continuationImages.Count,
+                    ["screenshot_deduped"] = omittedUnchangedSleepScreenshot,
+                    ["recalled_only"] = recalledOnly,
+                    ["picture_w"] = activeFrame?.ImageWidth ?? 0,
+                    ["picture_h"] = activeFrame?.ImageHeight ?? 0
+                });
 
                 nextImages = continuationImages;
                 isContinuation = true;

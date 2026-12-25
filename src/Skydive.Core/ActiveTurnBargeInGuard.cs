@@ -397,13 +397,14 @@ public sealed class ActiveTurnBargeInGuard
     }
 }
 
-public sealed record UnactedVoiceFragment(string Text, DateTimeOffset CapturedAtUtc);
+public sealed record UnactedVoiceFragment(string Text, DateTimeOffset CapturedAtUtc, string? UtteranceId = null);
 
 /// <summary>
 /// Captures bounded un-acted voice fragments from in-flight turns silently interrupted before
 /// executing any external action or VFS patch (e.g. rapid consecutive spoken utterances during TTFT),
 /// coalescing up to 4 fragments within 10s into `[Earlier unexecuted voice]: ... / [Latest voice]: ...`
-/// while discarding buffered fragments on explicit stop/cancel/abort utterances (aligned 1:1 with macOS PR #47).
+/// while keeping co-stored <see cref="UnactedVoiceFragment.UtteranceId"/> lineage strictly in lockstep
+/// across pruning, expiry, popping, and coalescing (aligned 1:1 with macOS PR #47 + PR #96).
 /// </summary>
 public sealed class UnactedVoiceFragmentBuffer
 {
@@ -432,7 +433,7 @@ public sealed class UnactedVoiceFragmentBuffer
         _entries.RemoveAll(e => (nowUtc - e.CapturedAtUtc).TotalSeconds > MaxWindowSeconds);
     }
 
-    public void Record(string rawText, DateTimeOffset capturedAtUtc, DateTimeOffset nowUtc)
+    public void Record(string rawText, DateTimeOffset capturedAtUtc, DateTimeOffset nowUtc, string? utteranceId = null)
     {
         PruneExpired(nowUtc);
         string trimmed = (rawText ?? string.Empty).Trim();
@@ -443,7 +444,8 @@ public sealed class UnactedVoiceFragmentBuffer
         if ((nowUtc - capturedAtUtc).TotalSeconds > MaxWindowSeconds)
             return;
 
-        _entries.Add(new UnactedVoiceFragment(trimmed, capturedAtUtc));
+        string? cleanUid = string.IsNullOrWhiteSpace(utteranceId) ? null : utteranceId.Trim();
+        _entries.Add(new UnactedVoiceFragment(trimmed, capturedAtUtc, cleanUid));
         if (_entries.Count > MaxFragments)
             _entries.RemoveRange(0, _entries.Count - MaxFragments);
     }
@@ -452,32 +454,55 @@ public sealed class UnactedVoiceFragmentBuffer
         string rawLatestVoice,
         DateTimeOffset nowUtc)
     {
+        var full = ComposePromptWithLineage(rawLatestVoice, latestUtteranceId: null, nowUtc);
+        return (full.Prompt, full.CoalescedCount, full.DiscardedCount);
+    }
+
+    public (string Prompt, int CoalescedCount, int DiscardedCount, IReadOnlyList<string> UtteranceIds) ComposePromptWithLineage(
+        string rawLatestVoice,
+        string? latestUtteranceId,
+        DateTimeOffset nowUtc)
+    {
         PruneExpired(nowUtc);
         string latest = (rawLatestVoice ?? string.Empty).Trim();
+        string? cleanLatestUid = string.IsNullOrWhiteSpace(latestUtteranceId) ? null : latestUtteranceId.Trim();
+
         if (ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(latest))
         {
             int discarded = _entries.Count;
             _entries.Clear();
-            return (latest, 0, discarded);
+            return (latest, 0, discarded, cleanLatestUid is not null ? [cleanLatestUid] : []);
         }
 
+        var ids = new List<string>(_entries.Count + 1);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in _entries)
+        {
+            if (!string.IsNullOrEmpty(entry.UtteranceId) && seen.Add(entry.UtteranceId))
+                ids.Add(entry.UtteranceId);
+        }
+        if (!string.IsNullOrEmpty(cleanLatestUid) && seen.Add(cleanLatestUid))
+            ids.Add(cleanLatestUid);
+
         if (_entries.Count == 0)
-            return (latest, 0, 0);
+            return (latest, 0, 0, ids);
 
         string earlier = string.Join(" | ", _entries.Select(static e => e.Text));
         string prompt = $"[Earlier unexecuted voice]: {earlier}\n[Latest voice]: {latest}";
-        return (prompt, _entries.Count, 0);
+        return (prompt, _entries.Count, 0, ids);
     }
 
-    public string? PopLatest(DateTimeOffset nowUtc)
+    public UnactedVoiceFragment? PopLatestFragment(DateTimeOffset nowUtc)
     {
         PruneExpired(nowUtc);
         if (_entries.Count == 0)
             return null;
-        string latest = _entries[^1].Text;
+        UnactedVoiceFragment latest = _entries[^1];
         _entries.RemoveAt(_entries.Count - 1);
         return latest;
     }
+
+    public string? PopLatest(DateTimeOffset nowUtc) => PopLatestFragment(nowUtc)?.Text;
 
     public void Clear() => _entries.Clear();
 

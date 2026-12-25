@@ -84,6 +84,7 @@ await Skydive.Core.Tests.QAAudioFixtureBridgeTests.RunAsync(Check);
 await Skydive.Core.Tests.V120SearchTransitionAndShadowTests.RunAsync(Check);
 await Skydive.Core.Tests.V121ColorsVoiceAndShadowTests.RunAsync(Check);
 await Skydive.Core.Tests.V121VirtualCursorDecouplingTests.RunAsync(Check);
+await Skydive.Core.Tests.V122TelemetryLineageTests.RunAsync(Check);
 await Skydive.Core.Tests.ArchitectureContractTests.RunAsync(Check);
 
 // Eval suite dry-run & storage isolation verification

@@ -54,6 +54,8 @@ public sealed partial class AgentSession
     private bool _awaitingVoiceUtteranceFinal;
     private string _transcriptBuffer = string.Empty;
     private string? _activeUtteranceId;
+    private long _telemetryUtteranceSeq;
+    private string? _activeVoiceTelemetryUtteranceId;
     private readonly HashSet<string> _cancelledUtteranceIds = new(StringComparer.Ordinal);
     private readonly Queue<string> _cancelledUtteranceOrder = new();
     private readonly HashSet<string> _stoppedOrSupersededUtteranceIds = new(StringComparer.Ordinal);
@@ -393,15 +395,18 @@ public sealed partial class AgentSession
 
     public void OnVoiceSpeechStarted(string? utteranceId = null)
     {
-        _ = utteranceId;
         CancellationTokenSource? watchdogToCancel;
         bool shouldClearHud = false;
+        string? assignedTelemetryUid = null;
 
         lock (_voiceStateGate)
         {
             if (!_voiceSessionActive || _voiceMuted)
                 return;
             watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
+            assignedTelemetryUid = !string.IsNullOrWhiteSpace(utteranceId)
+                ? utteranceId.Trim()
+                : TelemetryLogger.FormatUtteranceId(Interlocked.Increment(ref _telemetryUtteranceSeq));
             if (!HasActiveTurn && !IsPromotingSpeculative)
             {
                 bool preemptedAwaitingFinal = _awaitingVoiceUtteranceFinal;
@@ -418,9 +423,18 @@ public sealed partial class AgentSession
                 _voiceUtteranceActive = true;
                 _awaitingVoiceUtteranceFinal = false;
                 _activeUtteranceId = null;
+                _activeVoiceTelemetryUtteranceId = assignedTelemetryUid;
                 _transcriptBuffer = string.Empty;
                 shouldClearHud = true;
             }
+        }
+
+        if (!string.IsNullOrEmpty(assignedTelemetryUid))
+        {
+            _telemetry.RecordEvent("voice.speech_started", Snapshot.TurnId, new Dictionary<string, object?>
+            {
+                ["utterance_id"] = assignedTelemetryUid
+            });
         }
 
         TryCancel(watchdogToCancel);
@@ -525,6 +539,7 @@ public sealed partial class AgentSession
         // Atomically claim the entire deferred batch under _turnControlGate so concurrent watchdog + empty_final
         // callers can NEVER double-pop or launch competing SubmitTurnAsync calls!
         string? composedPrompt = null;
+        IReadOnlyList<string> flushedUtteranceIds = [];
         int totalBuffered = 0;
         lock (_turnControlGate)
         {
@@ -534,17 +549,18 @@ public sealed partial class AgentSession
             DateTimeOffset now = _clock();
             _unactedVoiceBuffer.PruneExpired(now);
             totalBuffered = _unactedVoiceBuffer.Count;
-            string? latest = _unactedVoiceBuffer.PopLatest(now);
-            if (string.IsNullOrEmpty(latest))
+            UnactedVoiceFragment? latest = _unactedVoiceBuffer.PopLatestFragment(now);
+            if (latest is null || string.IsNullOrEmpty(latest.Text))
             {
                 _hasDeferredPreemptedVoiceFragments = false;
                 return null;
             }
 
-            // Re-compose remaining earlier entries ahead of latest and clear buffer atomically so no concurrent
-            // caller can steal a second fragment!
-            var composed = _unactedVoiceBuffer.ComposePrompt(latest, now);
+            // Re-compose remaining earlier entries ahead of latest (preserving full utterance_id lineage!)
+            // and clear buffer atomically so no concurrent caller can steal a second fragment!
+            var composed = _unactedVoiceBuffer.ComposePromptWithLineage(latest.Text, latest.UtteranceId, now);
             composedPrompt = composed.Prompt;
+            flushedUtteranceIds = composed.UtteranceIds;
             _unactedVoiceBuffer.Clear();
             _hasDeferredPreemptedVoiceFragments = false;
         }
@@ -569,18 +585,27 @@ public sealed partial class AgentSession
             lock (_turnControlGate)
             {
                 DateTimeOffset now = _clock();
-                _unactedVoiceBuffer.Record(composedPrompt!, now, now);
+                _unactedVoiceBuffer.Record(composedPrompt!, now, now, flushedUtteranceIds.Count > 0 ? flushedUtteranceIds[^1] : null);
                 _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
             }
             return null;
         }
 
-        _telemetry.RecordEvent("voice.deferred_fragments_flushed", Snapshot.TurnId, new Dictionary<string, object?>
+        var flushFields = new Dictionary<string, object?>
         {
             ["reason"] = reason,
             ["fragment_count"] = totalBuffered
-        });
-        return await SubmitTurnAsync(composedPrompt!, fromVoice: true, ct).ConfigureAwait(false);
+        };
+        if (flushedUtteranceIds.Count > 0)
+            flushFields["utterance_ids"] = flushedUtteranceIds;
+        _telemetry.RecordEvent("voice.deferred_fragments_flushed", Snapshot.TurnId, flushFields);
+        return await SubmitTurnCoreAsync(
+            composedPrompt!,
+            fromVoice: true,
+            ct,
+            promotedSpeculative: null,
+            forceFreshCapture: false,
+            explicitUtteranceIds: flushedUtteranceIds).ConfigureAwait(false);
     }
 
     public void OnVoicePartialTranscript(string text, string? itemId = null)
@@ -670,6 +695,7 @@ public sealed partial class AgentSession
     {
         string currentPartial;
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        string? stoppedTelemetryUid = null;
         bool shouldTransition;
 
         lock (_voiceStateGate)
@@ -688,7 +714,16 @@ public sealed partial class AgentSession
                     _activeUtteranceId = normalizedItemId;
                 }
             }
+            stoppedTelemetryUid = normalizedItemId ?? _activeVoiceTelemetryUtteranceId;
             currentPartial = _transcriptBuffer;
+        }
+
+        if (!string.IsNullOrEmpty(stoppedTelemetryUid))
+        {
+            _telemetry.RecordEvent("voice.speech_stopped", Snapshot.TurnId, new Dictionary<string, object?>
+            {
+                ["utterance_id"] = stoppedTelemetryUid
+            });
         }
 
         if (!shouldTransition)
@@ -966,6 +1001,7 @@ public sealed partial class AgentSession
                     _awaitingVoiceUtteranceFinal = false;
                     _voiceUtteranceActive = false;
                     _activeUtteranceId = null;
+                    _activeVoiceTelemetryUtteranceId = null;
                     _transcriptBuffer = string.Empty;
                     watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
                 }
@@ -1007,20 +1043,23 @@ public sealed partial class AgentSession
             return null;
         }
 
-        // 2b. PR #86: Defer & coalesce preempted utterance A's Final when newer speech B is already active
-        // (and no active turn is running), so comma-pause turn splits launch zero doomed LLM turns!
+        // 2b. PR #86 + PR #96: Defer & coalesce preempted utterance A's Final when newer speech B is already active
+        // (preserving immutable utterance_id lineage across deferred fragments!).
         bool isPreemptedOlderUtterance = false;
         bool snapshotUtteranceActive = false;
         bool snapshotAwaitingFinal = false;
-        if (!HasActiveTurn && !IsPromotingSpeculative)
+        string? immutableTelemetryUid;
+        lock (_voiceStateGate)
         {
-            lock (_voiceStateGate)
+            immutableTelemetryUid = normalizedItemId ?? _activeVoiceTelemetryUtteranceId;
+            if (!HasActiveTurn && !IsPromotingSpeculative)
             {
                 isPreemptedOlderUtterance = ConsumePreemptedOlderUtteranceMatchLocked(normalizedItemId);
                 snapshotUtteranceActive = _voiceUtteranceActive;
                 snapshotAwaitingFinal = _awaitingVoiceUtteranceFinal;
             }
         }
+        immutableTelemetryUid ??= TelemetryLogger.FormatUtteranceId(Interlocked.Increment(ref _telemetryUtteranceSeq));
 
         if (isPreemptedOlderUtterance)
         {
@@ -1037,7 +1076,8 @@ public sealed partial class AgentSession
                     _telemetry.RecordEvent("voice.unacted_discarded", Snapshot.TurnId, new Dictionary<string, object?>
                     {
                         ["reason"] = "explicit_cancel",
-                        ["discarded_count"] = discardedBuffered
+                        ["discarded_count"] = discardedBuffered,
+                        ["utterance_id"] = immutableTelemetryUid
                     });
                 }
             }
@@ -1047,7 +1087,7 @@ public sealed partial class AgentSession
                 lock (_turnControlGate)
                 {
                     DateTimeOffset now = _clock();
-                    _unactedVoiceBuffer.Record(finalPrompt, now, now);
+                    _unactedVoiceBuffer.Record(finalPrompt, now, now, immutableTelemetryUid);
                     bufferedCount = _unactedVoiceBuffer.Count;
                     _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
                 }
@@ -1055,6 +1095,7 @@ public sealed partial class AgentSession
                 _telemetry.RecordEvent("voice.fragment_deferred_while_speaking", Snapshot.TurnId, new Dictionary<string, object?>
                 {
                     ["buffered_count"] = bufferedCount,
+                    ["utterance_id"] = immutableTelemetryUid,
                     ["voice_utterance_active"] = snapshotUtteranceActive,
                     ["awaiting_newer_final"] = snapshotAwaitingFinal
                 });
@@ -1104,8 +1145,13 @@ public sealed partial class AgentSession
                 _telemetry.RecordEvent("voice.barge_in_ignored", Snapshot.TurnId, ignoreFields);
                 return null;
             }
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false)
-                .ConfigureAwait(false);
+            return await SubmitTurnCoreAsync(
+                finalPrompt,
+                fromVoice: true,
+                ct,
+                promotedSpeculative: null,
+                forceFreshCapture: false,
+                voiceUtteranceId: immutableTelemetryUid).ConfigureAwait(false);
         }
 
         // 5. Idle noise-final drop (punctuation-only etc.) — also flush any deferred earlier voice fragment
@@ -1135,11 +1181,16 @@ public sealed partial class AgentSession
         // 6. TTFT-4 Final Verification Gate when a pending speculative turn exists!
         if (!HasActiveTurn && !IsPromotingSpeculative && HasPendingSpeculativeTurnForTesting)
         {
-            return await HandleFinalTranscriptWithPendingSpeculativeAsync(finalPrompt, ct).ConfigureAwait(false);
+            return await HandleFinalTranscriptWithPendingSpeculativeAsync(finalPrompt, ct, immutableTelemetryUid).ConfigureAwait(false);
         }
 
-        return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false)
-            .ConfigureAwait(false);
+        return await SubmitTurnCoreAsync(
+            finalPrompt,
+            fromVoice: true,
+            ct,
+            promotedSpeculative: null,
+            forceFreshCapture: false,
+            voiceUtteranceId: immutableTelemetryUid).ConfigureAwait(false);
     }
 
     private void ClearPendingVoiceTranscriptionHud(bool cancelAwaitingFinal)
@@ -1204,6 +1255,7 @@ public sealed partial class AgentSession
         lock (_voiceStateGate)
         {
             _activeUtteranceId = null;
+            _activeVoiceTelemetryUtteranceId = null;
             _cancelledUtteranceIds.Clear();
             _cancelledUtteranceOrder.Clear();
             _stoppedOrSupersededUtteranceIds.Clear();
@@ -1724,7 +1776,8 @@ public sealed partial class AgentSession
 
     private async Task<AgentTurnReport?> HandleFinalTranscriptWithPendingSpeculativeAsync(
         string finalPrompt,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? voiceUtteranceId = null)
     {
         PendingSpeculativeTurn? pending;
         SpeculativeLaunchStatus initialStatus;
@@ -1737,7 +1790,7 @@ public sealed partial class AgentSession
         }
 
         if (pending is null)
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false).ConfigureAwait(false);
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
 
         bool muted;
         lock (_voiceStateGate)
@@ -1890,12 +1943,15 @@ public sealed partial class AgentSession
             ResetSpeculativeMismatchBackoff();
 
             double headStartMs = Math.Round(Math.Max(0.0, (finalArrivedAtMonotonic - resolved.LaunchedAtMonotonic) * 1000.0), 1, MidpointRounding.AwayFromZero);
-            _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId + 1, new Dictionary<string, object?>
+            var specHitFields = new Dictionary<string, object?>
             {
                 ["hit"] = true,
                 ["head_start_ms"] = headStartMs,
                 ["buffered_chars"] = snapshot.BufferedCharCount
-            });
+            };
+            if (!string.IsNullOrEmpty(voiceUtteranceId))
+                specHitFields["utterance_id"] = voiceUtteranceId;
+            _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId + 1, specHitFields);
 
             var promotedContext = new PromotedSpeculativeContext(
                 snapshot,
@@ -1913,7 +1969,7 @@ public sealed partial class AgentSession
             }
 
             resolvedHandleIdForCleanup = null; // Ownership transfers atomically into SubmitTurnCoreAsync.
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: promotedContext, forceFreshCapture: false)
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: promotedContext, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (promotionCts.IsCancellationRequested)
