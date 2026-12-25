@@ -98,6 +98,7 @@ public sealed class HybridVadConfiguration
 {
     public const double DefaultSileroRmsPreGateThreshold = AcousticTurnOptions.DefaultRmsPreGateThreshold;
     public const double DefaultMinUtterancePeakRms = SkydiveEnvConfig.DefaultVadMinUtterancePeakRms;
+    public const int DefaultSmartTurnProbeSilenceMs = SkydiveEnvConfig.DefaultSmartTurnProbeSilenceMs;
     public const int DefaultEarlySmartTurnMinSilenceMs = SkydiveEnvConfig.DefaultSmartTurnEarlyMinSilenceMs;
     public const double DefaultEarlySmartTurnThreshold = SkydiveEnvConfig.DefaultSmartTurnEarlyThreshold;
 
@@ -111,17 +112,17 @@ public sealed class HybridVadConfiguration
     public int MinOnsetFrames { get; init; } = 2;
     public double MaxOnsetCrestFactor { get; init; } = 4.5;
     public double NoiseFloorMultiplier { get; init; } = 2.5;
-    public int SmartTurnProbeSilenceMs { get; init; } = 340;
+    public int SmartTurnProbeSilenceMs { get; init; } = DefaultSmartTurnProbeSilenceMs;
     public int SmartTurnRecheckIntervalMs { get; init; } = 150;
     public double SmartTurnThreshold { get; init; } = 0.50;
     /// <summary>
     /// Minimum trailing silence duration (ms) before running a stepped high-confidence early
-    /// Smart-Turn probe (default <c>220</c> ms). Active only when <c>&gt; 0</c> and <c>&lt; SmartTurnProbeSilenceMs</c> (PR #48).
+    /// Smart-Turn probe (default <c>380</c> ms, clearing 240-360ms comma pauses). Active only when <c>&gt; 0</c> and <c>&lt; SmartTurnProbeSilenceMs</c> (PR #48 + PR #86).
     /// </summary>
     public int EarlySmartTurnMinSilenceMs { get; init; } = DefaultEarlySmartTurnMinSilenceMs;
     /// <summary>
     /// Stricter completion probability threshold in <c>[0, 1]</c> required to commit early during
-    /// <c>[EarlySmartTurnMinSilenceMs, SmartTurnProbeSilenceMs)</c> (default <c>0.92</c>) (PR #48).
+    /// <c>[EarlySmartTurnMinSilenceMs, SmartTurnProbeSilenceMs)</c> (default <c>0.95</c>) (PR #48 + PR #86).
     /// </summary>
     public double EarlySmartTurnThreshold { get; init; } = DefaultEarlySmartTurnThreshold;
     public int SmartTurnMaxSilenceMs { get; init; } = 1200;
@@ -174,8 +175,17 @@ public sealed class HybridVadConfiguration
         Func<string, string?>? envReader = null)
     {
         ArgumentNullException.ThrowIfNull(baseConfig);
+        int probeSilenceMs = baseConfig.SmartTurnProbeSilenceMs;
+        int maxSilenceMs = baseConfig.SmartTurnMaxSilenceMs;
         int earlyMinMs = baseConfig.EarlySmartTurnMinSilenceMs;
         double earlyThreshold = baseConfig.EarlySmartTurnThreshold;
+
+        if (probeSilenceMs == DefaultSmartTurnProbeSilenceMs &&
+            SkydiveEnvConfig.ResolveSmartTurnProbeSilenceMsOverride(envReader) is { } envProbeMs)
+        {
+            probeSilenceMs = envProbeMs;
+            maxSilenceMs = Math.Max(maxSilenceMs, envProbeMs);
+        }
 
         if (earlyMinMs == DefaultEarlySmartTurnMinSilenceMs &&
             SkydiveEnvConfig.ResolveSmartTurnEarlyMinSilenceMsOverride(envReader) is { } envMinMs)
@@ -189,7 +199,9 @@ public sealed class HybridVadConfiguration
             earlyThreshold = Math.Max(baseConfig.ClampedSmartTurnThreshold, envThreshold);
         }
 
-        if (earlyMinMs == baseConfig.EarlySmartTurnMinSilenceMs &&
+        if (probeSilenceMs == baseConfig.SmartTurnProbeSilenceMs &&
+            maxSilenceMs == baseConfig.SmartTurnMaxSilenceMs &&
+            earlyMinMs == baseConfig.EarlySmartTurnMinSilenceMs &&
             Math.Abs(earlyThreshold - baseConfig.EarlySmartTurnThreshold) < 1e-12)
         {
             return baseConfig;
@@ -207,12 +219,12 @@ public sealed class HybridVadConfiguration
             MinOnsetFrames = baseConfig.MinOnsetFrames,
             MaxOnsetCrestFactor = baseConfig.MaxOnsetCrestFactor,
             NoiseFloorMultiplier = baseConfig.NoiseFloorMultiplier,
-            SmartTurnProbeSilenceMs = baseConfig.SmartTurnProbeSilenceMs,
+            SmartTurnProbeSilenceMs = Math.Max(0, probeSilenceMs),
             SmartTurnRecheckIntervalMs = baseConfig.SmartTurnRecheckIntervalMs,
             SmartTurnThreshold = baseConfig.SmartTurnThreshold,
             EarlySmartTurnMinSilenceMs = Math.Max(0, earlyMinMs),
             EarlySmartTurnThreshold = Math.Max(baseConfig.ClampedSmartTurnThreshold, Math.Clamp(earlyThreshold, 0.0, 1.0)),
-            SmartTurnMaxSilenceMs = baseConfig.SmartTurnMaxSilenceMs,
+            SmartTurnMaxSilenceMs = Math.Max(0, maxSilenceMs),
             SileroStartThreshold = baseConfig.SileroStartThreshold,
             SileroStopThreshold = baseConfig.SileroStopThreshold,
             NeuralMinSpeechMs = baseConfig.NeuralMinSpeechMs,

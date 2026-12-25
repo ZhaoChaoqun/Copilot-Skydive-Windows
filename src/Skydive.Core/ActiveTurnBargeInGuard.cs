@@ -469,6 +469,16 @@ public sealed class UnactedVoiceFragmentBuffer
         return (prompt, _entries.Count, 0);
     }
 
+    public string? PopLatest(DateTimeOffset nowUtc)
+    {
+        PruneExpired(nowUtc);
+        if (_entries.Count == 0)
+            return null;
+        string latest = _entries[^1].Text;
+        _entries.RemoveAt(_entries.Count - 1);
+        return latest;
+    }
+
     public void Clear() => _entries.Clear();
 
     public int ClearAndCount()

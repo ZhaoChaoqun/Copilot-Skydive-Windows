@@ -127,34 +127,35 @@ public static class SteppedSmartTurnAndPartialShadowTests
                 "PR48: prob=0.80 holds at 220ms (never commits 220..340ms) and commits at standard 360ms with EarlySteppedCommit=false");
         }
 
-        // 1c. Default 40ms cadence: Case A (0.95 -> 240ms), Case B (0.80 -> 360ms), Case C (hesitant 0.25/0.30/0.72 -> 520ms)
+        // 1c. PR #86 Default 40ms cadence: comma pauses (240..360ms) hold cleanly;
+        // Case A (0.95 -> 400ms early), Case B (0.80 -> 480ms standard), Case C (hesitant 0.25/0.30/0.72 -> 640ms)
         {
             byte[] speech = MakeSinePcm16(40, 0.06);
             byte[] floor = MakeSinePcm16(40, 0.002);
 
             var fastVad = new HybridVoiceActivityDetector(HybridVadConfiguration.Default, predictor: new SequencePredictor([0.95], 9.0));
             for (int i = 0; i < 4; i++) _ = fastVad.Process(speech);
-            bool pre240NoCommit = true;
-            for (int i = 0; i < 5; i++) if (fastVad.Process(floor).ShouldCommit) pre240NoCommit = false;
-            var earlyD = fastVad.Process(floor); // 240ms
-            bool caseA = pre240NoCommit && earlyD.ShouldCommit &&
+            bool pre400NoCommit = true;
+            for (int i = 0; i < 9; i++) if (fastVad.Process(floor).ShouldCommit) pre400NoCommit = false; // 40..360ms comma pauses hold!
+            var earlyD = fastVad.Process(floor); // 400ms (>= 380ms early stepped threshold)
+            bool caseA = pre400NoCommit && earlyD.ShouldCommit &&
                          earlyD.SmartTurnProbe is { EarlySteppedCommit: true } &&
-                         Math.Abs(earlyD.SmartTurnProbe.TrailingSilenceMs - 240.0) < 0.1;
+                         Math.Abs(earlyD.SmartTurnProbe.TrailingSilenceMs - 400.0) < 0.1;
 
             var stdVad = new HybridVoiceActivityDetector(HybridVadConfiguration.Default, predictor: new SequencePredictor([0.80, 0.80], 9.0));
             for (int i = 0; i < 4; i++) _ = stdVad.Process(speech);
-            bool pre360NoCommit = true;
-            for (int i = 0; i < 8; i++) if (stdVad.Process(floor).ShouldCommit) pre360NoCommit = false;
-            var stdD = stdVad.Process(floor); // 360ms
-            bool caseB = pre360NoCommit && stdD.ShouldCommit &&
+            bool pre480NoCommit = true;
+            for (int i = 0; i < 11; i++) if (stdVad.Process(floor).ShouldCommit) pre480NoCommit = false;
+            var stdD = stdVad.Process(floor); // 480ms standard probe
+            bool caseB = pre480NoCommit && stdD.ShouldCommit &&
                          stdD.SmartTurnProbe is { EarlySteppedCommit: false } &&
-                         Math.Abs(stdD.SmartTurnProbe.TrailingSilenceMs - 360.0) < 0.1;
+                         Math.Abs(stdD.SmartTurnProbe.TrailingSilenceMs - 480.0) < 0.1;
 
             var hesVad = new HybridVoiceActivityDetector(HybridVadConfiguration.Default, predictor: new SequencePredictor([0.25, 0.30, 0.72], 9.0));
             for (int i = 0; i < 4; i++) _ = hesVad.Process(speech);
             double? hesCommitMs = null;
             bool hesEarlyFlag = true;
-            for (int step = 1; step <= 15; step++)
+            for (int step = 1; step <= 20; step++)
             {
                 var d = hesVad.Process(floor);
                 if (d.ShouldCommit)
@@ -164,10 +165,10 @@ public static class SteppedSmartTurnAndPartialShadowTests
                     break;
                 }
             }
-            bool caseC = hesCommitMs == 520.0 && !hesEarlyFlag;
+            bool caseC = hesCommitMs == 640.0 && !hesEarlyFlag;
 
             check(caseA && caseB && caseC,
-                "PR48: Default 40ms cadence commits early at 240ms (0.95), standard at 360ms (0.80), and holds hesitant pause until 520ms");
+                "PR48+PR86: Default 40ms cadence holds 240-360ms comma pauses, commits early at 400ms (0.95), standard at 480ms (0.80), and hesitant pause at 640ms");
         }
     }
 
@@ -177,45 +178,45 @@ public static class SteppedSmartTurnAndPartialShadowTests
         byte[] nearField = MakeSinePcm16(40, 0.060);
         byte[] micFloor = MakeSinePcm16(40, 0.002);
 
-        // P1 fix: weak start (RMS=0.012 < 0.015) defers early probe to standard 360ms (never early-cleared at 220..320ms)
-        var probs = Enumerable.Repeat(0.92f, 4).Concat(Enumerable.Repeat(0.04f, 9)).ToList();
+        // P1 fix: weak start (RMS=0.012 < 0.015) defers early probe to standard 480ms (never early-cleared at 380..440ms)
+        var probs = Enumerable.Repeat(0.92f, 4).Concat(Enumerable.Repeat(0.04f, 12)).ToList();
         var silero = new StubSpeechDetector(probs);
         var highConfPred = new SequencePredictor([0.98], 5.0);
         var vad = new HybridVoiceActivityDetector(HybridVadConfiguration.Default, predictor: highConfPred, speechDetector: silero);
 
         for (int i = 0; i < 4; i++) _ = vad.Process(farField);
-        bool stayedActiveTo320 = true;
-        for (int step = 1; step <= 8; step++) // 40..320ms
+        bool stayedActiveTo440 = true;
+        for (int step = 1; step <= 11; step++) // 40..440ms
         {
             var d = vad.Process(micFloor);
             if (d.DidEndSpeech || d.ShouldCommit || d.ShouldClearBuffer || !d.IsSpeaking)
-                stayedActiveTo320 = false;
+                stayedActiveTo440 = false;
         }
         bool zeroWastedEarlyCalls = highConfPred.CallCount == 0;
-        var farEnd = vad.Process(micFloor); // 360ms
-        bool deferredRejectOk = stayedActiveTo320 && zeroWastedEarlyCalls && highConfPred.CallCount == 1 &&
+        var farEnd = vad.Process(micFloor); // 480ms
+        bool deferredRejectOk = stayedActiveTo440 && zeroWastedEarlyCalls && highConfPred.CallCount == 1 &&
                                 farEnd is { DidEndSpeech: true, ShouldCommit: false, ShouldClearBuffer: true, RejectedAsFarField: true } &&
                                 farEnd.SmartTurnProbe is { Decision: "far_field_rejected", EarlySteppedCommit: false };
 
-        // Quiet 160ms start (0.012) -> 240ms pause (NOT cleared!) -> loud continuation (0.06) -> early commit!
+        // Quiet 160ms start (0.012) -> 400ms pause (NOT cleared!) -> loud continuation (0.06) -> early commit at 400ms!
         var contProbs = Enumerable.Repeat(0.90f, 4)
-            .Concat(Enumerable.Repeat(0.04f, 6))
+            .Concat(Enumerable.Repeat(0.04f, 10))
             .Concat(Enumerable.Repeat(0.95f, 4))
-            .Concat(Enumerable.Repeat(0.04f, 6)).ToList();
+            .Concat(Enumerable.Repeat(0.04f, 10)).ToList();
         var contVad = new HybridVoiceActivityDetector(
             HybridVadConfiguration.Default,
             predictor: new SequencePredictor([0.96], 5.0),
             speechDetector: new StubSpeechDetector(contProbs));
         for (int i = 0; i < 4; i++) _ = contVad.Process(farField);
         bool survivedPause = true;
-        for (int i = 0; i < 6; i++)
+        for (int i = 0; i < 10; i++)
         {
             var d = contVad.Process(micFloor);
             if (!d.IsSpeaking || d.ShouldClearBuffer) survivedPause = false;
         }
         for (int i = 0; i < 4; i++) _ = contVad.Process(nearField);
-        for (int i = 0; i < 5; i++) _ = contVad.Process(micFloor);
-        var loudCommit = contVad.Process(micFloor);
+        for (int i = 0; i < 9; i++) _ = contVad.Process(micFloor);
+        var loudCommit = contVad.Process(micFloor); // 400ms
         bool promotedEarlyOk = survivedPause && loudCommit.ShouldCommit && loudCommit.SmartTurnProbe is { EarlySteppedCommit: true };
 
         // Short burst < MinSpeechMs never runs early Smart-Turn
@@ -234,21 +235,24 @@ public static class SteppedSmartTurnAndPartialShadowTests
                        guard.Evaluate("let us review the deployment schedule", coworkerMetrics) is { ShouldAllow: false, Reason: "low_energy_during_active_turn" };
 
         check(deferredRejectOk && promotedEarlyOk && shortZeroCalls && guardOk,
-            "PR48 P1: Weak start defers early probe to 360ms (survives 240ms pause to promote loudly), minSpeech & ActiveTurnBargeInGuard preserved");
+            "PR48+PR86 P1: Weak start defers early probe to 480ms (survives 400ms pause to promote loudly), minSpeech & ActiveTurnBargeInGuard preserved");
     }
 
     private static void RunEnvConfigEarlySmartTurnTests(Action<bool, string> check)
     {
         bool defaultsOk =
-            SkydiveEnvConfig.ResolveSmartTurnEarlyMinSilenceMs(_ => null) == 220 &&
-            Math.Abs(SkydiveEnvConfig.ResolveSmartTurnEarlyThreshold(_ => null) - 0.92) < 1e-9 &&
+            SkydiveEnvConfig.ResolveSmartTurnProbeSilenceMs(_ => null) == 480 &&
+            SkydiveEnvConfig.ResolveSmartTurnEarlyMinSilenceMs(_ => null) == 380 &&
+            Math.Abs(SkydiveEnvConfig.ResolveSmartTurnEarlyThreshold(_ => null) - 0.95) < 1e-9 &&
+            SkydiveEnvConfig.ResolveSmartTurnProbeSilenceMsOverride(_ => null) is null &&
             SkydiveEnvConfig.ResolveSmartTurnEarlyMinSilenceMsOverride(_ => null) is null &&
             SkydiveEnvConfig.ResolveSmartTurnEarlyThresholdOverride(_ => null) is null;
 
         Func<string, string?> customEnv = k => k switch
         {
+            SkydiveEnvConfig.SmartTurnProbeSilenceMsEnvVar => "520",
             SkydiveEnvConfig.SmartTurnEarlyMinSilenceMsEnvVar => "260",
-            SkydiveEnvConfig.SmartTurnEarlyThresholdEnvVar => "0.95",
+            SkydiveEnvConfig.SmartTurnEarlyThresholdEnvVar => "0.96",
             _ => null
         };
         using var customClient = new PersistentVoiceClient(
@@ -257,8 +261,8 @@ public static class SteppedSmartTurnAndPartialShadowTests
             envReader: customEnv,
             outboundSenderOverride: _ => { });
         bool customOk =
-            customClient.CurrentVadConfiguration is { EarlySmartTurnMinSilenceMs: 260 } &&
-            Math.Abs(customClient.CurrentVadConfiguration.EarlySmartTurnThreshold - 0.95) < 1e-9 &&
+            customClient.CurrentVadConfiguration is { SmartTurnProbeSilenceMs: 520, EarlySmartTurnMinSilenceMs: 260 } &&
+            Math.Abs(customClient.CurrentVadConfiguration.EarlySmartTurnThreshold - 0.96) < 1e-9 &&
             customClient.CurrentVadConfiguration.HasEarlySteppedProbe;
 
         bool allDisableTokensZero = new[] { "0", "off", "false", "none", "disabled" }
@@ -348,7 +352,7 @@ public static class SteppedSmartTurnAndPartialShadowTests
         var predictor = new SequencePredictor([0.95, 0.80, 0.80, 0.96], inferenceMs: 8.0);
 
         using var client = new PersistentVoiceClient(
-            vadConfiguration: HybridVadConfiguration.Default,
+            vadConfiguration: new HybridVadConfiguration { SmartTurnProbeSilenceMs = 340, EarlySmartTurnMinSilenceMs = 220, EarlySmartTurnThreshold = 0.92 },
             turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
             turnPredictor: predictor,
             telemetry: sink,
@@ -446,7 +450,7 @@ public static class SteppedSmartTurnAndPartialShadowTests
         var predictor = new SequencePredictor([0.20, 0.95, 0.96], inferenceMs: 5.0);
 
         using var client = new PersistentVoiceClient(
-            vadConfiguration: HybridVadConfiguration.Default,
+            vadConfiguration: new HybridVadConfiguration { SmartTurnProbeSilenceMs = 340, EarlySmartTurnMinSilenceMs = 220, EarlySmartTurnThreshold = 0.92 },
             turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
             turnPredictor: predictor,
             telemetry: sink,
@@ -505,7 +509,7 @@ public static class SteppedSmartTurnAndPartialShadowTests
         var predictor = new SequencePredictor([0.95, 0.96], inferenceMs: 5.0);
 
         using var client = new PersistentVoiceClient(
-            vadConfiguration: HybridVadConfiguration.Default,
+            vadConfiguration: new HybridVadConfiguration { SmartTurnProbeSilenceMs = 340, EarlySmartTurnMinSilenceMs = 220, EarlySmartTurnThreshold = 0.92 },
             turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
             turnPredictor: predictor,
             telemetry: sink,
@@ -560,7 +564,7 @@ public static class SteppedSmartTurnAndPartialShadowTests
         var clock = new MockClock(400.0);
 
         using var client = new PersistentVoiceClient(
-            vadConfiguration: HybridVadConfiguration.Default,
+            vadConfiguration: new HybridVadConfiguration { SmartTurnProbeSilenceMs = 340, EarlySmartTurnMinSilenceMs = 220, EarlySmartTurnThreshold = 0.92 },
             turnDetectionMode: AzureTurnDetectionMode.ServerVad,
             telemetry: sink,
             nowProvider: () => clock.Now,
@@ -616,7 +620,7 @@ public static class SteppedSmartTurnAndPartialShadowTests
         var predictor = new SequencePredictor([0.95], inferenceMs: 6.0);
 
         using var client = new PersistentVoiceClient(
-            vadConfiguration: HybridVadConfiguration.Default,
+            vadConfiguration: new HybridVadConfiguration { SmartTurnProbeSilenceMs = 340, EarlySmartTurnMinSilenceMs = 220, EarlySmartTurnThreshold = 0.92 },
             turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
             turnPredictor: predictor,
             telemetry: sink,
@@ -667,7 +671,7 @@ public static class SteppedSmartTurnAndPartialShadowTests
         var predictor = new SequencePredictor([0.95, 0.96], inferenceMs: 5.0);
 
         using var client = new PersistentVoiceClient(
-            vadConfiguration: HybridVadConfiguration.Default,
+            vadConfiguration: new HybridVadConfiguration { SmartTurnProbeSilenceMs = 340, EarlySmartTurnMinSilenceMs = 220, EarlySmartTurnThreshold = 0.92 },
             turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
             turnPredictor: predictor,
             telemetry: sink,
@@ -747,7 +751,7 @@ public static class SteppedSmartTurnAndPartialShadowTests
     private static void RunVoiceLiveV1IntermediateWireParsingTests(Action<bool, string> check)
     {
         using var client = new PersistentVoiceClient(
-            vadConfiguration: HybridVadConfiguration.Default,
+            vadConfiguration: new HybridVadConfiguration { SmartTurnProbeSilenceMs = 340, EarlySmartTurnMinSilenceMs = 220, EarlySmartTurnThreshold = 0.92 },
             turnDetectionMode: AzureTurnDetectionMode.ManualCommit,
             outboundSenderOverride: _ => { });
 
@@ -794,7 +798,7 @@ public static class SteppedSmartTurnAndPartialShadowTests
         var predictor = new SequencePredictor([0.95, 0.95, 0.95, 0.95, 0.95], inferenceMs: 5.0);
 
         using var client = new PersistentVoiceClient(
-            vadConfiguration: HybridVadConfiguration.Default,
+            vadConfiguration: new HybridVadConfiguration { SmartTurnProbeSilenceMs = 340, EarlySmartTurnMinSilenceMs = 220, EarlySmartTurnThreshold = 0.92 },
             turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
             turnPredictor: predictor,
             telemetry: sink,
@@ -883,7 +887,7 @@ public static class SteppedSmartTurnAndPartialShadowTests
     {
         // 1. End-to-end wire integration across PersistentVoiceClient + VoicePartialTranscriptTracker + resets
         using (var client = new PersistentVoiceClient(
-            vadConfiguration: HybridVadConfiguration.Default,
+            vadConfiguration: new HybridVadConfiguration { SmartTurnProbeSilenceMs = 340, EarlySmartTurnMinSilenceMs = 220, EarlySmartTurnThreshold = 0.92 },
             turnDetectionMode: AzureTurnDetectionMode.ManualCommit,
             outboundSenderOverride: _ => { }))
         {
@@ -936,7 +940,7 @@ public static class SteppedSmartTurnAndPartialShadowTests
 
         // 2. Interleaved late `.completed` and late `.failed` NEVER wipe newer utterance's partial buffer!
         using (var client = new PersistentVoiceClient(
-            vadConfiguration: HybridVadConfiguration.Default,
+            vadConfiguration: new HybridVadConfiguration { SmartTurnProbeSilenceMs = 340, EarlySmartTurnMinSilenceMs = 220, EarlySmartTurnThreshold = 0.92 },
             turnDetectionMode: AzureTurnDetectionMode.ServerVad,
             outboundSenderOverride: _ => { }))
         {

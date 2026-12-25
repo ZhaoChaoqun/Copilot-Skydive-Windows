@@ -31,6 +31,7 @@ public static class SkydiveEnvConfig
     public const string PointerMarkerEnvVar = "SKYDIVE_POINTER_MARKER";
     public const string OverlayCapturableEnvVar = "SKYDIVE_OVERLAY_CAPTURABLE";
     public const string ClickEffectStyleEnvVar = "SKYDIVE_CLICK_EFFECT_STYLE";
+    public const string SmartTurnProbeSilenceMsEnvVar = "SKYDIVE_SMART_TURN_PROBE_SILENCE_MS";
     public const string SmartTurnEarlyMinSilenceMsEnvVar = "SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS";
     public const string SmartTurnEarlyThresholdEnvVar = "SKYDIVE_SMART_TURN_EARLY_THRESHOLD";
     public const string KvWarmupEnvVar = "SKYDIVE_KV_WARMUP";
@@ -52,10 +53,12 @@ public static class SkydiveEnvConfig
     /// <summary>Stricter near-field utterance peak linear RMS floor required to barge in on an active turn (PR #39 review).</summary>
     public const double DefaultVadActiveTurnMinPeakRms = 0.024;
     public const double MaxVadPeakRmsThreshold = 0.5;
-    /// <summary>Minimum trailing silence (ms) before running a stepped high-confidence early Smart-Turn probe (PR #48).</summary>
-    public const int DefaultSmartTurnEarlyMinSilenceMs = 220;
-    /// <summary>High-confidence completion probability threshold in [0, 1] required for early stepped Smart-Turn commits (PR #48).</summary>
-    public const double DefaultSmartTurnEarlyThreshold = 0.92;
+    /// <summary>Standard trailing silence duration (ms) before running the Smart-Turn end-of-turn probe (PR #86).</summary>
+    public const int DefaultSmartTurnProbeSilenceMs = 480;
+    /// <summary>Minimum trailing silence (ms) before running a stepped high-confidence early Smart-Turn probe (PR #48 + PR #86, clears 240-360ms comma pauses).</summary>
+    public const int DefaultSmartTurnEarlyMinSilenceMs = 380;
+    /// <summary>High-confidence completion probability threshold in [0, 1] required for early stepped Smart-Turn commits (PR #48 + PR #86).</summary>
+    public const double DefaultSmartTurnEarlyThreshold = 0.95;
 
     private static readonly object DotEnvGate = new();
     private static IReadOnlyDictionary<string, string>? _cachedDotEnv;
@@ -454,6 +457,23 @@ public static class SkydiveEnvConfig
         string? raw = envReader(ClickEffectStyleEnvVar);
         return ClickEffectStyleExtensions.TryParse(raw, out var style) ? style : null;
     }
+
+    /// <summary>
+    /// Explicit environment override for <c>SKYDIVE_SMART_TURN_PROBE_SILENCE_MS</c>, or <c>null</c> when unset/invalid (PR #86).
+    /// </summary>
+    public static int? ResolveSmartTurnProbeSilenceMsOverride(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(SmartTurnProbeSilenceMsEnvVar);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        if (int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) && parsed >= 0)
+            return parsed;
+        return null;
+    }
+
+    public static int ResolveSmartTurnProbeSilenceMs(Func<string, string?>? envReader = null) =>
+        ResolveSmartTurnProbeSilenceMsOverride(envReader) ?? DefaultSmartTurnProbeSilenceMs;
 
     /// <summary>
     /// Explicit environment override for <c>SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS</c>, or <c>null</c> when unset/invalid.

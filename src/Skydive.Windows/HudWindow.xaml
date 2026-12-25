@@ -9,11 +9,12 @@
         WindowStartupLocation="Manual" PreviewKeyDown="OnKey" SizeChanged="PlaceHud">
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="VisibleWhenTrue" />
-        <DropShadowEffect x:Key="GlassShadow" BlurRadius="22" ShadowDepth="6" Opacity="0.22" Color="#0F172A" />
+        <DropShadowEffect x:Key="GlassShadow" BlurRadius="11" ShadowDepth="2" Direction="270" Opacity="0.18" Color="#0F172A" />
         <DropShadowEffect x:Key="OrbShadow" BlurRadius="10" ShadowDepth="2.5" Direction="270" Opacity="0.20" Color="#0F172A" />
         <DropShadowEffect x:Key="BlossomPillShadow" BlurRadius="6" ShadowDepth="1.5" Direction="270" Opacity="0.26" Color="#020617" />
-        <DropShadowEffect x:Key="PillShadow" BlurRadius="14" ShadowDepth="4" Opacity="0.34" Color="#020617" />
-        <DropShadowEffect x:Key="FocusGlow" BlurRadius="18" ShadowDepth="3" Opacity="0.28" Color="#2563EB" />
+        <DropShadowEffect x:Key="ErrorCardShadow" BlurRadius="8" ShadowDepth="1.5" Direction="270" Opacity="0.22" Color="#020617" />
+        <DropShadowEffect x:Key="PillShadow" BlurRadius="14" ShadowDepth="4" Direction="270" Opacity="0.34" Color="#020617" />
+        <DropShadowEffect x:Key="FocusGlow" BlurRadius="12" ShadowDepth="2" Direction="270" Opacity="0.24" Color="#2563EB" />
 
         <ContextMenu x:Key="HudContextMenu" Placement="Bottom">
             <MenuItem Header="文字输入" Click="Compose" InputGestureText="Ctrl+Alt+K" />
@@ -90,7 +91,7 @@
     </Window.Resources>
 
     <Grid>
-    <StackPanel Margin="16,12,16,14" ContextMenu="{StaticResource HudContextMenu}">
+    <StackPanel Margin="24,20,24,24" ContextMenu="{StaticResource HudContextMenu}">
         <!-- State A (248x44 Idle Capsule: Control computer + Mic) & State B (308..384 Growing Multi-Line Composing Capsule, 1:1 macOS parity) -->
         <Border x:Name="Bar" HorizontalAlignment="Center" MinWidth="248" MinHeight="44" Padding="18,4,8,4" CornerRadius="22"
                 BorderBrush="#E8FFFFFF" BorderThickness="1.2" Effect="{StaticResource GlassShadow}">
@@ -313,7 +314,7 @@
         <!-- Floating Liquid Glass Answer / Transcript Platter -->
         <Border x:Name="Card" MaxWidth="420" MinWidth="240" HorizontalAlignment="Center" Margin="0,10,0,0"
                 Padding="14,10,10,11" CornerRadius="18" BorderBrush="#E6FFFFFF" BorderThickness="1.1"
-                Effect="{StaticResource GlassShadow}" Visibility="Collapsed">
+                Effect="{StaticResource ErrorCardShadow}" Visibility="Collapsed">
             <Border.Background>
                 <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
                     <GradientStop Color="#F8FFFFFF" Offset="0" />

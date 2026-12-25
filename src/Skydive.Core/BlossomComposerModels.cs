@@ -37,6 +37,55 @@ public static class BlossomStatusPillLayout
         PillShadowBottomReach <= padY;
 }
 
+/// <summary>
+/// Bounded elevation shadow math invariants for the Idle/Composing glass capsule (<c>Bar</c>), focus ring
+/// (<c>FocusGlow</c>), and temporary error/answer platter (<c>Card</c>) inside <c>HudWindow</c>'s padded panel
+/// (aligned 1:1 with macOS PR #89 <c>ElasticCapsuleGlassLayout</c>), preventing rectangular shadow clipping
+/// on light backgrounds.
+/// </summary>
+public static class HudCapsuleShadowLayout
+{
+    public const double PanelPadX = 24.0;
+    public const double PanelPadTop = 20.0;
+    public const double PanelPadBottom = 24.0;
+
+    // WPF DropShadowEffect.BlurRadius corresponds to full blur diameter (~2σ); 1.5× factor provides conservative 3σ reach.
+    public const double ConservativeTailFactor = 1.5;
+
+    public const double CapsuleShadowBlurRadius = 11.0;
+    public const double CapsuleShadowDepth = 2.0;
+
+    public const double FocusGlowBlurRadius = 12.0;
+    public const double FocusGlowDepth = 2.0;
+
+    public const double ErrorCardShadowBlurRadius = 8.0;
+    public const double ErrorCardShadowDepth = 1.5;
+
+    public static double CapsuleHorizontalReach => CapsuleShadowBlurRadius * ConservativeTailFactor;
+    public static double CapsuleTopReach => Math.Max(0.0, CapsuleShadowBlurRadius * ConservativeTailFactor - CapsuleShadowDepth);
+    public static double CapsuleBottomReach => CapsuleShadowBlurRadius * ConservativeTailFactor + CapsuleShadowDepth;
+
+    public static double FocusHorizontalReach => FocusGlowBlurRadius * ConservativeTailFactor;
+    public static double FocusTopReach => Math.Max(0.0, FocusGlowBlurRadius * ConservativeTailFactor - FocusGlowDepth);
+    public static double FocusBottomReach => FocusGlowBlurRadius * ConservativeTailFactor + FocusGlowDepth;
+
+    public static double ErrorCardHorizontalReach => ErrorCardShadowBlurRadius * ConservativeTailFactor;
+    public static double ErrorCardBottomReach => ErrorCardShadowBlurRadius * ConservativeTailFactor + ErrorCardShadowDepth;
+
+    public static bool AreAllHudShadowsWithinPadding(
+        double padX = PanelPadX,
+        double padTop = PanelPadTop,
+        double padBottom = PanelPadBottom) =>
+        CapsuleHorizontalReach < padX &&
+        CapsuleTopReach < padTop &&
+        CapsuleBottomReach < padBottom &&
+        FocusHorizontalReach < padX &&
+        FocusTopReach < padTop &&
+        FocusBottomReach < padBottom &&
+        ErrorCardHorizontalReach < padX &&
+        ErrorCardBottomReach < padBottom;
+}
+
 public enum BlossomHudSurfaceMode
 {
     IdleCapsule,

@@ -578,38 +578,55 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string firstLower = tokens[0].Text.ToLowerInvariant();
         if (firstLower == "up")
         {
-            // PR #47: tolerate optional redundant color and positive size tokens strictly BEFORE an optional SINGLE point
-            // (`!seenPoint`), deferring picture-bounds validation to execution time so out-of-bounds `up` aborts batch atomically.
+            // PR #47 + PR #93: `ink pen up [COLOR] [SIZE] [@SPEED] [X,Y]` — optional color, positive size, and
+            // @SPEED may appear in any order strictly BEFORE the optional single endpoint (`!seenPoint`),
+            // distinguishing unrecognized color tokens cleanly from structural syntax errors.
             var upPoints = new List<(double X, double Y)>();
             var upInkPoints = new List<InkPoint>();
             bool seenPoint = false;
             bool seenColor = false;
             bool seenSize = false;
+            bool seenSpeed = false;
             string? upColor = null;
             double upWidth = 3.0;
+            double? upSpeed = null;
 
             for (int i = 1; i < tokens.Count; i++)
             {
                 string tok = tokens[i].Text;
-                if (!tokens[i].WasQuoted && !seenPoint && TryParseInkPoint(tok, out var inkPt))
+                if (seenPoint || tokens[i].WasQuoted)
+                    throw new AssistantException($"Invalid ink up syntax: unexpected token '{tok}'.");
+
+                if (tok.StartsWith('@'))
+                {
+                    if (seenSpeed || !TryParseInkSpeedToken(tok, out double parsedUpSpeed))
+                        throw new AssistantException($"Invalid ink up syntax: invalid speed token '{tok}'.");
+                    seenSpeed = true;
+                    upSpeed = parsedUpSpeed;
+                }
+                else if (TryParseInkPoint(tok, out var inkPt))
                 {
                     seenPoint = true;
                     upInkPoints.Add(inkPt);
                     upPoints.Add((inkPt.X, inkPt.Y));
                 }
-                else if (!tokens[i].WasQuoted && !seenPoint && !seenColor && IsBareColorToken(tok))
+                else if (TryParseStrictNumber(tok, out double sz))
                 {
-                    seenColor = true;
-                    upColor = tok;
-                }
-                else if (!tokens[i].WasQuoted && !seenPoint && !seenSize && TryParseStrictNumber(tok, out double sz) && sz > 0.0)
-                {
+                    if (seenSize || sz <= 0.0)
+                        throw new AssistantException($"Invalid ink up syntax: invalid stroke size '{tok}'.");
                     seenSize = true;
                     upWidth = sz;
                 }
+                else if (IsBareColorToken(tok))
+                {
+                    if (seenColor)
+                        throw new AssistantException($"Invalid ink up syntax: duplicate color token '{tok}'.");
+                    seenColor = true;
+                    upColor = tok;
+                }
                 else
                 {
-                    throw new AssistantException($"Invalid ink up syntax: unexpected token '{tok}'.");
+                    throw new AssistantException($"Unexpected ink color '{tok}'.");
                 }
             }
 
@@ -619,7 +636,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 Color: upColor,
                 StrokeWidth: upWidth,
                 Gesture: InkGestureKind.Up,
-                InkPoints: upInkPoints);
+                InkPoints: upInkPoints,
+                Speed: upSpeed);
         }
 
         InkGestureKind gesture = InkGestureKind.Stroke;
@@ -1885,26 +1903,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             ExplicitBackground: !string.IsNullOrWhiteSpace(bg) && !string.Equals(bg, "off", StringComparison.OrdinalIgnoreCase));
     }
 
-    private static readonly HashSet<string> BareColorNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "red", "green", "blue", "yellow", "orange", "purple", "pink", "cyan", "teal",
-        "magenta", "white", "black", "gray", "grey", "gold", "silver", "lime", "navy",
-        "indigo", "violet", "amber", "coral", "crimson", "mint", "sky", "aqua", "brown",
-        "hotpink", "deeppink", "lightpink", "palevioletred", "mediumvioletred", "rose",
-        "forestgreen", "darkgreen", "lightgreen", "limegreen", "seagreen", "mediumseagreen",
-        "springgreen", "yellowgreen", "olive", "olivedrab", "emerald", "chartreuse", "lawngreen",
-        "darkred", "firebrick", "indianred", "tomato", "orangered", "salmon", "lightsalmon",
-        "darkorange", "peach", "peachpuff", "khaki", "darkkhaki", "goldenrod", "darkgoldenrod",
-        "lemonchiffon", "lightyellow", "ivory", "beige", "wheat", "tan", "peru", "sienna", "chocolate",
-        "darkblue", "royalblue", "dodgerblue", "deepskyblue", "skyblue", "lightskyblue", "lightblue",
-        "steelblue", "cornflowerblue", "slateblue", "turquoise", "mediumturquoise", "darkturquoise",
-        "lavender", "plum", "orchid", "mediumorchid", "darkorchid", "darkviolet", "blueviolet",
-        "fuchsia", "maroon", "lightgray", "lightgrey", "darkgray", "darkgrey", "dimgray", "slate"
-    };
-
     private static bool IsBareColorToken(string token) =>
-        BareColorNames.Contains(token) ||
-        (token.Length is 4 or 7 or 9 && token[0] == '#' && token[1..].All(Uri.IsHexDigit));
+        SkydiveNamedColors.IsValid(token);
 
     private static int FindLabelColonSeparator(string rest)
     {

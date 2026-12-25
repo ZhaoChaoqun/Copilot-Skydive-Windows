@@ -62,60 +62,12 @@ public static class OverlayColorParser
         if (string.IsNullOrWhiteSpace(colorToken))
             return defaultColor;
 
+        // PR #93: Delegate all 148 CSS3 named colors, calibrated Skydive theme swatches, Chinese aliases,
+        // hyphen/underscore spellings, clear/transparent, and #RGB/#RRGGBB/#RRGGBBAA hex to SkydiveNamedColors.
+        if (SkydiveNamedColors.Resolve(colorToken) is { } resolved)
+            return Color.FromArgb(resolved.Alpha, resolved.Red, resolved.Green, resolved.Blue);
+
         string token = colorToken.Trim().ToLowerInvariant();
-        switch (token)
-        {
-            case "red": return Color.FromRgb(0xEF, 0x44, 0x44);
-            case "blue": return Color.FromRgb(0x3B, 0x82, 0xF6);
-            case "sky": return DefaultAccentColor;
-            case "green": return Color.FromRgb(0x22, 0xC5, 0x5E);
-            case "yellow": return Color.FromRgb(0xFA, 0xCC, 0x15);
-            case "orange": return Color.FromRgb(0xF9, 0x73, 0x16);
-            case "amber": return Color.FromRgb(0xF5, 0x9E, 0x0B);
-            case "purple": return Color.FromRgb(0xA8, 0x55, 0xF7);
-            case "violet": return Color.FromRgb(0x8B, 0x5C, 0xF6);
-            case "indigo": return Color.FromRgb(0x63, 0x66, 0xF1);
-            case "pink":
-            case "magenta": return Color.FromRgb(0xEC, 0x48, 0x99);
-            case "cyan": return Color.FromRgb(0x06, 0xB6, 0xD4);
-            case "teal":
-            case "mint": return Color.FromRgb(0x14, 0xB8, 0xA6);
-            case "lime": return Color.FromRgb(0x84, 0xCC, 0x16);
-            case "white": return Colors.White;
-            case "black": return Color.FromRgb(0x0F, 0x17, 0x2A);
-            case "gray":
-            case "grey": return Color.FromRgb(0x94, 0xA3, 0xB8);
-            case "transparent":
-            case "none": return Colors.Transparent;
-        }
-
-        if (token.StartsWith('#'))
-        {
-            string hex = token[1..];
-            if (hex.Length == 3 &&
-                TryHexNibble(hex[0], out byte r3) &&
-                TryHexNibble(hex[1], out byte g3) &&
-                TryHexNibble(hex[2], out byte b3))
-            {
-                return Color.FromRgb((byte)(r3 * 17), (byte)(g3 * 17), (byte)(b3 * 17));
-            }
-            if (hex.Length == 6 &&
-                byte.TryParse(hex.AsSpan(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte r6) &&
-                byte.TryParse(hex.AsSpan(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte g6) &&
-                byte.TryParse(hex.AsSpan(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte b6))
-            {
-                return Color.FromRgb(r6, g6, b6);
-            }
-            if (hex.Length == 8 &&
-                byte.TryParse(hex.AsSpan(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte a8) &&
-                byte.TryParse(hex.AsSpan(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte r8) &&
-                byte.TryParse(hex.AsSpan(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte g8) &&
-                byte.TryParse(hex.AsSpan(6, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte b8))
-            {
-                return Color.FromArgb(a8, r8, g8, b8);
-            }
-        }
-
         if (token.StartsWith("rgb(", StringComparison.Ordinal) || token.StartsWith("rgba(", StringComparison.Ordinal))
         {
             int open = token.IndexOf('(');
@@ -136,26 +88,7 @@ public static class OverlayColorParser
             }
         }
 
-        try
-        {
-            if (ColorConverter.ConvertFromString(colorToken.Trim()) is Color parsed)
-                return parsed;
-        }
-        catch
-        {
-            // Fall through to default luminous sky blue.
-        }
-
         return defaultColor;
-    }
-
-    private static bool TryHexNibble(char ch, out byte value)
-    {
-        if (ch is >= '0' and <= '9') { value = (byte)(ch - '0'); return true; }
-        if (ch is >= 'a' and <= 'f') { value = (byte)(ch - 'a' + 10); return true; }
-        if (ch is >= 'A' and <= 'F') { value = (byte)(ch - 'A' + 10); return true; }
-        value = 0;
-        return false;
     }
 }
 

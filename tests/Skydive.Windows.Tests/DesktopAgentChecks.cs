@@ -1619,7 +1619,12 @@ internal static class DesktopAgentChecks
                                        Math.Abs(pillFx.Direction - 270.0) < 0.01 &&
                                        blossomHud.BlossomSurfaceForTesting.Effect is System.Windows.Media.Effects.DropShadowEffect orbFx &&
                                        Math.Abs(orbFx.Direction - 270.0) < 0.01 &&
-                                       blossomHud.BlossomStatusPill.Margin.Top >= BlossomStatusPillLayout.GapBelowBlossom - 0.01;
+                                       blossomHud.Card.Effect is System.Windows.Media.Effects.DropShadowEffect cardFx &&
+                                       cardFx.BlurRadius <= HudCapsuleShadowLayout.ErrorCardShadowBlurRadius + 0.01 &&
+                                       Math.Abs(cardFx.Direction - 270.0) < 0.01 &&
+                                       blossomHud.BlossomStatusPill.Margin.Top >= BlossomStatusPillLayout.GapBelowBlossom - 0.01 &&
+                                       OverlayColorParser.Parse("rebeccapurple") == System.Windows.Media.Color.FromRgb(102, 51, 153) &&
+                                       OverlayColorParser.Parse("#00000080") == System.Windows.Media.Color.FromArgb(0x80, 0, 0, 0);
                 bool fgFocusHelperOk = DesktopEnvironmentAdapter.IsForegroundMatchForSearchLauncher(9001, 9001) &&
                                        DesktopEnvironmentAdapter.IsForegroundMatchForSearchLauncher(9001, 9002, foregroundRootHwnd: 9001) &&
                                        !DesktopEnvironmentAdapter.IsForegroundMatchForSearchLauncher(9001, 9002, foregroundRootHwnd: 9003) &&

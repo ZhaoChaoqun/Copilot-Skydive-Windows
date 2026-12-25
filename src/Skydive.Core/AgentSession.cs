@@ -879,6 +879,17 @@ public sealed partial class AgentSession : IDisposable
         bool invalidatedPrewarmedFrame = forceFreshCapture;
         string effectivePrompt;
 
+        // PR #86: Read & clear deferred preempted voice flag BEFORE acquiring _turnControlGate (zero lock nesting).
+        bool hadDeferredFragments = false;
+        lock (_voiceStateGate)
+        {
+            hadDeferredFragments = _hasDeferredPreemptedVoiceFragments;
+            _hasDeferredPreemptedVoiceFragments = false;
+            _preemptedUtteranceIds.Clear();
+            _preemptedUtteranceOrder.Clear();
+            _pendingAnonymousPreemptedFinalCount = 0;
+        }
+
         lock (_turnControlGate)
         {
             previousTurn = _activeTurn;
@@ -952,7 +963,7 @@ public sealed partial class AgentSession : IDisposable
                     {
                         _unactedVoiceBuffer.Record(previousRawVoicePrompt, previousStartedAtUtc ?? nowUtc, nowUtc);
                     }
-                    else
+                    else if (!hadDeferredFragments)
                     {
                         _unactedVoiceBuffer.Clear();
                     }
@@ -961,10 +972,13 @@ public sealed partial class AgentSession : IDisposable
                     effectivePrompt = composed.Prompt;
                     if (composed.CoalescedCount > 0)
                     {
-                        _telemetry.RecordEvent("voice.unacted_coalesced", Snapshot.TurnId, new Dictionary<string, object?>
+                        var coalesceFields = new Dictionary<string, object?>
                         {
                             ["fragment_count"] = composed.CoalescedCount
-                        });
+                        };
+                        if (hadDeferredFragments)
+                            coalesceFields["deferred_before_submit"] = true;
+                        _telemetry.RecordEvent("voice.unacted_coalesced", Snapshot.TurnId, coalesceFields);
                     }
                 }
                 _activeTurnRawVoicePrompt = trimmedInput;
@@ -1215,6 +1229,8 @@ public sealed partial class AgentSession : IDisposable
             SearchLauncherWindowSnapshot? preHotkeyLauncherSnapshot = null;
             // PR #80: One transition recheck budget per transition kind per user turn (at most two).
             var checkedTransitions = new HashSet<TransitionRecheckKind>();
+            // PR #93: At most 1 bounded self-heal continuation per user turn when `done`/`stop` follows command/parse errors.
+            bool stopErrorSelfHealUsedInTurn = false;
             // PR #62: Track last outbound screenshot snapshot to deduplicate unchanged pure-sleep continuation frames.
             SessionCaptureCoordinator.SleepScreenSnapshot? lastSentScreenSnapshot =
                 SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
@@ -2814,14 +2830,31 @@ public sealed partial class AgentSession : IDisposable
                         })
                     : null;
 
-                // Canonical 8-level post-response continuation priority rules (PR #66 + anti-premature-stop 26dfda9 + PR #80).
+                // PR #93: Bounded 1-per-turn self-heal when `done`/`stop` follows command/parse errors
+                // (excluding explicit `hangup` and explicit user cancel/stop utterances).
+                bool batchContainedStopWithError =
+                    (anyFailed || batchTruncated) &&
+                    parsedCommands.Any(static c => c.Action is DoneAction { IsHangup: false }) &&
+                    !parsedCommands.Any(static c => c.Action is DoneAction { IsHangup: true }) &&
+                    !ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmedInput);
+                bool stopErrorSelfHeal =
+                    transitionRecheck is null &&
+                    !stopErrorSelfHealUsedInTurn &&
+                    batchContainedStopWithError;
+
+                // Canonical 8-level post-response continuation priority rules (PR #66 + anti-premature-stop 26dfda9 + PR #80 + PR #93).
                 bool shouldContinue = transitionRecheck is not null || ShouldContinueAfterResponse(
                     executedCommands: executedCommands,
                     wire: _wire,
                     anyFailed: anyFailed,
                     batchTruncated: batchTruncated,
                     hasActiveTask: _tasks.ActiveTask is not null,
-                    hasActiveInkTool: _overlayProjector.HasActiveInkTool);
+                    hasActiveInkTool: _overlayProjector.HasActiveInkTool,
+                    allowStopErrorSelfHeal: !batchContainedStopWithError || !stopErrorSelfHealUsedInTurn);
+                bool batchHasRealObservingCommand = parsedCommands.Any(c =>
+                    c.Action is not InvalidCommandAction && _wire.RequiresPostActionObservation(c.ToolName));
+                if (batchContainedStopWithError && stopErrorSelfHealUsedInTurn && !batchHasRealObservingCommand)
+                    shouldContinue = false;
                 bool terminalAllowed = !shouldContinue;
 
                 if (terminalAllowed)
@@ -3169,14 +3202,27 @@ public sealed partial class AgentSession : IDisposable
                                     "If complete, reply with `say` + `done`. Otherwise continue only the remaining steps without `done`. " +
                                     "Never repeat a send or submission; ask if its outcome is unclear.";
                 }
+                else if (stopErrorSelfHeal)
+                {
+                    stopErrorSelfHealUsedInTurn = true;
+                    int errorCount = lineResults.Count(static r => !r.Ok);
+                    _telemetry.RecordEvent("turn.stop_error_self_heal", currentTurn.TurnId, new Dictionary<string, object?>
+                    {
+                        ["step"] = step + 1,
+                        ["error_count"] = errorCount
+                    });
+                    nextUserText += "\n[Self-heal after command errors] One or more commands failed before `done`. " +
+                                    "Review the error diagnostics and current screen above, fix any missing or rejected commands, " +
+                                    "and finish with `done` once complete.";
+                }
                 else if (prematureCompletionSuppressed)
                 {
                     nextUserText += "\n[Notice: premature say/task.finish/done from your previous action turn was suppressed. Inspect the attached fresh screenshot carefully to verify the actual screen state; if the goal is not yet achieved, emit the next action commands, and only once verified emit say + task.finish + done.]";
                 }
 
-                // PR #80: A fresh Search launch may still need its first verification after yielding.
-                // Reused query focus is valid only for the current batch, and a transition recheck always starts clean.
-                if (transitionRecheck is not null || preHotkeyLauncherSnapshot?.QueryFocus is not null)
+                // PR #80 + PR #93: A fresh Search launch may still need its first verification after yielding.
+                // Reused query focus is valid only for the current batch, and a transition recheck or error self-heal always starts clean.
+                if (transitionRecheck is not null || stopErrorSelfHeal || preHotkeyLauncherSnapshot?.QueryFocus is not null)
                 {
                     awaitingLauncherVerification = false;
                     launcherVerificationUsesSnapshot = false;
@@ -3856,13 +3902,11 @@ public sealed partial class AgentSession : IDisposable
         bool anyFailed,
         bool batchTruncated,
         bool hasActiveTask = false,
-        bool hasActiveInkTool = false)
+        bool hasActiveInkTool = false,
+        bool allowStopErrorSelfHeal = true)
     {
         ArgumentNullException.ThrowIfNull(executedCommands);
         ArgumentNullException.ThrowIfNull(wire);
-
-        if (anyFailed || batchTruncated)
-            return true;
 
         bool hasObservation = false;
         bool hasExplicitDone = false;
@@ -3872,16 +3916,14 @@ public sealed partial class AgentSession : IDisposable
 
         foreach (var cmd in executedCommands)
         {
-            if (cmd.Action is InvalidCommandAction)
-                return true;
-            if (wire.RequiresPostActionObservation(cmd.ToolName))
-                hasObservation = true;
             if (cmd.Action is DoneAction doneAction)
             {
                 hasExplicitDone = true;
                 if (doneAction.IsHangup)
                     hasExplicitHangup = true;
             }
+            if (wire.RequiresPostActionObservation(cmd.ToolName))
+                hasObservation = true;
             if (cmd.Action is TaskFinishAction)
                 hasTaskFinish = true;
             if (cmd.Action is not (ProseNarrationAction or ApplyPatchAction or DoneAction))
@@ -3890,6 +3932,12 @@ public sealed partial class AgentSession : IDisposable
 
         if (hasExplicitHangup)
             return false;
+        if (hasExplicitDone && (anyFailed || batchTruncated))
+            return allowStopErrorSelfHeal;
+        if (anyFailed || batchTruncated)
+            return true;
+        if (executedCommands.Any(static c => c.Action is InvalidCommandAction))
+            return !hasExplicitDone || allowStopErrorSelfHeal;
         if (hasObservation)
             return true;
         if (hasExplicitDone)

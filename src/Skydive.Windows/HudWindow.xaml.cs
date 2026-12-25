@@ -788,12 +788,9 @@ public partial class HudWindow : Window
             Reply.FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal;
         if (!string.IsNullOrWhiteSpace(style.Color))
         {
-            try
-            {
-                if (ColorConverter.ConvertFromString(style.Color) is Color parsed)
-                    Reply.Foreground = new SolidColorBrush(parsed);
-            }
-            catch { }
+            // PR #93: Reject zero-alpha transparent colors for answer foreground text while honoring all 148 CSS3 names.
+            if (SkydiveNamedColors.Resolve(style.Color, allowTransparent: false) is { } resolved)
+                Reply.Foreground = new SolidColorBrush(Color.FromArgb(resolved.Alpha, resolved.Red, resolved.Green, resolved.Blue));
         }
     }
 
