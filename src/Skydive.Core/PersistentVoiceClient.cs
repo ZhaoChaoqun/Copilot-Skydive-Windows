@@ -3249,7 +3249,7 @@ public sealed class PersistentVoiceClient : IDisposable
                 PartialTranscript: candidatePartial,
                 StablePartialRevised: StablePartialRevised,
                 FirstStablePartial: StablePartialText,
-                StoppedLatestPartial: LatestPartialText);
+                StoppedLatestPartial: LatestPartialText ?? string.Empty);
             Reset();
             return snapshot;
         }

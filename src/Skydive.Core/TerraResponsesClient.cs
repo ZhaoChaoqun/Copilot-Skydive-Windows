@@ -2136,6 +2136,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         if (entry is null)
             return null;
         entry.IsDiscarded = true;
+        _ = entry.Attempt.CancelAndQueryDispatched();
         _activeSpeculativeEntry = null;
         return entry.Cts;
     }
@@ -2163,6 +2164,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             _activePromotedSpeculativeId = null;
             if (_promotedEntries.Remove(rollback.Id, out var pe))
             {
+                _ = pe.Attempt.CancelAndQueryDispatched();
                 ctsToCancel ??= [];
                 ctsToCancel.Add(pe.Cts);
                 pe.CompletionTcs.TrySetCanceled();
@@ -2711,6 +2713,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             if (_activeSpeculativeEntry is { } entry && entry.Id == id)
             {
                 entry.IsDiscarded = true;
+                _ = entry.Attempt.CancelAndQueryDispatched();
                 _activeSpeculativeEntry = null;
                 toCancel = entry.Cts;
             }
@@ -3045,6 +3048,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         bool? immediatePromoted = null;
         TerraConversationWindow.TurnRollbackStats rollbackStats = default;
         ModelTurnOutcome finalOutcome;
+        bool didAbortAwaitingFailure = false;
+        PromotedSpeculativeRollbackSnapshot? abortedAwaitingFail = null;
+        List<CancellationTokenSource>? abortedAwaitingCancels = null;
 
         lock (_turnGate)
         {
@@ -3078,20 +3084,50 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 return;
             }
 
-            CommitTerminalOutcomeLocked(outcome, entry.TurnPrefixKey, out usageToLog, out retainedImages, out rollbackStats);
-            if (usageToLog is { } u)
+            // PR #111 Round-2 P1 #3: Non-rate-limit terminal failure/cancelled SSE outcomes arriving while
+            // still Phase.AwaitingAdoption MUST atomically abort & restore pre-promote state (preserving chain &
+            // making TryConfirmPromotedSpeculativeAdoption return false) instead of committing a broken rollback!
+            if (!outcome.CompletedCleanly && !outcome.IsIncomplete &&
+                entry.PromotedGeneration is { } failGen &&
+                _promotedAdoptionGate.AbortAdoption(failGen, entry.Id) is { } awaitingFailRb)
             {
-                immediatePromoted = entry.PromotedGeneration is { } pGen
-                    ? _promotedAdoptionGate.TryRecordOrBufferUsage(pGen, u, entry.ReasoningEffort, retainedImages)
-                    : true;
+                List<CancellationTokenSource>? failCancels = null;
+                RestorePromotedSpeculativeRollbackLocked(awaitingFailRb, ref failCancels);
+                // Release lock via local cleanup after exiting lock below:
+                _ = entry.Attempt.CancelAndQueryDispatched();
+                entry.SawError = true;
+                entry.ErrorMessage = $"Speculative response ended with status '{outcome.Status}'.";
+                abortedAwaitingFail = awaitingFailRb;
+                abortedAwaitingCancels = failCancels;
+                finalOutcome = outcome with { ResponseGeneration = entry.PromotedGeneration };
+                didAbortAwaitingFailure = true;
             }
+            else
+            {
+                CommitTerminalOutcomeLocked(outcome, entry.TurnPrefixKey, out usageToLog, out retainedImages, out rollbackStats);
+                if (usageToLog is { } u)
+                {
+                    immediatePromoted = entry.PromotedGeneration is { } pGen
+                        ? _promotedAdoptionGate.TryRecordOrBufferUsage(pGen, u, entry.ReasoningEffort, retainedImages)
+                        : true;
+                }
 
-            if (ReferenceEquals(_activeTurnCts, entry.Cts))
-                _activeTurnCts = null;
-            if (_activePromotedSpeculativeId == entry.Id)
-                _activePromotedSpeculativeId = null;
+                if (ReferenceEquals(_activeTurnCts, entry.Cts))
+                    _activeTurnCts = null;
+                if (_activePromotedSpeculativeId == entry.Id)
+                    _activePromotedSpeculativeId = null;
 
-            finalOutcome = outcome with { ResponseGeneration = entry.PromotedGeneration };
+                finalOutcome = outcome with { ResponseGeneration = entry.PromotedGeneration };
+            }
+        }
+
+        if (didAbortAwaitingFailure)
+        {
+            CancelAll(abortedAwaitingCancels);
+            if (abortedAwaitingFail?.CompletedUsage is { } failUsage)
+                EmitSpeculativeUsage(failUsage, abortedAwaitingFail.ReasoningEffort, abortedAwaitingFail.RetainedImagesAfterCommit, promoted: false);
+            entry.CompletionTcs.TrySetResult(finalOutcome);
+            return;
         }
 
         EmitRollbackTelemetry(rollbackStats);

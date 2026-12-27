@@ -97,13 +97,16 @@ public sealed partial class AgentSession
         long ExpectedEpoch = 0,
         double HeadStartMs = 0.0,
         bool RequestDispatched = true,
-        string? TelemetryUtteranceId = null);
+        string? TelemetryUtteranceId = null,
+        ulong? PromotionTaskId = null);
 
     private readonly object _voiceStateGate = new();
     private readonly object _speculativeGate = new();
 
     private bool _voiceSessionActive;
     private bool _voiceMuted;
+    private int _voiceMutedFlag;
+    private bool IsVoiceMutedNow => Volatile.Read(ref _voiceMutedFlag) != 0;
     private bool _voiceUtteranceActive;
     private bool _awaitingVoiceUtteranceFinal;
     private string _transcriptBuffer = string.Empty;
@@ -286,6 +289,7 @@ public sealed partial class AgentSession
         {
             _voiceSessionActive = true;
             _voiceMuted = false;
+            Volatile.Write(ref _voiceMutedFlag, 0);
             _voiceUtteranceActive = false;
             _awaitingVoiceUtteranceFinal = false;
             _transcriptBuffer = string.Empty;
@@ -301,6 +305,7 @@ public sealed partial class AgentSession
         lock (_voiceStateGate)
         {
             _voiceMuted = isMuted;
+            Volatile.Write(ref _voiceMutedFlag, isMuted ? 1 : 0);
             if (isMuted)
                 _activeVoiceTelemetryUtteranceId = null;
         }
@@ -329,6 +334,7 @@ public sealed partial class AgentSession
         {
             _voiceSessionActive = false;
             _voiceMuted = false;
+            Volatile.Write(ref _voiceMutedFlag, 0);
             _voiceUtteranceActive = false;
             _awaitingVoiceUtteranceFinal = false;
             _transcriptBuffer = string.Empty;
@@ -1862,6 +1868,31 @@ public sealed partial class AgentSession
 
                 if (pending.DisplayHandle == 0)
                     pending.DisplayHandle = CurrentActiveDisplayHandle(resolvedFrame);
+
+                // PR #111 Round-2 P1 #4: Unify post-capture focus & frame handle consistency check across BOTH
+                // prewarmed AND freshly captured frames right before HTTP dispatch (catching A->B->A bounce on fresh capture!).
+                int livePidAfterCap = _desktop.ActiveExternalProcessId;
+                nint liveWindowAfterCap = CurrentFrontmostWindowHandle(livePidAfterCap);
+                nint liveDisplayAfterCap = CurrentActiveDisplayHandle(resolvedFrame);
+                if (!SessionCaptureCoordinator.IsPrefetchedFrameCompatible(
+                        resolvedFrame,
+                        pending.FrontmostPid,
+                        pending.FrontmostWindowHandle,
+                        pending.DisplayHandle,
+                        livePidAfterCap,
+                        liveWindowAfterCap,
+                        liveDisplayAfterCap))
+                {
+                    lock (_speculativeGate)
+                    {
+                        if (ReferenceEquals(_pendingSpeculativeTurn, pending))
+                        {
+                            pending.LaunchStatus = SpeculativeLaunchStatus.Skipped;
+                            _pendingSpeculativeTurn = null;
+                        }
+                    }
+                    return;
+                }
             }
 
             if (ShouldSkipSpeculation(pending.UtteranceId))
@@ -2086,7 +2117,13 @@ public sealed partial class AgentSession
         }
 
         double finalArrivedAtMonotonic = _monotonicNowProvider();
-        long verifyEpoch = TurnEpoch;
+        // PR #111 Round-2 P1 #1: Anchor verifyEpoch strictly to pending.TurnEpoch (never re-sample after foreground queries!).
+        long verifyEpoch = pending.TurnEpoch;
+        if (verifyEpoch != TurnEpoch)
+        {
+            DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
+            return null;
+        }
         var promotionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         ulong promotionTaskId;
         Task? launchTaskToAwait;
@@ -2115,16 +2152,18 @@ public sealed partial class AgentSession
             }
         }
 
+        bool IsStillEligibleToSubmit() =>
+            !promotionCts.IsCancellationRequested &&
+            verifyEpoch == TurnEpoch &&
+            !HasActiveTurn &&
+            !IsVoiceMutedNow;
+
         try
         {
             if (launchTaskToAwait is not null)
                 await launchTaskToAwait.WaitAsync(promotionCts.Token).ConfigureAwait(false);
 
-            bool stillMuted;
-            lock (_voiceStateGate)
-                stillMuted = _voiceMuted;
-
-            if (promotionCts.IsCancellationRequested || verifyEpoch != TurnEpoch || HasActiveTurn || stillMuted)
+            if (!IsStillEligibleToSubmit())
             {
                 DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
                 return null;
@@ -2144,8 +2183,10 @@ public sealed partial class AgentSession
 
             if (resolved is null)
             {
+                if (!IsStillEligibleToSubmit())
+                    return null;
                 ReleasePromotionState();
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
 
             if (resolvedStatus == SpeculativeLaunchStatus.Skipped)
@@ -2155,16 +2196,20 @@ public sealed partial class AgentSession
                     if (ReferenceEquals(_pendingSpeculativeTurn, resolved))
                         _pendingSpeculativeTurn = null;
                 }
+                if (!IsStillEligibleToSubmit())
+                    return null;
                 ReleasePromotionState();
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
 
             if (VerifySpeculativeContextInvariants(resolved) is { } postAwaitContextMiss)
             {
                 DiscardPendingSpeculative(reason: postAwaitContextMiss, utteranceId: effectiveUid);
                 ClearPrefetchedFrame();
+                if (!IsStillEligibleToSubmit())
+                    return null;
                 ReleasePromotionState();
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
 
             lock (_speculativeGate)
@@ -2177,8 +2222,10 @@ public sealed partial class AgentSession
             {
                 bool dispatched = resolved.Attempt.CancelAndQueryDispatched();
                 RecordSpeculativeMiss(resolvedFailureReason ?? "speculative_failed", effectiveUid, dispatched, resolved.TurnEpoch);
+                if (!IsStillEligibleToSubmit())
+                    return null;
                 ReleasePromotionState();
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
 
             resolvedHandleIdForCleanup = handleId;
@@ -2186,10 +2233,7 @@ public sealed partial class AgentSession
                 .ConfigureAwait(false);
             promotedGenerationForCleanup = promotionResult.Snapshot?.ResponseGeneration;
 
-            lock (_voiceStateGate)
-                stillMuted = _voiceMuted;
-
-            if (promotionCts.IsCancellationRequested || verifyEpoch != TurnEpoch || HasActiveTurn || stillMuted)
+            if (!IsStillEligibleToSubmit())
             {
                 if (promotionResult.Promoted)
                     await _model.AbortSpeculativePromotionAsync(handleId, promotedGenerationForCleanup).ConfigureAwait(false);
@@ -2209,8 +2253,10 @@ public sealed partial class AgentSession
                 RecordSpeculativeMiss(promotionResult.FailureReason ?? "speculative_failed", effectiveUid, dispatched, resolved.TurnEpoch);
                 if (contextDrifted)
                     ClearPrefetchedFrame();
+                if (!IsStillEligibleToSubmit())
+                    return null;
                 ReleasePromotionState();
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: contextDrifted, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: contextDrifted, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
 
             // PR #111: Fail-closed post-await context re-verification AFTER PromoteSpeculativeResponseAsync
@@ -2226,21 +2272,19 @@ public sealed partial class AgentSession
                 RecordSpeculativeMiss(postPromoteContextMiss, effectiveUid, dispatched, resolved.TurnEpoch);
                 ClearPrefetchedFrame();
 
-                lock (_voiceStateGate)
-                    stillMuted = _voiceMuted;
-                if (promotionCts.IsCancellationRequested || verifyEpoch != TurnEpoch || HasActiveTurn || stillMuted)
+                if (!IsStillEligibleToSubmit())
                     return null;
 
                 ReleasePromotionState();
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
 
             double headStartMs = Math.Round(Math.Max(0.0, (finalArrivedAtMonotonic - resolved.LaunchedAtMonotonic) * 1000.0), 1, MidpointRounding.AwayFromZero);
             bool hitDispatched = resolved.Attempt.WasDispatched || snapshot.ReceivedResponseCreated || snapshot.IsCompleted;
 
             // Phase 2 confirmation executes atomically inside SubmitTurnCoreAsync's _turnControlGate critical section
-            // (verifying ExpectedEpoch, no active turn, !promotionCts.IsCancellationRequested, and TryConfirmPromotedSpeculativeAdoption)
-            // so a concurrent user interrupt can NEVER replay a rolled-back speculative turn (PR #111 Round-1 P1 #1)!
+            // while keeping _speculativePromotionCts & _isPromotingSpeculative alive until registration completes
+            // (zero cancellation blind spot on mute/disconnect/interrupt, PR #111 Round-2 P1 #2)!
             var promotedContext = new PromotedSpeculativeContext(
                 snapshot,
                 resolved.Frame,
@@ -2250,10 +2294,11 @@ public sealed partial class AgentSession
                 ExpectedEpoch: verifyEpoch,
                 HeadStartMs: headStartMs,
                 RequestDispatched: hitDispatched,
-                TelemetryUtteranceId: effectiveUid);
+                TelemetryUtteranceId: effectiveUid,
+                PromotionTaskId: promotionTaskId);
 
-            ReleasePromotionState();
-            resolvedHandleIdForCleanup = null; // Ownership transfers atomically into SubmitTurnCoreAsync.
+            // Ownership transfers into SubmitTurnCoreAsync (which unconditionally aborts if rejected before adoption).
+            resolvedHandleIdForCleanup = null;
             promotedGenerationForCleanup = null;
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: promotedContext, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId)
                 .ConfigureAwait(false);

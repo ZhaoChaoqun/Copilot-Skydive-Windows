@@ -1145,11 +1145,11 @@ public sealed partial class AgentSession : IDisposable
         var turnStopwatch = Stopwatch.StartNew();
         DateTimeOffset nowUtc = _clock();
         string trimmedInput = userInput.Trim();
-        TurnRunState? previousTurn;
-        TurnRunState currentTurn;
-        Guid? previousPromotedSpeculativeId;
+        TurnRunState? previousTurn = null;
+        TurnRunState currentTurn = null!;
+        Guid? previousPromotedSpeculativeId = null;
         bool invalidatedPrewarmedFrame = forceFreshCapture;
-        string effectivePrompt;
+        string effectivePrompt = string.Empty;
         IReadOnlyList<string> turnUtteranceIds = [];
 
         // PR #86 + PR #96: Clear preempted utterance IDs under _voiceStateGate, then atomically read & clear
@@ -1176,23 +1176,28 @@ public sealed partial class AgentSession : IDisposable
         if (fromVoice && resolvedVoiceUid is null && !hasExplicitLineage)
             resolvedVoiceUid = _telemetry.AllocateUtteranceId();
 
+        bool rejectedPromoted = false;
         lock (_turnControlGate)
         {
-            // PR #111 Round-1 P1 #1: Atomically verify epoch, no concurrent turn, cancellation, and two-phase
-            // Terra adoption inside _turnControlGate so an interrupt NEVER replays a rolled-back speculative turn!
+            // PR #111 Round-1/2 P1 #1/#2: Atomically verify epoch, no concurrent turn, mute, cancellation, and
+            // two-phase Terra adoption inside _turnControlGate. If rejected, AbortSpeculativePromotionAsync runs
+            // immediately outside the lock so Terra NEVER leaks AwaitingAdoption or an in-flight SSE stream!
             if (promotedSpeculative is not null)
             {
                 if (externalCt.IsCancellationRequested ||
                     _activeTurn is not null ||
                     TurnEpoch != promotedSpeculative.ExpectedEpoch ||
+                    IsVoiceMutedNow ||
                     (promotedSpeculative.Snapshot.ResponseGeneration is { } confirmGen &&
                      !_model.TryConfirmPromotedSpeculativeAdoption(confirmGen)))
                 {
-                    return new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Speculative promotion cancelled before adoption.");
+                    rejectedPromoted = true;
                 }
             }
 
-            bool hadDeferredFragments = _hasDeferredPreemptedVoiceFragments;
+            if (!rejectedPromoted)
+            {
+                bool hadDeferredFragments = _hasDeferredPreemptedVoiceFragments;
             _hasDeferredPreemptedVoiceFragments = false;
             previousTurn = _activeTurn;
             previousPromotedSpeculativeId = _activePromotedSpeculativeId;
@@ -1349,6 +1354,27 @@ public sealed partial class AgentSession : IDisposable
             var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
             currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts, rawVisualGoal);
             _activeTurn = currentTurn;
+            }
+        }
+
+        if (rejectedPromoted && promotedSpeculative is not null)
+        {
+            await _model.AbortSpeculativePromotionAsync(
+                promotedSpeculative.Snapshot.Id,
+                promotedSpeculative.Snapshot.ResponseGeneration).ConfigureAwait(false);
+            return new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Speculative promotion cancelled before adoption.");
+        }
+
+        if (promotedSpeculative?.PromotionTaskId is { } adoptedPromId)
+        {
+            lock (_speculativeGate)
+            {
+                if (_speculativePromotionTaskId == adoptedPromId)
+                {
+                    _isPromotingSpeculative = false;
+                    _speculativePromotionCts = null;
+                }
+            }
         }
 
         lock (_voiceStateGate)

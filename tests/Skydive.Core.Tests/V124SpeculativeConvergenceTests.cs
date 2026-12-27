@@ -30,6 +30,7 @@ public static class V124SpeculativeConvergenceTests
         await TestPostAwaitContextDriftAbortsPromotionAtomicallyAndFallsBackFreshAsync(check);
         await TestRound1P0ConfigChangeLiveFailureAndReplayBlockRegressionsAsync(check);
         await TestRound1P1FocusBounceCommitErrorAndAuthoritativeEmptyPartialAsync(check);
+        await TestRound2LiveFailedOutcomeMuteAbortAndRetractedPartialSnapshotAsync(check);
     }
 
     private static void TestNineCaseStrictDiffKindAndEmptyNullReturn(Action<bool, string> check)
@@ -470,6 +471,119 @@ public static class V124SpeculativeConvergenceTests
 
         check(bounceRejected && nonSpecSwitchRejected && emptyAuthoritativeNoLaunch && errorNullStaysNull,
             "v1.24 Round-1 P1: A->B->A bounce & non-spec switch fail closed, authoritative empty partial skips speculation, and error peek never hijacks active utterance");
+    }
+
+    private static async Task TestRound2LiveFailedOutcomeMuteAbortAndRetractedPartialSnapshotAsync(Action<bool, string> check)
+    {
+        // Round-2 P1 #3: Live SSE response.failed while Phase.AwaitingAdoption MUST atomically abort & restore pre-promote window + PreviousResponseId!
+        var liveChannel = Channel.CreateUnbounded<string>();
+        var liveHandler = new StubHandler((_, ct) =>
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(new SimpleChannelSseStream(liveChannel.Reader, ct))
+                {
+                    Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
+                }
+            });
+        using var terraLive = new TerraResponsesClient(FakeConnection, liveHandler);
+        terraLive.Window.AppendUserTurn("u0");
+        terraLive.Window.CommitAssistantTurn("a0", "resp_chain_keep");
+        int baseItems = terraLive.Window.ItemCount;
+
+        Guid? specId = await terraLive.StartSpeculativeResponseAsync(new ModelTurnRequest("inst", "live fail", []));
+        liveChannel.Writer.TryWrite("""{"type":"response.created","response":{"id":"r_live_fail"}}""");
+        await Task.Delay(35);
+        var prom = await terraLive.PromoteSpeculativeResponseAsync(specId!.Value);
+
+        // Emit non-rate-limit terminal response.failed while STILL AwaitingAdoption!
+        liveChannel.Writer.TryWrite("""{"type":"response.failed","response":{"id":"r_live_fail","status":"failed","error":{"message":"server_error"}}}""");
+        liveChannel.Writer.Complete();
+        await Task.Delay(40);
+
+        bool liveFailRestoredChain = prom.Promoted &&
+                                     terraLive.Window.ItemCount == baseItems &&
+                                     terraLive.Window.PreviousResponseId == "resp_chain_keep" &&
+                                     !terraLive.TryConfirmPromotedSpeculativeAdoption(prom.Snapshot!.ResponseGeneration!.Value);
+
+        // Round-2 P1 #2 (Claude P1 #1): Mute occurring right before SubmitTurnCoreAsync adoption MUST abort Terra AwaitingAdoption!
+        var muteHandler = new StubHandler((_, _) => StaticSse("r_mute", "say \"never\"\ndone\n"));
+        using var terraMute = new TerraResponsesClient(FakeConnection, muteHandler);
+        terraMute.Window.AppendUserTurn("u0");
+        terraMute.Window.CommitAssistantTurn("a0", "resp_before_mute");
+        int itemsBeforeMute = terraMute.Window.ItemCount;
+
+        var desktopMute = new TestDesktop { ExternalPid = 100, ExternalHwnd = 9501, DisplayHandle = 101 };
+        AgentSession? muteSessionRef = null;
+        var muteWrapper = new PromoteMutatingWrapper(terraMute, () => muteSessionRef!.OnVoiceMutedChanged(true));
+        using var muteSession = CreateSession(muteWrapper, desktopMute, new RecordingTelemetry());
+        muteSessionRef = muteSession;
+
+        muteSession.OnVoiceSessionStarted();
+        muteSession.OnVoiceSpeechStarted("u_mute");
+        var metrics = new SpeechUtteranceMetrics(0.06, 0.03, 350, 15);
+        muteSession.OnVoiceSpeechStopped(metrics, "u_mute", "打开计算器");
+        await Task.Delay(45);
+        var muteReport = await muteSession.HandleVoiceFinalTranscriptAsync("打开计算器", metrics, "u_mute");
+        bool muteAbortedCleanly = muteReport is null &&
+                                  terraMute.Window.ItemCount == itemsBeforeMute &&
+                                  terraMute.Window.PreviousResponseId == "resp_before_mute";
+
+        // Round-2 P2 #1: Retracting intermediate text to whitespace after a stable partial MUST yield authoritative "" (NOT resurrect old stable text)!
+        double now = 10.0;
+        using var voice = new PersistentVoiceClient(
+            HybridVadConfiguration.Default,
+            AzureTurnDetectionMode.ServerVad,
+            nowProvider: () => now,
+            outboundSenderOverride: _ => { });
+        await voice.ConnectDirectAsync();
+        voice.HandleServerEventJson("""{"type":"session.updated"}""");
+        voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_started"}""");
+        voice.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_ret","intermediate":"打开设置"}""");
+        now += 0.250; // allow stability
+        voice.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_ret","intermediate":"   "}""");
+        voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_stopped","item_id":"item_ret"}""");
+        var (_, stoppedPartial) = voice.GetLastSpeechStoppedContext();
+        bool retractedSnapshotEmpty = stoppedPartial == string.Empty;
+
+        check(liveFailRestoredChain && muteAbortedCleanly && retractedSnapshotEmpty,
+            "v1.24 Round-2 P1/P2: live SSE response.failed restores awaiting rollback+chain, mute aborts unconfirmed promotion, and retracted partial stays authoritative empty");
+    }
+
+    private sealed class SimpleChannelSseStream(ChannelReader<string> reader, CancellationToken ct) : Stream
+    {
+        private byte[] _buf = [];
+        private int _pos;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer.AsMemory(offset, count), ct).AsTask().GetAwaiter().GetResult();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, cancellationToken);
+            if (_pos < _buf.Length)
+            {
+                int n = Math.Min(buffer.Length, _buf.Length - _pos);
+                _buf.AsMemory(_pos, n).CopyTo(buffer);
+                _pos += n;
+                return n;
+            }
+            if (!await reader.WaitToReadAsync(linked.Token).ConfigureAwait(false))
+                return 0;
+            if (!reader.TryRead(out string? ev))
+                return 0;
+            _buf = Encoding.UTF8.GetBytes($"data: {ev}\n\n");
+            _pos = 0;
+            int take = Math.Min(buffer.Length, _buf.Length);
+            _buf.AsMemory(0, take).CopyTo(buffer);
+            _pos = take;
+            return take;
+        }
     }
 
     // MARK: - Helpers
