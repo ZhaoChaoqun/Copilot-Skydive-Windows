@@ -619,9 +619,18 @@ public sealed class PersistentVoiceClient : IDisposable
                 HybridVadDecision decision = vad.Process(pcmData);
                 PartialASRShadowSnapshot? preCommitSnapshot = null;
                 string? shadowItemId = null;
+                string? startedUtteranceId = null;
+                string? currentTelemetryUid = null;
                 (string Text, string? ItemId, SpeechUtteranceMetrics? Metrics)? stableToEmit = null;
                 lock (_stateLock)
                 {
+                    if (decision.DidStartSpeech)
+                    {
+                        startedUtteranceId = _telemetry.AllocateUtteranceId();
+                        CancelDirectDormancyTimerLocked();
+                        _activeDirectUtteranceId = startedUtteranceId;
+                    }
+                    currentTelemetryUid = _activeDirectUtteranceId;
                     string? newlyStable = UpdateShadowStateForClientVadDecisionLocked(decision, now);
                     if (newlyStable is not null && vad.IsSpeaking && !decision.ShouldCommit && !decision.ShouldClearBuffer)
                         stableToEmit = TryBuildStablePartialEmissionLocked(newlyStable, _activeShadow.LatestItemId);
@@ -634,6 +643,10 @@ public sealed class PersistentVoiceClient : IDisposable
                     {
                         _activeShadow.Reset();
                     }
+                    // PR #113: Freeze & release _activeDirectUtteranceId BEFORE any await suspension point
+                    // so a concurrent next utterance onset mid-send never collides with or loses its UID!
+                    if (decision.ShouldCommit || decision.ShouldClearBuffer || decision.DidEndSpeech)
+                        _activeDirectUtteranceId = null;
                 }
 
                 if (stableToEmit is { } st && Volatile.Read(ref _stopped) == 0)
@@ -641,22 +654,24 @@ public sealed class PersistentVoiceClient : IDisposable
 
                 if (decision.SmartTurnProbe is { } probe)
                 {
-                    LogSmartTurnProbe(probe, shadowItemId);
+                    LogSmartTurnProbe(probe, currentTelemetryUid ?? shadowItemId);
                     SmartTurnProbed?.Invoke(probe);
                 }
 
-                if (decision.DidStartSpeech)
+                if (decision.SmartTurnShadowTelemetry is { } shadowTelemetry)
                 {
-                    string utteranceId = _telemetry.AllocateUtteranceId();
-                    lock (_stateLock)
-                    {
-                        CancelDirectDormancyTimerLocked();
-                        _activeDirectUtteranceId = utteranceId;
-                    }
+                    string shadowOutcome = shadowTelemetry.DidResumeAfterShadow
+                        ? "resumed"
+                        : (decision.SmartTurnProbe?.Decision ?? (decision.ShouldCommit ? "commit" : "ended"));
+                    LogSmartTurnShadowTelemetry(shadowTelemetry, shadowOutcome, currentTelemetryUid);
+                }
+
+                if (decision.DidStartSpeech && startedUtteranceId is not null)
+                {
                     TouchActivity();
-                    SpeechStarted?.Invoke(utteranceId);
+                    SpeechStarted?.Invoke(startedUtteranceId);
                     TranscriptReceived?.Invoke(new VoiceTranscriptEvent(
-                        utteranceId,
+                        startedUtteranceId,
                         string.Empty,
                         IsFinal: false,
                         IsSpeechStart: true,
@@ -675,11 +690,11 @@ public sealed class PersistentVoiceClient : IDisposable
                         decision.EndpointLatencyMs,
                         decision.SmartTurnProbe,
                         preferredItemId: shadowItemId,
-                        ct).ConfigureAwait(false);
+                        ct,
+                        explicitUtteranceId: currentTelemetryUid).ConfigureAwait(false);
                 }
                 else if (decision.ShouldClearBuffer)
                 {
-                    lock (_stateLock) _activeDirectUtteranceId = null;
                     if (decision.RejectedAsFarField && decision.UtteranceMetrics is { } farMetrics)
                         FarFieldRejected?.Invoke(farMetrics);
                     else if (decision.DiscardedSpeechMs is { } discarded && discarded > 0)
@@ -751,8 +766,9 @@ public sealed class PersistentVoiceClient : IDisposable
         double? stopLatencyMs = null;
         SpeechUtteranceMetrics? stopMetrics = null;
         PartialASRShadowSnapshot preCommitSnapshot;
-
+        SmartTurnShadowTelemetry? manualShadowTelemetry = null;
         string? shadowItemId;
+        string? committedTelemetryUid;
         lock (_stateLock)
         {
             if (_turnDetectionMode == AzureTurnDetectionMode.ClientEnergyVad && _hybridVad is { IsSpeaking: true })
@@ -760,6 +776,7 @@ public sealed class PersistentVoiceClient : IDisposable
                 stopLatencyMs = _hybridVad.TrailingSilenceMs;
                 stopMetrics = _hybridVad.CurrentUtteranceMetrics;
                 _activeShadow.CheckPartialStability(now, stopLatencyMs.Value);
+                manualShadowTelemetry = _hybridVad.TakeShadowTelemetry(didResume: false);
                 _hybridVad.Reset();
             }
             else
@@ -768,9 +785,21 @@ public sealed class PersistentVoiceClient : IDisposable
             }
             shadowItemId = _activeShadow.LatestItemId;
             preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
+            committedTelemetryUid = _activeDirectUtteranceId;
+            _activeDirectUtteranceId = null;
         }
 
-        await SendCommitDirectAsync(stopMetrics, preCommitSnapshot, stopLatencyMs, smartTurnProbe: null, preferredItemId: shadowItemId, ct).ConfigureAwait(false);
+        if (manualShadowTelemetry is not null)
+            LogSmartTurnShadowTelemetry(manualShadowTelemetry, "manual_commit", committedTelemetryUid);
+
+        await SendCommitDirectAsync(
+            stopMetrics,
+            preCommitSnapshot,
+            stopLatencyMs,
+            smartTurnProbe: null,
+            preferredItemId: shadowItemId,
+            ct,
+            explicitUtteranceId: committedTelemetryUid).ConfigureAwait(false);
     }
 
     /// <summary>Clears any uncommitted audio on the server and resets local VAD + partial shadow state (PR #48 + PR #51).</summary>
@@ -803,6 +832,7 @@ public sealed class PersistentVoiceClient : IDisposable
         HybridVadDecision decision = _hybridVad.ForceEndTurn();
         PartialASRShadowSnapshot? preCommitSnapshot = null;
         string? shadowItemId = null;
+        string? flushedTelemetryUid = null;
 
         lock (_stateLock)
         {
@@ -811,12 +841,19 @@ public sealed class PersistentVoiceClient : IDisposable
                 _activeShadow.CheckPartialStability(now, trailingBeforeForce);
                 shadowItemId = _activeShadow.LatestItemId;
                 preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
+                flushedTelemetryUid = _activeDirectUtteranceId;
+                _activeDirectUtteranceId = null;
             }
             else if (decision.ShouldClearBuffer)
             {
                 _activeShadow.Reset();
+                flushedTelemetryUid = _activeDirectUtteranceId;
+                _activeDirectUtteranceId = null;
             }
         }
+
+        if (decision.SmartTurnShadowTelemetry is { } flushShadow)
+            LogSmartTurnShadowTelemetry(flushShadow, decision.ShouldCommit ? "flush_commit" : "flush_discard", flushedTelemetryUid);
 
         if (ConnectionState == VoiceConnectionState.Ready)
         {
@@ -828,7 +865,8 @@ public sealed class PersistentVoiceClient : IDisposable
                     decision.EndpointLatencyMs,
                     decision.SmartTurnProbe,
                     preferredItemId: shadowItemId,
-                    ct).ConfigureAwait(false);
+                    ct,
+                    explicitUtteranceId: flushedTelemetryUid).ConfigureAwait(false);
             }
             else if (decision.ShouldClearBuffer)
             {
@@ -2851,7 +2889,8 @@ public sealed class PersistentVoiceClient : IDisposable
         double? endpointLatencyMs,
         SmartTurnProbeResult? smartTurnProbe,
         string? preferredItemId,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? explicitUtteranceId = null)
     {
         Guid token = Guid.NewGuid();
         double commitAt = _nowProvider();
@@ -2859,10 +2898,14 @@ public sealed class PersistentVoiceClient : IDisposable
         string utteranceId;
         lock (_stateLock)
         {
-            string? canonicalUid = _activeDirectUtteranceId;
-            _activeDirectUtteranceId = null;
+            string? canonicalUid = explicitUtteranceId;
+            if (canonicalUid is null && _activeDirectUtteranceId is not null)
+            {
+                canonicalUid = _activeDirectUtteranceId;
+                _activeDirectUtteranceId = null;
+            }
             utteranceId = !string.IsNullOrWhiteSpace(canonicalUid)
-                ? canonicalUid
+                ? canonicalUid.Trim()
                 : AllocateShadowUtteranceIdLocked(preferredItemId);
             if (!string.IsNullOrWhiteSpace(preferredItemId))
                 StoreUtteranceAliasLocked(preferredItemId, utteranceId);
@@ -2936,6 +2979,33 @@ public sealed class PersistentVoiceClient : IDisposable
             fields["smart_turn_prob"] = rounded;
         }
         _telemetry.RecordEvent("smart_turn.probe", 0, fields);
+    }
+
+    private void LogSmartTurnShadowTelemetry(
+        SmartTurnShadowTelemetry shadow,
+        string outcome,
+        string? utteranceId = null)
+    {
+        var fields = new Dictionary<string, object?>
+        {
+            ["did_resume_after_shadow"] = shadow.DidResumeAfterShadow,
+            ["outcome"] = outcome
+        };
+        if (!string.IsNullOrWhiteSpace(utteranceId))
+            fields["utterance_id"] = utteranceId.Trim();
+        if (shadow.Shadow240msProb is { } p240)
+            fields["shadow_240ms_prob"] = Math.Round(p240, 4);
+        if (shadow.Shadow240ActualMs is { } actual240)
+            fields["shadow_240_actual_ms"] = Math.Round(actual240, 1);
+        if (shadow.Shadow240InferMs is { } infer240)
+            fields["shadow_240_infer_ms"] = Math.Round(infer240, 2);
+        if (shadow.Shadow320msProb is { } p320)
+            fields["shadow_320ms_prob"] = Math.Round(p320, 4);
+        if (shadow.Shadow320ActualMs is { } actual320)
+            fields["shadow_320_actual_ms"] = Math.Round(actual320, 1);
+        if (shadow.Shadow320InferMs is { } infer320)
+            fields["shadow_320_infer_ms"] = Math.Round(infer320, 2);
+        _telemetry.RecordEvent("smart_turn.shadow", 0, fields);
     }
 
     private void LogUtteranceMetrics(

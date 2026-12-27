@@ -32,8 +32,10 @@ public static class SkydiveEnvConfig
     public const string OverlayCapturableEnvVar = "SKYDIVE_OVERLAY_CAPTURABLE";
     public const string ClickEffectStyleEnvVar = "SKYDIVE_CLICK_EFFECT_STYLE";
     public const string SmartTurnProbeSilenceMsEnvVar = "SKYDIVE_SMART_TURN_PROBE_SILENCE_MS";
+    public const string SmartTurnRecheckIntervalMsEnvVar = "SKYDIVE_SMART_TURN_RECHECK_INTERVAL_MS";
     public const string SmartTurnEarlyMinSilenceMsEnvVar = "SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS";
     public const string SmartTurnEarlyThresholdEnvVar = "SKYDIVE_SMART_TURN_EARLY_THRESHOLD";
+    public const string SmartTurnShadowProbesEnvVar = "SKYDIVE_SMART_TURN_SHADOW_PROBES";
     public const string KvWarmupEnvVar = "SKYDIVE_KV_WARMUP";
     public const string SpeculativePartialAsrEnvVar = "SKYDIVE_SPECULATIVE_PARTIAL_ASR";
     public const string VoiceCuesEnvVar = "SKYDIVE_VOICE_CUES";
@@ -55,10 +57,14 @@ public static class SkydiveEnvConfig
     public const double MaxVadPeakRmsThreshold = 0.5;
     /// <summary>Standard trailing silence duration (ms) before running the Smart-Turn end-of-turn probe (PR #86).</summary>
     public const int DefaultSmartTurnProbeSilenceMs = 480;
+    /// <summary>Post-480ms Smart-Turn re-probe interval (ms) while trailing silence continues after an incomplete prediction (PR #113, 2x40ms frames).</summary>
+    public const int DefaultSmartTurnRecheckIntervalMs = 80;
     /// <summary>Minimum trailing silence (ms) before running a stepped high-confidence early Smart-Turn probe (PR #48 + PR #86, clears 240-360ms comma pauses).</summary>
     public const int DefaultSmartTurnEarlyMinSilenceMs = 380;
-    /// <summary>High-confidence completion probability threshold in [0, 1] required for early stepped Smart-Turn commits (PR #48 + PR #86).</summary>
-    public const double DefaultSmartTurnEarlyThreshold = 0.95;
+    /// <summary>High-confidence completion probability threshold in [0, 1] required for early stepped Smart-Turn commits (PR #113: calibrated to 0.91).</summary>
+    public const double DefaultSmartTurnEarlyThreshold = 0.91;
+    /// <summary>Opt-in observation-only passive 240ms/320ms Smart-Turn shadow telemetry probes (PR #113, default false).</summary>
+    public const bool DefaultSmartTurnShadowProbesEnabled = false;
 
     private static readonly object DotEnvGate = new();
     private static IReadOnlyDictionary<string, string>? _cachedDotEnv;
@@ -476,6 +482,23 @@ public static class SkydiveEnvConfig
         ResolveSmartTurnProbeSilenceMsOverride(envReader) ?? DefaultSmartTurnProbeSilenceMs;
 
     /// <summary>
+    /// Explicit environment override for <c>SKYDIVE_SMART_TURN_RECHECK_INTERVAL_MS</c> (&gt;= 1 ms), or <c>null</c> when unset/invalid (PR #113).
+    /// </summary>
+    public static int? ResolveSmartTurnRecheckIntervalMsOverride(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(SmartTurnRecheckIntervalMsEnvVar);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        if (int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) && parsed >= 1)
+            return parsed;
+        return null;
+    }
+
+    public static int ResolveSmartTurnRecheckIntervalMs(Func<string, string?>? envReader = null) =>
+        ResolveSmartTurnRecheckIntervalMsOverride(envReader) ?? DefaultSmartTurnRecheckIntervalMs;
+
+    /// <summary>
     /// Explicit environment override for <c>SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS</c>, or <c>null</c> when unset/invalid.
     /// Accepts <c>"0"</c>, <c>"off"</c>, <c>"false"</c>, <c>"none"</c>, or <c>"disabled"</c> to disable early stepped Smart-Turn probing (PR #48).
     /// </summary>
@@ -526,6 +549,27 @@ public static class SkydiveEnvConfig
 
     public static double ResolveSmartTurnEarlyThreshold(Func<string, string?>? envReader = null) =>
         ResolveSmartTurnEarlyThresholdOverride(envReader) ?? DefaultSmartTurnEarlyThreshold;
+
+    /// <summary>
+    /// Explicit environment override for opt-in passive <c>240ms</c>/<c>320ms</c> Smart-Turn shadow probes
+    /// (<c>SKYDIVE_SMART_TURN_SHADOW_PROBES</c>), or <c>null</c> when unset/invalid (PR #113).
+    /// </summary>
+    public static bool? ResolveSmartTurnShadowProbesEnabledOverride(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(SmartTurnShadowProbesEnvVar);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        return raw.Trim().ToLowerInvariant() switch
+        {
+            "0" or "false" or "off" or "no" or "disabled" => false,
+            "1" or "true" or "yes" or "on" or "enabled" => true,
+            _ => null
+        };
+    }
+
+    public static bool ResolveSmartTurnShadowProbesEnabled(Func<string, string?>? envReader = null) =>
+        ResolveSmartTurnShadowProbesEnabledOverride(envReader) ?? DefaultSmartTurnShadowProbesEnabled;
 
     /// <summary>
     /// Enables isolated 1-token Tier-1 KV Prompt Cache warmup on <c>/openai/v1/responses</c>

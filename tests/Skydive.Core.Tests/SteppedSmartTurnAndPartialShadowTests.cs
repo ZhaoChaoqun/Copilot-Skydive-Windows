@@ -165,10 +165,10 @@ public static class SteppedSmartTurnAndPartialShadowTests
                     break;
                 }
             }
-            bool caseC = hesCommitMs == 640.0 && !hesEarlyFlag;
+            bool caseC = hesCommitMs == 560.0 && !hesEarlyFlag;
 
             check(caseA && caseB && caseC,
-                "PR48+PR86: Default 40ms cadence holds 240-360ms comma pauses, commits early at 400ms (0.95), standard at 480ms (0.80), and hesitant pause at 640ms");
+                "PR48+PR86+PR113: Default 40ms cadence holds 240-360ms comma pauses, commits early at 400ms (0.95>=0.91), standard at 480ms (0.80), and hesitant pause at 560ms (80ms recheck)");
         }
     }
 
@@ -242,11 +242,15 @@ public static class SteppedSmartTurnAndPartialShadowTests
     {
         bool defaultsOk =
             SkydiveEnvConfig.ResolveSmartTurnProbeSilenceMs(_ => null) == 480 &&
+            SkydiveEnvConfig.ResolveSmartTurnRecheckIntervalMs(_ => null) == 80 &&
             SkydiveEnvConfig.ResolveSmartTurnEarlyMinSilenceMs(_ => null) == 380 &&
-            Math.Abs(SkydiveEnvConfig.ResolveSmartTurnEarlyThreshold(_ => null) - 0.95) < 1e-9 &&
+            Math.Abs(SkydiveEnvConfig.ResolveSmartTurnEarlyThreshold(_ => null) - 0.91) < 1e-9 &&
+            !SkydiveEnvConfig.ResolveSmartTurnShadowProbesEnabled(_ => null) &&
             SkydiveEnvConfig.ResolveSmartTurnProbeSilenceMsOverride(_ => null) is null &&
+            SkydiveEnvConfig.ResolveSmartTurnRecheckIntervalMsOverride(_ => null) is null &&
             SkydiveEnvConfig.ResolveSmartTurnEarlyMinSilenceMsOverride(_ => null) is null &&
-            SkydiveEnvConfig.ResolveSmartTurnEarlyThresholdOverride(_ => null) is null;
+            SkydiveEnvConfig.ResolveSmartTurnEarlyThresholdOverride(_ => null) is null &&
+            SkydiveEnvConfig.ResolveSmartTurnShadowProbesEnabledOverride(_ => null) is null;
 
         Func<string, string?> customEnv = k => k switch
         {

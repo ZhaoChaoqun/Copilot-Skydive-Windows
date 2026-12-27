@@ -94,13 +94,46 @@ public sealed record SmartTurnProbeResult(
     string Decision,
     bool EarlySteppedCommit = false);
 
+/// <summary>
+/// Observation-only passive Smart-Turn probe evaluated at <c>240</c> ms or <c>320</c> ms trailing silence (PR #113).
+/// Strictly telemetry-only — never triggers an early commit or clears the audio buffer.
+/// </summary>
+public sealed record SmartTurnShadowProbe(
+    int MilestoneMs,
+    double? Probability,
+    double InferenceMs,
+    double TrailingSilenceMs);
+
+/// <summary>
+/// Aggregated opt-in passive shadow telemetry (<c>240</c> ms / <c>320</c> ms) emitted once a silence streak resolves
+/// via speech resumption (<c>DidResumeAfterShadow == true</c>) or utterance end (<c>DidResumeAfterShadow == false</c>) (PR #113).
+/// Presence of <see cref="Shadow240ActualMs"/> / <see cref="Shadow320ActualMs"/> distinguishes a probed milestone
+/// returning <c>null</c> from an unprobed milestone.
+/// </summary>
+public sealed record SmartTurnShadowTelemetry(
+    double? Shadow240msProb = null,
+    double? Shadow240ActualMs = null,
+    double? Shadow240InferMs = null,
+    double? Shadow320msProb = null,
+    double? Shadow320ActualMs = null,
+    double? Shadow320InferMs = null,
+    bool DidResumeAfterShadow = false)
+{
+    public bool HasShadowSample => Shadow240ActualMs.HasValue || Shadow320ActualMs.HasValue;
+}
+
 public sealed class HybridVadConfiguration
 {
     public const double DefaultSileroRmsPreGateThreshold = AcousticTurnOptions.DefaultRmsPreGateThreshold;
     public const double DefaultMinUtterancePeakRms = SkydiveEnvConfig.DefaultVadMinUtterancePeakRms;
     public const int DefaultSmartTurnProbeSilenceMs = SkydiveEnvConfig.DefaultSmartTurnProbeSilenceMs;
+    public const int DefaultSmartTurnRecheckIntervalMs = SkydiveEnvConfig.DefaultSmartTurnRecheckIntervalMs;
     public const int DefaultEarlySmartTurnMinSilenceMs = SkydiveEnvConfig.DefaultSmartTurnEarlyMinSilenceMs;
     public const double DefaultEarlySmartTurnThreshold = SkydiveEnvConfig.DefaultSmartTurnEarlyThreshold;
+    public const bool DefaultSmartTurnShadowProbesEnabled = SkydiveEnvConfig.DefaultSmartTurnShadowProbesEnabled;
+    public static readonly (int First, int Second) ShadowProbeMilestonesMs = (240, 320);
+
+    private double? _earlySmartTurnThresholdOverride;
 
     public int SampleRate { get; init; } = VoiceLive.SampleRate;
     public double SpeechStartThreshold { get; init; } = 0.018;
@@ -113,18 +146,42 @@ public sealed class HybridVadConfiguration
     public double MaxOnsetCrestFactor { get; init; } = 4.5;
     public double NoiseFloorMultiplier { get; init; } = 2.5;
     public int SmartTurnProbeSilenceMs { get; init; } = DefaultSmartTurnProbeSilenceMs;
-    public int SmartTurnRecheckIntervalMs { get; init; } = 150;
+    public int SmartTurnRecheckIntervalMs { get; init; } = DefaultSmartTurnRecheckIntervalMs;
     public double SmartTurnThreshold { get; init; } = 0.50;
     /// <summary>
     /// Minimum trailing silence duration (ms) before running a stepped high-confidence early
-    /// Smart-Turn probe (default <c>380</c> ms, clearing 240-360ms comma pauses). Active only when <c>&gt; 0</c> and <c>&lt; SmartTurnProbeSilenceMs</c> (PR #48 + PR #86).
+    /// Smart-Turn probe (default <c>380</c> ms, 40ms-aligned <c>400</c> ms, clearing 240-360ms comma pauses).
+    /// Active only when <c>&gt; 0</c> and <c>&lt; SmartTurnProbeSilenceMs</c> (PR #48 + PR #86 + PR #113).
     /// </summary>
     public int EarlySmartTurnMinSilenceMs { get; init; } = DefaultEarlySmartTurnMinSilenceMs;
     /// <summary>
     /// Stricter completion probability threshold in <c>[0, 1]</c> required to commit early during
-    /// <c>[EarlySmartTurnMinSilenceMs, SmartTurnProbeSilenceMs)</c> (default <c>0.95</c>) (PR #48 + PR #86).
+    /// <c>[EarlySmartTurnMinSilenceMs, SmartTurnProbeSilenceMs)</c> (default <c>0.91</c>, never below <see cref="ClampedSmartTurnThreshold"/>).
+    /// Backed by an explicit optional override so <c>SKYDIVE_SMART_TURN_EARLY_THRESHOLD</c> env overrides apply cleanly
+    /// even when <see cref="SmartTurnThreshold"/> exceeds <see cref="DefaultEarlySmartTurnThreshold"/> (PR #113).
     /// </summary>
-    public double EarlySmartTurnThreshold { get; init; } = DefaultEarlySmartTurnThreshold;
+    public double EarlySmartTurnThreshold
+    {
+        get
+        {
+            double standard = ClampedSmartTurnThreshold;
+            double raw = _earlySmartTurnThresholdOverride ?? DefaultEarlySmartTurnThreshold;
+            double clamped = double.IsFinite(raw) ? Math.Clamp(raw, 0.0, 1.0) : standard;
+            return Math.Max(standard, clamped);
+        }
+        init
+        {
+            _earlySmartTurnThresholdOverride = double.IsFinite(value)
+                ? Math.Clamp(value, 0.0, 1.0)
+                : ClampedSmartTurnThreshold;
+        }
+    }
+    internal bool HasExplicitEarlySmartTurnThreshold => _earlySmartTurnThresholdOverride.HasValue;
+    /// <summary>
+    /// Enables opt-in observation-only passive Smart-Turn shadow probes at <c>240</c> ms and <c>320</c> ms trailing silence
+    /// (default <c>false</c>). Records telemetry only and NEVER commits early (PR #113).
+    /// </summary>
+    public bool SmartTurnShadowProbesEnabled { get; init; } = DefaultSmartTurnShadowProbesEnabled;
     public int SmartTurnMaxSilenceMs { get; init; } = 1200;
     public float SileroStartThreshold { get; init; } = 0.50f;
     public float SileroStopThreshold { get; init; } = 0.35f;
@@ -136,6 +193,7 @@ public sealed class HybridVadConfiguration
     public static HybridVadConfiguration Default { get; } = new();
 
     public int ClampedSmartTurnProbeSilenceMs => Math.Max(0, SmartTurnProbeSilenceMs);
+    public int ClampedSmartTurnRecheckIntervalMs => Math.Max(1, SmartTurnRecheckIntervalMs);
     public int ClampedEarlySmartTurnMinSilenceMs => Math.Max(0, EarlySmartTurnMinSilenceMs);
     public double ClampedSmartTurnThreshold =>
         double.IsFinite(SmartTurnThreshold) ? Math.Clamp(SmartTurnThreshold, 0.0, 1.0) : 0.50;
@@ -144,18 +202,8 @@ public sealed class HybridVadConfiguration
     public bool HasEarlySteppedProbe =>
         ClampedEarlySmartTurnMinSilenceMs > 0 && ClampedEarlySmartTurnMinSilenceMs < ClampedSmartTurnProbeSilenceMs;
 
-    /// <summary>Effective high-confidence threshold applied during the early stepped zone, never lower than <see cref="SmartTurnThreshold"/>.</summary>
-    public double EffectiveEarlySmartTurnThreshold
-    {
-        get
-        {
-            double standard = ClampedSmartTurnThreshold;
-            double clamped = double.IsFinite(EarlySmartTurnThreshold)
-                ? Math.Clamp(EarlySmartTurnThreshold, 0.0, 1.0)
-                : standard;
-            return Math.Max(standard, clamped);
-        }
-    }
+    /// <summary>Effective high-confidence threshold applied during the early stepped zone, never lower than <see cref="ClampedSmartTurnThreshold"/>.</summary>
+    public double EffectiveEarlySmartTurnThreshold => EarlySmartTurnThreshold;
 
     public double EffectiveStartRms => ResolveRmsThreshold(SpeechStartThreshold);
     public double EffectiveStopRms => Math.Min(EffectiveStartRms, ResolveRmsThreshold(SpeechStopThreshold ?? SpeechStartThreshold));
@@ -167,8 +215,10 @@ public sealed class HybridVadConfiguration
         double.IsFinite(MinUtterancePeakRms) ? Math.Clamp(MinUtterancePeakRms, 0.0, SkydiveEnvConfig.MaxVadPeakRmsThreshold) : 0.0;
 
     /// <summary>
-    /// Applies explicit <c>SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS</c> and <c>SKYDIVE_SMART_TURN_EARLY_THRESHOLD</c>
-    /// environment overrides when the base configuration leaves those fields at their defaults (aligned with macOS PR #48).
+    /// Applies explicit Smart-Turn environment overrides (<c>SKYDIVE_SMART_TURN_PROBE_SILENCE_MS</c>,
+    /// <c>SKYDIVE_SMART_TURN_RECHECK_INTERVAL_MS</c>, <c>SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS</c>,
+    /// <c>SKYDIVE_SMART_TURN_EARLY_THRESHOLD</c>, <c>SKYDIVE_SMART_TURN_SHADOW_PROBES</c>) when the base
+    /// configuration leaves those fields at their defaults (PR #48 + PR #86 + PR #113).
     /// </summary>
     public static HybridVadConfiguration ResolveWithEnvironment(
         HybridVadConfiguration baseConfig,
@@ -176,38 +226,53 @@ public sealed class HybridVadConfiguration
     {
         ArgumentNullException.ThrowIfNull(baseConfig);
         int probeSilenceMs = baseConfig.SmartTurnProbeSilenceMs;
+        int recheckIntervalMs = baseConfig.SmartTurnRecheckIntervalMs;
         int maxSilenceMs = baseConfig.SmartTurnMaxSilenceMs;
         int earlyMinMs = baseConfig.EarlySmartTurnMinSilenceMs;
-        double earlyThreshold = baseConfig.EarlySmartTurnThreshold;
+        double? earlyThresholdOverride = baseConfig._earlySmartTurnThresholdOverride;
+        bool shadowProbesEnabled = baseConfig.SmartTurnShadowProbesEnabled;
+        bool changed = false;
 
         if (probeSilenceMs == DefaultSmartTurnProbeSilenceMs &&
             SkydiveEnvConfig.ResolveSmartTurnProbeSilenceMsOverride(envReader) is { } envProbeMs)
         {
             probeSilenceMs = envProbeMs;
             maxSilenceMs = Math.Max(maxSilenceMs, envProbeMs);
+            changed = true;
+        }
+
+        if (recheckIntervalMs == DefaultSmartTurnRecheckIntervalMs &&
+            SkydiveEnvConfig.ResolveSmartTurnRecheckIntervalMsOverride(envReader) is { } envRecheckMs)
+        {
+            recheckIntervalMs = envRecheckMs;
+            changed = true;
         }
 
         if (earlyMinMs == DefaultEarlySmartTurnMinSilenceMs &&
             SkydiveEnvConfig.ResolveSmartTurnEarlyMinSilenceMsOverride(envReader) is { } envMinMs)
         {
             earlyMinMs = envMinMs;
+            changed = true;
         }
 
-        if (Math.Abs(earlyThreshold - DefaultEarlySmartTurnThreshold) < 1e-12 &&
+        if (!baseConfig.HasExplicitEarlySmartTurnThreshold &&
             SkydiveEnvConfig.ResolveSmartTurnEarlyThresholdOverride(envReader) is { } envThreshold)
         {
-            earlyThreshold = Math.Max(baseConfig.ClampedSmartTurnThreshold, envThreshold);
+            earlyThresholdOverride = envThreshold;
+            changed = true;
         }
 
-        if (probeSilenceMs == baseConfig.SmartTurnProbeSilenceMs &&
-            maxSilenceMs == baseConfig.SmartTurnMaxSilenceMs &&
-            earlyMinMs == baseConfig.EarlySmartTurnMinSilenceMs &&
-            Math.Abs(earlyThreshold - baseConfig.EarlySmartTurnThreshold) < 1e-12)
+        if (shadowProbesEnabled == DefaultSmartTurnShadowProbesEnabled &&
+            SkydiveEnvConfig.ResolveSmartTurnShadowProbesEnabledOverride(envReader) is { } envShadow)
         {
-            return baseConfig;
+            shadowProbesEnabled = envShadow;
+            changed = true;
         }
 
-        return new HybridVadConfiguration
+        if (!changed)
+            return baseConfig;
+
+        var resolved = new HybridVadConfiguration
         {
             SampleRate = baseConfig.SampleRate,
             SpeechStartThreshold = baseConfig.SpeechStartThreshold,
@@ -220,11 +285,11 @@ public sealed class HybridVadConfiguration
             MaxOnsetCrestFactor = baseConfig.MaxOnsetCrestFactor,
             NoiseFloorMultiplier = baseConfig.NoiseFloorMultiplier,
             SmartTurnProbeSilenceMs = Math.Max(0, probeSilenceMs),
-            SmartTurnRecheckIntervalMs = baseConfig.SmartTurnRecheckIntervalMs,
+            SmartTurnRecheckIntervalMs = Math.Max(1, recheckIntervalMs),
             SmartTurnThreshold = baseConfig.SmartTurnThreshold,
             EarlySmartTurnMinSilenceMs = Math.Max(0, earlyMinMs),
-            EarlySmartTurnThreshold = Math.Max(baseConfig.ClampedSmartTurnThreshold, Math.Clamp(earlyThreshold, 0.0, 1.0)),
-            SmartTurnMaxSilenceMs = Math.Max(0, maxSilenceMs),
+            SmartTurnShadowProbesEnabled = shadowProbesEnabled,
+            SmartTurnMaxSilenceMs = Math.Max(Math.Max(0, probeSilenceMs), Math.Max(0, maxSilenceMs)),
             SileroStartThreshold = baseConfig.SileroStartThreshold,
             SileroStopThreshold = baseConfig.SileroStopThreshold,
             NeuralMinSpeechMs = baseConfig.NeuralMinSpeechMs,
@@ -232,6 +297,9 @@ public sealed class HybridVadConfiguration
             SileroRmsPreGateThreshold = baseConfig.SileroRmsPreGateThreshold,
             MinUtterancePeakRms = baseConfig.MinUtterancePeakRms
         };
+        if (earlyThresholdOverride is { } explicitEarly)
+            resolved._earlySmartTurnThresholdOverride = Math.Clamp(explicitEarly, 0.0, 1.0);
+        return resolved;
     }
 
     private static double ResolveRmsThreshold(double value) =>
@@ -255,7 +323,9 @@ public sealed record HybridVadDecision(
     double? DiscardedSpeechMs = null,
     int? MinSpeechThresholdMs = null,
     SpeechUtteranceMetrics? UtteranceMetrics = null,
-    bool RejectedAsFarField = false);
+    bool RejectedAsFarField = false,
+    SmartTurnShadowProbe? SmartTurnShadowProbe = null,
+    SmartTurnShadowTelemetry? SmartTurnShadowTelemetry = null);
 
 /// <summary>
 /// 3-stage local Voice Activity &amp; End-of-Utterance detector for 24 kHz mono PCM16 frames
@@ -285,6 +355,8 @@ public sealed class HybridVoiceActivityDetector
     private double _utteranceRmsSum;
     private int _utteranceSpeechFrameCount;
     private double? _nextSmartTurnProbeSilenceMs;
+    private SmartTurnShadowProbe? _streakShadow240Probe;
+    private SmartTurnShadowProbe? _streakShadow320Probe;
 
     private const int MaxTurnAudioBytes = 24_000 * 8 * 2; // 8 seconds @ 24kHz PCM16
 
@@ -450,6 +522,8 @@ public sealed class HybridVoiceActivityDetector
             SpeechUtteranceMetrics? utteranceMetrics = null;
             var chunksToSend = new List<byte[]>();
             SmartTurnProbeResult? smartTurnProbe = null;
+            SmartTurnShadowProbe? smartTurnShadowProbe = null;
+            SmartTurnShadowTelemetry? smartTurnShadowTelemetry = null;
             bool isSpeechFrame;
 
             if (!_isSpeaking)
@@ -537,6 +611,8 @@ public sealed class HybridVoiceActivityDetector
                 _turnDurationMs += chunkDurationMs;
                 if (isSpeechFrame)
                 {
+                    if (_trailingSilenceMs > 0.0)
+                        smartTurnShadowTelemetry = TakeStreakShadowTelemetryLocked(didResume: true);
                     _speechDurationMs += chunkDurationMs;
                     _trailingSilenceMs = 0.0;
                     _utterancePeakRms = Math.Max(_utterancePeakRms, rms);
@@ -562,6 +638,7 @@ public sealed class HybridVoiceActivityDetector
 
             void FinalizeEndingUtterance(double endpointLatency)
             {
+                smartTurnShadowTelemetry ??= TakeStreakShadowTelemetryLocked(didResume: false);
                 var metrics = BuildUtteranceMetricsLocked();
                 utteranceMetrics = metrics;
                 didEndSpeech = true;
@@ -616,16 +693,16 @@ public sealed class HybridVoiceActivityDetector
                     else
                     {
                         double probeTargetMs = _nextSmartTurnProbeSilenceMs ?? InitialSmartTurnProbeSilenceMsLocked();
+                        bool passesNearFieldFloor = minPeakRms <= 0.0 || _utterancePeakRms >= minPeakRms;
                         if (_trailingSilenceMs + epsilon >= probeTargetMs)
                         {
                             double probeTrailingSilenceMs = _trailingSilenceMs;
                             int standardProbeMs = Configuration.ClampedSmartTurnProbeSilenceMs;
                             bool isEarlySteppedZone = Configuration.HasEarlySteppedProbe &&
                                                       (probeTrailingSilenceMs + epsilon < standardProbeMs);
-                            bool passesNearFieldFloor = minPeakRms <= 0.0 || _utterancePeakRms >= minPeakRms;
                             if (isEarlySteppedZone && !passesNearFieldFloor)
                             {
-                                // PR #48 P1 fix: Never early-commit or early-clear weak audio in the 220ms..<standard window;
+                                // PR #48 P1 fix: Never early-commit or early-clear weak audio in the early..<standard window;
                                 // defer to the standard Smart-Turn probe so a quiet start can continue louder.
                                 _nextSmartTurnProbeSilenceMs = standardProbeMs;
                             }
@@ -634,6 +711,9 @@ public sealed class HybridVoiceActivityDetector
                                 double effectiveThreshold = isEarlySteppedZone
                                     ? Configuration.EffectiveEarlySmartTurnThreshold
                                     : Configuration.ClampedSmartTurnThreshold;
+                                double nextHoldTarget = isEarlySteppedZone
+                                    ? standardProbeMs
+                                    : probeTrailingSilenceMs + Configuration.ClampedSmartTurnRecheckIntervalMs;
                                 byte[] audio = _turnAudioBytes.ToArray();
                                 var pred = Predictor.PredictEndOfTurn(audio);
                                 if (pred is { } p)
@@ -656,10 +736,7 @@ public sealed class HybridVoiceActivityDetector
                                             probeTrailingSilenceMs,
                                             "hold",
                                             EarlySteppedCommit: false);
-                                        double recheckTarget = probeTrailingSilenceMs + Math.Max(1, Configuration.SmartTurnRecheckIntervalMs);
-                                        _nextSmartTurnProbeSilenceMs = isEarlySteppedZone
-                                            ? Math.Min(recheckTarget, standardProbeMs)
-                                            : recheckTarget;
+                                        _nextSmartTurnProbeSilenceMs = nextHoldTarget;
                                     }
                                 }
                                 else
@@ -683,11 +760,50 @@ public sealed class HybridVoiceActivityDetector
                                             probeTrailingSilenceMs,
                                             "fallback_hold",
                                             EarlySteppedCommit: false);
-                                        double recheckTarget = probeTrailingSilenceMs + Math.Max(1, Configuration.SmartTurnRecheckIntervalMs);
-                                        _nextSmartTurnProbeSilenceMs = isEarlySteppedZone
-                                            ? Math.Min(recheckTarget, standardProbeMs)
-                                            : recheckTarget;
+                                        _nextSmartTurnProbeSilenceMs = nextHoldTarget;
                                     }
+                                }
+                            }
+                        }
+                        else if (Configuration.SmartTurnShadowProbesEnabled && passesNearFieldFloor)
+                        {
+                            // PR #113: Opt-in observation-only passive shadow probes at 240 ms and 320 ms
+                            // (strictly below the first commit probe target). Never triggers commit or alters VAD state.
+                            double initialCommitTargetMs = InitialSmartTurnProbeSilenceMsLocked();
+                            if (_trailingSilenceMs + epsilon < initialCommitTargetMs)
+                            {
+                                int firstMilestone = HybridVadConfiguration.ShadowProbeMilestonesMs.First;
+                                int secondMilestone = HybridVadConfiguration.ShadowProbeMilestonesMs.Second;
+                                int? milestoneToProbe = null;
+                                if (_streakShadow320Probe is null &&
+                                    secondMilestone + epsilon < initialCommitTargetMs &&
+                                    _trailingSilenceMs + epsilon >= secondMilestone)
+                                {
+                                    milestoneToProbe = secondMilestone;
+                                }
+                                else if (_streakShadow240Probe is null &&
+                                         _streakShadow320Probe is null &&
+                                         firstMilestone + epsilon < initialCommitTargetMs &&
+                                         _trailingSilenceMs + epsilon >= firstMilestone)
+                                {
+                                    milestoneToProbe = firstMilestone;
+                                }
+
+                                if (milestoneToProbe is { } milestone)
+                                {
+                                    byte[] audio = _turnAudioBytes.ToArray();
+                                    var pred = Predictor.PredictEndOfTurn(audio);
+                                    double? validProb = pred is { } p && double.IsFinite(p.Probability) ? p.Probability : null;
+                                    var shadowProbe = new SmartTurnShadowProbe(
+                                        milestone,
+                                        validProb,
+                                        pred?.InferenceMs ?? 0.0,
+                                        _trailingSilenceMs);
+                                    if (milestone == firstMilestone)
+                                        _streakShadow240Probe = shadowProbe;
+                                    else
+                                        _streakShadow320Probe = shadowProbe;
+                                    smartTurnShadowProbe = shadowProbe;
                                 }
                             }
                         }
@@ -718,7 +834,9 @@ public sealed class HybridVoiceActivityDetector
                 discardedSpeechMs,
                 minSpeechThresholdMs,
                 utteranceMetrics,
-                rejectedAsFarField);
+                rejectedAsFarField,
+                smartTurnShadowProbe,
+                smartTurnShadowTelemetry);
         }
     }
 
@@ -739,6 +857,7 @@ public sealed class HybridVoiceActivityDetector
             double accumulatedSpeechMs = _speechDurationMs;
             var metrics = BuildUtteranceMetricsLocked();
             double measuredMs = _trailingSilenceMs;
+            var shadowTelemetry = TakeStreakShadowTelemetryLocked(didResume: false);
             ResetActiveTurnStateLocked();
             ResetNeuralDetectorIfDirtyLocked();
 
@@ -750,7 +869,8 @@ public sealed class HybridVoiceActivityDetector
                     DiscardedSpeechMs: accumulatedSpeechMs,
                     MinSpeechThresholdMs: minThresholdMs,
                     UtteranceMetrics: metrics,
-                    RejectedAsFarField: false);
+                    RejectedAsFarField: false,
+                    SmartTurnShadowTelemetry: shadowTelemetry);
             }
 
             double minPeakRms = Configuration.ClampedMinUtterancePeakRms;
@@ -760,14 +880,16 @@ public sealed class HybridVoiceActivityDetector
                     0.0, -120.0, 0.0, false, false, false, true, false, true, Array.Empty<byte[]>(),
                     EndpointLatencyMs: measuredMs,
                     UtteranceMetrics: metrics,
-                    RejectedAsFarField: true);
+                    RejectedAsFarField: true,
+                    SmartTurnShadowTelemetry: shadowTelemetry);
             }
 
             return new HybridVadDecision(
                 0.0, -120.0, 0.0, false, false, false, true, true, false, Array.Empty<byte[]>(),
                 EndpointLatencyMs: measuredMs,
                 UtteranceMetrics: metrics,
-                RejectedAsFarField: false);
+                RejectedAsFarField: false,
+                SmartTurnShadowTelemetry: shadowTelemetry);
         }
     }
 
@@ -874,6 +996,16 @@ public sealed class HybridVoiceActivityDetector
         }
     }
 
+    /// <summary>
+    /// Extracts and clears any accumulated passive shadow streak telemetry for the active utterance
+    /// (used by explicit <c>CommitAudioBufferAsync</c> before <see cref="Reset"/>, PR #113).
+    /// </summary>
+    public SmartTurnShadowTelemetry? TakeShadowTelemetry(bool didResume = false)
+    {
+        lock (_gate)
+            return TakeStreakShadowTelemetryLocked(didResume);
+    }
+
     public void Reset()
     {
         lock (_gate)
@@ -925,6 +1057,29 @@ public sealed class HybridVoiceActivityDetector
         _neuralDetectorDirty = false;
     }
 
+    private SmartTurnShadowTelemetry? TakeStreakShadowTelemetryLocked(bool didResume)
+    {
+        var p240 = _streakShadow240Probe;
+        var p320 = _streakShadow320Probe;
+        ResetStreakShadowStateLocked();
+        if (p240 is null && p320 is null)
+            return null;
+        return new SmartTurnShadowTelemetry(
+            Shadow240msProb: p240?.Probability,
+            Shadow240ActualMs: p240?.TrailingSilenceMs,
+            Shadow240InferMs: p240?.InferenceMs,
+            Shadow320msProb: p320?.Probability,
+            Shadow320ActualMs: p320?.TrailingSilenceMs,
+            Shadow320InferMs: p320?.InferenceMs,
+            DidResumeAfterShadow: didResume);
+    }
+
+    private void ResetStreakShadowStateLocked()
+    {
+        _streakShadow240Probe = null;
+        _streakShadow320Probe = null;
+    }
+
     private void ResetActiveTurnStateLocked()
     {
         _isSpeaking = false;
@@ -938,6 +1093,7 @@ public sealed class HybridVoiceActivityDetector
         _pendingOnsetFrameRms.Clear();
         _pendingOnsetDurationMs = 0.0;
         _nextSmartTurnProbeSilenceMs = null;
+        ResetStreakShadowStateLocked();
         _turnAudioBytes.Clear();
     }
 
