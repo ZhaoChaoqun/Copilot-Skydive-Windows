@@ -224,7 +224,9 @@ internal static class V123OverlayInkCaptureTests
             string turn3Prompt = texts.Length >= 4 ? texts[3] : string.Empty;
             string turn4Prompt = texts.Length >= 5 ? texts[4] : string.Empty;
 
-            bool noVoiceReplay = !turn2Prompt.Contains("Previous voice request", StringComparison.OrdinalIgnoreCase);
+            bool noVoiceReplay = !turn2Prompt.Contains("[Earlier unexecuted voice]", StringComparison.OrdinalIgnoreCase) &&
+                                 turn2Prompt.Contains("Make it bigger", StringComparison.Ordinal) &&
+                                 !turn2Prompt.EndsWith("Draw a flower", StringComparison.Ordinal);
             bool deliveredToT2AndSurvivedToT3 =
                 turn2Prompt.Contains("Interrupted drawing:", StringComparison.Ordinal) &&
                 turn2Prompt.Contains("Drawing paused. Ink is preserved.", StringComparison.Ordinal) &&
@@ -237,12 +239,13 @@ internal static class V123OverlayInkCaptureTests
                 "v1.23 PR108: VisualProgress prevents voice replay after drawing, preserves provisional handoff across rollback, and clears on normal completion");
         }
 
-        // 6. PR #108: Aborted error batch seals open ink gesture & emits ink.gesture_paused diagnostic; clean continuation preserves open gesture
+        // 6. PR #108 R1 P1: Runtime failure inside streamed liveOverlayChain short-circuits trailing `ink pen up`,
+        //    seals open gesture at 2 pts (NOT 3!), and injects ink.gesture_paused recovery diagnostic!
         {
             var errOverlay = new V123TrackingOverlay();
             var contInputs = new List<string>();
             var errModel = new V123ScriptedModel(
-                (_, _) => Task.FromResult("ink pen down 100,100\nink pen move 160,160\nclick left 999,999\n"), // invalid click syntax aborts batch!
+                (_, _) => Task.FromResult("ink pen down 100,100\nink pen move 160,160\nink pen2 up\nink pen up 240,240\n"),
                 (req, _) =>
                 {
                     contInputs.Add(req.UserText);
@@ -258,13 +261,14 @@ internal static class V123OverlayInkCaptureTests
                 new V123Memory(),
                 new AgentSessionOptions { EnableInterCommandPacing = false, MaxStepsPerTurn = 4 });
             var errReport = await errSession.SubmitTurnAsync("Sketch", fromVoice: false);
+            bool trailingUpBlocked = errOverlay.CommittedStrokePointCount == 2;
             bool pausedNoticeDelivered = contInputs.Count == 1 &&
                                          contInputs[0].Contains("ink.gesture_paused", StringComparison.Ordinal) &&
                                          contInputs[0].Contains("No ink tool remains active", StringComparison.Ordinal) &&
                                          !errOverlay.HasActiveInkTool &&
                                          errOverlay.HasCommittedInkStrokes;
-            check(errReport.Completed && pausedNoticeDelivered,
-                "v1.23 PR108: Aborted error batch seals open ink gesture and injects ink.gesture_paused recovery diagnostic");
+            check(errReport.Completed && trailingUpBlocked && pausedNoticeDelivered,
+                "v1.23 PR108 R1 P1: liveOverlayChain short-circuits trailing ink commands after runtime failure, seals open gesture, and injects ink.gesture_paused");
         }
 
         // 7. PR #110: System prompt directs model to check visible canvases/desktop ink & never click decorations/title bar
@@ -283,6 +287,7 @@ internal static class V123OverlayInkCaptureTests
         private readonly InkLayerEngine _ink = new(1280, 720);
         public bool HasActiveInkTool => _ink.ActiveTool.HasValue;
         public bool HasCommittedInkStrokes => _ink.HasCommittedStrokes;
+        public int CommittedStrokePointCount => _ink.Strokes.LastOrDefault()?.Points.Count ?? 0;
         public void CancelActiveInkTools() => _ = _ink.CancelActiveTools();
         public CancelActiveInkOutcome CancelActiveInkToolsWithOutcome()
         {

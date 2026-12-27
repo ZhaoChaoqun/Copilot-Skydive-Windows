@@ -2239,6 +2239,19 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         completedEffort = entry.ReasoningEffort;
                         retainedImagesAfterCommit = _window.ImageCount;
                     }
+                    else if (entry.IsIncomplete && !entry.SawError)
+                    {
+                        // Align with CommitTerminalOutcomeLocked (PR #108): commit completed newline-terminated prefix
+                        // and invalidate server response chain instead of rolling back delivered visual summaries.
+                        string committedPrefix = TrimIncompleteTrailingLine(entry.AccumulatedText.ToString());
+                        _window.CommitAssistantTurn(committedPrefix, responseId: null);
+                        _window.InvalidateChain();
+                        _completedRealTurnInConversation = true;
+                        RecordCompletedRealTurnPrefixLocked(entry.TurnPrefixKey);
+                        completedUsageToLog = entry.Usage;
+                        completedEffort = entry.ReasoningEffort;
+                        retainedImagesAfterCommit = _window.ImageCount;
+                    }
                     else
                     {
                         _window.RollbackIncompleteTurnWithStats();

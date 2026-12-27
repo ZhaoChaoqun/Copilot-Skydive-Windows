@@ -310,6 +310,9 @@ public sealed class ScreenCaptureService : IDisposable
     /// </summary>
     public Func<CancellationToken, Task<bool>>? EnsureOverlayPublishedForCaptureAsync { get; set; }
 
+    /// <summary>Returns true when persistent overlays have unpublished mutations requiring a non-fastPoll final frame.</summary>
+    public Func<bool>? HasPendingOverlayPublish { get; set; }
+
     public async Task<CapturedFrame> CaptureScreenAsync(
         bool highDetail,
         PixelRect? roiOnFullImage,
@@ -408,7 +411,8 @@ public sealed class ScreenCaptureService : IDisposable
             }
         }
 
-        latestRaw ??= await CaptureRawFrameAsync(fastPoll: false, ct).ConfigureAwait(false);
+        if (latestRaw is null || HasPendingOverlayPublish?.Invoke() == true)
+            latestRaw = await CaptureRawFrameAsync(fastPoll: false, ct).ConfigureAwait(false);
         var finalFrame = await BuildCapturedFrameAsync(latestRaw, highDetail: false, roiOnFullImage: null, encodeJpeg: true, ct)
             .ConfigureAwait(false);
         return (finalFrame, changed, settled);
@@ -498,7 +502,8 @@ public sealed class ScreenCaptureService : IDisposable
             }
         }
 
-        latestRaw ??= await CaptureRawFrameAsync(fastPoll: false, ct).ConfigureAwait(false);
+        if (latestRaw is null || HasPendingOverlayPublish?.Invoke() == true)
+            latestRaw = await CaptureRawFrameAsync(fastPoll: false, ct).ConfigureAwait(false);
         var finalFrame = await BuildCapturedFrameAsync(latestRaw, highDetail: false, roiOnFullImage: null, encodeJpeg: true, ct)
             .ConfigureAwait(false);
         return (finalFrame, changed, settled);
@@ -785,6 +790,7 @@ public sealed class ScreenCaptureService : IDisposable
 
     private async Task<RawCaptureResult> CaptureRawFrameAsync(bool fastPoll, CancellationToken ct)
     {
+        long seqBeforeFlush = Volatile.Read(ref _arrivedSeq);
         bool requireFreshFrame = false;
         if (!fastPoll && EnsureOverlayPublishedForCaptureAsync is { } publishHook)
         {
@@ -805,7 +811,7 @@ public sealed class ScreenCaptureService : IDisposable
             {
                 try
                 {
-                    pixels = await CaptureViaWgcPoolLockedAsync(target, fastPoll, requireFreshFrame, ct).ConfigureAwait(false);
+                    pixels = await CaptureViaWgcPoolLockedAsync(target, fastPoll, requireFreshFrame, seqBeforeFlush, ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -906,6 +912,7 @@ public sealed class ScreenCaptureService : IDisposable
         CaptureTargetInfo target,
         bool fastPoll,
         bool requireFreshFrame,
+        long seqBeforeFlush,
         CancellationToken ct)
     {
         bool needsReset =
@@ -949,16 +956,26 @@ public sealed class ScreenCaptureService : IDisposable
             }
             else if (requireFreshFrame)
             {
-                // PR #110: Persistent overlay changed & flushed through DWM — discard pre-flush frames
-                // and wait up to 80ms for a post-flush compositor frame before falling back.
-                long seqAfterDrain = Volatile.Read(ref _arrivedSeq);
-                if (await WaitForFrameSignalAsync(seqAfterDrain, TimeSpan.FromMilliseconds(80), ct).ConfigureAwait(false))
+                // PR #110 R1 fix (Claude #5 + Codex #6):
+                // If WGC already delivered a post-flush frame into an unsaturated pool during DwmFlush(), accept it
+                // immediately with 0ms wait! Otherwise discard pre-flush frames and wait up to 80ms for a post-flush
+                // frame; NEVER return a stale pre-flush frame or stale _cachedBgra (fall through to live GDI instead!).
+                bool alreadyPostFlush = drained > 0 && drained < 2 && Volatile.Read(ref _arrivedSeq) > seqBeforeFlush;
+                if (!alreadyPostFlush)
                 {
-                    while (pool.TryGetNextFrame() is { } candidate)
+                    newestFrame?.Dispose();
+                    newestFrame = null;
+                    long seqAfterDrain = Volatile.Read(ref _arrivedSeq);
+                    if (await WaitForFrameSignalAsync(seqAfterDrain, TimeSpan.FromMilliseconds(80), ct).ConfigureAwait(false))
                     {
-                        newestFrame?.Dispose();
-                        newestFrame = candidate;
+                        while (pool.TryGetNextFrame() is { } candidate)
+                        {
+                            newestFrame?.Dispose();
+                            newestFrame = candidate;
+                        }
                     }
+                    if (newestFrame is null)
+                        throw new InvalidOperationException("WGC did not deliver a post-flush frame after overlay update; falling back to live capture.");
                 }
             }
             else if (drained >= 2)

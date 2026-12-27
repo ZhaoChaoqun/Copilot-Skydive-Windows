@@ -140,7 +140,21 @@ internal sealed record LabelSceneItem(
 
     public InkCloseLabelDescriptor ToCloseDescriptor()
     {
-        double font = Size is > 0 && double.IsFinite(Size.Value) ? Math.Clamp(Size.Value, 8.0, 120.0) : 17.0;
+        double baseSize = Style?.Trim().ToLowerInvariant() switch
+        {
+            "largetitle" => 34.0,
+            "title" or "title1" => 28.0,
+            "title2" => 22.0,
+            "title3" => 20.0,
+            "headline" => 17.0,
+            "subheadline" => 15.0,
+            "callout" => 16.0,
+            "footnote" => 13.0,
+            "caption" or "caption1" => 12.0,
+            "caption2" => 11.0,
+            _ => 17.0
+        };
+        double font = Size is > 0 && double.IsFinite(Size.Value) ? Math.Clamp(Size.Value, 8.0, 120.0) : baseSize;
         return new InkCloseLabelDescriptor(
             Id: Id,
             Text: Text,

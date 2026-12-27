@@ -135,6 +135,26 @@ internal sealed class TransientEffectsOverlayWindow : Window, IDisposable
             Hide();
     }
 
+    public void BringAbovePersistentOnUi()
+    {
+        if (_isDisposed || !IsVisible)
+            return;
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != nint.Zero)
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (!_isDisposed && HasAnyTransientVisuals)
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != nint.Zero)
+                SyncSurfaceBoundsOnUi(hwnd);
+        }
+    }
+
     public (double M11, double M22) GetDeviceToDipScale()
     {
         var source = PresentationSource.FromVisual(this);
@@ -233,6 +253,8 @@ internal sealed class TransientEffectsOverlayWindow : Window, IDisposable
     private const int SM_YVIRTUALSCREEN = 77;
     private const int SM_CXVIRTUALSCREEN = 78;
     private const int SM_CYVIRTUALSCREEN = 79;
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_NOMOVE = 0x0002;
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_FRAMECHANGED = 0x0020;
     private const uint SWP_NOOWNERZORDER = 0x0200;

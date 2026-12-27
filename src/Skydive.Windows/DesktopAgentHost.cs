@@ -904,6 +904,8 @@ public sealed class DesktopAgentHost : IDisposable
             _desktop.CaptureService.SecondaryExcludeFromSettleDiffProvider = () => _overlayCapturable ? _narrationCapsule?.GetPhysicalBounds() : null;
             _desktop.CaptureService.EnsureOverlayPublishedForCaptureAsync = ct =>
                 _overlay?.EnsurePersistentOverlaysPublishedForCaptureAsync(ct) ?? Task.FromResult(false);
+            _desktop.CaptureService.HasPendingOverlayPublish = () =>
+                _overlay?.HasPendingOverlayPublish == true;
             _overlay ??= new OverlayPresenter(_dispatcher)
             {
                 OverlayCapturable = _overlayCapturable,

@@ -573,6 +573,10 @@ public interface IOverlayPresenter
     bool HasCommittedInkStrokes => false;
     /// <summary>Cancels any dangling unclosed ink tool gestures on turn interrupt/completion/failure without disturbing committed strokes (PR #66).</summary>
     void CancelActiveInkTools() { }
+    /// <summary>Raised immediately on first persistent visual write during animated stroke playback so mid-animation barge-in never replays drawing voice turns (PR #108).</summary>
+    event Action<WireCommand>? PersistentVisualMutated { add { } remove { } }
+    /// <summary>Removes a label scoped by optional <see cref="FloatingLabelSource"/> so same-ID Drawing and Ink labels never cross-delete (PR #109).</summary>
+    bool RemoveLabel(string labelId, FloatingLabelSource? source) => RemoveLabel(labelId);
     /// <summary>Seals drawn paths and discards lone pen-downs across all displays, returning whether an active gesture was interrupted and whether committed strokes remain (PR #108).</summary>
     CancelActiveInkOutcome CancelActiveInkToolsWithOutcome()
     {

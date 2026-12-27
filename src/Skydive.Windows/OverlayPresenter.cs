@@ -305,6 +305,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     public event Action<StyleAnswerAction>? AnswerStyleChanged;
     public event Action<CursorDismissReason>? SystemEnvironmentCursorDismissed;
+    public event Action<WireCommand>? PersistentVisualMutated;
+
+    public bool HasPendingOverlayPublish => !_disposed && _canvas?.HasPendingPersistentPublish == true;
 
     public OverlayPresenter(Dispatcher? dispatcher = null)
     {
@@ -358,12 +361,13 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             _inkLayer.PictureSize = (f.ImageWidth, f.ImageHeight);
 
         if (AnimateStrokes && command.Action is DrawShapeAction { Gesture: InkGestureKind.Stroke } shape)
-            return await ApplyAnimatedShapeAsync(shape, map, ct).ConfigureAwait(false);
+            return await ApplyAnimatedShapeAsync(command, shape, map, ct).ConfigureAwait(false);
 
         return await InvokeOnUiAsync(() => ApplyOverlayOnUi(command, map, activeFrame), ct).ConfigureAwait(false);
     }
 
     private async Task<ToolExecutionResult> ApplyAnimatedShapeAsync(
+        WireCommand sourceCommand,
         DrawShapeAction shape,
         ScreenshotMap? map,
         CancellationToken ct)
@@ -436,6 +440,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 {
                     if (_disposed) return;
                     EnsureCanvasOnUi().DrawShape(frameAction, pushUndo);
+                    if (step == 1)
+                        PersistentVisualMutated?.Invoke(sourceCommand);
                     if (Volatile.Read(ref _cursorDismissEpoch) == animCursorEpoch)
                         EnsureCursorOnUi().MoveToPixel(nib, clickPulse: false, animCursorEpoch);
                 }, ct).ConfigureAwait(false);
@@ -494,6 +500,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             {
                 if (_disposed) return;
                 EnsureCanvasOnUi().DrawShape(partialAction, pushUndo);
+                if (step == 1)
+                    PersistentVisualMutated?.Invoke(sourceCommand);
                 if (Volatile.Read(ref _cursorDismissEpoch) == pathCursorEpoch)
                     EnsureCursorOnUi().MoveToPixel(tipPixel, clickPulse: false, pathCursorEpoch);
             }, ct).ConfigureAwait(false);
@@ -803,7 +811,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         return _canvas?.RemoveShapeGroup(shapeIds) ?? false;
     }
 
-    public bool RemoveLabel(string labelId)
+    public bool RemoveLabel(string labelId) => RemoveLabel(labelId, source: null);
+
+    public bool RemoveLabel(string labelId, FloatingLabelSource? source)
     {
         if (_disposed || string.IsNullOrWhiteSpace(labelId) ||
             _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
@@ -812,9 +822,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         }
 
         string trimmed = labelId.Trim();
-        _pillContrastCache.TryRemove(trimmed, out _);
-        _inkLayer.RemoveTextBySyncId(trimmed);
-        return _canvas?.RemoveLabel(trimmed) ?? false;
+        if (source is null or FloatingLabelSource.Ink)
+        {
+            _pillContrastCache.TryRemove(trimmed, out _);
+            _inkLayer.RemoveTextBySyncId(trimmed);
+        }
+        return _canvas?.RemoveLabel(trimmed, source) ?? false;
     }
 
     public bool ProjectStreamingInkText1(Guid streamingId, PartialInkText1Preview preview, CapturedFrame? activeFrame)
@@ -961,16 +974,15 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             return new CancelActiveInkOutcome(false, false);
 
         var outcome = _inkLayer.CancelActiveTools();
-        if (outcome.DiscardedStrokeIds.Count > 0 &&
+        if (outcome.DiscardedStrokeKeys is { Count: > 0 } discardKeys &&
             _canvas is { } canvas &&
             !_dispatcher.HasShutdownStarted &&
             !_dispatcher.HasShutdownFinished)
         {
-            var discardSet = new HashSet<string>(outcome.DiscardedStrokeIds, StringComparer.OrdinalIgnoreCase);
             void PruneDiscarded()
             {
                 if (!_disposed)
-                    canvas.RemoveShapeGroup(discardSet, pushUndo: false);
+                    canvas.RemoveShapesBySemanticKeys(discardKeys, pushUndo: false);
             }
             if (_dispatcher.CheckAccess())
                 PruneDiscarded();
@@ -1149,13 +1161,21 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             {
                 if (inkBg.Gesture is InkGestureKind.Down or InkGestureKind.Move or InkGestureKind.Up)
                 {
+                    var bgPoints = inkBg.InkPoints ?? [];
+                    string? bgCanvasId = null;
+                    if (inkBg.Gesture == InkGestureKind.Down && bgPoints.Count > 0 && bgPoints[0].IsAbsolute && _canvas is { } existingBgCanvas)
+                    {
+                        var firstPhys = MapPoint(bgPoints[0].X, bgPoints[0].Y, map);
+                        bgCanvasId = existingBgCanvas.FindEnclosingCanvasId(firstPhys.X, firstPhys.Y);
+                    }
                     var outcome = _inkLayer.Execute(new InkCommandRequest(
                         InkToolKind.Bg,
                         inkBg.Gesture,
-                        inkBg.InkPoints ?? [],
+                        bgPoints,
                         Color: inkBg.Color,
                         Size: inkBg.Size,
-                        Speed: inkBg.Speed));
+                        Speed: inkBg.Speed,
+                        CanvasId: bgCanvasId));
                     var strokeToProject = outcome.CommittedStroke ?? outcome.ActiveStroke;
                     if (strokeToProject is not null && strokeToProject.Points.Count > 0)
                     {
@@ -1423,11 +1443,13 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         nextCanvas.PictureY ?? nextCanvas.Y,
                         nextCanvas.PictureWidth ?? nextCanvas.Width,
                         nextCanvas.PictureHeight ?? nextCanvas.Height);
-                    _inkLayer.MigrateCanvasInk(
+                    var migOutcome = _inkLayer.MigrateCanvasInkDetailed(
                         nextCanvas.Id,
                         fromFrame,
                         toFrame,
                         nextCanvas.DisplayHandle ?? _inkLayer.ActiveDisplayHandle);
+                    if (migOutcome.DiscardedStrokeKeys.Count > 0)
+                        EnsureCanvasOnUi().RemoveShapesBySemanticKeys(migOutcome.DiscardedStrokeKeys, pushUndo: false);
                 }
 
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
@@ -1590,6 +1612,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             resolvedSize = 20.0;
         }
 
+        double picW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : 1280.0;
+        double picH = map is { ImageHeight: > 0 } pmh ? pmh.ImageHeight : 720.0;
+        double picX = (label.X >= 0 && label.X <= 1 && (label.X is > 0 and < 1)) ? label.X * picW : label.X;
+        double picY = (label.Y >= 0 && label.Y <= 1 && (label.Y is > 0 and < 1)) ? label.Y * picH : label.Y;
+        double picFont = label.Size ?? 17.0;
+
         string? resolvedColor = label.Color;
         string? resolvedBg = label.Background;
         bool bgEnabled = label.BackgroundEnabled;
@@ -1625,18 +1653,21 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             {
                 (resolvedColor, resolvedBg) = cached;
             }
-            else if (!explicitBg && bgEnabled && !targetCanvasPresent && _canvas is { } liveCanvas &&
+            else if (!explicitBg && bgEnabled && !targetCanvasPresent &&
+                     BackdropContrastResolver.IsMonochromeOrDefaultColor(resolvedColor) &&
+                     _canvas is { } liveCanvas &&
                      liveCanvas.TryFindOverlappingDesktopInkContrast(
-                         label.X, label.Y, label.Text, label.Size, bgEnabled,
-                         map?.ImageWidth ?? activeFrame?.ImageWidth ?? 1280,
+                         picX, picY, label.Text, label.Size, bgEnabled,
+                         picW,
                          _activeDisplayHandle != 0 ? _activeDisplayHandle : null,
                          cacheKey,
                          out var displacedContrast))
             {
-                // PR #110: When model-visible desktop ink is captured into screenshots, replacing an overlapping
-                // desktop `ink text1` pill inherits the displaced pill's resolved contrast instead of sampling
-                // our own bright/dark pill pixels and flipping contrast mid-turn!
+                // PR #110 R1 fix (Claude #7 + Codex): Inherit contrast ONLY for auto-monochrome pills over
+                // visible formal desktop pills using normalized picture pixels, and cache immediately!
                 (resolvedColor, resolvedBg) = displacedContrast;
+                if (cacheKey != null)
+                    _pillContrastCache[cacheKey] = displacedContrast;
             }
             else
             {
@@ -1669,12 +1700,6 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             if (resolvedPid is > 0 && resolvedPid != Environment.ProcessId)
                 attachedPid = resolvedPid;
         }
-
-        double picW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : 1280.0;
-        double picH = map is { ImageHeight: > 0 } pmh ? pmh.ImageHeight : 720.0;
-        double picX = (label.X >= 0 && label.X <= 1 && (label.X is > 0 and < 1)) ? label.X * picW : label.X;
-        double picY = (label.Y >= 0 && label.Y <= 1 && (label.Y is > 0 and < 1)) ? label.Y * picH : label.Y;
-        double picFont = label.Size ?? 17.0;
 
         var translated = label with
         {
@@ -1729,6 +1754,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             };
             canvas.ShapeGroupDismissed += OnCanvasShapeGroupDismissed;
             canvas.LabelDismissed += OnCanvasLabelDismissed;
+            canvas.LabelDismissedWithSource += OnCanvasLabelDismissedWithSource;
             canvas.StreamingInkTextDismissed += id => StreamingInkTextDismissed?.Invoke(id);
             _canvas = canvas;
         }
@@ -1743,8 +1769,17 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             SyncOverlayState();
     }
 
-    private void OnCanvasLabelDismissed(string labelId)
+    private void OnCanvasLabelDismissed(string labelId) =>
+        OnCanvasLabelDismissedWithSource(labelId, null);
+
+    private void OnCanvasLabelDismissedWithSource(string labelId, FloatingLabelSource? source)
     {
+        if (source is not null)
+        {
+            if (RemoveLabel(labelId, source))
+                SyncOverlayState();
+            return;
+        }
         if (LabelDismissed is { } handler)
             handler(labelId);
         else if (RemoveLabel(labelId))

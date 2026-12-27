@@ -37,8 +37,6 @@ public sealed class DesktopCanvasWindow : Window
     private readonly AuroraClickEffectCanvas _clickEffectLayer;
     private readonly Canvas _exitingLabelLayer;
     private readonly InkCloseHoverController _inkCloseController;
-    private long _persistentVisualRevision;
-    private long _lastFlushedVisualRevision;
     private readonly HashSet<FloatingLabelSemanticKey> _animatedLabelKeys = new();
     private readonly Dictionary<FloatingLabelSemanticKey, double> _labelAppearTimesSec = new();
     private readonly Dictionary<string, List<LabelSceneItem>> _stashedFormalLabelsByStreamingId = new(StringComparer.OrdinalIgnoreCase);
@@ -46,7 +44,8 @@ public sealed class DesktopCanvasWindow : Window
     private readonly KeyedLayerCache<GlassPlatterSemanticKey> _platterLayerCache = new();
     private readonly KeyedLayerCache<DrawnShapeSemanticKey> _shapeLayerCache = new();
     private readonly KeyedLayerCache<FloatingLabelSemanticKey> _labelLayerCache = new();
-    private int _activeWipeExits;
+    private long _persistentVisualRevision;
+    private long _lastFlushedVisualRevision;
 
     private sealed class KeyedLayerCache<TKey> where TKey : notnull
     {
@@ -150,7 +149,6 @@ public sealed class DesktopCanvasWindow : Window
     private int? _activeExternalAppPid;
     private nint _activeDisplayHandle;
     private PixelRect? _activeDisplayBoundsPhys;
-    private PixelRect? _activeDisplayWorkAreaPhys;
     private PixelRect? _activeDisplayWorkAreaOverrideForTesting;
 
     private LowLevelMouseProc? _mouseHookProc;
@@ -168,6 +166,7 @@ public sealed class DesktopCanvasWindow : Window
     /// Raised when the user dismisses a floating label / ink text1 pill via the hover-close (`×`) button (PR #40).
     /// </summary>
     public event Action<string>? LabelDismissed;
+    public event Action<string, FloatingLabelSource?>? LabelDismissedWithSource;
 
     /// <summary>
     /// Raised when a live streaming <c>ink text1</c> pill is dismissed by user hover-close or click (PR #50).
@@ -189,7 +188,6 @@ public sealed class DesktopCanvasWindow : Window
                     return;
                 _activeDisplayHandle = value;
                 _activeDisplayBoundsPhys = value != 0 && ScreenCaptureService.TryGetMonitorBounds(value, out var b) ? b : null;
-                _activeDisplayWorkAreaPhys = value != 0 && ScreenCaptureService.TryGetMonitorWorkArea(value, out var w) ? w : null;
                 CommitSceneChangeOnUi();
             });
         }
@@ -242,12 +240,14 @@ public sealed class DesktopCanvasWindow : Window
     internal AuroraClickEffectCanvas ClickEffectCanvasForTesting => _clickEffectLayer;
     internal TransientEffectsOverlayWindow TransientEffectsWindowForTesting => _transientEffects;
     internal long PersistentVisualRevisionForTesting => Volatile.Read(ref _persistentVisualRevision);
+    internal bool HasPendingPersistentPublish =>
+        Volatile.Read(ref _persistentVisualRevision) != Volatile.Read(ref _lastFlushedVisualRevision);
     internal InkCloseHoverController InkCloseControllerForTesting => _inkCloseController;
 
     /// <summary>
     /// Ensures any pending persistent overlay mutations (floating canvases, platters, committed shapes/ink/labels)
-    /// have completed a WPF Render pass + DWM vsync before model screenshot capture (PR #110).
-    /// Returns <c>true</c> if persistent annotations changed since the previous flush (signaling WGC to bypass stale cached BGRA).
+    /// have completed a WPF Render pass (waited at Loaded priority, strictly below Render) + DWM vsync before
+    /// model screenshot capture (PR #110). Monotonic CAS update prevents concurrent captures from regressing revision.
     /// Zero cost (0ms) when no persistent overlay changed since the last capture!
     /// </summary>
     public async Task<bool> EnsurePublishedForCaptureAsync(CancellationToken ct = default)
@@ -268,7 +268,7 @@ public sealed class DesktopCanvasWindow : Window
             }
             else
             {
-                await Dispatcher.InvokeAsync(static () => { }, System.Windows.Threading.DispatcherPriority.Render, ct).Task.ConfigureAwait(false);
+                await Dispatcher.InvokeAsync(static () => { }, System.Windows.Threading.DispatcherPriority.Loaded, ct).Task.ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -281,7 +281,15 @@ public sealed class DesktopCanvasWindow : Window
         }
 
         try { _ = DwmFlush(); } catch { /* Best-effort DWM composition barrier */ }
-        Volatile.Write(ref _lastFlushedVisualRevision, rev);
+        // Monotonic max CAS so overlapping captures can never regress _lastFlushedVisualRevision backward.
+        while (true)
+        {
+            long observed = Volatile.Read(ref _lastFlushedVisualRevision);
+            if (observed >= rev)
+                break;
+            if (Interlocked.CompareExchange(ref _lastFlushedVisualRevision, rev, observed) == observed)
+                break;
+        }
         return true;
     }
 
@@ -304,7 +312,9 @@ public sealed class DesktopCanvasWindow : Window
             for (int i = _labels.Count - 1; i >= 0; i--)
             {
                 var existing = _labels[i];
-                if (!existing.IsInkText || !string.IsNullOrWhiteSpace(existing.CanvasId))
+                if (!existing.IsInkText || existing.IsStreaming || !string.IsNullOrWhiteSpace(existing.CanvasId))
+                    continue;
+                if (!IsLabelVisibleForActiveApp(existing) || !IsLabelVisibleForActiveDisplay(existing))
                     continue;
                 if (!string.IsNullOrWhiteSpace(excludeId) &&
                     string.Equals(existing.Id, excludeId, StringComparison.OrdinalIgnoreCase))
@@ -326,7 +336,28 @@ public sealed class DesktopCanvasWindow : Window
         return matched;
     }
 
-    public void SyncOverlayState() => RunOnUi(CommitSceneChangeOnUi);
+    public bool RemoveShapesBySemanticKeys(IReadOnlyCollection<DrawnShapeSemanticKey> keys, bool pushUndo = false) => RunOnUi(() =>
+    {
+        if (keys is null || keys.Count == 0)
+            return false;
+
+        var keySet = keys is HashSet<DrawnShapeSemanticKey> hs ? hs : new HashSet<DrawnShapeSemanticKey>(keys);
+        bool anyMatch = _shapes.Any(s => keySet.Contains(s.SemanticKey));
+        if (!anyMatch)
+            return false;
+
+        if (pushUndo)
+            PushShapeUndoSnapshotOnUi();
+        int removed = _shapes.RemoveAll(s => keySet.Contains(s.SemanticKey));
+        if (removed > 0)
+        {
+            CommitSceneChangeOnUi();
+            return true;
+        }
+        return false;
+    });
+
+    public void SyncOverlayState() => RunOnUi(() => CommitSceneChangeOnUi());
 
     /// <summary>
     /// Removes a dismissed group of shape/ink-pen IDs from canonical storage, searching the active display
@@ -617,46 +648,61 @@ public sealed class DesktopCanvasWindow : Window
 
     private void OnInkCloseLabelDismissedWithSourceOnUi(string labelId, FloatingLabelSource? source)
     {
-        if (source is not null)
+        // PR #109 R1 P1 (Claude #3 + Codex): ALWAYS route through OverlayPresenter subscriber first so
+        // InkLayerEngine + _pillContrastCache + DesktopCanvasWindow stay strictly unidirectional SSOT!
+        if (LabelDismissedWithSource is { } sourcedHandler)
         {
-            if (RemoveLabel(labelId, source))
-                return;
+            sourcedHandler(labelId, source);
+            return;
         }
         if (LabelDismissed is { } handler)
+        {
             handler(labelId);
-        else
-            RemoveLabel(labelId, source);
+            return;
+        }
+        RemoveLabel(labelId, source);
     }
+
+    private IReadOnlyList<ShapeSceneItem> GetReconciledVisibleShapesOnUi() =>
+        OverlayCollectionReconciler.Reconcile(
+            _shapes.Where(IsShapeVisibleForActiveDisplay).ToArray(),
+            static s => s.SemanticKey,
+            OverlayCollectionReconciler.MaxDrawnShapes);
+
+    private IReadOnlyList<LabelSceneItem> GetReconciledVisibleLabelsOnUi() =>
+        OverlayCollectionReconciler.Reconcile(
+            _labels.Where(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)).ToArray(),
+            static l => l.SemanticKey,
+            OverlayCollectionReconciler.MaxFloatingLabels);
+
+    private IReadOnlyList<PlatterSceneItem> GetReconciledVisiblePlattersOnUi() =>
+        OverlayCollectionReconciler.Reconcile(
+            _platters.Where(IsPlatterVisibleForActiveDisplay).ToArray(),
+            static p => p.SemanticKey,
+            OverlayCollectionReconciler.MaxGlassPlatters);
 
     private IReadOnlyList<InkCloseShapeDescriptor> GetVisibleDesktopShapeDescriptorsOnUi()
     {
         var (m11, m22) = GetDeviceToDipScaleOnUi();
         double avg = (m11 + m22) * 0.5;
         double dpiScale = avg > 0 ? 1.0 / avg : 1.0;
-        var visible = OverlayCollectionReconciler.Reconcile(
-            _shapes.Where(s => string.IsNullOrWhiteSpace(s.CanvasId) && IsShapeVisibleForActiveDisplay(s)).ToArray(),
-            static s => s.SemanticKey,
-            OverlayCollectionReconciler.MaxDrawnShapes);
-        return visible.Select(s => s.ToCloseDescriptor(dpiScale)).ToArray();
+        return GetReconciledVisibleShapesOnUi()
+            .Where(static s => string.IsNullOrWhiteSpace(s.CanvasId))
+            .Select(s => s.ToCloseDescriptor(dpiScale))
+            .ToArray();
     }
 
-    private IReadOnlyList<InkCloseLabelDescriptor> GetVisibleDesktopLabelDescriptorsOnUi()
-    {
-        var visible = OverlayCollectionReconciler.Reconcile(
-            _labels.Where(l => string.IsNullOrWhiteSpace(l.CanvasId) && IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)).ToArray(),
-            static l => l.SemanticKey,
-            OverlayCollectionReconciler.MaxFloatingLabels);
-        return visible.Select(static l => l.ToCloseDescriptor()).ToArray();
-    }
+    private IReadOnlyList<InkCloseLabelDescriptor> GetVisibleDesktopLabelDescriptorsOnUi() =>
+        GetReconciledVisibleLabelsOnUi()
+            .Where(static l => string.IsNullOrWhiteSpace(l.CanvasId))
+            .Select(static l => l.ToCloseDescriptor())
+            .ToArray();
 
-    private IReadOnlyList<OverlayRect> GetVisibleDesktopPlatterRectsPhysicalOnUi()
-    {
-        var visible = OverlayCollectionReconciler.Reconcile(
-            _platters.Where(p => string.IsNullOrWhiteSpace(p.CanvasId) && IsPlatterVisibleForActiveDisplay(p)).ToArray(),
-            static p => p.SemanticKey,
-            OverlayCollectionReconciler.MaxGlassPlatters);
-        return visible.Select(static p => new OverlayRect(p.X1, p.Y1, Math.Max(0, p.X2 - p.X1), Math.Max(0, p.Y2 - p.Y1))).ToArray();
-    }
+    private IReadOnlyList<OverlayRect> GetVisibleDesktopPlatterRectsPhysicalOnUi() =>
+        GetReconciledVisiblePlattersOnUi()
+            .Where(static p => string.IsNullOrWhiteSpace(p.CanvasId))
+            .Select(static p => new OverlayRect(p.X1, p.Y1, Math.Max(0, p.X2 - p.X1), Math.Max(0, p.Y2 - p.Y1)))
+            .ToArray();
 
     private OverlayRect GetActiveDisplayOverlayBoundsPhysicalOnUi()
     {
@@ -671,12 +717,14 @@ public sealed class DesktopCanvasWindow : Window
     {
         if (_activeDisplayWorkAreaOverrideForTesting is { IsValid: true } testWork)
             return OverlayRect.FromPixelRect(testWork);
-        if (_activeDisplayWorkAreaPhys is { IsValid: true } cachedWork)
-            return OverlayRect.FromPixelRect(cachedWork);
         if (_activeDisplayHandle != 0 && ScreenCaptureService.TryGetMonitorWorkArea(_activeDisplayHandle, out var queried))
-        {
-            _activeDisplayWorkAreaPhys = queried;
             return OverlayRect.FromPixelRect(queried);
+        if (_activeDisplayBoundsPhys is { IsValid: true } bounds)
+        {
+            var center = new DesktopPixel(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+            var monitorWork = ScreenCaptureService.GetMonitorWorkAreaForPoint(center);
+            if (monitorWork.IsValid)
+                return OverlayRect.FromPixelRect(monitorWork);
         }
         var primary = GetPrimaryWorkAreaPhysical();
         return primary.IsValid ? OverlayRect.FromPixelRect(primary) : null;
@@ -748,7 +796,7 @@ public sealed class DesktopCanvasWindow : Window
                 _highlights.RemoveAt(0);
         }
 
-        CommitSceneChangeOnUi();
+        CommitSceneChangeOnUi(persistentChanged: false);
         return id;
     });
 
@@ -757,7 +805,7 @@ public sealed class DesktopCanvasWindow : Window
         int removed = _highlights.Count;
         if (removed == 0) return 0;
         _highlights.Clear();
-        CommitSceneChangeOnUi();
+        CommitSceneChangeOnUi(persistentChanged: false);
         return removed;
     });
 
@@ -905,15 +953,11 @@ public sealed class DesktopCanvasWindow : Window
 
         int existingIndex = _labels.FindIndex(l => l.SemanticKey == item.SemanticKey);
         if (existingIndex >= 0)
-        {
-            _labels[existingIndex] = item;
-        }
-        else
-        {
-            _labels.Add(item);
-            if (!_labelAppearTimesSec.ContainsKey(item.SemanticKey))
-                _labelAppearTimesSec[item.SemanticKey] = MonotonicNowSeconds();
-        }
+            _labels.RemoveAt(existingIndex);
+        else if (!_labelAppearTimesSec.ContainsKey(item.SemanticKey))
+            _labelAppearTimesSec[item.SemanticKey] = MonotonicNowSeconds();
+        _labels.Add(item);
+        TrimCanonicalListByActiveScope(_labels, IsLabelVisibleForActiveDisplay, OverlayCollectionReconciler.MaxFloatingLabels);
 
         CommitSceneChangeOnUi();
         return id;
@@ -1071,18 +1115,17 @@ public sealed class DesktopCanvasWindow : Window
         double tolPhys = Math.Max(0.0, tolerancePic) * dpiScale;
         var clickPt = new OverlayPoint(physX, physY);
 
-        for (int i = _labels.Count - 1; i >= 0; i--)
+        var visibleLabels = GetReconciledVisibleLabelsOnUi();
+        for (int i = visibleLabels.Count - 1; i >= 0; i--)
         {
-            var entry = _labels[i];
+            var entry = visibleLabels[i];
             if (!entry.IsInkText || !string.IsNullOrWhiteSpace(entry.CanvasId))
-                continue;
-            if (!IsLabelVisibleForActiveApp(entry) || !IsLabelVisibleForActiveDisplay(entry))
                 continue;
 
             var layout = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22);
             if (layout.EstimatedRect.InsetBy(-tolPhys, -tolPhys).Contains(clickPt))
             {
-                _labels.RemoveAt(i);
+                _labels.Remove(entry);
                 _animatedLabelKeys.Remove(entry.SemanticKey);
                 _stashedFormalLabelsByStreamingId.Remove(entry.Id);
                 StartExitForLabelsOnUi([entry]);
@@ -1162,12 +1205,10 @@ public sealed class DesktopCanvasWindow : Window
             var existing = _shapes[existingIndex];
             if (item.Group is null && existing.Group is not null)
                 item.Group = existing.Group;
-            _shapes[existingIndex] = item;
+            _shapes.RemoveAt(existingIndex);
         }
-        else
-        {
-            _shapes.Add(item);
-        }
+        _shapes.Add(item);
+        TrimCanonicalListByActiveScope(_shapes, IsShapeVisibleForActiveDisplay, OverlayCollectionReconciler.MaxDrawnShapes);
 
         CommitSceneChangeOnUi();
         return id;
@@ -1196,13 +1237,39 @@ public sealed class DesktopCanvasWindow : Window
 
         int existingIndex = _platters.FindIndex(p => p.SemanticKey == item.SemanticKey);
         if (existingIndex >= 0)
-            _platters[existingIndex] = item;
-        else
-            _platters.Add(item);
+            _platters.RemoveAt(existingIndex);
+        _platters.Add(item);
+        TrimCanonicalListByActiveScope(_platters, IsPlatterVisibleForActiveDisplay, OverlayCollectionReconciler.MaxGlassPlatters);
 
         CommitSceneChangeOnUi();
         return id;
     });
+
+    private static void TrimCanonicalListByActiveScope<T>(List<T> items, Func<T, bool> inActiveScope, int maxCount)
+    {
+        int activeCount = 0;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (inActiveScope(items[i]))
+                activeCount++;
+        }
+        int overflow = activeCount - maxCount;
+        if (overflow <= 0)
+            return;
+
+        for (int i = 0; i < items.Count && overflow > 0;)
+        {
+            if (inActiveScope(items[i]))
+            {
+                items.RemoveAt(i);
+                overflow--;
+            }
+            else
+            {
+                i++;
+            }
+        }
+    }
 
     public CanvasOperationResult HandleCanvas(
         CanvasAction action,
@@ -1822,7 +1889,7 @@ public sealed class DesktopCanvasWindow : Window
         !string.IsNullOrWhiteSpace(label.CanvasId) ||
         InkTextLayout.IsAttachmentVisible(label.AttachedAppPid, _activeExternalAppPid);
 
-    private void CommitSceneChangeOnUi()
+    private void CommitSceneChangeOnUi(bool persistentChanged = true)
     {
         RebuildSummaryCacheOnUi();
         UpdateLeftClickHookOnUi();
@@ -1831,23 +1898,29 @@ public sealed class DesktopCanvasWindow : Window
             _labels.Any(l => string.IsNullOrWhiteSpace(l.CanvasId) && IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l));
         _inkCloseController.SyncMonitor(hasHoverCloseTargets);
 
+        bool wasVisible = IsVisible;
         bool hasPersistent = HasPersistentVisibleItems();
         if (!hasPersistent)
         {
             ClearPersistentVisualLayersOnUi();
             if (IsVisible)
                 Hide();
+            if (persistentChanged && wasVisible)
+                Interlocked.Increment(ref _persistentVisualRevision);
         }
         else
         {
             EnsureOverlayWindowReadyOnUi();
             SyncSurfaceBoundsOnUi();
             RenderPersistentSceneOnUi();
+            if (persistentChanged)
+                Interlocked.Increment(ref _persistentVisualRevision);
         }
-        Interlocked.Increment(ref _persistentVisualRevision);
 
         RenderTransientHighlightsOnUi();
         _transientEffects.SyncVisibilityOnUi();
+        if (_transientEffects.IsVisible)
+            _transientEffects.BringAbovePersistentOnUi();
     }
 
     private void UpdateLeftClickHookOnUi()
@@ -2043,10 +2116,7 @@ public sealed class DesktopCanvasWindow : Window
         _canvasLayerCache.Reconcile(_canvasLayer, canvasDesired);
 
         // 2. Incrementally reconcile glass platters (16-item deterministic latest suffix cap, PR #109)
-        var visiblePlatters = OverlayCollectionReconciler.Reconcile(
-            _platters.Where(IsPlatterVisibleForActiveDisplay).ToArray(),
-            static p => p.SemanticKey,
-            OverlayCollectionReconciler.MaxGlassPlatters);
+        var visiblePlatters = GetReconciledVisiblePlattersOnUi();
         var platterDesired = new List<(GlassPlatterSemanticKey, string, Func<bool, UIElement>)>(visiblePlatters.Count);
         foreach (var platter in visiblePlatters)
         {
@@ -2058,10 +2128,7 @@ public sealed class DesktopCanvasWindow : Window
         _platterLayerCache.Reconcile(_platterLayer, platterDesired);
 
         // 3. Incrementally reconcile shapes & ink strokes (512-item deterministic latest suffix cap, PR #109)
-        var visibleShapes = OverlayCollectionReconciler.Reconcile(
-            _shapes.Where(IsShapeVisibleForActiveDisplay).ToArray(),
-            static s => s.SemanticKey,
-            OverlayCollectionReconciler.MaxDrawnShapes);
+        var visibleShapes = GetReconciledVisibleShapesOnUi();
         var shapeDesired = new List<(DrawnShapeSemanticKey, string, Func<bool, UIElement>)>(visibleShapes.Count);
         foreach (var shape in visibleShapes)
         {
@@ -2074,10 +2141,7 @@ public sealed class DesktopCanvasWindow : Window
         _shapeLayerCache.Reconcile(_shapeLayer, shapeDesired);
 
         // 4. Incrementally reconcile floating labels & ink text1 pills (48-item cap, keyed by (Source, Id, Canvas, Display))
-        var visibleLabels = OverlayCollectionReconciler.Reconcile(
-            _labels.Where(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)).ToArray(),
-            static l => l.SemanticKey,
-            OverlayCollectionReconciler.MaxFloatingLabels);
+        var visibleLabels = GetReconciledVisibleLabelsOnUi();
         var labelDesired = new List<(FloatingLabelSemanticKey, string, Func<bool, UIElement>)>(visibleLabels.Count);
         foreach (var label in visibleLabels)
         {
@@ -2909,10 +2973,23 @@ public sealed class DesktopCanvasWindow : Window
         if (departing.Count == 0 || (!IsVisible && !_transientEffects.IsVisible))
             return;
 
+        // Only animate wipe-exit for labels that were actually visible on the active display & active app
+        // so cross-display clears never flash hidden pills onto the active monitor (Codex P2).
+        var visibleDeparting = departing
+            .Where(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l))
+            .ToList();
+        foreach (var hidden in departing)
+        {
+            if (!IsLabelVisibleForActiveApp(hidden) || !IsLabelVisibleForActiveDisplay(hidden))
+                _labelAppearTimesSec.Remove(hidden.SemanticKey);
+        }
+        if (visibleDeparting.Count == 0)
+            return;
+
         _transientEffects.EnsureReadyAndSyncBoundsOnUi();
         double now = MonotonicNowSeconds();
         var (m11, m22) = _transientEffects.GetDeviceToDipScale();
-        foreach (var item in departing)
+        foreach (var item in visibleDeparting)
         {
             double? appearTime = _labelAppearTimesSec.Remove(item.SemanticKey, out double firstSeen) ? firstSeen : null;
             double elapsedAtCancel = appearTime.HasValue ? Math.Max(0.0, now - appearTime.Value) : 0.0;
@@ -2931,7 +3008,6 @@ public sealed class DesktopCanvasWindow : Window
             Canvas.SetLeft(visual, pos.X);
             Canvas.SetTop(visual, pos.Y);
             _exitingLabelLayer.Children.Add(visual);
-            _activeWipeExits++;
 
             if (useStreamingCancelFade)
             {
@@ -2945,7 +3021,6 @@ public sealed class DesktopCanvasWindow : Window
                 fade.Completed += (_, _) =>
                 {
                     _exitingLabelLayer.Children.Remove(visual);
-                    _activeWipeExits = Math.Max(0, _activeWipeExits - 1);
                     if (!_isDisposed)
                         _transientEffects.SyncVisibilityOnUi();
                 };
@@ -2964,7 +3039,6 @@ public sealed class DesktopCanvasWindow : Window
                 wipe.Completed += (_, _) =>
                 {
                     _exitingLabelLayer.Children.Remove(visual);
-                    _activeWipeExits = Math.Max(0, _activeWipeExits - 1);
                     if (!_isDisposed)
                         _transientEffects.SyncVisibilityOnUi();
                 };

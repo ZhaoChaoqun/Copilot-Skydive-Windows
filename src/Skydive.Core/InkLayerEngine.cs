@@ -105,7 +105,13 @@ public sealed record InkCancelToolsOutcome(
     bool HadActiveGesture,
     bool HasCommittedStrokes,
     IReadOnlyList<InkStrokeRecord> SealedStrokes,
-    IReadOnlyList<string> DiscardedStrokeIds);
+    IReadOnlyList<string> DiscardedStrokeIds,
+    IReadOnlyList<DrawnShapeSemanticKey>? DiscardedStrokeKeys = null);
+
+public sealed record InkCanvasMigrationOutcome(
+    int StrokesMigrated,
+    int TextsMigrated,
+    IReadOnlyList<DrawnShapeSemanticKey> DiscardedStrokeKeys);
 
 /// <summary>
 /// Pure, thread-safe ink gesture state machine aligned 1:1 with macOS PR #44 + PR #47 `InkLayer`:
@@ -581,8 +587,9 @@ public sealed class InkLayerEngine
             bool hadAnyGesture = false;
             var sealedStrokes = new List<InkStrokeRecord>();
             var discardedIds = new List<string>();
+            var discardedKeys = new List<DrawnShapeSemanticKey>();
 
-            foreach (var st in _statesByDisplay.Values)
+            foreach (var (displayHandle, st) in _statesByDisplay)
             {
                 bool hadGesture = st.ActiveTool is not null || st.ActiveStroke is not null || st.SelectionStartPoint is not null;
                 if (!hadGesture && st.BgPositionedPoint is null && st.SelectionRect is null)
@@ -605,6 +612,8 @@ public sealed class InkLayerEngine
                     else
                     {
                         discardedIds.Add(finalized.Id);
+                        nint? disp = string.IsNullOrWhiteSpace(finalized.CanvasId) && displayHandle != 0 ? displayHandle : null;
+                        discardedKeys.Add(DrawnShapeSemanticKey.Create(finalized.Id, finalized.CanvasId, disp));
                     }
                 }
 
@@ -618,7 +627,7 @@ public sealed class InkLayerEngine
             }
 
             bool hasCommitted = _statesByDisplay.Values.Any(static st => st.Strokes.Count > 0);
-            return new InkCancelToolsOutcome(hadAnyGesture, hasCommitted, sealedStrokes, discardedIds);
+            return new InkCancelToolsOutcome(hadAnyGesture, hasCommitted, sealedStrokes, discardedIds, discardedKeys);
         }
     }
 
@@ -787,8 +796,18 @@ public sealed class InkLayerEngine
         OverlayRect toFrame,
         nint toDisplayHandle)
     {
+        var detailed = MigrateCanvasInkDetailed(canvasId, fromFrame, toFrame, toDisplayHandle);
+        return (detailed.StrokesMigrated, detailed.TextsMigrated);
+    }
+
+    public InkCanvasMigrationOutcome MigrateCanvasInkDetailed(
+        string canvasId,
+        OverlayRect fromFrame,
+        OverlayRect toFrame,
+        nint toDisplayHandle)
+    {
         if (string.IsNullOrWhiteSpace(canvasId) || !fromFrame.IsValid || !toFrame.IsValid)
-            return (0, 0);
+            return new InkCanvasMigrationOutcome(0, 0, Array.Empty<DrawnShapeSemanticKey>());
 
         string targetId = canvasId.Trim();
         double scaleX = toFrame.Width / fromFrame.Width;
@@ -804,6 +823,7 @@ public sealed class InkLayerEngine
             var crossDisplayStrokes = new List<InkStrokeRecord>();
             var crossDisplayTexts = new List<InkTextRecord>();
             var crossDisplayGestures = new List<(InkStrokeRecord Stroke, List<(double X, double Y)> Points, InkPlatterCursorState Cursor)>();
+            var discardedKeys = new List<DrawnShapeSemanticKey>();
 
             int strokesMigrated = 0;
             int textsMigrated = 0;
@@ -909,6 +929,8 @@ public sealed class InkLayerEngine
                     {
                         if (stroke.HasDrawnPath)
                             dest.Strokes.Add(stroke);
+                        else
+                            discardedKeys.Add(DrawnShapeSemanticKey.Create(stroke.Id, stroke.CanvasId, null));
                         continue;
                     }
                     dest.ActiveStrokePoints = pts;
@@ -920,7 +942,7 @@ public sealed class InkLayerEngine
                 }
             }
 
-            return (strokesMigrated, textsMigrated);
+            return new InkCanvasMigrationOutcome(strokesMigrated, textsMigrated, discardedKeys);
         }
     }
 

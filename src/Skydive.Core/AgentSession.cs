@@ -60,12 +60,15 @@ public sealed partial class AgentSession : IDisposable
         "see_screen", "zoom"
     };
 
-    private sealed class TurnRunState(long epoch, int turnId, CancellationTokenSource cts)
+    private sealed class TurnRunState(long epoch, int turnId, CancellationTokenSource cts, string visualGoal = "")
     {
         public long Epoch { get; } = epoch;
         public int TurnId { get; } = turnId;
         public CancellationTokenSource Cts { get; } = cts;
         public volatile string? InterruptReason;
+        public VisualProgressTracker VisualProgress { get; } = new(visualGoal);
+        public string? DeliveredVisualSummary;
+        public bool VisualActionsFinished;
     }
 
     private readonly IAgentModelClient _model;
@@ -156,6 +159,7 @@ public sealed partial class AgentSession : IDisposable
     private sealed class VisualProgressTracker
     {
         private readonly List<string> _recent = new(5);
+        private readonly HashSet<WireCommand> _recordedCommands = new(ReferenceEqualityComparer.Instance);
         private readonly string _originalRequestQuoted;
 
         public VisualProgressTracker(string request = "")
@@ -169,8 +173,11 @@ public sealed partial class AgentSession : IDisposable
         public int Count { get; private set; }
         public bool Paused { get; set; }
 
-        public void Record(WireCommand cmd)
+        public bool Record(WireCommand cmd)
         {
+            if (!_recordedCommands.Add(cmd))
+                return false;
+
             Paused = false;
             var sb = new StringBuilder(64);
             sb.Append(cmd.ToolName);
@@ -180,7 +187,13 @@ public sealed partial class AgentSession : IDisposable
                     sb.Append(' ').Append(shape.Kind);
                     if (shape.Gesture != InkGestureKind.Stroke)
                         sb.Append(' ').Append(shape.Gesture.ToString().ToLowerInvariant());
-                    if (shape.Points is { Count: > 0 } pts)
+                    if (shape.InkPoints is { Count: > 0 } inkPts)
+                    {
+                        var lastInk = inkPts[^1];
+                        if (lastInk.IsAbsolute)
+                            sb.Append(FormattableString.Invariant($" at {lastInk.X:0},{lastInk.Y:0}"));
+                    }
+                    else if (shape.Points is { Count: > 0 } pts)
                     {
                         var last = pts[^1];
                         sb.Append(FormattableString.Invariant($" at {last.X:0},{last.Y:0}"));
@@ -224,6 +237,7 @@ public sealed partial class AgentSession : IDisposable
             if (_recent.Count == 5)
                 _recent.RemoveAt(0);
             _recent.Add(sb.ToString());
+            return true;
         }
 
         public string BuildSummary() =>
@@ -238,9 +252,7 @@ public sealed partial class AgentSession : IDisposable
     }
 
     private readonly object _visualProgressGate = new();
-    private VisualProgressTracker _activeTurnVisualProgress = new();
     private string? _pendingVisualSummary;
-    private string? _activeTurnDeliveredVisualSummary;
 
     internal string? PendingVisualSummaryForTesting
     {
@@ -299,6 +311,7 @@ public sealed partial class AgentSession : IDisposable
         }
 
         _desktopControlEnabled = _options.AllowDesktopControl;
+        _overlay.PersistentVisualMutated += OnOverlayPersistentVisualMutated;
         _snapshot = new AgentHudSnapshot(
             State: AgentSessionState.Idle,
             StatusText: "Ready",
@@ -929,6 +942,26 @@ public sealed partial class AgentSession : IDisposable
             or ClearCardsAction
         || (cmd.Action is CanvasAction c && !string.Equals(c.Operation, "list", StringComparison.OrdinalIgnoreCase));
 
+    private static bool IsEffectiveVisualMutation(WireCommand cmd, ToolExecutionResult? result)
+    {
+        if (!IsVisualMutationCommand(cmd))
+            return false;
+        if (result is null)
+            return true;
+        if (!result.Ok)
+            return false;
+
+        // Ignore confirmed no-op mutations (empty undo stack or zero removed items) so they never block voice coalescing.
+        if (cmd.Action is UndoShapeAction &&
+            result.SummaryJson.Contains("\"undone\":false", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (cmd.Action is ClearOverlayAction or ClearLabelsAction or ClearCardsAction &&
+            result.SummaryJson.Contains("\"removed\":0", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        return true;
+    }
+
     private static string BuildDrawingPausedHint(bool hasCommittedStrokes) =>
         hasCommittedStrokes
             ? "Drawing paused. Ink is preserved. Restart tools with absolute coordinates."
@@ -940,7 +973,7 @@ public sealed partial class AgentSession : IDisposable
             return _pendingVisualSummary;
     }
 
-    private void DeliverVisualSummary(string? summary)
+    private void DeliverVisualSummary(TurnRunState turn, string? summary)
     {
         if (string.IsNullOrEmpty(summary))
             return;
@@ -948,51 +981,85 @@ public sealed partial class AgentSession : IDisposable
         {
             if (string.Equals(_pendingVisualSummary, summary, StringComparison.Ordinal))
             {
-                _activeTurnDeliveredVisualSummary = summary;
+                turn.DeliveredVisualSummary = summary;
                 _pendingVisualSummary = null;
             }
         }
     }
 
-    private void CommitDeliveredVisualSummary()
+    private void CommitDeliveredVisualSummary(TurnRunState turn)
     {
         lock (_visualProgressGate)
-            _activeTurnDeliveredVisualSummary = null;
+            turn.DeliveredVisualSummary = null;
     }
 
-    private void RecordVisualCommandAppliedIfCurrent(long expectedEpoch, WireCommand cmd)
+    private void OnOverlayPersistentVisualMutated(WireCommand cmd)
     {
         if (!IsVisualMutationCommand(cmd))
+            return;
+        lock (_turnControlGate)
+        {
+            if (_activeTurn is not { } turn)
+                return;
+            _unactedVoiceBuffer.Clear();
+            lock (_visualProgressGate)
+                turn.VisualProgress.Record(cmd);
+        }
+    }
+
+    private void RecordVisualCommandAppliedIfCurrent(TurnRunState turn, WireCommand cmd, ToolExecutionResult result)
+    {
+        if (!IsEffectiveVisualMutation(cmd, result))
             return;
 
         lock (_turnControlGate)
         {
-            if (TurnEpoch != expectedEpoch)
+            if (TurnEpoch != turn.Epoch)
                 return;
             _unactedVoiceBuffer.Clear();
             lock (_visualProgressGate)
-                _activeTurnVisualProgress.Record(cmd);
+                turn.VisualProgress.Record(cmd);
         }
     }
 
     /// <summary>
-    /// Seals active ink gestures before the next turn dispatches and transitions provisional visual handoff
-    /// summaries safely across interruptions, rollbacks, and normal completion (macOS PR #108).
+    /// Seals active ink gestures OUTSIDE `_turnControlGate` (zero AB-BA UI-thread deadlock!) and transitions
+    /// per-turn provisional visual handoff summaries safely across interruptions, rollbacks, and normal completion (PR #108).
+    /// Idempotent per <see cref="TurnRunState"/> so old turns can NEVER clobber a newer turn's progress.
     /// </summary>
-    private void FinishVisualActions(bool interrupted)
+    private void FinishTurnVisualActions(TurnRunState? turn, bool interrupted)
     {
+        if (turn is not null)
+        {
+            lock (_visualProgressGate)
+            {
+                if (turn.VisualActionsFinished)
+                    return;
+                turn.VisualActionsFinished = true;
+            }
+        }
+
+        // Seal ink tools OUTSIDE _turnControlGate so Dispatcher.Invoke inside OverlayPresenter can never deadlock!
         var inkOutcome = _overlayProjector.CancelActiveInkToolsWithOutcomeSafe();
+
         lock (_visualProgressGate)
         {
-            bool paused = inkOutcome.HadActiveGesture || _activeTurnVisualProgress.Paused;
+            if (turn is null)
+            {
+                if (interrupted && inkOutcome.HadActiveGesture && _pendingVisualSummary is null)
+                    _pendingVisualSummary = BuildDrawingPausedHint(inkOutcome.HasCommittedStrokes);
+                return;
+            }
+
+            bool paused = inkOutcome.HadActiveGesture || turn.VisualProgress.Paused;
             if (!interrupted)
             {
                 _pendingVisualSummary = null;
             }
-            else if (_activeTurnVisualProgress.Count > 0)
+            else if (turn.VisualProgress.Count > 0)
             {
                 string hint = BuildDrawingPausedHint(inkOutcome.HasCommittedStrokes);
-                _pendingVisualSummary = _activeTurnVisualProgress.BuildSummary() + (paused ? " " + hint : string.Empty);
+                _pendingVisualSummary = turn.VisualProgress.BuildSummary() + (paused ? " " + hint : string.Empty);
             }
             else if (paused)
             {
@@ -1001,22 +1068,17 @@ public sealed partial class AgentSession : IDisposable
             else if (_pendingVisualSummary is null)
             {
                 // Preserve provisional summary when the receiving turn rolled back before committing!
-                _pendingVisualSummary = _activeTurnDeliveredVisualSummary;
+                _pendingVisualSummary = turn.DeliveredVisualSummary;
             }
 
-            _activeTurnDeliveredVisualSummary = null;
-            _activeTurnVisualProgress = new VisualProgressTracker();
+            turn.DeliveredVisualSummary = null;
         }
     }
 
     private void ClearVisualProgressState()
     {
         lock (_visualProgressGate)
-        {
-            _activeTurnVisualProgress = new VisualProgressTracker();
             _pendingVisualSummary = null;
-            _activeTurnDeliveredVisualSummary = null;
-        }
     }
 
     private void ClearActiveTurnExternalActionState()
@@ -1145,7 +1207,7 @@ public sealed partial class AgentSession : IDisposable
 
                 bool hasVisualProgress;
                 lock (_visualProgressGate)
-                    hasVisualProgress = _activeTurnVisualProgress.Count > 0;
+                    hasVisualProgress = previousTurn.VisualProgress.Count > 0;
 
                 previousWasUnactedVoiceTurn =
                     string.Equals(_activeTurnInputSource, "voice", StringComparison.Ordinal) &&
@@ -1155,7 +1217,6 @@ public sealed partial class AgentSession : IDisposable
 
                 previousTurn.InterruptReason ??= "new_turn";
                 invalidatedPrewarmedFrame = HandleInterruptedExternalActionsIfNeeded();
-                FinishVisualActions(interrupted: true);
 
                 if (previousWasUnactedVoiceTurn)
                 {
@@ -1261,17 +1322,15 @@ public sealed partial class AgentSession : IDisposable
             _activeTurnInputSource = fromVoice ? "voice" : "text";
             _activeTurnStartedAtUtc = nowUtc;
 
-            // PR #108: Initialize bounded visual progress context using coalesced raw clauses (not wrapper text).
+            // PR #108: Initialize per-turn bounded visual progress context using coalesced raw clauses (not wrapper text).
             string rawVisualGoal = fromVoice && _activeTurnVoiceFragments is { Count: > 0 } frags
                 ? string.Join(" | ", frags.Select(static f => f.Text))
                 : trimmedInput;
-            lock (_visualProgressGate)
-                _activeTurnVisualProgress = new VisualProgressTracker(rawVisualGoal);
 
             long nextEpoch = _epochCoordinator.Advance();
             int nextTurnId = Interlocked.Increment(ref _turnCounter);
             var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
-            currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts);
+            currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts, rawVisualGoal);
             _activeTurn = currentTurn;
         }
 
@@ -1300,8 +1359,10 @@ public sealed partial class AgentSession : IDisposable
 
         if (previousTurn is not null)
         {
+            // PR #108 P0: Cancel old turn CTS FIRST, then seal active ink & publish visual handoff OUTSIDE _turnControlGate!
             TryCancel(previousTurn.Cts);
             _overlayProjector.CancelAllStreamingInkTextsSafe();
+            FinishTurnVisualActions(previousTurn, interrupted: true);
             if (previousPromotedSpeculativeId is { } prevPromoted)
                 await _model.CancelPromotedSpeculativeResponseAsync(prevPromoted).ConfigureAwait(false);
             else
@@ -1428,7 +1489,11 @@ public sealed partial class AgentSession : IDisposable
                 }
                 ConsumePeekedMemoryUpdateNotices(promotedSpeculative.PeekedMemoryNoticeCount);
                 ConsumePeekedInterruptedActionSummary(promotedSpeculative.PeekedInterruptedActionSummary);
-                DeliverVisualSummary(promotedSpeculative.PeekedVisualSummary);
+                DeliverVisualSummary(currentTurn, promotedSpeculative.PeekedVisualSummary);
+                // If Terra already committed this completed speculative response into history at promotion time,
+                // mark the provisional summary committed immediately so a subsequent cancel won't redeliver it!
+                if (promotedSpeculative.Snapshot.IsCompleted)
+                    CommitDeliveredVisualSummary(currentTurn);
             }
             else if (ScreenAccessEnabled && _options.EnableAutoCaptureOnTurnStart)
             {
@@ -1562,7 +1627,7 @@ public sealed partial class AgentSession : IDisposable
                 pendingInterruptedSummary = null;
                 string? stepInterruptedDrawing = step == 0 && promotedSpeculative is null ? PeekVisualSummary() : null;
                 if (stepInterruptedDrawing is not null)
-                    DeliverVisualSummary(stepInterruptedDrawing);
+                    DeliverVisualSummary(currentTurn, stepInterruptedDrawing);
                 IReadOnlyList<string> memoryUpdateNotices = ConsumeMemoryUpdateNotices();
                 string turnHeader = _wire.BuildTurnHeader(
                     _clock(),
@@ -1606,6 +1671,7 @@ public sealed partial class AgentSession : IDisposable
                 // with strict FIFO barrier across ALL overlay commands so incremental `ink text1` previews never
                 // overtake queued prior strokes, clears, or overlapping pills (PR #50).
                 bool liveOverlayStreamingActive = true;
+                bool liveOverlayChainAborted = false;
                 // PR #66 P1-1: once `done`/`stop`/`hangup` is queued in the stream, lock out all trailing
                 // same-delta & late-delta commands, patch blocks, prose, errors, and streaming previews.
                 bool terminationQueued = false;
@@ -1822,7 +1888,10 @@ public sealed partial class AgentSession : IDisposable
                                 try
                                 {
                                     await previous.ConfigureAwait(false);
-                                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                    bool aborted;
+                                    lock (overlayChainGate)
+                                        aborted = liveOverlayChainAborted;
+                                    if (aborted || !IsCurrentTurn(currentTurn.Epoch, turnCt))
                                     {
                                         tcs.TrySetCanceled(turnCt);
                                         return;
@@ -1832,7 +1901,7 @@ public sealed partial class AgentSession : IDisposable
                                         : await _overlayProjector.ExecuteOverlaySafeAsync(overlayCmd, overlayFrame, turnCt).ConfigureAwait(false);
                                     if (overlayRes.Ok)
                                     {
-                                        RecordVisualCommandAppliedIfCurrent(currentTurn.Epoch, overlayCmd);
+                                        RecordVisualCommandAppliedIfCurrent(currentTurn, overlayCmd, overlayRes);
                                         if (overlayCmd.Action is LabelAction lbl && !string.IsNullOrWhiteSpace(lbl.Text))
                                         {
                                             EmitTurnTtfMeaningfulIfNeeded(
@@ -1840,6 +1909,13 @@ public sealed partial class AgentSession : IDisposable
                                                 kind: lbl.IsInkText ? "ink_text1" : "label",
                                                 streamed: finalizeId.HasValue);
                                         }
+                                    }
+                                    else
+                                    {
+                                        // PR #108 P1: Short-circuit all subsequent queued streamed overlay commands on first failure
+                                        // so trailing `ink pen move`/`up` can never execute after a failed command!
+                                        lock (overlayChainGate)
+                                            liveOverlayChainAborted = true;
                                     }
                                     tcs.TrySetResult(overlayRes);
                                 }
@@ -2081,7 +2157,7 @@ public sealed partial class AgentSession : IDisposable
                 // PR #108: Once the model response reaches a committed terminal state (completed or incomplete),
                 // the delivered visual handoff is permanently in conversation history — clear provisional copy!
                 if (outcome.CompletedCleanly || outcome.IsIncomplete)
-                    CommitDeliveredVisualSummary();
+                    CommitDeliveredVisualSummary(currentTurn);
 
                 string rawWireFull = stepRawWire.ToString();
                 bool rawWireTruncated = rawWireFull.Length > 4000;
@@ -2380,7 +2456,7 @@ public sealed partial class AgentSession : IDisposable
                             : await _overlayProjector.ExecuteOverlaySafeAsync(cmd, activeFrame, turnCt).ConfigureAwait(false);
                         if (!wasStreamed && result.Ok)
                         {
-                            RecordVisualCommandAppliedIfCurrent(currentTurn.Epoch, cmd);
+                            RecordVisualCommandAppliedIfCurrent(currentTurn, cmd, result);
                             if (cmd.Action is LabelAction lbl && !string.IsNullOrWhiteSpace(lbl.Text))
                             {
                                 EmitTurnTtfMeaningfulIfNeeded(
@@ -3172,13 +3248,16 @@ public sealed partial class AgentSession : IDisposable
                     if (!result.Ok)
                     {
                         anyFailed = true;
+                        lock (overlayChainGate)
+                            liveOverlayChainAborted = true;
+                        try { await liveOverlayChain.ConfigureAwait(false); } catch { /* drained aborted tail */ }
                         ResetStreamingPreviewState();
                         _overlayProjector.CancelAllStreamingInkTextsSafe();
                         var inkAbort = _overlayProjector.CancelActiveInkToolsWithOutcomeSafe();
                         if (inkAbort.HadActiveGesture)
                         {
                             lock (_visualProgressGate)
-                                _activeTurnVisualProgress.Paused = true;
+                                currentTurn.VisualProgress.Paused = true;
                             string pausedHint = BuildDrawingPausedHint(inkAbort.HasCommittedStrokes);
                             lineResults.Add(new WireLineResult(
                                 cmd.RawLine,
@@ -3924,7 +4003,7 @@ public sealed partial class AgentSession : IDisposable
                     _activeTurn = null;
             }
             if (stillCurrentTurn)
-                FinishVisualActions(interrupted: true);
+                FinishTurnVisualActions(currentTurn, interrupted: true);
 
             if (lockAcquired)
             {
@@ -3970,14 +4049,14 @@ public sealed partial class AgentSession : IDisposable
         DiscardPendingSpeculative(reason: "cancelled");
         CancelSpeculativePromotionInFlight();
         CancelSpeechStoppedWatchdog();
+        if (active is not null)
+            TryCancel(active.Cts);
         ResetStreamingPreviewState();
         _overlayProjector.CancelAllStreamingInkTextsSafe();
-        FinishVisualActions(interrupted: true);
+        FinishTurnVisualActions(active, interrupted: true);
         ResetTurnLatencyMilestones();
         ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: !wasActive);
 
-        if (active is not null)
-            TryCancel(active.Cts);
         if (promotedToCancel is { } promId)
             await _model.CancelPromotedSpeculativeResponseAsync(promId).ConfigureAwait(false);
         else
@@ -4036,9 +4115,11 @@ public sealed partial class AgentSession : IDisposable
         if (!wasActive)
             DiscardPendingSpeculative(reason: "cancelled");
         CancelSpeculativePromotionInFlight();
+        if (active is not null)
+            TryCancel(active.Cts);
         ResetStreamingPreviewState();
         _overlayProjector.CancelAllStreamingInkTextsSafe();
-        FinishVisualActions(interrupted: true);
+        FinishTurnVisualActions(active, interrupted: true);
         ResetTurnLatencyMilestones();
         lock (_voiceStateGate)
         {
@@ -4053,8 +4134,6 @@ public sealed partial class AgentSession : IDisposable
             _activeUtteranceId = null;
         }
 
-        if (active is not null)
-            TryCancel(active.Cts);
         if (promotedToCancel is { } promId)
             await _model.CancelPromotedSpeculativeResponseAsync(promId).ConfigureAwait(false);
         else
@@ -4238,7 +4317,7 @@ public sealed partial class AgentSession : IDisposable
         ClearActiveTurnExternalActionState();
         ResetStreamingPreviewState();
         _overlayProjector.CancelAllStreamingInkTextsSafe();
-        FinishVisualActions(interrupted: false);
+        FinishTurnVisualActions(turn, interrupted: !completed);
         ResetTurnLatencyMilestones();
         _transcriptFeedback.Clear();
         lock (_turnControlGate)

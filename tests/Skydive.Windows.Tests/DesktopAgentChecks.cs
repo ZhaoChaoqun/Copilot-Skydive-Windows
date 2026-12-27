@@ -1886,13 +1886,37 @@ internal static class DesktopAgentChecks
                                       effectsWdaOk && persistentWdaOk &&
                                       effectsWin.HighlightLayer.Children.Count > 0;
 
-            // PR #110: Dirty-revision flush barrier flushes once on dirty scene and skips (false) when clean
+            // PR #110: Dirty-revision flush barrier flushes once on dirty scene and skips (false) when clean;
+            // highlight-only mutations do NOT dirty persistent revision!
             bool flushFirst = v123Canvas.EnsurePublishedForCaptureAsync().GetAwaiter().GetResult();
             bool flushSecond = v123Canvas.EnsurePublishedForCaptureAsync().GetAwaiter().GetResult();
-            bool flushBarrierOk = flushFirst && !flushSecond;
+            long revBeforeHl = v123Canvas.PersistentVisualRevisionForTesting;
+            v123Canvas.AddHighlight(new HighlightAction(80, 80, 180, 160, Label: "Transient2", Color: "cyan", Id: "hl_v123_2"));
+            bool hlDidNotDirtyPersistent = v123Canvas.PersistentVisualRevisionForTesting == revBeforeHl && !v123Canvas.HasPendingPersistentPublish;
+            bool flushBarrierOk = flushFirst && !flushSecond && hlDidNotDirtyPersistent;
 
-            Check(incrementalAndDotOk && taskbarClampOk && effectsContract1Ok && flushBarrierOk,
-                "v1.23 PR109/110: Live WPF preserves unchanged shape identity, renders 1-pt ink dot, clamps labels above taskbar rcWork, isolates TransientEffectsOverlayWindow as WDA_EXCLUDEFROMCAPTURE, and flushes dirty visual revisions once");
+            // PR #108/109 R1 P1: Cross-canvas same-ID lone pen-down discard must NOT touch Canvas A's committed stroke!
+            v123Canvas.HandleCanvas(new CanvasAction("open", Id: "ca", Title: "A", X: 50, Y: 50, Width: 200, Height: 200));
+            v123Canvas.HandleCanvas(new CanvasAction("open", Id: "cb", Title: "B", X: 300, Y: 50, Width: 200, Height: 200));
+            v123Canvas.DrawShape(new DrawShapeAction("pen", [(80, 80), (140, 140)], Color: "green", Id: "shared_x", CanvasId: "ca"));
+            v123Canvas.DrawShape(new DrawShapeAction("pen", [(340, 80)], Color: "red", Id: "shared_x", CanvasId: "cb"), pushUndo: false);
+            v123Canvas.RemoveShapesBySemanticKeys([DrawnShapeSemanticKey.Create("shared_x", "cb", null)], pushUndo: false);
+            var remainingShared = v123Canvas.GetShapeSnapshotsForTesting().Where(s => s.Id == "shared_x").ToArray();
+            bool crossCanvasDiscardIsolated = remainingShared.Length == 1 && remainingShared[0].CanvasId == "ca";
+
+            // PR #109 R1 P1: Post-cap (>512) editing & deletion confluence + zero evicted ghost resurrection!
+            for (int idx = 0; idx < 520; idx++)
+                v123Canvas.DrawShape(new DrawShapeAction("rect", [(10, 10), (30, 30)], Color: "blue", Id: $"cap_{idx}"), pushUndo: false);
+            v123Canvas.DrawShape(new DrawShapeAction("rect", [(20, 20), (40, 40)], Color: "orange", Id: "cap_100"), pushUndo: false);
+            var visibleAfterCap = v123Canvas.GetVisibleShapeIds();
+            bool postCapUpdateVisible = visibleAfterCap.Count == OverlayCollectionReconciler.MaxDrawnShapes &&
+                                        visibleAfterCap[^1] == "cap_100";
+            v123Canvas.RemoveShapeGroup(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "cap_100" }, pushUndo: false);
+            bool postCapNoResurrection = v123Canvas.GetVisibleShapeIds().Count == OverlayCollectionReconciler.MaxDrawnShapes - 1;
+
+            Check(incrementalAndDotOk && taskbarClampOk && effectsContract1Ok && flushBarrierOk &&
+                  crossCanvasDiscardIsolated && postCapUpdateVisible && postCapNoResurrection,
+                "v1.23 PR108/109/110: Live WPF preserves unchanged shape identity, renders 1-pt dot, clamps above rcWork, isolates TransientEffectsOverlayWindow WDA, isolates cross-canvas keys, and guarantees post-cap 512 confluence");
         }
     }
 
