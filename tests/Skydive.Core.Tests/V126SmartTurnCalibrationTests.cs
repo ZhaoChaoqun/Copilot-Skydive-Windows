@@ -243,17 +243,21 @@ public static class V126SmartTurnCalibrationTests
 
     private static async Task TestReentrantUtteranceUidFrozenBeforeAwaitSuspensionAsync(Action<bool, string> check)
     {
-        byte[] speech = MakeSinePcm16(40, 0.06);
+        byte[] speechA = MakeSinePcm16(40, 0.06, freqHz: 300.0);
+        byte[] speechB = MakeSinePcm16(40, 0.06, freqHz: 660.0);
         byte[] floor = MakeSinePcm16(40, 0.002);
+        string speechBB64 = Convert.ToBase64String(speechB);
 
-        // Simulate reentrant utterance 2 BOTH starting AND committing completely while utterance 1's commit send is suspended:
-        // Utterance 1's UID MUST be frozen before await AND SpeechStoppedWithContext MUST deliver BOTH distinct UIDs (never B twice)!
+        // PR #113 Round-2 P1 verification:
+        // 1) Reentrant AppendAudioPcm16Async(speechB) fired directly inside A's SmartTurnProbed callback MUST NOT
+        //    send B's audio before A's tail append & commit (strict FIFO wire order: A appends -> A commit -> B appends -> B commit)!
+        // 2) Concurrent utterance 2 onset while A's commit send is suspended still gets distinct frozen UIDs via SpeechStoppedWithContext!
         var telemetry = new RecordingTelemetry();
-        var commitEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var releaseCommit = new ManualResetEventSlim(false);
+        var wireEvents = new ConcurrentQueue<string>();
         var startedUids = new ConcurrentQueue<string>();
         var stoppedContextUids = new ConcurrentQueue<string>();
-        int commitCount = 0;
+        Task? reentrantBTask = null;
+        int probeCount = 0;
 
         using var voice = new PersistentVoiceClient(
             vadConfiguration: HybridVadConfiguration.Default,
@@ -263,11 +267,14 @@ public static class V126SmartTurnCalibrationTests
             envReader: _ => null,
             outboundSenderOverride: json =>
             {
-                if (json.Contains("\"input_audio_buffer.commit\"", StringComparison.Ordinal) &&
-                    Interlocked.Increment(ref commitCount) == 1)
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                string? msgType = doc.RootElement.GetProperty("type").GetString();
+                if (msgType == "input_audio_buffer.commit")
+                    wireEvents.Enqueue("commit");
+                else if (msgType == "input_audio_buffer.append")
                 {
-                    commitEntered.TrySetResult();
-                    releaseCommit.Wait(TimeSpan.FromSeconds(2));
+                    string? audio = doc.RootElement.GetProperty("audio").GetString();
+                    wireEvents.Enqueue(audio == speechBB64 ? "append_B" : "append_A_or_floor");
                 }
             });
 
@@ -277,43 +284,55 @@ public static class V126SmartTurnCalibrationTests
             if (id is not null)
                 stoppedContextUids.Enqueue(id);
         };
+        voice.SmartTurnProbed += _ =>
+        {
+            if (Interlocked.Increment(ref probeCount) == 1)
+            {
+                // Reentrantly start and finish utterance B from inside A's SmartTurnProbed callback!
+                reentrantBTask = Task.Run(async () =>
+                {
+                    for (int i = 0; i < 4; i++) await voice.AppendAudioPcm16Async(speechB);
+                    for (int i = 0; i < 10; i++) await voice.AppendAudioPcm16Async(floor);
+                });
+            }
+        };
 
         await voice.ConnectDirectAsync();
         voice.HandleServerEventJson("""{"type":"session.updated"}""");
 
-        for (int i = 0; i < 4; i++) await voice.AppendAudioPcm16Async(speech);
-        for (int i = 0; i < 9; i++) await voice.AppendAudioPcm16Async(floor);
+        for (int i = 0; i < 4; i++) await voice.AppendAudioPcm16Async(speechA);
+        for (int i = 0; i < 10; i++) await voice.AppendAudioPcm16Async(floor); // triggers A commit + reentrant B!
+        if (reentrantBTask is not null)
+            await reentrantBTask.WaitAsync(TimeSpan.FromSeconds(3));
 
-        // Frame 10 (400ms) triggers early commit for utterance 1 and pauses inside commit transmission!
-        Task commit1Task = Task.Run(() => voice.AppendAudioPcm16Async(floor));
-        await commitEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
-
-        // While utterance 1 is STILL mid-commit, utterance 2 BOTH starts AND completes committing!
-        for (int i = 0; i < 4; i++) await voice.AppendAudioPcm16Async(speech);
-        for (int i = 0; i < 10; i++) await voice.AppendAudioPcm16Async(floor);
-
-        releaseCommit.Set();
-        await commit1Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var wire = wireEvents.ToArray();
+        int firstCommitIdx = Array.IndexOf(wire, "commit");
+        int firstAppendBIdx = Array.IndexOf(wire, "append_B");
+        int secondCommitIdx = Array.LastIndexOf(wire, "commit");
+        bool strictWireOrder = firstCommitIdx > 0 &&
+                               firstAppendBIdx > firstCommitIdx &&
+                               secondCommitIdx > firstAppendBIdx;
 
         var started = startedUids.ToArray();
         var stopped = stoppedContextUids.ToArray();
         bool distinctUids = started.Length == 2 &&
                             stopped.Length == 2 &&
                             started[0] != started[1] &&
-                            stopped.ToHashSet(StringComparer.Ordinal).SetEquals(started);
+                            stopped[0] == started[0] &&
+                            stopped[1] == started[1];
 
-        check(distinctUids,
-            $"v1.26 PR113: freezing UID before await + SpeechStoppedWithContext delivers distinct UIDs even when utterance 2 finishes before utterance 1 ({string.Join(",", started)} -> {string.Join(",", stopped)})");
+        check(strictWireOrder && distinctUids,
+            $"v1.26 PR113: reentrant SmartTurnProbed callback preserves strict wire order (commit1={firstCommitIdx} < appendB={firstAppendBIdx} < commit2={secondCommitIdx}) and distinct frozen UIDs ({string.Join(",", started)} -> {string.Join(",", stopped)})");
     }
 
-    private static byte[] MakeSinePcm16(int durationMs, double targetRms)
+    private static byte[] MakeSinePcm16(int durationMs, double targetRms, double freqHz = 300.0)
     {
         int samples = VoiceLive.SampleRate * durationMs / 1000;
         double peak = Math.Clamp(targetRms * Math.Sqrt(2.0), 0.0, 1.0);
         var buf = new byte[samples * 2];
         for (int i = 0; i < samples; i++)
         {
-            double v = peak * Math.Sin(2.0 * Math.PI * 300.0 * i / VoiceLive.SampleRate);
+            double v = peak * Math.Sin(2.0 * Math.PI * freqHz * i / VoiceLive.SampleRate);
             short s = (short)Math.Clamp((int)Math.Round(v * 32768.0), short.MinValue, short.MaxValue);
             BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(i * 2, 2), s);
         }

@@ -192,6 +192,7 @@ public sealed class PersistentVoiceClient : IDisposable
     private ActiveUtteranceShadowState _activeShadow;
     private SpeechUtteranceMetrics? _lastSpeechStoppedMetrics;
     private string? _lastSpeechStoppedItemId;
+    private Task _directSendTail = Task.CompletedTask;
     private readonly Dictionary<string, string> _lastSpeechStoppedPartials = new(StringComparer.Ordinal);
     private readonly Queue<string> _lastSpeechStoppedPartialOrder = new();
     private readonly Dictionary<string, string> _utteranceAliasMap = new(StringComparer.Ordinal);
@@ -605,6 +606,14 @@ public sealed class PersistentVoiceClient : IDisposable
         return Task.CompletedTask;
     }
 
+    private (Task Previous, TaskCompletionSource Gate) ReserveDirectSendSlotLocked()
+    {
+        Task previous = _directSendTail;
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _directSendTail = gate.Task;
+        return (previous, gate);
+    }
+
     /// <summary>
     /// Feeds a 24 kHz mono PCM16 audio chunk directly through the configured VAD + Partial ASR Shadow pipeline
     /// (aligned 1:1 with macOS <c>AzureTranscriptionClient.appendAudioPCM16</c>).
@@ -628,8 +637,9 @@ public sealed class PersistentVoiceClient : IDisposable
                 string? startedUtteranceId = null;
                 string? currentTelemetryUid = null;
                 (string Text, string? ItemId, SpeechUtteranceMetrics? Metrics)? stableToEmit = null;
-                // PR #113 Round-1 P1 #2: Serialize vad.Process + UID allocation/freeze under _stateLock
-                // (consistent _stateLock -> _hybridVad._gate order) so concurrent Flush/Append cannot collide on UID!
+                (Task Previous, TaskCompletionSource Gate)? sendSlot = null;
+                // PR #113 Round-1/2 P1: Serialize vad.Process + UID freeze/release + wire-order slot reservation
+                // atomically under _stateLock so reentrant calls/callbacks can NEVER interleave B's audio before A's commit!
                 lock (_stateLock)
                 {
                     decision = vad.Process(pcmData);
@@ -654,65 +664,77 @@ public sealed class PersistentVoiceClient : IDisposable
                     }
                     if (decision.ShouldCommit || decision.ShouldClearBuffer || decision.DidEndSpeech)
                         _activeDirectUtteranceId = null;
+                    if (decision.ChunksToSend.Count > 0 || decision.ShouldCommit || decision.ShouldClearBuffer)
+                        sendSlot = ReserveDirectSendSlotLocked();
                 }
 
-                if (stableToEmit is { } st && Volatile.Read(ref _stopped) == 0)
-                    StablePartialReceived?.Invoke(st.Text, st.ItemId, st.Metrics);
-
-                if (decision.SmartTurnProbe is { } probe)
+                try
                 {
-                    LogSmartTurnProbe(probe, currentTelemetryUid ?? shadowItemId);
-                    SmartTurnProbed?.Invoke(probe);
-                }
+                    if (stableToEmit is { } st && Volatile.Read(ref _stopped) == 0)
+                        StablePartialReceived?.Invoke(st.Text, st.ItemId, st.Metrics);
 
-                if (decision.SmartTurnShadowTelemetry is { } shadowTelemetry)
-                {
-                    string shadowOutcome = shadowTelemetry.DidResumeAfterShadow
-                        ? "resumed"
-                        : (decision.SmartTurnProbe?.Decision ?? (decision.ShouldCommit ? "commit" : "ended"));
-                    LogSmartTurnShadowTelemetry(shadowTelemetry, shadowOutcome, currentTelemetryUid);
-                }
-
-                if (decision.DidStartSpeech && startedUtteranceId is not null)
-                {
-                    TouchActivity();
-                    SpeechStarted?.Invoke(startedUtteranceId);
-                    TranscriptReceived?.Invoke(new VoiceTranscriptEvent(
-                        startedUtteranceId,
-                        string.Empty,
-                        IsFinal: false,
-                        IsSpeechStart: true,
-                        Rms: decision.Rms,
-                        Kind: VoiceTranscriptEventKind.SpeechStarted));
-                }
-
-                foreach (byte[] chunk in decision.ChunksToSend)
-                    await SendAudioAppendDirectAsync(chunk, ct).ConfigureAwait(false);
-
-                if (decision.ShouldCommit)
-                {
-                    await SendCommitDirectAsync(
-                        decision.UtteranceMetrics,
-                        preCommitSnapshot,
-                        decision.EndpointLatencyMs,
-                        decision.SmartTurnProbe,
-                        preferredItemId: shadowItemId,
-                        ct,
-                        explicitUtteranceId: currentTelemetryUid).ConfigureAwait(false);
-                }
-                else if (decision.ShouldClearBuffer)
-                {
-                    if (decision.RejectedAsFarField && decision.UtteranceMetrics is { } farMetrics)
-                        FarFieldRejected?.Invoke(farMetrics);
-                    else if (decision.DiscardedSpeechMs is { } discarded && discarded > 0)
-                        ShortBurstDiscarded?.Invoke((int)Math.Round(discarded), decision.MinSpeechThresholdMs ?? 0);
-
-                    await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
-                    lock (_stateLock)
+                    if (decision.SmartTurnProbe is { } probe)
                     {
-                        if (ConnectionState == VoiceConnectionState.Ready && !IsLocalVadSpeakingLocked() && !_serverVadSpeechActive)
-                            ResetDirectDormancyTimerLocked();
+                        LogSmartTurnProbe(probe, currentTelemetryUid ?? shadowItemId);
+                        SmartTurnProbed?.Invoke(probe);
                     }
+
+                    if (decision.SmartTurnShadowTelemetry is { } shadowTelemetry)
+                    {
+                        string shadowOutcome = shadowTelemetry.DidResumeAfterShadow
+                            ? "resumed"
+                            : (decision.SmartTurnProbe?.Decision ?? (decision.ShouldCommit ? "commit" : "ended"));
+                        LogSmartTurnShadowTelemetry(shadowTelemetry, shadowOutcome, currentTelemetryUid);
+                    }
+
+                    if (decision.DidStartSpeech && startedUtteranceId is not null)
+                    {
+                        TouchActivity();
+                        SpeechStarted?.Invoke(startedUtteranceId);
+                        TranscriptReceived?.Invoke(new VoiceTranscriptEvent(
+                            startedUtteranceId,
+                            string.Empty,
+                            IsFinal: false,
+                            IsSpeechStart: true,
+                            Rms: decision.Rms,
+                            Kind: VoiceTranscriptEventKind.SpeechStarted));
+                    }
+
+                    if (sendSlot is { } slot)
+                        await slot.Previous.ConfigureAwait(false);
+
+                    foreach (byte[] chunk in decision.ChunksToSend)
+                        await SendAudioAppendDirectAsync(chunk, ct).ConfigureAwait(false);
+
+                    if (decision.ShouldCommit)
+                    {
+                        await SendCommitDirectAsync(
+                            decision.UtteranceMetrics,
+                            preCommitSnapshot,
+                            decision.EndpointLatencyMs,
+                            decision.SmartTurnProbe,
+                            preferredItemId: shadowItemId,
+                            ct,
+                            explicitUtteranceId: currentTelemetryUid).ConfigureAwait(false);
+                    }
+                    else if (decision.ShouldClearBuffer)
+                    {
+                        if (decision.RejectedAsFarField && decision.UtteranceMetrics is { } farMetrics)
+                            FarFieldRejected?.Invoke(farMetrics);
+                        else if (decision.DiscardedSpeechMs is { } discarded && discarded > 0)
+                            ShortBurstDiscarded?.Invoke((int)Math.Round(discarded), decision.MinSpeechThresholdMs ?? 0);
+
+                        await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
+                        lock (_stateLock)
+                        {
+                            if (ConnectionState == VoiceConnectionState.Ready && !IsLocalVadSpeakingLocked() && !_serverVadSpeechActive)
+                                ResetDirectDormancyTimerLocked();
+                        }
+                    }
+                }
+                finally
+                {
+                    sendSlot?.Gate.TrySetResult();
                 }
                 break;
             }
@@ -776,6 +798,7 @@ public sealed class PersistentVoiceClient : IDisposable
         SmartTurnShadowTelemetry? manualShadowTelemetry = null;
         string? shadowItemId;
         string? committedTelemetryUid;
+        (Task Previous, TaskCompletionSource Gate) sendSlot;
         lock (_stateLock)
         {
             if (_turnDetectionMode == AzureTurnDetectionMode.ClientEnergyVad && _hybridVad is { IsSpeaking: true })
@@ -794,25 +817,35 @@ public sealed class PersistentVoiceClient : IDisposable
             preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
             committedTelemetryUid = _activeDirectUtteranceId;
             _activeDirectUtteranceId = null;
+            sendSlot = ReserveDirectSendSlotLocked();
         }
 
-        if (manualShadowTelemetry is not null)
-            LogSmartTurnShadowTelemetry(manualShadowTelemetry, "manual_commit", committedTelemetryUid);
+        try
+        {
+            if (manualShadowTelemetry is not null)
+                LogSmartTurnShadowTelemetry(manualShadowTelemetry, "manual_commit", committedTelemetryUid);
 
-        await SendCommitDirectAsync(
-            stopMetrics,
-            preCommitSnapshot,
-            stopLatencyMs,
-            smartTurnProbe: null,
-            preferredItemId: shadowItemId,
-            ct,
-            explicitUtteranceId: committedTelemetryUid).ConfigureAwait(false);
+            await sendSlot.Previous.ConfigureAwait(false);
+            await SendCommitDirectAsync(
+                stopMetrics,
+                preCommitSnapshot,
+                stopLatencyMs,
+                smartTurnProbe: null,
+                preferredItemId: shadowItemId,
+                ct,
+                explicitUtteranceId: committedTelemetryUid).ConfigureAwait(false);
+        }
+        finally
+        {
+            sendSlot.Gate.TrySetResult();
+        }
     }
 
     /// <summary>Clears any uncommitted audio on the server and resets local VAD + partial shadow state (PR #48 + PR #51).</summary>
     public async Task ClearAudioBufferAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        (Task Previous, TaskCompletionSource Gate)? sendSlot = null;
         lock (_stateLock)
         {
             _hybridVad?.Reset();
@@ -822,9 +855,21 @@ public sealed class PersistentVoiceClient : IDisposable
             _serverVadSpeechActive = false;
             _localAudioLoopSpeaking = false;
             _localAudioLoopTrailingSilenceMs = 0.0;
+            if (ConnectionState == VoiceConnectionState.Ready)
+                sendSlot = ReserveDirectSendSlotLocked();
         }
-        if (ConnectionState == VoiceConnectionState.Ready)
-            await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
+        try
+        {
+            if (sendSlot is { } slot)
+            {
+                await slot.Previous.ConfigureAwait(false);
+                await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            sendSlot?.Gate.TrySetResult();
+        }
     }
 
     /// <summary>Forces an active ClientEnergyVad turn to finalize (commit if near-field + minSpeech met, else clear) (PR #48).</summary>
@@ -839,8 +884,9 @@ public sealed class PersistentVoiceClient : IDisposable
         PartialASRShadowSnapshot? preCommitSnapshot = null;
         string? shadowItemId = null;
         string? flushedTelemetryUid = null;
+        (Task Previous, TaskCompletionSource Gate)? sendSlot = null;
 
-        // PR #113 Round-1 P1 #2: Serialize ForceEndTurn + UID freeze/clear atomically under _stateLock!
+        // PR #113 Round-1/2 P1: Serialize ForceEndTurn + UID freeze/clear + wire slot atomically under _stateLock!
         lock (_stateLock)
         {
             double trailingBeforeForce = _hybridVad.TrailingSilenceMs;
@@ -852,40 +898,52 @@ public sealed class PersistentVoiceClient : IDisposable
                 preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
                 flushedTelemetryUid = _activeDirectUtteranceId;
                 _activeDirectUtteranceId = null;
+                if (ConnectionState == VoiceConnectionState.Ready)
+                    sendSlot = ReserveDirectSendSlotLocked();
             }
             else if (decision.ShouldClearBuffer)
             {
                 _activeShadow.Reset();
                 flushedTelemetryUid = _activeDirectUtteranceId;
                 _activeDirectUtteranceId = null;
+                if (ConnectionState == VoiceConnectionState.Ready)
+                    sendSlot = ReserveDirectSendSlotLocked();
             }
         }
 
-        if (decision.SmartTurnShadowTelemetry is { } flushShadow)
+        try
         {
-            string flushOutcome = ConnectionState == VoiceConnectionState.Ready
-                ? (decision.ShouldCommit ? "flush_commit" : "flush_discard")
-                : "flush_not_ready";
-            LogSmartTurnShadowTelemetry(flushShadow, flushOutcome, flushedTelemetryUid);
-        }
+            if (decision.SmartTurnShadowTelemetry is { } flushShadow)
+            {
+                string flushOutcome = sendSlot is not null
+                    ? (decision.ShouldCommit ? "flush_commit" : "flush_discard")
+                    : "flush_not_ready";
+                LogSmartTurnShadowTelemetry(flushShadow, flushOutcome, flushedTelemetryUid);
+            }
 
-        if (ConnectionState == VoiceConnectionState.Ready)
+            if (sendSlot is { } slot)
+            {
+                await slot.Previous.ConfigureAwait(false);
+                if (decision.ShouldCommit)
+                {
+                    await SendCommitDirectAsync(
+                        decision.UtteranceMetrics,
+                        preCommitSnapshot,
+                        decision.EndpointLatencyMs,
+                        decision.SmartTurnProbe,
+                        preferredItemId: shadowItemId,
+                        ct,
+                        explicitUtteranceId: flushedTelemetryUid).ConfigureAwait(false);
+                }
+                else if (decision.ShouldClearBuffer)
+                {
+                    await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
         {
-            if (decision.ShouldCommit)
-            {
-                await SendCommitDirectAsync(
-                    decision.UtteranceMetrics,
-                    preCommitSnapshot,
-                    decision.EndpointLatencyMs,
-                    decision.SmartTurnProbe,
-                    preferredItemId: shadowItemId,
-                    ct,
-                    explicitUtteranceId: flushedTelemetryUid).ConfigureAwait(false);
-            }
-            else if (decision.ShouldClearBuffer)
-            {
-                await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
-            }
+            sendSlot?.Gate.TrySetResult();
         }
     }
 
