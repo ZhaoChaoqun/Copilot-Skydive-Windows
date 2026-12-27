@@ -609,7 +609,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     private readonly Func<double> _nowProvider;
     private readonly TerraRateLimitGate _rateLimitGate;
     private readonly Func<double, CancellationToken, Task> _retrySleep;
-    private readonly TerraConversationWindow _window;
+    private TerraConversationWindow _window;
 
     public TerraRateLimitGate RateLimitGate => _rateLimitGate;
 
@@ -636,7 +636,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         ulong baseVersion,
         KvWarmupPrefixKey turnPrefixKey,
         string? reasoningEffort,
-        CancellationTokenSource cts)
+        CancellationTokenSource cts,
+        string? utteranceId,
+        SpeculativeAttemptState attempt)
     {
         public Guid Id { get; } = id;
         public ModelTurnRequest Request { get; } = request;
@@ -644,6 +646,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         public KvWarmupPrefixKey TurnPrefixKey { get; } = turnPrefixKey;
         public string? ReasoningEffort { get; } = reasoningEffort;
         public CancellationTokenSource Cts { get; } = cts;
+        public string? UtteranceId { get; } = utteranceId;
+        public SpeculativeAttemptState Attempt { get; } = attempt;
         public Task? StreamTask { get; set; }
 
         public bool IsDiscarded { get; set; }
@@ -704,6 +708,150 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     private readonly HashSet<KvWarmupPrefixKey> _kvWarmupCompletedRealTurnPrefixes = [];
     private int _kvWarmupRunCount;
     private bool _completedRealTurnInConversation;
+
+    // PR #111: Two-phase mutually exclusive promoted speculative adoption & atomic rollback gate.
+    private sealed record PromotedSpeculativeRollbackSnapshot(
+        Guid Id,
+        ulong PromotedGeneration,
+        ulong PostPromoteVersion,
+        TerraConversationWindow WindowSnapshot,
+        bool CompletedRealTurnInConversation,
+        HashSet<KvWarmupPrefixKey> CompletedRealTurnPrefixes,
+        ModelTokenUsage? CompletedUsage,
+        string? ReasoningEffort,
+        int RetainedImagesAfterCommit);
+
+    private sealed class PromotedSpeculativeAdoptionGate
+    {
+        private enum Phase { AwaitingAdoption, Adopted, Aborted }
+
+        private sealed class Entry(PromotedSpeculativeRollbackSnapshot rollback)
+        {
+            public Phase Phase = Phase.AwaitingAdoption;
+            public PromotedSpeculativeRollbackSnapshot? Rollback = rollback;
+        }
+
+        private readonly object _gate = new();
+        private readonly Dictionary<ulong, Entry> _entries = [];
+
+        public bool HasAwaitingRollback
+        {
+            get
+            {
+                lock (_gate)
+                    return _entries.Values.Any(static e => e.Phase == Phase.AwaitingAdoption && e.Rollback is not null);
+            }
+        }
+
+        public void MarkAwaitingAdoption(ulong generation, PromotedSpeculativeRollbackSnapshot rollback)
+        {
+            lock (_gate)
+            {
+                if (_entries.Count >= 32)
+                {
+                    ulong oldest = _entries.Keys.Min();
+                    _entries.Remove(oldest);
+                }
+                _entries[generation] = new Entry(rollback);
+            }
+        }
+
+        public PromotedSpeculativeRollbackSnapshot? ConfirmAdoption(ulong generation)
+        {
+            lock (_gate)
+            {
+                if (!_entries.TryGetValue(generation, out var entry) || entry.Phase != Phase.AwaitingAdoption)
+                    return null;
+                var snap = entry.Rollback;
+                entry.Phase = Phase.Adopted;
+                entry.Rollback = null;
+                return snap;
+            }
+        }
+
+        public PromotedSpeculativeRollbackSnapshot? AbortAdoption(ulong? generation, Guid? id = null)
+        {
+            lock (_gate)
+            {
+                ulong? key = generation;
+                if (key is null && id is { } targetId)
+                {
+                    foreach (var kv in _entries)
+                    {
+                        if (kv.Value.Phase == Phase.AwaitingAdoption && kv.Value.Rollback?.Id == targetId)
+                        {
+                            key = kv.Key;
+                            break;
+                        }
+                    }
+                }
+                if (key is not { } resolvedKey || !_entries.TryGetValue(resolvedKey, out var entry))
+                    return null;
+                if (entry.Phase != Phase.AwaitingAdoption)
+                    return null;
+                if (id is { } expectedId && entry.Rollback?.Id != expectedId)
+                    return null;
+                var snap = entry.Rollback;
+                entry.Phase = Phase.Aborted;
+                entry.Rollback = null;
+                return snap;
+            }
+        }
+
+        public PromotedSpeculativeRollbackSnapshot? AbortAllAwaitingRollbacks(out List<(ModelTokenUsage Usage, string? ReasoningEffort, int RetainedImages)> bufferedUsages)
+        {
+            bufferedUsages = [];
+            lock (_gate)
+            {
+                PromotedSpeculativeRollbackSnapshot? latest = null;
+                foreach (var entry in _entries.Values)
+                {
+                    if (entry.Phase == Phase.AwaitingAdoption && entry.Rollback is { } rb)
+                    {
+                        entry.Phase = Phase.Aborted;
+                        entry.Rollback = null;
+                        if (rb.CompletedUsage is { } usage)
+                            bufferedUsages.Add((usage, rb.ReasoningEffort, rb.RetainedImagesAfterCommit));
+                        if (latest is null || rb.PromotedGeneration > latest.PromotedGeneration)
+                            latest = rb;
+                    }
+                }
+                return latest;
+            }
+        }
+
+        /// <summary>
+        /// Routes live speculative completion usage through the adoption gate: if still <see cref="Phase.AwaitingAdoption"/>,
+        /// buffers it onto the awaiting rollback snapshot so <see cref="ConfirmAdoption"/> emits <c>promoted: true</c> or
+        /// <see cref="AbortAdoption"/> emits <c>promoted: false</c>. Returns <c>null</c> when buffered, or the decided
+        /// <c>promoted</c> flag when already adopted/aborted (PR #111).
+        /// </summary>
+        public bool? TryRecordOrBufferUsage(
+            ulong generation,
+            ModelTokenUsage usage,
+            string? reasoningEffort,
+            int retainedImages)
+        {
+            lock (_gate)
+            {
+                if (!_entries.TryGetValue(generation, out var entry))
+                    return true;
+                if (entry.Phase == Phase.AwaitingAdoption && entry.Rollback is { } rb)
+                {
+                    entry.Rollback = rb with
+                    {
+                        CompletedUsage = usage,
+                        ReasoningEffort = reasoningEffort,
+                        RetainedImagesAfterCommit = retainedImages
+                    };
+                    return null;
+                }
+                return entry.Phase == Phase.Adopted;
+            }
+        }
+    }
+
+    private readonly PromotedSpeculativeAdoptionGate _promotedAdoptionGate = new();
 
     public TerraResponsesClient(
         AzureConnection connection,
@@ -1930,9 +2078,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         TerraConversationWindow.TurnRollbackStats rollbackStats = default;
         lock (_turnGate)
         {
+            // PR #111: Restore any unconfirmed awaiting-adoption promoted speculative snapshot atomically
+            // BEFORE standard pending-turn rollback so generic CancelInFlightTurn never leaks unconfirmed turns!
+            bool restoredAwaiting = RestoreAnyAwaitingPromotedSpeculativeLocked();
             // PR #62 (Codex P1 #1): Roll back any pending turn BEFORE advancing _activeStreamGeneration so
             // pre-prune 12->4 state and previous_response_id are immediately restored when cancelling during 429 backoff.
-            if (_window.HasPendingTurn)
+            if (!restoredAwaiting && _window.HasPendingTurn)
                 rollbackStats = RollbackPendingTurnLocked();
             _activeStreamGeneration = NextGeneration();
             _isPreparingResponse = false;
@@ -1961,12 +2112,65 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
     private CancellationTokenSource? DetachUnpromotedSpeculativeLocked()
     {
+        _ = RestoreAnyAwaitingPromotedSpeculativeLocked();
         var entry = _activeSpeculativeEntry;
         if (entry is null)
             return null;
         entry.IsDiscarded = true;
         _activeSpeculativeEntry = null;
         return entry.Cts;
+    }
+
+    private bool RestorePromotedSpeculativeRollbackLocked(PromotedSpeculativeRollbackSnapshot rollback)
+    {
+        if (rollback.PostPromoteVersion != _conversationStateVersion ||
+            _isPreparingResponse ||
+            (_activeTurnCts is not null && _activeStreamGeneration != rollback.PromotedGeneration))
+        {
+            return false;
+        }
+
+        if (_activeStreamGeneration == rollback.PromotedGeneration || _activePromotedSpeculativeId == rollback.Id)
+        {
+            _activeStreamGeneration = NextGeneration();
+            TryCancel(_activeTurnCts);
+            _activeTurnCts = null;
+            _activePromotedSpeculativeId = null;
+            if (_promotedEntries.Remove(rollback.Id, out var pe))
+            {
+                TryCancel(pe.Cts);
+                pe.CompletionTcs.TrySetCanceled();
+            }
+        }
+
+        _window = rollback.WindowSnapshot;
+        _completedRealTurnInConversation = rollback.CompletedRealTurnInConversation;
+        _kvWarmupCompletedRealTurnPrefixes.Clear();
+        foreach (var k in rollback.CompletedRealTurnPrefixes)
+            _kvWarmupCompletedRealTurnPrefixes.Add(k);
+        unchecked { _conversationStateVersion++; }
+        return true;
+    }
+
+    private bool RestoreAnyAwaitingPromotedSpeculativeLocked()
+    {
+        var latest = _promotedAdoptionGate.AbortAllAwaitingRollbacks(out var bufferedUsages);
+        foreach (var (usage, effort, retained) in bufferedUsages)
+        {
+            _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
+            {
+                ["model"] = _options.Model,
+                ["reasoning_effort"] = effort ?? "none",
+                ["input_tokens"] = usage.InputTokens,
+                ["cached_tokens"] = usage.CachedTokens,
+                ["output_tokens"] = usage.OutputTokens,
+                ["reasoning_tokens"] = usage.ReasoningTokens,
+                ["active_image_count"] = retained,
+                ["speculative"] = true,
+                ["promoted"] = false
+            });
+        }
+        return latest is not null && RestorePromotedSpeculativeRollbackLocked(latest);
     }
 
     private TerraConversationWindow.TurnRollbackStats RollbackPendingTurnLocked(ulong? expectedGeneration = null)
@@ -2061,8 +2265,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         lock (_turnGate)
         {
             if (_disposed || _isPreparingResponse || _activeTurnCts is not null ||
-                _activeSpeculativeEntry is not null || _window.HasPendingTurn ||
-                _window.ImageCount < 6)
+                _activeSpeculativeEntry is not null || _promotedAdoptionGate.HasAwaitingRollback ||
+                _window.HasPendingTurn || _window.ImageCount < 6)
             {
                 return Task.CompletedTask;
             }
@@ -2086,18 +2290,35 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
     // MARK: - Isolated Partial ASR Speculative Responses (TTFT-4, PR #53)
 
-    public Task<Guid?> StartSpeculativeResponseAsync(ModelTurnRequest request, CancellationToken ct = default)
+    private void RecordSpeculativeSkipped(string reason, string? utteranceId)
+    {
+        var fields = new Dictionary<string, object?>
+        {
+            ["reason"] = reason,
+            ["trigger_source"] = "speech_stopped",
+            ["request_dispatched"] = false
+        };
+        if (!string.IsNullOrWhiteSpace(utteranceId))
+            fields["utterance_id"] = utteranceId.Trim();
+        _telemetry.RecordEvent("speculative.skipped", 0, fields);
+    }
+
+    public Task<Guid?> StartSpeculativeResponseAsync(ModelTurnRequest request, CancellationToken ct = default) =>
+        StartSpeculativeResponseAsync(request, utteranceId: null, attempt: null, ct);
+
+    public Task<Guid?> StartSpeculativeResponseAsync(
+        ModelTurnRequest request,
+        string? utteranceId,
+        SpeculativeAttemptState? attempt,
+        CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (ct.IsCancellationRequested)
+        if (ct.IsCancellationRequested || attempt is { IsCancelled: true })
             return Task.FromResult<Guid?>(null);
 
         if (SpeculativeSkipReason is { } skipReason)
         {
-            _telemetry.RecordEvent("speculative.skipped", 0, new Dictionary<string, object?>
-            {
-                ["reason"] = skipReason
-            });
+            RecordSpeculativeSkipped(skipReason, utteranceId);
             return Task.FromResult<Guid?>(null);
         }
 
@@ -2149,7 +2370,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 _conversationStateVersion,
                 turnPrefixKey,
                 reasoningEffort,
-                specCts);
+                specCts,
+                utteranceId,
+                attempt ?? new SpeculativeAttemptState());
             _activeSpeculativeEntry = entry;
         }
 
@@ -2202,17 +2425,23 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             }
             else
             {
-                // Atomically commit speculative user turn + screenshot(s) into formal _window (preserving rollback checkpoint across 160->80 compaction!).
+                // PR #111: Snapshot pre-promote formal state BEFORE mutating _window so two-phase adoption
+                // can either confirm (immediately releasing rollback) or atomically undo all pre-confirm mutations!
                 if (_window.HasPendingTurn)
                     _window.RollbackIncompleteTurnWithStats();
+                TerraConversationWindow prePromoteWindow = _window.CloneSnapshot();
+                bool prePromoteCompletedReal = _completedRealTurnInConversation;
+                var prePromotePrefixes = new HashSet<KvWarmupPrefixKey>(_kvWarmupCompletedRealTurnPrefixes);
+                ulong promotedGeneration = NextGeneration();
+
                 _window.AppendUserTurn(
                     entry.Request.UserText ?? string.Empty,
                     entry.Request.Images,
                     entry.Request.IsContinuation,
                     _options.ImageDetail);
                 unchecked { _conversationStateVersion++; }
+                ulong postPromoteVersion = _conversationStateVersion;
 
-                ulong promotedGeneration = NextGeneration();
                 var snapshot = new SpeculativePromotionSnapshot(
                     Id: entry.Id,
                     ReceivedResponseCreated: entry.ReceivedResponseCreated,
@@ -2274,26 +2503,88 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     _promotedEntries[entry.Id] = entry;
                 }
 
+                var rollbackSnapshot = new PromotedSpeculativeRollbackSnapshot(
+                    Id: entry.Id,
+                    PromotedGeneration: promotedGeneration,
+                    PostPromoteVersion: postPromoteVersion,
+                    WindowSnapshot: prePromoteWindow,
+                    CompletedRealTurnInConversation: prePromoteCompletedReal,
+                    CompletedRealTurnPrefixes: prePromotePrefixes,
+                    CompletedUsage: completedUsageToLog,
+                    ReasoningEffort: completedEffort,
+                    RetainedImagesAfterCommit: retainedImagesAfterCommit);
+                _promotedAdoptionGate.MarkAwaitingAdoption(promotedGeneration, rollbackSnapshot);
+
                 result = SpeculativePromotionResult.Success(snapshot);
             }
         }
 
         TryCancel(toCancelOnFail);
-        if (completedUsageToLog is { } usage)
+        return Task.FromResult(result);
+    }
+
+    /// <summary>
+    /// Confirms formal turn adoption of a promoted speculative response, immediately releasing its pre-promote
+    /// rollback snapshot and emitting any completed speculative usage telemetry as <c>promoted: true</c> (PR #111).
+    /// </summary>
+    public void ConfirmPromotedSpeculativeAdoption(ulong responseGeneration)
+    {
+        var confirmed = _promotedAdoptionGate.ConfirmAdoption(responseGeneration);
+        if (confirmed?.CompletedUsage is { } usage)
         {
             _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
             {
                 ["model"] = _options.Model,
-                ["reasoning_effort"] = completedEffort ?? "none",
+                ["reasoning_effort"] = confirmed.ReasoningEffort ?? "none",
                 ["input_tokens"] = usage.InputTokens,
                 ["cached_tokens"] = usage.CachedTokens,
                 ["output_tokens"] = usage.OutputTokens,
                 ["reasoning_tokens"] = usage.ReasoningTokens,
-                ["active_image_count"] = retainedImagesAfterCommit
+                ["active_image_count"] = confirmed.RetainedImagesAfterCommit,
+                ["speculative"] = true,
+                ["promoted"] = true
             });
         }
+    }
 
-        return Task.FromResult(result);
+    /// <summary>
+    /// Aborts a prepared speculative promotion strictly BEFORE <see cref="ConfirmPromotedSpeculativeAdoption"/>:
+    /// cancels any active stream, verifies exact <paramref name="id"/> match, atomically restores pre-promote
+    /// conversation &amp; chain state, and logs any completed speculative usage as <c>promoted: false</c> (PR #111).
+    /// Once confirmed, this is a strict no-op (never rolls back adopted formal history!).
+    /// </summary>
+    public Task AbortSpeculativePromotionAsync(Guid id, ulong? responseGeneration = null)
+    {
+        CancellationTokenSource? unpromotedCancel = null;
+        PromotedSpeculativeRollbackSnapshot? aborted = null;
+        lock (_turnGate)
+        {
+            if (_activeSpeculativeEntry is { } unpromoted && unpromoted.Id == id)
+            {
+                unpromoted.IsDiscarded = true;
+                _activeSpeculativeEntry = null;
+                unpromotedCancel = unpromoted.Cts;
+            }
+            aborted = _promotedAdoptionGate.AbortAdoption(responseGeneration, id);
+            if (aborted is not null)
+                RestorePromotedSpeculativeRollbackLocked(aborted);
+        }
+        TryCancel(unpromotedCancel);
+        if (aborted?.CompletedUsage is { } usage)
+        {
+            _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
+            {
+                ["model"] = _options.Model,
+                ["reasoning_effort"] = aborted.ReasoningEffort ?? "none",
+                ["input_tokens"] = usage.InputTokens,
+                ["cached_tokens"] = usage.CachedTokens,
+                ["output_tokens"] = usage.OutputTokens,
+                ["reasoning_tokens"] = usage.ReasoningTokens,
+                ["speculative"] = true,
+                ["promoted"] = false
+            });
+        }
+        return Task.CompletedTask;
     }
 
     public async Task<ModelTurnOutcome> AwaitPromotedSpeculativeResponseAsync(
@@ -2462,10 +2753,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     {
                         entry.SawError = true;
                         entry.ErrorMessage = skipReason;
-                        _telemetry.RecordEvent("speculative.skipped", 0, new Dictionary<string, object?>
-                        {
-                            ["reason"] = skipReason
-                        });
+                        RecordSpeculativeSkipped(skipReason, entry.UtteranceId);
                         return;
                     }
                     if (isPromotedNow && entry.PromotedGeneration is { } gen && _activeStreamGeneration != gen)
@@ -2473,6 +2761,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     if (_streamExecutorOverride is null)
                         httpClient = EnsureHttpClientLocked();
                 }
+
+                // PR #111: Atomically mark dispatched strictly right before sending the HTTP request!
+                // If cancelled concurrently before dispatch, abort cleanly without touching the network.
+                if (!entry.Attempt.TryMarkDispatched() && !isPromotedNow)
+                    return;
 
                 using var httpRequest = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
                 ApplyAuthHeaders(httpRequest, authHeaders);
@@ -2738,16 +3031,24 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         EmitRollbackTelemetry(rollbackStats);
         if (usageToLog is { } usage)
         {
-            _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
+            bool? immediatePromoted = entry.PromotedGeneration is { } pGen
+                ? _promotedAdoptionGate.TryRecordOrBufferUsage(pGen, usage, entry.ReasoningEffort, retainedImages)
+                : true;
+            if (immediatePromoted is { } promotedFlag)
             {
-                ["model"] = _options.Model,
-                ["reasoning_effort"] = entry.ReasoningEffort ?? "none",
-                ["input_tokens"] = usage.InputTokens,
-                ["cached_tokens"] = usage.CachedTokens,
-                ["output_tokens"] = usage.OutputTokens,
-                ["reasoning_tokens"] = usage.ReasoningTokens,
-                ["active_image_count"] = retainedImages
-            });
+                _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
+                {
+                    ["model"] = _options.Model,
+                    ["reasoning_effort"] = entry.ReasoningEffort ?? "none",
+                    ["input_tokens"] = usage.InputTokens,
+                    ["cached_tokens"] = usage.CachedTokens,
+                    ["output_tokens"] = usage.OutputTokens,
+                    ["reasoning_tokens"] = usage.ReasoningTokens,
+                    ["active_image_count"] = retainedImages,
+                    ["speculative"] = true,
+                    ["promoted"] = promotedFlag
+                });
+            }
         }
 
         entry.CompletionTcs.TrySetResult(finalOutcome);

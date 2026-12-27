@@ -414,31 +414,52 @@ internal static class TPMHardeningAndRateLimitTests
             monotonicNowProvider: () => now);
 
         session.OnVoiceSessionStarted();
+        var metrics = new SpeechUtteranceMetrics(0.08, 0.05, 400, 10);
 
-        // Miss 1: partial "open calc" -> revised partial "open notepad" (text_mismatch #1)
+        // PR #111: Mismatch strikes count ONLY for genuinely dispatched independent utterances!
+        // Miss 1 (utterance u1): stop -> dispatch -> Final mismatch -> streak == 1
         session.OnVoiceSpeechStarted("u1");
-        session.OnVoiceStablePartialTranscript("open calc", new SpeechUtteranceMetrics(0.08, 0.05, 400, 10), "item1");
-        session.OnVoiceStablePartialTranscript("open notepad", new SpeechUtteranceMetrics(0.08, 0.05, 600, 15), "item1");
-        bool afterFirst = session.SpeculativeMismatchStreakForTesting == 1 && session.SpeculativeMismatchCooldownUntilForTesting is null;
+        session.OnVoicePartialTranscript("open calc", "u1");
+        session.OnVoiceSpeechStopped(metrics, "u1");
+        var wait1 = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref specStarts) < 1 && DateTime.UtcNow < wait1)
+            await Task.Delay(10);
+        streamGate.TrySetResult();
+        _ = await session.HandleVoiceFinalTranscriptAsync("open notepad", metrics, "u1");
+        bool afterFirst = session.SpeculativeMismatchStreakForTesting == 1 &&
+                          session.SpeculativeMismatchCooldownUntilForTesting is null;
 
-        // Miss 2: revised partial "open paint" (text_mismatch #2 -> trips 35s cooldown!)
-        session.OnVoiceStablePartialTranscript("open paint", new SpeechUtteranceMetrics(0.08, 0.05, 800, 20), "item1");
+        // Miss 2 (utterance u2): stop -> dispatch -> Final mismatch -> streak == 2 -> trips 35s cooldown!
+        session.OnVoiceSpeechStarted("u2");
+        session.OnVoicePartialTranscript("open paint", "u2");
+        session.OnVoiceSpeechStopped(metrics, "u2");
+        var wait2 = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref specStarts) < 3 && DateTime.UtcNow < wait2)
+            await Task.Delay(10);
+        _ = await session.HandleVoiceFinalTranscriptAsync("open terminal", metrics, "u2");
         bool trippedCooldown = session.SpeculativeMismatchStreakForTesting == 2 &&
                                session.SpeculativeMismatchCooldownUntilForTesting is { } until &&
                                Math.Abs(until - (now + 35.0)) < 0.01 &&
                                !session.HasPendingSpeculativeTurnForTesting;
 
-        // After 35s passes, cooldown expires cleanly
+        // During cooldown (utterance u3): skipped without launching
+        session.OnVoiceSpeechStarted("u3");
+        session.OnVoicePartialTranscript("open browser", "u3");
+        session.OnVoiceSpeechStopped(metrics, "u3");
+        bool skippedDuringCooldown = !session.HasPendingSpeculativeTurnForTesting;
+
+        // After 35s passes, cooldown expires cleanly (utterance u4)
         now += 36.0;
-        session.OnVoiceStablePartialTranscript("open settings", new SpeechUtteranceMetrics(0.08, 0.05, 900, 22), "item1");
+        session.OnVoiceSpeechStarted("u4");
+        session.OnVoicePartialTranscript("open settings", "u4");
+        session.OnVoiceSpeechStopped(metrics, "u4");
         bool resumedAfterCooldown = session.HasPendingSpeculativeTurnForTesting &&
                                     session.SpeculativeMismatchStreakForTesting == 0;
 
-        streamGate.TrySetResult();
         session.OnVoiceDisconnected("done");
 
-        check(afterFirst && trippedCooldown && resumedAfterCooldown,
-            "PR62: 2 consecutive speculative text_mismatch misses trip 35s text_mismatch_cooldown and auto-reset after expiry");
+        check(afterFirst && trippedCooldown && skippedDuringCooldown && resumedAfterCooldown,
+            "PR62+PR111: 2 consecutive dispatched independent utterance text_mismatch misses trip 35s cooldown and auto-reset after expiry");
     }
 
     private static HttpResponseMessage MakeSse(string id, string wireText)

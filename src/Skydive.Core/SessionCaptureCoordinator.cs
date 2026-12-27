@@ -47,7 +47,12 @@ public sealed class SessionCaptureCoordinator
         "search", "win+s", "windows+s", "super+s", "meta+s", "spotlight"
     };
 
-    private sealed record PrefetchedFrame(CapturedFrame Frame, DateTimeOffset CapturedAtUtc);
+    private sealed record PrefetchedFrame(
+        CapturedFrame Frame,
+        DateTimeOffset CapturedAtUtc,
+        int OnsetPid,
+        nint OnsetWindowHandle,
+        nint OnsetDisplayHandle);
 
     private readonly IDesktopEnvironment _desktop;
     private readonly IOverlayPresenter _overlay;
@@ -284,6 +289,9 @@ public sealed class SessionCaptureCoordinator
         }
 
         DateTimeOffset onsetCaptureStartedAt = _clock();
+        int onsetPid = _desktop.ActiveExternalProcessId;
+        nint onsetWindowHandle = _desktop.ActiveExternalWindowHandle;
+        nint onsetDisplayHandle = _desktop.ActiveDisplayHandle;
         var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         CancellationTokenSource? previousCts;
         lock (_prefetchGate)
@@ -308,6 +316,20 @@ public sealed class SessionCaptureCoordinator
             if (!isScreenAccessEnabled() || linkedCts.IsCancellationRequested)
                 return;
 
+            // PR #111 (Round-1 P1-9): Re-verify foreground focus did not drift during prewarm capture.
+            int postPid = _desktop.ActiveExternalProcessId;
+            nint postWindowHandle = _desktop.ActiveExternalWindowHandle;
+            nint postDisplayHandle = _desktop.ActiveDisplayHandle;
+            if (postPid != onsetPid ||
+                postWindowHandle != onsetWindowHandle ||
+                (onsetDisplayHandle != 0 && postDisplayHandle != 0 && postDisplayHandle != onsetDisplayHandle))
+            {
+                return;
+            }
+
+            nint effectiveDisplay = onsetDisplayHandle != 0 ? onsetDisplayHandle : frame.MonitorHandle;
+            nint effectiveWindow = onsetWindowHandle != 0 ? onsetWindowHandle : frame.WindowHandle;
+
             // Preserve uncomposed backdrop (#27) and guard against non-cancellable pre-action capture races (#29 review fix).
             byte[] backdrop = frame.EffectiveBackdropJpeg;
             CapturedFrame preserved = frame.BackdropJpeg is { Length: > 0 } ? frame : frame with { BackdropJpeg = backdrop };
@@ -319,7 +341,7 @@ public sealed class SessionCaptureCoordinator
                     onsetCaptureStartedAt >= _lastExternalActionAtUtc &&
                     capturedAt >= _lastExternalActionAtUtc)
                 {
-                    _prefetchedFrame = new PrefetchedFrame(preserved, capturedAt);
+                    _prefetchedFrame = new PrefetchedFrame(preserved, capturedAt, onsetPid, effectiveWindow, effectiveDisplay);
                     stored = true;
                 }
             }
@@ -355,10 +377,25 @@ public sealed class SessionCaptureCoordinator
     /// Pure read-only peek of a fresh non-stale prefetched voice frame without consuming or mutating session state
     /// (used by TTFT-4 speculative inference launch so a speculative miss preserves the valid onset frame for fallback, PR #53).
     /// </summary>
-    public bool TryPeekFreshPrefetchedFrame(out CapturedFrame? frame, out double ageMs)
+    public bool TryPeekFreshPrefetchedFrame(out CapturedFrame? frame, out double ageMs) =>
+        TryPeekFreshPrefetchedFrame(out frame, out ageMs, out _, out _, out _);
+
+    /// <summary>
+    /// Pure read-only peek returning both the prefetched frame and the exact speech-onset focus context
+    /// <c>(onsetPid, onsetWindowHandle, onsetDisplayHandle)</c> for fail-closed drift validation (PR #111).
+    /// </summary>
+    public bool TryPeekFreshPrefetchedFrame(
+        out CapturedFrame? frame,
+        out double ageMs,
+        out int onsetPid,
+        out nint onsetWindowHandle,
+        out nint onsetDisplayHandle)
     {
         frame = null;
         ageMs = double.PositiveInfinity;
+        onsetPid = 0;
+        onsetWindowHandle = 0;
+        onsetDisplayHandle = 0;
 
         PrefetchedFrame? candidate;
         DateTimeOffset lastExternalAt;
@@ -378,6 +415,9 @@ public sealed class SessionCaptureCoordinator
             return false;
 
         frame = candidate.Frame;
+        onsetPid = candidate.OnsetPid;
+        onsetWindowHandle = candidate.OnsetWindowHandle;
+        onsetDisplayHandle = candidate.OnsetDisplayHandle;
         return true;
     }
 

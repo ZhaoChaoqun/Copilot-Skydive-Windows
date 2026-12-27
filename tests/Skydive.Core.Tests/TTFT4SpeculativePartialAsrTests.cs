@@ -185,7 +185,13 @@ public static class TTFT4SpeculativePartialAsrTests
 
         session.OnVoiceSessionStarted();
         session.OnVoiceSpeechStarted("u1");
-        session.OnVoiceStablePartialTranscript("帮我查一下天气", new SpeechUtteranceMetrics(0.05, 0.03, 400, 20), "u1");
+        var metrics = new SpeechUtteranceMetrics(0.05, 0.03, 400, 20);
+        session.OnVoiceStablePartialTranscript("帮我查一下天气", metrics, "u1");
+        await Task.Delay(30);
+        bool noDispatchOnStablePartial = Volatile.Read(ref httpCalls) == 0;
+
+        // TTFT-4.1 (PR #111): Speculation launches strictly on OnVoiceSpeechStopped single-shot!
+        session.OnVoiceSpeechStopped(metrics, "u1");
 
         // Wait for speculative HTTP stream to launch & buffer initial deltas while still unpromoted!
         await WaitUntilAsync(() => Volatile.Read(ref httpCalls) == 1);
@@ -198,7 +204,7 @@ public static class TTFT4SpeculativePartialAsrTests
 
         // Advance monotonic clock by 180ms to verify head_start_ms telemetry.
         monoNow += 0.180;
-        var turnTask = session.HandleVoiceFinalTranscriptAsync("帮我查一下天气。", new SpeechUtteranceMetrics(0.05, 0.03, 400, 20), "u1");
+        var turnTask = session.HandleVoiceFinalTranscriptAsync("帮我查一下天气。", metrics, "u1");
 
         // Push post-promote live deltas in FIFO order after promotion!
         await Task.Delay(30);
@@ -210,12 +216,15 @@ public static class TTFT4SpeculativePartialAsrTests
         var report = await turnTask.WaitAsync(TimeSpan.FromSeconds(5));
         var outcomeEvent = telemetry.Events.FirstOrDefault(e => e.Type == "speculative.outcome");
 
-        check(isolatedBeforeFinal &&
+        check(noDispatchOnStablePartial &&
+              isolatedBeforeFinal &&
               report is { Completed: true, FinalSay: "北京今天晴" } &&
               Volatile.Read(ref httpCalls) == 1 &&
               terra.Window.ItemCount == 2 && // 1 user + 1 assistant committed ONCE
               outcomeEvent is not null &&
               outcomeEvent.Fields["hit"] is true &&
+              string.Equals(outcomeEvent.Fields["trigger_source"]?.ToString(), "speech_stopped", StringComparison.Ordinal) &&
+              outcomeEvent.Fields["request_dispatched"] is true &&
               Convert.ToDouble(outcomeEvent.Fields["head_start_ms"]) >= 179.0 &&
               Convert.ToInt32(outcomeEvent.Fields["buffered_chars"]) > 0,
             "TTFT-4: speculative HIT buffers isolated before Final, promotes atomically, commits once, replays live FIFO, and emits head_start_ms");
@@ -241,7 +250,9 @@ public static class TTFT4SpeculativePartialAsrTests
 
         session.OnVoiceSessionStarted();
         session.OnVoiceSpeechStarted("u1");
-        session.OnVoiceStablePartialTranscript("测试秒回", new SpeechUtteranceMetrics(0.06, 0.03, 300, 15), "u1");
+        var metrics = new SpeechUtteranceMetrics(0.06, 0.03, 300, 15);
+        session.OnVoiceStablePartialTranscript("测试秒回", metrics, "u1");
+        session.OnVoiceSpeechStopped(metrics, "u1");
         await WaitUntilAsync(() => Volatile.Read(ref httpCalls) == 1);
         await Task.Delay(50);
 
@@ -284,7 +295,9 @@ public static class TTFT4SpeculativePartialAsrTests
 
         session.OnVoiceSessionStarted();
         session.OnVoiceSpeechStarted("u1");
-        session.OnVoiceStablePartialTranscript("打开计算器", new SpeechUtteranceMetrics(0.05, 0.03, 300, 15), "u1");
+        var metrics = new SpeechUtteranceMetrics(0.05, 0.03, 300, 15);
+        session.OnVoiceStablePartialTranscript("打开计算器", metrics, "u1");
+        session.OnVoiceSpeechStopped(metrics, "u1");
         await WaitUntilAsync(() => Volatile.Read(ref callCount) == 1);
         await Task.Delay(30);
 
@@ -333,7 +346,9 @@ public static class TTFT4SpeculativePartialAsrTests
 
             session.OnVoiceSessionStarted();
             session.OnVoiceSpeechStarted("u1");
-            session.OnVoiceStablePartialTranscript("打开主页", new SpeechUtteranceMetrics(0.05, 0.03, 300, 15), "u1");
+            var metrics = new SpeechUtteranceMetrics(0.05, 0.03, 300, 15);
+            session.OnVoiceStablePartialTranscript("打开主页", metrics, "u1");
+            session.OnVoiceSpeechStopped(metrics, "u1");
             await WaitUntilAsync(() => Volatile.Read(ref calls) == 1);
             await Task.Delay(35);
 
@@ -392,7 +407,9 @@ public static class TTFT4SpeculativePartialAsrTests
         await session.PreFetchVoiceFrameAsync();
         int capturesAfterOnset = desktop.CaptureCount;
 
-        session.OnVoiceStablePartialTranscript("打开窗口一", new SpeechUtteranceMetrics(0.05, 0.03, 300, 15), "u1");
+        var metrics = new SpeechUtteranceMetrics(0.05, 0.03, 300, 15);
+        session.OnVoiceStablePartialTranscript("打开窗口一", metrics, "u1");
+        session.OnVoiceSpeechStopped(metrics, "u1");
         await WaitUntilAsync(() => Volatile.Read(ref httpCalls) == 1);
 
         // Simultaneously switch window AND alter transcript text!
@@ -431,7 +448,9 @@ public static class TTFT4SpeculativePartialAsrTests
 
         session.OnVoiceSessionStarted();
         session.OnVoiceSpeechStarted("u1");
-        session.OnVoiceStablePartialTranscript("几何变化测试", new SpeechUtteranceMetrics(0.05, 0.03, 300, 15), "u1");
+        var metrics = new SpeechUtteranceMetrics(0.05, 0.03, 300, 15);
+        session.OnVoiceStablePartialTranscript("几何变化测试", metrics, "u1");
+        session.OnVoiceSpeechStopped(metrics, "u1");
         await Task.Delay(50);
 
         bool geomSkipped = telemetry.Events.Any(e => e.Type == "speculative.skipped" && e.Fields["reason"]?.ToString() == "geometry_changed") &&
@@ -440,7 +459,9 @@ public static class TTFT4SpeculativePartialAsrTests
                            session.LatestCapturedFrame is null;
 
         desktop.IsInUnstableDisplayTransition = true;
-        session.OnVoiceStablePartialTranscript("显示切换中", new SpeechUtteranceMetrics(0.05, 0.03, 300, 15), "u2");
+        session.OnVoiceSpeechStarted("u2");
+        session.OnVoiceStablePartialTranscript("显示切换中", metrics, "u2");
+        session.OnVoiceSpeechStopped(metrics, "u2");
         bool transitionSkipped = telemetry.Events.Any(e => e.Type == "speculative.skipped" && e.Fields["reason"]?.ToString() == "display_transition");
 
         check(geomSkipped && transitionSkipped,
@@ -487,6 +508,11 @@ public static class TTFT4SpeculativePartialAsrTests
             Interlocked.Increment(ref stableEvents);
             session.OnVoiceStablePartialTranscript(txt, metrics, itemId);
         };
+        voice.SpeechStopped += (_, metrics, _) =>
+        {
+            string? stoppedId = voice.LastSpeechStoppedItemId;
+            session.OnVoiceSpeechStopped(metrics, stoppedId, voice.GetLastSpeechStoppedPartialTranscript(stoppedId));
+        };
 
         await voice.ConnectDirectAsync();
         voice.HandleServerEventJson("""{"type":"session.updated"}""");
@@ -504,8 +530,17 @@ public static class TTFT4SpeculativePartialAsrTests
         // Voice Live emits intermediate hypothesis
         voice.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_160","intermediate":"查一下天气"}""");
 
-        // Feed 4 silence chunks (160ms trailing silence + 160ms unchanged hypothesis) -> fires StablePartialReceived!
+        // Feed 4 silence chunks (160ms trailing silence + 160ms unchanged hypothesis) -> fires StablePartialReceived (Shadow ONLY, ZERO speculative HTTP!)
         for (int i = 0; i < 4; i++)
+        {
+            now += 0.040;
+            await voice.AppendAudioPcm16Async(silence40ms);
+        }
+        await Task.Delay(30);
+        bool zeroBeforeSpeechStopped = Volatile.Read(ref stableEvents) == 1 && Volatile.Read(ref httpCalls) == 0;
+
+        // Feed remaining silence to reach 400ms SilenceDurationMs -> SpeechStopped triggers single-shot speculation!
+        for (int i = 0; i < 7; i++)
         {
             now += 0.040;
             await voice.AppendAudioPcm16Async(silence40ms);
@@ -513,13 +548,14 @@ public static class TTFT4SpeculativePartialAsrTests
 
         await WaitUntilAsync(() => Volatile.Read(ref httpCalls) == 1);
         await Task.Delay(30);
-        var report = await session.HandleVoiceFinalTranscriptAsync("查一下天气", itemId: "item_160");
+        var report = await session.HandleVoiceFinalTranscriptAsync("查一下天气", itemId: voice.ResolveUtteranceIdForCompletedItem("item_160"));
 
-        check(Volatile.Read(ref stableEvents) == 1 &&
+        check(zeroBeforeSpeechStopped &&
+              Volatile.Read(ref stableEvents) == 1 &&
               Volatile.Read(ref httpCalls) == 1 &&
               report is { Completed: true, FinalSay: "160ms命中" } &&
               telemetry.Events.Any(e => e.Type == "speculative.outcome" && e.Fields["hit"] is true),
-            "TTFT-4: end-to-end 160ms stable partial via PersistentVoiceClient launches & hits speculative inference");
+            "TTFT-4: end-to-end 160ms stable partial stays Shadow-only, and SpeechStopped launches & hits single-shot speculative inference");
     }
 
     // MARK: - 9. Hygiene 1 + Round-1/2 item_id Cancellation & Locked activeUtteranceId

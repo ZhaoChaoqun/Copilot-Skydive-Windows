@@ -468,7 +468,9 @@ public sealed class DesktopAgentHost : IDisposable
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             _partialTranscriptTracker.OnSpeechStopped();
-            session.OnVoiceSpeechStopped(metrics, voice.LastSpeechStoppedItemId);
+            string? stoppedItemId = voice.LastSpeechStoppedItemId;
+            string? authoritativePartial = voice.GetLastSpeechStoppedPartialTranscript(stoppedItemId);
+            session.OnVoiceSpeechStopped(metrics, stoppedItemId, authoritativePartial);
         };
 
         voice.IntermediateHypothesisReceived += (text, itemId) =>
@@ -476,7 +478,8 @@ public sealed class DesktopAgentHost : IDisposable
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             string combined = _partialTranscriptTracker.OnIntermediate(text, itemId);
-            session.OnVoicePartialTranscript(combined, itemId ?? _partialTranscriptTracker.ActivePartialItemId);
+            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId);
+            session.OnVoicePartialTranscript(combined, resolvedId);
         };
 
         voice.DeltaReceived += (text, itemId) =>
@@ -484,14 +487,16 @@ public sealed class DesktopAgentHost : IDisposable
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             string combined = _partialTranscriptTracker.OnDelta(text, itemId);
-            session.OnVoicePartialTranscript(combined, itemId ?? _partialTranscriptTracker.ActivePartialItemId);
+            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId);
+            session.OnVoicePartialTranscript(combined, resolvedId);
         };
 
         voice.StablePartialReceived += (text, itemId, metrics) =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
-            session.OnVoiceStablePartialTranscript(text, metrics, itemId ?? _partialTranscriptTracker.ActivePartialItemId);
+            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId);
+            session.OnVoiceStablePartialTranscript(text, metrics, resolvedId);
         };
 
         voice.TranscriptionErrorReceived += (code, message, itemId) =>
@@ -500,7 +505,7 @@ public sealed class DesktopAgentHost : IDisposable
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             _partialTranscriptTracker.OnError(itemId);
-            session.OnVoiceTranscriptionError(message, itemId);
+            session.OnVoiceTranscriptionError(message, voice.PeekUtteranceIdForItem(itemId));
         };
 
         voice.SpeechStarted += utteranceId =>

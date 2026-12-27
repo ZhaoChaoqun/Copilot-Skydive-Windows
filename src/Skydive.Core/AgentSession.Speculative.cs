@@ -4,10 +4,56 @@ namespace Skydive.Core;
 
 public sealed partial class AgentSession
 {
-    private enum SpeculativeTriggerSource
+    private const string SpeculativeTriggerSourceTag = "speech_stopped";
+
+    [Flags]
+    private enum SpeculativeUtteranceFlags
     {
-        StablePartial,
-        SpeechStopped
+        None = 0,
+        Stopped = 1 << 0,
+        Speculated = 1 << 1,
+        MismatchCounted = 1 << 2
+    }
+
+    private sealed class SpeculativeUtteranceLedger
+    {
+        private const int MaxEntries = 64;
+        private readonly Dictionary<string, SpeculativeUtteranceFlags> _flags = new(StringComparer.Ordinal);
+        private readonly Queue<string> _order = new();
+
+        public bool Contains(string? id, SpeculativeUtteranceFlags flag)
+        {
+            if (string.IsNullOrEmpty(id))
+                return false;
+            return _flags.TryGetValue(id, out var existing) && (existing & flag) != 0;
+        }
+
+        public bool Insert(string? id, SpeculativeUtteranceFlags flag)
+        {
+            if (string.IsNullOrEmpty(id))
+                return false;
+            if (_flags.TryGetValue(id, out var existing))
+            {
+                if ((existing & flag) != 0)
+                    return false;
+                _flags[id] = existing | flag;
+                return true;
+            }
+            _flags[id] = flag;
+            _order.Enqueue(id);
+            while (_order.Count > MaxEntries)
+            {
+                string evicted = _order.Dequeue();
+                _flags.Remove(evicted);
+            }
+            return true;
+        }
+
+        public void Clear()
+        {
+            _flags.Clear();
+            _order.Clear();
+        }
     }
 
     private enum SpeculativeLaunchStatus
@@ -21,6 +67,8 @@ public sealed partial class AgentSession
     private sealed class PendingSpeculativeTurn
     {
         public Guid Token { get; init; }
+        public string? UtteranceId { get; init; }
+        public SpeculativeAttemptState Attempt { get; } = new();
         public string PartialText { get; init; } = string.Empty;
         public string StrictPromotionKey { get; init; } = string.Empty;
         public long TurnEpoch { get; init; }
@@ -72,6 +120,7 @@ public sealed partial class AgentSession
     private ulong _speechStoppedWatchdogGeneration;
 
     private PendingSpeculativeTurn? _pendingSpeculativeTurn;
+    private readonly SpeculativeUtteranceLedger _speculativeUtteranceLedger = new();
     private int _speculativeMismatchStreak;
     private double? _speculativeMismatchCooldownUntil;
     private CancellationTokenSource? _speculativePromotionCts;
@@ -675,6 +724,7 @@ public sealed partial class AgentSession
         SpeechUtteranceMetrics? utteranceMetrics = null,
         string? itemId = null)
     {
+        _ = utteranceMetrics;
         if (HasActiveTurn || IsPromotingSpeculative)
             return;
 
@@ -703,55 +753,95 @@ public sealed partial class AgentSession
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(_transcriptBuffer) && !string.IsNullOrWhiteSpace(text))
+            if (!string.IsNullOrWhiteSpace(text))
                 _transcriptBuffer = text.Trim();
         }
-
-        string trimmed = (text ?? string.Empty).Trim();
-        if (trimmed.Length == 0)
-            return;
-
-        MaybeLaunchSpeculativeInference(trimmed, utteranceMetrics, SpeculativeTriggerSource.StablePartial);
+        // TTFT-4.1 (PR #111): Stable partials update transcript/Shadow state ONLY and NEVER launch
+        // active speculative inference — OnVoiceSpeechStopped is the sole single-shot speculative trigger.
     }
 
-    public void OnVoiceSpeechStopped(SpeechUtteranceMetrics? utteranceMetrics = null, string? itemId = null)
+    public void OnVoiceSpeechStopped(
+        SpeechUtteranceMetrics? utteranceMetrics = null,
+        string? itemId = null,
+        string? authoritativePartial = null)
     {
         string currentPartial;
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
         string? stoppedTelemetryUid = null;
         bool shouldTransition;
+        bool isDuplicateUtterance = false;
+        bool shouldLogDuplicateSkip = false;
+        string? duplicateUid = null;
 
         lock (_voiceStateGate)
         {
             if (!_voiceSessionActive || _voiceMuted)
                 return;
-            bool isStaleOrSuperseded = normalizedItemId is not null &&
-                (_stoppedOrSupersededUtteranceIds.Contains(normalizedItemId) ||
-                 _cancelledUtteranceIds.Contains(normalizedItemId) ||
-                 (_activeUtteranceId is not null && !string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal)));
-            if (isStaleOrSuperseded)
+
+            // PR #111 Round-2 entry-first deduplication: check duplicate speech_stopped BEFORE mutating
+            // _voiceUtteranceActive / _awaitingVoiceUtteranceFinal / watchdog so duplicates never clobber state!
+            string? duplicateCandidateUid = normalizedItemId ?? _activeUtteranceId ?? _activeVoiceTelemetryUtteranceId;
+            if (!string.IsNullOrEmpty(duplicateCandidateUid))
             {
-                // Out-of-order delayed stop for older utterance A after newer utterance B already started:
-                // emit voice.speech_stopped under A's own utterance_id without clobbering B's active state!
-                stoppedTelemetryUid = normalizedItemId;
+                lock (_speculativeGate)
+                    isDuplicateUtterance = _speculativeUtteranceLedger.Contains(duplicateCandidateUid, SpeculativeUtteranceFlags.Stopped);
+                if (isDuplicateUtterance)
+                {
+                    duplicateUid = duplicateCandidateUid;
+                    shouldLogDuplicateSkip = !HasActiveTurn &&
+                                             !IsPromotingSpeculative &&
+                                             _options.SpeculativePartialAsrEnabled &&
+                                             _model.SupportsSpeculativeResponses;
+                }
+            }
+
+            if (isDuplicateUtterance)
+            {
                 shouldTransition = false;
                 currentPartial = string.Empty;
             }
             else
             {
-                _voiceUtteranceActive = false;
-                shouldTransition = !HasActiveTurn && !IsPromotingSpeculative;
-                if (shouldTransition)
+                bool isStaleOrSuperseded = normalizedItemId is not null &&
+                    (_stoppedOrSupersededUtteranceIds.Contains(normalizedItemId) ||
+                     _cancelledUtteranceIds.Contains(normalizedItemId) ||
+                     (_activeUtteranceId is not null && !string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal)));
+                if (isStaleOrSuperseded)
                 {
-                    _awaitingVoiceUtteranceFinal = true;
-                    if (normalizedItemId is not null)
-                        _activeUtteranceId = normalizedItemId;
+                    // Out-of-order delayed stop for older utterance A after newer utterance B already started:
+                    // emit voice.speech_stopped under A's own utterance_id without clobbering B's active state!
+                    stoppedTelemetryUid = normalizedItemId;
+                    shouldTransition = false;
+                    currentPartial = string.Empty;
                 }
-                stoppedTelemetryUid = (_activeUtteranceId is null && _activeVoiceTelemetryUtteranceId is not null)
-                    ? _activeVoiceTelemetryUtteranceId
-                    : (normalizedItemId ?? _activeVoiceTelemetryUtteranceId);
-                currentPartial = _transcriptBuffer;
+                else
+                {
+                    _voiceUtteranceActive = false;
+                    shouldTransition = !HasActiveTurn && !IsPromotingSpeculative;
+                    if (shouldTransition)
+                    {
+                        _awaitingVoiceUtteranceFinal = true;
+                        if (normalizedItemId is not null)
+                            _activeUtteranceId = normalizedItemId;
+                    }
+                    stoppedTelemetryUid = (_activeUtteranceId is null && _activeVoiceTelemetryUtteranceId is not null)
+                        ? _activeVoiceTelemetryUtteranceId
+                        : (normalizedItemId ?? _activeVoiceTelemetryUtteranceId);
+                    if (!string.IsNullOrEmpty(stoppedTelemetryUid))
+                    {
+                        lock (_speculativeGate)
+                            _speculativeUtteranceLedger.Insert(stoppedTelemetryUid, SpeculativeUtteranceFlags.Stopped);
+                    }
+                    currentPartial = _transcriptBuffer;
+                }
             }
+        }
+
+        if (isDuplicateUtterance)
+        {
+            if (shouldLogDuplicateSkip)
+                RecordSpeculativeSkipped("duplicate_utterance", duplicateUid);
+            return;
         }
 
         if (!string.IsNullOrEmpty(stoppedTelemetryUid))
@@ -776,12 +866,22 @@ public sealed partial class AgentSession
             StatusText = "正在聆听…",
             VoiceActive = true
         });
-        _transcriptFeedback.ShowTranscribing(currentPartial);
+
+        string effectivePartial = !string.IsNullOrWhiteSpace(authoritativePartial)
+            ? authoritativePartial.Trim()
+            : currentPartial.Trim();
+        _transcriptFeedback.ShowTranscribing(effectivePartial.Length > 0 ? effectivePartial : currentPartial);
         ArmSpeechStoppedWatchdog();
 
-        string trimmedPartial = currentPartial.Trim();
-        if (trimmedPartial.Length > 0)
-            MaybeLaunchSpeculativeInference(trimmedPartial, utteranceMetrics, SpeculativeTriggerSource.SpeechStopped);
+        if (effectivePartial.Length > 0)
+        {
+            MaybeLaunchSpeculativeInference(effectivePartial, utteranceMetrics, stoppedTelemetryUid);
+        }
+        else
+        {
+            // Even without a partial hypothesis, invalidate any drifted speech-onset prewarm frame at commit time.
+            InvalidatePrefetchedFrameIfDrifted(_desktop.ActiveExternalProcessId, CurrentFrontmostWindowHandle(_desktop.ActiveExternalProcessId), CurrentActiveDisplayHandle());
+        }
     }
 
     private CancellationTokenSource? DetachSpeechStoppedWatchdogLocked()
@@ -1319,6 +1419,8 @@ public sealed partial class AgentSession
             _preemptedUtteranceOrder.Clear();
             _pendingAnonymousPreemptedFinalCount = 0;
         }
+        lock (_speculativeGate)
+            _speculativeUtteranceLedger.Clear();
         lock (_turnControlGate)
             _hasDeferredPreemptedVoiceFragments = false;
     }
@@ -1393,33 +1495,72 @@ public sealed partial class AgentSession
         }
     }
 
-    private void RecordSpeculativeMiss(string reason, string? utteranceId = null)
+    private string? ResolveTelemetryUtteranceId(string? explicitUtteranceId)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitUtteranceId))
+            return explicitUtteranceId.Trim();
+        lock (_voiceStateGate)
+            return !string.IsNullOrWhiteSpace(_activeVoiceTelemetryUtteranceId)
+                ? _activeVoiceTelemetryUtteranceId
+                : _activeUtteranceId;
+    }
+
+    private void RecordSpeculativeSkipped(string reason, string? utteranceId = null)
+    {
+        var fields = new Dictionary<string, object?>
+        {
+            ["reason"] = reason,
+            ["trigger_source"] = SpeculativeTriggerSourceTag,
+            ["request_dispatched"] = false
+        };
+        string? resolvedUid = ResolveTelemetryUtteranceId(utteranceId);
+        if (!string.IsNullOrEmpty(resolvedUid))
+            fields["utterance_id"] = resolvedUid;
+        _telemetry.RecordEvent("speculative.skipped", Snapshot.TurnId, fields);
+    }
+
+    private void RecordSpeculativeMiss(
+        string reason,
+        string? utteranceId,
+        bool requestDispatched,
+        long expectedEpoch)
     {
         double now = _monotonicNowProvider();
+        string? resolvedUid = ResolveTelemetryUtteranceId(utteranceId);
         lock (_speculativeGate)
         {
-            if (string.Equals(reason, "text_mismatch", StringComparison.Ordinal))
+            if (expectedEpoch == TurnEpoch)
             {
-                _speculativeMismatchStreak++;
-                if (_speculativeMismatchStreak >= 2)
-                    _speculativeMismatchCooldownUntil = now + TerraRateLimitGate.DefaultCooldownSeconds;
-            }
-            else
-            {
-                _speculativeMismatchStreak = 0;
+                if (string.Equals(reason, "text_mismatch", StringComparison.Ordinal))
+                {
+                    if (requestDispatched &&
+                        (string.IsNullOrEmpty(resolvedUid) ||
+                         _speculativeUtteranceLedger.Insert(resolvedUid, SpeculativeUtteranceFlags.MismatchCounted)))
+                    {
+                        _speculativeMismatchStreak++;
+                        if (_speculativeMismatchStreak >= 2)
+                            _speculativeMismatchCooldownUntil = now + TerraRateLimitGate.DefaultCooldownSeconds;
+                    }
+                }
+                else if (!string.Equals(reason, "cancelled", StringComparison.Ordinal))
+                {
+                    _speculativeMismatchStreak = 0;
+                }
             }
         }
         var missFields = new Dictionary<string, object?>
         {
             ["hit"] = false,
-            ["reason"] = reason
+            ["reason"] = reason,
+            ["trigger_source"] = SpeculativeTriggerSourceTag,
+            ["request_dispatched"] = requestDispatched
         };
-        if (!string.IsNullOrWhiteSpace(utteranceId))
-            missFields["utterance_id"] = utteranceId.Trim();
+        if (!string.IsNullOrEmpty(resolvedUid))
+            missFields["utterance_id"] = resolvedUid;
         _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId, missFields);
     }
 
-    private bool ShouldSkipSpeculation()
+    private bool ShouldSkipSpeculation(string? utteranceId = null)
     {
         double now = _monotonicNowProvider();
         string? localReason = null;
@@ -1443,10 +1584,7 @@ public sealed partial class AgentSession
         if (reason is null)
             return false;
 
-        _telemetry.RecordEvent("speculative.skipped", Snapshot.TurnId, new Dictionary<string, object?>
-        {
-            ["reason"] = reason
-        });
+        RecordSpeculativeSkipped(reason, utteranceId);
         return true;
     }
 
@@ -1465,18 +1603,42 @@ public sealed partial class AgentSession
         if (pending is null)
             return;
 
+        // PR #111: Atomically cancel and query cross-thread dispatch state across ALL launch phases!
+        bool requestDispatched = pending.Attempt.CancelAndQueryDispatched();
         TryCancel(pending.LaunchCts);
         if (status == SpeculativeLaunchStatus.Active && handleId is { } id)
             _ = _model.DiscardSpeculativeResponseAsync(id);
 
         if (reason is not null && status != SpeculativeLaunchStatus.Skipped)
-            RecordSpeculativeMiss(reason, utteranceId);
+            RecordSpeculativeMiss(reason, utteranceId ?? pending.UtteranceId, requestDispatched, pending.TurnEpoch);
+    }
+
+    private void InvalidatePrefetchedFrameIfDrifted(int livePid, nint liveWindowHandle, nint liveDisplayHandle)
+    {
+        if (_captureCoordinator.TryPeekFreshPrefetchedFrame(
+                out CapturedFrame? prewarmed,
+                out _,
+                out int onsetPid,
+                out nint onsetWindow,
+                out nint onsetDisplay) &&
+            prewarmed is not null &&
+            !IsPrefetchedFrameCompatibleWithContext(
+                prewarmed,
+                onsetPid,
+                onsetWindow,
+                onsetDisplay,
+                livePid,
+                liveWindowHandle,
+                liveDisplayHandle))
+        {
+            ClearPrefetchedFrame();
+        }
     }
 
     private void MaybeLaunchSpeculativeInference(
         string partialText,
         SpeechUtteranceMetrics? utteranceMetrics,
-        SpeculativeTriggerSource trigger)
+        string? utteranceId)
     {
         if (!_options.SpeculativePartialAsrEnabled ||
             !_model.SupportsSpeculativeResponses ||
@@ -1488,25 +1650,38 @@ public sealed partial class AgentSession
 
         bool voiceActive;
         bool muted;
-        bool voiceUtteranceActive;
         bool awaitingFinal;
-        int anonCancelled;
         lock (_voiceStateGate)
         {
             voiceActive = _voiceSessionActive;
             muted = _voiceMuted;
-            voiceUtteranceActive = _voiceUtteranceActive;
             awaitingFinal = _awaitingVoiceUtteranceFinal;
-            anonCancelled = _pendingAnonymousCancelledFinalCount;
         }
 
-        if (!voiceActive || muted)
+        if (!voiceActive || muted || !awaitingFinal)
             return;
 
-        if (trigger == SpeculativeTriggerSource.StablePartial && anonCancelled > 0 && !voiceUtteranceActive)
-            return;
-        if (trigger == SpeculativeTriggerSource.SpeechStopped && !awaitingFinal)
-            return;
+        string? resolvedUid = ResolveTelemetryUtteranceId(utteranceId);
+
+        // PR #111 (Round-1 P1-9 + Round-2): Validate & invalidate drifted speech-onset prewarmed frame
+        // BEFORE any skip check so a stale onset screenshot can NEVER survive into the non-speculative fallback!
+        int frontPid = _desktop.ActiveExternalProcessId;
+        nint frontWindow = CurrentFrontmostWindowHandle(frontPid);
+        nint initialDisplay = CurrentActiveDisplayHandle();
+        InvalidatePrefetchedFrameIfDrifted(frontPid, frontWindow, initialDisplay);
+
+        // TTFT-4.1 (One Commit, One Bet): enforce at most one speculative launch per utterance commit.
+        if (!string.IsNullOrEmpty(resolvedUid))
+        {
+            bool alreadySpeculated;
+            lock (_speculativeGate)
+                alreadySpeculated = _speculativeUtteranceLedger.Contains(resolvedUid, SpeculativeUtteranceFlags.Speculated);
+            if (alreadySpeculated)
+            {
+                RecordSpeculativeSkipped("duplicate_utterance", resolvedUid);
+                return;
+            }
+        }
 
         // PR #86: When earlier fragment(s) from the same multi-clause utterance are buffered for coalescing,
         // skip speculating on the bare trailing partial so incomplete partials never waste tokens or trip cooldown.
@@ -1515,19 +1690,13 @@ public sealed partial class AgentSession
             hasBufferedDeferred = _hasDeferredPreemptedVoiceFragments && !_unactedVoiceBuffer.IsEmpty;
         if (hasBufferedDeferred)
         {
-            _telemetry.RecordEvent("speculative.skipped", Snapshot.TurnId, new Dictionary<string, object?>
-            {
-                ["reason"] = "deferred_voice_fragments"
-            });
+            RecordSpeculativeSkipped("deferred_voice_fragments", resolvedUid);
             return;
         }
 
         if (_desktop.IsInUnstableDisplayTransition)
         {
-            _telemetry.RecordEvent("speculative.skipped", Snapshot.TurnId, new Dictionary<string, object?>
-            {
-                ["reason"] = "display_transition"
-            });
+            RecordSpeculativeSkipped("display_transition", resolvedUid);
             return;
         }
 
@@ -1544,29 +1713,38 @@ public sealed partial class AgentSession
             return;
 
         long snapshotEpoch = TurnEpoch;
+        string? existingUidToDiscard = null;
+        bool hasExisting = false;
         lock (_speculativeGate)
         {
             if (_pendingSpeculativeTurn is { } existing)
             {
-                if (string.Equals(existing.StrictPromotionKey, strictKey, StringComparison.Ordinal) &&
-                    existing.TurnEpoch == snapshotEpoch)
+                if (!string.IsNullOrEmpty(resolvedUid) &&
+                    string.Equals(existing.UtteranceId, resolvedUid, StringComparison.Ordinal))
                 {
-                    // Already speculating on the exact same strict hypothesis; keep earlier launch for maximum head_start_ms!
+                    RecordSpeculativeSkipped("duplicate_utterance", resolvedUid);
                     return;
                 }
+                hasExisting = true;
+                existingUidToDiscard = existing.UtteranceId;
             }
         }
-        if (HasPendingSpeculativeTurnForTesting)
-            DiscardPendingSpeculative(reason: "text_mismatch");
+        if (hasExisting)
+            DiscardPendingSpeculative(reason: "cancelled", utteranceId: existingUidToDiscard);
 
-        if (ShouldSkipSpeculation())
+        if (ShouldSkipSpeculation(resolvedUid))
             return;
 
-        int frontPid = _desktop.ActiveExternalProcessId;
-        nint frontWindow = CurrentFrontmostWindowHandle(frontPid);
+        if (!string.IsNullOrEmpty(resolvedUid))
+        {
+            lock (_speculativeGate)
+                _speculativeUtteranceLedger.Insert(resolvedUid, SpeculativeUtteranceFlags.Speculated);
+        }
+
         CapturedFrame? peekedFrame = null;
         _ = _captureCoordinator.TryPeekFreshPrefetchedFrame(out peekedFrame, out _);
-        nint initialDisplay = CurrentActiveDisplayHandle(peekedFrame);
+        if (initialDisplay == 0)
+            initialDisplay = CurrentActiveDisplayHandle(peekedFrame);
         ulong snapshotMemoryRevision = MemoryRevision;
         double launchedAtMonotonic = _monotonicNowProvider();
 
@@ -1574,6 +1752,7 @@ public sealed partial class AgentSession
         var pending = new PendingSpeculativeTurn
         {
             Token = Guid.NewGuid(),
+            UtteranceId = resolvedUid,
             PartialText = trimmed,
             StrictPromotionKey = strictKey,
             TurnEpoch = snapshotEpoch,
@@ -1597,7 +1776,7 @@ public sealed partial class AgentSession
     {
         bool IsStillValid()
         {
-            if (ct.IsCancellationRequested || TurnEpoch != pending.TurnEpoch || HasActiveTurn)
+            if (ct.IsCancellationRequested || pending.Attempt.IsCancelled || TurnEpoch != pending.TurnEpoch || HasActiveTurn)
                 return false;
             lock (_voiceStateGate)
             {
@@ -1615,20 +1794,32 @@ public sealed partial class AgentSession
 
             // Pure read-only frame resolution: NEVER calls FinalizeCapturedFrame, UpdateCoordinateSpace,
             // SyncPictureGeometry, or consumes pending notices prior to Final verification!
-            // Also verify prefetched frame's window/monitor match live context so switching to a same-size
-            // window B within the 2s prefetch window never reuses window A's screenshot.
+            // Fail-closed onset verification ensures drifted/unverifiable onset frames trigger fresh capture.
             CapturedFrame? resolvedFrame = null;
             bool screenAllowedAtLaunch = ScreenAccessEnabled;
             if (screenAllowedAtLaunch && _options.EnableAutoCaptureOnTurnStart)
             {
-                if (_captureCoordinator.TryPeekFreshPrefetchedFrame(out CapturedFrame? prewarmed, out _) &&
+                if (_captureCoordinator.TryPeekFreshPrefetchedFrame(
+                        out CapturedFrame? prewarmed,
+                        out _,
+                        out int onsetPid,
+                        out nint onsetWindow,
+                        out nint onsetDisplay) &&
                     prewarmed is not null &&
-                    IsPrefetchedFrameCompatibleWithContext(prewarmed, pending.FrontmostWindowHandle, pending.DisplayHandle))
+                    IsPrefetchedFrameCompatibleWithContext(
+                        prewarmed,
+                        onsetPid,
+                        onsetWindow,
+                        onsetDisplay,
+                        pending.FrontmostPid,
+                        pending.FrontmostWindowHandle,
+                        pending.DisplayHandle))
                 {
                     resolvedFrame = prewarmed;
                 }
                 else
                 {
+                    ClearPrefetchedFrame();
                     resolvedFrame = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct)
                         .ConfigureAwait(false);
                 }
@@ -1656,10 +1847,7 @@ public sealed partial class AgentSession
             {
                 if (!IsPictureGeometryCompatibleForSpeculation(resolvedFrame))
                 {
-                    _telemetry.RecordEvent("speculative.skipped", Snapshot.TurnId, new Dictionary<string, object?>
-                    {
-                        ["reason"] = "geometry_changed"
-                    });
+                    RecordSpeculativeSkipped("geometry_changed", pending.UtteranceId);
                     lock (_speculativeGate)
                     {
                         if (ReferenceEquals(_pendingSpeculativeTurn, pending))
@@ -1675,7 +1863,7 @@ public sealed partial class AgentSession
                     pending.DisplayHandle = CurrentActiveDisplayHandle(resolvedFrame);
             }
 
-            if (ShouldSkipSpeculation())
+            if (ShouldSkipSpeculation(pending.UtteranceId))
             {
                 lock (_speculativeGate)
                 {
@@ -1748,7 +1936,11 @@ public sealed partial class AgentSession
                 Images: images,
                 IsContinuation: false);
 
-            Guid? handleId = await _model.StartSpeculativeResponseAsync(specRequest, ct).ConfigureAwait(false);
+            Guid? handleId = await _model.StartSpeculativeResponseAsync(
+                specRequest,
+                pending.UtteranceId,
+                pending.Attempt,
+                ct).ConfigureAwait(false);
             if (handleId is null)
             {
                 lock (_speculativeGate)
@@ -1764,6 +1956,7 @@ public sealed partial class AgentSession
 
             if (!IsStillValid())
             {
+                _ = pending.Attempt.CancelAndQueryDispatched();
                 await _model.DiscardSpeculativeResponseAsync(handleId.Value).ConfigureAwait(false);
                 return;
             }
@@ -1777,6 +1970,7 @@ public sealed partial class AgentSession
                 }
                 else
                 {
+                    _ = pending.Attempt.CancelAndQueryDispatched();
                     _ = _model.DiscardSpeculativeResponseAsync(handleId.Value);
                 }
             }
@@ -1798,14 +1992,27 @@ public sealed partial class AgentSession
         }
     }
 
+    /// <summary>
+    /// Fail-closed prewarm compatibility check (PR #111 Round-1 P1-9 + Round-2):
+    /// requires exact non-zero match across PID, foreground window handle, and display handle so a missing
+    /// (<c>0</c>) or drifted handle can NEVER reuse a stale speech-onset screenshot.
+    /// </summary>
     private static bool IsPrefetchedFrameCompatibleWithContext(
         CapturedFrame frame,
+        int onsetPid,
+        nint onsetWindowHandle,
+        nint onsetDisplayHandle,
+        int expectedPid,
         nint expectedWindowHandle,
         nint expectedDisplayHandle)
     {
-        if (expectedWindowHandle != 0 && frame.WindowHandle != 0 && frame.WindowHandle != expectedWindowHandle)
+        if (onsetPid != expectedPid)
             return false;
-        if (expectedDisplayHandle != 0 && frame.MonitorHandle != 0 && frame.MonitorHandle != expectedDisplayHandle)
+        nint effectiveWindow = onsetWindowHandle != 0 ? onsetWindowHandle : frame.WindowHandle;
+        if (expectedWindowHandle == 0 || effectiveWindow == 0 || effectiveWindow != expectedWindowHandle)
+            return false;
+        nint effectiveDisplay = onsetDisplayHandle != 0 ? onsetDisplayHandle : frame.MonitorHandle;
+        if (expectedDisplayHandle == 0 || effectiveDisplay == 0 || effectiveDisplay != expectedDisplayHandle)
             return false;
         return true;
     }
@@ -1852,19 +2059,21 @@ public sealed partial class AgentSession
         if (pending is null)
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
 
+        string? effectiveUid = pending.UtteranceId ?? voiceUtteranceId;
+
         bool muted;
         lock (_voiceStateGate)
             muted = _voiceMuted;
 
         if (muted)
         {
-            DiscardPendingSpeculative(reason: "cancelled");
+            DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
             return null;
         }
 
         if (TurnEpoch != pending.TurnEpoch)
         {
-            DiscardPendingSpeculative(reason: "cancelled", utteranceId: voiceUtteranceId);
+            DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
         }
 
@@ -1883,20 +2092,20 @@ public sealed partial class AgentSession
         // and forces a fresh post-switch screenshot!
         if (VerifySpeculativeContextInvariants(pending) is { } contextMiss)
         {
-            DiscardPendingSpeculative(reason: contextMiss, utteranceId: voiceUtteranceId);
+            DiscardPendingSpeculative(reason: contextMiss, utteranceId: effectiveUid);
             ClearPrefetchedFrame();
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
         }
 
         if (!PartialASRShadowEvaluator.MatchesForSpeculativePromotion(pending.PartialText, finalPrompt))
         {
-            DiscardPendingSpeculative(reason: "text_mismatch", utteranceId: voiceUtteranceId);
+            DiscardPendingSpeculative(reason: "text_mismatch", utteranceId: effectiveUid);
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
         }
 
         if (initialStatus == SpeculativeLaunchStatus.Failed)
         {
-            DiscardPendingSpeculative(reason: initialFailureReason ?? "speculative_failed", utteranceId: voiceUtteranceId);
+            DiscardPendingSpeculative(reason: initialFailureReason ?? "speculative_failed", utteranceId: effectiveUid);
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
         }
 
@@ -1906,6 +2115,7 @@ public sealed partial class AgentSession
         ulong promotionTaskId;
         Task? launchTaskToAwait;
         Guid? resolvedHandleIdForCleanup = null;
+        ulong? promotedGenerationForCleanup = null;
 
         lock (_speculativeGate)
         {
@@ -1928,7 +2138,7 @@ public sealed partial class AgentSession
 
             if (promotionCts.IsCancellationRequested || verifyEpoch != TurnEpoch || HasActiveTurn || stillMuted)
             {
-                DiscardPendingSpeculative(reason: "cancelled", utteranceId: voiceUtteranceId);
+                DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
                 return null;
             }
 
@@ -1959,7 +2169,7 @@ public sealed partial class AgentSession
 
             if (VerifySpeculativeContextInvariants(resolved) is { } postAwaitContextMiss)
             {
-                DiscardPendingSpeculative(reason: postAwaitContextMiss, utteranceId: voiceUtteranceId);
+                DiscardPendingSpeculative(reason: postAwaitContextMiss, utteranceId: effectiveUid);
                 ClearPrefetchedFrame();
                 return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
@@ -1972,13 +2182,15 @@ public sealed partial class AgentSession
 
             if (resolvedStatus != SpeculativeLaunchStatus.Active || resolvedHandleId is not { } handleId)
             {
-                RecordSpeculativeMiss(resolvedFailureReason ?? "speculative_failed", voiceUtteranceId);
+                bool dispatched = resolved.Attempt.CancelAndQueryDispatched();
+                RecordSpeculativeMiss(resolvedFailureReason ?? "speculative_failed", effectiveUid, dispatched, resolved.TurnEpoch);
                 return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
 
             resolvedHandleIdForCleanup = handleId;
             SpeculativePromotionResult promotionResult = await _model.PromoteSpeculativeResponseAsync(handleId, promotionCts.Token)
                 .ConfigureAwait(false);
+            promotedGenerationForCleanup = promotionResult.Snapshot?.ResponseGeneration;
 
             lock (_voiceStateGate)
                 stillMuted = _voiceMuted;
@@ -1986,31 +2198,63 @@ public sealed partial class AgentSession
             if (promotionCts.IsCancellationRequested || verifyEpoch != TurnEpoch || HasActiveTurn || stillMuted)
             {
                 if (promotionResult.Promoted)
-                    await _model.CancelPromotedSpeculativeResponseAsync(handleId).ConfigureAwait(false);
+                    await _model.AbortSpeculativePromotionAsync(handleId, promotedGenerationForCleanup).ConfigureAwait(false);
                 else
                     await _model.DiscardSpeculativeResponseAsync(handleId).ConfigureAwait(false);
                 resolvedHandleIdForCleanup = null;
+                promotedGenerationForCleanup = null;
                 return null;
             }
 
             if (!promotionResult.Promoted || promotionResult.Snapshot is not { } snapshot)
             {
                 resolvedHandleIdForCleanup = null;
-                RecordSpeculativeMiss(promotionResult.FailureReason ?? "speculative_failed", voiceUtteranceId);
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
+                promotedGenerationForCleanup = null;
+                bool dispatched = resolved.Attempt.CancelAndQueryDispatched();
+                bool contextDrifted = VerifySpeculativeContextInvariants(resolved) is not null;
+                RecordSpeculativeMiss(promotionResult.FailureReason ?? "speculative_failed", effectiveUid, dispatched, resolved.TurnEpoch);
+                if (contextDrifted)
+                    ClearPrefetchedFrame();
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: contextDrifted, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
             }
 
+            // PR #111: Fail-closed post-await context re-verification AFTER PromoteSpeculativeResponseAsync
+            // BEFORE confirming formal adoption; if focus/window/display/memory drifted, atomically abort & rollback!
+            if (VerifySpeculativeContextInvariants(resolved) is { } postPromoteContextMiss)
+            {
+                bool dispatched = resolved.Attempt.CancelAndQueryDispatched() ||
+                                  snapshot.ReceivedResponseCreated ||
+                                  snapshot.IsCompleted;
+                await _model.AbortSpeculativePromotionAsync(handleId, snapshot.ResponseGeneration).ConfigureAwait(false);
+                resolvedHandleIdForCleanup = null;
+                promotedGenerationForCleanup = null;
+                RecordSpeculativeMiss(postPromoteContextMiss, effectiveUid, dispatched, resolved.TurnEpoch);
+                ClearPrefetchedFrame();
+
+                lock (_voiceStateGate)
+                    stillMuted = _voiceMuted;
+                if (promotionCts.IsCancellationRequested || verifyEpoch != TurnEpoch || HasActiveTurn || stillMuted)
+                    return null;
+
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
+            }
+
+            // Phase 2 confirmation: immediately release rollback snapshot so late cancels can NEVER roll back adopted formal history!
+            if (snapshot.ResponseGeneration is { } confirmedGen)
+                _model.ConfirmPromotedSpeculativeAdoption(confirmedGen);
             ResetSpeculativeMismatchBackoff();
 
             double headStartMs = Math.Round(Math.Max(0.0, (finalArrivedAtMonotonic - resolved.LaunchedAtMonotonic) * 1000.0), 1, MidpointRounding.AwayFromZero);
             var specHitFields = new Dictionary<string, object?>
             {
                 ["hit"] = true,
+                ["trigger_source"] = SpeculativeTriggerSourceTag,
+                ["request_dispatched"] = true,
                 ["head_start_ms"] = headStartMs,
                 ["buffered_chars"] = snapshot.BufferedCharCount
             };
-            if (!string.IsNullOrEmpty(voiceUtteranceId))
-                specHitFields["utterance_id"] = voiceUtteranceId;
+            if (!string.IsNullOrEmpty(effectiveUid))
+                specHitFields["utterance_id"] = effectiveUid;
             _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId + 1, specHitFields);
 
             var promotedContext = new PromotedSpeculativeContext(
@@ -2030,14 +2274,15 @@ public sealed partial class AgentSession
             }
 
             resolvedHandleIdForCleanup = null; // Ownership transfers atomically into SubmitTurnCoreAsync.
+            promotedGenerationForCleanup = null;
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: promotedContext, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (promotionCts.IsCancellationRequested)
         {
-            DiscardPendingSpeculative(reason: "cancelled");
+            DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
             if (resolvedHandleIdForCleanup is { } leakedId)
-                _ = _model.CancelPromotedSpeculativeResponseAsync(leakedId);
+                _ = _model.AbortSpeculativePromotionAsync(leakedId, promotedGenerationForCleanup);
             return null;
         }
         finally

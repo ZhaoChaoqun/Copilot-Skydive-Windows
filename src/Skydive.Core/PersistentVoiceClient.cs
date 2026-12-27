@@ -192,6 +192,8 @@ public sealed class PersistentVoiceClient : IDisposable
     private ActiveUtteranceShadowState _activeShadow;
     private SpeechUtteranceMetrics? _lastSpeechStoppedMetrics;
     private string? _lastSpeechStoppedItemId;
+    private readonly Dictionary<string, string> _lastSpeechStoppedPartials = new(StringComparer.Ordinal);
+    private readonly Queue<string> _lastSpeechStoppedPartialOrder = new();
     private readonly Dictionary<string, string> _utteranceAliasMap = new(StringComparer.Ordinal);
     private readonly Queue<string> _utteranceAliasOrder = new();
     private string? _activeDirectUtteranceId;
@@ -394,6 +396,63 @@ public sealed class PersistentVoiceClient : IDisposable
 
     /// <summary>Peeks the utterance/item identifier associated with the most recent speech stop/commit (PR #53).</summary>
     public string? LastSpeechStoppedItemId { get { lock (_stateLock) return _lastSpeechStoppedItemId; } }
+
+    /// <summary>
+    /// Peeks the exact commit-time partial snapshot captured at <see cref="SpeechStopped"/> for
+    /// <paramref name="utteranceId"/> (<c>""</c> when empty, <c>null</c> when unavailable or mismatched, macOS PR #111).
+    /// </summary>
+    public string? GetLastSpeechStoppedPartialTranscript(string? utteranceId)
+    {
+        if (string.IsNullOrWhiteSpace(utteranceId))
+            return null;
+        string key = utteranceId.Trim();
+        lock (_stateLock)
+        {
+            if (_lastSpeechStoppedPartials.TryGetValue(key, out string? partial))
+                return partial;
+            if (_utteranceAliasMap.TryGetValue(key, out string? mapped) &&
+                _lastSpeechStoppedPartials.TryGetValue(mapped, out string? aliasedPartial))
+                return aliasedPartial;
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Non-destructively resolves a server <paramref name="serverItemId"/> to the canonical <c>uNNN</c> utterance ID
+    /// used by <see cref="SpeechStarted"/> and <see cref="SpeechStopped"/> so partial/error events never mismatch
+    /// canonical utterance tracking (PR #96 + PR #111).
+    /// </summary>
+    public string? PeekUtteranceIdForItem(string? serverItemId)
+    {
+        string? trimmed = string.IsNullOrWhiteSpace(serverItemId) ? null : serverItemId.Trim();
+        lock (_stateLock)
+        {
+            if (trimmed is not null && _utteranceAliasMap.TryGetValue(trimmed, out string? mapped))
+                return mapped;
+            string? activeCanonical = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+            if (!string.IsNullOrWhiteSpace(activeCanonical))
+            {
+                if (trimmed is not null && !string.Equals(trimmed, activeCanonical, StringComparison.Ordinal))
+                    StoreUtteranceAliasLocked(trimmed, activeCanonical);
+                return activeCanonical;
+            }
+            return trimmed;
+        }
+    }
+
+    private void StoreStoppedPartialLocked(string? utteranceId, string? partialText)
+    {
+        if (string.IsNullOrWhiteSpace(utteranceId))
+            return;
+        string key = utteranceId.Trim();
+        if (!_lastSpeechStoppedPartials.ContainsKey(key))
+        {
+            _lastSpeechStoppedPartialOrder.Enqueue(key);
+            while (_lastSpeechStoppedPartialOrder.Count > 8)
+                _lastSpeechStoppedPartials.Remove(_lastSpeechStoppedPartialOrder.Dequeue());
+        }
+        _lastSpeechStoppedPartials[key] = (partialText ?? string.Empty).Trim();
+    }
 
     /// <summary>Peeks the acoustic utterance metrics associated with the most recent speech stop/commit (PR #53).</summary>
     public SpeechUtteranceMetrics? LastSpeechStoppedUtteranceMetrics { get { lock (_stateLock) return _lastSpeechStoppedMetrics; } }
@@ -1362,6 +1421,7 @@ public sealed class PersistentVoiceClient : IDisposable
                             _pendingCommitAck.Enqueue(committing);
                             EnqueuePendingCommitEntryLocked(commitToken, new CommittedTurnContext(resolvedUttId, cmd.Metrics, snapshot));
                             _lastSpeechStoppedItemId = resolvedUttId;
+                            StoreStoppedPartialLocked(resolvedUttId, snapshot.EffectiveStoppedLatestPartial);
                             if (cmd.Metrics is not null)
                                 _lastSpeechStoppedMetrics = cmd.Metrics;
                         }
@@ -1756,7 +1816,12 @@ public sealed class PersistentVoiceClient : IDisposable
                 {
                     _activeShadow.CheckPartialStability(now, _activeShadow.WallSilenceMs(now));
                     PartialASRShadowSnapshot snapshot = _activeShadow.MakePreCommitSnapshotAndReset().WithCommitTimestamp(now);
+                    StoreStoppedPartialLocked(utteranceId, snapshot.EffectiveStoppedLatestPartial);
                     EnqueuePendingCommitEntryLocked(Guid.NewGuid(), new CommittedTurnContext(utteranceId, null, snapshot));
+                }
+                else
+                {
+                    StoreStoppedPartialLocked(utteranceId, string.Empty);
                 }
                 if (_outboundSenderOverride is not null && ConnectionState == VoiceConnectionState.Ready && !IsLocalVadSpeakingLocked())
                     ResetDirectDormancyTimerLocked();
@@ -2483,6 +2548,14 @@ public sealed class PersistentVoiceClient : IDisposable
         if (trimmed.Length == 0)
             return null;
 
+        string? canonicalId = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+        if (!string.IsNullOrWhiteSpace(canonicalId))
+        {
+            if (!string.IsNullOrWhiteSpace(itemId) && !string.Equals(itemId, canonicalId, StringComparison.Ordinal))
+                StoreUtteranceAliasLocked(itemId, canonicalId);
+            itemId = canonicalId;
+        }
+
         if (_turnDetectionMode == AzureTurnDetectionMode.ClientEnergyVad)
         {
             if (_hybridVad is not null)
@@ -2620,6 +2693,8 @@ public sealed class PersistentVoiceClient : IDisposable
         _committedItemContexts.Clear();
         _utteranceAliasMap.Clear();
         _utteranceAliasOrder.Clear();
+        _lastSpeechStoppedPartials.Clear();
+        _lastSpeechStoppedPartialOrder.Clear();
         _activeDirectUtteranceId = null;
         _lastSpeechStoppedItemId = null;
         _activeShadow.Reset();
@@ -2755,6 +2830,7 @@ public sealed class PersistentVoiceClient : IDisposable
                 StoreUtteranceAliasLocked(preferredItemId, utteranceId);
             EnqueuePendingCommitEntryLocked(token, new CommittedTurnContext(utteranceId, metrics, snapshot));
             _lastSpeechStoppedItemId = utteranceId;
+            StoreStoppedPartialLocked(utteranceId, snapshot.EffectiveStoppedLatestPartial);
             if (metrics is not null)
                 _lastSpeechStoppedMetrics = metrics;
         }
@@ -2856,13 +2932,25 @@ public sealed class PersistentVoiceClient : IDisposable
         var fields = new Dictionary<string, object?>
         {
             ["had_stable_partial"] = eval.HadStablePartial,
+            ["had_stopped_partial"] = eval.HadStoppedPartial,
             ["stable_partial_revised"] = eval.StablePartialRevised,
             ["exact_match"] = eval.ExactMatch,
             ["prefix_match"] = eval.PrefixMatch,
+            ["stable_strict_match"] = eval.StableStrictMatch,
+            ["stopped_strict_match"] = eval.StoppedStrictMatch,
+            ["first_stable_partial_chars"] = eval.FirstStablePartialChars,
+            ["stopped_latest_partial_chars"] = eval.StoppedLatestPartialChars,
+            ["final_chars"] = eval.FinalChars,
             ["speculative_lead_ms"] = Math.Round(eval.SpeculativeLeadMs, 1)
         };
         if (!string.IsNullOrWhiteSpace(utteranceId))
             fields["utterance_id"] = utteranceId.Trim();
+        if (eval.StrictDiffKind is { } kind)
+            fields["strict_diff_kind"] = kind.ToTelemetryTag();
+        if (eval.StableStrictDiffKind is { } stableKind)
+            fields["stable_strict_diff_kind"] = stableKind.ToTelemetryTag();
+        if (eval.StoppedStrictDiffKind is { } stoppedKind)
+            fields["stopped_strict_diff_kind"] = stoppedKind.ToTelemetryTag();
         if (eval.CommitToFinalMs is { } commitMs)
             fields["commit_to_final_ms"] = Math.Round(commitMs, 1);
         if (eval.LastVoicedToFinalMs is { } voicedMs)
@@ -3121,7 +3209,9 @@ public sealed class PersistentVoiceClient : IDisposable
                 SmartTurnCommitAt: null,
                 FirstStablePartialAt: FirstStablePartialAt,
                 PartialTranscript: candidatePartial,
-                StablePartialRevised: StablePartialRevised);
+                StablePartialRevised: StablePartialRevised,
+                FirstStablePartial: StablePartialText,
+                StoppedLatestPartial: LatestPartialText);
             Reset();
             return snapshot;
         }

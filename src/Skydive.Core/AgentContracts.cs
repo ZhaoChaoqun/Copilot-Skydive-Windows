@@ -355,6 +355,73 @@ public sealed record SpeculativePromotionSnapshot(
 }
 
 /// <summary>Result of attempting to promote an isolated speculative response into the formal turn (PR #53).</summary>
+/// <summary>
+/// Cross-thread atomic lifecycle state shared between <see cref="AgentSession"/> and <see cref="IAgentModelClient"/>
+/// for a single speculative attempt (<c>Pending -> Dispatched | Cancelled</c>, macOS PR #111).
+/// Guarantees that cancellations racing with HTTP dispatch accurately report <c>request_dispatched</c> without
+/// maintaining a separate dispatch-tracking dictionary.
+/// </summary>
+public sealed class SpeculativeAttemptState
+{
+    private const int StatePending = 0;
+    private const int StateDispatched = 1;
+    private const int StateCancelled = 2;
+    private const int StateCancelledAfterDispatch = 3;
+
+    private int _state = StatePending;
+
+    public bool IsCancelled
+    {
+        get
+        {
+            int s = Volatile.Read(ref _state);
+            return s is StateCancelled or StateCancelledAfterDispatch;
+        }
+    }
+
+    public bool WasDispatched
+    {
+        get
+        {
+            int s = Volatile.Read(ref _state);
+            return s is StateDispatched or StateCancelledAfterDispatch;
+        }
+    }
+
+    /// <summary>
+    /// Atomically transitions <c>Pending -> Dispatched</c> right before network dispatch.
+    /// Returns <c>false</c> if already cancelled so the transport aborts without sending a request.
+    /// </summary>
+    public bool TryMarkDispatched() =>
+        Interlocked.CompareExchange(ref _state, StateDispatched, StatePending) == StatePending;
+
+    /// <summary>
+    /// Atomically cancels the attempt and returns <c>true</c> iff the underlying HTTP request was already dispatched.
+    /// </summary>
+    public bool CancelAndQueryDispatched()
+    {
+        while (true)
+        {
+            int current = Volatile.Read(ref _state);
+            if (current == StateCancelled)
+                return false;
+            if (current == StateCancelledAfterDispatch)
+                return true;
+            if (current == StatePending)
+            {
+                if (Interlocked.CompareExchange(ref _state, StateCancelled, StatePending) == StatePending)
+                    return false;
+                continue;
+            }
+            if (current == StateDispatched)
+            {
+                if (Interlocked.CompareExchange(ref _state, StateCancelledAfterDispatch, StateDispatched) == StateDispatched)
+                    return true;
+            }
+        }
+    }
+}
+
 public sealed record SpeculativePromotionResult(
     bool Promoted,
     SpeculativePromotionSnapshot? Snapshot,
@@ -722,11 +789,39 @@ public interface IAgentModelClient
     Task<Guid?> StartSpeculativeResponseAsync(ModelTurnRequest request, CancellationToken ct = default) =>
         Task.FromResult<Guid?>(null);
     /// <summary>
+    /// Launches an isolated speculative response carrying <paramref name="utteranceId"/> telemetry lineage and a
+    /// shared atomic <paramref name="attempt"/> state (PR #111). Defaults to the 2-argument overload for test stubs.
+    /// </summary>
+    async Task<Guid?> StartSpeculativeResponseAsync(
+        ModelTurnRequest request,
+        string? utteranceId,
+        SpeculativeAttemptState? attempt,
+        CancellationToken ct = default)
+    {
+        if (attempt is { IsCancelled: true })
+            return null;
+        Guid? id = await StartSpeculativeResponseAsync(request, ct).ConfigureAwait(false);
+        if (id is not null)
+            _ = attempt?.TryMarkDispatched();
+        return id;
+    }
+    /// <summary>
     /// Atomically commits an unpromoted speculative response into formal conversation state and adopts its
     /// buffered/live stream, returning a generation-tagged <see cref="SpeculativePromotionSnapshot"/> (PR #53).
     /// </summary>
     Task<SpeculativePromotionResult> PromoteSpeculativeResponseAsync(Guid id, CancellationToken ct = default) =>
         Task.FromResult(SpeculativePromotionResult.Failed("unsupported"));
+    /// <summary>
+    /// Confirms formal turn adoption of a promoted speculative response, immediately releasing its pre-promote
+    /// rollback snapshot so late cancels/aborts can never roll back adopted formal history (PR #111).
+    /// </summary>
+    void ConfirmPromotedSpeculativeAdoption(ulong responseGeneration) { }
+    /// <summary>
+    /// Aborts a prepared speculative promotion strictly BEFORE <see cref="ConfirmPromotedSpeculativeAdoption"/>,
+    /// cancelling any active stream and atomically restoring pre-promote conversation &amp; chain state (PR #111).
+    /// </summary>
+    Task AbortSpeculativePromotionAsync(Guid id, ulong? responseGeneration = null) =>
+        CancelPromotedSpeculativeResponseAsync(id);
     /// <summary>
     /// Awaits the remaining live SSE chunks of an already-promoted in-flight speculative response in strict FIFO order
     /// after buffered snapshot deltas have been replayed (PR #53).

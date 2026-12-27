@@ -196,23 +196,64 @@ public sealed class VoicePartialTranscriptTracker
 }
 
 /// <summary>
+/// Pure text-structural divergence classification under <see cref="PartialASRShadowEvaluator.StrictPromotionKey"/>
+/// (logged as enum tag only, preserving zero-PII privacy boundaries, macOS PR #111).
+/// </summary>
+public enum PartialASRStrictDiffKind
+{
+    Identical,
+    OuterWhitespace,
+    TrailingPunctuation,
+    InternalPunctuation,
+    InternalWhitespace,
+    CaseOnly,
+    TailAppend,
+    TailDelete,
+    LexicalRewrite
+}
+
+public static class PartialASRStrictDiffKindExtensions
+{
+    public static string ToTelemetryTag(this PartialASRStrictDiffKind kind) => kind switch
+    {
+        PartialASRStrictDiffKind.Identical => "identical",
+        PartialASRStrictDiffKind.OuterWhitespace => "outer_whitespace",
+        PartialASRStrictDiffKind.TrailingPunctuation => "trailing_punctuation",
+        PartialASRStrictDiffKind.InternalPunctuation => "internal_punctuation",
+        PartialASRStrictDiffKind.InternalWhitespace => "internal_whitespace",
+        PartialASRStrictDiffKind.CaseOnly => "case_only",
+        PartialASRStrictDiffKind.TailAppend => "tail_append",
+        PartialASRStrictDiffKind.TailDelete => "tail_delete",
+        _ => "lexical_rewrite"
+    };
+}
+
+/// <summary>
 /// Monotonic timestamps and pre-commit partial ASR state captured for a single utterance
-/// to evaluate zero-cost Shadow Mode partial speculation when the final transcript arrives (PR #48).
+/// to evaluate zero-cost Shadow Mode partial speculation when the final transcript arrives (PR #48 + PR #111).
 /// </summary>
 public sealed record PartialASRShadowSnapshot(
     double? LastVoicedFrameAt = null,
     double? SmartTurnCommitAt = null,
     double? FirstStablePartialAt = null,
     string? PartialTranscript = null,
-    bool StablePartialRevised = false)
+    bool StablePartialRevised = false,
+    string? FirstStablePartial = null,
+    string? StoppedLatestPartial = null)
 {
+    public string? EffectiveFirstStablePartial =>
+        FirstStablePartial ?? (FirstStablePartialAt.HasValue ? PartialTranscript : null);
+
+    public string? EffectiveStoppedLatestPartial =>
+        StoppedLatestPartial ?? PartialTranscript;
+
     public PartialASRShadowSnapshot WithCommitTimestamp(double commitAt) =>
         this with { SmartTurnCommitAt = commitAt };
 }
 
 /// <summary>
 /// Deterministic Shadow Mode evaluation metrics emitted as <c>"voice.partial_shadow_eval"</c>
-/// when a <c>completed</c> final transcript arrives (PR #48).
+/// when a <c>completed</c> final transcript arrives (PR #48 + PR #111 dual-candidate strict Shadow).
 /// </summary>
 public sealed record PartialASRShadowEvaluation(
     double? CommitToFinalMs,
@@ -221,7 +262,16 @@ public sealed record PartialASRShadowEvaluation(
     bool StablePartialRevised,
     bool ExactMatch,
     bool PrefixMatch,
-    double SpeculativeLeadMs);
+    double SpeculativeLeadMs,
+    bool HadStoppedPartial = false,
+    bool StableStrictMatch = false,
+    bool StoppedStrictMatch = false,
+    PartialASRStrictDiffKind? StableStrictDiffKind = null,
+    PartialASRStrictDiffKind? StoppedStrictDiffKind = null,
+    PartialASRStrictDiffKind? StrictDiffKind = null,
+    int FirstStablePartialChars = 0,
+    int StoppedLatestPartialChars = 0,
+    int FinalChars = 0);
 
 /// <summary>
 /// Pure, deterministic text normalization and Shadow Mode evaluation helpers for Partial ASR speculation
@@ -270,6 +320,67 @@ public static class PartialASRShadowEvaluator
         string lhs = StrictPromotionKey(partial);
         string rhs = StrictPromotionKey(final);
         return lhs.Length > 0 && string.Equals(lhs, rhs, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Classifies the pure text-structural divergence between <paramref name="partial"/> and <paramref name="final"/>
+    /// under <see cref="StrictPromotionKey"/> (macOS PR #111). Returns <c>null</c> whenever either strict key is empty,
+    /// guaranteeing <see cref="MatchesForSpeculativePromotion"/> is <c>true</c> iff the kind is
+    /// <see cref="PartialASRStrictDiffKind.Identical"/>, <see cref="PartialASRStrictDiffKind.OuterWhitespace"/>,
+    /// or <see cref="PartialASRStrictDiffKind.TrailingPunctuation"/>.
+    /// </summary>
+    public static PartialASRStrictDiffKind? ClassifyStrictDiff(string? partial, string? final)
+    {
+        if (partial is null || final is null)
+            return null;
+
+        string pKey = StrictPromotionKey(partial);
+        string fKey = StrictPromotionKey(final);
+        if (pKey.Length == 0 || fKey.Length == 0)
+            return null;
+
+        if (string.Equals(partial, final, StringComparison.Ordinal))
+            return PartialASRStrictDiffKind.Identical;
+        if (string.Equals(partial.Trim(), final.Trim(), StringComparison.Ordinal))
+            return PartialASRStrictDiffKind.OuterWhitespace;
+        if (string.Equals(pKey, fKey, StringComparison.Ordinal))
+            return PartialASRStrictDiffKind.TrailingPunctuation;
+
+        string pLower = pKey.ToLowerInvariant();
+        string fLower = fKey.ToLowerInvariant();
+        if (string.Equals(pLower, fLower, StringComparison.Ordinal))
+            return PartialASRStrictDiffKind.CaseOnly;
+        if (string.Equals(StripWhitespace(pLower), StripWhitespace(fLower), StringComparison.Ordinal))
+            return PartialASRStrictDiffKind.InternalWhitespace;
+        if (string.Equals(StripSeparators(pLower), StripSeparators(fLower), StringComparison.Ordinal))
+            return PartialASRStrictDiffKind.InternalPunctuation;
+        if (fLower.StartsWith(pLower, StringComparison.Ordinal) && fLower.Length > pLower.Length)
+            return PartialASRStrictDiffKind.TailAppend;
+        if (pLower.StartsWith(fLower, StringComparison.Ordinal) && pLower.Length > fLower.Length)
+            return PartialASRStrictDiffKind.TailDelete;
+        return PartialASRStrictDiffKind.LexicalRewrite;
+    }
+
+    private static string StripWhitespace(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        foreach (Rune r in text.EnumerateRunes())
+        {
+            if (!Rune.IsWhiteSpace(r))
+                sb.Append(r);
+        }
+        return sb.ToString();
+    }
+
+    private static string StripSeparators(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        foreach (Rune r in text.EnumerateRunes())
+        {
+            if (!IsSeparatorRune(r))
+                sb.Append(r);
+        }
+        return sb.ToString();
     }
 
     /// <summary>
@@ -398,6 +509,14 @@ public static class PartialASRShadowEvaluator
             speculativeLeadMs = 0.0;
         }
 
+        string? effectiveStable = snapshot.EffectiveFirstStablePartial;
+        string? effectiveStopped = snapshot.EffectiveStoppedLatestPartial;
+        string stableTrimmed = (effectiveStable ?? string.Empty).Trim();
+        string stoppedTrimmed = (effectiveStopped ?? string.Empty).Trim();
+        string finalTrimmed = (finalTranscript ?? string.Empty).Trim();
+        PartialASRStrictDiffKind? stableDiff = effectiveStable is not null ? ClassifyStrictDiff(effectiveStable, finalTranscript) : null;
+        PartialASRStrictDiffKind? stoppedDiff = effectiveStopped is not null ? ClassifyStrictDiff(effectiveStopped, finalTranscript) : null;
+
         return new PartialASRShadowEvaluation(
             CommitToFinalMs: commitToFinalMs,
             LastVoicedToFinalMs: lastVoicedToFinalMs,
@@ -405,7 +524,16 @@ public static class PartialASRShadowEvaluator
             StablePartialRevised: stablePartialRevised,
             ExactMatch: exactMatch,
             PrefixMatch: prefixMatch,
-            SpeculativeLeadMs: speculativeLeadMs);
+            SpeculativeLeadMs: speculativeLeadMs,
+            HadStoppedPartial: stoppedTrimmed.Length > 0,
+            StableStrictMatch: effectiveStable is not null && MatchesForSpeculativePromotion(effectiveStable, finalTranscript),
+            StoppedStrictMatch: effectiveStopped is not null && MatchesForSpeculativePromotion(effectiveStopped, finalTranscript),
+            StableStrictDiffKind: stableDiff,
+            StoppedStrictDiffKind: stoppedDiff,
+            StrictDiffKind: stoppedDiff ?? stableDiff,
+            FirstStablePartialChars: stableTrimmed.Length,
+            StoppedLatestPartialChars: stoppedTrimmed.Length,
+            FinalChars: finalTrimmed.Length);
     }
 
     private static bool IsPreservedMathOrCodeSymbol(Rune rune) =>
