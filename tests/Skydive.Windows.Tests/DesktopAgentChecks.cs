@@ -298,7 +298,8 @@ internal static class DesktopAgentChecks
               AudioCaptureEngine.DeviceError(unchecked((int)0x88890004)).Message.Contains("断开"),
             "AudioCaptureEngine exposes distinct Windows error diagnostics");
 
-        // 7. v1.18 PR #59/#61 asset retirement: legacy crystal orb PNGs are retired while brand icon/mark & native BlossomSurfaceControl load cleanly
+        // 7. v1.18 PR #59/#61 + v1.25 PR #112 brand assets: legacy crystal orb PNGs are retired while brand_icon (1024x1024) & brand_mark (512x512) load cleanly
+        var brandIcon = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/brand_icon.png", UriKind.Absolute));
         var brandMark = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/brand_mark.png", UriKind.Absolute));
         bool listeningPngRetired = false;
         try { _ = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/skydive_listening.png", UriKind.Absolute)); }
@@ -306,8 +307,10 @@ internal static class DesktopAgentChecks
         bool respondingPngRetired = false;
         try { _ = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/skydive_responding.png", UriKind.Absolute)); }
         catch (IOException) { respondingPngRetired = true; }
-        Check(brandMark.PixelWidth > 0 && listeningPngRetired && respondingPngRetired,
-            "v1.18 PR59/61: Legacy crystal orb PNGs (skydive_listening & skydive_responding) are retired while brand_mark loads cleanly");
+        Check(brandIcon.PixelWidth == 1024 && brandIcon.PixelHeight == 1024 &&
+              brandMark.PixelWidth == 512 && brandMark.PixelHeight == 512 &&
+              listeningPngRetired && respondingPngRetired,
+            "v1.25 PR112: Legacy crystal orb PNGs are retired while updated brand_icon (1024x1024) & brand_mark (512x512) load cleanly");
 
         var ema = new SkydiveAudioLevelEma(alpha: 0.25);
         double s1 = ema.Step(1.0);
