@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
@@ -28,16 +30,97 @@ public sealed class DesktopCanvasWindow : Window
     private readonly Canvas _canvasLayer;
     private readonly Canvas _platterLayer;
     private readonly Canvas _shapeLayer;
+    private readonly Canvas _labelLayer;
+    private readonly Canvas _cardLayer;
+    private readonly TransientEffectsOverlayWindow _transientEffects;
     private readonly Canvas _highlightLayer;
     private readonly AuroraClickEffectCanvas _clickEffectLayer;
-    private readonly Canvas _labelLayer;
     private readonly Canvas _exitingLabelLayer;
-    private readonly Canvas _cardLayer;
     private readonly InkCloseHoverController _inkCloseController;
-    private readonly HashSet<string> _animatedLabelIds = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, double> _labelAppearTimesSec = new(StringComparer.OrdinalIgnoreCase);
+    private long _persistentVisualRevision;
+    private long _lastFlushedVisualRevision;
+    private readonly HashSet<FloatingLabelSemanticKey> _animatedLabelKeys = new();
+    private readonly Dictionary<FloatingLabelSemanticKey, double> _labelAppearTimesSec = new();
     private readonly Dictionary<string, List<LabelSceneItem>> _stashedFormalLabelsByStreamingId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly KeyedLayerCache<string> _canvasLayerCache = new();
+    private readonly KeyedLayerCache<GlassPlatterSemanticKey> _platterLayerCache = new();
+    private readonly KeyedLayerCache<DrawnShapeSemanticKey> _shapeLayerCache = new();
+    private readonly KeyedLayerCache<FloatingLabelSemanticKey> _labelLayerCache = new();
     private int _activeWipeExits;
+
+    private sealed class KeyedLayerCache<TKey> where TKey : notnull
+    {
+        private readonly Dictionary<TKey, (string Fingerprint, UIElement Element)> _entries = new();
+
+        public int RebuildCount { get; private set; }
+
+        public bool TryGetElement(TKey key, out UIElement element)
+        {
+            if (_entries.TryGetValue(key, out var entry))
+            {
+                element = entry.Element;
+                return true;
+            }
+            element = null!;
+            return false;
+        }
+
+        public void Clear(Canvas layer)
+        {
+            layer.Children.Clear();
+            _entries.Clear();
+        }
+
+        public void Reconcile(Canvas layer, IReadOnlyList<(TKey Key, string Fingerprint, Func<bool, UIElement> Build)> desired)
+        {
+            var activeKeys = new HashSet<TKey>(desired.Count);
+            foreach (var item in desired)
+                activeKeys.Add(item.Key);
+
+            foreach (var staleKey in _entries.Keys.Where(k => !activeKeys.Contains(k)).ToArray())
+            {
+                layer.Children.Remove(_entries[staleKey].Element);
+                _entries.Remove(staleKey);
+            }
+
+            for (int idx = 0; idx < desired.Count; idx++)
+            {
+                var (key, fingerprint, build) = desired[idx];
+                UIElement element;
+                if (_entries.TryGetValue(key, out var existing))
+                {
+                    if (string.Equals(existing.Fingerprint, fingerprint, StringComparison.Ordinal))
+                    {
+                        element = existing.Element;
+                    }
+                    else
+                    {
+                        layer.Children.Remove(existing.Element);
+                        element = build(false);
+                        _entries[key] = (fingerprint, element);
+                        RebuildCount++;
+                    }
+                }
+                else
+                {
+                    element = build(true);
+                    _entries[key] = (fingerprint, element);
+                    RebuildCount++;
+                }
+
+                if (idx < layer.Children.Count && ReferenceEquals(layer.Children[idx], element))
+                    continue;
+
+                if (layer.Children.Contains(element))
+                    layer.Children.Remove(element);
+
+                if (idx >= layer.Children.Count)
+                    layer.Children.Add(element);
+                else
+                    layer.Children.Insert(idx, element);
+            }
+        }
+    }
 
     public const int LeftToRightWipeExitDurationMs = 67;
     public const double FloatingCanvasCornerRadius = 20.0;
@@ -67,6 +150,8 @@ public sealed class DesktopCanvasWindow : Window
     private int? _activeExternalAppPid;
     private nint _activeDisplayHandle;
     private PixelRect? _activeDisplayBoundsPhys;
+    private PixelRect? _activeDisplayWorkAreaPhys;
+    private PixelRect? _activeDisplayWorkAreaOverrideForTesting;
 
     private LowLevelMouseProc? _mouseHookProc;
     private nint _mouseHookHandle;
@@ -104,6 +189,7 @@ public sealed class DesktopCanvasWindow : Window
                     return;
                 _activeDisplayHandle = value;
                 _activeDisplayBoundsPhys = value != 0 && ScreenCaptureService.TryGetMonitorBounds(value, out var b) ? b : null;
+                _activeDisplayWorkAreaPhys = value != 0 && ScreenCaptureService.TryGetMonitorWorkArea(value, out var w) ? w : null;
                 CommitSceneChangeOnUi();
             });
         }
@@ -115,10 +201,130 @@ public sealed class DesktopCanvasWindow : Window
         set => RunOnUi(() => _activeDisplayBoundsPhys = value is { IsValid: true } v ? v : null);
     }
 
+    internal PixelRect? ActiveDisplayWorkAreaOverrideForTesting
+    {
+        get => _activeDisplayWorkAreaOverrideForTesting;
+        set => RunOnUi(() =>
+        {
+            _activeDisplayWorkAreaOverrideForTesting = value is { IsValid: true } v ? v : null;
+            CommitSceneChangeOnUi();
+        });
+    }
+
+    internal int ShapeLayerRebuildCountForTesting => RunOnUi(() => _shapeLayerCache.RebuildCount);
+    internal int LabelLayerRebuildCountForTesting => RunOnUi(() => _labelLayerCache.RebuildCount);
+    internal int PlatterLayerRebuildCountForTesting => RunOnUi(() => _platterLayerCache.RebuildCount);
+
+    internal UIElement? GetShapeVisualElementForTesting(string shapeId, string? canvasId = null, nint? displayHandle = null) => RunOnUi(() =>
+    {
+        var key = DrawnShapeSemanticKey.Create(shapeId, canvasId, displayHandle ?? (canvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null));
+        if (_shapeLayerCache.TryGetElement(key, out var el))
+            return el;
+        // Fallback match by normalized ID when caller omits explicit displayHandle
+        var match = _shapes.LastOrDefault(s => string.Equals(s.Id, shapeId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(s.CanvasId, canvasId, StringComparison.OrdinalIgnoreCase));
+        return match is not null && _shapeLayerCache.TryGetElement(match.SemanticKey, out var fallbackEl) ? fallbackEl : null;
+    });
+
+    internal FloatingLabelResolvedLayout? GetRenderedLabelLayoutForTesting(string labelId, FloatingLabelSource source = FloatingLabelSource.Ink) => RunOnUi(() =>
+    {
+        var item = _labels.LastOrDefault(l =>
+            l.Source == source &&
+            string.Equals(l.Id, labelId, StringComparison.OrdinalIgnoreCase));
+        if (item is null)
+            return (FloatingLabelResolvedLayout?)null;
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        return ResolveLabelLayoutPhysicalOnUi(item, m11, m22);
+    });
+
     public bool HasActiveClickRipples => RunOnUi(() => _clickEffectLayer.HasActiveRipples);
     internal bool IsClickEffectRenderingActiveForTesting => RunOnUi(() => _clickEffectLayer.IsRenderingLoopActive);
     internal AuroraClickEffectCanvas ClickEffectCanvasForTesting => _clickEffectLayer;
+    internal TransientEffectsOverlayWindow TransientEffectsWindowForTesting => _transientEffects;
+    internal long PersistentVisualRevisionForTesting => Volatile.Read(ref _persistentVisualRevision);
     internal InkCloseHoverController InkCloseControllerForTesting => _inkCloseController;
+
+    /// <summary>
+    /// Ensures any pending persistent overlay mutations (floating canvases, platters, committed shapes/ink/labels)
+    /// have completed a WPF Render pass + DWM vsync before model screenshot capture (PR #110).
+    /// Returns <c>true</c> if persistent annotations changed since the previous flush (signaling WGC to bypass stale cached BGRA).
+    /// Zero cost (0ms) when no persistent overlay changed since the last capture!
+    /// </summary>
+    public async Task<bool> EnsurePublishedForCaptureAsync(CancellationToken ct = default)
+    {
+        if (_isDisposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return false;
+
+        long rev = Volatile.Read(ref _persistentVisualRevision);
+        if (rev == Volatile.Read(ref _lastFlushedVisualRevision))
+            return false;
+
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            if (Dispatcher.CheckAccess())
+            {
+                UpdateLayout();
+            }
+            else
+            {
+                await Dispatcher.InvokeAsync(static () => { }, System.Windows.Threading.DispatcherPriority.Render, ct).Task.ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return false;
+        }
+
+        try { _ = DwmFlush(); } catch { /* Best-effort DWM composition barrier */ }
+        Volatile.Write(ref _lastFlushedVisualRevision, rev);
+        return true;
+    }
+
+    internal bool TryFindOverlappingDesktopInkContrast(
+        double pictureX,
+        double pictureY,
+        string text,
+        double? fontSize,
+        bool backgroundEnabled,
+        double pictureWidth,
+        nint? displayHandle,
+        string? excludeId,
+        out (string? Color, string? Background) inherited)
+    {
+        (string? Color, string? Background) found = default;
+        bool matched = RunOnUi(() =>
+        {
+            var candidateBounds = InkTextLayout.EstimatePictureBounds(
+                pictureX, pictureY, text, fontSize, backgroundEnabled, pictureWidth);
+            for (int i = _labels.Count - 1; i >= 0; i--)
+            {
+                var existing = _labels[i];
+                if (!existing.IsInkText || !string.IsNullOrWhiteSpace(existing.CanvasId))
+                    continue;
+                if (!string.IsNullOrWhiteSpace(excludeId) &&
+                    string.Equals(existing.Id, excludeId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (existing.DisplayHandle != displayHandle)
+                    continue;
+
+                var existingBounds = InkTextLayout.EstimatePictureBounds(
+                    existing.PictureX, existing.PictureY, existing.Text, existing.PictureFontSize, existing.BackgroundEnabled, existing.PictureWidth);
+                if (existingBounds.Intersects(candidateBounds))
+                {
+                    found = (existing.Color, existing.Background);
+                    return true;
+                }
+            }
+            return false;
+        });
+        inherited = found;
+        return matched;
+    }
 
     public void SyncOverlayState() => RunOnUi(CommitSceneChangeOnUi);
 
@@ -127,7 +333,7 @@ public sealed class DesktopCanvasWindow : Window
     /// first and only falling back to other displays if no match exists on the active display
     /// (aligned 1:1 with macOS PR #40 Issue #34 multi-display isolation).
     /// </summary>
-    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds) => RunOnUi(() =>
+    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds, bool pushUndo = true) => RunOnUi(() =>
     {
         if (shapeIds is null || shapeIds.Count == 0)
             return false;
@@ -146,7 +352,8 @@ public sealed class DesktopCanvasWindow : Window
                 (s.DisplayHandle == _activeDisplayHandle || s.DisplayHandle is null || s.DisplayHandle.Value == 0));
             if (activeMatch)
             {
-                PushShapeUndoSnapshotOnUi();
+                if (pushUndo)
+                    PushShapeUndoSnapshotOnUi();
                 int removed = _shapes.RemoveAll(s =>
                     normalized.Contains(s.Id) &&
                     (s.DisplayHandle == _activeDisplayHandle || s.DisplayHandle is null || s.DisplayHandle.Value == 0));
@@ -159,7 +366,8 @@ public sealed class DesktopCanvasWindow : Window
             bool fallbackMatch = _shapes.Any(s => normalized.Contains(s.Id));
             if (fallbackMatch)
             {
-                PushShapeUndoSnapshotOnUi();
+                if (pushUndo)
+                    PushShapeUndoSnapshotOnUi();
                 anyRemoved = _shapes.RemoveAll(s => normalized.Contains(s.Id)) > 0;
             }
         }
@@ -170,29 +378,34 @@ public sealed class DesktopCanvasWindow : Window
     });
 
     /// <summary>
-    /// Removes a dismissed floating label / ink text1 pill by ID (active display first, then fallback across displays).
+    /// Removes a dismissed floating label / ink text1 pill by ID and optional source
+    /// (active display first, then fallback across displays) so same-ID `.drawing` and `.ink` labels never cross-delete.
     /// </summary>
-    public bool RemoveLabel(string labelId) => RunOnUi(() =>
+    public bool RemoveLabel(string labelId, FloatingLabelSource? source = null) => RunOnUi(() =>
     {
         if (string.IsNullOrWhiteSpace(labelId))
             return false;
         string trimmed = labelId.Trim();
 
+        bool Matches(LabelSceneItem l) =>
+            string.Equals(l.Id, trimmed, StringComparison.OrdinalIgnoreCase) &&
+            (source is null || l.Source == source.Value);
+
         int idx = -1;
         if (_activeDisplayHandle != 0)
         {
             idx = _labels.FindLastIndex(l =>
-                string.Equals(l.Id, trimmed, StringComparison.OrdinalIgnoreCase) &&
+                Matches(l) &&
                 (l.DisplayHandle == _activeDisplayHandle || l.DisplayHandle is null || l.DisplayHandle.Value == 0));
         }
         if (idx < 0)
-            idx = _labels.FindLastIndex(l => string.Equals(l.Id, trimmed, StringComparison.OrdinalIgnoreCase));
+            idx = _labels.FindLastIndex(Matches);
         if (idx < 0)
             return false;
 
         var removed = _labels[idx];
         _labels.RemoveAt(idx);
-        _animatedLabelIds.Remove(removed.Id);
+        _animatedLabelKeys.Remove(removed.SemanticKey);
         _stashedFormalLabelsByStreamingId.Remove(removed.Id);
         StartExitForLabelsOnUi([removed]);
         CommitSceneChangeOnUi();
@@ -241,12 +454,15 @@ public sealed class DesktopCanvasWindow : Window
                     (int)Math.Round(ripple.ScreenX),
                     (int)Math.Round(ripple.ScreenY))));
 
-        EnsureOverlayWindowReadyOnUi();
-        SyncSurfaceBoundsOnUi();
+        _transientEffects.EnsureReadyAndSyncBoundsOnUi();
         _clickEffectLayer.AddRipple(ripple, displayBounds);
     });
 
-    public void ClearClickRipples() => RunOnUi(() => _clickEffectLayer.Clear());
+    public void ClearClickRipples() => RunOnUi(() =>
+    {
+        _clickEffectLayer.Clear();
+        _transientEffects.SyncVisibilityOnUi();
+    });
 
     internal void PruneExpiredClickRipples() => RunOnUi(() =>
     {
@@ -348,20 +564,13 @@ public sealed class DesktopCanvasWindow : Window
         _canvasLayer = CreateLayerCanvas();
         _platterLayer = CreateLayerCanvas();
         _shapeLayer = CreateLayerCanvas();
-        _highlightLayer = CreateLayerCanvas();
-        _clickEffectLayer = new AuroraClickEffectCanvas(
-            physToCanvasDip: (px, py) =>
-            {
-                var (m11, m22) = GetDeviceToDipScaleOnUi();
-                var pt = ToCanvasDip(px, py, m11, m22);
-                return (pt.X, pt.Y);
-            },
-            getDeviceToDipScale: GetDeviceToDipScaleOnUi,
-            getActiveDisplayBoundsPhysical: () => _activeDisplayBoundsPhys);
-        _clickEffectLayer.AllRipplesFinished += OnClickRipplesFinishedOnUi;
         _labelLayer = CreateLayerCanvas();
-        _exitingLabelLayer = CreateLayerCanvas();
         _cardLayer = CreateLayerCanvas();
+
+        _transientEffects = new TransientEffectsOverlayWindow(() => _activeDisplayBoundsPhys);
+        _highlightLayer = _transientEffects.HighlightLayer;
+        _clickEffectLayer = _transientEffects.ClickEffectLayer;
+        _exitingLabelLayer = _transientEffects.ExitingLabelLayer;
 
         _inkCloseController = new InkCloseHoverController(
             Dispatcher,
@@ -373,9 +582,12 @@ public sealed class DesktopCanvasWindow : Window
                 var (m11, m22) = GetDeviceToDipScaleOnUi();
                 double avg = (m11 + m22) * 0.5;
                 return avg > 0 ? 1.0 / avg : 1.0;
-            });
+            },
+            getActiveDisplayWorkAreaPhysical: GetActiveDisplayWorkAreaOverlayPhysicalOnUi,
+            getVisibleDesktopPlattersPhysical: GetVisibleDesktopPlatterRectsPhysicalOnUi);
         _inkCloseController.ShapeGroupDismissed += OnInkCloseShapeGroupDismissedOnUi;
         _inkCloseController.LabelDismissed += OnInkCloseLabelDismissedOnUi;
+        _inkCloseController.LabelDismissedWithSource += OnInkCloseLabelDismissedWithSourceOnUi;
 
         _rootGrid = new Grid
         {
@@ -386,19 +598,10 @@ public sealed class DesktopCanvasWindow : Window
         _rootGrid.Children.Add(_canvasLayer);
         _rootGrid.Children.Add(_platterLayer);
         _rootGrid.Children.Add(_shapeLayer);
-        _rootGrid.Children.Add(_highlightLayer);
-        _rootGrid.Children.Add(_clickEffectLayer);
         _rootGrid.Children.Add(_labelLayer);
-        _rootGrid.Children.Add(_exitingLabelLayer);
         _rootGrid.Children.Add(_cardLayer);
 
         Content = _rootGrid;
-    }
-
-    private void OnClickRipplesFinishedOnUi()
-    {
-        if (!_isDisposed && !HasAnyVisibleItems() && _activeWipeExits <= 0 && IsVisible)
-            Hide();
     }
 
     private void OnInkCloseShapeGroupDismissedOnUi(IReadOnlySet<string> canonicalIds)
@@ -409,25 +612,51 @@ public sealed class DesktopCanvasWindow : Window
             RemoveShapeGroup(canonicalIds);
     }
 
-    private void OnInkCloseLabelDismissedOnUi(string labelId)
+    private void OnInkCloseLabelDismissedOnUi(string labelId) =>
+        OnInkCloseLabelDismissedWithSourceOnUi(labelId, null);
+
+    private void OnInkCloseLabelDismissedWithSourceOnUi(string labelId, FloatingLabelSource? source)
     {
+        if (source is not null)
+        {
+            if (RemoveLabel(labelId, source))
+                return;
+        }
         if (LabelDismissed is { } handler)
             handler(labelId);
         else
-            RemoveLabel(labelId);
+            RemoveLabel(labelId, source);
     }
 
-    private IReadOnlyList<InkCloseShapeDescriptor> GetVisibleDesktopShapeDescriptorsOnUi() =>
-        _shapes
-            .Where(s => string.IsNullOrWhiteSpace(s.CanvasId) && IsShapeVisibleForActiveDisplay(s))
-            .Select(static s => s.ToCloseDescriptor())
-            .ToArray();
+    private IReadOnlyList<InkCloseShapeDescriptor> GetVisibleDesktopShapeDescriptorsOnUi()
+    {
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        double avg = (m11 + m22) * 0.5;
+        double dpiScale = avg > 0 ? 1.0 / avg : 1.0;
+        var visible = OverlayCollectionReconciler.Reconcile(
+            _shapes.Where(s => string.IsNullOrWhiteSpace(s.CanvasId) && IsShapeVisibleForActiveDisplay(s)).ToArray(),
+            static s => s.SemanticKey,
+            OverlayCollectionReconciler.MaxDrawnShapes);
+        return visible.Select(s => s.ToCloseDescriptor(dpiScale)).ToArray();
+    }
 
-    private IReadOnlyList<InkCloseLabelDescriptor> GetVisibleDesktopLabelDescriptorsOnUi() =>
-        _labels
-            .Where(l => string.IsNullOrWhiteSpace(l.CanvasId) && IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l))
-            .Select(static l => l.ToCloseDescriptor())
-            .ToArray();
+    private IReadOnlyList<InkCloseLabelDescriptor> GetVisibleDesktopLabelDescriptorsOnUi()
+    {
+        var visible = OverlayCollectionReconciler.Reconcile(
+            _labels.Where(l => string.IsNullOrWhiteSpace(l.CanvasId) && IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)).ToArray(),
+            static l => l.SemanticKey,
+            OverlayCollectionReconciler.MaxFloatingLabels);
+        return visible.Select(static l => l.ToCloseDescriptor()).ToArray();
+    }
+
+    private IReadOnlyList<OverlayRect> GetVisibleDesktopPlatterRectsPhysicalOnUi()
+    {
+        var visible = OverlayCollectionReconciler.Reconcile(
+            _platters.Where(p => string.IsNullOrWhiteSpace(p.CanvasId) && IsPlatterVisibleForActiveDisplay(p)).ToArray(),
+            static p => p.SemanticKey,
+            OverlayCollectionReconciler.MaxGlassPlatters);
+        return visible.Select(static p => new OverlayRect(p.X1, p.Y1, Math.Max(0, p.X2 - p.X1), Math.Max(0, p.Y2 - p.Y1))).ToArray();
+    }
 
     private OverlayRect GetActiveDisplayOverlayBoundsPhysicalOnUi()
     {
@@ -436,6 +665,21 @@ public sealed class DesktopCanvasWindow : Window
 
         var work = GetPrimaryWorkAreaPhysical();
         return OverlayRect.FromPixelRect(work);
+    }
+
+    private OverlayRect? GetActiveDisplayWorkAreaOverlayPhysicalOnUi()
+    {
+        if (_activeDisplayWorkAreaOverrideForTesting is { IsValid: true } testWork)
+            return OverlayRect.FromPixelRect(testWork);
+        if (_activeDisplayWorkAreaPhys is { IsValid: true } cachedWork)
+            return OverlayRect.FromPixelRect(cachedWork);
+        if (_activeDisplayHandle != 0 && ScreenCaptureService.TryGetMonitorWorkArea(_activeDisplayHandle, out var queried))
+        {
+            _activeDisplayWorkAreaPhys = queried;
+            return OverlayRect.FromPixelRect(queried);
+        }
+        var primary = GetPrimaryWorkAreaPhysical();
+        return primary.IsValid ? OverlayRect.FromPixelRect(primary) : null;
     }
 
     private static Canvas CreateLayerCanvas() => new()
@@ -461,7 +705,7 @@ public sealed class DesktopCanvasWindow : Window
         _isDisposed = true;
         UninstallLeftClickHookOnUi();
         _inkCloseController.Dispose();
-        _clickEffectLayer.Dispose();
+        _transientEffects.Dispose();
         base.OnClosed(e);
     }
 
@@ -640,10 +884,10 @@ public sealed class DesktopCanvasWindow : Window
                     if (isStreaming && !existing.IsStreaming)
                     {
                         stash ??= [];
-                        if (!stash.Any(s => string.Equals(s.Id, existing.Id, StringComparison.OrdinalIgnoreCase)))
+                        if (!stash.Any(s => s.SemanticKey == existing.SemanticKey))
                             stash.Add(existing);
                     }
-                    _animatedLabelIds.Remove(existing.Id);
+                    _animatedLabelKeys.Remove(existing.SemanticKey);
                     _labels.RemoveAt(i);
                 }
             }
@@ -659,9 +903,7 @@ public sealed class DesktopCanvasWindow : Window
             }
         }
 
-        int existingIndex = _labels.FindIndex(l =>
-            string.Equals(l.Id, id, StringComparison.OrdinalIgnoreCase) &&
-            (l.CanvasId != null || l.DisplayHandle == item.DisplayHandle));
+        int existingIndex = _labels.FindIndex(l => l.SemanticKey == item.SemanticKey);
         if (existingIndex >= 0)
         {
             _labels[existingIndex] = item;
@@ -669,8 +911,8 @@ public sealed class DesktopCanvasWindow : Window
         else
         {
             _labels.Add(item);
-            if (!_labelAppearTimesSec.ContainsKey(id))
-                _labelAppearTimesSec[id] = MonotonicNowSeconds();
+            if (!_labelAppearTimesSec.ContainsKey(item.SemanticKey))
+                _labelAppearTimesSec[item.SemanticKey] = MonotonicNowSeconds();
         }
 
         CommitSceneChangeOnUi();
@@ -694,7 +936,7 @@ public sealed class DesktopCanvasWindow : Window
         foreach (var item in departing)
         {
             _labels.Remove(item);
-            _animatedLabelIds.Remove(item.Id);
+            _animatedLabelKeys.Remove(item.SemanticKey);
         }
         RestoreStashedFormalLabelsOnUi(trimmed);
         if (departing.Count > 0)
@@ -718,7 +960,7 @@ public sealed class DesktopCanvasWindow : Window
         foreach (var item in departing)
         {
             _labels.Remove(item);
-            _animatedLabelIds.Remove(item.Id);
+            _animatedLabelKeys.Remove(item.SemanticKey);
             removedIds.Add(item.Id);
             RestoreStashedFormalLabelsOnUi(item.Id);
         }
@@ -737,7 +979,7 @@ public sealed class DesktopCanvasWindow : Window
             return;
         foreach (var prior in stashed)
         {
-            if (!_labels.Any(l => string.Equals(l.Id, prior.Id, StringComparison.OrdinalIgnoreCase)))
+            if (!_labels.Any(l => l.SemanticKey == prior.SemanticKey))
                 _labels.Add(prior);
         }
     }
@@ -767,7 +1009,7 @@ public sealed class DesktopCanvasWindow : Window
         foreach (var item in departing)
         {
             _labels.Remove(item);
-            _animatedLabelIds.Remove(item.Id);
+            _animatedLabelKeys.Remove(item.SemanticKey);
             _stashedFormalLabelsByStreamingId.Remove(item.Id);
             removedIds.Add(item.Id);
         }
@@ -800,7 +1042,7 @@ public sealed class DesktopCanvasWindow : Window
             if (hitRect.Contains(picX, picY))
             {
                 _labels.RemoveAt(i);
-                _animatedLabelIds.Remove(entry.Id);
+                _animatedLabelKeys.Remove(entry.SemanticKey);
                 _stashedFormalLabelsByStreamingId.Remove(entry.Id);
                 StartExitForLabelsOnUi([entry]);
                 CommitSceneChangeOnUi();
@@ -815,33 +1057,33 @@ public sealed class DesktopCanvasWindow : Window
 
     /// <summary>
     /// Plain left-click hit test in physical desktop pixel coordinates (used by the non-blocking WH_MOUSE_LL hook):
-    /// projects the physical click point back into each desktop `ink text1` entry's picture coordinate space.
+    /// uses the unified taskbar-clamped <see cref="FloatingLabelLayoutResolver"/> physical rect (aligned with PR #109)
+    /// so rendered pill bounds and click-to-dismiss hit testing never disagree near the taskbar or platters.
     /// </summary>
     public string? DismissDesktopInkTextAtPhysical(double physX, double physY, double tolerancePic = 8.0) => RunOnUi(() =>
     {
         if (!double.IsFinite(physX) || !double.IsFinite(physY))
             return null;
 
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        double avg = (m11 + m22) * 0.5;
+        double dpiScale = avg > 0 ? 1.0 / avg : 1.0;
+        double tolPhys = Math.Max(0.0, tolerancePic) * dpiScale;
+        var clickPt = new OverlayPoint(physX, physY);
+
         for (int i = _labels.Count - 1; i >= 0; i--)
         {
             var entry = _labels[i];
             if (!entry.IsInkText || !string.IsNullOrWhiteSpace(entry.CanvasId))
                 continue;
-            if (!InkTextLayout.IsAttachmentVisible(entry.AttachedAppPid, _activeExternalAppPid))
+            if (!IsLabelVisibleForActiveApp(entry) || !IsLabelVisibleForActiveDisplay(entry))
                 continue;
 
-            double scaleX = entry.DesktopWidth > 0 ? entry.PictureWidth / entry.DesktopWidth : 1.0;
-            double scaleY = entry.DesktopHeight > 0 ? entry.PictureHeight / entry.DesktopHeight : 1.0;
-            double picX = (physX - entry.DesktopLeft) * scaleX;
-            double picY = (physY - entry.DesktopTop) * scaleY;
-
-            var hitRect = InkTextLayout.EstimatePictureBounds(
-                entry.PictureX, entry.PictureY, entry.Text, entry.PictureFontSize, entry.BackgroundEnabled, entry.PictureWidth)
-                .Inflate(tolerancePic, tolerancePic);
-            if (hitRect.Contains(picX, picY))
+            var layout = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22);
+            if (layout.EstimatedRect.InsetBy(-tolPhys, -tolPhys).Contains(clickPt))
             {
                 _labels.RemoveAt(i);
-                _animatedLabelIds.Remove(entry.Id);
+                _animatedLabelKeys.Remove(entry.SemanticKey);
                 _stashedFormalLabelsByStreamingId.Remove(entry.Id);
                 StartExitForLabelsOnUi([entry]);
                 CommitSceneChangeOnUi();
@@ -880,7 +1122,7 @@ public sealed class DesktopCanvasWindow : Window
         if (removed == 0) return 0;
         var departing = _labels.ToList();
         _labels.Clear();
-        _animatedLabelIds.Clear();
+        _animatedLabelKeys.Clear();
         StartExitForLabelsOnUi(departing);
         CommitSceneChangeOnUi();
         return removed;
@@ -914,13 +1156,18 @@ public sealed class DesktopCanvasWindow : Window
             canvasId,
             displayHandle: canvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null);
 
-        int existingIndex = _shapes.FindIndex(s =>
-            string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase) &&
-            (s.CanvasId != null || s.DisplayHandle == item.DisplayHandle));
+        int existingIndex = _shapes.FindIndex(s => s.SemanticKey == item.SemanticKey);
         if (existingIndex >= 0)
+        {
+            var existing = _shapes[existingIndex];
+            if (item.Group is null && existing.Group is not null)
+                item.Group = existing.Group;
             _shapes[existingIndex] = item;
+        }
         else
+        {
             _shapes.Add(item);
+        }
 
         CommitSceneChangeOnUi();
         return id;
@@ -947,9 +1194,7 @@ public sealed class DesktopCanvasWindow : Window
             platterCanvasId,
             DisplayHandle: platterCanvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null);
 
-        int existingIndex = _platters.FindIndex(p =>
-            string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase) &&
-            (p.CanvasId != null || p.DisplayHandle == item.DisplayHandle));
+        int existingIndex = _platters.FindIndex(p => p.SemanticKey == item.SemanticKey);
         if (existingIndex >= 0)
             _platters[existingIndex] = item;
         else
@@ -1071,7 +1316,7 @@ public sealed class DesktopCanvasWindow : Window
                     {
                         _labels.RemoveAll(l => string.Equals(l.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
                         foreach (var l in removedLabels)
-                            _animatedLabelIds.Remove(l.Id);
+                            _animatedLabelKeys.Remove(l.SemanticKey);
                     }
                     _platters.RemoveAll(p => string.Equals(p.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
                     CommitSceneChangeOnUi();
@@ -1145,6 +1390,7 @@ public sealed class DesktopCanvasWindow : Window
                     {
                         for (int p = 0; p < s.Points.Count; p++)
                             s.Points[p] = (s.Points[p].X + dx, s.Points[p].Y + dy);
+                        s.MarkMutated();
                     }
                     for (int l = 0; l < _labels.Count; l++)
                     {
@@ -1199,6 +1445,7 @@ public sealed class DesktopCanvasWindow : Window
                     {
                         for (int p = 0; p < s.Points.Count; p++)
                             s.Points[p] = (target.X + (s.Points[p].X - target.X) * sx, target.Y + (s.Points[p].Y - target.Y) * sy);
+                        s.MarkMutated();
                     }
                     for (int l = 0; l < _labels.Count; l++)
                     {
@@ -1346,6 +1593,7 @@ public sealed class DesktopCanvasWindow : Window
                 var p = shape.Points[i];
                 shape.Points[i] = (p.X + dx, p.Y + dy);
             }
+            shape.MarkMutated();
         }
 
         CommitSceneChangeOnUi();
@@ -1381,6 +1629,7 @@ public sealed class DesktopCanvasWindow : Window
 
             if (shape.Radius.HasValue)
                 shape.Radius = shape.Radius.Value * clampedFactor;
+            shape.MarkMutated();
         }
 
         CommitSceneChangeOnUi();
@@ -1453,7 +1702,7 @@ public sealed class DesktopCanvasWindow : Window
                 _highlights.Clear();
                 _cards.Clear();
                 _labels.Clear();
-                _animatedLabelIds.Clear();
+                _animatedLabelKeys.Clear();
                 _labelAppearTimesSec.Clear();
                 _stashedFormalLabelsByStreamingId.Clear();
                 _shapes.Clear();
@@ -1479,7 +1728,7 @@ public sealed class DesktopCanvasWindow : Window
                 if (_labels.Count > 0)
                     StartExitForLabelsOnUi(_labels.ToList());
                 _labels.Clear();
-                _animatedLabelIds.Clear();
+                _animatedLabelKeys.Clear();
                 _labelAppearTimesSec.Clear();
                 _stashedFormalLabelsByStreamingId.Clear();
                 break;
@@ -1558,13 +1807,15 @@ public sealed class DesktopCanvasWindow : Window
     private bool IsPlatterVisibleForActiveDisplay(PlatterSceneItem platter) =>
         MatchesActiveDisplay(platter.DisplayHandle, platter.CanvasId);
 
-    private bool HasAnyVisibleItems() =>
-        _highlights.Count > 0 || _cards.Count > 0 ||
+    private bool HasPersistentVisibleItems() =>
+        _cards.Count > 0 ||
         _labels.Any(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)) ||
         _shapes.Any(IsShapeVisibleForActiveDisplay) ||
         _platters.Any(IsPlatterVisibleForActiveDisplay) ||
-        _canvases.Count > 0 ||
-        _clickEffectLayer.HasActiveRipples;
+        _canvases.Count > 0;
+
+    private bool HasAnyVisibleItems() =>
+        HasPersistentVisibleItems() || _highlights.Count > 0 || _clickEffectLayer.HasActiveRipples;
 
     private bool IsLabelVisibleForActiveApp(LabelSceneItem label) =>
         !label.IsInkText ||
@@ -1580,17 +1831,23 @@ public sealed class DesktopCanvasWindow : Window
             _labels.Any(l => string.IsNullOrWhiteSpace(l.CanvasId) && IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l));
         _inkCloseController.SyncMonitor(hasHoverCloseTargets);
 
-        if (!HasAnyVisibleItems())
+        bool hasPersistent = HasPersistentVisibleItems();
+        if (!hasPersistent)
         {
-            ClearVisualLayersOnUi();
-            if (IsVisible && _activeWipeExits <= 0)
+            ClearPersistentVisualLayersOnUi();
+            if (IsVisible)
                 Hide();
-            return;
         }
+        else
+        {
+            EnsureOverlayWindowReadyOnUi();
+            SyncSurfaceBoundsOnUi();
+            RenderPersistentSceneOnUi();
+        }
+        Interlocked.Increment(ref _persistentVisualRevision);
 
-        EnsureOverlayWindowReadyOnUi();
-        SyncSurfaceBoundsOnUi();
-        RenderSceneOnUi();
+        RenderTransientHighlightsOnUi();
+        _transientEffects.SyncVisibilityOnUi();
     }
 
     private void UpdateLeftClickHookOnUi()
@@ -1722,45 +1979,118 @@ public sealed class DesktopCanvasWindow : Window
     private static double ToDipLength(double physLength, double m11, double m22) =>
         physLength * ((m11 + m22) * 0.5);
 
-    private void ClearVisualLayersOnUi()
+    private void ClearPersistentVisualLayersOnUi()
     {
-        _canvasLayer.Children.Clear();
-        _platterLayer.Children.Clear();
-        _shapeLayer.Children.Clear();
-        _highlightLayer.Children.Clear();
-        _labelLayer.Children.Clear();
+        _canvasLayerCache.Clear(_canvasLayer);
+        _platterLayerCache.Clear(_platterLayer);
+        _shapeLayerCache.Clear(_shapeLayer);
+        _labelLayerCache.Clear(_labelLayer);
         _cardLayer.Children.Clear();
     }
 
     private void RenderSceneOnUi()
     {
-        ClearVisualLayersOnUi();
-        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        RenderPersistentSceneOnUi();
+        RenderTransientHighlightsOnUi();
+    }
 
-        foreach (var canvas in _canvases)
-            RenderWhiteboardCanvas(canvas, m11, m22);
-
-        foreach (var platter in _platters)
-        {
-            if (IsPlatterVisibleForActiveDisplay(platter))
-                RenderPlatter(platter, m11, m22);
-        }
-
-        foreach (var shape in _shapes)
-        {
-            if (IsShapeVisibleForActiveDisplay(shape))
-                RenderShape(shape, m11, m22);
-        }
-
+    private void RenderTransientHighlightsOnUi()
+    {
+        _highlightLayer.Children.Clear();
+        if (_highlights.Count == 0)
+            return;
+        _transientEffects.EnsureReadyAndSyncBoundsOnUi();
+        var (m11, m22) = _transientEffects.GetDeviceToDipScale();
         foreach (var hl in _highlights)
             RenderHighlight(hl, m11, m22);
+    }
 
-        foreach (var label in _labels)
+    private string SurfaceFingerprint(double m11, double m22) =>
+        FormattableString.Invariant($"{_surfaceOriginPhysX},{_surfaceOriginPhysY}|{m11:G9},{m22:G9}");
+
+    private static string BuildShapeFingerprint(ShapeSceneItem item, string surfaceFp)
+    {
+        var sb = new StringBuilder(96);
+        sb.Append(surfaceFp).Append('|').Append(item.Kind).Append('|').Append(item.Revision)
+          .Append('|').Append(item.Color).Append('|').Append(item.Fill)
+          .Append('|').Append(item.StrokeWidth.ToString("G9", CultureInfo.InvariantCulture))
+          .Append('|').Append(item.Radius?.ToString("G9", CultureInfo.InvariantCulture))
+          .Append('|').Append(item.StartAngle?.ToString("G9", CultureInfo.InvariantCulture))
+          .Append('|').Append(item.EndAngle?.ToString("G9", CultureInfo.InvariantCulture))
+          .Append('|').Append(item.Points.Count);
+        foreach (var pt in item.Points)
         {
-            if (IsLabelVisibleForActiveApp(label) && IsLabelVisibleForActiveDisplay(label))
-                RenderLabel(label, m11, m22);
+            sb.Append(';').Append(pt.X.ToString("G9", CultureInfo.InvariantCulture))
+              .Append(',').Append(pt.Y.ToString("G9", CultureInfo.InvariantCulture));
         }
+        return sb.ToString();
+    }
 
+    private void RenderPersistentSceneOnUi()
+    {
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        string surfaceFp = SurfaceFingerprint(m11, m22);
+
+        // 1. Incrementally reconcile floating canvases in canonical z-order
+        var canvasDesired = new List<(string, string, Func<bool, UIElement>)>(_canvases.Count);
+        foreach (var canvas in _canvases)
+        {
+            var captured = canvas;
+            string fp = FormattableString.Invariant(
+                $"{surfaceFp}|{captured.Id}|{captured.Title}|{captured.X:G9},{captured.Y:G9},{captured.Width:G9},{captured.Height:G9}|{captured.IsFocused}");
+            canvasDesired.Add((captured.Id.ToLowerInvariant(), fp, _ => BuildWhiteboardCanvasElement(captured, m11, m22)));
+        }
+        _canvasLayerCache.Reconcile(_canvasLayer, canvasDesired);
+
+        // 2. Incrementally reconcile glass platters (16-item deterministic latest suffix cap, PR #109)
+        var visiblePlatters = OverlayCollectionReconciler.Reconcile(
+            _platters.Where(IsPlatterVisibleForActiveDisplay).ToArray(),
+            static p => p.SemanticKey,
+            OverlayCollectionReconciler.MaxGlassPlatters);
+        var platterDesired = new List<(GlassPlatterSemanticKey, string, Func<bool, UIElement>)>(visiblePlatters.Count);
+        foreach (var platter in visiblePlatters)
+        {
+            var captured = platter;
+            string fp = FormattableString.Invariant(
+                $"{surfaceFp}|{captured.X1:G9},{captured.Y1:G9},{captured.X2:G9},{captured.Y2:G9}|{captured.Tint}|{captured.CornerRadius:G9}");
+            platterDesired.Add((captured.SemanticKey, fp, _ => BuildPlatterElement(captured, m11, m22)));
+        }
+        _platterLayerCache.Reconcile(_platterLayer, platterDesired);
+
+        // 3. Incrementally reconcile shapes & ink strokes (512-item deterministic latest suffix cap, PR #109)
+        var visibleShapes = OverlayCollectionReconciler.Reconcile(
+            _shapes.Where(IsShapeVisibleForActiveDisplay).ToArray(),
+            static s => s.SemanticKey,
+            OverlayCollectionReconciler.MaxDrawnShapes);
+        var shapeDesired = new List<(DrawnShapeSemanticKey, string, Func<bool, UIElement>)>(visibleShapes.Count);
+        foreach (var shape in visibleShapes)
+        {
+            if (shape.Points.Count == 0)
+                continue;
+            var captured = shape;
+            string fp = BuildShapeFingerprint(captured, surfaceFp);
+            shapeDesired.Add((captured.SemanticKey, fp, _ => BuildShapeElement(captured, m11, m22)));
+        }
+        _shapeLayerCache.Reconcile(_shapeLayer, shapeDesired);
+
+        // 4. Incrementally reconcile floating labels & ink text1 pills (48-item cap, keyed by (Source, Id, Canvas, Display))
+        var visibleLabels = OverlayCollectionReconciler.Reconcile(
+            _labels.Where(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)).ToArray(),
+            static l => l.SemanticKey,
+            OverlayCollectionReconciler.MaxFloatingLabels);
+        var labelDesired = new List<(FloatingLabelSemanticKey, string, Func<bool, UIElement>)>(visibleLabels.Count);
+        foreach (var label in visibleLabels)
+        {
+            var captured = label;
+            var layout = ResolveLabelLayoutPhysicalOnUi(captured, m11, m22);
+            string fp = FormattableString.Invariant(
+                $"{surfaceFp}|{captured.Text}|{captured.Color}|{captured.Style}|{captured.Size:G9}|{captured.Emphasized}|{captured.Background}|{captured.IsStreaming}|{layout.AnchorX:G9},{layout.AnchorY:G9},{layout.MaxTextWidth:G9}");
+            labelDesired.Add((captured.SemanticKey, fp, isNew => BuildPositionedLabelElement(captured, layout, m11, m22, isNew)));
+        }
+        _labelLayerCache.Reconcile(_labelLayer, labelDesired);
+
+        // 5. Info cards stack
+        _cardLayer.Children.Clear();
         if (_cards.Count > 0)
             RenderCardStack(m11, m22);
     }
@@ -1798,7 +2128,7 @@ public sealed class DesktopCanvasWindow : Window
         return ((double, double, double, bool)?)null;
     });
 
-    private void RenderWhiteboardCanvas(CanvasSceneItem item, double m11, double m22)
+    private UIElement BuildWhiteboardCanvasElement(CanvasSceneItem item, double m11, double m22)
     {
         var origin = ToCanvasDip(item.X, item.Y, m11, m22);
         double w = Math.Max(120, item.Width * m11);
@@ -1907,10 +2237,10 @@ public sealed class DesktopCanvasWindow : Window
 
         Canvas.SetLeft(host, origin.X);
         Canvas.SetTop(host, origin.Y);
-        _canvasLayer.Children.Add(host);
+        return host;
     }
 
-    private void RenderPlatter(PlatterSceneItem item, double m11, double m22)
+    private UIElement BuildPlatterElement(PlatterSceneItem item, double m11, double m22)
     {
         var topLeft = ToCanvasDip(item.X1, item.Y1, m11, m22);
         var bottomRight = ToCanvasDip(item.X2, item.Y2, m11, m22);
@@ -1993,13 +2323,13 @@ public sealed class DesktopCanvasWindow : Window
 
         Canvas.SetLeft(host, topLeft.X);
         Canvas.SetTop(host, topLeft.Y);
-        _platterLayer.Children.Add(host);
+        return host;
     }
 
-    private void RenderShape(ShapeSceneItem item, double m11, double m22)
+    private UIElement BuildShapeElement(ShapeSceneItem item, double m11, double m22)
     {
         if (item.Points.Count == 0)
-            return;
+            return new Canvas { IsHitTestVisible = false };
 
         Color strokeColor = ParseOverlayColor(item.Color);
         Brush strokeBrush = new SolidColorBrush(strokeColor);
@@ -2019,7 +2349,7 @@ public sealed class DesktopCanvasWindow : Window
             {
                 if (item.Kind == "fill" && pts.Count >= 3)
                 {
-                    var poly = new Polygon
+                    return new Polygon
                     {
                         Points = new PointCollection(pts),
                         Fill = fillBrush ?? new SolidColorBrush(Color.FromArgb(0x55, strokeColor.R, strokeColor.G, strokeColor.B)),
@@ -2027,8 +2357,6 @@ public sealed class DesktopCanvasWindow : Window
                         StrokeThickness = strokeDip,
                         StrokeLineJoin = PenLineJoin.Round
                     };
-                    _shapeLayer.Children.Add(poly);
-                    break;
                 }
 
                 var rect = ComputeBoundingRect(pts);
@@ -2044,8 +2372,7 @@ public sealed class DesktopCanvasWindow : Window
                 };
                 Canvas.SetLeft(shape, rect.Left);
                 Canvas.SetTop(shape, rect.Top);
-                _shapeLayer.Children.Add(shape);
-                break;
+                return shape;
             }
 
             case "circle":
@@ -2088,8 +2415,7 @@ public sealed class DesktopCanvasWindow : Window
                 };
                 Canvas.SetLeft(ellipse, left);
                 Canvas.SetTop(ellipse, top);
-                _shapeLayer.Children.Add(ellipse);
-                break;
+                return ellipse;
             }
 
             case "arc":
@@ -2119,8 +2445,7 @@ public sealed class DesktopCanvasWindow : Window
                     };
                     Canvas.SetLeft(full, center.X - rDip);
                     Canvas.SetTop(full, center.Y - rDip);
-                    _shapeLayer.Children.Add(full);
-                    break;
+                    return full;
                 }
 
                 double startRad = startDeg * Math.PI / 180.0;
@@ -2137,7 +2462,7 @@ public sealed class DesktopCanvasWindow : Window
                     sweepDirection: sweep >= 0 ? SweepDirection.Clockwise : SweepDirection.Counterclockwise,
                     isStroked: true));
 
-                var path = new WpfPath
+                return new WpfPath
                 {
                     Data = new PathGeometry { Figures = { figure } },
                     Stroke = strokeBrush,
@@ -2146,17 +2471,12 @@ public sealed class DesktopCanvasWindow : Window
                     StrokeEndLineCap = PenLineCap.Round,
                     Fill = fillBrush
                 };
-                _shapeLayer.Children.Add(path);
-                break;
             }
 
             case "arrow":
             {
                 if (pts.Count < 2)
-                {
-                    RenderSingleDot(pts[0], strokeDip, strokeBrush);
-                    break;
-                }
+                    return BuildSingleDotElement(pts[0], strokeDip, strokeBrush);
 
                 Point tip = pts[^1];
                 Point prev = pts[^2];
@@ -2183,6 +2503,7 @@ public sealed class DesktopCanvasWindow : Window
                     shaftPts[^1] = new Point(tip.X - ux * headLen * 0.65, tip.Y - uy * headLen * 0.65);
                 }
 
+                var container = new Canvas { IsHitTestVisible = false };
                 var shaft = new Polyline
                 {
                     Points = shaftPts,
@@ -2192,7 +2513,7 @@ public sealed class DesktopCanvasWindow : Window
                     StrokeEndLineCap = PenLineCap.Flat,
                     StrokeLineJoin = PenLineJoin.Round
                 };
-                _shapeLayer.Children.Add(shaft);
+                container.Children.Add(shaft);
 
                 const double headSpread = 26.0 * Math.PI / 180.0;
                 var wingLeft = new Point(
@@ -2207,8 +2528,8 @@ public sealed class DesktopCanvasWindow : Window
                     Points = new PointCollection { tip, wingLeft, wingRight },
                     Fill = strokeBrush
                 };
-                _shapeLayer.Children.Add(head);
-                break;
+                container.Children.Add(head);
+                return container;
             }
 
             case "pen":
@@ -2221,11 +2542,15 @@ public sealed class DesktopCanvasWindow : Window
             case "freehand":
             case "stroke":
             {
-                if (pts.Count == 1)
-                {
-                    RenderSingleDot(pts[0], strokeDip, strokeBrush);
-                    break;
-                }
+                var dipPairs = new List<(double X, double Y)>(pts.Count);
+                foreach (var p in pts)
+                    dipPairs.Add((p.X, p.Y));
+
+                var penGeom = InkPenGeometryResolver.Resolve(dipPairs, strokeDip, scaleFactor: 1.0);
+                if (penGeom.Kind == InkPenGeometryKind.Empty)
+                    return new Canvas { IsHitTestVisible = false };
+                if (penGeom.Kind == InkPenGeometryKind.Dot)
+                    return BuildSingleDotElement(new Point(penGeom.CenterX, penGeom.CenterY), penGeom.Diameter, strokeBrush);
 
                 var figure = new PathFigure { StartPoint = pts[0], IsClosed = false };
                 if (pts.Count == 2)
@@ -2244,7 +2569,7 @@ public sealed class DesktopCanvasWindow : Window
                     figure.Segments.Add(new LineSegment(pts[^1], isStroked: true));
                 }
 
-                var penPath = new WpfPath
+                return new WpfPath
                 {
                     Data = new PathGeometry { Figures = { figure } },
                     Stroke = strokeBrush,
@@ -2253,13 +2578,11 @@ public sealed class DesktopCanvasWindow : Window
                     StrokeEndLineCap = PenLineCap.Round,
                     StrokeLineJoin = PenLineJoin.Round
                 };
-                _shapeLayer.Children.Add(penPath);
-                break;
             }
 
             case "polygon":
             {
-                var polygon = new Polygon
+                return new Polygon
                 {
                     Points = new PointCollection(pts),
                     Stroke = strokeBrush,
@@ -2267,8 +2590,6 @@ public sealed class DesktopCanvasWindow : Window
                     StrokeLineJoin = PenLineJoin.Round,
                     Fill = fillBrush
                 };
-                _shapeLayer.Children.Add(polygon);
-                break;
             }
 
             case "line":
@@ -2276,12 +2597,9 @@ public sealed class DesktopCanvasWindow : Window
             default:
             {
                 if (pts.Count == 1)
-                {
-                    RenderSingleDot(pts[0], strokeDip, strokeBrush);
-                    break;
-                }
+                    return BuildSingleDotElement(pts[0], strokeDip, strokeBrush);
 
-                var polyline = new Polyline
+                return new Polyline
                 {
                     Points = new PointCollection(pts),
                     Stroke = strokeBrush,
@@ -2291,19 +2609,17 @@ public sealed class DesktopCanvasWindow : Window
                     StrokeLineJoin = PenLineJoin.Round,
                     Fill = fillBrush
                 };
-                _shapeLayer.Children.Add(polyline);
-                break;
             }
         }
     }
 
-    private void RenderSingleDot(Point center, double strokeDip, Brush brush)
+    private static UIElement BuildSingleDotElement(Point center, double diameterDip, Brush brush)
     {
-        double d = Math.Max(4.0, strokeDip);
+        double d = Math.Max(InkPenGeometryResolver.MinDotDiameter, diameterDip);
         var dot = new Ellipse { Width = d, Height = d, Fill = brush };
         Canvas.SetLeft(dot, center.X - d * 0.5);
         Canvas.SetTop(dot, center.Y - d * 0.5);
-        _shapeLayer.Children.Add(dot);
+        return dot;
     }
 
     private static Brush? ResolveFillBrush(string kind, string? fillToken, Color strokeColor)
@@ -2330,8 +2646,12 @@ public sealed class DesktopCanvasWindow : Window
 
     private void RenderHighlight(HighlightSceneItem item, double m11, double m22)
     {
-        var topLeft = ToCanvasDip(item.X1, item.Y1, m11, m22);
-        var bottomRight = ToCanvasDip(item.X2, item.Y2, m11, m22);
+        var topLeft = new Point(
+            (item.X1 - _transientEffects.SurfaceOriginPhysX) * m11,
+            (item.Y1 - _transientEffects.SurfaceOriginPhysY) * m22);
+        var bottomRight = new Point(
+            (item.X2 - _transientEffects.SurfaceOriginPhysX) * m11,
+            (item.Y2 - _transientEffects.SurfaceOriginPhysY) * m22);
         double w = Math.Max(8, bottomRight.X - topLeft.X);
         double h = Math.Max(8, bottomRight.Y - topLeft.Y);
 
@@ -2398,10 +2718,68 @@ public sealed class DesktopCanvasWindow : Window
 
     internal const double CanvasTitleBarTopInset = 34.0;
 
-    private void RenderLabel(LabelSceneItem item, double m11, double m22)
+    private FloatingLabelResolvedLayout ResolveLabelLayoutPhysicalOnUi(LabelSceneItem item, double m11, double m22)
     {
-        var (visual, pos) = BuildLabelVisual(item, m11, m22);
-        if (_animatedLabelIds.Add(item.Id))
+        double avg = (m11 + m22) * 0.5;
+        double dpiScale = avg > 0 ? 1.0 / avg : 1.0;
+        var (baseSize, _) = ResolveTypography(item.Style);
+        double fontSize = item.Size is > 0 && double.IsFinite(item.Size.Value)
+            ? Math.Clamp(item.Size.Value, 8.0, 120.0)
+            : baseSize;
+
+        if (!string.IsNullOrWhiteSpace(item.CanvasId))
+        {
+            var canvas = _canvases.FirstOrDefault(c => c.Id.Equals(item.CanvasId, StringComparison.OrdinalIgnoreCase));
+            if (canvas != null)
+            {
+                var canvasBounds = new OverlayRect(canvas.X, canvas.Y, Math.Max(120, canvas.Width), Math.Max(90, canvas.Height));
+                var canvasPlatters = _platters
+                    .Where(p => string.Equals(p.CanvasId, canvas.Id, StringComparison.OrdinalIgnoreCase))
+                    .Select(static p => new OverlayRect(p.X1, p.Y1, Math.Max(0, p.X2 - p.X1), Math.Max(0, p.Y2 - p.Y1)))
+                    .ToArray();
+                return FloatingLabelLayoutResolver.ResolveLayout(
+                    text: item.Text,
+                    rawX: item.X,
+                    rawY: item.Y,
+                    fontSize: fontSize,
+                    backgroundEnabled: item.BackgroundEnabled,
+                    anchorTopLeft: true,
+                    displayBounds: canvasBounds,
+                    workAreaBounds: null,
+                    clampToDesktopInsets: false,
+                    topInset: CanvasTitleBarTopInset,
+                    platterRects: canvasPlatters,
+                    scaleFactor: dpiScale);
+            }
+        }
+
+        var displayBounds = GetActiveDisplayOverlayBoundsPhysicalOnUi();
+        var workArea = GetActiveDisplayWorkAreaOverlayPhysicalOnUi();
+        var desktopPlatters = GetVisibleDesktopPlatterRectsPhysicalOnUi();
+        return FloatingLabelLayoutResolver.ResolveLayout(
+            text: item.Text,
+            rawX: item.X,
+            rawY: item.Y,
+            fontSize: fontSize,
+            backgroundEnabled: item.BackgroundEnabled,
+            anchorTopLeft: true,
+            displayBounds: displayBounds,
+            workAreaBounds: workArea,
+            clampToDesktopInsets: true,
+            topInset: 0.0,
+            platterRects: desktopPlatters,
+            scaleFactor: dpiScale);
+    }
+
+    private UIElement BuildPositionedLabelElement(
+        LabelSceneItem item,
+        FloatingLabelResolvedLayout layout,
+        double m11,
+        double m22,
+        bool isNew)
+    {
+        var (visual, pos) = BuildLabelVisual(item, layout, m11, m22);
+        if (isNew && _animatedLabelKeys.Add(item.SemanticKey))
         {
             visual.Opacity = 0.0;
             visual.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, new Duration(TimeSpan.FromMilliseconds(160))));
@@ -2409,24 +2787,17 @@ public sealed class DesktopCanvasWindow : Window
 
         Canvas.SetLeft(visual, pos.X);
         Canvas.SetTop(visual, pos.Y);
-        _labelLayer.Children.Add(visual);
+        return visual;
     }
 
-    private (FrameworkElement Visual, Point Position) BuildLabelVisual(LabelSceneItem item, double m11, double m22)
+    private (FrameworkElement Visual, Point Position) BuildLabelVisual(
+        LabelSceneItem item,
+        FloatingLabelResolvedLayout? precomputedLayout,
+        double m11,
+        double m22)
     {
-        var pos = ToCanvasDip(item.X, item.Y, m11, m22);
-        // Inset labels inside floating whiteboard canvases below the 34pt title bar (macOS 966ab77).
-        if (!string.IsNullOrWhiteSpace(item.CanvasId))
-        {
-            var canvas = _canvases.FirstOrDefault(c => c.Id.Equals(item.CanvasId, StringComparison.OrdinalIgnoreCase));
-            if (canvas != null)
-            {
-                var canvasOrigin = ToCanvasDip(canvas.X, canvas.Y, m11, m22);
-                double minY = canvasOrigin.Y + CanvasTitleBarTopInset;
-                if (pos.Y < minY)
-                    pos = new Point(pos.X, minY);
-            }
-        }
+        var layout = precomputedLayout ?? ResolveLabelLayoutPhysicalOnUi(item, m11, m22);
+        var pos = ToCanvasDip(layout.AnchorX, layout.AnchorY, m11, m22);
         var (baseSize, baseWeight) = ResolveTypography(item.Style);
         double fontSize = item.Size is > 0 && double.IsFinite(item.Size.Value)
             ? Math.Clamp(item.Size.Value, 8.0, 120.0)
@@ -2444,9 +2815,8 @@ public sealed class DesktopCanvasWindow : Window
             ? defaultTextColor
             : ParseOverlayColor(item.Color, defaultTextColor);
 
-        // Fit-content max width scales past 520pt for enlarged fonts up to 120pt (macOS 2263f1f & b14129f).
-        // Empty streaming pill uses a single-space blueprint height while entrance choreography plays (PR #50).
-        double maxTextWidth = Math.Max(520.0, fontSize * 8.0);
+        // Unified taskbar- and platter-safe MaxWidth from FloatingLabelLayoutResolver (macOS PR #109).
+        double maxTextWidth = Math.Max(48.0, layout.MaxTextWidth * m11);
         string displayText = item.IsStreaming && string.IsNullOrEmpty(item.Text) ? " " : item.Text;
         var textBlock = new TextBlock
         {
@@ -2536,19 +2906,24 @@ public sealed class DesktopCanvasWindow : Window
     /// </summary>
     private void StartExitForLabelsOnUi(List<LabelSceneItem> departing)
     {
-        if (departing.Count == 0 || !IsVisible)
+        if (departing.Count == 0 || (!IsVisible && !_transientEffects.IsVisible))
             return;
 
+        _transientEffects.EnsureReadyAndSyncBoundsOnUi();
         double now = MonotonicNowSeconds();
-        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        var (m11, m22) = _transientEffects.GetDeviceToDipScale();
         foreach (var item in departing)
         {
-            double? appearTime = _labelAppearTimesSec.Remove(item.Id, out double firstSeen) ? firstSeen : null;
+            double? appearTime = _labelAppearTimesSec.Remove(item.SemanticKey, out double firstSeen) ? firstSeen : null;
             double elapsedAtCancel = appearTime.HasValue ? Math.Max(0.0, now - appearTime.Value) : 0.0;
             bool useStreamingCancelFade = item.IsStreaming ||
                 (item.IsInkText && appearTime.HasValue && elapsedAtCancel < InkTextPillTiming.Default.MiniPillEnd);
 
-            var (visual, pos) = BuildLabelVisual(item, m11, m22);
+            var layout = ResolveLabelLayoutPhysicalOnUi(item, m11, m22);
+            var (visual, _) = BuildLabelVisual(item, layout, m11, m22);
+            var pos = new Point(
+                (layout.AnchorX - _transientEffects.SurfaceOriginPhysX) * m11,
+                (layout.AnchorY - _transientEffects.SurfaceOriginPhysY) * m22);
             visual.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             double w = Math.Max(24.0, visual.DesiredSize.Width + 16.0);
             double h = Math.Max(16.0, visual.DesiredSize.Height + 16.0);
@@ -2571,8 +2946,8 @@ public sealed class DesktopCanvasWindow : Window
                 {
                     _exitingLabelLayer.Children.Remove(visual);
                     _activeWipeExits = Math.Max(0, _activeWipeExits - 1);
-                    if (!_isDisposed && !HasAnyVisibleItems() && _activeWipeExits == 0 && IsVisible)
-                        Hide();
+                    if (!_isDisposed)
+                        _transientEffects.SyncVisibilityOnUi();
                 };
                 visual.BeginAnimation(OpacityProperty, fade);
                 scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrinkX);
@@ -2590,8 +2965,8 @@ public sealed class DesktopCanvasWindow : Window
                 {
                     _exitingLabelLayer.Children.Remove(visual);
                     _activeWipeExits = Math.Max(0, _activeWipeExits - 1);
-                    if (!_isDisposed && !HasAnyVisibleItems() && _activeWipeExits == 0 && IsVisible)
-                        Hide();
+                    if (!_isDisposed)
+                        _transientEffects.SyncVisibilityOnUi();
                 };
                 clip.BeginAnimation(RectangleGeometry.RectProperty, wipe);
             }
@@ -3144,6 +3519,9 @@ public sealed class DesktopCanvasWindow : Window
         public int Right;
         public int Bottom;
     }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern int GetWindowLongW(nint hwnd, int index);

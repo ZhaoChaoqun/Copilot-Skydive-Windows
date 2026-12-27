@@ -239,6 +239,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         sb.AppendLine("- Dragging: `drag` is retired — compose `move X1,Y1`, `hold left`, `move X2,Y2`, `release`.");
         sb.AppendLine("- Workspace notes (`notes.md`, `memory.md`, `preferences.md`, `taskN/notes.md`) use `*** Begin Patch` / `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** End Patch`; when the user explicitly asks to remember a preference or durable fact, update `memory.md` or `preferences.md` via `*** Begin Patch`.");
         sb.AppendLine("- Visual replies: avoid placing overlays inside `Composer rect`; default to `ink text1` fit-content pills for on-screen callouts and use `platter` + `label` only for structured multi-item cards; run `clear` (or reuse `label id`) before resizing/replacing text.");
+        sb.AppendLine("- Visible overlays & canvases: floating canvases, glass platters, and committed desktop drawings (including answers) are visible in screenshots. Check existing marks and text before drawing to avoid duplicates. Never click your own decorations or labels, and never click your Canvas title bar, header, or close/clear buttons — use `canvas close`, `canvas clear`, `canvas move`, or `canvas resize` instead.");
         sb.AppendLine("- Brief progress narration: put any brief natural-language progress narration on its own separate line followed by a newline (\\n) before the first command (e.g., `Checking the window.`) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; keep it to one short sentence, never multi-paragraph prose.");
         sb.AppendLine("- Launch apps naturally via Windows Search (hotkey search / sleep 250 / text AppName / press return / sleep 800) or click visible icons; open URLs via browser address bar (hotkey ctrl+l / text https://... / press return). Never emit backticks, code fences, or deprecated open_app/open_url/drag.");
         sb.AppendLine();
@@ -320,7 +321,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         PixelRect? composerPictureRect = null,
         string? multiDisplaySummary = null,
         string? interruptedActionsSummary = null,
-        IReadOnlyList<string>? memoryUpdateNotices = null)
+        IReadOnlyList<string>? memoryUpdateNotices = null,
+        string? interruptedDrawingSummary = null)
     {
         var local = nowUtc.ToLocalTime();
         var sb = new StringBuilder(320);
@@ -348,6 +350,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             : "Held inputs: none");
         if (!string.IsNullOrWhiteSpace(interruptedActionsSummary))
             sb.AppendLine($"Interrupted prior turn executed: {interruptedActionsSummary.Trim()}");
+        if (!string.IsNullOrWhiteSpace(interruptedDrawingSummary))
+            sb.AppendLine($"Interrupted drawing: {interruptedDrawingSummary.Trim()}");
         if (!string.IsNullOrWhiteSpace(activeTaskSummary))
             sb.AppendLine($"Active task: {activeTaskSummary.Trim()}");
         if (memoryUpdateNotices is { Count: > 0 })

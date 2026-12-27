@@ -66,10 +66,25 @@ public sealed class DesktopOverlayProjector
         }
     }
 
+    public bool HasCommittedInkStrokes
+    {
+        get
+        {
+            try { return _overlay.HasCommittedInkStrokes; }
+            catch { return false; }
+        }
+    }
+
     public void CancelActiveInkToolsSafe()
     {
         try { _overlay.CancelActiveInkTools(); }
         catch { }
+    }
+
+    public CancelActiveInkOutcome CancelActiveInkToolsWithOutcomeSafe()
+    {
+        try { return _overlay.CancelActiveInkToolsWithOutcome(); }
+        catch { return new CancelActiveInkOutcome(false, false); }
     }
 
     public async Task<ToolExecutionResult> ExecuteOverlaySafeAsync(

@@ -28,31 +28,38 @@ internal sealed class InkCloseHoverController : IDisposable
     private readonly Func<IReadOnlyList<InkCloseShapeDescriptor>> _getShapes;
     private readonly Func<IReadOnlyList<InkCloseLabelDescriptor>> _getLabels;
     private readonly Func<OverlayRect> _getActiveDisplayBoundsPhysical;
+    private readonly Func<OverlayRect?>? _getActiveDisplayWorkAreaPhysical;
+    private readonly Func<IReadOnlyList<OverlayRect>>? _getVisibleDesktopPlattersPhysical;
     private readonly Func<double> _getDpiScale;
     private readonly DispatcherTimer _hoverPollTimer;
     private readonly DispatcherTimer _hideGraceTimer;
 
     private InkCloseButtonWindow? _buttonWindow;
     private InkCloseTarget? _currentTarget;
-    private bool _capturable = ScreenCaptureService.DefaultOverlayCapturable;
+    private bool _capturable = TransientEffectsOverlayWindow.ResolveTransientCapturable();
     private bool _isButtonHovered;
     private bool _disposed;
 
     public event Action<IReadOnlySet<string>>? ShapeGroupDismissed;
     public event Action<string>? LabelDismissed;
+    public event Action<string, FloatingLabelSource?>? LabelDismissedWithSource;
 
     public InkCloseHoverController(
         Dispatcher dispatcher,
         Func<IReadOnlyList<InkCloseShapeDescriptor>> getShapes,
         Func<IReadOnlyList<InkCloseLabelDescriptor>> getLabels,
         Func<OverlayRect> getActiveDisplayBoundsPhysical,
-        Func<double> getDpiScale)
+        Func<double> getDpiScale,
+        Func<OverlayRect?>? getActiveDisplayWorkAreaPhysical = null,
+        Func<IReadOnlyList<OverlayRect>>? getVisibleDesktopPlattersPhysical = null)
     {
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
         _getShapes = getShapes ?? throw new ArgumentNullException(nameof(getShapes));
         _getLabels = getLabels ?? throw new ArgumentNullException(nameof(getLabels));
         _getActiveDisplayBoundsPhysical = getActiveDisplayBoundsPhysical ?? throw new ArgumentNullException(nameof(getActiveDisplayBoundsPhysical));
         _getDpiScale = getDpiScale ?? throw new ArgumentNullException(nameof(getDpiScale));
+        _getActiveDisplayWorkAreaPhysical = getActiveDisplayWorkAreaPhysical;
+        _getVisibleDesktopPlattersPhysical = getVisibleDesktopPlattersPhysical;
 
         _hoverPollTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
         {
@@ -73,8 +80,10 @@ internal sealed class InkCloseHoverController : IDisposable
 
     public void ApplyCaptureAffinity(bool capturable)
     {
-        _capturable = capturable;
-        _buttonWindow?.ApplyCaptureAffinity(capturable);
+        // PR #110: Hover close (`×`) button is transient UI chrome and stays WDA_EXCLUDEFROMCAPTURE
+        // so model screenshots never capture the `×` button (opt-in via SKYDIVE_TRANSIENT_OVERLAY_CAPTURABLE=1).
+        _capturable = capturable && TransientEffectsOverlayWindow.ResolveTransientCapturable();
+        _buttonWindow?.ApplyCaptureAffinity(_capturable);
     }
 
     public void SyncMonitor(bool hasVisibleDesktopTargets)
@@ -133,7 +142,12 @@ internal sealed class InkCloseHoverController : IDisposable
             {
                 string? labelId = target.CanonicalIds.FirstOrDefault(static id => !string.IsNullOrWhiteSpace(id));
                 if (!string.IsNullOrWhiteSpace(labelId))
-                    LabelDismissed?.Invoke(labelId.Trim());
+                {
+                    if (LabelDismissedWithSource is { } sourced)
+                        sourced(labelId.Trim(), target.LabelSource);
+                    else
+                        LabelDismissed?.Invoke(labelId.Trim());
+                }
                 break;
             }
         }
@@ -171,19 +185,23 @@ internal sealed class InkCloseHoverController : IDisposable
         if (!displayBounds.IsValid)
             return;
 
+        OverlayRect? workArea = _getActiveDisplayWorkAreaPhysical?.Invoke();
+        IReadOnlyList<OverlayRect>? platters = _getVisibleDesktopPlattersPhysical?.Invoke();
         double dpiScale = Math.Max(1.0, _getDpiScale());
         var hit = InkCloseHitTester.HitTest(
             new OverlayPoint(pt.X, pt.Y),
             shapes,
             labels,
             displayBounds,
-            scaleFactor: dpiScale);
+            scaleFactor: dpiScale,
+            workAreaBounds: workArea,
+            platterBounds: platters);
 
         if (hit is not null)
         {
             _hideGraceTimer.Stop();
             _currentTarget = hit;
-            ShowButtonForTarget(hit, displayBounds, dpiScale);
+            ShowButtonForTarget(hit, displayBounds, workArea, dpiScale);
         }
         else if (_buttonWindow is { IsVisible: true } && !_hideGraceTimer.IsEnabled)
         {
@@ -191,7 +209,7 @@ internal sealed class InkCloseHoverController : IDisposable
         }
     }
 
-    private void ShowButtonForTarget(InkCloseTarget target, OverlayRect displayBoundsPhys, double dpiScale)
+    private void ShowButtonForTarget(InkCloseTarget target, OverlayRect displayBoundsPhys, OverlayRect? workAreaPhys, double dpiScale)
     {
         if (_buttonWindow is null)
         {
@@ -205,7 +223,7 @@ internal sealed class InkCloseHoverController : IDisposable
 
         _buttonWindow.UpdateTooltip(target.Tooltip);
 
-        var centerPhys = InkCloseHitTester.CloseButtonCenter(target.Bounds, displayBoundsPhys, scaleFactor: dpiScale);
+        var centerPhys = InkCloseHitTester.CloseButtonCenter(target.Bounds, displayBoundsPhys, scaleFactor: dpiScale, workAreaBounds: workAreaPhys);
         double halfDip = InkCloseHitTester.CloseButtonSize * 0.5;
         double leftDip = Math.Round(centerPhys.X / dpiScale - halfDip);
         double topDip = Math.Round(centerPhys.Y / dpiScale - halfDip);

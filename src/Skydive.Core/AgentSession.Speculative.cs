@@ -32,6 +32,7 @@ public sealed partial class AgentSession
         public CapturedFrame? Frame { get; set; }
         public int PeekedMemoryNoticeCount { get; set; }
         public string? PeekedInterruptedActionSummary { get; set; }
+        public string? PeekedVisualSummary { get; set; }
         public SpeculativeLaunchStatus LaunchStatus { get; set; } = SpeculativeLaunchStatus.Launching;
         public Guid? HandleId { get; set; }
         public string? FailureReason { get; set; }
@@ -43,7 +44,8 @@ public sealed partial class AgentSession
         SpeculativePromotionSnapshot Snapshot,
         CapturedFrame? Frame,
         int PeekedMemoryNoticeCount,
-        string? PeekedInterruptedActionSummary);
+        string? PeekedInterruptedActionSummary,
+        string? PeekedVisualSummary = null);
 
     private readonly object _voiceStateGate = new();
     private readonly object _speculativeGate = new();
@@ -1688,6 +1690,7 @@ public sealed partial class AgentSession
 
             var (peekedNotices, peekedNoticeCount) = PeekMemoryUpdateNotices();
             string? peekedInterrupted = PeekInterruptedActionSummary();
+            string? peekedVisual = PeekVisualSummary();
 
             IReadOnlyList<string> enabledTools = BuildEnabledTools(summaryOnly: false);
             string? frozenMemory = FrozenMemorySnapshot;
@@ -1713,7 +1716,8 @@ public sealed partial class AgentSession
                 composerPictureRect: composerPictureRect,
                 multiDisplaySummary: _desktop.DescribeMultiDisplayTopology(),
                 interruptedActionsSummary: peekedInterrupted,
-                memoryUpdateNotices: peekedNotices);
+                memoryUpdateNotices: peekedNotices,
+                interruptedDrawingSummary: peekedVisual);
 
             string framedUserText = string.IsNullOrWhiteSpace(turnHeader)
                 ? pending.PartialText
@@ -1736,6 +1740,7 @@ public sealed partial class AgentSession
             pending.Frame = resolvedFrame;
             pending.PeekedMemoryNoticeCount = peekedNoticeCount;
             pending.PeekedInterruptedActionSummary = peekedInterrupted;
+            pending.PeekedVisualSummary = peekedVisual;
 
             var specRequest = new ModelTurnRequest(
                 Instructions: instructions,
@@ -2012,7 +2017,8 @@ public sealed partial class AgentSession
                 snapshot,
                 resolved.Frame,
                 resolved.PeekedMemoryNoticeCount,
-                resolved.PeekedInterruptedActionSummary);
+                resolved.PeekedInterruptedActionSummary,
+                resolved.PeekedVisualSummary);
 
             lock (_speculativeGate)
             {

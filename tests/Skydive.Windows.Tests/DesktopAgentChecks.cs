@@ -1839,6 +1839,61 @@ internal static class DesktopAgentChecks
             Check(contract1Ok && dpiMathOk && wdaOff && wdaOn && subscribedBeforeDispose && unsubscribedAfterDispose,
                 "v1.21 PR91: Live WPF UserCursorAnchorWindow enforces Contract 1, exact mixed-DPI tip alignment, WDA sync, and SystemEvents Dispose cleanup");
         }
+
+        // 27. v1.23 PR #109 + #110: Live WPF incremental KeyedLayerCache identity preservation, 1-pt dot Ellipse,
+        //     taskbar-safe workArea clamping, and TransientEffectsOverlayWindow Contract 1 + WDA_EXCLUDEFROMCAPTURE isolation!
+        {
+            using var v123Overlay = new OverlayPresenter(Dispatcher.CurrentDispatcher) { AnimateStrokes = false };
+            var v123Canvas = v123Overlay.EnsureCanvasForTesting();
+            v123Canvas.ActiveDisplayBoundsPhysical = new PixelRect(0, 0, 1920, 1080);
+            v123Canvas.ActiveDisplayWorkAreaOverrideForTesting = new PixelRect(0, 0, 1920, 1020); // 60px bottom taskbar
+
+            // PR #109: Incremental shape reconciliation keeps exact UIElement instance on unchanged shape1 when adding shape2
+            v123Canvas.DrawShape(new DrawShapeAction("rect", [(100, 100), (200, 200)], Color: "blue", Id: "keep_sh1"));
+            var el1Before = v123Canvas.GetShapeVisualElementForTesting("keep_sh1");
+            int rebuildsAfter1 = v123Canvas.ShapeLayerRebuildCountForTesting;
+
+            v123Canvas.DrawShape(new DrawShapeAction("pen", [(300, 300)], Color: "red", StrokeWidth: 6.0, Id: "dot_sh2"));
+            var el1After = v123Canvas.GetShapeVisualElementForTesting("keep_sh1");
+            var dotEl = v123Canvas.GetShapeVisualElementForTesting("dot_sh2") as System.Windows.Shapes.Ellipse;
+            int rebuildsAfter2 = v123Canvas.ShapeLayerRebuildCountForTesting;
+
+            bool incrementalAndDotOk = el1Before is not null &&
+                                       ReferenceEquals(el1Before, el1After) &&
+                                       rebuildsAfter2 == rebuildsAfter1 + 1 &&
+                                       dotEl is not null && Math.Abs(dotEl.Width - 6.0) < 0.01 && Math.Abs(dotEl.Height - 6.0) < 0.01;
+
+            // PR #109: Desktop label near bottom taskbar clamps strictly above workArea (1020)
+            v123Canvas.AddLabel(new LabelAction(200, 1050, "Taskbar-safe pill", Id: "tb_lbl", IsInkText: true, BackgroundEnabled: true));
+            var tbLayout = v123Canvas.GetRenderedLabelLayoutForTesting("tb_lbl", FloatingLabelSource.Ink);
+            bool taskbarClampOk = tbLayout is { } l && l.EstimatedRect.Bottom <= 1020.0 - 11.5;
+
+            // PR #110: TransientEffectsOverlayWindow enforces Contract 1 & stays WDA_EXCLUDEFROMCAPTURE while DesktopCanvasWindow is WDA_NONE
+            const int gwlExStyle = -20;
+            const int reqExStyle = 0x08000000 | 0x00000020 | 0x00000080;
+            v123Overlay.OverlayCapturable = true;
+            v123Canvas.AddHighlight(new HighlightAction(40, 40, 140, 120, Label: "Transient", Color: "yellow", Id: "hl_v123"));
+            var effectsWin = v123Canvas.TransientEffectsWindowForTesting;
+            nint effectsHwnd = effectsWin.EnsureHandleForTesting();
+            int effectsEx = GetWindowLongW(effectsHwnd, gwlExStyle);
+            bool effectsWdaOk = ScreenCaptureService.TryGetWindowDisplayAffinityForTesting(effectsHwnd, out uint effectsAff) &&
+                                ScreenCaptureService.IsAffinityExcludedFromCapture(effectsAff);
+            nint persistentHwnd = v123Canvas.EnsureHandleForTesting();
+            bool persistentWdaOk = ScreenCaptureService.TryGetWindowDisplayAffinityForTesting(persistentHwnd, out uint persistentAff) &&
+                                   ScreenCaptureService.IsAffinityCapturable(persistentAff);
+            bool effectsContract1Ok = effectsHwnd != nint.Zero &&
+                                      (effectsEx & reqExStyle) == reqExStyle &&
+                                      effectsWdaOk && persistentWdaOk &&
+                                      effectsWin.HighlightLayer.Children.Count > 0;
+
+            // PR #110: Dirty-revision flush barrier flushes once on dirty scene and skips (false) when clean
+            bool flushFirst = v123Canvas.EnsurePublishedForCaptureAsync().GetAwaiter().GetResult();
+            bool flushSecond = v123Canvas.EnsurePublishedForCaptureAsync().GetAwaiter().GetResult();
+            bool flushBarrierOk = flushFirst && !flushSecond;
+
+            Check(incrementalAndDotOk && taskbarClampOk && effectsContract1Ok && flushBarrierOk,
+                "v1.23 PR109/110: Live WPF preserves unchanged shape identity, renders 1-pt ink dot, clamps labels above taskbar rcWork, isolates TransientEffectsOverlayWindow as WDA_EXCLUDEFROMCAPTURE, and flushes dirty visual revisions once");
+        }
     }
 
     private sealed class TestQARpcHost(DesktopAgentHost host, QAAudioFixtureSource source) : IQARpcHostActions

@@ -133,6 +133,11 @@ internal sealed record LabelSceneItem(
     nint? DisplayHandle = null,
     bool IsStreaming = false)
 {
+    public FloatingLabelSource Source => IsInkText ? FloatingLabelSource.Ink : FloatingLabelSource.Drawing;
+
+    public FloatingLabelSemanticKey SemanticKey =>
+        FloatingLabelSemanticKey.Create(Source, Id, CanvasId, DisplayHandle);
+
     public InkCloseLabelDescriptor ToCloseDescriptor()
     {
         double font = Size is > 0 && double.IsFinite(Size.Value) ? Math.Clamp(Size.Value, 8.0, 120.0) : 17.0;
@@ -144,7 +149,8 @@ internal sealed record LabelSceneItem(
             FontSize: font,
             BackgroundEnabled: BackgroundEnabled,
             AnchorTopLeft: true,
-            DisplayHandle: DisplayHandle);
+            DisplayHandle: DisplayHandle,
+            Source: Source);
     }
 }
 
@@ -157,7 +163,11 @@ internal sealed record PlatterSceneItem(
     string? Tint,
     double CornerRadius,
     string? CanvasId,
-    nint? DisplayHandle = null);
+    nint? DisplayHandle = null)
+{
+    public GlassPlatterSemanticKey SemanticKey =>
+        GlassPlatterSemanticKey.Create(Id, CanvasId, DisplayHandle);
+}
 
 internal sealed record CanvasSceneItem(
     string Id,
@@ -199,6 +209,12 @@ internal sealed class ShapeSceneItem(
     public string? Group { get; set; } = group;
     public string? CanvasId { get; } = canvasId;
     public nint? DisplayHandle { get; } = displayHandle;
+    public long Revision { get; private set; } = 1;
+
+    public void MarkMutated() => Revision++;
+
+    public DrawnShapeSemanticKey SemanticKey =>
+        DrawnShapeSemanticKey.Create(Id, CanvasId, DisplayHandle);
 
     public bool IsPenStroke => IsPenKind(Kind);
 
@@ -210,10 +226,13 @@ internal sealed class ShapeSceneItem(
         return k is "pen" or "pen2" or "pen3" or "pen4" or "pen5" or "pen6" or "pen7" or "freehand" or "stroke";
     }
 
-    public OverlayRect ComputeScreenBounds()
+    public OverlayRect ComputeScreenBounds(double dpiScale = 1.0)
     {
         if (Points.Count == 0)
             return new OverlayRect(0, 0, 0, 0);
+
+        if (IsPenStroke)
+            return InkPenGeometryResolver.ComputeScreenBounds(Points, StrokeWidth, dpiScale);
 
         if ((Kind is "circle" or "ellipse" or "oval" or "arc") && Radius is > 0)
         {
@@ -241,8 +260,8 @@ internal sealed class ShapeSceneItem(
             Math.Max(pad * 2.0, maxY - minY + pad * 2.0));
     }
 
-    public InkCloseShapeDescriptor ToCloseDescriptor() =>
-        new(Id, Group, ComputeScreenBounds(), DisplayHandle);
+    public InkCloseShapeDescriptor ToCloseDescriptor(double dpiScale = 1.0) =>
+        new(Id, Group, ComputeScreenBounds(dpiScale), DisplayHandle);
 
     public ShapeSceneItem Clone() => CloneWithId(Id);
 

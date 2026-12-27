@@ -31,6 +31,26 @@ public sealed record InkStrokeRecord(
     string? CanvasId = null,
     double? Speed = null)
 {
+    /// <summary>
+    /// Returns <c>true</c> only when the stroke moved away from its starting point (preserving drawn paths
+    /// on gesture interruption while discarding lone unmoved pen-downs, macOS PR #108).
+    /// </summary>
+    public bool HasDrawnPath
+    {
+        get
+        {
+            if (Points.Count < 2)
+                return false;
+            var first = Points[0];
+            for (int i = 1; i < Points.Count; i++)
+            {
+                if (Points[i].X != first.X || Points[i].Y != first.Y)
+                    return true;
+            }
+            return false;
+        }
+    }
+
     public OverlayRect BoundingRect
     {
         get
@@ -80,6 +100,12 @@ public sealed record InkExecutionOutcome(
     bool BackgroundEnabled = false,
     bool BackgroundExplicitlyOff = false,
     string? BackgroundColor = null);
+
+public sealed record InkCancelToolsOutcome(
+    bool HadActiveGesture,
+    bool HasCommittedStrokes,
+    IReadOnlyList<InkStrokeRecord> SealedStrokes,
+    IReadOnlyList<string> DiscardedStrokeIds);
 
 /// <summary>
 /// Pure, thread-safe ink gesture state machine aligned 1:1 with macOS PR #44 + PR #47 `InkLayer`:
@@ -532,23 +558,67 @@ public sealed class InkLayerEngine
         }
     }
 
+    /// <summary>Returns <c>true</c> if any display holds at least one committed ink stroke (macOS PR #108).</summary>
+    public bool HasCommittedStrokes
+    {
+        get
+        {
+            lock (_gate)
+                return _statesByDisplay.Values.Any(static st => st.Strokes.Count > 0);
+        }
+    }
+
     /// <summary>
-    /// Cancels any dangling unclosed interactive ink tool gesture (e.g. pen/eraser/selection down without up)
-    /// across all displays without disturbing committed strokes or texts (PR #66 P2).
+    /// Seals or discards any dangling unclosed interactive ink tool gesture across all displays (macOS PR #108):
+    /// preserves strokes that already drew a path (<see cref="InkStrokeRecord.HasDrawnPath"/>), discards lone
+    /// pen-downs without disturbing committed strokes or texts, and clears transient background/selection state.
+    /// Returns <see cref="InkCancelToolsOutcome"/> reporting whether an active gesture was interrupted.
     /// </summary>
-    public void CancelActiveTools()
+    public InkCancelToolsOutcome CancelActiveTools()
     {
         lock (_gate)
         {
+            bool hadAnyGesture = false;
+            var sealedStrokes = new List<InkStrokeRecord>();
+            var discardedIds = new List<string>();
+
             foreach (var st in _statesByDisplay.Values)
             {
+                bool hadGesture = st.ActiveTool is not null || st.ActiveStroke is not null || st.SelectionStartPoint is not null;
+                if (!hadGesture && st.BgPositionedPoint is null && st.SelectionRect is null)
+                    continue;
+
+                // Position-only bg moves and settled selections leave transient state,
+                // but clearing them alone must NOT produce a drawing interruption notice.
+                hadAnyGesture |= hadGesture;
+
+                if (st.ActiveStroke is { } active)
+                {
+                    var finalized = st.ActiveStrokePoints.Count > 0
+                        ? active with { Points = st.ActiveStrokePoints.ToArray() }
+                        : active;
+                    if (finalized.HasDrawnPath)
+                    {
+                        st.Strokes.Add(finalized);
+                        sealedStrokes.Add(finalized);
+                    }
+                    else
+                    {
+                        discardedIds.Add(finalized.Id);
+                    }
+                }
+
                 st.ActiveTool = null;
                 st.ActiveStroke = null;
                 st.ActiveStrokePoints.Clear();
                 st.BgPositionedPoint = null;
                 st.SelectionStartPoint = null;
+                st.SelectionRect = null;
                 st.Cursor = st.Cursor with { ActiveTool = null };
             }
+
+            bool hasCommitted = _statesByDisplay.Values.Any(static st => st.Strokes.Count > 0);
+            return new InkCancelToolsOutcome(hadAnyGesture, hasCommitted, sealedStrokes, discardedIds);
         }
     }
 
@@ -733,6 +803,7 @@ public sealed class InkLayerEngine
             nint[] existingDisplays = _statesByDisplay.Keys.ToArray();
             var crossDisplayStrokes = new List<InkStrokeRecord>();
             var crossDisplayTexts = new List<InkTextRecord>();
+            var crossDisplayGestures = new List<(InkStrokeRecord Stroke, List<(double X, double Y)> Points, InkPlatterCursorState Cursor)>();
 
             int strokesMigrated = 0;
             int textsMigrated = 0;
@@ -740,6 +811,42 @@ public sealed class InkLayerEngine
             foreach (nint display in existingDisplays)
             {
                 var src = _statesByDisplay[display];
+                bool movingAcrossDisplays = toDisplayHandle != 0 && display != toDisplayHandle;
+
+                // PR #108: Migrate any unfinished open gesture owned by targetId along with its canvas,
+                // installing cross-display gestures AFTER scanning so destination points are never transformed twice!
+                if (src.ActiveStroke is { } activeStroke &&
+                    string.Equals(activeStroke.CanvasId, targetId, StringComparison.OrdinalIgnoreCase))
+                {
+                    var sourcePts = src.ActiveStrokePoints.Count > 0 ? src.ActiveStrokePoints : activeStroke.Points;
+                    var remappedPts = new List<(double X, double Y)>(sourcePts.Count);
+                    foreach (var p in sourcePts)
+                        remappedPts.Add(Remap(p.X, p.Y));
+                    var remappedStroke = activeStroke with { Points = remappedPts.ToArray() };
+                    var (cx, cy) = Remap(src.Cursor.X, src.Cursor.Y);
+                    var remappedCursor = new InkPlatterCursorState(cx, cy, activeStroke.Tool);
+
+                    if (movingAcrossDisplays)
+                    {
+                        crossDisplayGestures.Add((remappedStroke, remappedPts, remappedCursor));
+                        src.ActiveStroke = null;
+                        src.ActiveStrokePoints.Clear();
+                        src.ActiveTool = null;
+                        src.Cursor = new InkPlatterCursorState(0, 0, null);
+                        if (activeStroke.Tool == InkToolKind.Bg)
+                            src.BgPositionedPoint = null;
+                    }
+                    else
+                    {
+                        src.ActiveStrokePoints = remappedPts;
+                        src.ActiveStroke = remappedStroke;
+                        src.Cursor = remappedCursor;
+                        if (activeStroke.Tool == InkToolKind.Bg)
+                            src.BgPositionedPoint = (cx, cy);
+                    }
+                    strokesMigrated++;
+                }
+
                 for (int i = src.Strokes.Count - 1; i >= 0; i--)
                 {
                     var s = src.Strokes[i];
@@ -751,7 +858,7 @@ public sealed class InkLayerEngine
                         remappedPts.Add(Remap(p.X, p.Y));
                     var updated = s with { Points = remappedPts };
 
-                    if (display == toDisplayHandle)
+                    if (!movingAcrossDisplays)
                     {
                         src.Strokes[i] = updated;
                     }
@@ -773,7 +880,7 @@ public sealed class InkLayerEngine
                     var (nx, ny) = Remap(t.AnchorX, t.AnchorY);
                     var updated = t with { AnchorX = nx, AnchorY = ny };
 
-                    if (display == toDisplayHandle)
+                    if (!movingAcrossDisplays)
                     {
                         src.Texts[i] = updated;
                     }
@@ -786,7 +893,7 @@ public sealed class InkLayerEngine
                 }
             }
 
-            if (crossDisplayStrokes.Count > 0 || crossDisplayTexts.Count > 0)
+            if (crossDisplayStrokes.Count > 0 || crossDisplayTexts.Count > 0 || crossDisplayGestures.Count > 0)
             {
                 if (!_statesByDisplay.TryGetValue(toDisplayHandle, out var dest))
                 {
@@ -795,6 +902,22 @@ public sealed class InkLayerEngine
                 }
                 dest.Strokes.AddRange(crossDisplayStrokes);
                 dest.Texts.AddRange(crossDisplayTexts);
+                foreach (var (stroke, pts, cursor) in crossDisplayGestures)
+                {
+                    // A display owns at most one active tool; never splice into or overwrite an existing local gesture.
+                    if (dest.ActiveTool is not null)
+                    {
+                        if (stroke.HasDrawnPath)
+                            dest.Strokes.Add(stroke);
+                        continue;
+                    }
+                    dest.ActiveStrokePoints = pts;
+                    dest.ActiveStroke = stroke;
+                    dest.ActiveTool = stroke.Tool;
+                    dest.Cursor = cursor;
+                    if (stroke.Tool == InkToolKind.Bg)
+                        dest.BgPositionedPoint = (cursor.X, cursor.Y);
+                }
             }
 
             return (strokesMigrated, textsMigrated);
@@ -950,6 +1073,13 @@ public sealed class InkLayerEngine
         }
     }
 
+    private static AssistantException CreateInactiveInkToolError(InkToolKind requested, InkToolKind? active)
+    {
+        if (active is { } activeTool && activeTool != requested)
+            return new AssistantException($"{ToolName(requested)} was not down; {ToolName(activeTool)} was active when the command was rejected.");
+        return new AssistantException("No active ink stroke to lift. Do not retry move or up. Start a new gesture with absolute coordinates.");
+    }
+
     private InkExecutionOutcome HandleBackgroundLocked(InkCommandRequest cmd, DisplayInkState state)
     {
         switch (cmd.Gesture)
@@ -1038,16 +1168,14 @@ public sealed class InkLayerEngine
             case InkGestureKind.Up:
             {
                 if (cmd.Points.Count > 0)
-                    throw new AssistantException("ink bg up takes no arguments.");
-                InkStrokeRecord? committed = null;
-                if (state.ActiveTool == InkToolKind.Bg && state.ActiveStroke is not null)
-                {
-                    committed = state.ActiveStroke with { Points = state.ActiveStrokePoints.ToArray() };
-                    state.Strokes.Add(committed);
-                    state.ActiveStroke = null;
-                    state.ActiveStrokePoints = [];
-                    state.ActiveTool = null;
-                }
+                    throw new AssistantException("Use bg up without arguments.");
+                if (state.ActiveTool != InkToolKind.Bg || state.ActiveStroke is null)
+                    throw CreateInactiveInkToolError(cmd.Tool, state.ActiveTool);
+                var committed = state.ActiveStroke with { Points = state.ActiveStrokePoints.ToArray() };
+                state.Strokes.Add(committed);
+                state.ActiveStroke = null;
+                state.ActiveStrokePoints = [];
+                state.ActiveTool = null;
                 state.Cursor = state.Cursor with { ActiveTool = null };
                 return new InkExecutionOutcome("Ink bg lifted.", CommittedStroke: committed);
             }
@@ -1106,7 +1234,7 @@ public sealed class InkLayerEngine
             case InkGestureKind.Move:
             {
                 if (state.ActiveTool != cmd.Tool || state.ActiveStroke is null)
-                    throw new AssistantException("Supply at least one drawing point while pen is down.");
+                    throw CreateInactiveInkToolError(cmd.Tool, state.ActiveTool);
                 if (cmd.Points.Count == 0)
                     throw new AssistantException("Supply at least one drawing point.");
                 (double X, double Y) basePt = state.ActiveStrokePoints.Count > 0
@@ -1125,7 +1253,7 @@ public sealed class InkLayerEngine
             case InkGestureKind.Up:
             {
                 if (state.ActiveTool != cmd.Tool || state.ActiveStroke is null)
-                    throw new AssistantException("Invalid ink up syntax: pen is not down.");
+                    throw CreateInactiveInkToolError(cmd.Tool, state.ActiveTool);
                 List<(double X, double Y)>? trailing = null;
                 if (cmd.Points.Count > 0)
                 {
@@ -1202,7 +1330,7 @@ public sealed class InkLayerEngine
             case InkGestureKind.Move:
             {
                 if (state.ActiveTool != InkToolKind.Eraser)
-                    throw new AssistantException("Eraser is not down.");
+                    throw CreateInactiveInkToolError(cmd.Tool, state.ActiveTool);
                 if (cmd.Points.Count == 0)
                     throw new AssistantException("Supply at least one eraser point.");
                 var resolved = ResolvePointsLocked(cmd.Points, startingFrom: (state.Cursor.X, state.Cursor.Y));
@@ -1217,7 +1345,7 @@ public sealed class InkLayerEngine
             case InkGestureKind.Up:
             {
                 if (state.ActiveTool != InkToolKind.Eraser)
-                    throw new AssistantException("Invalid ink up syntax: eraser is not down.");
+                    throw CreateInactiveInkToolError(cmd.Tool, state.ActiveTool);
                 List<string> erasedIds = [];
                 if (cmd.Points.Count > 0)
                 {
@@ -1264,7 +1392,7 @@ public sealed class InkLayerEngine
             case InkGestureKind.Move:
             {
                 if (state.ActiveTool != InkToolKind.Selection || state.SelectionStartPoint is not { } start)
-                    throw new AssistantException("Selection is not active.");
+                    throw CreateInactiveInkToolError(cmd.Tool, state.ActiveTool);
                 if (cmd.Points.Count == 0)
                     throw new AssistantException("Supply at least one selection point.");
                 var resolved = ResolvePointsLocked(cmd.Points, startingFrom: (state.Cursor.X, state.Cursor.Y));
@@ -1277,7 +1405,7 @@ public sealed class InkLayerEngine
             case InkGestureKind.Up:
             {
                 if (state.ActiveTool != InkToolKind.Selection || state.SelectionStartPoint is not { } start)
-                    throw new AssistantException("Invalid ink up syntax: selection is not active.");
+                    throw CreateInactiveInkToolError(cmd.Tool, state.ActiveTool);
                 (double X, double Y) end;
                 if (cmd.Points.Count > 0)
                 {

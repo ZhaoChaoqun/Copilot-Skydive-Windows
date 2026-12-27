@@ -453,7 +453,8 @@ public sealed record InkCloseTarget(
     InkCloseTargetKind Kind,
     string Key,
     IReadOnlyList<string> CanonicalIds,
-    OverlayRect Bounds)
+    OverlayRect Bounds,
+    FloatingLabelSource? LabelSource = null)
 {
     public string Tooltip => Kind == InkCloseTargetKind.Label ? "关闭此标签" : "擦除此图形";
 }
@@ -472,11 +473,432 @@ public sealed record InkCloseLabelDescriptor(
     double FontSize,
     bool BackgroundEnabled,
     bool AnchorTopLeft = true,
-    nint? DisplayHandle = null);
+    nint? DisplayHandle = null,
+    FloatingLabelSource Source = FloatingLabelSource.Drawing);
 
 /// <summary>
-/// Pure per-group hover-close (`×`) hit-tester for desktop shapes, grouped strokes, and floating labels
-/// (aligned 1:1 with macOS PR #40 `InkCloseHitTester`).
+/// Origin layer of a floating label, distinguishing vector `label` drawings from `ink text1` overlays
+/// without relying on string ID prefixes (aligned 1:1 with macOS PR #109 `FloatingLabelSource`).
+/// </summary>
+public enum FloatingLabelSource
+{
+    Drawing,
+    Ink
+}
+
+/// Composite semantic identity for shapes so unchanged primitives preserve view identity across re-syncs
+/// and same-ID items on different canvases or displays never clobber each other (macOS PR #109).
+public readonly record struct DrawnShapeSemanticKey(string ShapeId, string? CanvasId, nint? DisplayHandle)
+{
+    public static DrawnShapeSemanticKey Create(string? shapeId, string? canvasId, nint? displayHandle) =>
+        new(
+            NormalizeId(shapeId),
+            NormalizeOptionalId(canvasId),
+            displayHandle is { } d && d != 0 ? d : null);
+
+    private static string NormalizeId(string? raw) =>
+        string.IsNullOrWhiteSpace(raw) ? string.Empty : raw.Trim().ToLowerInvariant();
+
+    private static string? NormalizeOptionalId(string? raw) =>
+        string.IsNullOrWhiteSpace(raw) ? null : raw.Trim().ToLowerInvariant();
+}
+
+/// Composite semantic identity for floating labels keyed by `(Source, LabelId, CanvasId, DisplayHandle)`
+/// so same-ID `.drawing` and `.ink` labels coexist without overwriting or colliding (macOS PR #109).
+public readonly record struct FloatingLabelSemanticKey(
+    FloatingLabelSource Source,
+    string LabelId,
+    string? CanvasId,
+    nint? DisplayHandle)
+{
+    public static FloatingLabelSemanticKey Create(
+        FloatingLabelSource source,
+        string? labelId,
+        string? canvasId,
+        nint? displayHandle) =>
+        new(
+            source,
+            string.IsNullOrWhiteSpace(labelId) ? string.Empty : labelId.Trim().ToLowerInvariant(),
+            string.IsNullOrWhiteSpace(canvasId) ? null : canvasId.Trim().ToLowerInvariant(),
+            displayHandle is { } d && d != 0 ? d : null);
+}
+
+/// Composite semantic identity for glass platters (macOS PR #109).
+public readonly record struct GlassPlatterSemanticKey(string PlatterId, string? CanvasId, nint? DisplayHandle)
+{
+    public static GlassPlatterSemanticKey Create(string? platterId, string? canvasId, nint? displayHandle) =>
+        new(
+            string.IsNullOrWhiteSpace(platterId) ? string.Empty : platterId.Trim().ToLowerInvariant(),
+            string.IsNullOrWhiteSpace(canvasId) ? null : canvasId.Trim().ToLowerInvariant(),
+            displayHandle is { } d && d != 0 ? d : null);
+}
+
+/// Deterministic, idempotent overlay collection reconciler implementing macOS PR #109 capacity bounds
+/// (`512` shapes / `48` labels / `16` platters) and canonical z-order deduplication.
+public static class OverlayCollectionReconciler
+{
+    public const int MaxDrawnShapes = 512;
+    public const int MaxFloatingLabels = 48;
+    public const int MaxGlassPlatters = 16;
+
+    /// Deduplicates <paramref name="desired"/> keeping each key's latest occurrence at its canonical z-order
+    /// position, then bounds deterministically to the latest <paramref name="maxCount"/> suffix.
+    public static IReadOnlyList<T> Reconcile<T, TKey>(
+        IReadOnlyList<T> desired,
+        Func<T, TKey> keySelector,
+        int maxCount)
+        where TKey : notnull
+    {
+        if (desired is null || desired.Count == 0 || maxCount <= 0)
+            return Array.Empty<T>();
+
+        var seen = new HashSet<TKey>();
+        var dedupedReversed = new List<T>(Math.Min(desired.Count, maxCount));
+        for (int i = desired.Count - 1; i >= 0; i--)
+        {
+            var item = desired[i];
+            if (seen.Add(keySelector(item)))
+            {
+                dedupedReversed.Add(item);
+                if (dedupedReversed.Count >= maxCount)
+                    break;
+            }
+        }
+
+        dedupedReversed.Reverse();
+        return dedupedReversed;
+    }
+}
+
+public enum InkPenGeometryKind
+{
+    Empty,
+    Dot,
+    Path
+}
+
+public readonly record struct InkPenGeometry(
+    InkPenGeometryKind Kind,
+    double CenterX,
+    double CenterY,
+    double Diameter,
+    IReadOnlyList<(double X, double Y)> Points);
+
+/// Classifies `.pen` stroke vertices into `Empty`, `Dot` (single-point or zero-span coincident vertices),
+/// or `Path` (`>= 2` spatially distinct vertices), shared 1:1 by WPF rendering and screen-bounds hit-testing
+/// (aligned 1:1 with macOS PR #109 `InkPathBuilder.resolvePenGeometry`).
+public static class InkPenGeometryResolver
+{
+    public const double DotSpanThreshold = 0.5;
+    public const double MinDotDiameter = 2.0;
+
+    public static InkPenGeometry Resolve(
+        IReadOnlyList<(double X, double Y)>? points,
+        double lineWidth,
+        double scaleFactor = 1.0)
+    {
+        if (points is null || points.Count == 0)
+            return new InkPenGeometry(InkPenGeometryKind.Empty, 0, 0, 0, Array.Empty<(double, double)>());
+
+        double scale = double.IsFinite(scaleFactor) && scaleFactor > 0.0 ? scaleFactor : 1.0;
+        double safeWidth = double.IsFinite(lineWidth) && lineWidth > 0.0 ? lineWidth : MinDotDiameter;
+        double threshold = DotSpanThreshold * scale;
+
+        var first = points[0];
+        bool hasSpan = false;
+        for (int i = 1; i < points.Count; i++)
+        {
+            double dist = double.Hypot(points[i].X - first.X, points[i].Y - first.Y);
+            if (double.IsFinite(dist) && dist >= threshold)
+            {
+                hasSpan = true;
+                break;
+            }
+        }
+
+        if (!hasSpan)
+        {
+            double diameter = Math.Max(MinDotDiameter * scale, safeWidth * scale);
+            return new InkPenGeometry(InkPenGeometryKind.Dot, first.X, first.Y, diameter, points);
+        }
+
+        return new InkPenGeometry(InkPenGeometryKind.Path, first.X, first.Y, 0, points);
+    }
+
+    public static OverlayRect ComputeScreenBounds(
+        IReadOnlyList<(double X, double Y)>? points,
+        double lineWidth,
+        double scaleFactor = 1.0)
+    {
+        double scale = double.IsFinite(scaleFactor) && scaleFactor > 0.0 ? scaleFactor : 1.0;
+        var geom = Resolve(points, lineWidth, scale);
+        switch (geom.Kind)
+        {
+            case InkPenGeometryKind.Empty:
+                return new OverlayRect(0, 0, 0, 0);
+            case InkPenGeometryKind.Dot:
+            {
+                double r = geom.Diameter * 0.5;
+                return new OverlayRect(geom.CenterX - r, geom.CenterY - r, geom.Diameter, geom.Diameter);
+            }
+            default:
+            {
+                double minX = double.PositiveInfinity, minY = double.PositiveInfinity;
+                double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity;
+                foreach (var p in geom.Points)
+                {
+                    if (p.X < minX) minX = p.X;
+                    if (p.Y < minY) minY = p.Y;
+                    if (p.X > maxX) maxX = p.X;
+                    if (p.Y > maxY) maxY = p.Y;
+                }
+                double minSpan = MinDotDiameter * scale;
+                return new OverlayRect(
+                    minX,
+                    minY,
+                    Math.Max(minSpan, maxX - minX),
+                    Math.Max(minSpan, maxY - minY));
+            }
+        }
+    }
+}
+
+/// Unified resolved layout for a desktop or canvas floating label shared by WPF rendering, hover-close hit-testing,
+/// and plain left-click dismissal so taskbar clamping and platter wrapping never drift (macOS PR #109).
+public readonly record struct FloatingLabelResolvedLayout(
+    double AnchorX,
+    double AnchorY,
+    double MaxTextWidth,
+    double EstimatedWidth,
+    double EstimatedHeight,
+    OverlayRect EstimatedRect);
+
+public static class FloatingLabelLayoutResolver
+{
+    public static (double Horizontal, double Vertical) PillPadding(bool backgroundEnabled, double fontSizeScaled, double scale) =>
+        backgroundEnabled
+            ? (Math.Clamp(fontSizeScaled * 0.65, 10.0 * scale, 24.0 * scale),
+               Math.Clamp(fontSizeScaled * 0.30, 5.0 * scale, 12.0 * scale))
+            : (4.0 * scale, 2.0 * scale);
+
+    public static OverlayRect ResolveSafeRect(
+        OverlayRect displayBounds,
+        OverlayRect? workAreaBounds,
+        bool clampToDesktopInsets)
+    {
+        if (!clampToDesktopInsets || workAreaBounds is not { IsValid: true } work)
+            return displayBounds;
+
+        double left = Math.Max(displayBounds.Left, work.Left);
+        double top = Math.Max(displayBounds.Top, work.Top);
+        double right = Math.Min(displayBounds.Right, work.Right);
+        double bottom = Math.Min(displayBounds.Bottom, work.Bottom);
+        if (right <= left || bottom <= top)
+            return displayBounds;
+        return new OverlayRect(left, top, right - left, bottom - top);
+    }
+
+    public static double ResolveMaxTextWidth(
+        double clampedX,
+        double probeY,
+        bool anchorTopLeft,
+        bool backgroundEnabled,
+        double fontSizeScaled,
+        OverlayRect safeRect,
+        bool clampToDesktopInsets,
+        IReadOnlyList<OverlayRect>? platterRects,
+        double scale)
+    {
+        var (padH, _) = PillPadding(backgroundEnabled, fontSizeScaled, scale);
+        OverlayRect? enclosingPlatter = null;
+        if (platterRects is { Count: > 0 })
+        {
+            double tol = 4.0 * scale;
+            var probe = new OverlayPoint(clampedX, probeY);
+            for (int i = platterRects.Count - 1; i >= 0; i--)
+            {
+                if (platterRects[i].InsetBy(-tol, -tol).Contains(probe))
+                {
+                    enclosingPlatter = platterRects[i];
+                    break;
+                }
+            }
+        }
+
+        double minW = 48.0 * scale;
+        if (anchorTopLeft)
+        {
+            double rightMargin = (clampToDesktopInsets ? 18.0 : 12.0) * scale;
+            double screenRightEdge = safeRect.Right - rightMargin;
+            if (enclosingPlatter is { } platter)
+            {
+                double effectiveRight = Math.Min(platter.Right - 14.0 * scale, screenRightEdge);
+                return Math.Max(minW, effectiveRight - clampedX - padH * 2.0);
+            }
+            return Math.Max(minW, screenRightEdge - clampedX - padH * 2.0);
+        }
+
+        if (enclosingPlatter is { } p)
+        {
+            double effectiveLeft = Math.Max(p.Left, safeRect.Left + 16.0 * scale);
+            double effectiveRight = Math.Min(p.Right, safeRect.Right - 16.0 * scale);
+            double halfSpan = Math.Min(clampedX - effectiveLeft, effectiveRight - clampedX);
+            return Math.Max(minW, halfSpan * 2.0 - 20.0 * scale - padH * 2.0);
+        }
+
+        double half = Math.Min(clampedX - (safeRect.Left + 16.0 * scale), safeRect.Right - clampedX - 16.0 * scale);
+        return Math.Max(minW, Math.Min(safeRect.Width - 32.0 * scale, half * 2.0) - padH * 2.0);
+    }
+
+    public static (double Width, double Height) EstimateBadgeSize(
+        string? text,
+        double fontSizeScaled,
+        bool backgroundEnabled,
+        double maxTextWidth,
+        double scale)
+    {
+        var (padH, padV) = PillPadding(backgroundEnabled, fontSizeScaled, scale);
+        double safeTextWidth = Math.Max(24.0 * scale, maxTextWidth);
+        string raw = text ?? string.Empty;
+        string[] logicalLines = raw.Split('\n');
+        int totalWrappedLines = 0;
+        double longestLineWidth = 0.0;
+        foreach (string line in logicalLines)
+        {
+            double lineWidth = 0.0;
+            foreach (char ch in line)
+                lineWidth += ch <= 0x7F ? fontSizeScaled * 0.60 : fontSizeScaled;
+
+            int wrapped = Math.Max(1, (int)Math.Ceiling(lineWidth / safeTextWidth));
+            totalWrappedLines += wrapped;
+            longestLineWidth = Math.Max(longestLineWidth, Math.Min(lineWidth, safeTextWidth));
+        }
+        totalWrappedLines = Math.Max(1, totalWrappedLines);
+
+        double lineHeight = fontSizeScaled * 1.35;
+        double maxBoxW = safeTextWidth + padH * 2.0;
+        double minBoxW = Math.Min(maxBoxW, Math.Max(48.0 * scale, fontSizeScaled * 1.5 + padH * 2.0));
+        double estW = Math.Min(maxBoxW, Math.Max(minBoxW, longestLineWidth + padH * 2.0));
+        double estH = Math.Max(24.0 * scale, totalWrappedLines * lineHeight + padV * 2.0);
+        return (estW, estH);
+    }
+
+    public static FloatingLabelResolvedLayout ResolveLayout(
+        string? text,
+        double rawX,
+        double rawY,
+        double fontSize,
+        bool backgroundEnabled,
+        bool anchorTopLeft,
+        OverlayRect displayBounds,
+        OverlayRect? workAreaBounds = null,
+        bool clampToDesktopInsets = true,
+        double topInset = 0.0,
+        IReadOnlyList<OverlayRect>? platterRects = null,
+        double scaleFactor = 1.0)
+    {
+        double scale = double.IsFinite(scaleFactor) && scaleFactor > 0.0 ? scaleFactor : 1.0;
+        double fontPx = Math.Clamp(double.IsFinite(fontSize) ? fontSize : 17.0, 8.0, 120.0) * scale;
+        var safeRect = ResolveSafeRect(displayBounds, workAreaBounds, clampToDesktopInsets);
+        double safeRawX = double.IsFinite(rawX) ? rawX : safeRect.Left;
+        double safeRawY = double.IsFinite(rawY) ? rawY : safeRect.Top;
+
+        double clampedX;
+        if (anchorTopLeft)
+        {
+            double leftMargin = (clampToDesktopInsets ? 12.0 : 8.0) * scale;
+            double minX = safeRect.Left + leftMargin;
+            double rightReserve = clampToDesktopInsets
+                ? Math.Min(160.0 * scale, Math.Max(48.0 * scale, safeRect.Width - leftMargin * 2.0))
+                : Math.Min(96.0 * scale, Math.Max(36.0 * scale, safeRect.Width - leftMargin * 2.0));
+            double maxX = Math.Max(minX, safeRect.Right - rightReserve);
+            clampedX = Math.Clamp(safeRawX, minX, maxX);
+        }
+        else
+        {
+            double edgeMargin = (clampToDesktopInsets ? 44.0 : 24.0) * scale;
+            double minX = safeRect.Left + edgeMargin;
+            double maxX = Math.Max(minX, safeRect.Right - edgeMargin);
+            clampedX = Math.Clamp(safeRawX, minX, maxX);
+        }
+
+        double edgeV = (clampToDesktopInsets ? 12.0 : 8.0) * scale;
+        double topInsetScaled = Math.Max(0.0, topInset) * scale;
+
+        double ClampY(double badgeHeight)
+        {
+            if (anchorTopLeft)
+            {
+                double minY = Math.Max(displayBounds.Top + topInsetScaled, safeRect.Top + edgeV);
+                double maxY = Math.Max(minY, safeRect.Bottom - edgeV - badgeHeight);
+                return Math.Clamp(safeRawY, minY, maxY);
+            }
+            double halfH = badgeHeight * 0.5;
+            double minYCenter = Math.Max(
+                displayBounds.Top + topInsetScaled + 10.0 * scale,
+                safeRect.Top + Math.Max((clampToDesktopInsets ? 20.0 : 12.0) * scale, halfH + edgeV));
+            double maxYCenter = Math.Max(minYCenter, safeRect.Bottom - edgeV - halfH);
+            return Math.Clamp(safeRawY, minYCenter, maxYCenter);
+        }
+
+        double probeY0 = Math.Clamp(safeRawY, safeRect.Top + edgeV, Math.Max(safeRect.Top + edgeV, safeRect.Bottom - edgeV));
+        double maxW0 = ResolveMaxTextWidth(clampedX, probeY0, anchorTopLeft, backgroundEnabled, fontPx, safeRect, clampToDesktopInsets, platterRects, scale);
+        var size0 = EstimateBadgeSize(text, fontPx, backgroundEnabled, maxW0, scale);
+        double y1 = ClampY(size0.Height);
+
+        double maxW1 = ResolveMaxTextWidth(clampedX, y1, anchorTopLeft, backgroundEnabled, fontPx, safeRect, clampToDesktopInsets, platterRects, scale);
+        double finalMaxW;
+        (double Width, double Height) finalSize;
+        double finalY;
+        double eps = 0.5 * scale;
+
+        if (Math.Abs(maxW1 - maxW0) <= eps)
+        {
+            finalMaxW = maxW0;
+            finalSize = size0;
+            finalY = y1;
+        }
+        else
+        {
+            var size1 = EstimateBadgeSize(text, fontPx, backgroundEnabled, maxW1, scale);
+            double y2 = ClampY(size1.Height);
+            double maxW2 = ResolveMaxTextWidth(clampedX, y2, anchorTopLeft, backgroundEnabled, fontPx, safeRect, clampToDesktopInsets, platterRects, scale);
+            if (Math.Abs(maxW2 - maxW1) <= eps)
+            {
+                finalMaxW = maxW2;
+                finalSize = size1;
+                finalY = y2;
+            }
+            else
+            {
+                double conservativeW = Math.Min(maxW1, maxW2);
+                var conservativeSize = EstimateBadgeSize(text, fontPx, backgroundEnabled, conservativeW, scale);
+                finalMaxW = conservativeW;
+                finalSize = conservativeSize;
+                finalY = ClampY(conservativeSize.Height);
+            }
+        }
+
+        OverlayRect estimatedRect;
+        if (anchorTopLeft)
+        {
+            double rectW = Math.Min(finalSize.Width, Math.Max(24.0 * scale, safeRect.Right - clampedX));
+            double rectH = Math.Min(finalSize.Height, Math.Max(24.0 * scale, safeRect.Bottom - finalY));
+            estimatedRect = new OverlayRect(clampedX, finalY, rectW, rectH);
+        }
+        else
+        {
+            double rectW = Math.Min(finalSize.Width, Math.Max(24.0 * scale, safeRect.Width));
+            double rectH = Math.Min(finalSize.Height, Math.Max(24.0 * scale, safeRect.Height));
+            double originX = Math.Clamp(clampedX - rectW * 0.5, safeRect.Left, Math.Max(safeRect.Left, safeRect.Right - rectW));
+            double originY = Math.Clamp(finalY - rectH * 0.5, safeRect.Top, Math.Max(safeRect.Top, safeRect.Bottom - rectH));
+            estimatedRect = new OverlayRect(originX, originY, rectW, rectH);
+        }
+
+        return new FloatingLabelResolvedLayout(clampedX, finalY, finalMaxW, finalSize.Width, finalSize.Height, estimatedRect);
+    }
+}
+
 /// </summary>
 public static class InkCloseHitTester
 {
@@ -498,78 +920,42 @@ public static class InkCloseHitTester
     public static OverlayRect EstimatedLabelBounds(
         InkCloseLabelDescriptor label,
         OverlayRect displayBounds,
-        double scaleFactor = 1.0)
+        double scaleFactor = 1.0,
+        OverlayRect? workAreaBounds = null,
+        IReadOnlyList<OverlayRect>? platterBounds = null)
     {
-        double scale = double.IsFinite(scaleFactor) && scaleFactor > 0.0 ? scaleFactor : 1.0;
-        double fontPx = Math.Clamp(label.FontSize, 8.0, 120.0) * scale;
-        double padH = label.BackgroundEnabled ? Math.Clamp(fontPx * 0.65, 10.0 * scale, 24.0 * scale) : 4.0 * scale;
-        double padV = label.BackgroundEnabled ? Math.Clamp(fontPx * 0.30, 5.0 * scale, 12.0 * scale) : 2.0 * scale;
-
-        double anchorX = Math.Clamp(label.AnchorX, displayBounds.Left, displayBounds.Right);
-        double anchorY = Math.Clamp(label.AnchorY, displayBounds.Top, displayBounds.Bottom);
-
-        double maxBoxWidth;
-        if (label.AnchorTopLeft)
-        {
-            double availableRight = Math.Max(24.0 * scale, displayBounds.Right - anchorX);
-            maxBoxWidth = Math.Min(availableRight, Math.Max(80.0 * scale, displayBounds.Width - 36.0 * scale));
-        }
-        else
-        {
-            double localX = anchorX - displayBounds.Left;
-            double halfSpan = Math.Min(localX - 16.0 * scale, displayBounds.Width - localX - 16.0 * scale);
-            maxBoxWidth = Math.Min(displayBounds.Width, Math.Max(120.0 * scale, Math.Min(displayBounds.Width - 32.0 * scale, halfSpan * 2.0)));
-        }
-
-        double maxTextWidth = Math.Max(24.0 * scale, maxBoxWidth - padH * 2.0);
-        string text = label.Text ?? string.Empty;
-        string[] logicalLines = text.Split('\n');
-        int totalWrappedLines = 0;
-        double longestLineWidth = 0.0;
-        foreach (string line in logicalLines)
-        {
-            double lineWidth = 0.0;
-            foreach (char ch in line)
-                lineWidth += ch <= 0x7F ? fontPx * 0.60 : fontPx;
-
-            int wrapped = Math.Max(1, (int)Math.Ceiling(lineWidth / maxTextWidth));
-            totalWrappedLines += wrapped;
-            longestLineWidth = Math.Max(longestLineWidth, Math.Min(lineWidth, maxTextWidth));
-        }
-        totalWrappedLines = Math.Max(1, totalWrappedLines);
-
-        double minBoxWidth = Math.Min(maxBoxWidth, Math.Max(48.0 * scale, fontPx * 1.5 + padH * 2.0));
-        double estW = Math.Min(maxBoxWidth, Math.Max(minBoxWidth, longestLineWidth + padH * 2.0));
-        double estH = Math.Max(28.0 * scale, totalWrappedLines * (fontPx * 1.25) + padV * 2.0);
-
-        if (label.AnchorTopLeft)
-        {
-            double clampedW = Math.Min(estW, Math.Max(24.0 * scale, displayBounds.Right - anchorX));
-            double clampedH = Math.Min(estH, Math.Max(24.0 * scale, displayBounds.Bottom - anchorY));
-            return new OverlayRect(anchorX, anchorY, clampedW, clampedH);
-        }
-
-        double cW = Math.Min(estW, Math.Max(24.0 * scale, displayBounds.Width));
-        double cH = Math.Min(estH, Math.Max(24.0 * scale, displayBounds.Height));
-        double originX = Math.Clamp(anchorX - cW * 0.5, displayBounds.Left, displayBounds.Right - cW);
-        double originY = Math.Clamp(anchorY - cH * 0.5, displayBounds.Top, displayBounds.Bottom - cH);
-        return new OverlayRect(originX, originY, cW, cH);
+        var layout = FloatingLabelLayoutResolver.ResolveLayout(
+            text: label.Text,
+            rawX: label.AnchorX,
+            rawY: label.AnchorY,
+            fontSize: label.FontSize,
+            backgroundEnabled: label.BackgroundEnabled,
+            anchorTopLeft: label.AnchorTopLeft,
+            displayBounds: displayBounds,
+            workAreaBounds: workAreaBounds,
+            clampToDesktopInsets: true,
+            topInset: 0.0,
+            platterRects: platterBounds,
+            scaleFactor: scaleFactor);
+        return layout.EstimatedRect;
     }
 
     public static OverlayPoint CloseButtonCenter(
         OverlayRect bounds,
         OverlayRect displayBounds,
-        double scaleFactor = 1.0)
+        double scaleFactor = 1.0,
+        OverlayRect? workAreaBounds = null)
     {
         double scale = double.IsFinite(scaleFactor) && scaleFactor > 0.0 ? scaleFactor : 1.0;
+        var safeBounds = FloatingLabelLayoutResolver.ResolveSafeRect(displayBounds, workAreaBounds, clampToDesktopInsets: true);
         double sz = CloseButtonSize * scale;
         double half = sz * 0.5;
         double rawX = bounds.Right + 6.0 * scale;
         double rawY = bounds.Top - 6.0 * scale;
-        double minX = displayBounds.Left + half + 6.0 * scale;
-        double maxX = Math.Max(minX, displayBounds.Right - half - 6.0 * scale);
-        double minY = displayBounds.Top + half + 30.0 * scale;
-        double maxY = Math.Max(minY, displayBounds.Bottom - half - 6.0 * scale);
+        double minX = safeBounds.Left + half + 6.0 * scale;
+        double maxX = Math.Max(minX, safeBounds.Right - half - 6.0 * scale);
+        double minY = safeBounds.Top + half + 30.0 * scale;
+        double maxY = Math.Max(minY, safeBounds.Bottom - half - 6.0 * scale);
         return new OverlayPoint(
             Math.Clamp(rawX, minX, maxX),
             Math.Clamp(rawY, minY, maxY));
@@ -580,7 +966,9 @@ public static class InkCloseHitTester
         IReadOnlyList<InkCloseShapeDescriptor> shapes,
         IReadOnlyList<InkCloseLabelDescriptor> labels,
         OverlayRect displayBounds,
-        double scaleFactor = 1.0)
+        double scaleFactor = 1.0,
+        OverlayRect? workAreaBounds = null,
+        IReadOnlyList<OverlayRect>? platterBounds = null)
     {
         if (!cursorPoint.IsFinite || !displayBounds.IsValid)
             return null;
@@ -593,8 +981,8 @@ public static class InkCloseHitTester
         for (int i = labels.Count - 1; i >= 0; i--)
         {
             var label = labels[i];
-            var bounds = EstimatedLabelBounds(label, displayBounds, scale);
-            var closeCenter = CloseButtonCenter(bounds, displayBounds, scale);
+            var bounds = EstimatedLabelBounds(label, displayBounds, scale, workAreaBounds, platterBounds);
+            var closeCenter = CloseButtonCenter(bounds, displayBounds, scale, workAreaBounds);
             var closeRect = new OverlayRect(
                 closeCenter.X - closeSize * 0.75,
                 closeCenter.Y - closeSize * 0.75,
@@ -605,9 +993,10 @@ public static class InkCloseHitTester
             {
                 return new InkCloseTarget(
                     InkCloseTargetKind.Label,
-                    $"label:{label.Id.Trim().ToLowerInvariant()}",
+                    $"label:{label.Source.ToString().ToLowerInvariant()}:{label.Id.Trim().ToLowerInvariant()}",
                     [label.Id],
-                    bounds);
+                    bounds,
+                    label.Source);
             }
         }
 
@@ -641,7 +1030,7 @@ public static class InkCloseHitTester
             string key = order[i];
             var ids = groupedIds[key];
             var bounds = groupedBounds[key];
-            var closeCenter = CloseButtonCenter(bounds, displayBounds, scale);
+            var closeCenter = CloseButtonCenter(bounds, displayBounds, scale, workAreaBounds);
             var closeRect = new OverlayRect(
                 closeCenter.X - closeSize * 0.75,
                 closeCenter.Y - closeSize * 0.75,

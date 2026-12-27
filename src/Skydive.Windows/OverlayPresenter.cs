@@ -782,6 +782,15 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         _canvas?.SyncOverlayState();
     }
 
+    public Task<bool> EnsurePersistentOverlaysPublishedForCaptureAsync(CancellationToken ct = default)
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return Task.FromResult(false);
+        return _canvas is { } canvas
+            ? canvas.EnsurePublishedForCaptureAsync(ct)
+            : Task.FromResult(false);
+    }
+
     public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds)
     {
         if (_disposed || shapeIds is null || shapeIds.Count == 0 ||
@@ -942,11 +951,34 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     public bool HasActiveInkTool => !_disposed && _inkLayer.ActiveTool.HasValue;
 
-    public void CancelActiveInkTools()
+    public bool HasCommittedInkStrokes => !_disposed && _inkLayer.HasCommittedStrokes;
+
+    public void CancelActiveInkTools() => _ = CancelActiveInkToolsWithOutcome();
+
+    public CancelActiveInkOutcome CancelActiveInkToolsWithOutcome()
     {
         if (_disposed)
-            return;
-        _inkLayer.CancelActiveTools();
+            return new CancelActiveInkOutcome(false, false);
+
+        var outcome = _inkLayer.CancelActiveTools();
+        if (outcome.DiscardedStrokeIds.Count > 0 &&
+            _canvas is { } canvas &&
+            !_dispatcher.HasShutdownStarted &&
+            !_dispatcher.HasShutdownFinished)
+        {
+            var discardSet = new HashSet<string>(outcome.DiscardedStrokeIds, StringComparer.OrdinalIgnoreCase);
+            void PruneDiscarded()
+            {
+                if (!_disposed)
+                    canvas.RemoveShapeGroup(discardSet, pushUndo: false);
+            }
+            if (_dispatcher.CheckAccess())
+                PruneDiscarded();
+            else
+                _dispatcher.Invoke(PruneDiscarded);
+        }
+
+        return new CancelActiveInkOutcome(outcome.HadActiveGesture, outcome.HasCommittedStrokes);
     }
 
     public bool RemovePlatter(string platterId)
@@ -1199,6 +1231,15 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 if (shape.Gesture != InkGestureKind.Stroke && InkLayerEngine.TryParsePenTool(shape.Kind, out var penTool))
                 {
                     var inkPoints = shape.InkPoints ?? shape.Points.Select(static p => new InkPoint(p.X, p.Y)).ToArray();
+                    // PR #108: Resolve spatial canvas ownership ONCE before calling InkLayerEngine so
+                    // active gestures migrate and clear identically in both InkLayerEngine and DesktopCanvasWindow!
+                    string? resolvedCanvasId = !string.IsNullOrWhiteSpace(shape.CanvasId) ? shape.CanvasId.Trim() : null;
+                    if (resolvedCanvasId is null && inkPoints.Count > 0 && inkPoints[0].IsAbsolute && _canvas is { } existingCanvas)
+                    {
+                        var firstPhys = MapPoint(inkPoints[0].X, inkPoints[0].Y, map);
+                        resolvedCanvasId = existingCanvas.FindEnclosingCanvasId(firstPhys.X, firstPhys.Y);
+                    }
+
                     var outcome = _inkLayer.Execute(new InkCommandRequest(
                         penTool,
                         shape.Gesture,
@@ -1208,7 +1249,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         Speed: shape.Speed,
                         Id: shape.Id,
                         Group: shape.Group,
-                        CanvasId: shape.CanvasId));
+                        CanvasId: resolvedCanvasId));
 
                     var stroke = outcome.CommittedStroke ?? outcome.ActiveStroke;
                     string? projectedId = stroke?.Id;
@@ -1583,6 +1624,19 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             if (cacheKey != null && _pillContrastCache.TryGetValue(cacheKey, out var cached) && !explicitBg && bgEnabled)
             {
                 (resolvedColor, resolvedBg) = cached;
+            }
+            else if (!explicitBg && bgEnabled && !targetCanvasPresent && _canvas is { } liveCanvas &&
+                     liveCanvas.TryFindOverlappingDesktopInkContrast(
+                         label.X, label.Y, label.Text, label.Size, bgEnabled,
+                         map?.ImageWidth ?? activeFrame?.ImageWidth ?? 1280,
+                         _activeDisplayHandle != 0 ? _activeDisplayHandle : null,
+                         cacheKey,
+                         out var displacedContrast))
+            {
+                // PR #110: When model-visible desktop ink is captured into screenshots, replacing an overlapping
+                // desktop `ink text1` pill inherits the displaced pill's resolved contrast instead of sampling
+                // our own bright/dark pill pixels and flipping contrast mid-turn!
+                (resolvedColor, resolvedBg) = displacedContrast;
             }
             else
             {

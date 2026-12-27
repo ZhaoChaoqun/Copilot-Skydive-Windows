@@ -304,6 +304,12 @@ public sealed class ScreenCaptureService : IDisposable
     public static bool ExcludeWindowFromCapture(nint hwnd) =>
         ApplyOverlayCaptureAffinity(hwnd, capturable: false);
 
+    /// <summary>
+    /// Optional dirty-revision hook invoked before non-fastPoll captures to flush pending persistent WPF overlays
+    /// (floating canvases, platters, desktop ink) through DWM and signal WGC to grab a fresh post-flush frame (PR #110).
+    /// </summary>
+    public Func<CancellationToken, Task<bool>>? EnsureOverlayPublishedForCaptureAsync { get; set; }
+
     public async Task<CapturedFrame> CaptureScreenAsync(
         bool highDetail,
         PixelRect? roiOnFullImage,
@@ -779,6 +785,14 @@ public sealed class ScreenCaptureService : IDisposable
 
     private async Task<RawCaptureResult> CaptureRawFrameAsync(bool fastPoll, CancellationToken ct)
     {
+        bool requireFreshFrame = false;
+        if (!fastPoll && EnsureOverlayPublishedForCaptureAsync is { } publishHook)
+        {
+            try { requireFreshFrame = await publishHook(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { /* Best-effort overlay flush */ }
+        }
+
         await _captureLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -791,7 +805,7 @@ public sealed class ScreenCaptureService : IDisposable
             {
                 try
                 {
-                    pixels = await CaptureViaWgcPoolLockedAsync(target, fastPoll, ct).ConfigureAwait(false);
+                    pixels = await CaptureViaWgcPoolLockedAsync(target, fastPoll, requireFreshFrame, ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -891,6 +905,7 @@ public sealed class ScreenCaptureService : IDisposable
     private async Task<(byte[] Bgra, int Width, int Height)> CaptureViaWgcPoolLockedAsync(
         CaptureTargetInfo target,
         bool fastPoll,
+        bool requireFreshFrame,
         CancellationToken ct)
     {
         bool needsReset =
@@ -930,6 +945,20 @@ public sealed class ScreenCaptureService : IDisposable
                     newestFrame?.Dispose();
                     newestFrame = candidate;
                     drained++;
+                }
+            }
+            else if (requireFreshFrame)
+            {
+                // PR #110: Persistent overlay changed & flushed through DWM — discard pre-flush frames
+                // and wait up to 80ms for a post-flush compositor frame before falling back.
+                long seqAfterDrain = Volatile.Read(ref _arrivedSeq);
+                if (await WaitForFrameSignalAsync(seqAfterDrain, TimeSpan.FromMilliseconds(80), ct).ConfigureAwait(false))
+                {
+                    while (pool.TryGetNextFrame() is { } candidate)
+                    {
+                        newestFrame?.Dispose();
+                        newestFrame = candidate;
+                    }
                 }
             }
             else if (drained >= 2)
@@ -1451,6 +1480,37 @@ public sealed class ScreenCaptureService : IDisposable
             out var bounds)
             ? bounds
             : default;
+    }
+
+    /// <summary>
+    /// Queries the taskbar-safe work area (<c>MONITORINFO.rcWork</c>, physical desktop pixels) for
+    /// <paramref name="hMonitor"/> (aligned with macOS PR #109 <c>NSScreen.visibleFrame</c>).
+    /// </summary>
+    public static bool TryGetMonitorWorkArea(nint hMonitor, out PixelRect workArea)
+    {
+        workArea = default;
+        if (hMonitor == 0)
+            return false;
+
+        var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        if (!GetMonitorInfoW(hMonitor, ref info))
+            return false;
+
+        return PixelRect.TryEnclose(
+            info.rcWork.Left,
+            info.rcWork.Top,
+            info.rcWork.Right,
+            info.rcWork.Bottom,
+            out workArea);
+    }
+
+    /// <summary>Queries the taskbar-safe work area (<c>MONITORINFO.rcWork</c>) for the monitor containing <paramref name="point"/>.</summary>
+    public static PixelRect GetMonitorWorkAreaForPoint(DesktopPixel point)
+    {
+        nint monitor = MonitorFromPoint(new NativePoint(point.X, point.Y), MONITOR_DEFAULTTONEAREST);
+        if (TryGetMonitorWorkArea(monitor, out var work))
+            return work;
+        return GetMonitorBoundsForPoint(point);
     }
 
     private static GraphicsCaptureItem CreateCaptureItem(nint handle, bool isMonitor)

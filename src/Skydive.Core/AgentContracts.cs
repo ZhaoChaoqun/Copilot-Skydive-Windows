@@ -569,9 +569,20 @@ public interface IOverlayPresenter
     int CancelAllStreamingInkTexts() => 0;
     /// <summary>True when an unclosed interactive ink tool gesture (e.g. pen down without pen up) is still active (PR #66).</summary>
     bool HasActiveInkTool => false;
+    /// <summary>True when any display holds at least one committed ink stroke (PR #108).</summary>
+    bool HasCommittedInkStrokes => false;
     /// <summary>Cancels any dangling unclosed ink tool gestures on turn interrupt/completion/failure without disturbing committed strokes (PR #66).</summary>
     void CancelActiveInkTools() { }
+    /// <summary>Seals drawn paths and discards lone pen-downs across all displays, returning whether an active gesture was interrupted and whether committed strokes remain (PR #108).</summary>
+    CancelActiveInkOutcome CancelActiveInkToolsWithOutcome()
+    {
+        bool had = HasActiveInkTool;
+        CancelActiveInkTools();
+        return new CancelActiveInkOutcome(had, HasCommittedInkStrokes);
+    }
 }
+
+public readonly record struct CancelActiveInkOutcome(bool HadActiveGesture, bool HasCommittedStrokes);
 
 public interface ITelemetrySink
 {
@@ -790,7 +801,8 @@ public interface IWireProtocol
         PixelRect? composerPictureRect = null,
         string? multiDisplaySummary = null,
         string? interruptedActionsSummary = null,
-        IReadOnlyList<string>? memoryUpdateNotices = null) => string.Empty;
+        IReadOnlyList<string>? memoryUpdateNotices = null,
+        string? interruptedDrawingSummary = null) => string.Empty;
     string FormatWireResults(
         IReadOnlyList<WireLineResult> results,
         bool hasScreenshot,
