@@ -382,6 +382,12 @@ public sealed class PersistentVoiceClient : IDisposable
     public event Action<VoiceTranscriptEvent>? TranscriptReceived;
     public event Action<string>? SpeechStarted;
     public event Action<double?, SpeechUtteranceMetrics?, SmartTurnProbeResult?>? SpeechStopped;
+    /// <summary>
+    /// Atomic context-carrying variant of <see cref="SpeechStopped"/> delivering frozen
+    /// <c>(utteranceId, stoppedPartial, endpointLatencyMs, utteranceMetrics, smartTurnProbe)</c> directly so
+    /// concurrent next-utterance commits can NEVER overwrite shared <see cref="LastSpeechStoppedItemId"/> (PR #113 P1).
+    /// </summary>
+    public event Action<string?, string?, double?, SpeechUtteranceMetrics?, SmartTurnProbeResult?>? SpeechStoppedWithContext;
     /// <summary>Fired on Voice Live v1 <c>intermediate</c> hypothesis: <c>(intermediateText, itemId)</c> (PR #51).</summary>
     public event Action<string, string?>? IntermediateHypothesisReceived;
     /// <summary>Fired on Voice Live v1 <c>delta</c>: <c>(deltaText, itemId)</c> (PR #51).</summary>
@@ -616,14 +622,17 @@ public sealed class PersistentVoiceClient : IDisposable
             case AzureTurnDetectionMode.ClientEnergyVad:
             {
                 var vad = _hybridVad ?? throw new InvalidOperationException("HybridVoiceActivityDetector is required for direct ClientEnergyVad processing.");
-                HybridVadDecision decision = vad.Process(pcmData);
+                HybridVadDecision decision;
                 PartialASRShadowSnapshot? preCommitSnapshot = null;
                 string? shadowItemId = null;
                 string? startedUtteranceId = null;
                 string? currentTelemetryUid = null;
                 (string Text, string? ItemId, SpeechUtteranceMetrics? Metrics)? stableToEmit = null;
+                // PR #113 Round-1 P1 #2: Serialize vad.Process + UID allocation/freeze under _stateLock
+                // (consistent _stateLock -> _hybridVad._gate order) so concurrent Flush/Append cannot collide on UID!
                 lock (_stateLock)
                 {
+                    decision = vad.Process(pcmData);
                     if (decision.DidStartSpeech)
                     {
                         startedUtteranceId = _telemetry.AllocateUtteranceId();
@@ -643,8 +652,6 @@ public sealed class PersistentVoiceClient : IDisposable
                     {
                         _activeShadow.Reset();
                     }
-                    // PR #113: Freeze & release _activeDirectUtteranceId BEFORE any await suspension point
-                    // so a concurrent next utterance onset mid-send never collides with or loses its UID!
                     if (decision.ShouldCommit || decision.ShouldClearBuffer || decision.DidEndSpeech)
                         _activeDirectUtteranceId = null;
                 }
@@ -828,14 +835,16 @@ public sealed class PersistentVoiceClient : IDisposable
             return;
 
         double now = _nowProvider();
-        double trailingBeforeForce = _hybridVad.TrailingSilenceMs;
-        HybridVadDecision decision = _hybridVad.ForceEndTurn();
+        HybridVadDecision decision;
         PartialASRShadowSnapshot? preCommitSnapshot = null;
         string? shadowItemId = null;
         string? flushedTelemetryUid = null;
 
+        // PR #113 Round-1 P1 #2: Serialize ForceEndTurn + UID freeze/clear atomically under _stateLock!
         lock (_stateLock)
         {
+            double trailingBeforeForce = _hybridVad.TrailingSilenceMs;
+            decision = _hybridVad.ForceEndTurn();
             if (decision.ShouldCommit)
             {
                 _activeShadow.CheckPartialStability(now, trailingBeforeForce);
@@ -853,7 +862,12 @@ public sealed class PersistentVoiceClient : IDisposable
         }
 
         if (decision.SmartTurnShadowTelemetry is { } flushShadow)
-            LogSmartTurnShadowTelemetry(flushShadow, decision.ShouldCommit ? "flush_commit" : "flush_discard", flushedTelemetryUid);
+        {
+            string flushOutcome = ConnectionState == VoiceConnectionState.Ready
+                ? (decision.ShouldCommit ? "flush_commit" : "flush_discard")
+                : "flush_not_ready";
+            LogSmartTurnShadowTelemetry(flushShadow, flushOutcome, flushedTelemetryUid);
+        }
 
         if (ConnectionState == VoiceConnectionState.Ready)
         {
@@ -1471,13 +1485,15 @@ public sealed class PersistentVoiceClient : IDisposable
                     Guid commitToken = Guid.NewGuid();
                     double commitAt = _nowProvider();
                     PartialASRShadowSnapshot snapshot = (cmd.ShadowSnapshot ?? new PartialASRShadowSnapshot()).WithCommitTimestamp(commitAt);
+                    string stoppedPartial = (snapshot.EffectiveStoppedLatestPartial ?? string.Empty).Trim();
+                    string? resolvedUttId = null;
                     lock (_stateLock)
                     {
                         committing = _activeStreamingUtterance;
                         if (committing != null && committing.UtteranceId == cmd.UtteranceId && !committing.Cancelled)
                         {
                             committing.Metrics = cmd.Metrics;
-                            string resolvedUttId = !string.IsNullOrWhiteSpace(cmd.UtteranceId)
+                            resolvedUttId = !string.IsNullOrWhiteSpace(cmd.UtteranceId)
                                 ? cmd.UtteranceId.Trim()
                                 : AllocateShadowUtteranceIdLocked(committing.ItemId);
                             if (!string.IsNullOrWhiteSpace(committing.ItemId))
@@ -1486,7 +1502,7 @@ public sealed class PersistentVoiceClient : IDisposable
                             _pendingCommitAck.Enqueue(committing);
                             EnqueuePendingCommitEntryLocked(commitToken, new CommittedTurnContext(resolvedUttId, cmd.Metrics, snapshot));
                             _lastSpeechStoppedItemId = resolvedUttId;
-                            StoreStoppedPartialLocked(resolvedUttId, snapshot.EffectiveStoppedLatestPartial);
+                            StoreStoppedPartialLocked(resolvedUttId, stoppedPartial);
                             if (cmd.Metrics is not null)
                                 _lastSpeechStoppedMetrics = cmd.Metrics;
                         }
@@ -1506,9 +1522,10 @@ public sealed class PersistentVoiceClient : IDisposable
                         {
                             if (cmd.Metrics is { } committedMetrics)
                             {
-                                LogUtteranceMetrics(committedMetrics, cmd.EndpointLatencyMs, cmd.SmartTurnProbe, cmd.UtteranceId);
+                                LogUtteranceMetrics(committedMetrics, cmd.EndpointLatencyMs, cmd.SmartTurnProbe, resolvedUttId ?? cmd.UtteranceId);
                                 UtteranceMetricsCommitted?.Invoke(committedMetrics);
                             }
+                            SpeechStoppedWithContext?.Invoke(resolvedUttId ?? cmd.UtteranceId, stoppedPartial, cmd.EndpointLatencyMs, cmd.Metrics, cmd.SmartTurnProbe);
                             SpeechStopped?.Invoke(cmd.EndpointLatencyMs, cmd.Metrics, cmd.SmartTurnProbe);
                         }
                     }
@@ -1865,13 +1882,15 @@ public sealed class PersistentVoiceClient : IDisposable
         {
             double now = _nowProvider();
             string? rawServerItemId = NormalizeItemId(GetString(root, "item_id"));
+            string utteranceId;
+            string stoppedPartial;
             lock (_stateLock)
             {
                 _serverVadSpeechActive = false;
                 string? canonicalUid = _activeDirectUtteranceId;
                 _activeDirectUtteranceId = null;
                 string? serverItemId = rawServerItemId ?? _activeShadow.LatestItemId;
-                string utteranceId = !string.IsNullOrWhiteSpace(canonicalUid)
+                utteranceId = !string.IsNullOrWhiteSpace(canonicalUid)
                     ? canonicalUid
                     : AllocateShadowUtteranceIdLocked(serverItemId);
                 if (!string.IsNullOrWhiteSpace(serverItemId))
@@ -1881,11 +1900,13 @@ public sealed class PersistentVoiceClient : IDisposable
                 {
                     _activeShadow.CheckPartialStability(now, _activeShadow.WallSilenceMs(now));
                     PartialASRShadowSnapshot snapshot = _activeShadow.MakePreCommitSnapshotAndReset().WithCommitTimestamp(now);
-                    StoreStoppedPartialLocked(utteranceId, snapshot.EffectiveStoppedLatestPartial);
+                    stoppedPartial = (snapshot.EffectiveStoppedLatestPartial ?? string.Empty).Trim();
+                    StoreStoppedPartialLocked(utteranceId, stoppedPartial);
                     EnqueuePendingCommitEntryLocked(Guid.NewGuid(), new CommittedTurnContext(utteranceId, null, snapshot));
                 }
                 else
                 {
+                    stoppedPartial = string.Empty;
                     StoreStoppedPartialLocked(utteranceId, string.Empty);
                 }
                 if (_outboundSenderOverride is not null && ConnectionState == VoiceConnectionState.Ready && !IsLocalVadSpeakingLocked())
@@ -1893,7 +1914,10 @@ public sealed class PersistentVoiceClient : IDisposable
             }
             TouchActivity();
             if (Volatile.Read(ref _stopped) == 0)
+            {
+                SpeechStoppedWithContext?.Invoke(utteranceId, stoppedPartial, null, null, null);
                 SpeechStopped?.Invoke(null, null, null);
+            }
             return false;
         }
 
@@ -2895,23 +2919,20 @@ public sealed class PersistentVoiceClient : IDisposable
         Guid token = Guid.NewGuid();
         double commitAt = _nowProvider();
         PartialASRShadowSnapshot snapshot = (preCommitSnapshot ?? new PartialASRShadowSnapshot()).WithCommitTimestamp(commitAt);
+        string stoppedPartial = (snapshot.EffectiveStoppedLatestPartial ?? string.Empty).Trim();
         string utteranceId;
         lock (_stateLock)
         {
-            string? canonicalUid = explicitUtteranceId;
-            if (canonicalUid is null && _activeDirectUtteranceId is not null)
-            {
-                canonicalUid = _activeDirectUtteranceId;
-                _activeDirectUtteranceId = null;
-            }
-            utteranceId = !string.IsNullOrWhiteSpace(canonicalUid)
-                ? canonicalUid.Trim()
+            // PR #113 Round-1 P1 #2: NEVER re-read _activeDirectUtteranceId here (all callers freeze & release
+            // their UID before await so a concurrent next utterance's UID can never be stolen!).
+            utteranceId = !string.IsNullOrWhiteSpace(explicitUtteranceId)
+                ? explicitUtteranceId.Trim()
                 : AllocateShadowUtteranceIdLocked(preferredItemId);
             if (!string.IsNullOrWhiteSpace(preferredItemId))
                 StoreUtteranceAliasLocked(preferredItemId, utteranceId);
             EnqueuePendingCommitEntryLocked(token, new CommittedTurnContext(utteranceId, metrics, snapshot));
             _lastSpeechStoppedItemId = utteranceId;
-            StoreStoppedPartialLocked(utteranceId, snapshot.EffectiveStoppedLatestPartial);
+            StoreStoppedPartialLocked(utteranceId, stoppedPartial);
             if (metrics is not null)
                 _lastSpeechStoppedMetrics = metrics;
         }
@@ -2933,6 +2954,7 @@ public sealed class PersistentVoiceClient : IDisposable
                 LogUtteranceMetrics(metrics, endpointLatencyMs, smartTurnProbe, utteranceId);
                 UtteranceMetricsCommitted?.Invoke(metrics);
             }
+            SpeechStoppedWithContext?.Invoke(utteranceId, stoppedPartial, endpointLatencyMs, metrics, smartTurnProbe);
             SpeechStopped?.Invoke(endpointLatencyMs, metrics, smartTurnProbe);
         }
     }

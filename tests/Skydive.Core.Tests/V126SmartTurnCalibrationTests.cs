@@ -113,8 +113,13 @@ public static class V126SmartTurnCalibrationTests
                                explicitBase.HasExplicitEarlySmartTurnThreshold &&
                                Math.Abs(envBlockedByExplicit.EffectiveEarlySmartTurnThreshold - 0.96) < 1e-9;
 
-        check(recheck80Ok && envRecheckOk && earlyClampingOk,
-            "v1.26 PR113: default 80ms recheck cadence, SKYDIVE_SMART_TURN_RECHECK_INTERVAL_MS override, and explicit-vs-defaulted EarlySmartTurnThreshold clamping work cleanly");
+        var nanBeforeStd = new HybridVadConfiguration { EarlySmartTurnThreshold = double.NaN, SmartTurnThreshold = 0.20 };
+        var stdBeforeNan = new HybridVadConfiguration { SmartTurnThreshold = 0.20, EarlySmartTurnThreshold = double.NaN };
+        bool nanOrderIndependent = Math.Abs(nanBeforeStd.EffectiveEarlySmartTurnThreshold - 0.20) < 1e-9 &&
+                                   Math.Abs(stdBeforeNan.EffectiveEarlySmartTurnThreshold - 0.20) < 1e-9;
+
+        check(recheck80Ok && envRecheckOk && earlyClampingOk && nanOrderIndependent,
+            "v1.26 PR113: default 80ms recheck cadence, SKYDIVE_SMART_TURN_RECHECK_INTERVAL_MS override, explicit-vs-defaulted clamping, and order-independent NaN fallback work cleanly");
     }
 
     private static async Task TestOptIn240And320ShadowProbesNeverCommitAndConsolidateTelemetryAsync(Action<bool, string> check)
@@ -195,6 +200,7 @@ public static class V126SmartTurnCalibrationTests
             turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
             telemetry: telemetry,
             turnPredictor: new NullPredictor(),
+            envReader: _ => null,
             outboundSenderOverride: _ => { });
         await voice.ConnectDirectAsync();
         voice.HandleServerEventJson("""{"type":"session.updated"}""");
@@ -218,6 +224,7 @@ public static class V126SmartTurnCalibrationTests
             turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
             telemetry: flushTel,
             turnPredictor: new SequencePredictor([0.77], 3.5),
+            envReader: _ => null,
             outboundSenderOverride: _ => { });
         await flushVoice.ConnectDirectAsync();
         flushVoice.HandleServerEventJson("""{"type":"session.updated"}""");
@@ -239,13 +246,13 @@ public static class V126SmartTurnCalibrationTests
         byte[] speech = MakeSinePcm16(40, 0.06);
         byte[] floor = MakeSinePcm16(40, 0.002);
 
-        // Simulate reentrant utterance 2 onset while utterance 1's commit send is suspended:
-        // Utterance 1's UID MUST be frozen and _activeDirectUtteranceId cleared BEFORE await so utterance 2 gets a distinct non-colliding UID!
+        // Simulate reentrant utterance 2 BOTH starting AND committing completely while utterance 1's commit send is suspended:
+        // Utterance 1's UID MUST be frozen before await AND SpeechStoppedWithContext MUST deliver BOTH distinct UIDs (never B twice)!
         var telemetry = new RecordingTelemetry();
         var commitEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseCommit = new ManualResetEventSlim(false);
         var startedUids = new ConcurrentQueue<string>();
-        var stoppedUids = new ConcurrentQueue<string>();
+        var stoppedContextUids = new ConcurrentQueue<string>();
         int commitCount = 0;
 
         using var voice = new PersistentVoiceClient(
@@ -253,6 +260,7 @@ public static class V126SmartTurnCalibrationTests
             turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
             telemetry: telemetry,
             turnPredictor: new SequencePredictor([0.95, 0.95], 5.0),
+            envReader: _ => null,
             outboundSenderOverride: json =>
             {
                 if (json.Contains("\"input_audio_buffer.commit\"", StringComparison.Ordinal) &&
@@ -264,10 +272,10 @@ public static class V126SmartTurnCalibrationTests
             });
 
         voice.SpeechStarted += id => startedUids.Enqueue(id);
-        voice.SpeechStopped += (_, _, _) =>
+        voice.SpeechStoppedWithContext += (id, _, _, _, _) =>
         {
-            if (voice.LastSpeechStoppedItemId is { } id)
-                stoppedUids.Enqueue(id);
+            if (id is not null)
+                stoppedContextUids.Enqueue(id);
         };
 
         await voice.ConnectDirectAsync();
@@ -276,29 +284,26 @@ public static class V126SmartTurnCalibrationTests
         for (int i = 0; i < 4; i++) await voice.AppendAudioPcm16Async(speech);
         for (int i = 0; i < 9; i++) await voice.AppendAudioPcm16Async(floor);
 
-        // Frame 10 (400ms) triggers early commit and pauses inside commit transmission!
+        // Frame 10 (400ms) triggers early commit for utterance 1 and pauses inside commit transmission!
         Task commit1Task = Task.Run(() => voice.AppendAudioPcm16Async(floor));
         await commitEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
-        // While utterance 1 is mid-commit, utterance 2 starts speaking concurrently!
+        // While utterance 1 is STILL mid-commit, utterance 2 BOTH starts AND completes committing!
         for (int i = 0; i < 4; i++) await voice.AppendAudioPcm16Async(speech);
+        for (int i = 0; i < 10; i++) await voice.AppendAudioPcm16Async(floor);
 
         releaseCommit.Set();
         await commit1Task.WaitAsync(TimeSpan.FromSeconds(2));
 
-        // Finish utterance 2!
-        for (int i = 0; i < 10; i++) await voice.AppendAudioPcm16Async(floor);
-
         var started = startedUids.ToArray();
-        var stopped = stoppedUids.ToArray();
+        var stopped = stoppedContextUids.ToArray();
         bool distinctUids = started.Length == 2 &&
                             stopped.Length == 2 &&
                             started[0] != started[1] &&
-                            stopped[0] == started[0] &&
-                            stopped[1] == started[1];
+                            stopped.ToHashSet(StringComparer.Ordinal).SetEquals(started);
 
         check(distinctUids,
-            $"v1.26 PR113: freezing & releasing _activeDirectUtteranceId before await keeps concurrent utterance UIDs isolated ({string.Join(",", started)} -> {string.Join(",", stopped)})");
+            $"v1.26 PR113: freezing UID before await + SpeechStoppedWithContext delivers distinct UIDs even when utterance 2 finishes before utterance 1 ({string.Join(",", started)} -> {string.Join(",", stopped)})");
     }
 
     private static byte[] MakeSinePcm16(int durationMs, double targetRms)

@@ -463,12 +463,11 @@ public sealed class DesktopAgentHost : IDisposable
             session.OnVoiceUtteranceRejected("far_field");
         };
 
-        voice.SpeechStopped += (_, metrics, _) =>
+        voice.SpeechStoppedWithContext += (stoppedItemId, authoritativePartial, _, metrics, _) =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             _partialTranscriptTracker.OnSpeechStopped();
-            var (stoppedItemId, authoritativePartial) = voice.GetLastSpeechStoppedContext();
             session.OnVoiceSpeechStopped(metrics, stoppedItemId, authoritativePartial);
         };
 

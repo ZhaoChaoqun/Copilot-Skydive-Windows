@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 
 namespace Skydive.Core;
 
@@ -166,14 +167,15 @@ public sealed class HybridVadConfiguration
         {
             double standard = ClampedSmartTurnThreshold;
             double raw = _earlySmartTurnThresholdOverride ?? DefaultEarlySmartTurnThreshold;
-            double clamped = double.IsFinite(raw) ? Math.Clamp(raw, 0.0, 1.0) : standard;
-            return Math.Max(standard, clamped);
+            if (!double.IsFinite(raw))
+                return standard;
+            return Math.Max(standard, Math.Clamp(raw, 0.0, 1.0));
         }
         init
         {
             _earlySmartTurnThresholdOverride = double.IsFinite(value)
                 ? Math.Clamp(value, 0.0, 1.0)
-                : ClampedSmartTurnThreshold;
+                : double.NaN;
         }
     }
     internal bool HasExplicitEarlySmartTurnThreshold => _earlySmartTurnThresholdOverride.HasValue;
@@ -263,7 +265,8 @@ public sealed class HybridVadConfiguration
         }
 
         if (shadowProbesEnabled == DefaultSmartTurnShadowProbesEnabled &&
-            SkydiveEnvConfig.ResolveSmartTurnShadowProbesEnabledOverride(envReader) is { } envShadow)
+            SkydiveEnvConfig.ResolveSmartTurnShadowProbesEnabledOverride(envReader) is { } envShadow &&
+            envShadow != shadowProbesEnabled)
         {
             shadowProbesEnabled = envShadow;
             changed = true;
@@ -792,12 +795,17 @@ public sealed class HybridVoiceActivityDetector
                                 if (milestoneToProbe is { } milestone)
                                 {
                                     byte[] audio = _turnAudioBytes.ToArray();
+                                    long startTicks = Stopwatch.GetTimestamp();
                                     var pred = Predictor.PredictEndOfTurn(audio);
+                                    double elapsedMs = Math.Max(0.0, (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency);
                                     double? validProb = pred is { } p && double.IsFinite(p.Probability) ? p.Probability : null;
+                                    double inferMs = pred is { } p2 && double.IsFinite(p2.InferenceMs) && p2.InferenceMs >= 0.0
+                                        ? p2.InferenceMs
+                                        : elapsedMs;
                                     var shadowProbe = new SmartTurnShadowProbe(
                                         milestone,
                                         validProb,
-                                        pred?.InferenceMs ?? 0.0,
+                                        inferMs,
                                         _trailingSilenceMs);
                                     if (milestone == firstMilestone)
                                         _streakShadow240Probe = shadowProbe;
