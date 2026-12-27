@@ -1178,6 +1178,20 @@ public sealed partial class AgentSession : IDisposable
 
         lock (_turnControlGate)
         {
+            // PR #111 Round-1 P1 #1: Atomically verify epoch, no concurrent turn, cancellation, and two-phase
+            // Terra adoption inside _turnControlGate so an interrupt NEVER replays a rolled-back speculative turn!
+            if (promotedSpeculative is not null)
+            {
+                if (externalCt.IsCancellationRequested ||
+                    _activeTurn is not null ||
+                    TurnEpoch != promotedSpeculative.ExpectedEpoch ||
+                    (promotedSpeculative.Snapshot.ResponseGeneration is { } confirmGen &&
+                     !_model.TryConfirmPromotedSpeculativeAdoption(confirmGen)))
+                {
+                    return new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Speculative promotion cancelled before adoption.");
+                }
+            }
+
             bool hadDeferredFragments = _hasDeferredPreemptedVoiceFragments;
             _hasDeferredPreemptedVoiceFragments = false;
             previousTurn = _activeTurn;
@@ -1342,6 +1356,23 @@ public sealed partial class AgentSession : IDisposable
             _awaitingVoiceUtteranceFinal = false;
             _voiceUtteranceActive = false;
             _transcriptBuffer = string.Empty;
+            if (!fromVoice)
+                _activeVoiceTelemetryUtteranceId = null;
+        }
+        if (promotedSpeculative is not null)
+        {
+            ResetSpeculativeMismatchBackoff();
+            var specHitFields = new Dictionary<string, object?>
+            {
+                ["hit"] = true,
+                ["trigger_source"] = SpeculativeTriggerSourceTag,
+                ["request_dispatched"] = promotedSpeculative.RequestDispatched,
+                ["head_start_ms"] = promotedSpeculative.HeadStartMs,
+                ["buffered_chars"] = promotedSpeculative.Snapshot.BufferedCharCount
+            };
+            if (!string.IsNullOrEmpty(promotedSpeculative.TelemetryUtteranceId))
+                specHitFields["utterance_id"] = promotedSpeculative.TelemetryUtteranceId;
+            _telemetry.RecordEvent("speculative.outcome", currentTurn.TurnId, specHitFields);
         }
         ResetStreamingPreviewState();
         ResetTurnLatencyMilestones(origin: _monotonicNowProvider());

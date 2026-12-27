@@ -468,8 +468,7 @@ public sealed class DesktopAgentHost : IDisposable
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             _partialTranscriptTracker.OnSpeechStopped();
-            string? stoppedItemId = voice.LastSpeechStoppedItemId;
-            string? authoritativePartial = voice.GetLastSpeechStoppedPartialTranscript(stoppedItemId);
+            var (stoppedItemId, authoritativePartial) = voice.GetLastSpeechStoppedContext();
             session.OnVoiceSpeechStopped(metrics, stoppedItemId, authoritativePartial);
         };
 
@@ -478,7 +477,7 @@ public sealed class DesktopAgentHost : IDisposable
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             string combined = _partialTranscriptTracker.OnIntermediate(text, itemId);
-            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId);
+            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
             session.OnVoicePartialTranscript(combined, resolvedId);
         };
 
@@ -487,7 +486,7 @@ public sealed class DesktopAgentHost : IDisposable
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             string combined = _partialTranscriptTracker.OnDelta(text, itemId);
-            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId);
+            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
             session.OnVoicePartialTranscript(combined, resolvedId);
         };
 
@@ -495,7 +494,7 @@ public sealed class DesktopAgentHost : IDisposable
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
-            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId);
+            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
             session.OnVoiceStablePartialTranscript(text, metrics, resolvedId);
         };
 
@@ -505,7 +504,8 @@ public sealed class DesktopAgentHost : IDisposable
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             _partialTranscriptTracker.OnError(itemId);
-            session.OnVoiceTranscriptionError(message, voice.PeekUtteranceIdForItem(itemId));
+            // PR #111 Round-1 P1: Error resolution is strictly read-only without fallback to speaking Utterance B!
+            session.OnVoiceTranscriptionError(message, voice.PeekUtteranceIdForItem(itemId, allowFallbackToActive: false));
         };
 
         voice.SpeechStarted += utteranceId =>

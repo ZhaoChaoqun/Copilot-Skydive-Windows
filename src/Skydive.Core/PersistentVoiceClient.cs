@@ -418,25 +418,52 @@ public sealed class PersistentVoiceClient : IDisposable
     }
 
     /// <summary>
-    /// Non-destructively resolves a server <paramref name="serverItemId"/> to the canonical <c>uNNN</c> utterance ID
-    /// used by <see cref="SpeechStarted"/> and <see cref="SpeechStopped"/> so partial/error events never mismatch
-    /// canonical utterance tracking (PR #96 + PR #111).
+    /// Atomically reads both the canonical utterance ID and commit-time partial snapshot of the most recent
+    /// <see cref="SpeechStopped"/> under a single lock so rapid back-to-back commits cannot tear (PR #111 P2).
     /// </summary>
-    public string? PeekUtteranceIdForItem(string? serverItemId)
+    public (string? UtteranceId, string? StoppedPartial) GetLastSpeechStoppedContext()
+    {
+        lock (_stateLock)
+        {
+            string? id = _lastSpeechStoppedItemId;
+            if (string.IsNullOrWhiteSpace(id))
+                return (null, null);
+            return _lastSpeechStoppedPartials.TryGetValue(id, out string? partial)
+                ? (id, partial)
+                : (id, null);
+        }
+    }
+
+    /// <summary>
+    /// Strictly read-only resolution of a server <paramref name="serverItemId"/> to its canonical <c>uNNN</c>
+    /// utterance ID (NEVER mutates alias maps and NEVER attributes <c>null</c> or stale/completed IDs to a newer
+    /// speaking utterance, PR #111 Round-1 P1).
+    /// </summary>
+    public string? PeekUtteranceIdForItem(string? serverItemId, bool allowFallbackToActive = false)
     {
         string? trimmed = string.IsNullOrWhiteSpace(serverItemId) ? null : serverItemId.Trim();
         lock (_stateLock)
         {
-            if (trimmed is not null && _utteranceAliasMap.TryGetValue(trimmed, out string? mapped))
-                return mapped;
-            string? activeCanonical = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
-            if (!string.IsNullOrWhiteSpace(activeCanonical))
+            if (trimmed is not null)
             {
-                if (trimmed is not null && !string.Equals(trimmed, activeCanonical, StringComparison.Ordinal))
-                    StoreUtteranceAliasLocked(trimmed, activeCanonical);
-                return activeCanonical;
+                if (_utteranceAliasMap.TryGetValue(trimmed, out string? mapped))
+                    return mapped;
+                if (_byItemId.TryGetValue(trimmed, out var ctx) && !string.IsNullOrWhiteSpace(ctx.UtteranceId))
+                    return ctx.UtteranceId;
+                if (_completedItemIds.Contains(trimmed) ||
+                    _recentlyFinishedItemIds.Contains(trimmed) ||
+                    _committedItemContexts.ContainsKey(trimmed) ||
+                    _committedItemIds.Contains(trimmed))
+                {
+                    return trimmed;
+                }
             }
-            return trimmed;
+            if (!allowFallbackToActive)
+                return trimmed;
+            if (_pendingCommitAck.Count > 0 || _pendingCommitEntries.Count > 0)
+                return trimmed;
+            string? activeCanonical = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+            return !string.IsNullOrWhiteSpace(activeCanonical) ? activeCanonical : trimmed;
         }
     }
 
@@ -1837,19 +1864,24 @@ public sealed class PersistentVoiceClient : IDisposable
             var (errCode, errMsg) = ExtractErrorInfo(root, "Azure transcription error");
             if (IsCommitError(errCode, errMsg))
             {
+                string? failedUtteranceId = null;
                 lock (_stateLock)
                 {
                     if (_pendingCommitEntries.Count > 0)
+                    {
+                        failedUtteranceId = _pendingCommitEntries[0].Context.UtteranceId;
                         _pendingCommitEntries.RemoveAt(0);
+                    }
                     if (_pendingCommitAck.TryDequeue(out var failedCommit))
                     {
+                        failedUtteranceId ??= failedCommit.UtteranceId;
                         failedCommit.Finalized = true;
                         failedCommit.CompletedTcs.TrySetResult();
                     }
                     _lastSpeechStoppedMetrics = null;
                 }
                 if (Volatile.Read(ref _stopped) == 0)
-                    TranscriptionErrorReceived?.Invoke(errCode, errMsg, null);
+                    TranscriptionErrorReceived?.Invoke(errCode, errMsg, failedUtteranceId);
                 return false;
             }
             if (Volatile.Read(ref _stopped) == 0)
@@ -1929,7 +1961,13 @@ public sealed class PersistentVoiceClient : IDisposable
                     if (ShouldDropStalePartialEventLocked(eventItemId))
                         break;
 
-                    if (IsShadowTrackingActiveLocked() && !IsStaleCommittedItemIdLocked(eventItemId))
+                    bool belongsToOlderPendingCommit = eventItemId is not null &&
+                        (_utteranceAliasMap.TryGetValue(eventItemId, out string? aliasedDeltaUid) &&
+                         !string.Equals(aliasedDeltaUid, _activeDirectUtteranceId ?? _currentAudioUtteranceId, StringComparison.Ordinal)) ||
+                        (_pendingCommitAck.Count > 0 && _activeStreamingUtterance is not null &&
+                         eventItemId is not null && _activeStreamingUtterance.ItemId is null);
+
+                    if (IsShadowTrackingActiveLocked() && !IsStaleCommittedItemIdLocked(eventItemId) && !belongsToOlderPendingCommit)
                     {
                         double now = _nowProvider();
                         string? newlyStable = _activeShadow.RecordDelta(delta, eventItemId, now, CurrentTrailingSilenceMsForShadowLocked(now));

@@ -316,19 +316,21 @@ public sealed class SessionCaptureCoordinator
             if (!isScreenAccessEnabled() || linkedCts.IsCancellationRequested)
                 return;
 
-            // PR #111 (Round-1 P1-9): Re-verify foreground focus did not drift during prewarm capture.
+            // PR #111 (Round-1 P1-3/P1-9): Strictly verify foreground focus & display did not drift during
+            // prewarm capture AND guard against A->B->A focus bounce by checking actual captured frame handles!
             int postPid = _desktop.ActiveExternalProcessId;
             nint postWindowHandle = _desktop.ActiveExternalWindowHandle;
             nint postDisplayHandle = _desktop.ActiveDisplayHandle;
             if (postPid != onsetPid ||
                 postWindowHandle != onsetWindowHandle ||
-                (onsetDisplayHandle != 0 && postDisplayHandle != 0 && postDisplayHandle != onsetDisplayHandle))
+                postDisplayHandle != onsetDisplayHandle)
             {
                 return;
             }
-
-            nint effectiveDisplay = onsetDisplayHandle != 0 ? onsetDisplayHandle : frame.MonitorHandle;
-            nint effectiveWindow = onsetWindowHandle != 0 ? onsetWindowHandle : frame.WindowHandle;
+            if (frame.WindowHandle != 0 && onsetWindowHandle != 0 && frame.WindowHandle != onsetWindowHandle)
+                return;
+            if (frame.MonitorHandle != 0 && onsetDisplayHandle != 0 && frame.MonitorHandle != onsetDisplayHandle)
+                return;
 
             // Preserve uncomposed backdrop (#27) and guard against non-cancellable pre-action capture races (#29 review fix).
             byte[] backdrop = frame.EffectiveBackdropJpeg;
@@ -341,7 +343,7 @@ public sealed class SessionCaptureCoordinator
                     onsetCaptureStartedAt >= _lastExternalActionAtUtc &&
                     capturedAt >= _lastExternalActionAtUtc)
                 {
-                    _prefetchedFrame = new PrefetchedFrame(preserved, capturedAt, onsetPid, effectiveWindow, effectiveDisplay);
+                    _prefetchedFrame = new PrefetchedFrame(preserved, capturedAt, onsetPid, onsetWindowHandle, onsetDisplayHandle);
                     stored = true;
                 }
             }
@@ -421,6 +423,45 @@ public sealed class SessionCaptureCoordinator
         return true;
     }
 
+    /// <summary>
+    /// Unified SSOT fail-closed compatibility check for a speech-onset prefetched frame across BOTH speculative
+    /// peeking and formal fallback consumption (PR #111 Round-1 P1-3): verifies PID, onset window/display handles,
+    /// actual captured frame window/monitor handles (catching A->B->A bounces), and live handles.
+    /// </summary>
+    public static bool IsPrefetchedFrameCompatible(
+        CapturedFrame frame,
+        int onsetPid,
+        nint onsetWindowHandle,
+        nint onsetDisplayHandle,
+        int livePid,
+        nint liveWindowHandle,
+        nint liveDisplayHandle)
+    {
+        if (onsetPid != livePid)
+            return false;
+
+        bool hasWindowContext = onsetPid != 0 || livePid != 0 ||
+                                onsetWindowHandle != 0 || liveWindowHandle != 0;
+        if (hasWindowContext)
+        {
+            if (onsetWindowHandle == 0 || liveWindowHandle == 0 || onsetWindowHandle != liveWindowHandle)
+                return false;
+            if (frame.WindowHandle != 0 && frame.WindowHandle != liveWindowHandle)
+                return false;
+        }
+
+        bool hasDisplayContext = onsetDisplayHandle != 0 || liveDisplayHandle != 0;
+        if (hasDisplayContext)
+        {
+            if (onsetDisplayHandle == 0 || liveDisplayHandle == 0 || onsetDisplayHandle != liveDisplayHandle)
+                return false;
+            if (frame.MonitorHandle != 0 && frame.MonitorHandle != liveDisplayHandle)
+                return false;
+        }
+
+        return true;
+    }
+
     public bool TryConsumeFreshPrefetchedFrame(
         bool invalidatedByInterruptedTurn,
         out CapturedFrame? frame,
@@ -448,6 +489,22 @@ public sealed class SessionCaptureCoordinator
         ageMs = (_clock() - candidate.CapturedAtUtc).TotalMilliseconds;
         if (ageMs < 0 || ageMs >= _options.PrefetchedFrameMaxAgeMs)
             return false;
+
+        // PR #111 Round-1 P1-3: Central fail-closed focus & display drift check at formal consumption boundary!
+        int livePid = _desktop.ActiveExternalProcessId;
+        nint liveWindow = _desktop.ActiveExternalWindowHandle;
+        nint liveDisplay = _desktop.ActiveDisplayHandle;
+        if (!IsPrefetchedFrameCompatible(
+                candidate.Frame,
+                candidate.OnsetPid,
+                candidate.OnsetWindowHandle,
+                candidate.OnsetDisplayHandle,
+                livePid,
+                liveWindow,
+                liveDisplay))
+        {
+            return false;
+        }
 
         frame = candidate.Frame;
         return true;

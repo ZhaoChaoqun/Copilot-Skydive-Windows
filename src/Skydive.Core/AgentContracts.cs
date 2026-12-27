@@ -812,10 +812,12 @@ public interface IAgentModelClient
     Task<SpeculativePromotionResult> PromoteSpeculativeResponseAsync(Guid id, CancellationToken ct = default) =>
         Task.FromResult(SpeculativePromotionResult.Failed("unsupported"));
     /// <summary>
-    /// Confirms formal turn adoption of a promoted speculative response, immediately releasing its pre-promote
-    /// rollback snapshot so late cancels/aborts can never roll back adopted formal history (PR #111).
+    /// Atomically confirms formal turn adoption of a promoted speculative response, immediately releasing its
+    /// pre-promote rollback snapshot so late cancels/aborts can never roll back adopted formal history.
+    /// Returns <c>false</c> if the promotion was already aborted/rolled back by a concurrent interrupt so the caller
+    /// MUST NOT replay commands from the rolled-back snapshot (PR #111 Round-1 P1).
     /// </summary>
-    void ConfirmPromotedSpeculativeAdoption(ulong responseGeneration) { }
+    bool TryConfirmPromotedSpeculativeAdoption(ulong responseGeneration) => true;
     /// <summary>
     /// Aborts a prepared speculative promotion strictly BEFORE <see cref="ConfirmPromotedSpeculativeAdoption"/>,
     /// cancelling any active stream and atomically restoring pre-promote conversation &amp; chain state (PR #111).

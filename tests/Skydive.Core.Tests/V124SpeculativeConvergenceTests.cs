@@ -28,6 +28,8 @@ public static class V124SpeculativeConvergenceTests
         await TestTwoPhasePromotionAbortRollbackAndPostConfirmNoRollbackAsync(check);
         await TestCancelInFlightTurnRestoresAwaitingRollbackAndBlocksCompactionAsync(check);
         await TestPostAwaitContextDriftAbortsPromotionAtomicallyAndFallsBackFreshAsync(check);
+        await TestRound1P0ConfigChangeLiveFailureAndReplayBlockRegressionsAsync(check);
+        await TestRound1P1FocusBounceCommitErrorAndAuthoritativeEmptyPartialAsync(check);
     }
 
     private static void TestNineCaseStrictDiffKindAndEmptyNullReturn(Action<bool, string> check)
@@ -147,6 +149,8 @@ public static class V124SpeculativeConvergenceTests
         bool dispatchedThenCancelled = s2.TryMarkDispatched() && s2.CancelAndQueryDispatched() && s2.WasDispatched && s2.IsCancelled;
 
         // End-to-end: cancelling while capture is still in-flight (pre-dispatch) MUST NOT increment mismatch streak!
+        // Uses deterministic captureEntered signal so FirstCaptureGate stays blocked until Final cancels capture!
+        var captureEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var captureGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int httpCalls = 0;
         var handler = new StubHandler((_, _) =>
@@ -157,18 +161,31 @@ public static class V124SpeculativeConvergenceTests
 
         using var terra = new TerraResponsesClient(FakeConnection, handler);
         var telemetry = new RecordingTelemetry();
-        var desktop = new TestDesktop { ExternalPid = 42, ExternalHwnd = 5002, DisplayHandle = 101, FirstCaptureGate = captureGate };
+        var desktop = new TestDesktop
+        {
+            ExternalPid = 42,
+            ExternalHwnd = 5002,
+            DisplayHandle = 101,
+            FirstCaptureEntered = captureEntered,
+            FirstCaptureGate = captureGate
+        };
         using var session = CreateSession(terra, desktop, telemetry);
 
         session.OnVoiceSessionStarted();
         session.OnVoiceSpeechStarted("u_race");
         var metrics = new SpeechUtteranceMetrics(0.06, 0.03, 350, 15);
         session.OnVoiceSpeechStopped(metrics, "u_race", "打开计算器");
-        await Task.Delay(25); // Stuck inside CaptureScreenAsync BEFORE HTTP dispatch!
+        await captureEntered.Task.WaitAsync(TimeSpan.FromSeconds(2)); // Deterministically blocked BEFORE HTTP dispatch!
 
-        // Mismatched Final arrives while speculative request is STILL pre-dispatch!
-        captureGate.TrySetResult();
-        _ = await session.HandleVoiceFinalTranscriptAsync("打开记事本", metrics, "u_race");
+        try
+        {
+            // Mismatched Final arrives while speculative request is GUARANTEED pre-dispatch!
+            _ = await session.HandleVoiceFinalTranscriptAsync("打开记事本", metrics, "u_race");
+        }
+        finally
+        {
+            captureGate.TrySetResult();
+        }
 
         var missEvent = telemetry.Events.FirstOrDefault(e => e.Type == "speculative.outcome" && e.Fields["hit"] is false);
         bool preDispatchZeroPenalty =
@@ -252,16 +269,17 @@ public static class V124SpeculativeConvergenceTests
                                   terra.Window.PreviousResponseId == prevBefore &&
                                   telemetry.Events.Any(e => e.Type == "terra.usage" && e.Fields["speculative"] is true && e.Fields["promoted"] is false);
 
-        // Part B: Once ConfirmPromotedSpeculativeAdoption runs, late AbortSpeculativePromotionAsync MUST be a strict no-op!
+        // Part B: Once TryConfirmPromotedSpeculativeAdoption runs, late AbortSpeculativePromotionAsync MUST be a strict no-op!
         Guid? specId2 = await terra.StartSpeculativeResponseAsync(new ModelTurnRequest("inst", "spec turn 2", []));
         await Task.Delay(50);
         var prom2 = await terra.PromoteSpeculativeResponseAsync(specId2!.Value);
-        terra.ConfirmPromotedSpeculativeAdoption(prom2.Snapshot!.ResponseGeneration!.Value);
+        bool confirmed2 = terra.TryConfirmPromotedSpeculativeAdoption(prom2.Snapshot!.ResponseGeneration!.Value);
         string? prevAfterConfirm = terra.Window.PreviousResponseId;
         int countAfterConfirm = terra.Window.ItemCount;
 
         await terra.AbortSpeculativePromotionAsync(specId2.Value, prom2.Snapshot.ResponseGeneration);
-        bool postConfirmNoRollback = terra.Window.PreviousResponseId == prevAfterConfirm &&
+        bool postConfirmNoRollback = confirmed2 &&
+                                     terra.Window.PreviousResponseId == prevAfterConfirm &&
                                      terra.Window.ItemCount == countAfterConfirm &&
                                      telemetry.Events.Any(e => e.Type == "terra.usage" && e.Fields["speculative"] is true && e.Fields["promoted"] is true);
 
@@ -343,6 +361,117 @@ public static class V124SpeculativeConvergenceTests
             "v1.24 PR111: post-await context drift during promotion atomically aborts & restores window, logs request_dispatched=true, and falls back fresh");
     }
 
+    private static async Task TestRound1P0ConfigChangeLiveFailureAndReplayBlockRegressionsAsync(Action<bool, string> check)
+    {
+        // P0 #1: SyncPictureGeometryCheckingChange / SetReasoningEffort while awaiting adoption MUST restore pre-promote window BEFORE version bump!
+        var handler1 = new StubHandler((_, _) => StaticSse("r_spec_cfg", "say \"cfg\"\ndone\n"));
+        using var terra1 = new TerraResponsesClient(FakeConnection, handler1);
+        terra1.Window.AppendUserTurn("u0");
+        terra1.Window.CommitAssistantTurn("a0", "resp_base");
+        int baseItems = terra1.Window.ItemCount;
+
+        Guid? id1 = await terra1.StartSpeculativeResponseAsync(new ModelTurnRequest("inst", "spec cfg", []));
+        await Task.Delay(40);
+        var prom1 = await terra1.PromoteSpeculativeResponseAsync(id1!.Value);
+        terra1.SetReasoningEffort("high"); // Previously bumped version BEFORE DetachUnpromotedSpeculativeLocked!
+        bool cfgRestored = prom1.Promoted &&
+                           terra1.Window.ItemCount == baseItems &&
+                           !terra1.TryConfirmPromotedSpeculativeAdoption(prom1.Snapshot!.ResponseGeneration!.Value);
+
+        // P1 #2: CancelPromotedSpeculativeResponseAsync while awaiting adoption MUST restore window AND unblock CompactAfterCompletedTurnAsync!
+        var handler2 = new StubHandler((_, _) => StaticSse("r_spec_cancel", "say \"c\"\ndone\n"));
+        using var terra2 = new TerraResponsesClient(FakeConnection, handler2);
+        var fakeImg = new FrameAttachment(FakeJpeg, 640, 360, "cap");
+        for (int i = 0; i < 6; i++)
+        {
+            terra2.Window.AppendUserTurn($"u{i}", [fakeImg]);
+            terra2.Window.CommitAssistantTurn($"a{i}", $"resp_{i}");
+        }
+        int baseItems2 = terra2.Window.ItemCount;
+        string? basePrev2 = terra2.Window.PreviousResponseId;
+
+        Guid? id2 = await terra2.StartSpeculativeResponseAsync(new ModelTurnRequest("inst", "spec cancel", []));
+        await Task.Delay(40);
+        var prom2 = await terra2.PromoteSpeculativeResponseAsync(id2!.Value);
+        await terra2.CancelPromotedSpeculativeResponseAsync(id2.Value);
+        bool cancelAwaitingRestored = prom2.Promoted &&
+                                      terra2.Window.ItemCount == baseItems2 &&
+                                      terra2.Window.PreviousResponseId == basePrev2;
+
+        // P1 #1: Concurrent CancelInFlightTurn right before adoption causes TryConfirmPromotedSpeculativeAdoption == false -> NEVER replays commands!
+        var handler3 = new StubHandler((_, _) => StaticSse("r_spec_replay", "move 100,100\nsay \"should not replay\"\ndone\n"));
+        using var terra3 = new TerraResponsesClient(FakeConnection, handler3);
+        var desktop3 = new TestDesktop { ExternalPid = 100, ExternalHwnd = 9101, DisplayHandle = 101 };
+        var interruptModel = new PromoteMutatingWrapper(terra3, () => terra3.CancelInFlightTurn());
+        var tel3 = new RecordingTelemetry();
+        using var session3 = CreateSession(interruptModel, desktop3, tel3);
+        session3.OnVoiceSessionStarted();
+        session3.OnVoiceSpeechStarted("u_int");
+        var m = new SpeechUtteranceMetrics(0.06, 0.03, 350, 15);
+        session3.OnVoiceSpeechStopped(m, "u_int", "打开设置");
+        await Task.Delay(50);
+        var rep3 = await session3.HandleVoiceFinalTranscriptAsync("打开设置", m, "u_int");
+        bool replayBlocked = rep3 is { Interrupted: true, TurnId: 0 } &&
+                             desktop3.ExecutedTools.Count == 0 &&
+                             !tel3.Events.Any(e => e.Type == "speculative.outcome" && e.Fields["hit"] is true);
+
+        check(cfgRestored && cancelAwaitingRestored && replayBlocked,
+            "v1.24 Round-1 P0/P1: config change & CancelPromoted restore awaiting rollback cleanly, and concurrent interrupt blocks rolled-back command replay");
+    }
+
+    private static async Task TestRound1P1FocusBounceCommitErrorAndAuthoritativeEmptyPartialAsync(Action<bool, string> check)
+    {
+        // P1 #3: A->B->A focus bounce (frame captured Window B while live returned to Window A) is rejected centrally by TryConsumeFreshPrefetchedFrame!
+        var handler = new StubHandler((_, _) => StaticSse("r_ok", "say \"ok\"\ndone\n"));
+        using var terra = new TerraResponsesClient(FakeConnection, handler);
+        var desktop = new TestDesktop { ExternalPid = 100, ExternalHwnd = 4001, DisplayHandle = 101, OverrideFrameHwnd = 4002 };
+        using var session = CreateSession(terra, desktop, new RecordingTelemetry());
+        session.OnVoiceSessionStarted();
+        await session.PreFetchVoiceFrameAsync(); // Frame carries HWND 4002 != onset 4001 -> rejected!
+        int capturesAfterPrefetch = desktop.CaptureCount;
+        _ = await session.SubmitTurnAsync("check bounce", fromVoice: true);
+        bool bounceRejected = desktop.CaptureCount > capturesAfterPrefetch;
+
+        // P1 #3b: Post-speechStopped focus switch before Final is rejected at TryConsumeFreshPrefetchedFrame even with SpeculativePartialAsrEnabled=false!
+        var desktop2 = new TestDesktop { ExternalPid = 100, ExternalHwnd = 4010, DisplayHandle = 101 };
+        using var nonSpecSession = new AgentSession(
+            terra, SkydiveWireProtocol.Default, desktop2, new NullOverlay(), new RecordingTelemetry(), new NullArchive(), new NullMemory(),
+            new AgentSessionOptions { EnableInterCommandPacing = false, SpeculativePartialAsrEnabled = false });
+        nonSpecSession.OnVoiceSessionStarted();
+        await nonSpecSession.PreFetchVoiceFrameAsync();
+        int capBeforeSwitch = desktop2.CaptureCount;
+        desktop2.ExternalHwnd = 4011; // Switch window before Final!
+        _ = await nonSpecSession.SubmitTurnAsync("after switch", fromVoice: true);
+        bool nonSpecSwitchRejected = desktop2.CaptureCount > capBeforeSwitch;
+
+        // P1 #6: Authoritative empty string "" at OnVoiceSpeechStopped MUST NOT fall back to stale _transcriptBuffer!
+        int specHttpCalls = 0;
+        var countingHandler = new StubHandler((_, _) =>
+        {
+            Interlocked.Increment(ref specHttpCalls);
+            return StaticSse("r_never", "done\n");
+        });
+        using var terraCount = new TerraResponsesClient(FakeConnection, countingHandler);
+        var desktop3 = new TestDesktop { ExternalPid = 100, ExternalHwnd = 4020, DisplayHandle = 101 };
+        using var session3 = CreateSession(terraCount, desktop3, new RecordingTelemetry());
+        session3.OnVoiceSessionStarted();
+        session3.OnVoiceSpeechStarted("u_empty_auth");
+        session3.OnVoicePartialTranscript("旧的草稿文本", "u_empty_auth");
+        session3.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.06, 0.03, 300, 12), "u_empty_auth", authoritativePartial: "");
+        await Task.Delay(35);
+        bool emptyAuthoritativeNoLaunch = Volatile.Read(ref specHttpCalls) == 0;
+
+        // P1 #4/#5: PeekUtteranceIdForItem(null, allowFallbackToActive: false) stays null (never hijacks speaking Utterance B)!
+        using var voice = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ServerVad, outboundSenderOverride: _ => { });
+        await voice.ConnectDirectAsync();
+        voice.HandleServerEventJson("""{"type":"session.updated"}""");
+        voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_started"}""");
+        bool errorNullStaysNull = voice.PeekUtteranceIdForItem(null, allowFallbackToActive: false) is null;
+
+        check(bounceRejected && nonSpecSwitchRejected && emptyAuthoritativeNoLaunch && errorNullStaysNull,
+            "v1.24 Round-1 P1: A->B->A bounce & non-spec switch fail closed, authoritative empty partial skips speculation, and error peek never hijacks active utterance");
+    }
+
     // MARK: - Helpers
 
     private static AgentSession CreateSession(
@@ -412,10 +541,10 @@ public static class V124SpeculativeConvergenceTests
             onPromote();
             return res;
         }
-        public void ConfirmPromotedSpeculativeAdoption(ulong responseGeneration)
+        public bool TryConfirmPromotedSpeculativeAdoption(ulong responseGeneration)
         {
             ConfirmCalled = true;
-            inner.ConfirmPromotedSpeculativeAdoption(responseGeneration);
+            return inner.TryConfirmPromotedSpeculativeAdoption(responseGeneration);
         }
         public Task AbortSpeculativePromotionAsync(Guid id, ulong? responseGeneration = null)
         {
@@ -448,11 +577,14 @@ public static class V124SpeculativeConvergenceTests
     {
         public int ExternalPid { get; set; } = 100;
         public nint ExternalHwnd { get; set; } = 2001;
+        public nint? OverrideFrameHwnd { get; set; }
         public nint DisplayHandle { get; set; } = 101;
         public bool IsInUnstableDisplayTransition { get; set; }
+        public TaskCompletionSource? FirstCaptureEntered { get; set; }
         public TaskCompletionSource? FirstCaptureGate { get; set; }
         public Action? OnCaptureStarted { get; set; }
         public int CaptureCount { get; private set; }
+        public List<string> ExecutedTools { get; } = [];
         public string ActiveAppName => "TestApp";
         public string ActiveWindowTitle => "MainWindow";
         public int ActiveExternalProcessId => ExternalPid;
@@ -465,14 +597,21 @@ public static class V124SpeculativeConvergenceTests
         {
             CaptureCount++;
             OnCaptureStarted?.Invoke();
-            if (CaptureCount == 1 && FirstCaptureGate is { } gate)
-                await gate.Task.WaitAsync(ct).ConfigureAwait(false);
-            return new CapturedFrame(CaptureCount, DateTimeOffset.UtcNow, FakeJpeg, 1280, 720, new PixelRect(0, 0, 1920, 1080), DisplayHandle, ExternalHwnd, "TestApp", "MainWindow");
+            if (CaptureCount == 1)
+            {
+                FirstCaptureEntered?.TrySetResult();
+                if (FirstCaptureGate is { } gate)
+                    await gate.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            return new CapturedFrame(CaptureCount, DateTimeOffset.UtcNow, FakeJpeg, 1280, 720, new PixelRect(0, 0, 1920, 1080), DisplayHandle, OverrideFrameHwnd ?? ExternalHwnd, "TestApp", "MainWindow");
         }
         public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct) =>
             Task.FromResult((baseline, true, true));
-        public Task<ToolExecutionResult> ExecuteDesktopActionAsync(WireCommand command, CapturedFrame activeFrame, DesktopPixel? anchoredPixel, (double X, double Y)? anchoredImagePoint, CancellationToken ct) =>
-            Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}", mutatesDesktop: true));
+        public Task<ToolExecutionResult> ExecuteDesktopActionAsync(WireCommand command, CapturedFrame activeFrame, DesktopPixel? anchoredPixel, (double X, double Y)? anchoredImagePoint, CancellationToken ct)
+        {
+            ExecutedTools.Add(command.ToolName);
+            return Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}", mutatesDesktop: true));
+        }
         public Task<int> ReleaseAllHeldInputsAsync() => Task.FromResult(0);
         public Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<WindowDescriptor>>([]);
     }
