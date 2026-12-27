@@ -250,7 +250,9 @@ public sealed class DesktopCanvasWindow : Window
     /// model screenshot capture (PR #110). Monotonic CAS update prevents concurrent captures from regressing revision.
     /// Zero cost (0ms) when no persistent overlay changed since the last capture!
     /// </summary>
-    public async Task<bool> EnsurePublishedForCaptureAsync(CancellationToken ct = default)
+    public async Task<bool> EnsurePublishedForCaptureAsync(
+        CancellationToken ct = default,
+        Action? onRenderCompleteBeforeDwmFlush = null)
     {
         if (_isDisposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
             return false;
@@ -280,6 +282,9 @@ public sealed class DesktopCanvasWindow : Window
             return false;
         }
 
+        // Codex R2 P1: Capture WGC arrival sequence AFTER WPF's Render/Loaded pass completes and strictly
+        // BEFORE DwmFlush() so frames arriving during Dispatcher wait can never be misclassified as post-flush!
+        onRenderCompleteBeforeDwmFlush?.Invoke();
         try { _ = DwmFlush(); } catch { /* Best-effort DWM composition barrier */ }
         // Monotonic max CAS so overlapping captures can never regress _lastFlushedVisualRevision backward.
         while (true)
@@ -364,7 +369,7 @@ public sealed class DesktopCanvasWindow : Window
     /// first and only falling back to other displays if no match exists on the active display
     /// (aligned 1:1 with macOS PR #40 Issue #34 multi-display isolation).
     /// </summary>
-    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds, bool pushUndo = true) => RunOnUi(() =>
+    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds, bool pushUndo = true, bool desktopOnly = false) => RunOnUi(() =>
     {
         if (shapeIds is null || shapeIds.Count == 0)
             return false;
@@ -375,10 +380,13 @@ public sealed class DesktopCanvasWindow : Window
         if (normalized.Count == 0)
             return false;
 
+        bool ScopeOk(ShapeSceneItem s) => !desktopOnly || string.IsNullOrWhiteSpace(s.CanvasId);
+
         bool anyRemoved = false;
         if (_activeDisplayHandle != 0)
         {
             bool activeMatch = _shapes.Any(s =>
+                ScopeOk(s) &&
                 normalized.Contains(s.Id) &&
                 (s.DisplayHandle == _activeDisplayHandle || s.DisplayHandle is null || s.DisplayHandle.Value == 0));
             if (activeMatch)
@@ -386,6 +394,7 @@ public sealed class DesktopCanvasWindow : Window
                 if (pushUndo)
                     PushShapeUndoSnapshotOnUi();
                 int removed = _shapes.RemoveAll(s =>
+                    ScopeOk(s) &&
                     normalized.Contains(s.Id) &&
                     (s.DisplayHandle == _activeDisplayHandle || s.DisplayHandle is null || s.DisplayHandle.Value == 0));
                 anyRemoved = removed > 0;
@@ -394,12 +403,12 @@ public sealed class DesktopCanvasWindow : Window
 
         if (!anyRemoved)
         {
-            bool fallbackMatch = _shapes.Any(s => normalized.Contains(s.Id));
+            bool fallbackMatch = _shapes.Any(s => ScopeOk(s) && normalized.Contains(s.Id));
             if (fallbackMatch)
             {
                 if (pushUndo)
                     PushShapeUndoSnapshotOnUi();
-                anyRemoved = _shapes.RemoveAll(s => normalized.Contains(s.Id)) > 0;
+                anyRemoved = _shapes.RemoveAll(s => ScopeOk(s) && normalized.Contains(s.Id)) > 0;
             }
         }
 
@@ -409,16 +418,17 @@ public sealed class DesktopCanvasWindow : Window
     });
 
     /// <summary>
-    /// Removes a dismissed floating label / ink text1 pill by ID and optional source
-    /// (active display first, then fallback across displays) so same-ID `.drawing` and `.ink` labels never cross-delete.
+    /// Removes a dismissed floating label / ink text1 pill by ID, optional source, and optional desktop-only scope
+    /// (active display first, then fallback across displays) so same-ID `.drawing`/`.ink` or desktop/canvas labels never cross-delete.
     /// </summary>
-    public bool RemoveLabel(string labelId, FloatingLabelSource? source = null) => RunOnUi(() =>
+    public bool RemoveLabel(string labelId, FloatingLabelSource? source = null, bool desktopOnly = false) => RunOnUi(() =>
     {
         if (string.IsNullOrWhiteSpace(labelId))
             return false;
         string trimmed = labelId.Trim();
 
         bool Matches(LabelSceneItem l) =>
+            (!desktopOnly || string.IsNullOrWhiteSpace(l.CanvasId)) &&
             string.Equals(l.Id, trimmed, StringComparison.OrdinalIgnoreCase) &&
             (source is null || l.Source == source.Value);
 
@@ -640,7 +650,7 @@ public sealed class DesktopCanvasWindow : Window
         if (ShapeGroupDismissed is { } handler)
             handler(canonicalIds);
         else
-            RemoveShapeGroup(canonicalIds);
+            RemoveShapeGroup(canonicalIds, desktopOnly: true);
     }
 
     private void OnInkCloseLabelDismissedOnUi(string labelId) =>
@@ -660,7 +670,7 @@ public sealed class DesktopCanvasWindow : Window
             handler(labelId);
             return;
         }
-        RemoveLabel(labelId, source);
+        RemoveLabel(labelId, source, desktopOnly: true);
     }
 
     private IReadOnlyList<ShapeSceneItem> GetReconciledVisibleShapesOnUi() =>
@@ -957,7 +967,9 @@ public sealed class DesktopCanvasWindow : Window
         else if (!_labelAppearTimesSec.ContainsKey(item.SemanticKey))
             _labelAppearTimesSec[item.SemanticKey] = MonotonicNowSeconds();
         _labels.Add(item);
-        TrimCanonicalListByActiveScope(_labels, IsLabelVisibleForActiveDisplay, OverlayCollectionReconciler.MaxFloatingLabels);
+        // Codex R2 P1: Streaming previews must NEVER evict committed formal labels at the 48-label cap!
+        if (!isStreaming)
+            TrimCanonicalListByActiveScope(_labels, l => !l.IsStreaming && IsLabelVisibleForActiveDisplay(l), OverlayCollectionReconciler.MaxFloatingLabels);
 
         CommitSceneChangeOnUi();
         return id;
@@ -1171,7 +1183,7 @@ public sealed class DesktopCanvasWindow : Window
         return removed;
     });
 
-    public string DrawShape(DrawShapeAction action, bool pushUndo = true) => RunOnUi(() =>
+    public string DrawShape(DrawShapeAction action, bool pushUndo = true, bool isPreview = false) => RunOnUi(() =>
     {
         if (pushUndo)
             PushShapeUndoSnapshotOnUi();
@@ -1208,7 +1220,9 @@ public sealed class DesktopCanvasWindow : Window
             _shapes.RemoveAt(existingIndex);
         }
         _shapes.Add(item);
-        TrimCanonicalListByActiveScope(_shapes, IsShapeVisibleForActiveDisplay, OverlayCollectionReconciler.MaxDrawnShapes);
+        // Codex R2 P1: Unclosed active gesture previews must NEVER evict committed shapes at the 512 cap!
+        if (!isPreview)
+            TrimCanonicalListByActiveScope(_shapes, IsShapeVisibleForActiveDisplay, OverlayCollectionReconciler.MaxDrawnShapes);
 
         CommitSceneChangeOnUi();
         return id;

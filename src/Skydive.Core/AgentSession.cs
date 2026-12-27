@@ -252,6 +252,7 @@ public sealed partial class AgentSession : IDisposable
     }
 
     private readonly object _visualProgressGate = new();
+    private readonly AsyncLocal<TurnRunState?> _visualMutationTurn = new();
     private string? _pendingVisualSummary;
 
     internal string? PendingVisualSummaryForTesting
@@ -997,13 +998,15 @@ public sealed partial class AgentSession : IDisposable
     {
         if (!IsVisualMutationCommand(cmd))
             return;
+        if (_visualMutationTurn.Value is not { } ownerTurn)
+            return;
         lock (_turnControlGate)
         {
-            if (_activeTurn is not { } turn)
+            if (TurnEpoch != ownerTurn.Epoch)
                 return;
             _unactedVoiceBuffer.Clear();
             lock (_visualProgressGate)
-                turn.VisualProgress.Record(cmd);
+                ownerTurn.VisualProgress.Record(cmd);
         }
     }
 
@@ -1672,6 +1675,7 @@ public sealed partial class AgentSession : IDisposable
                 // overtake queued prior strokes, clears, or overlapping pills (PR #50).
                 bool liveOverlayStreamingActive = true;
                 bool liveOverlayChainAborted = false;
+                int streamedCommandsCount = 0;
                 // PR #66 P1-1: once `done`/`stop`/`hangup` is queued in the stream, lock out all trailing
                 // same-delta & late-delta commands, patch blocks, prose, errors, and streaming previews.
                 bool terminationQueued = false;
@@ -1875,74 +1879,90 @@ public sealed partial class AgentSession : IDisposable
 
                         if (liveOverlayStreamingActive && _wire.IsOverlayTool(cmd.ToolName))
                         {
-                            WireCommand overlayCmd = cmd;
-                            CapturedFrame? overlayFrame = activeFrame;
-                            Guid? finalizeId = matchedStreamingInkId;
-                            var tcs = new TaskCompletionSource<ToolExecutionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-                            streamedOverlayResults[overlayCmd.LineIndex] = tcs.Task;
-                            lock (overlayChainGate)
-                                pendingOverlayChainCount++;
-                            Task previous = liveOverlayChain;
-                            liveOverlayChain = Task.Run(async () =>
+                            // Codex R2 P1: Enforce per-batch command cap BEFORE queuing streamed overlay execution
+                            // so over-budget drawings can never land on screen before the batch loop checks maxBatchCommands!
+                            if (streamedCommandsCount >= maxBatchCommands)
                             {
-                                try
+                                liveOverlayStreamingActive = false;
+                            }
+                            else
+                            {
+                                streamedCommandsCount++;
+                                WireCommand overlayCmd = cmd;
+                                CapturedFrame? overlayFrame = activeFrame;
+                                Guid? finalizeId = matchedStreamingInkId;
+                                var tcs = new TaskCompletionSource<ToolExecutionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                                streamedOverlayResults[overlayCmd.LineIndex] = tcs.Task;
+                                lock (overlayChainGate)
+                                    pendingOverlayChainCount++;
+                                Task previous = liveOverlayChain;
+                                liveOverlayChain = Task.Run(async () =>
                                 {
-                                    await previous.ConfigureAwait(false);
-                                    bool aborted;
-                                    lock (overlayChainGate)
-                                        aborted = liveOverlayChainAborted;
-                                    if (aborted || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                    _visualMutationTurn.Value = currentTurn;
+                                    try
+                                    {
+                                        await previous.ConfigureAwait(false);
+                                        bool aborted;
+                                        lock (overlayChainGate)
+                                            aborted = liveOverlayChainAborted;
+                                        if (aborted || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                        {
+                                            tcs.TrySetCanceled(turnCt);
+                                            return;
+                                        }
+                                        var overlayRes = finalizeId is { } sid
+                                            ? await _overlayProjector.FinalizeStreamingInkText1SafeAsync(sid, overlayCmd, overlayFrame, turnCt).ConfigureAwait(false)
+                                            : await _overlayProjector.ExecuteOverlaySafeAsync(overlayCmd, overlayFrame, turnCt).ConfigureAwait(false);
+                                        if (overlayRes.Ok)
+                                        {
+                                            RecordVisualCommandAppliedIfCurrent(currentTurn, overlayCmd, overlayRes);
+                                            if (overlayCmd.Action is LabelAction lbl && !string.IsNullOrWhiteSpace(lbl.Text))
+                                            {
+                                                EmitTurnTtfMeaningfulIfNeeded(
+                                                    currentTurn.TurnId,
+                                                    kind: lbl.IsInkText ? "ink_text1" : "label",
+                                                    streamed: finalizeId.HasValue);
+                                            }
+                                        }
+                                        else
+                                        {
+                                            // PR #108 P1: Short-circuit all subsequent queued streamed overlay commands on first failure
+                                            // so trailing `ink pen move`/`up` can never execute after a failed command!
+                                            lock (overlayChainGate)
+                                                liveOverlayChainAborted = true;
+                                        }
+                                        tcs.TrySetResult(overlayRes);
+                                    }
+                                    catch (OperationCanceledException)
                                     {
                                         tcs.TrySetCanceled(turnCt);
-                                        return;
                                     }
-                                    var overlayRes = finalizeId is { } sid
-                                        ? await _overlayProjector.FinalizeStreamingInkText1SafeAsync(sid, overlayCmd, overlayFrame, turnCt).ConfigureAwait(false)
-                                        : await _overlayProjector.ExecuteOverlaySafeAsync(overlayCmd, overlayFrame, turnCt).ConfigureAwait(false);
-                                    if (overlayRes.Ok)
+                                    catch (Exception ex)
                                     {
-                                        RecordVisualCommandAppliedIfCurrent(currentTurn, overlayCmd, overlayRes);
-                                        if (overlayCmd.Action is LabelAction lbl && !string.IsNullOrWhiteSpace(lbl.Text))
-                                        {
-                                            EmitTurnTtfMeaningfulIfNeeded(
-                                                currentTurn.TurnId,
-                                                kind: lbl.IsInkText ? "ink_text1" : "label",
-                                                streamed: finalizeId.HasValue);
-                                        }
+                                        tcs.TrySetResult(ToolExecutionResult.Failure("overlay.error", ex.Message));
                                     }
-                                    else
+                                    finally
                                     {
-                                        // PR #108 P1: Short-circuit all subsequent queued streamed overlay commands on first failure
-                                        // so trailing `ink pen move`/`up` can never execute after a failed command!
+                                        _visualMutationTurn.Value = null;
+                                        bool drained;
                                         lock (overlayChainGate)
-                                            liveOverlayChainAborted = true;
+                                        {
+                                            pendingOverlayChainCount = Math.Max(0, pendingOverlayChainCount - 1);
+                                            drained = pendingOverlayChainCount == 0;
+                                        }
+                                        if (drained && IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                            UpdatePartialLineStreamingPreview();
                                     }
-                                    tcs.TrySetResult(overlayRes);
-                                }
-                                catch (OperationCanceledException)
-                                {
-                                    tcs.TrySetCanceled(turnCt);
-                                }
-                                catch (Exception ex)
-                                {
-                                    tcs.TrySetResult(ToolExecutionResult.Failure("overlay.error", ex.Message));
-                                }
-                                finally
-                                {
-                                    bool drained;
-                                    lock (overlayChainGate)
-                                    {
-                                        pendingOverlayChainCount = Math.Max(0, pendingOverlayChainCount - 1);
-                                        drained = pendingOverlayChainCount == 0;
-                                    }
-                                    if (drained && IsCurrentTurn(currentTurn.Epoch, turnCt))
-                                        UpdatePartialLineStreamingPreview();
-                                }
-                            });
+                                });
+                            }
                         }
                         else if (cmd.Action is not (SayAction or DoneAction))
                         {
                             liveOverlayStreamingActive = false;
+                        }
+                        else
+                        {
+                            streamedCommandsCount++;
                         }
 
                         if (cmd.Action is SayAction say)
@@ -2451,9 +2471,16 @@ public sealed partial class AgentSession : IDisposable
                     {
                         totalToolCalls++;
                         bool wasStreamed = streamedOverlayResults.TryGetValue(cmd.LineIndex, out var preStarted);
-                        result = wasStreamed
-                            ? await preStarted!.ConfigureAwait(false)
-                            : await _overlayProjector.ExecuteOverlaySafeAsync(cmd, activeFrame, turnCt).ConfigureAwait(false);
+                        if (wasStreamed)
+                        {
+                            result = await preStarted!.ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            _visualMutationTurn.Value = currentTurn;
+                            try { result = await _overlayProjector.ExecuteOverlaySafeAsync(cmd, activeFrame, turnCt).ConfigureAwait(false); }
+                            finally { _visualMutationTurn.Value = null; }
+                        }
                         if (!wasStreamed && result.Ok)
                         {
                             RecordVisualCommandAppliedIfCurrent(currentTurn, cmd, result);
@@ -4251,6 +4278,7 @@ public sealed partial class AgentSession : IDisposable
             return;
 
         _disposed = true;
+        _overlay.PersistentVisualMutated -= OnOverlayPersistentVisualMutated;
         // PR #45: shutdown / dispose must NOT spawn background consolidation.
         CancelMemoryConsolidation(clearBufferedTrajectories: false);
         TurnRunState? active;

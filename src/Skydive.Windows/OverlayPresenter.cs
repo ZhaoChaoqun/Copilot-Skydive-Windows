@@ -790,16 +790,20 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         _canvas?.SyncOverlayState();
     }
 
-    public Task<bool> EnsurePersistentOverlaysPublishedForCaptureAsync(CancellationToken ct = default)
+    public Task<bool> EnsurePersistentOverlaysPublishedForCaptureAsync(
+        CancellationToken ct = default,
+        Action? onRenderCompleteBeforeDwmFlush = null)
     {
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return Task.FromResult(false);
         return _canvas is { } canvas
-            ? canvas.EnsurePublishedForCaptureAsync(ct)
+            ? canvas.EnsurePublishedForCaptureAsync(ct, onRenderCompleteBeforeDwmFlush)
             : Task.FromResult(false);
     }
 
-    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds)
+    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds) => RemoveShapeGroup(shapeIds, desktopOnly: false);
+
+    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds, bool desktopOnly)
     {
         if (_disposed || shapeIds is null || shapeIds.Count == 0 ||
             _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
@@ -808,12 +812,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         }
 
         _inkLayer.RemoveStrokesById(shapeIds);
-        return _canvas?.RemoveShapeGroup(shapeIds) ?? false;
+        return _canvas?.RemoveShapeGroup(shapeIds, desktopOnly: desktopOnly) ?? false;
     }
 
-    public bool RemoveLabel(string labelId) => RemoveLabel(labelId, source: null);
+    public bool RemoveLabel(string labelId) => RemoveLabel(labelId, source: null, desktopOnly: false);
 
-    public bool RemoveLabel(string labelId, FloatingLabelSource? source)
+    public bool RemoveLabel(string labelId, FloatingLabelSource? source) => RemoveLabel(labelId, source, desktopOnly: false);
+
+    public bool RemoveLabel(string labelId, FloatingLabelSource? source, bool desktopOnly)
     {
         if (_disposed || string.IsNullOrWhiteSpace(labelId) ||
             _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
@@ -827,7 +833,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             _pillContrastCache.TryRemove(trimmed, out _);
             _inkLayer.RemoveTextBySyncId(trimmed);
         }
-        return _canvas?.RemoveLabel(trimmed, source) ?? false;
+        return _canvas?.RemoveLabel(trimmed, source, desktopOnly: desktopOnly) ?? false;
     }
 
     public bool ProjectStreamingInkText1(Guid streamingId, PartialInkText1Preview preview, CapturedFrame? activeFrame)
@@ -1188,7 +1194,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                             Id: strokeToProject.Id,
                             Group: strokeToProject.Group,
                             CanvasId: strokeToProject.CanvasId);
-                        EnsureCanvasOnUi().DrawShape(shapeAction, pushUndo: outcome.CommittedStroke is not null);
+                        EnsureCanvasOnUi().DrawShape(shapeAction, pushUndo: outcome.CommittedStroke is not null, isPreview: outcome.CommittedStroke is null);
                     }
                     return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                     {
@@ -1289,7 +1295,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                             Group: stroke.Group,
                             CanvasId: stroke.CanvasId,
                             Speed: stroke.Speed);
-                        projectedId = EnsureCanvasOnUi().DrawShape(translatedStroke, pushUndo: outcome.CommittedStroke is not null);
+                        projectedId = EnsureCanvasOnUi().DrawShape(translatedStroke, pushUndo: outcome.CommittedStroke is not null, isPreview: outcome.CommittedStroke is null);
                     }
 
                     return ToolExecutionResult.Success(JsonSerializer.Serialize(new
@@ -1765,7 +1771,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     {
         if (ShapeGroupDismissed is { } handler)
             handler(shapeIds);
-        else if (RemoveShapeGroup(shapeIds))
+        else if (RemoveShapeGroup(shapeIds, desktopOnly: true))
             SyncOverlayState();
     }
 
@@ -1776,13 +1782,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     {
         if (source is not null)
         {
-            if (RemoveLabel(labelId, source))
+            if (RemoveLabel(labelId, source, desktopOnly: true))
                 SyncOverlayState();
+            LabelDismissed?.Invoke(labelId);
             return;
         }
         if (LabelDismissed is { } handler)
             handler(labelId);
-        else if (RemoveLabel(labelId))
+        else if (RemoveLabel(labelId, source: null, desktopOnly: true))
             SyncOverlayState();
     }
 

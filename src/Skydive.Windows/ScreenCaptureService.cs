@@ -307,8 +307,9 @@ public sealed class ScreenCaptureService : IDisposable
     /// <summary>
     /// Optional dirty-revision hook invoked before non-fastPoll captures to flush pending persistent WPF overlays
     /// (floating canvases, platters, desktop ink) through DWM and signal WGC to grab a fresh post-flush frame (PR #110).
+    /// Receives a callback invoked strictly AFTER WPF's Render/Loaded pass and BEFORE DwmFlush() to snapshot arrival seq.
     /// </summary>
-    public Func<CancellationToken, Task<bool>>? EnsureOverlayPublishedForCaptureAsync { get; set; }
+    public Func<CancellationToken, Action?, Task<bool>>? EnsureOverlayPublishedForCaptureAsync { get; set; }
 
     /// <summary>Returns true when persistent overlays have unpublished mutations requiring a non-fastPoll final frame.</summary>
     public Func<bool>? HasPendingOverlayPublish { get; set; }
@@ -790,11 +791,16 @@ public sealed class ScreenCaptureService : IDisposable
 
     private async Task<RawCaptureResult> CaptureRawFrameAsync(bool fastPoll, CancellationToken ct)
     {
-        long seqBeforeFlush = Volatile.Read(ref _arrivedSeq);
+        long seqAfterRender = Volatile.Read(ref _arrivedSeq);
         bool requireFreshFrame = false;
         if (!fastPoll && EnsureOverlayPublishedForCaptureAsync is { } publishHook)
         {
-            try { requireFreshFrame = await publishHook(ct).ConfigureAwait(false); }
+            try
+            {
+                requireFreshFrame = await publishHook(
+                    ct,
+                    () => Volatile.Write(ref seqAfterRender, Volatile.Read(ref _arrivedSeq))).ConfigureAwait(false);
+            }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { /* Best-effort overlay flush */ }
         }
@@ -811,7 +817,7 @@ public sealed class ScreenCaptureService : IDisposable
             {
                 try
                 {
-                    pixels = await CaptureViaWgcPoolLockedAsync(target, fastPoll, requireFreshFrame, seqBeforeFlush, ct).ConfigureAwait(false);
+                    pixels = await CaptureViaWgcPoolLockedAsync(target, fastPoll, requireFreshFrame, Volatile.Read(ref seqAfterRender), ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
