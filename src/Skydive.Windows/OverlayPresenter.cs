@@ -581,7 +581,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     {
         ct.ThrowIfCancellationRequested();
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished ||
-            Volatile.Read(ref _cursorDismissEpoch) != dismissEpoch)
+            !TryAdvanceCursorEpoch(dismissEpoch))
             return;
 
         ClickRipple? ripple = null;
@@ -701,8 +701,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 
-        long currentEpoch = Volatile.Read(ref _cursorDismissEpoch);
-        if (dismissEpoch < currentEpoch)
+        if (!TryAdvanceCursorEpoch(dismissEpoch))
             return;
 
         await InvokeOnUiAsync(() =>
@@ -726,26 +725,33 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         }, ct).ConfigureAwait(false);
     }
 
-    public void DismissCursorsForEpoch(long newEpoch)
+    private bool TryAdvanceCursorEpoch(long newEpoch)
     {
         long observed;
         do
         {
             observed = Volatile.Read(ref _cursorDismissEpoch);
             if (newEpoch <= observed)
-                break;
+                return newEpoch == observed;
         }
         while (Interlocked.CompareExchange(ref _cursorDismissEpoch, newEpoch, observed) != observed);
+        return true;
+    }
 
-        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+    public void DismissCursorsForEpoch(long newEpoch)
+    {
+        if (!TryAdvanceCursorEpoch(newEpoch) || _disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 
         void HideBothOnUi()
         {
-            if (_disposed || Volatile.Read(ref _cursorDismissEpoch) > newEpoch)
+            if (_disposed)
                 return;
-            _cursor?.HideCursor();
-            _userCursorAnchor?.HideAnchor();
+            // A zero-wait handoff can present the next epoch before this queued dismissal runs.
+            if (_cursor is { } cursor && cursor.VisibleEpoch < newEpoch)
+                cursor.HideCursor();
+            if (_userCursorAnchor is { } anchor && anchor.VisibleEpoch < newEpoch)
+                anchor.HideAnchor();
         }
 
         if (_dispatcher.CheckAccess())

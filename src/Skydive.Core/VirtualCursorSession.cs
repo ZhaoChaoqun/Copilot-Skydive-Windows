@@ -125,8 +125,8 @@ public sealed class PhysicalMouseTakeoverTracker
                 return new MouseObservationResult(false, false, _cumulativePhysicalTravelPx);
             }
 
-            // Fallback tolerance for drivers that strip dwExtraInfo on an injected warp within 60ms & 3px.
-            if (isInjected &&
+            // Only the legacy tracker tolerates stripped tags. Scoped attribution requires proof of origin.
+            if (!scoped && isInjected &&
                 _lastProgrammaticWarpPixel is { } warp &&
                 (nowMs - _lastProgrammaticWarpAtMs) <= ProgrammaticWarpMatchWindowMs &&
                 Math.Abs(position.X - warp.X) <= ProgrammaticWarpMatchTolerancePx &&

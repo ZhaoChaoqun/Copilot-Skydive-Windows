@@ -31,6 +31,7 @@ public sealed class AgentCursorWindow : Window
     private bool _hwndConfigured;
     private bool _isDisposed;
     private long _visibleEpoch;
+    internal long VisibleEpoch => _visibleEpoch;
 
     public AgentCursorWindow()
     {

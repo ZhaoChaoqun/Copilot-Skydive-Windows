@@ -144,7 +144,8 @@ public sealed partial class AgentSession
                 status = stepCt.IsCancellationRequested ? ActionReviewStatus.Invalidated :
                     pacing ? ActionReviewStatus.Elapsed : ActionReviewStatus.Expired;
 
-            if (!FocusMatches(focus) || _desktop.HasExternalInput || !DesktopControlEnabled || !ScreenAccessEnabled)
+            if (!FocusMatches(focus) || _desktop.HasExternalInput || !DesktopControlEnabled || !ScreenAccessEnabled ||
+                turn.PhysicalInput?.Conflict(PhysicalInputGate.Classify(command.Action)) is not null)
                 status = ActionReviewStatus.Invalidated;
             lock (_turnControlGate)
             {

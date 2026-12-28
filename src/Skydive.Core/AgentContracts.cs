@@ -37,6 +37,9 @@ public sealed record CapturedFrame(
 
 public sealed record FrameAttachment(byte[] Jpeg, int Width, int Height, string Caption);
 
+/// <summary>A transient sample miss, distinct from capture denial or loss of authorization.</summary>
+public sealed class HandoffCaptureUnavailableException(string message) : Exception(message);
+
 public sealed record WindowDescriptor(
     nint Handle,
     int ProcessId,

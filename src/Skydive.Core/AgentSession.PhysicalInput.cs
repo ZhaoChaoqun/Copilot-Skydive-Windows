@@ -22,6 +22,8 @@ public sealed partial class AgentSession
             return false;
 
         var held = PhysicalInputGate.HeldScope(_desktop.HeldInputs);
+        if (dismissIdleCursor && input.Current is null && held == CommandInputScope.Passive)
+            return false; // Leading modifiers of an app shortcut are checked at dispatch, not while planning.
         List<TaskCompletionSource<bool>>? waiters = null;
         CancellationTokenSource? toCancel = null;
         Guid? promoted = null;
@@ -100,7 +102,7 @@ public sealed partial class AgentSession
             throw new AssistantException("无法核对用户接管后的桌面状态，操作已停止。");
     }
 
-    private bool PresentInputPicture(TurnRunState turn, ModelTurnRequest request, ulong? generation,
+    private bool StageInputPicture(TurnRunState turn, ModelTurnRequest request, ulong? generation,
         PhysicalYieldFence? handoff, CapturedFrame? activeFrame, double? nextLivePictureTime, CancellationToken ct)
     {
         if (turn.PhysicalInput is not { } input)
@@ -123,11 +125,11 @@ public sealed partial class AgentSession
                 _activeResponseGeneration != generation || ct.IsCancellationRequested)
                 return false;
             if (handoff is not null)
-                return input.TryPresentPicture(handoff.Revision, activeFrame?.CapturedAtMonotonic);
+                return input.TryStagePicture(handoff.Revision, activeFrame?.CapturedAtMonotonic, generation.Value);
 
             // A non-competing turn can retire a fence only with its actual outbound live frame.
             if (input.Current is { } seen)
-                input.TryPresentPicture(seen.Revision, nextLivePictureTime);
+                input.TryStagePicture(seen.Revision, nextLivePictureTime, generation.Value);
             return true;
         }
     }
@@ -157,9 +159,20 @@ public sealed partial class AgentSession
                 continue;
             }
 
-            var frame = await _desktop.CaptureAfterInputAsync(ct).ConfigureAwait(false);
+            CapturedFrame? frame = null;
+            try
+            {
+                frame = await _desktop.CaptureAfterInputAsync(ct).ConfigureAwait(false);
+            }
+            catch (HandoffCaptureUnavailableException ex)
+            {
+                _telemetry.RecordEvent("input.handoff_capture_unavailable", turn.TurnId, new Dictionary<string, object?>
+                {
+                    ["reason"] = ex.Message, ["revision"] = fence.Revision
+                });
+            }
             CheckHandoffAccess(turn, input, ct);
-            if (frame.Jpeg.Length != 0 && frame.ImageWidth > 0 && frame.ImageHeight > 0 &&
+            if (frame is { Jpeg.Length: > 0, ImageWidth: > 0, ImageHeight: > 0, IsZoomed: false } &&
                 input.IsFreshPicture(fence.Revision, frame.CapturedAtMonotonic))
                 return (frame, fence);
 
@@ -170,16 +183,19 @@ public sealed partial class AgentSession
         }
     }
 
-    private string HandoffNotice(TurnRunState turn, PhysicalYieldFence fence, double? capturedAt, bool includesVoice)
+    private string HandoffNotice(TurnRunState turn, PhysicalYieldFence fence, double? capturedAt, bool includesVoice,
+        string? uncommittedRequest)
     {
         string goal;
         lock (_memoryGate)
             goal = _activeTurnUserPrompt ?? string.Empty;
-        string clipped = goal.Length <= 320 ? goal : goal[..320];
+        string goalText = uncommittedRequest is not null
+            ? $"Original user request:\n{uncommittedRequest}"
+            : $"Active goal (context only): {JsonSerializer.Serialize(goal.Length <= 320 ? goal : goal[..320])}";
         string ledger = includesVoice ? string.Empty : "\n" + turn.EffectLedger.BuildSummary();
         return $"[User input interruption] NACK user-input scope={fence.Scope.ToString().ToLowerInvariant()} revision={fence.Revision} " +
             FormattableString.Invariant($"since={fence.Since:F6} latest={fence.PictureRequiredAfter:F6} picture={capturedAt:F6}\n") +
-            $"Active goal (context only): {JsonSerializer.Serialize(clipped)}\n" +
+            goalText + "\n" +
             "The user took control. The previous plan was stopped and all held input released. Re-evaluate the attached fresh screen. " +
             "Do not replay the previous sequence, repeat a submission, or assume an unknown effect succeeded. " +
             "If the user finished the task, stop." + ledger;

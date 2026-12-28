@@ -45,7 +45,6 @@ public sealed record PhysicalYieldFence(long Revision, PhysicalInputScope Scope,
 /// <summary>One turn's external input. A quiet deadline alone never authorizes an old model plan.</summary>
 public sealed class PhysicalInputGate
 {
-    private const int MaxMotionSamples = 128;
     private readonly object _gate = new();
     private readonly PhysicalQuietPeriods _quiet;
     private readonly Func<double> _now;
@@ -58,6 +57,9 @@ public sealed class PhysicalInputGate
     private int _notificationQueued;
     private volatile bool _stopRequested;
     private PhysicalYieldFence? _fence;
+    private (ulong Generation, PhysicalYieldFence Fence)? _presenting;
+    private Guid? _review;
+    private bool _reviewTravel;
     private long _lastEventTick = -1;
     private long _previousEventTick = -1;
 
@@ -68,7 +70,7 @@ public sealed class PhysicalInputGate
     }
 
     internal event Action? Changed;
-    public PhysicalYieldFence? Current { get { lock (_gate) return _fence; } }
+    public PhysicalYieldFence? Current { get { lock (_gate) return _fence ?? _presenting?.Fence; } }
     internal bool StopRequested => _stopRequested;
 
     public void RequestStop()
@@ -117,7 +119,33 @@ public sealed class PhysicalInputGate
         return scopes;
     }
 
-    public void ObserveMovement(double distanceDip)
+    public void BeginReviewTravel(Guid review)
+    {
+        lock (_gate)
+        {
+            _review = review;
+            _reviewTravel = false;
+        }
+    }
+
+    public void EndReviewTravel(Guid review, bool clickedPill)
+    {
+        lock (_gate)
+        {
+            if (_review != review)
+                return;
+            _review = null;
+            if (clickedPill)
+            {
+                _motion.Clear();
+                _travel = 0;
+            }
+            else if (_reviewTravel)
+                AdvanceLocked(PhysicalInputScope.Pointer, _now());
+        }
+    }
+
+    public void ObserveMovement(double distanceDip, Guid? review = null)
     {
         if (!double.IsFinite(distanceDip) || distanceDip <= 0)
             return;
@@ -129,13 +157,19 @@ public sealed class PhysicalInputGate
                 AdvanceLocked(PhysicalInputScope.Click, now);
                 return;
             }
-            while (_motion.TryPeek(out var first) && (now > first.At + 0.300 || _motion.Count >= MaxMotionSamples))
+            while (_motion.TryPeek(out var first) && now > first.At + 0.300)
                 _travel -= _motion.Dequeue().Distance;
             if (_motion.Count == 0)
                 _travel = 0;
             _motion.Enqueue((now, distanceDip));
             _travel += distanceDip;
-            if (_travel >= 16)
+            if (_travel < 16)
+                return;
+            // We cannot know whether a gesture will end on the non-activating approval button
+            // until its physical UP. A keyboard or voice response does not exempt that travel.
+            if (review is not null && _review == review)
+                _reviewTravel = true;
+            else
                 AdvanceLocked(PhysicalInputScope.Pointer, now);
         }
     }
@@ -172,15 +206,19 @@ public sealed class PhysicalInputGate
                 AdvanceLocked(PhysicalInputScope.Keyboard, _now());
             else if (_fence is not null)
                 AdvanceLocked(_fence.Scope, _now());
+            else if (down)
+                Notify(); // A modifier alone can conflict with an agent-held drag during an SSE gap.
         }
     }
 
-    public PhysicalYieldFence? Conflict(CommandInputScope demand)
+    public PhysicalYieldFence? Conflict(CommandInputScope demand, bool beforePost = false)
     {
         if (demand == CommandInputScope.Passive)
             return null;
         lock (_gate)
         {
+            if (beforePost && _presenting is { } pending)
+                return pending.Fence;
             if (_modifiers.Count > 0 && (demand & (CommandInputScope.MouseButton | CommandInputScope.Keyboard)) != 0 &&
                 (_fence is null || _fence.Scope == PhysicalInputScope.Pointer))
                 AdvanceLocked(PhysicalInputScope.Keyboard, _now());
@@ -243,16 +281,39 @@ public sealed class PhysicalInputGate
             return IsFreshLocked(revision, capturedAt);
     }
 
-    // Called only at a new model request boundary, never by a local capture or settle.
-    internal bool TryPresentPicture(long revision, double? capturedAt)
+    // Keep the old fence until the model commits this exact image-bearing generation. New input
+    // is tracked separately so a move during the new response need not block pure typing.
+    internal bool TryStagePicture(long revision, double? capturedAt, ulong generation)
     {
         lock (_gate)
         {
-            if (!IsFreshLocked(revision, capturedAt))
+            if (_presenting is not null || _fence is null || !IsFreshLocked(revision, capturedAt))
                 return false;
+            _presenting = (generation, _fence);
             _fence = null;
-            _motion.Clear();
-            _travel = 0;
+            return true;
+        }
+    }
+
+    internal bool FinishPicture(ulong? generation, bool committed)
+    {
+        lock (_gate)
+        {
+            if (_presenting is not { } pending)
+                return true;
+            if (pending.Generation != generation)
+                return false;
+            _presenting = null;
+            if (!committed)
+            {
+                var old = pending.Fence;
+                _fence = _fence is not { } newer ? old : newer with
+                {
+                    Since = old.Since,
+                    Scope = old.Scope > newer.Scope ? old.Scope : newer.Scope,
+                    ResumeAfter = Math.Max(old.ResumeAfter, newer.ResumeAfter)
+                };
+            }
             return true;
         }
     }

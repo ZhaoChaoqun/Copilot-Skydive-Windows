@@ -75,6 +75,18 @@ internal static class DesktopAgentChecks
             Check(overlay.OverlayCapturable, "OverlayPresenter.OverlayCapturable toggles back to true cleanly on live windows");
             await overlay.HideAgentCursorAsync(ct);
 
+            await overlay.ShowAgentCursorAsync(new(320, 205), false, sampleFrame, 1, ct);
+            await overlay.ShowUserCursorAnchorAsync(new(140, 90), 1, ct);
+            overlay.DismissCursorsForEpoch(1);
+            bool resumedVisible = overlay.CursorWindowForTesting?.IsVisible == true &&
+                                  overlay.UserCursorAnchorWindowForTesting?.IsVisible == true;
+            overlay.DismissCursorsForEpoch(2);
+            await overlay.ShowAgentCursorAsync(new(300, 200), false, sampleFrame, 1, ct);
+            await overlay.ShowUserCursorAnchorAsync(new(100, 80), 1, ct);
+            Check(resumedVisible && overlay.CursorWindowForTesting?.IsVisible == false &&
+                  overlay.UserCursorAnchorWindowForTesting?.IsVisible == false,
+                "Late dismissal preserves the resumed cursor and anchor, and previous-epoch callbacks cannot resurrect either");
+
             var clearCmd = SkydiveWireProtocol.ParseLine("clear all", 99);
             var clearRes = await overlay.ApplyOverlayAsync(clearCmd, sampleFrame, ct);
             Check(clearRes.Ok, "clear all succeeded");
@@ -754,6 +766,10 @@ internal static class DesktopAgentChecks
         using (var capSvc = new ScreenCaptureService())
         {
             byte[] syntheticBgra = new byte[1920 * 1080 * 4];
+            var cached = new ScreenCaptureService.TimedPixels(syntheticBgra, 1920, 1080, 40);
+            Check(ScreenCaptureService.OnWgcTimeout(cached, requireFreshFrame: true) is null &&
+                  ScreenCaptureService.OnWgcTimeout(cached, requireFreshFrame: false) == cached,
+                "A static WGC pool requests live fallback without throwing on a fresh capture; idle polls retain original pixel time");
             var rawNoEncode = await capSvc.BuildFrameFromRawBgraAsync(
                 syntheticBgra, 1920, 1080, new PixelRect(0, 0, 1920, 1080), 101, highDetail: false, roiOnFullImage: null, encodeJpeg: false, ct);
             long afterSkip = capSvc.JpegEncodeCount;
@@ -2394,6 +2410,11 @@ internal static class DesktopAgentChecks
         Check(tracker.HasPhysicalMovement && !tracker.IsTakenOver && nextMove.CumulativeTravelPixels == 6 &&
               tracker.ObserveMouseButtonOrWheel(false, 0),
             "Own-window movement suppresses snap-back and rebases the next delta without hiding external travel or clicks");
+        tracker.Reset();
+        tracker.RecordProgrammaticWarp(new(80, 10), 100);
+        Check(tracker.ObserveMouseMove(new(81, 10), true, 0, 105, scoped: true).IsPhysical &&
+              !tracker.ObserveMouseMove(new(81, 10), true, PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag, 106, scoped: true).IsPhysical,
+            "A nearby untagged injected pointer cannot masquerade as a tagged scoped warp");
 
         var events = new List<DesktopActions.SyntheticInputProbe>();
         var actions = new DesktopActions(new ActionGate { AllowAllForUnitTests = true }) { SpeedPreset = CursorSpeedPreset.Fast };
@@ -2513,7 +2534,7 @@ internal static class DesktopAgentChecks
         bool waiting = signals.Count == 0;
         controls.HandleKey(0xa2, true, false, out _);
         controls.Resolve(true);
-        Check(!swallowedCtrl && swallowed && swallowedRepeat && swallowedUp && waiting &&
+        Check(!swallowedCtrl && swallowed && swallowedRepeat && swallowedUp && waiting && !controls.ClickedPill &&
               signals.SequenceEqual([(prompt.Id, true)]), "Ctrl+Enter approves exactly once after release, never on autorepeat");
 
         signals.Clear();

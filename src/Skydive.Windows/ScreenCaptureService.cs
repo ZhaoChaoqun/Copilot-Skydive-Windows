@@ -72,10 +72,8 @@ public sealed class ScreenCaptureService : IDisposable
     private long _arrivedSeq;
     private TaskCompletionSource? _frameReadyTcs;
 
-    private byte[]? _cachedBgra;
-    private double _cachedCaptureTime;
-    private int _cachedWidth;
-    private int _cachedHeight;
+    internal readonly record struct TimedPixels(byte[] Bgra, int Width, int Height, double CapturedAt);
+    private TimedPixels? _cachedPixels;
     private readonly StreamThumbnailBuffer _thumbnailBuffer = new(capacity: 8);
     private long _jpegEncodeCount;
 
@@ -775,7 +773,7 @@ public sealed class ScreenCaptureService : IDisposable
             DisposeSessionLocked();
             _d3dDevice?.Dispose();
             _d3dDevice = null;
-            _cachedBgra = null;
+            _cachedPixels = null;
         }
         finally
         {
@@ -825,7 +823,7 @@ public sealed class ScreenCaptureService : IDisposable
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
             var target = ResolveCaptureTarget();
-            (byte[] bgra, int width, int height, double capturedAt)? pixels = null;
+            TimedPixels? pixels = null;
 
             if (GraphicsCaptureSession.IsSupported())
             {
@@ -854,28 +852,30 @@ public sealed class ScreenCaptureService : IDisposable
                 var liveTarget = ResolveCaptureTarget();
                 if (liveTarget.TargetHandle != target.TargetHandle || liveTarget.IsMonitor != target.IsMonitor ||
                     liveTarget.DesktopBounds != target.DesktopBounds)
-                    throw new InvalidOperationException("The capture target changed during user handoff.");
+                    throw new HandoffCaptureUnavailableException("The capture target changed during user handoff.");
                 target = liveTarget;
             }
-            if (pixels is null || (forceFresh && pixels.Value.capturedAt < started))
+            if (pixels is null || (forceFresh && pixels.Value.CapturedAt < started))
             {
                 var live = CaptureViaGdiFallback(target, forceFresh);
-                pixels = (live.Bgra, live.Width, live.Height, started);
+                pixels = new TimedPixels(live.Bgra, live.Width, live.Height, started);
             }
+            if (_session is not null)
+                _cachedPixels = pixels;
 
-            byte[] luma = ComputeLumaThumbnail(pixels.Value.bgra, pixels.Value.width, pixels.Value.height);
+            byte[] luma = ComputeLumaThumbnail(pixels.Value.Bgra, pixels.Value.Width, pixels.Value.Height);
             if (!_thumbnailBuffer.IsRunning || _thumbnailBuffer.DisplayHandle != target.MonitorHandle)
                 _thumbnailBuffer.Start(target.MonitorHandle, excludedSelf: true);
             _thumbnailBuffer.RecordFrame(luma);
 
             return new RawCaptureResult(
-                pixels.Value.bgra,
-                pixels.Value.width,
-                pixels.Value.height,
+                pixels.Value.Bgra,
+                pixels.Value.Width,
+                pixels.Value.Height,
                 luma,
                 target,
                 DateTimeOffset.UtcNow,
-                Math.Min(started, pixels.Value.capturedAt));
+                Math.Min(started, pixels.Value.CapturedAt));
         }
         finally
         {
@@ -944,7 +944,16 @@ public sealed class ScreenCaptureService : IDisposable
             ActiveWindowTitle: fgInfo.Title);
     }
 
-    private async Task<(byte[] Bgra, int Width, int Height, double CapturedAt)> CaptureViaWgcPoolLockedAsync(
+    internal static TimedPixels? OnWgcTimeout(TimedPixels? cached, bool requireFreshFrame)
+    {
+        // A static compositor need not generate dirty frames. Request live fallback without
+        // treating a healthy idle pool as a broken device or giving old pixels a new timestamp.
+        if (requireFreshFrame)
+            return null;
+        return cached ?? throw new InvalidOperationException("WGC capture pool did not produce an initial frame.");
+    }
+
+    private async Task<TimedPixels?> CaptureViaWgcPoolLockedAsync(
         CaptureTargetInfo target,
         bool fastPoll,
         bool requireFreshFrame,
@@ -995,7 +1004,7 @@ public sealed class ScreenCaptureService : IDisposable
                 // PR #110 R1 fix (Claude #5 + Codex #6):
                 // If WGC already delivered a post-flush frame into an unsaturated pool during DwmFlush(), accept it
                 // immediately with 0ms wait! Otherwise discard pre-flush frames and wait up to 80ms for a post-flush
-                // frame; NEVER return a stale pre-flush frame or stale _cachedBgra (fall through to live GDI instead!).
+                // frame; NEVER return a stale pre-flush frame or stale cache (fall through to live GDI instead!).
                 bool alreadyPostFlush = drained > 0 && drained < 2 && Volatile.Read(ref _arrivedSeq) > seqBeforeFlush;
                 if (!alreadyPostFlush)
                 {
@@ -1010,8 +1019,6 @@ public sealed class ScreenCaptureService : IDisposable
                             newestFrame = candidate;
                         }
                     }
-                    if (newestFrame is null)
-                        throw new InvalidOperationException("WGC did not deliver a post-flush frame after overlay update; falling back to live capture.");
                 }
             }
             else if (drained >= 2)
@@ -1043,13 +1050,10 @@ public sealed class ScreenCaptureService : IDisposable
 
             if (newestFrame is null)
             {
-                if (_cachedBgra is not null && _cachedWidth > 0 && _cachedHeight > 0 && !needsReset)
-                {
+                var cached = OnWgcTimeout(_cachedPixels, requireFreshFrame && !needsReset);
+                if (cached is not null)
                     _thumbnailBuffer.RecordIdleHeartbeat();
-                    return (_cachedBgra, _cachedWidth, _cachedHeight, _cachedCaptureTime);
-                }
-
-                throw new InvalidOperationException("WGC capture pool did not produce an initial frame.");
+                return cached;
             }
 
             var contentSize = newestFrame.ContentSize;
@@ -1063,11 +1067,7 @@ public sealed class ScreenCaptureService : IDisposable
                 pool.Recreate(_d3dDevice!, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, contentSize);
             }
 
-            _cachedBgra = copied.Bgra;
-            _cachedCaptureTime = newestFrame.SystemRelativeTime.TotalSeconds;
-            _cachedWidth = copied.Width;
-            _cachedHeight = copied.Height;
-            return (copied.Bgra, copied.Width, copied.Height, _cachedCaptureTime);
+            return new TimedPixels(copied.Bgra, copied.Width, copied.Height, newestFrame.SystemRelativeTime.TotalSeconds);
         }
         finally
         {
@@ -1109,9 +1109,7 @@ public sealed class ScreenCaptureService : IDisposable
         _activeTargetHandle = target.TargetHandle;
         _activeTargetIsMonitor = target.IsMonitor;
         _poolSize = size;
-        _cachedBgra = null;
-        _cachedWidth = 0;
-        _cachedHeight = 0;
+        _cachedPixels = null;
 
         pool.FrameArrived += OnPoolFrameArrived;
         item.Closed += OnCaptureItemClosed;
@@ -1264,7 +1262,7 @@ public sealed class ScreenCaptureService : IDisposable
             {
                 captured = PrintWindow(target.WindowHandle, memDc, PW_RENDERFULLCONTENT);
                 if (!captured && forceFresh)
-                    throw new InvalidOperationException("Unable to refresh the restricted capture window.");
+                    throw new HandoffCaptureUnavailableException("Unable to refresh the restricted capture window.");
             }
 
             if (!captured)

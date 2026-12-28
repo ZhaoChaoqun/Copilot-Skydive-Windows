@@ -91,7 +91,7 @@ internal sealed class ActionReviewHud : IDisposable
         button.PreviewMouseLeftButtonUp += (_, e) =>
         {
             if (armed && button.IsMouseOver && Controls.ConsumeButton(e.Timestamp, up: true))
-                Controls.Resolve(approve);
+                Controls.Resolve(approve, clickedPill: true);
             armed = false;
         };
         return button;

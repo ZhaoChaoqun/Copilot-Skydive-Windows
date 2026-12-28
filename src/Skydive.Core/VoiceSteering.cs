@@ -752,7 +752,7 @@ public sealed partial class ExecutionPermit
             {
                 if (input.StopRequested)
                     throw new VoiceSupersededInputException("User stopped input.");
-                if (input.Conflict(scope.InputScope) is not null)
+                if (input.Conflict(scope.InputScope, beforePost: true) is not null)
                     throw new WithheldBeforeDispatchException("Physical input conflicts with this action.", commit);
             }
             if (CurrentApprovedTarget is { } approved &&

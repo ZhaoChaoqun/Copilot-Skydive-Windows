@@ -1944,6 +1944,7 @@ public sealed partial class AgentSession : IDisposable
                 SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
             // PR #120: Cooperative voice steering state across steps within the same turn/epoch.
             bool steeringContinuationPending = false;
+            bool requestCommitted = false;
 
             for (int step = 0; step < maxSteps; step++)
             {
@@ -1972,7 +1973,10 @@ public sealed partial class AgentSession : IDisposable
                 if (!stepStillOwned)
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                if (!(step == 0 && promotedSpeculative is not null))
+                // Steering can arrive while finalizing the initial speculative frame. It needs a
+                // new image-bearing request, never the cancelled speculative generation.
+                var promotedStep = step == 0 && !steeringContinuationPending ? promotedSpeculative : null;
+                if (promotedStep is null)
                 {
                     stepGeneration = _model.ReserveResponseGeneration();
                     lock (_turnControlGate)
@@ -2069,7 +2073,8 @@ public sealed partial class AgentSession : IDisposable
 
                     if (handoff is not null)
                     {
-                        nextUserText = HandoffNotice(currentTurn, handoff, activeFrame?.CapturedAtMonotonic, deliveredSteeringItems.Count > 0);
+                        nextUserText = HandoffNotice(currentTurn, handoff, activeFrame?.CapturedAtMonotonic,
+                            deliveredSteeringItems.Count > 0, requestCommitted ? null : effectivePrompt);
                         lock (_visualProgressGate)
                             currentTurn.VisualActionsFinished = false;
                     }
@@ -2139,7 +2144,7 @@ public sealed partial class AgentSession : IDisposable
                     userCustomInstructions: _userCustomInstructions);
 
                 string? focusedUiSummary = null;
-                if (ScreenAccessEnabled && !(step == 0 && promotedSpeculative is not null))
+                if (ScreenAccessEnabled && promotedStep is null)
                 {
                     try { focusedUiSummary = await _desktop.InspectFocusedUiAsync(turnCt).ConfigureAwait(false); }
                     catch (OperationCanceledException) { throw; }
@@ -2150,11 +2155,11 @@ public sealed partial class AgentSession : IDisposable
                 string? stepInterruptedSummary = step == 0 ? pendingInterruptedSummary : null;
                 pendingInterruptedSummary = null;
                 string? stepInterruptedDrawing = steeringInterruptedDrawing ??
-                    (step == 0 && promotedSpeculative is null ? PeekVisualSummary() : null);
+                    (step == 0 && promotedStep is null ? PeekVisualSummary() : null);
                 if (steeringInterruptedDrawing is null && stepInterruptedDrawing is not null)
                     DeliverVisualSummary(currentTurn, stepInterruptedDrawing);
                 string? stepUserClearedNotice = null;
-                if (promotedSpeculative is null || step > 0)
+                if (promotedStep is null)
                 {
                     var (peekedClearNotice, peekedClearRev) = PeekUserClearedNotice();
                     if (peekedClearNotice is not null)
@@ -2601,15 +2606,13 @@ public sealed partial class AgentSession : IDisposable
                 }
 
                 var stepRawWire = new StringBuilder();
-                if (step == 0 && promotedSpeculative is not null)
+                if (promotedStep is not null)
                 {
-                    stepGeneration = promotedSpeculative.Snapshot.ResponseGeneration;
+                    stepGeneration = promotedStep.Snapshot.ResponseGeneration;
                     lock (_turnControlGate)
                     {
-                        _activeResponseGeneration = stepGeneration;
-                        _activePromotedSpeculativeId = promotedSpeculative.Snapshot.IsCompleted
-                            ? null
-                            : promotedSpeculative.Snapshot.Id;
+                        if (!currentTurn.YieldRequested && ReferenceEquals(currentTurn, _activeTurn))
+                            _activeResponseGeneration = stepGeneration;
                     }
                 }
                 else if (stepGeneration is null)
@@ -2677,6 +2680,8 @@ public sealed partial class AgentSession : IDisposable
                 async Task PrepareSteeringYieldContinuationAsync(IReadOnlyList<WireCommand> unexecuted, int startIdx)
                 {
                     currentTurn.InputDemand = CommandInputScope.Passive;
+                    if (currentTurn.PhysicalInput?.FinishPicture(stepGeneration, committed: false) == false)
+                        throw new AssistantException("无法核对被取消的接管请求，操作已停止。");
                     // PR #120 Round-1 P1 #11: Abort queued streamed overlays FIRST, await in-flight prefix,
                     // then record ONLY genuinely unexecuted commands as CancelledUnexecuted while crediting
                     // already-executed streamed overlays as ConfirmedExecuted!
@@ -2759,9 +2764,9 @@ public sealed partial class AgentSession : IDisposable
                 ModelTurnOutcome outcome;
                 try
                 {
-                    if (step == 0 && promotedSpeculative is not null)
+                    if (promotedStep is not null)
                     {
-                        var snap = promotedSpeculative.Snapshot;
+                        var snap = promotedStep.Snapshot;
                         foreach (string bufferedDelta in snap.BufferedDeltas)
                         {
                             if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || IsSteeringYieldRequested())
@@ -2803,7 +2808,7 @@ public sealed partial class AgentSession : IDisposable
                     }
                     else
                     {
-                        if (!PresentInputPicture(currentTurn, request, stepGeneration, handoff, activeFrame, nextLivePictureTime, turnCt))
+                        if (!StageInputPicture(currentTurn, request, stepGeneration, handoff, activeFrame, nextLivePictureTime, turnCt))
                         {
                             if (!IsSteeringYieldRequested() && !TryYieldToPhysicalInput(currentTurn, CommandInputScope.MouseButton))
                                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
@@ -2836,7 +2841,7 @@ public sealed partial class AgentSession : IDisposable
                 lastModelRttSeconds = modelSw.Elapsed.TotalSeconds;
 
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt) ||
-                    (handoff is not null && outcome.ResponseGeneration != stepGeneration))
+                    currentTurn.PhysicalInput?.FinishPicture(outcome.ResponseGeneration, outcome.CompletedCleanly || outcome.IsIncomplete) == false)
                 {
                     _overlayProjector.CancelAllStreamingInkTextsSafe();
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
@@ -2851,7 +2856,10 @@ public sealed partial class AgentSession : IDisposable
                     bool generationMatches = !stepGeneration.HasValue || committedGen == stepGeneration;
                     AcknowledgeSteering(currentTurn, committedGen);
                     if (generationMatches)
+                    {
+                        requestCommitted = true;
                         CommitDeliveredVisualSummary(currentTurn);
+                    }
                 }
 
                 if (IsSteeringYieldRequested())
