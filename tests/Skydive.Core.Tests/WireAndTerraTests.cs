@@ -111,6 +111,15 @@ public static class WireAndTerraTests
             check(commands is [{ Action: InvalidCommandAction { RejectsText: true } }],
                 "Malformed inline text locks narration, input and trailing saves even when decorated");
         }
+        foreach (string opener in new[] { "Ready: text <<END_TEXT", "Ready; text\t<<EOF", "输入 text<<END_TEXT", "Here is text <<END_TEXT", "Ready: text", "`text unclosed" })
+        {
+            var commands = Parse(opener + "\nprivate body\nEND_TEXT\nhotkey ctrl+s\n", 1).Commands;
+            check(commands is [{ Action: InvalidCommandAction { RejectsText: true } }],
+                $"A misplaced block header cannot expose its body or save: {opener}");
+        }
+        check(Parse("Checking: text field is empty.\nThe context << marker is ordinary prose.\n").Commands
+            is [{ Action: ProseNarrationAction }, { Action: ProseNarrationAction }],
+            "Block detection does not claim prose mentioning a text field or the end of a longer word");
         var decorated = Parse("- Ready. text " + path + "\npress enter\n", 5);
         check(decorated.Commands is [{ Action: ProseNarrationAction }, { Action: TextAction { Literal: path } }, { Action: PressKeysAction }],
             "Decorated inline text validates the exact suffix including significant trailing spaces");
