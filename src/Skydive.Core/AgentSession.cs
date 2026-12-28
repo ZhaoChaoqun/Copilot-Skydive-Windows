@@ -586,6 +586,7 @@ public sealed partial class AgentSession : IDisposable
         // voice session can NEVER leak an orphan hold/timer into a subsequent text turn!
         lock (_voiceStateGate)
         {
+            Interlocked.Increment(ref _voiceSessionGeneration);
             _voiceSessionActive = false;
             _voiceMuted = false;
             Volatile.Write(ref _voiceMutedFlag, 0);
@@ -1277,13 +1278,14 @@ public sealed partial class AgentSession : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         userInput ??= string.Empty;
 
-        // PR #49 + #53 + PR #129 R2 P1 #3: cancel background KV/HEAD prewarm and unrelated unpromoted speculation;
-        // when holding an owned clear-revision fallback promotion token, keep it alive until atomic _turnControlGate adoption!
-        _model.CancelPrewarmTasks();
-        if (promotedSpeculative is null && ownedPromotionTaskId is null)
+        // PR #129 R4 P1 #3: Check fast-reject guards BEFORE cancelling prewarm/speculation so a stale or rejected
+        // voice Final can NEVER cancel an unrelated newer session's pending speculative turn!
+        if (externalCt.IsCancellationRequested ||
+            (entryStillValid is not null && !entryStillValid()) ||
+            (expectedEpochForFallback is { } earlyEpoch && TurnEpoch != earlyEpoch) ||
+            (ownedPromotionTaskId is { } earlyProm && !IsSpeculativePromotionTaskCurrent(earlyProm)))
         {
-            DiscardPendingSpeculative(reason: "cancelled");
-            CancelSpeculativePromotionInFlight();
+            return new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Turn cancelled before adoption.");
         }
 
         var turnStopwatch = Stopwatch.StartNew();
@@ -1640,6 +1642,18 @@ public sealed partial class AgentSession : IDisposable
                     _speculativePromotionCts = null;
                 }
             }
+        }
+        else if (promotedSpeculative is null)
+        {
+            // PR #129 R4 P1 #3: Only cancel background prewarm & unpromoted speculation AFTER this turn has been
+            // atomically admitted inside _turnControlGate (never from a rejected stale caller!).
+            _model.CancelPrewarmTasks();
+            DiscardPendingSpeculative(reason: "cancelled");
+            CancelSpeculativePromotionInFlight();
+        }
+        else
+        {
+            _model.CancelPrewarmTasks();
         }
 
         lock (_voiceStateGate)
@@ -5086,10 +5100,15 @@ public sealed partial class AgentSession : IDisposable
             ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: !token.HadActiveWork);
         }
 
-        if (active is not null)
+        // PR #129 R4 P1 #5: Only cancel active ink tools / finish visual actions when TurnEpoch still equals
+        // token.RevokedEpoch (or for the detached turn itself without cancelling a brand-new replacement turn's ink tools!).
+        if (TurnEpoch == token.RevokedEpoch)
             FinishTurnVisualActions(active, interrupted: true);
-        else if (TurnEpoch == token.RevokedEpoch)
-            FinishTurnVisualActions(null, interrupted: true);
+        else if (active is not null)
+        {
+            lock (_visualProgressGate)
+                active.VisualActionsFinished = true;
+        }
 
         if (token.PromotedToCancel is { } promId)
             await _model.CancelPromotedSpeculativeResponseAsync(promId).ConfigureAwait(false);

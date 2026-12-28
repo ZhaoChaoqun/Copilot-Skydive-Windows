@@ -3287,10 +3287,11 @@ public sealed class DesktopCanvasWindow : Window
             ? defaultTextColor
             : ParseOverlayColor(item.Color, defaultTextColor);
 
-        // PR #129 R3 P2 #2: Align rendered font size and pill padding in WPF HWND DIP space with the target monitor's
-        // effective DPI scale used by ResolveLabelLayoutPhysicalOnUi / InkCloseHitTester (renderScale == 1.0 on equal DPI!).
+        // PR #129 R3/R4 P2: Align rendered font size and pill padding in WPF HWND DIP space with the target monitor's
+        // effective DPI scale used by ResolveLabelLayoutPhysicalOnUi & ApplyLabelOnUi (no artificial 0.5 lower clamp).
         double targetDpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
-        double renderScale = Math.Max(0.5, targetDpiScale * ((m11 + m22) * 0.5));
+        double rawRenderScale = targetDpiScale * ((m11 + m22) * 0.5);
+        double renderScale = double.IsFinite(rawRenderScale) && rawRenderScale > 0.0 ? rawRenderScale : 1.0;
         double renderedFontSize = fontSize * renderScale;
 
         // Unified taskbar- and platter-safe MaxWidth from FloatingLabelLayoutResolver (macOS PR #109).

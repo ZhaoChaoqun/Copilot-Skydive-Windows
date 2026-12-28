@@ -1770,7 +1770,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     {
         var canvas = EnsureCanvasOnUi();
         var dpi = VisualTreeHelper.GetDpi(canvas);
-        double dpiScale = Math.Max(1.0, (dpi.DpiScaleX + dpi.DpiScaleY) * 0.5);
+        // PR #129 R4 P2: Convert explicit screenshot-pixel font sizes using the target monitor's effective DPI
+        // (matching BuildPositionedLabelElement's targetDpiScale) so mixed-DPI monitors never double-scale font size!
+        double dpiScale = ScreenCaptureService.TryGetMonitorDpiScaleExact(_activeDisplayHandle) is { } monScale &&
+                          double.IsFinite(monScale) && monScale >= 0.75
+            ? monScale
+            : Math.Max(1.0, (dpi.DpiScaleX + dpi.DpiScaleY) * 0.5);
         var pos = MapPoint(label.X, label.Y, map);
 
         // Resolve enclosing floating canvas frame if `ink text1` has no explicit canvas ID (PR #25).

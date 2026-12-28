@@ -305,7 +305,7 @@ public sealed partial class AgentSession
     /// NEVER calling <c>Release()</c> on the revoked permit (PR #120 Round-1 P0 #1).
     /// Returns the captured turn epoch to scope asynchronous teardown.
     /// </summary>
-    internal long? RevokePermitAndDetachBrakingHold(string? brakingUid, Func<bool>? entryStillValid = null)
+    internal long? RevokePermitAndDetachBrakingHold(string? brakingUid, Func<bool>? entryStillValid = null, long? expectedTurnEpoch = null)
     {
         string? cleanUid = string.IsNullOrWhiteSpace(brakingUid) ? null : brakingUid.Trim();
         CancellationTokenSource? timerToCancel = null;
@@ -316,10 +316,13 @@ public sealed partial class AgentSession
 
         lock (_turnControlGate)
         {
-            // PR #129 R3 P1 #1: Re-verify voice generation inside _turnControlGate so a stale Final from a stopped
-            // voice session can NEVER brake or revoke a brand-new replacement turn!
-            if (entryStillValid is not null && !entryStillValid())
+            // PR #129 R3/R4 P1 #1: Re-verify BOTH voice generation AND frozen expectedTurnEpoch inside _turnControlGate
+            // so a stale Final (even within the same voice session after double-Esc!) can NEVER brake a replacement turn!
+            if ((entryStillValid is not null && !entryStillValid()) ||
+                (expectedTurnEpoch is { } reqEpoch && TurnEpoch != reqEpoch))
+            {
                 return null;
+            }
 
             _ = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel);
             if (_activeTurn is not null)
@@ -572,7 +575,7 @@ public sealed partial class AgentSession
     /// Returns <see langword="true"/> if accepted onto an active turn (returns <see langword="false"/> if the turn
     /// is absent or already entered its terminal/budget-summary closure so caller submits a clean new turn).
     /// </summary>
-    internal bool EnqueueSteering(string text, string uid, Func<bool>? entryStillValid = null)
+    internal bool EnqueueSteering(string text, string uid, Func<bool>? entryStillValid = null, long? expectedTurnEpoch = null)
     {
         string trimmed = (text ?? string.Empty).Trim();
         string cleanUid = string.IsNullOrWhiteSpace(uid) ? _telemetry.AllocateUtteranceId() : uid.Trim();
@@ -588,10 +591,13 @@ public sealed partial class AgentSession
 
         lock (_turnControlGate)
         {
-            // PR #129 R3 P1 #1: Re-verify voice generation inside _turnControlGate so a stale Final from a stopped
-            // voice session can NEVER steer or yield a newer replacement turn!
-            if (entryStillValid is not null && !entryStillValid())
+            // PR #129 R3/R4 P1 #1: Re-verify BOTH voice generation AND frozen expectedTurnEpoch inside _turnControlGate
+            // so a stale Final (even within the same voice session after double-Esc!) can NEVER steer a replacement turn!
+            if ((entryStillValid is not null && !entryStillValid()) ||
+                (expectedTurnEpoch is { } reqEpoch && TurnEpoch != reqEpoch))
+            {
                 return false;
+            }
 
             TurnRunState? active = _activeTurn;
             if (active is null || !active.AcceptingSteering || active.HardRevoked || active.Permit.IsRevoked)

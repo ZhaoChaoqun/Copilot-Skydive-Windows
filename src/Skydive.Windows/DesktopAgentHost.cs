@@ -803,15 +803,19 @@ public sealed class DesktopAgentHost : IDisposable
 
     public Task EmergencyStopAsync(string reason = "user_emergency_stop")
     {
-        // PR #129 R3 P1 #4/#5:
-        // 1) Synchronously freeze voice forwarding BEFORE returning so no late Final can pass admission;
-        // 2) If a previous emergency stop is still draining voice teardown AND a brand-new turn started since then,
-        //    DO NOT coalesce onto the stale stop — synchronously detach/revoke the new turn right now!
-        // 3) Synchronously detach active turn, record interrupted external actions & trajectory, revoke ExecutionPermit,
+        // PR #129 R4 P1 #4/#5:
+        // 1) Synchronously freeze voice forwarding AND detach the current voice client inside _sync so a rapid second
+        //    EmergencyStop press during teardown sees !hasLiveVoice && !hasNewWork and ALWAYS coalesces cleanly instead
+        //    of triggering a spurious idle desktop clear!
+        // 2) Synchronously detach active turn, record interrupted external actions & trajectory, revoke ExecutionPermit,
         //    and advance TurnEpoch WITHOUT holding _sync or calling Dispatcher.Invoke (zero AB-BA deadlock!).
+        // 3) Async teardown closes ONLY the detached voice instance and gates clear/input-release/session-stop strictly
+        //    on TurnEpoch == interruptToken.RevokedEpoch so a newer replacement turn/voice session is NEVER polluted!
         _voiceForwardingGate.DisableAndAdvance();
 
-        CancellationTokenSource? voiceCtsToCancel = null;
+        PersistentVoiceClient? detachedVoice = null;
+        CancellationTokenSource? detachedVoiceCts = null;
+        Task previousStop = Task.CompletedTask;
         Task? existingTask = null;
         bool hadVoice = false;
         long stopCueGen = 0;
@@ -820,35 +824,56 @@ public sealed class DesktopAgentHost : IDisposable
 
         lock (_sync)
         {
-            voiceCtsToCancel = _voiceCts;
-            if (_activeEmergencyStopTask is { IsCompleted: false } existing && !hasNewWorkToInterrupt && !_voiceActive && _voiceClient == null)
+            bool hasLiveVoice = _voiceActive || _voiceClient != null;
+            if (_activeEmergencyStopTask is { IsCompleted: false } existing && !hasNewWorkToInterrupt && !hasLiveVoice)
             {
                 existingTask = existing;
             }
             else
             {
-                hadVoice = _voiceActive || _voiceClient != null;
+                hadVoice = hasLiveVoice;
+                detachedVoice = _voiceClient;
+                detachedVoiceCts = _voiceCts;
+                _voiceClient = null;
+                _voiceCts = null;
+                _audioEngine = null;
+                _voiceActive = false;
+                previousStop = _stopVoiceTask;
                 stopCueGen = ++_voiceCueGeneration;
                 _activeEmergencyStopTask = stopTcs.Task;
+                _stopVoiceTask = stopTcs.Task;
             }
         }
 
         if (existingTask is not null)
-        {
-            try { voiceCtsToCancel?.Cancel(); } catch { }
             return existingTask;
-        }
 
         AgentSession.EmergencyInterruptToken? interruptToken = _session?.BeginEmergencyInterruptSynchronously(reason);
         bool hadActiveTask = interruptToken?.HadActiveWork ?? false;
 
-        try { voiceCtsToCancel?.Cancel(); } catch { }
+        try { detachedVoiceCts?.Cancel(); } catch { }
+
+        if (hadVoice)
+        {
+            _audioMeterDispatchGate.Reset();
+            _partialTranscriptTracker.Reset(clearSpeechActive: true);
+            AudioLevelChanged?.Invoke(0.0, 0.0);
+            VoiceDormancyChanged?.Invoke(false);
+        }
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await ExecuteEmergencyStopCoreAsync(reason, hadVoice, hadActiveTask, interruptToken, stopCueGen).ConfigureAwait(false);
+                await ExecuteEmergencyStopCoreAsync(
+                    reason,
+                    detachedVoice,
+                    detachedVoiceCts,
+                    previousStop,
+                    hadVoice,
+                    hadActiveTask,
+                    interruptToken,
+                    stopCueGen).ConfigureAwait(false);
                 stopTcs.TrySetResult();
             }
             catch (Exception ex)
@@ -870,25 +895,61 @@ public sealed class DesktopAgentHost : IDisposable
 
     private async Task ExecuteEmergencyStopCoreAsync(
         string reason,
+        PersistentVoiceClient? detachedVoice,
+        CancellationTokenSource? detachedVoiceCts,
+        Task previousStop,
         bool hadVoice,
         bool hadActiveTask,
         AgentSession.EmergencyInterruptToken? interruptToken,
         long stopCueGen)
     {
+        bool StillOwnsEpoch() => _session is null || interruptToken is null || _session.TurnEpoch == interruptToken.RevokedEpoch;
+
         InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
         _prewarmCoordinator?.CancelAllPrewarmTasks();
+
         if (_session != null && interruptToken is not null)
             await _session.CompleteEmergencyInterruptAsync(interruptToken, reason).ConfigureAwait(false);
-        // PR #129: Interrupting an active turn preserves desktop annotations so answer cards stay readable;
-        // stopping an idle voice session clears desktop annotations via ClearDesktopAnnotationsByUser().
-        await StopVoiceAsync(playCue: false, clearDesktopAnnotations: !hadActiveTask).ConfigureAwait(false);
-        if (_desktop != null)
+
+        // Close ONLY the voice instance detached by this EmergencyStop (never touching a newly started voice session!).
+        try { await previousStop.ConfigureAwait(false); } catch { }
+        if (detachedVoice != null)
+        {
+            _telemetry?.RecordEvent("voice_session_stopped", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+            {
+                ["reason"] = reason
+            });
+            try { await detachedVoice.StopVoiceTranscriptionAsync().ConfigureAwait(false); } catch { }
+            detachedVoice.Dispose();
+        }
+        detachedVoiceCts?.Dispose();
+
+        // PR #129: Interrupting an active turn preserves desktop annotations; stopping an idle voice session clears
+        // desktop annotations via ClearDesktopAnnotationsByUser() ONLY while this stop still owns the turn epoch!
+        if (hadVoice && !hadActiveTask && !_disposed && StillOwnsEpoch())
+        {
+            try
+            {
+                bool cleared = _session is not null
+                    ? _session.ClearDesktopAnnotationsByUser()
+                    : (_overlay?.ClearDesktopAnnotationsPreservingCanvases().Changed ?? false);
+                if (cleared)
+                    InterruptNarration(NarrationInterruptReason.ClearCommand);
+            }
+            catch { }
+        }
+
+        if (hadVoice && StillOwnsEpoch())
+        {
+            try { _session?.OnVoiceSessionStopped(triggerConsolidation: !_disposed); } catch { }
+        }
+
+        if (_desktop != null && StillOwnsEpoch())
             await _desktop.ReleaseAllHeldInputsAsync().ConfigureAwait(false);
 
-        long expectedMaxGen = hadVoice ? stopCueGen + 1 : stopCueGen;
         lock (_sync)
         {
-            if (!_disposed && !_voiceActive && _voiceCueGeneration <= expectedMaxGen)
+            if (!_disposed && !_voiceActive && _voiceCueGeneration == stopCueGen)
             {
                 if (hadActiveTask)
                     _voiceCuePlayer.Play(VoiceCueKind.Interrupt);
@@ -898,7 +959,8 @@ public sealed class DesktopAgentHost : IDisposable
         }
 
         TryFlushHtmlReplay();
-        RaiseSnapshot("已紧急停止，所有按住的键位已释放");
+        if (StillOwnsEpoch())
+            RaiseSnapshot("已紧急停止，所有按住的键位已释放");
     }
 
     public Task ClearOverlaysAsync()
