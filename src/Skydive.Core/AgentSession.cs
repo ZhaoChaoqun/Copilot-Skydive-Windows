@@ -1344,14 +1344,17 @@ public sealed partial class AgentSession : IDisposable
                     TurnEpoch != promotedSpeculative.ExpectedEpoch ||
                     !IsSpeculativePromotionTaskCurrent(promotedSpeculative.PromotionTaskId) ||
                     IsVoiceMutedNow;
-                bool clearDrifted = !hardRejected &&
-                    CurrentDesktopClearRevision != promotedSpeculative.ExpectedDesktopClearRevision;
-                if (hardRejected || clearDrifted ||
+                // PR #129 R7 P1 #2: Also abort & re-submit formally if deferred preempted fragments arrived
+                // after B started speculating so the merged A+B request is never lost behind B-only speculation!
+                bool clearOrDeferredDrifted = !hardRejected &&
+                    (CurrentDesktopClearRevision != promotedSpeculative.ExpectedDesktopClearRevision ||
+                     _hasDeferredPreemptedVoiceFragments);
+                if (hardRejected || clearOrDeferredDrifted ||
                     (promotedSpeculative.Snapshot.ResponseGeneration is { } confirmGen &&
                      !_model.TryConfirmPromotedSpeculativeAdoption(confirmGen)))
                 {
                     rejectedPromoted = true;
-                    rejectedOnlyForClearRevision = clearDrifted;
+                    rejectedOnlyForClearRevision = clearOrDeferredDrifted;
                 }
             }
             else if (externalCt.IsCancellationRequested ||
@@ -6115,6 +6118,20 @@ public sealed partial class AgentSession : IDisposable
         AgentHudSnapshot next;
         lock (_snapshotGate)
         {
+            next = transform(_snapshot) with { SnapshotSequence = Interlocked.Increment(ref _snapshotSequence) };
+            _snapshot = next;
+        }
+
+        SnapshotChanged?.Invoke(next);
+    }
+
+    private void UpdateSnapshotIf(Func<bool> lockFreeStillValid, Func<AgentHudSnapshot, AgentHudSnapshot> transform)
+    {
+        AgentHudSnapshot? next = null;
+        lock (_snapshotGate)
+        {
+            if (!lockFreeStillValid())
+                return;
             next = transform(_snapshot) with { SnapshotSequence = Interlocked.Increment(ref _snapshotSequence) };
             _snapshot = next;
         }

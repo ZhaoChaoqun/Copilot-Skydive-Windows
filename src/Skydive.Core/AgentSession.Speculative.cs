@@ -115,10 +115,27 @@ public sealed partial class AgentSession
     private bool _voiceMuted;
 
     /// <summary>
-    /// Synchronously advances the voice session generation counter (called at Host StopVoice/EmergencyStop/Mute entry
-    /// so in-flight deferred voice replays and stale Finals reject immediately before async teardown completes; PR #129 R5 P1 #4).
+    /// Synchronously advances the voice session generation counter; when <paramref name="markSessionInactive"/> is
+    /// <c>true</c> (Host StopVoice/EmergencyStop/Disconnect/Fault), also closes voice admission and invalidates any
+    /// armed speech-stopped watchdog synchronously so no timeout callback can sample the new generation or replay
+    /// deferred fragments during teardown (PR #129 R7 P1 #3).
     /// </summary>
-    public void InvalidateVoiceSessionGeneration() => Interlocked.Increment(ref _voiceSessionGeneration);
+    public void InvalidateVoiceSessionGeneration(bool markSessionInactive = false)
+    {
+        Interlocked.Increment(ref _voiceSessionGeneration);
+        if (!markSessionInactive)
+            return;
+
+        CancellationTokenSource? watchdogToCancel;
+        lock (_voiceStateGate)
+        {
+            _voiceSessionActive = false;
+            unchecked { _speechStoppedWatchdogGeneration++; }
+            watchdogToCancel = _speechStoppedWatchdogCts;
+            _speechStoppedWatchdogCts = null;
+        }
+        TryCancel(watchdogToCancel);
+    }
 
     private bool CanRevisedBrakeFinalProceedLocked(long initialRouteEpoch) =>
         (_activeTurn is null && TurnEpoch <= initialRouteEpoch + 1) ||
@@ -374,7 +391,7 @@ public sealed partial class AgentSession
     public void OnVoiceDisconnected(string reason)
     {
         _ = reason;
-        InvalidateVoiceSessionGeneration();
+        InvalidateVoiceSessionGeneration(markSessionInactive: true);
         ClearAllPartialBrakes(markResolved: true);
         ReleaseVoiceHolds(discard: true);
         CancelSpeechStoppedWatchdog();
@@ -1143,22 +1160,30 @@ public sealed partial class AgentSession
 
         bool stillValidAfterTimeout;
         long capturedVoiceGen;
+        long capturedEpoch = TurnEpoch;
         lock (_voiceStateGate)
         {
-            stillValidAfterTimeout = !_disposed && _speechStoppedWatchdogGeneration == expectedGeneration;
+            stillValidAfterTimeout = !_disposed && _voiceSessionActive && _speechStoppedWatchdogGeneration == expectedGeneration;
             activeVoice = _voiceSessionActive;
             muted = _voiceMuted;
             capturedVoiceGen = Volatile.Read(ref _voiceSessionGeneration);
         }
         if (stillValidAfterTimeout)
         {
-            UpdateSnapshot(s => s with
-            {
-                State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
-                StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
-                LiveTranscript = string.Empty,
-                VoiceActive = activeVoice
-            });
+            // PR #129 R7 P1 #4: Re-verify TurnEpoch, voice generation, and watchdog generation lock-free inside
+            // _snapshotGate so an expired timeout can NEVER overwrite a brand-new turn's Thinking state with Listening!
+            UpdateSnapshotIf(
+                () => !_disposed &&
+                      TurnEpoch == capturedEpoch &&
+                      Volatile.Read(ref _voiceSessionGeneration) == capturedVoiceGen &&
+                      Volatile.Read(ref _speechStoppedWatchdogGeneration) == expectedGeneration,
+                s => s with
+                {
+                    State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
+                    StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
+                    LiveTranscript = string.Empty,
+                    VoiceActive = activeVoice
+                });
         }
         _telemetry.RecordEvent("voice.speech_stopped_timeout", Snapshot.TurnId, new Dictionary<string, object?>
         {
@@ -1301,22 +1326,29 @@ public sealed partial class AgentSession
 
         bool stillValidFinalTimeout;
         long capturedVoiceGenFinalTimeout;
+        long capturedEpochFinalTimeout = TurnEpoch;
         lock (_voiceStateGate)
         {
-            stillValidFinalTimeout = !_disposed && _speechStoppedWatchdogGeneration == capturedGen;
+            stillValidFinalTimeout = !_disposed && _voiceSessionActive && _speechStoppedWatchdogGeneration == capturedGen;
             activeVoice = _voiceSessionActive;
             muted = _voiceMuted;
             capturedVoiceGenFinalTimeout = Volatile.Read(ref _voiceSessionGeneration);
         }
         if (stillValidFinalTimeout)
         {
-            UpdateSnapshot(s => s with
-            {
-                State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
-                StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
-                LiveTranscript = string.Empty,
-                VoiceActive = activeVoice
-            });
+            // PR #129 R7 P1 #4: Lock-free epoch + voiceGen + watchdogGen verification inside _snapshotGate!
+            UpdateSnapshotIf(
+                () => !_disposed &&
+                      TurnEpoch == capturedEpochFinalTimeout &&
+                      Volatile.Read(ref _voiceSessionGeneration) == capturedVoiceGenFinalTimeout &&
+                      Volatile.Read(ref _speechStoppedWatchdogGeneration) == capturedGen,
+                s => s with
+                {
+                    State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
+                    StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
+                    LiveTranscript = string.Empty,
+                    VoiceActive = activeVoice
+                });
         }
 
         if (stillValidFinalTimeout && activeVoice && !muted)
@@ -2597,6 +2629,11 @@ public sealed partial class AgentSession
             return "memory_changed";
         if (CurrentDesktopClearRevision != pending.DesktopClearRevision)
             return "annotations_cleared";
+        bool hasDeferred;
+        lock (_turnControlGate)
+            hasDeferred = _hasDeferredPreemptedVoiceFragments;
+        if (hasDeferred)
+            return "deferred_fragments_added";
         return null;
     }
 
@@ -2700,33 +2737,39 @@ public sealed partial class AgentSession
 
         bool registeredPromotion;
         bool clearedBeforePromotionRegistration = false;
-        lock (_speculativeGate)
+        CancellationTokenSource? previousPromoCtsToCancel = null;
+        // PR #129 R7 P1 #1: Acquire strictly in canonical lock order _turnControlGate -> _speculativeGate
+        // (NEVER calling HasActiveTurn inside _speculativeGate, which caused lock-order inversion with OnVoiceFaulted!).
+        lock (_turnControlGate)
         {
-            // PR #129 R5/R6 P1 #3 + clear regression: Re-verify voice generation, TurnEpoch, and pending identity INSIDE
-            // _speculativeGate BEFORE cancelling _speculativePromotionCts; if pending vanished ONLY because the user
-            // cleared desktop annotations (same voice session + same TurnEpoch + no active turn), fall back to a fresh
-            // full-capture formal turn instead of dropping the valid Final!
-            bool stillValidVoice = (entryStillValid is null || entryStillValid()) && verifyEpoch == TurnEpoch && !HasActiveTurn && !IsVoiceMutedNow;
-            if (!stillValidVoice || !ReferenceEquals(_pendingSpeculativeTurn, pending))
+            lock (_speculativeGate)
             {
-                registeredPromotion = false;
-                promotionTaskId = 0;
-                launchTaskToAwait = null;
-                clearedBeforePromotionRegistration = stillValidVoice &&
-                    _pendingSpeculativeTurn is null &&
-                    CurrentDesktopClearRevision != pending.DesktopClearRevision;
-            }
-            else
-            {
-                unchecked { _speculativePromotionTaskId++; }
-                promotionTaskId = _speculativePromotionTaskId;
-                TryCancel(_speculativePromotionCts);
-                _speculativePromotionCts = promotionCts;
-                _isPromotingSpeculative = true;
-                launchTaskToAwait = pending.LaunchStatus == SpeculativeLaunchStatus.Launching ? pending.LaunchTask : null;
-                registeredPromotion = true;
+                bool stillValidVoice = (entryStillValid is null || entryStillValid()) &&
+                                       verifyEpoch == TurnEpoch &&
+                                       _activeTurn is null &&
+                                       !IsVoiceMutedNow;
+                if (!stillValidVoice || !ReferenceEquals(_pendingSpeculativeTurn, pending))
+                {
+                    registeredPromotion = false;
+                    promotionTaskId = 0;
+                    launchTaskToAwait = null;
+                    clearedBeforePromotionRegistration = stillValidVoice &&
+                        _pendingSpeculativeTurn is null &&
+                        CurrentDesktopClearRevision != pending.DesktopClearRevision;
+                }
+                else
+                {
+                    unchecked { _speculativePromotionTaskId++; }
+                    promotionTaskId = _speculativePromotionTaskId;
+                    previousPromoCtsToCancel = _speculativePromotionCts;
+                    _speculativePromotionCts = promotionCts;
+                    _isPromotingSpeculative = true;
+                    launchTaskToAwait = pending.LaunchStatus == SpeculativeLaunchStatus.Launching ? pending.LaunchTask : null;
+                    registeredPromotion = true;
+                }
             }
         }
+        TryCancel(previousPromoCtsToCancel);
         if (!registeredPromotion)
         {
             promotionCts.Dispose();

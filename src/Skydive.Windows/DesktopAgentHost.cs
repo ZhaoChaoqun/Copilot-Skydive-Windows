@@ -415,7 +415,7 @@ public sealed class DesktopAgentHost : IDisposable
                 return;
             if (state == VoiceConnectionState.Disconnected)
             {
-                session.InvalidateVoiceSessionGeneration();
+                session.InvalidateVoiceSessionGeneration(markSessionInactive: true);
                 _partialTranscriptTracker.Reset(clearSpeechActive: true);
                 session.OnVoiceDisconnected("voice_disconnected");
             }
@@ -674,10 +674,10 @@ public sealed class DesktopAgentHost : IDisposable
 
     public Task StopVoiceAsync(bool playCue = true, bool clearDesktopAnnotations = true)
     {
-        // PR #33 Issue #28 + PR #129 R5 P1 #4: synchronously disable audio forwarding AND advance Core voice generation
-        // BEFORE stopping capture/WS or clearing annotations so no in-flight deferred voice replay can slip through!
+        // PR #33 Issue #28 + PR #129 R5/R7 P1 #3/#4: synchronously disable audio forwarding, advance Core voice
+        // generation, close voice admission, and cancel armed watchdog BEFORE stopping capture/WS or clearing annotations!
         _voiceForwardingGate.DisableAndAdvance();
-        _session?.InvalidateVoiceSessionGeneration();
+        _session?.InvalidateVoiceSessionGeneration(markSessionInactive: true);
 
         PersistentVoiceClient? voice;
         CancellationTokenSource? cts;
@@ -813,7 +813,7 @@ public sealed class DesktopAgentHost : IDisposable
         // 3) Async teardown closes ONLY the detached voice instance and gates clear/input-release/session-stop strictly
         //    on TurnEpoch == interruptToken.RevokedEpoch!
         _voiceForwardingGate.DisableAndAdvance();
-        _session?.InvalidateVoiceSessionGeneration();
+        _session?.InvalidateVoiceSessionGeneration(markSessionInactive: true);
 
         PersistentVoiceClient? detachedVoice = null;
         CancellationTokenSource? detachedVoiceCts = null;
