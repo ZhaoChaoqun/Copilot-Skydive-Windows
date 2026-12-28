@@ -455,6 +455,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public int Inspections { get; private set; }
         public int Hides { get; private set; }
         public bool TargetChanged { get; set; }
+        public TaskCompletionSource? HideBarrier { get; init; }
+        public TaskCompletionSource Closing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task<ActionReviewTarget?> InspectAsync(WireAction action, CapturedFrame frame,
             DesktopPixel? anchor, LiveFocusIdentity focus, CancellationToken ct)
@@ -475,7 +477,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public Task HideAsync(Guid id)
         {
             if (Prompt?.Id == id) Hides++;
-            return Task.CompletedTask;
+            Closing.TrySetResult();
+            return HideBarrier?.Task ?? Task.CompletedTask;
         }
     }
 
@@ -559,7 +562,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
     private static async Task TestReviewVoiceAsync(Action<bool, string> check)
     {
         var near = new SpeechUtteranceMetrics(0.09, 0.04, 500, 25);
-        foreach (string scenario in new[] { "send", "negated", "payment", "far", "wrong-intent", "stale" })
+        foreach (string scenario in new[] { "send", "negated", "payment", "far", "wrong-intent", "stale", "generic" })
         {
             var host = new ReviewHost(scenario == "payment" ? ReviewActionKind.Payment : ReviewActionKind.Send);
             var desktop = new SteeringTestDesktop { ReviewHost = host };
@@ -575,6 +578,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             {
                 "negated" => "确认先不要发送",
                 "wrong-intent" => "确认删除",
+                "generic" => "go ahead",
                 "payment" => "确认执行",
                 _ => "确认发送"
             };
@@ -586,6 +590,22 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                   (scenario == "send" ? result.Completed : result.Interrupted),
                 $"Voice review {scenario}: only a near-field compatible Final bound at onset may approve ({result.StopReason})");
         }
+
+        var hide = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var racing = new ReviewHost { HideBarrier = hide };
+        var target = new SteeringTestDesktop { ReviewHost = racing };
+        using var active = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\n")), target, guardrail: true);
+        active.OnVoiceSessionStarted();
+        var turn = active.SubmitTurnAsync("Send", false);
+        var visible = await WaitForReviewAsync(active);
+        active.OnVoiceSpeechStarted("correction");
+        racing.Respond!(visible.Id, true);
+        await racing.Closing.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await active.HandleVoiceFinalTranscriptAsync("不要发送", near, "correction");
+        hide.SetResult();
+        var stopped = await turn.WaitAsync(TimeSpan.FromSeconds(3));
+        check(stopped.Interrupted && target.ExecutedTools.Count == 0 && active.ActiveVoiceHoldCount == 0,
+            "A negative Final during HUD dismissal invalidates a physical approval before releasing its speech blocker");
     }
 
     private static async Task TestPersistentVoiceClientTypedDiscardAndPartialMetricsAsync(Action<bool, string> check)

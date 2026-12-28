@@ -73,6 +73,7 @@ public sealed partial class AgentSession
         if (cancelInBatch)
             return new(ActionReviewStatus.Cancelled);
         if (generation is null || pacing != (target.Kind == ReviewActionKind.Pacing) || target.Focus != focus ||
+            (command.Action is ClickAction && string.IsNullOrWhiteSpace(target.ControlIdentity)) ||
             !FocusMatches(focus) || _desktop.HeldInputs.Count != 0 ||
             command.Action is HoldAction or PressKeysAction { Repeat: > 1 })
             return blocked;
@@ -226,10 +227,26 @@ public sealed partial class AgentSession
         if (!cancel && intent is null)
             return false; // Normal steering revokes this plan before the hold can open.
 
+        // The UI may have won the choice race but still be hiding or rechecking its target.
+        // Revoke first: releasing a speech hold must never reopen that outstanding approval.
+        if (cancel)
+        {
+            lock (_turnControlGate)
+            {
+                if (_activeTurn is { } turn && turn.Epoch == epoch &&
+                    Volatile.Read(ref _voiceSessionGeneration) == voiceGeneration &&
+                    ReferenceEquals(turn.Review, pending))
+                {
+                    turn.Permit.InvalidateApprovedDispatch();
+                    if (pending is not null && !pending.Choice.TrySetResult(ActionReviewStatus.Cancelled))
+                        pending.Invalidated = true;
+                }
+            }
+        }
         ReleaseVoiceHold(uid);
         if (uid is not null)
             MarkUtteranceResolved(uid);
-        if (pending is null)
+        if (cancel || pending is null)
             return true;
         lock (_turnControlGate)
         {
@@ -237,11 +254,9 @@ public sealed partial class AgentSession
                 !pending.Visible || pending.Invalidated || Volatile.Read(ref _voiceSessionGeneration) != voiceGeneration)
                 return true;
             var kind = pending.Prompt.Target.Kind;
-            if (cancel)
-                pending.Respond(pending.Prompt.Id, false);
-            else if (uid is not null && bound && pending.VoiceUid == uid && pending.VoiceGeneration == voiceGeneration &&
+            if (uid is not null && bound && pending.VoiceUid == uid && pending.VoiceGeneration == voiceGeneration &&
                 metrics is { } heard && double.IsFinite(heard.PeakRms) && heard.PeakRms >= _options.VadActiveTurnMinPeakRms &&
-                kind != ReviewActionKind.Payment && (intent == kind || intent == ReviewActionKind.Pacing))
+                kind != ReviewActionKind.Payment && intent == kind)
                 pending.Respond(pending.Prompt.Id, true);
         }
         return true;

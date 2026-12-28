@@ -68,39 +68,54 @@ internal sealed class WindowsActionReviewHost(
         };
     }
 
-    private static async Task<ActionReviewTarget?> InspectButtonAsync(
-        DesktopPixel point, LiveFocusIdentity focus, string app, CancellationToken ct)
+    private static Task<ActionReviewTarget?> InspectButtonAsync(
+        DesktopPixel point, LiveFocusIdentity focus, string app, CancellationToken ct) =>
+        ProbeButtonAsync(() =>
+        {
+            var element = AutomationElement.FromPoint(new Point(point.X, point.Y));
+            if (element is null)
+                return null;
+            var info = element.Current;
+            string label = info.Name?.Trim() ?? string.Empty;
+            var role = info.ControlType;
+            var kind = ClassifyButton(role, label);
+            if (kind is null)
+                return null;
+            return (new ActionReviewTarget(kind.Value, point, focus, app, label), () =>
+            {
+                if (!ActionGate.IsPointOnWindow(point, focus.WindowHandle))
+                    return null;
+                int[]? runtimeId = element.GetRuntimeId();
+                return runtimeId is { Length: > 0 } ? $"{info.ProcessId}:{role.Id}:{string.Join('.', runtimeId)}" : null;
+            });
+        }, ct);
+
+    internal static async Task<ActionReviewTarget?> ProbeButtonAsync(
+        Func<(ActionReviewTarget Target, Func<string?> ReadIdentity)?> lookup, CancellationToken ct)
     {
         if (!ProbeSlots.Wait(0))
             return null;
+        ActionReviewTarget? classified = null;
         // A timed-out UIA call still owns its slot until the provider really returns.
         var probe = Task.Run(() =>
         {
             try
             {
-                var element = AutomationElement.FromPoint(new Point(point.X, point.Y));
-                if (element is null)
+                if (lookup() is not { } hit)
                     return null;
-                var info = element.Current;
-                string label = info.Name?.Trim() ?? string.Empty;
-                var kind = ClassifyButton(info.ControlType, label);
-                if (kind is null)
-                    return null;
-                int[]? runtimeId = element.GetRuntimeId();
-                string? identity = runtimeId is { Length: > 0 }
-                    ? $"{info.ProcessId}:{info.ControlType.Id}:{string.Join('.', runtimeId)}" : null;
-                return new ActionReviewTarget(kind.Value, point, focus, app, label, identity);
+                // Once a dangerous button is known, a missing RuntimeId must fail closed, not look like a miss.
+                Volatile.Write(ref classified, hit.Target);
+                return hit.Target with { ControlIdentity = hit.ReadIdentity() };
             }
             catch (Exception e) when (e is ElementNotAvailableException or COMException or InvalidOperationException
                 or UnauthorizedAccessException or Win32Exception)
             {
-                // This optional classification never substitutes for the independent ActionGate.
-                return null;
+                return Volatile.Read(ref classified);
             }
             finally { ProbeSlots.Release(); }
         }, CancellationToken.None);
         try { return await probe.WaitAsync(ProbeBudget, ct).ConfigureAwait(false); }
-        catch (TimeoutException) { return null; }
+        catch (TimeoutException) { return Volatile.Read(ref classified); }
     }
 
     internal static async Task<bool> VerifyButtonAsync(ActionReviewTarget target, CancellationToken ct) =>

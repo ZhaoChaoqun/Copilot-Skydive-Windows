@@ -2476,6 +2476,10 @@ internal static class DesktopAgentChecks
         var work = ScreenCaptureService.GetMonitorWorkAreaForPoint(new DesktopPixel(0, 0));
         var point = new DesktopPixel((int)work.Right - 14, (int)work.Bottom - 14);
         var target = new ActionReviewTarget(ReviewActionKind.Send, point, new(101, 1001, 1), "Outlook");
+        var unknownIdentity = await WindowsActionReviewHost.ProbeButtonAsync(
+            () => (target, () => throw new COMException("provider disappeared")), CancellationToken.None);
+        Check(unknownIdentity is { Kind: ReviewActionKind.Send, ControlIdentity: null },
+            "UIA failure after recognizing a risky button preserves its classification without granting a usable identity");
         var prompt = new ActionReviewPrompt(Guid.NewGuid(), 12, 8, target, TimeSpan.FromSeconds(5));
         var signals = new List<(Guid, bool)>();
         var controls = new ReviewControls(prompt, (id, yes) => signals.Add((id, yes)));
