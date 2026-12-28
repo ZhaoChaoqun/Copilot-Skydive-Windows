@@ -113,6 +113,43 @@ internal static class V120SearchTransitionAndShadowTests
                 "Fresh Search pins the first verified query HWND and rejects a replacement query before Enter");
         }
 
+        foreach (string launch in new[] { "press search", "hotkey lwin+s" })
+        {
+            var noQuery = new V120FakeDesktop { SnapshotProvider = () => (true, SearchLauncherWindowSnapshot.Empty) };
+            var aliasModel = new V120ScriptedModel(
+                (_, _) => Task.FromResult($"{launch}\ntext Notes\npress return\n"),
+                (_, _) => Task.FromResult("say \"Blocked\"\ndone\n"));
+            using var session = CreateSession(aliasModel, noQuery, NullTelemetrySink.Instance);
+            await session.SubmitTurnAsync("Search for Notes", false);
+            check(noQuery.ExecutedRawLines.SequenceEqual([launch]),
+                $"Search alias {launch} cannot type or submit unless the query opens");
+        }
+
+        foreach (bool replaced in new[] { true, false })
+        {
+            int probes = 0;
+            bool nextRound = false;
+            var split = new V120FakeDesktop
+            {
+                SnapshotProvider = () => (true, ++probes == 1 ? SearchLauncherWindowSnapshot.Empty :
+                    nextRound && replaced ? focusedSnap with { QueryFocus = new SearchLauncherQueryFocus(9002) } : focusedSnap)
+            };
+            var splitModel = new V120ScriptedModel(
+                (_, _) => Task.FromResult("hotkey search\ntext Cal\n"),
+                (_, _) =>
+                {
+                    nextRound = true;
+                    return Task.FromResult(replaced ? "press return\n" : "hotkey ctrl+a\ntext Calendar\npress return\n");
+                },
+                (_, _) => Task.FromResult("say \"Done\"\ndone\n"));
+            using var session = CreateSession(splitModel, split, NullTelemetrySink.Instance);
+            await session.SubmitTurnAsync("Complete the search", false);
+            check(replaced
+                    ? split.ExecutedRawLines.SequenceEqual(["hotkey search", "text Cal"])
+                    : split.FocusedTargetHwnds.SequenceEqual([9001, 9001, 9001, 9001]) && split.ExecutedRawLines[^1] == "press return",
+                $"Search retains the verified query owner across continuations and refinement (replaced={replaced})");
+        }
+
         // 2. Policy guard: CheckHotkeyPolicy blocking `search` must block reuse before emitting Ctrl+A!
         var blockedDesktop = new V120FakeDesktop
         {

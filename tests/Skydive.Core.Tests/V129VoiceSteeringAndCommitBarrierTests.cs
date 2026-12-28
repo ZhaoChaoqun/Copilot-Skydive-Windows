@@ -1272,6 +1272,21 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 "A window switch after the screenshot blocks the first text chunk and Return");
         }
 
+        var popup = new SteeringTestDesktop { ObserverReady = true };
+        popup.OnExecute = cmd =>
+        {
+            if (cmd.Action is HotkeyAction)
+                popup.CurrentFocus = popup.CurrentFocus with { WindowHandle = 2002 };
+        };
+        var location = new SteeringTestModel((_, _) => Task.FromResult("hotkey ctrl+l\ntext Report\npress return\n"),
+            (_, _) => Task.FromResult("done\n"));
+        using (var session = CreateSession(location, popup, captureOnStart: true))
+        {
+            await session.SubmitTurnAsync("Use the location bar", false);
+            check(popup.ExecutedTools.SequenceEqual(["hotkey"]),
+                "A local shortcut cannot retarget the following text and submit to a different window");
+        }
+
         foreach (bool drift in new[] { true, false })
         {
             var desktop = new SteeringTestDesktop();

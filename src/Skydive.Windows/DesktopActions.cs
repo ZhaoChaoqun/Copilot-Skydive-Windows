@@ -417,7 +417,8 @@ public sealed class DesktopActions
             landedPixel: at);
     }
 
-    public async Task<ToolExecutionResult> HoldAsync(string target, DesktopPixel? at, CancellationToken ct)
+    public async Task<ToolExecutionResult> HoldAsync(string target, DesktopPixel? at, CancellationToken ct,
+        nint expectedForegroundHwnd = 0)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -506,6 +507,8 @@ public sealed class DesktopActions
         var textGate = _actionGate.VerifyTextInputAllowed();
         if (!textGate.Allowed)
             return ToolExecutionResult.Failure(textGate.Code, textGate.Message);
+        if (expectedForegroundHwnd != 0 && !IsExpectedForegroundTargetActive(expectedForegroundHwnd))
+            return ToolExecutionResult.Failure("launcher.focus_lost", "Target window lost foreground focus before key hold.");
 
         lock (_heldLock)
         {

@@ -44,7 +44,7 @@ public sealed class SessionCaptureCoordinator
 
     private static readonly HashSet<string> SearchLauncherChords = new(StringComparer.OrdinalIgnoreCase)
     {
-        "search", "win+s", "windows+s", "super+s", "meta+s", "spotlight"
+        "search", "win+s", "windows+s", "super+s", "meta+s", "lwin+s", "rwin+s", "cmd+s", "command+s", "spotlight"
     };
 
     private sealed record PrefetchedFrame(
@@ -100,12 +100,23 @@ public sealed class SessionCaptureCoordinator
     /// </summary>
     public event Action<nint>? ActiveDisplayChanged;
 
-    public static bool IsSearchLauncherHotkey(HotkeyAction action) =>
-        action is not null && !string.IsNullOrWhiteSpace(action.Chord) &&
-        SearchLauncherChords.Contains(action.Chord.Trim());
+    public static bool IsSearchLauncherHotkey(WireAction? action) => action switch
+    {
+        HotkeyAction hotkey => SearchLauncherChords.Contains(hotkey.Chord.Trim()),
+        PressKeysAction press => string.Equals(press.Key.Trim(), "search", StringComparison.OrdinalIgnoreCase),
+        _ => false
+    };
 
-    public static bool IsLauncherGuardedFollowUp(WireAction action) =>
-        action is TextAction or PressKeysAction or HoldAction;
+    public static bool IsLauncherGuardedFollowUp(WireAction action, bool continuingQuery = false) => action switch
+    {
+        // After a fresh observation, arrow navigation may be for the newly opened app.
+        // Do not release the pending query guard for subsequent text or submission.
+        PressKeysAction { Key: "up" or "down" or "left" or "right" or "arrowup" or "arrowdown" or "arrowleft" or "arrowright" }
+            when continuingQuery => false,
+        TextAction or PressKeysAction or HotkeyAction => !IsSearchLauncherHotkey(action),
+        HoldAction hold => !VirtualCursorSessionController.IsMouseHoldTarget(hold.Target),
+        _ => false
+    };
 
     /// <summary>
     /// Escape can dismiss a failed or stale Search overlay; it must pass through pending launcher verification

@@ -401,7 +401,8 @@ public struct MotionStabilizationDetector
         double quietFloor = Math.Max(MinFloorMs, NoDamageQuietMs);
         if (sequence.HasValue && sequence == _lastSequence)
         {
-            if (elapsedMs - _lastNonQuietMs >= (SawMotion ? NoDamageQuietMs : quietFloor))
+            // A WGC heartbeat keeps the old sample alive; it is not a new post-motion frame.
+            if (!SawMotion && elapsedMs - _lastNonQuietMs >= quietFloor)
             {
                 LastMaxBlockMad = 0.0;
                 return MotionStabilizationStepResult.StabilizedEarly;
@@ -414,10 +415,10 @@ public struct MotionStabilizationDetector
         double stepDiff = LumaThumbnailMetrics.ComputeMaxBlockMad(currentThumb, _previousThumb);
         double baseDiff = LumaThumbnailMetrics.ComputeMaxBlockMad(currentThumb, _baselineThumb);
         LastMaxBlockMad = stepDiff;
-        if (stepDiff >= MotionThreshold || baseDiff >= MotionThreshold)
-            SawMotion = true;
+        bool motionStarted = !SawMotion && (stepDiff >= MotionThreshold || baseDiff >= MotionThreshold);
+        SawMotion |= motionStarted;
 
-        if (stepDiff < SettleThreshold)
+        if (!motionStarted && stepDiff < SettleThreshold)
             ConsecutiveStableFrames++;
         else
         {
@@ -513,12 +514,16 @@ public struct MotionStabilizationDetector
             }
 
             accumulatedMs += stepMs;
-            polls++;
-            var current = await sampleFrame().ConfigureAwait(false);
             double observedElapsedMs = startMonotonicMs.HasValue && nowMs is not null
                 ? Math.Max(accumulatedMs, Math.Max(0.0, nowMs() - startMonotonicMs.Value))
                 : accumulatedMs;
+            if (observedElapsedMs >= effectiveMaxWaitMs)
+                return new MotionStabilizationOutcome(MotionStabilizationReason.Capped, effectiveMaxWaitMs, polls, detector.SawMotion, detector.LastMaxBlockMad);
 
+            polls++;
+            var current = await sampleFrame().ConfigureAwait(false);
+            if (startMonotonicMs.HasValue && nowMs is not null)
+                observedElapsedMs = Math.Max(observedElapsedMs, nowMs() - startMonotonicMs.Value);
             if (isCancelled())
                 return new MotionStabilizationOutcome(MotionStabilizationReason.Cancelled, observedElapsedMs, polls, detector.SawMotion, detector.LastMaxBlockMad);
             if (current is null || current.DisplayHandle != initial.DisplayHandle)

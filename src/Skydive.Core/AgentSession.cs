@@ -2941,6 +2941,9 @@ public sealed partial class AgentSession : IDisposable
                 bool invalidatedVirtualAnchor = false;
                 var rapidBurstState = new AdaptiveWaitController.RapidPressBurstBatchState();
                 int batchCommandsRun = 0;
+                // Intermediate captures (e.g. sleep) were not visible to the model that chose this batch.
+                nint observedWindow = activeFrame?.WindowHandle ?? 0;
+                bool continuingQuery = awaitingLauncherVerification && preHotkeyLauncherSnapshot?.QueryFocus is not null;
                 LiveFocusIdentity? typedTarget = null;
                 (string ActionName, DesktopPixel? ScreenPixel, (double X, double Y)? ImagePoint)? lastPointerAction = null;
                 CapturedFrame? lastAttachedSourceFrame = null;
@@ -3021,9 +3024,6 @@ public sealed partial class AgentSession : IDisposable
 
                     if (cmd.Action is DoneAction)
                     {
-                        awaitingLauncherVerification = false;
-                        launcherVerificationUsesSnapshot = false;
-                        preHotkeyLauncherSnapshot = null;
                         // PR #80: Keep done/stop's held-input release intact even if a transition recheck continues!
                         if (_desktop.HeldInputs.Count > 0)
                         {
@@ -3042,7 +3042,7 @@ public sealed partial class AgentSession : IDisposable
                     nint verifiedSearchTargetHwnd = 0;
                     if (awaitingLauncherVerification &&
                         !SessionCaptureCoordinator.IsEscapeKeyPress(cmd.Action) &&
-                        SessionCaptureCoordinator.IsLauncherGuardedFollowUp(cmd.Action))
+                        SessionCaptureCoordinator.IsLauncherGuardedFollowUp(cmd.Action, continuingQuery))
                     {
                         var (launcherVisible, queryFocus) = await _captureCoordinator
                             .VerifySearchLauncherVisibleAsync(
@@ -3055,14 +3055,7 @@ public sealed partial class AgentSession : IDisposable
                             .ConfigureAwait(false);
                         if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                        // PR #80: Keep verification armed after `text` so trailing `press return` also verifies focus before submitting.
-                        if (launcherVisible == false || cmd.Action is not TextAction)
-                        {
-                            awaitingLauncherVerification = false;
-                            launcherVerificationUsesSnapshot = false;
-                            preHotkeyLauncherSnapshot = null;
-                        }
-                        else if (queryFocus is not null)
+                        if (queryFocus is not null)
                         {
                             preHotkeyLauncherSnapshot = (preHotkeyLauncherSnapshot ?? SearchLauncherWindowSnapshot.Empty)
                                 with { QueryFocus = queryFocus };
@@ -3086,14 +3079,6 @@ public sealed partial class AgentSession : IDisposable
                             lineResults.Add(new WireLineResult(cmd.RawLine, cmd.ToolName, false, launcherErr.SummaryJson));
                             break;
                         }
-                    }
-                    else if (awaitingLauncherVerification &&
-                             (cmd.Action is ClickAction ||
-                              (cmd.Action is HotkeyAction otherHotkey && !SessionCaptureCoordinator.IsSearchLauncherHotkey(otherHotkey))))
-                    {
-                        awaitingLauncherVerification = false;
-                        launcherVerificationUsesSnapshot = false;
-                        preHotkeyLauncherSnapshot = null;
                     }
 
                     // PR #36: Guarded speculative micro-batch watchdog pre-step check for rapid unmodified `press` bursts (>= 3 steps).
@@ -3679,7 +3664,7 @@ public sealed partial class AgentSession : IDisposable
                             }
 
                             // PR #32 Issue #29 + PR #47 Guard 2: capture pre-hotkey launcher window snapshot BEFORE firing hotkey!
-                            bool isLauncherHotkey = cmd.Action is HotkeyAction hk && SessionCaptureCoordinator.IsSearchLauncherHotkey(hk);
+                            bool isLauncherHotkey = SessionCaptureCoordinator.IsSearchLauncherHotkey(cmd.Action);
                             bool capturedSnapshotActive = false;
                             SearchLauncherWindowSnapshot? capturedPreHotkeySnapshot = null;
                             if (isLauncherHotkey)
@@ -3697,8 +3682,7 @@ public sealed partial class AgentSession : IDisposable
                             LiveFocusIdentity? coupledTarget = keyboard ? typedTarget : null;
                             bool pinKeyboard = cmd.Action is TextAction || coupledTarget.HasValue || verifiedSearchTargetHwnd != 0;
                             bool checkFrameOwner = cmd.Action is TextAction && inputObservationStarted == true &&
-                                verifiedSearchTargetHwnd == 0 && frameForAction.WindowHandle != 0 &&
-                                !executedCommands.Any(c => c.Action is FocusWindowAction || SessionCaptureCoordinator.IsExternalOsAction(c.Action));
+                                verifiedSearchTargetHwnd == 0 && observedWindow != 0;
 
                             bool executedAnyOsMutation = false;
                             bool dispatchYieldedToSteering = false;
@@ -3725,7 +3709,7 @@ public sealed partial class AgentSession : IDisposable
                                         break;
                                     }
                                     if ((pinKeyboard && inputObservationStarted == true && preCommandFocus is not { IsValid: true }) ||
-                                        (checkFrameOwner && preCommandFocus?.WindowHandle != frameForAction.WindowHandle) ||
+                                        (checkFrameOwner && preCommandFocus?.WindowHandle != observedWindow) ||
                                         (coupledTarget is { } original && (preCommandFocus is not { IsValid: true } live || !original.Matches(live))))
                                     {
                                         needsPostActionSettle = true;
@@ -3905,10 +3889,10 @@ public sealed partial class AgentSession : IDisposable
                                         }
                                         else if (isLauncherHotkey &&
                                             capturedSnapshotActive &&
-                                            capturedPreHotkeySnapshot?.QueryFocus is { } reuseFocus &&
-                                            cmd.Action is HotkeyAction launcherHk)
+                                            capturedPreHotkeySnapshot?.QueryFocus is { } reuseFocus)
                                         {
-                                            ToolExecutionResult? policyBlock = _desktop.CheckHotkeyPolicy(launcherHk.Chord);
+                                            string chord = cmd.Action is HotkeyAction launcherHk ? launcherHk.Chord : "search";
+                                            ToolExecutionResult? policyBlock = _desktop.CheckHotkeyPolicy(chord);
                                             if (policyBlock is not null)
                                             {
                                                 result = policyBlock;
@@ -4137,17 +4121,26 @@ public sealed partial class AgentSession : IDisposable
 
                             if (result.Ok)
                             {
-                                if (cmd.Action is TextAction)
-                                    typedTarget = preCommandFocus is { IsValid: true } targetFocus ? targetFocus : null;
-                                else if (cmd.Action is ClickAction or FocusWindowAction || isLauncherHotkey ||
-                                         SessionCaptureCoordinator.IsSubmitKeyPress(cmd.Action))
-                                    typedTarget = null;
-
                                 if (isLauncherHotkey)
                                 {
+                                    typedTarget = null;
+                                    continuingQuery = false;
                                     awaitingLauncherVerification = true;
                                     launcherVerificationUsesSnapshot = capturedSnapshotActive;
                                     preHotkeyLauncherSnapshot = capturedPreHotkeySnapshot;
+                                }
+                                else if (cmd.Action is ClickAction or FocusWindowAction || SessionCaptureCoordinator.IsSubmitKeyPress(cmd.Action))
+                                {
+                                    typedTarget = null;
+                                    if (cmd.Action is ClickAction or FocusWindowAction)
+                                        observedWindow = 0;
+                                    awaitingLauncherVerification = false;
+                                    launcherVerificationUsesSnapshot = false;
+                                    preHotkeyLauncherSnapshot = null;
+                                }
+                                else if (cmd.Action is TextAction)
+                                {
+                                    typedTarget = preCommandFocus is { IsValid: true } targetFocus ? targetFocus : null;
                                 }
 
                                 if (cmd.Action is MoveAction)
@@ -4848,16 +4841,6 @@ public sealed partial class AgentSession : IDisposable
                 else if (prematureCompletionSuppressed)
                 {
                     nextUserText += "\n[Notice: premature say/task.finish/done from your previous action turn was suppressed. Inspect the attached fresh screenshot carefully to verify the actual screen state; if the goal is not yet achieved, emit the next action commands, and only once verified emit say + task.finish + done.]";
-                }
-
-                // PR #80 + Round-1 P1: A fresh Search launch MUST retain verification even across `stopErrorSelfHeal`
-                // so `hotkey search -> bad ink -> done` never drops Search focus protection before the next batch's `text`.
-                // Reused query focus is valid only for the current batch, and a transition recheck starts clean.
-                if (transitionRecheck is not null || preHotkeyLauncherSnapshot?.QueryFocus is not null)
-                {
-                    awaitingLauncherVerification = false;
-                    launcherVerificationUsesSnapshot = false;
-                    preHotkeyLauncherSnapshot = null;
                 }
 
                 // PR #96: Record structured continuation.input lineage event ONLY when another continuation round will execute
@@ -5828,8 +5811,7 @@ public sealed partial class AgentSession : IDisposable
             int lastLauncherIdx = -1;
             for (int i = preDoneCount - 1; i >= 0; i--)
             {
-                if (executedCommands[i].Action is HotkeyAction hk &&
-                    SessionCaptureCoordinator.IsSearchLauncherHotkey(hk))
+                if (SessionCaptureCoordinator.IsSearchLauncherHotkey(executedCommands[i].Action))
                 {
                     lastLauncherIdx = i;
                     break;

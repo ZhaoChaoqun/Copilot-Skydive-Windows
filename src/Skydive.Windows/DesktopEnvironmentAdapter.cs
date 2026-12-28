@@ -224,6 +224,8 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         {
             HotkeyAction hk => Actions.HotkeyAsync(hk.Chord, ct, expectedTargetHwnd),
             PressKeysAction press => Actions.PressKeyAsync(press.Key, press.Repeat, ct, expectedTargetHwnd),
+            HoldAction hold when !VirtualCursorSessionController.IsMouseHoldTarget(hold.Target) =>
+                Actions.HoldAsync(hold.Target, null, ct, expectedTargetHwnd),
             TextAction text => ExecuteFocusedTextAsync(text, expectedTargetHwnd, ct),
             _ => ExecuteDesktopActionAsync(command, activeFrame, anchoredPixel, anchoredImagePoint, ct)
         };

@@ -95,17 +95,18 @@ public sealed class ScreenCaptureService : IDisposable
             DrainAvailableFrames(pool, ref frame);
             lock (_signalLock)
             {
-                VerifyDesktopRevision(revision, ct);
                 if (_cachedPixels is not { } last)
                     return null;
                 if (frame is null || frame.SystemRelativeTime.TotalSeconds <= last.CapturedAt)
                 {
+                    VerifyDesktopRevision(revision, ct);
                     _thumbnailBuffer.RecordIdleHeartbeat();
                     return _thumbnailBuffer.GetLatestSample(target.MonitorHandle);
                 }
                 // The probe just consumed newer damage. If copying it times out, a
                 // subsequent normal capture must not return the pre-action bitmap.
                 _cachedPixels = null;
+                VerifyDesktopRevision(revision, ct);
             }
 
             var pixels = await CopyWgcFrameLockedAsync(pool, frame, ct).ConfigureAwait(false);

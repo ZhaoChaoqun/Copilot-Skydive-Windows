@@ -521,6 +521,14 @@ public static class MacOsParityV114Wave1Tests
         var inMotion = await SimulateAsync(ms => ms < 67 ? (localMoved, 1L) : (baseThumb, 2L));
         var staticFrames = await SimulateAsync(ms => (baseThumb, ms / 16));
         var seeded = await SimulateAsync(ms => (localMoved, ms < 67 ? 1L : 2L));
+        var frozenAfterMotion = await SimulateAsync(_ => (localMoved, 1L));
+        check(frozenAfterMotion is { Reason: MotionStabilizationReason.Capped, SawMotion: true, ElapsedMs: 120 },
+            "A reused WGC sequence is not a distinct quiet frame after motion");
+        var gradual = new MotionStabilizationDetector(baseThumb, initialSequence: 1);
+        check(gradual.Observe(16, MakeSolidThumb(42), 2) == MotionStabilizationStepResult.KeepWaiting &&
+              gradual.Observe(32, MakeSolidThumb(44), 3) == MotionStabilizationStepResult.KeepWaiting &&
+              gradual.SawMotion && gradual.Observe(64, MakeSolidThumb(44), 4) == MotionStabilizationStepResult.StabilizedEarly,
+            "A slow cumulative change crossing the motion threshold needs a later quiet frame");
         check(slowFrame is { Reason: MotionStabilizationReason.StabilizedEarly, SawMotion: true, ElapsedMs: 112 } &&
               seeded is { Reason: MotionStabilizationReason.StabilizedEarly, SawMotion: true, ElapsedMs: 80 } &&
               inMotion is { Reason: MotionStabilizationReason.Capped, SawMotion: true, ElapsedMs: 120 } &&
