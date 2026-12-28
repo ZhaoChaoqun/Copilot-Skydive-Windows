@@ -150,6 +150,10 @@ internal static class V131TentativeAsrCommitTests
               vadB.CurrentUtteranceMetrics?.SpeechDurationMs is >= 39.0 and <= 41.0,
             "v1.31 PR#125: HybridVAD Branch B resumption flushes bounded guard pre-roll and resets segment speech duration & RMS");
 
+        var forcedNoise = vadB.ForceEndTurn();
+        check(forcedNoise.ShouldClearBuffer && forcedNoise.PreservedTentativeEndpointLatencyMs is >= 999 and <= 1001,
+            "Forced noise discard measures from the original speech end through 960 ms of silence and a 40 ms burst");
+
         // 4. ForceEndTurn while tentative active promotes cleanly without short-speech discard
         var vadF = new HybridVoiceActivityDetector(
             new HybridVadConfiguration
@@ -280,7 +284,8 @@ internal static class V131TentativeAsrCommitTests
             telemetry,
             () => now);
         client.SpeechStoppedWithContext += (_, _, _, _, _) => stopCount++;
-        client.CompletedTranscriptReceived += (_, text, _) => finals.Add(text);
+        SpeechUtteranceMetrics? mergedMetrics = null;
+        client.CompletedTranscriptReceived += (_, text, metrics) => { finals.Add(text); mergedMetrics = metrics; };
 
         byte[] speech40 = MakePcm(40, 0.12);
         byte[] silence40 = new byte[speech40.Length];
@@ -298,7 +303,7 @@ internal static class V131TentativeAsrCommitTests
         client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"item_seg2"}""");
 
         // Out-of-order completion: seg2 arrives BEFORE seg1! Must hold until seg1 arrives and merge in chronological order!
-        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_seg2","transcript":"calculator"}""");
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_seg2","transcript":"calcu\ufffdlator"}""");
         bool waitedForSeg1 = finals.Count == 0 && stopCount == 1;
         client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_seg1","transcript":"open"}""");
 
@@ -309,6 +314,8 @@ internal static class V131TentativeAsrCommitTests
               finals[0] == "open calculator" &&
               !client.HasActiveContinuationStateForTesting,
             "v1.31 PR#125 Branch B: Multi-hop continuation with out-of-order Finals merges chronologically into single terminal Completed");
+        check(mergedMetrics?.TranscriptRepaired == true,
+            "A repaired ASR segment retains its untrusted-approval flag even when an earlier clean Final arrives last");
     }
 
     private static async Task TestP1_1ContinuationNoiseClearPromotesWithoutDroppingSegment1Async(Action<bool, string> check)
@@ -354,7 +361,8 @@ internal static class V131TentativeAsrCommitTests
         await client.ConnectDirectAsync();
         client.HandleServerEventJson("""{"type":"session.updated"}""");
         client.SpeechDiscarded += (_, r) => discards.Add(r);
-        client.SpeechStoppedWithContext += (_, _, _, _, _) => order.Add("speech_stopped");
+        double? latency = null;
+        client.SpeechStoppedWithContext += (_, _, elapsed, _, _) => { latency = elapsed; order.Add("speech_stopped"); };
         client.CompletedTranscriptReceived += (_, text, _) => { finalText = text; order.Add("completed"); };
 
         byte[] speech40 = MakePcm(40, 0.12);
@@ -375,6 +383,8 @@ internal static class V131TentativeAsrCommitTests
               order.SequenceEqual(["speech_stopped", "completed"]) &&
               !client.HasActiveContinuationStateForTesting,
             "v1.31 PR#125 P1#1: Continuation noise-clear promotes segment 1 cleanly with zero discard and preserves SpeechStopped -> Completed order even when Final arrives mid-clear");
+        check(latency is >= 959 and <= 961,
+            "Promotion counts the previous 800 ms guard, 40 ms noise and 120 ms silence instead of reporting just the noise wait");
     }
 
     private static async Task TestP1_2LateSendFailureScopedByGenerationAndTokenAsync(Action<bool, string> check)

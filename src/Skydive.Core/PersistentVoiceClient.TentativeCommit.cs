@@ -31,7 +31,8 @@ public sealed partial class PersistentVoiceClient
         ulong ConnectionGeneration = 0,
         double ElapsedMs = 0.0,
         string? ErrorCode = null,
-        string? ErrorMessage = null)
+        string? ErrorMessage = null,
+        bool TranscriptRepaired = false)
     {
         public bool IsPending => Kind == SegmentResolutionKind.Pending;
         public bool IsReady => Kind == SegmentResolutionKind.Ready;
@@ -39,8 +40,9 @@ public sealed partial class PersistentVoiceClient
         public static ContinuationSegment Pending(Guid slotToken, string utteranceId, SpeechUtteranceMetrics? metrics) =>
             new(SegmentResolutionKind.Pending, slotToken, utteranceId, Metrics: metrics);
 
-        public static ContinuationSegment Ready(string itemId, string utteranceId, string transcript, SpeechUtteranceMetrics? metrics) =>
-            new(SegmentResolutionKind.Ready, Guid.Empty, utteranceId, ItemId: itemId, Transcript: transcript, Metrics: metrics);
+        public static ContinuationSegment Ready(string itemId, string utteranceId, string transcript, SpeechUtteranceMetrics? metrics, bool repaired) =>
+            new(SegmentResolutionKind.Ready, Guid.Empty, utteranceId, ItemId: itemId, Transcript: transcript,
+                Metrics: metrics, TranscriptRepaired: repaired);
 
         public static ContinuationSegment TimedOut(string utteranceId, string? itemId, ulong connectionGeneration, double elapsedMs) =>
             new(SegmentResolutionKind.TimedOut, Guid.Empty, utteranceId, ItemId: itemId, ConnectionGeneration: connectionGeneration, ElapsedMs: elapsedMs);
@@ -61,6 +63,7 @@ public sealed partial class PersistentVoiceClient
         public ContinuationChainPhase Phase { get; set; } = phase;
         public List<ContinuationSegment> Segments { get; } = [];
         public double? LatestTentativeCommittedAt { get; set; }
+        public double? LatestSpeechEndAt { get; set; }
         public PartialASRShadowSnapshot? LatestTentativePreCommitSnapshot { get; set; }
         public string? LatestTentativeUtteranceId { get; set; }
         public SpeechUtteranceMetrics? LatestTentativeMetrics { get; set; }
@@ -474,6 +477,8 @@ public sealed partial class PersistentVoiceClient
         HybridVadDecision decision)
     {
         var newSegment = ContinuationSegment.Pending(slotToken, utteranceId, metrics);
+        double silenceMs = decision.SmartTurnProbe?.TrailingSilenceMs ?? decision.EndpointLatencyMs ?? 0;
+        double speechEndAt = committedAt - silenceMs / 1000;
         int segmentIndex;
         Guid chainId;
         // PR #125 Round-1 P1 #6: Require positive root UID match when appending to an active chain so two
@@ -489,6 +494,7 @@ public sealed partial class PersistentVoiceClient
             chain.Phase = ContinuationChainPhase.TentativeGuarded;
             chain.Segments.Add(newSegment);
             chain.LatestTentativeCommittedAt = committedAt;
+            chain.LatestSpeechEndAt = speechEndAt;
             chain.LatestTentativePreCommitSnapshot = preCommitSnapshot;
             chain.LatestTentativeUtteranceId = utteranceId;
             chain.LatestTentativeMetrics = metrics;
@@ -505,6 +511,7 @@ public sealed partial class PersistentVoiceClient
                 ContinuationChainPhase.TentativeGuarded)
             {
                 LatestTentativeCommittedAt = committedAt,
+                LatestSpeechEndAt = speechEndAt,
                 LatestTentativePreCommitSnapshot = preCommitSnapshot,
                 LatestTentativeUtteranceId = utteranceId,
                 LatestTentativeMetrics = metrics
@@ -520,7 +527,7 @@ public sealed partial class PersistentVoiceClient
         {
             ["utterance_id"] = telemetryUtteranceId ?? utteranceId,
             ["commit_utterance_id"] = utteranceId,
-            ["trailing_silence_ms"] = Math.Round(decision.SmartTurnProbe?.TrailingSilenceMs ?? decision.EndpointLatencyMs ?? 0.0, 1),
+            ["trailing_silence_ms"] = Math.Round(silenceMs, 1),
             ["tentative_commit_ms"] = _hybridVad?.Configuration.ClampedSmartTurnTentativeCommitMs ?? 0,
             ["max_silence_ms"] = _hybridVad?.Configuration.ClampedSmartTurnMaxSilenceMs ?? 0,
             ["segment_index"] = segmentIndex
@@ -587,7 +594,8 @@ public sealed partial class PersistentVoiceClient
         SpeechUtteranceMetrics? fallbackMetrics,
         SmartTurnProbeResult? smartTurnProbe,
         string promotionReason,
-        double now)
+        double now,
+        double? preservedLatencyMs = null)
     {
         var chain = _continuationChains[chainIdx];
         string? resolvedStopUid = chain.LatestTentativeUtteranceId ??
@@ -629,6 +637,14 @@ public sealed partial class PersistentVoiceClient
         };
         if (!string.IsNullOrEmpty(resolvedStopUid))
             promoFields["commit_utterance_id"] = resolvedStopUid;
+        if (promotionReason == "continuation_noise_cleared")
+        {
+            // Discarding a cough must not move speech end past the last accepted segment.
+            if (endpointLatencyMs is { } noiseWait)
+                promoFields["continuation_noise_wait_ms"] = Math.Round(noiseWait, 1);
+            double elapsed = chain.LatestSpeechEndAt is { } end ? (now - end) * 1000 : 0;
+            endpointLatencyMs = Math.Max(preservedLatencyMs ?? 0, Math.Max(elapsed, endpointLatencyMs ?? 0));
+        }
         if (endpointLatencyMs is { } ep)
             promoFields["endpoint_latency_ms"] = Math.Round(ep, 1);
         double? trailingMs = smartTurnProbe?.TrailingSilenceMs ?? endpointLatencyMs;
@@ -849,6 +865,8 @@ public sealed partial class PersistentVoiceClient
         {
             string mergedText = readyTexts.Count > 0 ? JoinContinuationSegments(readyTexts) : string.Empty;
             SpeechUtteranceMetrics? mergedMetrics = MergeUtteranceMetrics(readyMetrics) ?? chain.LatestTentativeMetrics;
+            if (mergedMetrics is not null && chain.Segments.Any(s => s.TranscriptRepaired))
+                mergedMetrics = mergedMetrics with { TranscriptRepaired = true };
             if (!string.IsNullOrEmpty(finalItemId) && !string.IsNullOrEmpty(finalUtteranceId))
                 StoreUtteranceAliasLocked(finalItemId, finalUtteranceId);
             MarkUtteranceCompletedLocked(finalUtteranceId);

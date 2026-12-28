@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using Skydive.Core;
 
 namespace Skydive.Windows;
@@ -15,6 +16,7 @@ namespace Skydive.Windows;
 /// </summary>
 public sealed class DesktopAgentHost : IDisposable
 {
+    private const string SessionUnavailable = "windows_session_unavailable";
     private readonly Dispatcher _dispatcher;
     private readonly object _sync = new();
     private readonly bool _telemetryEnabled;
@@ -93,6 +95,26 @@ public sealed class DesktopAgentHost : IDisposable
             // Codex P1: eagerly initialize isolated QA VFS so even OpenMemoryNotesWindow() prior to
             // EnsureSession() can NEVER read from or mutate production user memory!
             _memory = new VFSMemoryStore(_qaIsolatedVfsDir);
+        }
+        SystemEvents.SessionSwitch += OnSessionSwitch;
+    }
+
+    private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        if (!_disposed && e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionLogoff
+            or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
+            _ = StopForUnavailableSessionAsync();
+    }
+
+    private async Task StopForUnavailableSessionAsync()
+    {
+        try
+        {
+            await EmergencyStopAsync(SessionUnavailable).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or OperationCanceledException)
+        {
+            _telemetry?.RecordEvent("voice.session_stop_failed", 0, new Dictionary<string, object?> { ["error"] = ex.GetType().Name });
         }
     }
 
@@ -358,6 +380,8 @@ public sealed class DesktopAgentHost : IDisposable
         if (_disposed || !_voiceForwardingGate.IsCurrent(generation))
             return;
 
+        if (!ActionGate.HasInteractiveDesktop())
+            throw new AssistantException("请解锁 Windows 桌面后再开启语音。");
         if (_qaAudioSource is null)
             AudioCaptureEngine.RequireInputDevice();
         var session = EnsureSession();
@@ -493,22 +517,26 @@ public sealed class DesktopAgentHost : IDisposable
             session.OnVoiceSpeechDiscarded(utteranceId, reason);
         };
 
+        void ForwardPartial(string combined, string? itemId, SpeechUtteranceMetrics? metrics)
+        {
+            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
+            // The local HUD may tolerate an ASR fallback. A cloud observation must have an explicit binding.
+            bool bound = !string.IsNullOrWhiteSpace(itemId) && voice.PeekUtteranceIdForItem(itemId) == resolvedId;
+            session.OnVoicePartialTranscript(combined, resolvedId, metrics, identityVerified: bound);
+        }
+
         voice.IntermediateHypothesisWithMetricsReceived += (text, itemId, metrics) =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
-            string combined = _partialTranscriptTracker.OnIntermediate(text, itemId);
-            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
-            session.OnVoicePartialTranscript(combined, resolvedId, metrics);
+            ForwardPartial(_partialTranscriptTracker.OnIntermediate(text, itemId), itemId, metrics);
         };
 
         voice.DeltaWithMetricsReceived += (text, itemId, metrics) =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
-            string combined = _partialTranscriptTracker.OnDelta(text, itemId);
-            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
-            session.OnVoicePartialTranscript(combined, resolvedId, metrics);
+            ForwardPartial(_partialTranscriptTracker.OnDelta(text, itemId), itemId, metrics);
         };
 
         voice.StablePartialReceived += (text, itemId, metrics) =>
@@ -543,10 +571,17 @@ public sealed class DesktopAgentHost : IDisposable
             session.OnVoiceAsrCommitTimedOut(utteranceId, itemId, connectionGen);
         };
 
+        var cts = new CancellationTokenSource();
+        CancellationToken voiceToken = cts.Token;
         voice.SpeechStarted += utteranceId =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
+            if (!ActionGate.HasInteractiveDesktop())
+            {
+                _ = StopForUnavailableSessionAsync();
+                return;
+            }
 
             _partialTranscriptTracker.OnSpeechStarted();
             session.OnVoiceSpeechStarted(utteranceId);
@@ -566,7 +601,8 @@ public sealed class DesktopAgentHost : IDisposable
                 {
                     try
                     {
-                        await session.PreFetchVoiceFrameAsync().ConfigureAwait(false);
+                        if (_voiceForwardingGate.IsCurrent(generation) && !voiceToken.IsCancellationRequested)
+                            await session.PreFetchVoiceFrameAsync(voiceToken).ConfigureAwait(false);
                     }
                     catch
                     {
@@ -578,13 +614,15 @@ public sealed class DesktopAgentHost : IDisposable
             RaiseSnapshot("正在聆听…（支持随时打断）");
         };
 
-        var cts = new CancellationTokenSource();
-        CancellationToken voiceToken = cts.Token;
-
         voice.CompletedTranscriptReceived += (itemId, transcript, metrics) =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation) || voiceToken.IsCancellationRequested)
                 return;
+            if (!ActionGate.HasInteractiveDesktop())
+            {
+                _ = StopForUnavailableSessionAsync();
+                return;
+            }
 
             _ = _partialTranscriptTracker.OnCompleted(itemId);
             string? resolvedUtteranceId = voice.ResolveUtteranceIdForCompletedItem(itemId);
@@ -938,7 +976,7 @@ public sealed class DesktopAgentHost : IDisposable
 
         // PR #129: Interrupting an active turn preserves desktop annotations; stopping an idle voice session clears
         // desktop annotations via ClearDesktopAnnotationsByUser() ONLY while this stop still owns the turn epoch!
-        if (hadVoice && !hadActiveTask && !_disposed && StillOwnsEpoch())
+        if (reason != SessionUnavailable && hadVoice && !hadActiveTask && !_disposed && StillOwnsEpoch())
         {
             try
             {
@@ -953,7 +991,7 @@ public sealed class DesktopAgentHost : IDisposable
 
         if (hadVoice && StillOwnsEpoch())
         {
-            try { _session?.OnVoiceSessionStopped(triggerConsolidation: !_disposed); } catch { }
+            try { _session?.OnVoiceSessionStopped(triggerConsolidation: !_disposed && reason != SessionUnavailable); } catch { }
         }
 
         if (_desktop != null && StillOwnsEpoch())
@@ -961,7 +999,7 @@ public sealed class DesktopAgentHost : IDisposable
 
         lock (_sync)
         {
-            if (!_disposed && !_voiceActive && _voiceCueGeneration == stopCueGen)
+            if (reason != SessionUnavailable && !_disposed && !_voiceActive && _voiceCueGeneration == stopCueGen)
             {
                 if (hadActiveTask)
                     _voiceCuePlayer.Play(VoiceCueKind.Interrupt);
@@ -1159,7 +1197,10 @@ public sealed class DesktopAgentHost : IDisposable
                     EnableAutoCaptureOnTurnStart = true
                 },
                 crosshairAnnotator: ScreenCaptureService.DrawCrosshairOnJpeg,
-                memoryConsolidator: _memoryConsolidator);
+                memoryConsolidator: _memoryConsolidator,
+                cloudDecision: _qaConfig is null && _telemetryEnabled
+                    ? CloudDecisionSidecar.FromEnvironment(AzureCliSignIn.Connect(cachedOnly: true), sink, _desktop.TryGetDecisionApp)
+                    : null);
 
             _session.MemoryStoreMutated += () => _memoryNotesController?.RefreshMemoryFromDisk();
 
@@ -1332,6 +1373,7 @@ public sealed class DesktopAgentHost : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
         _voiceForwardingGate.DisableAndAdvance();
 
         bool wasVoiceActive = _voiceClient != null;

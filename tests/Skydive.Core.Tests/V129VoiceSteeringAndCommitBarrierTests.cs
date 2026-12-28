@@ -881,7 +881,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
     private static async Task TestReviewVoiceAsync(Action<bool, string> check)
     {
         var near = new SpeechUtteranceMetrics(0.09, 0.04, 500, 25);
-        foreach (string scenario in new[] { "send", "negated", "payment", "far", "wrong-intent", "stale", "generic" })
+        foreach (string scenario in new[] { "send", "negated", "payment", "far", "wrong-intent", "stale", "generic", "repaired" })
         {
             var host = new ReviewHost(scenario == "payment" ? ReviewActionKind.Payment : ReviewActionKind.Send);
             var desktop = new SteeringTestDesktop { ReviewHost = host };
@@ -901,7 +901,13 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 "payment" => "确认执行",
                 _ => "确认发送"
             };
-            await session.HandleVoiceFinalTranscriptAsync(phrase, scenario == "far" ? near with { PeakRms = .003 } : near, "approval");
+            var metrics = scenario switch
+            {
+                "far" => near with { PeakRms = .003 },
+                "repaired" => near with { TranscriptRepaired = true },
+                _ => near
+            };
+            await session.HandleVoiceFinalTranscriptAsync(phrase, metrics, "approval");
             if (scenario is not ("send" or "negated"))
                 host.Respond!(prompt.Id, false);
             var result = await work.WaitAsync(TimeSpan.FromSeconds(3));

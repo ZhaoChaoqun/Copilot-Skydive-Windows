@@ -115,6 +115,12 @@ public sealed partial class AgentSession
     private long _voiceSessionGeneration;
     private bool _voiceMuted;
 
+    private void AdvanceVoiceGeneration()
+    {
+        _cloudDecision?.Reset();
+        Interlocked.Increment(ref _voiceSessionGeneration);
+    }
+
     /// <summary>
     /// Synchronously advances the voice session generation counter; when <paramref name="markSessionInactive"/> is
     /// <c>true</c> (Host StopVoice/EmergencyStop/Disconnect/Fault), also closes voice admission and invalidates any
@@ -127,19 +133,20 @@ public sealed partial class AgentSession
         if (!markSessionInactive)
         {
             lock (_voiceStateGate)
-                Interlocked.Increment(ref _voiceSessionGeneration);
+                AdvanceVoiceGeneration();
             return;
         }
 
         CancellationTokenSource? watchdogToCancel;
         lock (_voiceStateGate)
         {
-            Interlocked.Increment(ref _voiceSessionGeneration);
+            AdvanceVoiceGeneration();
             _voiceSessionActive = false;
             unchecked { _speechStoppedWatchdogGeneration++; }
             watchdogToCancel = _speechStoppedWatchdogCts;
             _speechStoppedWatchdogCts = null;
         }
+        ClearPrefetchedFrame();
         TryCancel(watchdogToCancel);
     }
 
@@ -354,7 +361,7 @@ public sealed partial class AgentSession
         ClearDeferredPreemptedVoiceState(clearBuffer: true);
         lock (_voiceStateGate)
         {
-            Interlocked.Increment(ref _voiceSessionGeneration);
+            AdvanceVoiceGeneration();
             _voiceSessionActive = true;
             _voiceMuted = false;
             Volatile.Write(ref _voiceMutedFlag, 0);
@@ -425,6 +432,7 @@ public sealed partial class AgentSession
     {
         _ = message;
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        _cloudDecision?.Reset(normalizedItemId);
         bool belongsToActive = false;
         bool activeVoice = false;
         bool muted = false;
@@ -497,6 +505,7 @@ public sealed partial class AgentSession
     /// </summary>
     public void OnVoiceUtteranceRejected(string reason = "cancelled")
     {
+        _cloudDecision?.Reset();
         if (HasActiveTurn)
             return;
 
@@ -568,11 +577,24 @@ public sealed partial class AgentSession
             bool turnBusy = HasActiveTurn || IsPromotingSpeculative;
             shouldHoldCommit = turnBusy;
             if (turnBusy)
+            {
+                _cloudDecision?.Reset();
                 BindReviewVoiceOnset(incomingCleanUid);
+            }
             if (!turnBusy)
             {
                 bool preemptedAwaitingFinal = _awaitingVoiceUtteranceFinal;
                 bool preemptedPriorUtterance = preemptedAwaitingFinal || _voiceUtteranceActive;
+                if (_cloudDecision is not null)
+                {
+                    lock (_turnControlGate)
+                    {
+                        if (_activeTurn is null && ScreenAccessEnabled && DesktopControlEnabled && !IsPromotingSpeculative)
+                            _cloudDecision.Start(incomingCleanUid, preemptedPriorUtterance);
+                        else
+                            _cloudDecision.Reset();
+                    }
+                }
                 if (!string.IsNullOrEmpty(_activeUtteranceId))
                 {
                     RecordStoppedOrSupersededUtteranceIdLocked(_activeUtteranceId);
@@ -815,7 +837,8 @@ public sealed partial class AgentSession
     public void OnVoicePartialTranscript(
         string text,
         string? itemId = null,
-        SpeechUtteranceMetrics? utteranceMetrics = null)
+        SpeechUtteranceMetrics? utteranceMetrics = null,
+        bool identityVerified = true)
     {
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
         if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false) ||
@@ -861,6 +884,17 @@ public sealed partial class AgentSession
             }
 
             _transcriptBuffer = text ?? string.Empty;
+            if (_cloudDecision is not null && _voiceUtteranceActive && !_awaitingVoiceUtteranceFinal)
+            {
+                if (!identityVerified || normalizedItemId is null)
+                    _cloudDecision.Reset();
+                else if (normalizedItemId == _activeVoiceTelemetryUtteranceId)
+                {
+                    bool audible = utteranceMetrics is { } heard && double.IsFinite(heard.PeakRms) &&
+                        heard.PeakRms >= _options.VadMinUtterancePeakRms && heard.SpeechDurationMs >= 140;
+                    _cloudDecision.Partial(normalizedItemId, audible ? _transcriptBuffer : string.Empty);
+                }
+            }
         }
 
         // Leaf observable ONLY — NEVER raises AgentSession.SnapshotChanged!
@@ -927,6 +961,10 @@ public sealed partial class AgentSession
     {
         string currentPartial;
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        if (normalizedItemId is null)
+            _cloudDecision?.Reset();
+        else
+            _cloudDecision?.Stop(normalizedItemId);
         if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false) ||
             (normalizedItemId is not null && IsUtteranceResolved(normalizedItemId)))
         {
@@ -1148,6 +1186,7 @@ public sealed partial class AgentSession
             if (!_awaitingVoiceUtteranceFinal || HasActiveTurn || IsPromotingSpeculative || _voiceUtteranceActive)
                 return;
 
+            _cloudDecision?.Reset();
             if (!string.IsNullOrEmpty(_activeUtteranceId))
                 RecordCancelledUtteranceIdLocked(_activeUtteranceId);
             else
@@ -1261,6 +1300,7 @@ public sealed partial class AgentSession
         _ = connectionGeneration;
         string? normUtt = string.IsNullOrWhiteSpace(utteranceId) ? null : utteranceId.Trim();
         string? normItem = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        _cloudDecision?.Reset(normUtt ?? normItem);
         CancellationTokenSource? watchdogToCancel = null;
         bool matchedForeground = false;
         bool activeVoice = false;
@@ -1405,6 +1445,7 @@ public sealed partial class AgentSession
             (entryStillValid is null || entryStillValid());
         string text = rawText ?? string.Empty;
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        _cloudDecision?.Reset(normalizedItemId);
 
         // 0. PR #120 + PR #129 R6 P1 #2: Partial-brake revised-Final promotion (must run BEFORE cancelled/superseded filtering!).
         // Bind the exact brakedTurnEpoch stored on PendingPartialBrake when turn A was braked (never re-sampling a
@@ -1711,6 +1752,7 @@ public sealed partial class AgentSession
                 int discardedBuffered;
                 lock (_turnControlGate)
                 {
+                    _cloudDecision?.Reset();
                     discardedBuffered = _unactedVoiceBuffer.ClearAndCount();
                     _hasDeferredPreemptedVoiceFragments = false;
                 }
@@ -1737,6 +1779,8 @@ public sealed partial class AgentSession
                     _unactedVoiceBuffer.Record(finalPrompt, now, now, immutableTelemetryUid);
                     bufferedCount = _unactedVoiceBuffer.Count;
                     _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
+                    if (_hasDeferredPreemptedVoiceFragments && normalizedItemId is not null)
+                        _cloudDecision?.DeferFinal(normalizedItemId, finalPrompt);
                 }
                 DiscardPendingSpeculative(reason: "cancelled", utteranceId: immutableTelemetryUid, onlyIfMatchesUtteranceId: immutableTelemetryUid);
                 _telemetry.RecordEvent("voice.fragment_deferred_while_speaking", Snapshot.TurnId, new Dictionary<string, object?>

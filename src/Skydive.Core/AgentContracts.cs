@@ -1007,7 +1007,10 @@ public sealed record SpeechUtteranceMetrics(
     double PeakRms,
     double MeanRms,
     double SpeechDurationMs,
-    int FrameCount);
+    int FrameCount)
+{
+    internal bool TranscriptRepaired { get; init; }
+}
 
 /// <summary>
 /// Optional neural/stateful speech activity detector (e.g. Silero VAD) pluggable into <see cref="AcousticTurnDetector"/>

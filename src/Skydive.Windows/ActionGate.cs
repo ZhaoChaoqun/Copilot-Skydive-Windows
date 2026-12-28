@@ -80,6 +80,31 @@ public sealed class ActionGate
         return ForbiddenProcesses.Contains(normalized);
     }
 
+    internal static bool HasInteractiveDesktop()
+    {
+        const uint readObjects = 1;
+        const int nameIndex = 2;
+        nint input = OpenInputDesktop(0, false, readObjects);
+        if (input == 0)
+            return false;
+        try
+        {
+            var name = new StringBuilder(128);
+            return GetUserObjectInformationW(input, nameIndex, name, name.Capacity * sizeof(char), out _) &&
+                   string.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase);
+        }
+        finally { CloseDesktop(input); }
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint OpenInputDesktop(uint flags, bool inherit, uint access);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool CloseDesktop(nint desktop);
+
+    [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern bool GetUserObjectInformationW(nint obj, int index, StringBuilder data, int length, out int needed);
+
     public bool IsWindowCaptureAllowed(nint hwnd)
     {
         if (hwnd == 0)

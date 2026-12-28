@@ -85,7 +85,9 @@ internal static class AzureCliSignIn
         }
     }
 
-    public static AzureConnection Connect()
+    public static AzureConnection Connect() => Connect(cachedOnly: false);
+
+    internal static AzureConnection Connect(bool cachedOnly)
     {
         return new AzureConnection(async cancellation =>
         {
@@ -98,6 +100,9 @@ internal static class AzureCliSignIn
                     return fast.Token;
                 }
             }
+
+            if (cachedOnly)
+                throw new AssistantException("语音决策没有可用的已登录凭据。");
 
             await TokenGate.WaitAsync(cancellation).ConfigureAwait(false);
             try

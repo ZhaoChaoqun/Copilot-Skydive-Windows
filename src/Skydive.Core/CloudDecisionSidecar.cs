@@ -1,0 +1,455 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Skydive.Core;
+
+/// <summary>Observes admitted speech only. There is no callback into the planner or the input permit.</summary>
+public sealed class CloudDecisionSidecar : IDisposable
+{
+    private const string Path = "/providers/microsoft/v1/systemone";
+    private static readonly Regex Words = new("[A-Za-z0-9]+", RegexOptions.NonBacktracking);
+    private readonly object _gate = new();
+    private readonly AzureConnection _connection;
+    private readonly HttpClient _http;
+    private readonly ITelemetrySink _telemetry;
+    private readonly Func<string?> _foreground;
+    private readonly Func<double> _nowMs;
+    private readonly string _deployment;
+    private readonly string? _key;
+    private readonly int _minElapsedMs, _cadenceMs, _timeoutMs;
+    private readonly double _threshold;
+    private readonly CancellationTokenSource _shutdown = new();
+    private long _sequence;
+    private Chain? _chain;
+    private Sample? _latest;
+    private Sample? _pending;
+    private double _lastPostMs = double.NegativeInfinity;
+    private bool _draining, _disposed;
+    private Task _drain = Task.CompletedTask;
+
+    private sealed class Chain(long id, string uid, double startMs)
+    {
+        public long Id { get; } = id;
+        public double StartMs { get; } = startMs;
+        public string Uid { get; set; } = uid;
+        public double? StoppedMs { get; set; }
+        public List<(string Uid, string? Text)> Predecessors { get; } = [];
+        public string Partial { get; set; } = string.Empty;
+        public string? LastScored { get; set; }
+    }
+
+    private sealed record Sample(Chain Chain, string Text, double ElapsedMs)
+    {
+        public double? SentMs { get; set; }
+        public int DeltaChars { get; set; }
+    }
+    internal Task WhenIdle { get { lock (_gate) return _drain; } }
+
+    public static CloudDecisionSidecar? FromEnvironment(AzureConnection cachedConnection, ITelemetrySink telemetry,
+        Func<string?> foreground) => TelemetryLogger.IsRunningUnderTestHarness ? null :
+        Create(cachedConnection, telemetry, foreground, SkydiveEnvConfig.GetValue);
+
+    internal static CloudDecisionSidecar? Create(AzureConnection connection, ITelemetrySink telemetry, Func<string?> foreground,
+        Func<string, string?> read, HttpMessageHandler? handler = null, Func<double>? nowMs = null)
+    {
+        string? deployment = read("SKYDIVE_DECISION_DEPLOYMENT")?.Trim();
+        string? mode = read("SKYDIVE_CLOUD_DECISION_MODE")?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(deployment) || mode is "off" or "0" or "false" or "no" or "disabled" or "none")
+            return null;
+
+        CloudDecisionSidecar? Disabled(string reason)
+        {
+            telemetry.RecordEvent("voice.cloud_decision_disabled", 0, new Dictionary<string, object?> { ["reason"] = reason });
+            return null;
+        }
+
+        if (mode is not (null or "" or "shadow" or "observe" or "dryrun" or "dry_run"))
+            return Disabled("unsupported_mode");
+        if (deployment.Length > 128 || deployment.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
+            return Disabled("invalid_deployment");
+        if (ResolveEndpoint(read) is not { } endpoint)
+            return Disabled("missing_or_untrusted_endpoint");
+        string? key = read("SKYDIVE_DECISION_API_KEY")?.Trim();
+        if (key?.Any(c => c is < '!' or > '~') == true)
+            return Disabled("invalid_decision_key");
+
+        return new CloudDecisionSidecar(connection, telemetry, foreground, endpoint, deployment, key,
+            read, handler ?? AzureConnection.CreateHandler(), nowMs ?? (() => Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency));
+    }
+
+    private CloudDecisionSidecar(AzureConnection connection, ITelemetrySink telemetry, Func<string?> foreground,
+        Uri endpoint, string deployment, string? key, Func<string, string?> read, HttpMessageHandler handler, Func<double> nowMs)
+    {
+        _connection = connection;
+        _telemetry = telemetry;
+        _foreground = foreground;
+        _nowMs = nowMs;
+        _deployment = deployment;
+        _key = key;
+        int Milliseconds(string name, int fallback, int min, int max) =>
+            int.TryParse(read(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) &&
+            value >= min && value <= max ? value : fallback;
+        _minElapsedMs = Milliseconds("SKYDIVE_DECISION_MIN_ELAPSED_MS", 1200, 0, 60_000);
+        _cadenceMs = Milliseconds("SKYDIVE_DECISION_CADENCE_MS", 400, 50, 60_000);
+        _timeoutMs = Milliseconds("SKYDIVE_DECISION_TIMEOUT_MS", 850, 10, 3000);
+        _threshold = double.TryParse(read("SKYDIVE_DECISION_THRESHOLD"), NumberStyles.Float, CultureInfo.InvariantCulture,
+            out double value) && value is >= 0 and <= 1 ? value : 0.85;
+        _http = new HttpClient(handler)
+        {
+            BaseAddress = endpoint,
+            Timeout = TimeSpan.FromSeconds(3),
+            MaxResponseContentBufferSize = 64 * 1024
+        };
+    }
+
+    internal static Uri? ResolveEndpoint(Func<string, string?> read)
+    {
+        string? raw = read("SKYDIVE_DECISION_ENDPOINT")?.Trim();
+        bool custom = !string.IsNullOrEmpty(raw);
+        if (!custom)
+        {
+            raw = read("SKYDIVE_RESPONSES_ENDPOINT")?.Trim();
+            if (string.IsNullOrEmpty(raw))
+                raw = SkydiveEnvConfig.ResolveAzureEndpoint(read);
+        }
+        if (string.IsNullOrEmpty(raw) || raw.Contains('\\') || raw.Any(char.IsControl))
+            return null;
+        if (!raw.Contains("://", StringComparison.Ordinal))
+            raw = "https://" + raw;
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+            !uri.IsDefaultPort || uri.UserInfo.Length != 0 || uri.HostNameType != UriHostNameType.Dns ||
+            (custom && (uri.AbsolutePath.TrimEnd('/') is not ("" or Path) || uri.Query.Length != 0 || uri.Fragment.Length != 0)))
+            return null;
+        string host = uri.IdnHost;
+        int dot = host.IndexOf('.');
+        if (dot is < 1 or > 63 || host[0] == '-' || host[dot - 1] == '-' ||
+            host[..dot].Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-') || host[..dot] == AzureConnection.DefaultResource)
+            return null;
+        if (host[dot..] != ".services.ai.azure.com" &&
+            (custom || host[dot..] is not (".openai.azure.com" or ".cognitiveservices.azure.com")))
+            return null;
+        return new Uri($"https://{host[..dot]}.services.ai.azure.com{Path}");
+    }
+
+    internal void Start(string? uid, bool preempted)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            var previous = _chain;
+            ClearLocked();
+            if (string.IsNullOrWhiteSpace(uid))
+                return;
+            double now = _nowMs();
+            if (!preempted)
+            {
+                _chain = new Chain(++_sequence, uid, now);
+                return;
+            }
+            // Do not score a headless trailing clause while a superseded Final is unbound.
+            if (previous?.StoppedMs is not { } stopped || now - stopped is < 0 or > 1200 ||
+                previous.Predecessors.Count >= UnactedVoiceFragmentBuffer.DefaultMaxFragments ||
+                uid == previous.Uid || previous.Predecessors.Any(p => p.Uid == uid))
+                return;
+            previous.Predecessors.Add((previous.Uid, null));
+            previous.Uid = uid;
+            previous.Partial = string.Empty;
+            previous.StoppedMs = null;
+            _chain = previous;
+        }
+    }
+
+    internal void Stop(string? uid)
+    {
+        lock (_gate)
+        {
+            if (_chain is not { } chain || uid != chain.Uid)
+                return;
+            chain.StoppedMs ??= _nowMs();
+            chain.Partial = string.Empty;
+            _latest = _pending = null;
+        }
+    }
+
+    internal void DeferFinal(string uid, string text)
+    {
+        lock (_gate)
+        {
+            if (_chain is not { } chain)
+                return;
+            int index = chain.Predecessors.FindIndex(p => p.Uid == uid);
+            if (index < 0 || chain.Predecessors[index].Text is not null)
+                return;
+            if (string.IsNullOrWhiteSpace(text) || PartialASRShadowEvaluator.IsCorrectionTail(text))
+            {
+                ClearLocked();
+                return;
+            }
+            chain.Predecessors[index] = (uid, text);
+            QueueLatestLocked(chain);
+        }
+    }
+
+    internal void Partial(string uid, string text)
+    {
+        lock (_gate)
+        {
+            if (_chain is not { StoppedMs: null } chain || uid != chain.Uid)
+                return;
+            if (text.Length > PersistentVoiceClient.MaxTranscriptChars || text.Contains('\uFFFD') ||
+                PartialASRShadowEvaluator.IsCorrectionTail(text))
+            {
+                ClearLocked();
+                return;
+            }
+            chain.Partial = text.Trim();
+            QueueLatestLocked(chain);
+        }
+    }
+
+    private void QueueLatestLocked(Chain chain)
+    {
+        double elapsed = _nowMs() - chain.StartMs;
+        if (chain.StoppedMs.HasValue || chain.Partial.Length == 0 || elapsed < _minElapsedMs ||
+            chain.Predecessors.Any(p => p.Text is null))
+        {
+            _pending = _latest = null;
+            return;
+        }
+        string text = chain.Predecessors.Count == 0 ? chain.Partial :
+            PersistentVoiceClient.JoinContinuationSegments([.. chain.Predecessors.Select(p => p.Text!), chain.Partial]);
+        if (text.Length > PersistentVoiceClient.MaxTranscriptChars)
+        {
+            ClearLocked();
+            return;
+        }
+        if (_latest?.Text == text)
+            return;
+        _latest = _pending = new Sample(chain, text, elapsed);
+        if (!_draining)
+        {
+            _draining = true;
+            _drain = Task.Run(DrainAsync);
+        }
+    }
+
+    // Clearing an utterance never releases the HTTP slot held by the running drain.
+    internal void Reset(string? uid = null)
+    {
+        lock (_gate)
+        {
+            if (uid is null || _chain?.Uid == uid)
+                ClearLocked();
+        }
+    }
+
+    private void ClearLocked()
+    {
+        _chain = null;
+        _latest = _pending = null;
+    }
+
+    private async Task DrainAsync()
+    {
+        while (true)
+        {
+            Sample sample;
+            double wait;
+            lock (_gate)
+            {
+                if (_disposed || _pending is null)
+                {
+                    _draining = false;
+                    return;
+                }
+                sample = _pending;
+                wait = _lastPostMs + _cadenceMs - _nowMs();
+                if (wait <= 0)
+                    _pending = null;
+            }
+            try
+            {
+                if (wait > 0)
+                    await Task.Delay((int)Math.Ceiling(wait), _shutdown.Token).ConfigureAwait(false);
+                else if (HasMeaningfulChange(sample.Chain.LastScored, sample.Text))
+                    await ScoreAsync(sample, _shutdown.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { return; }
+            catch (ObjectDisposedException) when (_disposed) { return; }
+            catch (AssistantException) { Record(sample, "auth_unavailable"); }
+            catch (JsonException) { Record(sample, "malformed_response"); }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+            {
+                Record(sample, "transport_failed");
+            }
+        }
+    }
+
+    private async Task ScoreAsync(Sample sample, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, _http.BaseAddress) { Version = HttpVersion.Version20 };
+        if (string.IsNullOrEmpty(_key))
+            request.Headers.Authorization = await _connection.AuthorizeAsync(ct).ConfigureAwait(false);
+        else
+            request.Headers.Add("api-key", _key);
+
+        lock (_gate)
+            if (!ReferenceEquals(_latest, sample)) return;
+        string? app = _foreground();
+        if (string.IsNullOrWhiteSpace(app))
+        {
+            Record(sample, "desktop_unavailable");
+            lock (_gate)
+                if (ReferenceEquals(_latest, sample)) ClearLocked();
+            return;
+        }
+        request.Content = JsonContent.Create(new
+        {
+            model = _deployment,
+            state = new { user_partial_transcript = sample.Text, frontmost_app = app, active_turn_status = "idle" },
+            questions = new
+            {
+                can_start_now = new
+                {
+                    type = "noul",
+                    instructions = "Is a first desktop step already clear and safe to plan from this partial utterance?",
+                    criteria = new { @true = "An action and its target are concrete.", @false = "Filler, incomplete words or an unclear target." }
+                },
+                is_cancel_or_correction = new
+                {
+                    type = "noul",
+                    instructions = "Does the speaker retract, stop or correct a previous request?",
+                    criteria = new { @true = "A cancellation, negation or change of intent.", @false = "A request or additive detail." }
+                }
+            }
+        });
+
+        Task<HttpResponseMessage> flight;
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_latest, sample))
+                return;
+            sample.DeltaChars = Math.Max(1, Math.Abs(sample.Text.Length - (sample.Chain.LastScored?.Length ?? 0)));
+            sample.SentMs = _lastPostMs = _nowMs();
+            sample.Chain.LastScored = sample.Text;
+            flight = _http.SendAsync(request, ct);
+        }
+        HttpResponseMessage reply;
+        try
+        {
+            reply = await flight.WaitAsync(TimeSpan.FromMilliseconds(_timeoutMs)).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            Record(sample, "timeout");
+            // A timed-out response cannot contribute a verdict. Drain it before the next POST.
+            try { using var late = await flight.ConfigureAwait(false); }
+            catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or IOException) { }
+            return;
+        }
+        using (reply)
+        {
+            if (reply.StatusCode != HttpStatusCode.OK)
+            {
+                Record(sample, (int)reply.StatusCode is >= 300 and < 400 ? "redirect_rejected" : $"http_{(int)reply.StatusCode}");
+                return;
+            }
+            byte[] bytes = await reply.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+            if (!TryReadScores(bytes, out double start, out double cancel))
+                Record(sample, "malformed_response");
+            else
+            {
+                lock (_gate)
+                    if (!ReferenceEquals(_latest, sample)) return;
+                if (_foreground() == app)
+                    Record(sample, null, start, cancel);
+                else
+                    Record(sample, "desktop_changed");
+            }
+        }
+    }
+
+    private void Record(Sample sample, string? reason, double? start = null, double? cancel = null)
+    {
+        lock (_gate)
+        {
+            if (!ReferenceEquals(sample, _latest))
+                return;
+            bool positive = start >= _threshold && cancel <= 0.15;
+            string outcome = reason is not null ? "abstain" : cancel >= 0.85 ? "cancel_or_correction" :
+                positive ? "shadow_would_dispatch" : "hold";
+            _telemetry.RecordEvent("voice.cloud_decision_tick", 0, new Dictionary<string, object?>
+            {
+                ["chain_id"] = $"chain_{sample.Chain.Id}", ["mode"] = "shadow", ["outcome"] = outcome,
+                ["would_dispatch"] = positive, ["elapsed_ms"] = Math.Round(sample.ElapsedMs, 1),
+                ["delta_chars"] = sample.DeltaChars,
+                ["latency_ms"] = sample.SentMs is { } sent ? Math.Round(Math.Max(0, _nowMs() - sent), 1) : null,
+                ["can_start_now"] = start, ["is_cancel_or_correction"] = cancel, ["abstain_reason"] = reason
+            });
+        }
+    }
+
+    internal static bool TryReadScores(byte[] data, out double start, out double cancel)
+    {
+        start = cancel = 0;
+        using var doc = JsonDocument.Parse(data);
+        var root = doc.RootElement;
+        return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("answers", out var answers) &&
+            answers.ValueKind == JsonValueKind.Object && Read(answers, "can_start_now", out start) &&
+            Read(answers, "is_cancel_or_correction", out cancel);
+
+        static bool Read(JsonElement answers, string name, out double score)
+        {
+            score = 0;
+            return answers.TryGetProperty(name, out var entry) && entry.ValueKind == JsonValueKind.Object &&
+                (!entry.TryGetProperty("type", out var type) || (type.ValueKind == JsonValueKind.String && type.ValueEquals("noul"))) &&
+                entry.TryGetProperty("noul", out var n) && n.ValueKind == JsonValueKind.Number &&
+                n.TryGetDouble(out score) && score is >= 0 and <= 1;
+        }
+    }
+
+    internal static bool HasMeaningfulChange(string? previous, string current)
+    {
+        if (string.IsNullOrWhiteSpace(current)) return false;
+        if (string.IsNullOrEmpty(previous)) return true;
+        if (previous == current) return false;
+        static IEnumerable<Rune> Cjk(string text) => text.EnumerateRunes().Where(r =>
+            r.Value is >= 0x3400 and <= 0x4dbf or >= 0x4e00 and <= 0x9fff or >= 0xf900 and <= 0xfaff or >= 0x20000 and <= 0x2fa1f);
+        using var old = Cjk(previous).GetEnumerator();
+        bool changed = false;
+        foreach (var rune in Cjk(current))
+        {
+            if (changed) return true;
+            changed = !old.MoveNext() || old.Current != rune;
+        }
+        var before = Words.Matches(previous);
+        var after = Words.Matches(current);
+        if (after.Count > before.Count) return true;
+        for (int i = 0; i < after.Count; ++i)
+        {
+            if (!after[i].Value.Equals(before[i].Value, StringComparison.OrdinalIgnoreCase) &&
+                !(i == after.Count - 1 && after[i].Value.StartsWith(before[i].Value, StringComparison.OrdinalIgnoreCase)))
+                return true;
+        }
+        return false;
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            ClearLocked();
+        }
+        _shutdown.Cancel();
+        _http.Dispose();
+        _shutdown.Dispose();
+    }
+}

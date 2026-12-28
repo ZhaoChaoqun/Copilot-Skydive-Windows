@@ -96,6 +96,7 @@ public sealed partial class AgentSession : IDisposable
     private readonly IScreenArchive _archive;
     private readonly IMemoryStore _memory;
     private readonly MemoryConsolidator? _memoryConsolidator;
+    private readonly CloudDecisionSidecar? _cloudDecision;
     private readonly string? _userCustomInstructions;
     private readonly AgentSessionOptions _options;
     private readonly Func<DateTimeOffset> _clock;
@@ -407,7 +408,8 @@ public sealed partial class AgentSession : IDisposable
         Func<DateTimeOffset>? clock = null,
         MemoryConsolidator? memoryConsolidator = null,
         string? userCustomInstructions = null,
-        Func<double>? monotonicNowProvider = null)
+        Func<double>? monotonicNowProvider = null,
+        CloudDecisionSidecar? cloudDecision = null)
     {
         _model = model ?? throw new ArgumentNullException(nameof(model));
         _wire = wire ?? throw new ArgumentNullException(nameof(wire));
@@ -417,6 +419,7 @@ public sealed partial class AgentSession : IDisposable
         _archive = archive ?? throw new ArgumentNullException(nameof(archive));
         _memory = memory ?? throw new ArgumentNullException(nameof(memory));
         _memoryConsolidator = memoryConsolidator;
+        _cloudDecision = cloudDecision;
         _userCustomInstructions = string.IsNullOrWhiteSpace(userCustomInstructions) ? null : userCustomInstructions.Trim();
         _options = options ?? new AgentSessionOptions();
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
@@ -593,7 +596,7 @@ public sealed partial class AgentSession : IDisposable
         // voice session can NEVER leak an orphan hold/timer into a subsequent text turn!
         lock (_voiceStateGate)
         {
-            Interlocked.Increment(ref _voiceSessionGeneration);
+            AdvanceVoiceGeneration();
             _voiceSessionActive = false;
             _voiceMuted = false;
             Volatile.Write(ref _voiceMutedFlag, 0);
@@ -928,6 +931,7 @@ public sealed partial class AgentSession : IDisposable
 
             if (!value)
             {
+                _cloudDecision?.Reset();
                 InvalidateActiveReview();
                 DiscardPendingSpeculative(reason: "screen_access_changed");
                 CancelSpeculativePromotionInFlight();
@@ -955,12 +959,21 @@ public sealed partial class AgentSession : IDisposable
             }
 
             if (!value)
+            {
+                _cloudDecision?.Reset();
                 InvalidateActiveReview();
+            }
             UpdateSnapshot(s => s with { DesktopControlEnabled = value });
         }
     }
 
     public long TurnEpoch => _epochCoordinator.CurrentEpoch;
+
+    private long AdvanceTurnEpoch()
+    {
+        _cloudDecision?.Reset();
+        return _epochCoordinator.Advance();
+    }
 
     public bool HasActiveTurn
     {
@@ -1549,7 +1562,7 @@ public sealed partial class AgentSession : IDisposable
                 ? string.Join(" | ", frags.Select(static f => f.Text))
                 : trimmedInput;
 
-            long nextEpoch = _epochCoordinator.Advance();
+            long nextEpoch = AdvanceTurnEpoch();
             int nextTurnId = Interlocked.Increment(ref _turnCounter);
             var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
             currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts, _monotonicNowProvider, rawVisualGoal)
@@ -5095,7 +5108,7 @@ public sealed partial class AgentSession : IDisposable
                 if (promotedSpeculative is null || _activePromotedSpeculativeId != promotedSpeculative.Snapshot.Id)
                     _activePromotedSpeculativeId = null;
                 _activeResponseGeneration = _model.ReserveResponseGeneration();
-                _epochCoordinator.Advance();
+                AdvanceTurnEpoch();
             }
             _telemetry.RecordEvent("turn.error", currentTurn.TurnId, new Dictionary<string, object?>
             {
@@ -5267,7 +5280,7 @@ public sealed partial class AgentSession : IDisposable
             _focusDriftedDuringVoiceHold = false;
             cancelBarrierGeneration = _model.ReserveResponseGeneration();
             _activeResponseGeneration = cancelBarrierGeneration;
-            newEpoch = _epochCoordinator.Advance();
+            newEpoch = AdvanceTurnEpoch();
         }
 
         ExecutionPermit.ResumeWaiters(permitWaiters);
@@ -5412,7 +5425,7 @@ public sealed partial class AgentSession : IDisposable
             _focusDriftedDuringVoiceHold = false;
             cancelBarrierGeneration = _model.ReserveResponseGeneration();
             _activeResponseGeneration = cancelBarrierGeneration;
-            _epochCoordinator.Advance();
+            AdvanceTurnEpoch();
         }
 
         ExecutionPermit.ResumeWaiters(permitWaiters);
@@ -5492,7 +5505,7 @@ public sealed partial class AgentSession : IDisposable
             }
             cancelBarrierGeneration = _model.ReserveResponseGeneration();
             _activeResponseGeneration = cancelBarrierGeneration;
-            _epochCoordinator.Advance();
+            AdvanceTurnEpoch();
         }
         ExecutionPermit.ResumeWaiters(permitWaiters);
 
@@ -5554,7 +5567,7 @@ public sealed partial class AgentSession : IDisposable
             _activeTurnInputSource = null;
             _activePromotedSpeculativeId = null;
             _activeResponseGeneration = _model.ReserveResponseGeneration();
-            _epochCoordinator.Advance();
+            AdvanceTurnEpoch();
             active = _activeTurn;
             if (active is not null)
             {
@@ -5642,6 +5655,7 @@ public sealed partial class AgentSession : IDisposable
             return;
 
         _disposed = true;
+        _cloudDecision?.Dispose();
         _overlay.PersistentVisualMutated -= OnOverlayPersistentVisualMutated;
         // PR #45: shutdown / dispose must NOT spawn background consolidation.
         CancelMemoryConsolidation(clearBufferedTrajectories: false);
@@ -5653,7 +5667,7 @@ public sealed partial class AgentSession : IDisposable
             _activeTurnVoiceUtteranceId = null;
             _activeTurnVoiceFragments = null;
             _activeTurnStartedAtUtc = null;
-            _epochCoordinator.Advance();
+            AdvanceTurnEpoch();
             active = _activeTurn;
             if (active is not null)
             {

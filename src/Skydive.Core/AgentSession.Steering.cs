@@ -822,6 +822,7 @@ public sealed partial class AgentSession
     public void OnVoiceSpeechDiscarded(string? utteranceId, SpeechDiscardReason reason)
     {
         string? incomingUid = string.IsNullOrWhiteSpace(utteranceId) ? null : utteranceId.Trim();
+        _cloudDecision?.Reset(incomingUid);
         string? resolvedUid;
         bool matchesForeground;
         bool activeVoice;

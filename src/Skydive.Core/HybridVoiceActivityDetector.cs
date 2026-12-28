@@ -355,7 +355,8 @@ public sealed record HybridVadDecision(
     bool ShouldTentativeCommit = false,
     bool DidPromoteTentativeCommit = false,
     bool DidContinueAfterTentativeCommit = false,
-    double? TentativeResumePauseMs = null);
+    double? TentativeResumePauseMs = null,
+    double? PreservedTentativeEndpointLatencyMs = null);
 
 /// <summary>
 /// 3-stage local Voice Activity &amp; End-of-Utterance detector for 24 kHz mono PCM16 frames
@@ -379,6 +380,7 @@ public sealed class HybridVoiceActivityDetector
     private double _speechDurationMs;
     private double _trailingSilenceMs;
     private double _turnDurationMs;
+    private double? _tentativeSpeechEndMs;
     private double _noiseFloorRms;
     private int _neuralPreGateBypassCount;
     private bool _neuralDetectorDirty;
@@ -554,6 +556,7 @@ public sealed class HybridVoiceActivityDetector
             bool didPromoteTentativeCommit = false;
             bool didContinueAfterTentativeCommit = false;
             double? tentativeResumePauseMs = null;
+            double? preservedLatencyMs = null;
             double? discardedSpeechMs = null;
             int? minSpeechThresholdMs = null;
             SpeechUtteranceMetrics? utteranceMetrics = null;
@@ -726,6 +729,8 @@ public sealed class HybridVoiceActivityDetector
                 {
                     shouldCommit = true;
                 }
+                if (shouldClearBuffer)
+                    preservedLatencyMs = _turnDurationMs - _tentativeSpeechEndMs;
                 ResetActiveTurnStateLocked();
             }
 
@@ -888,6 +893,7 @@ public sealed class HybridVoiceActivityDetector
                             _trailingSilenceMs + epsilon >= Configuration.ClampedSmartTurnTentativeCommitMs)
                         {
                             _tentativeCommitActive = true;
+                            _tentativeSpeechEndMs = _turnDurationMs - _trailingSilenceMs;
                             shouldTentativeCommit = true;
                             utteranceMetrics = BuildUtteranceMetricsLocked();
                             measuredEndpointLatencyMs = _trailingSilenceMs + (smartTurnProbe?.InferenceMs ?? 0.0);
@@ -925,7 +931,8 @@ public sealed class HybridVoiceActivityDetector
                 shouldTentativeCommit,
                 didPromoteTentativeCommit,
                 didContinueAfterTentativeCommit,
-                tentativeResumePauseMs);
+                tentativeResumePauseMs,
+                preservedLatencyMs);
         }
     }
 
@@ -947,6 +954,7 @@ public sealed class HybridVoiceActivityDetector
             bool wasTentativeActive = _tentativeCommitActive;
             var metrics = BuildUtteranceMetricsLocked();
             double measuredMs = _trailingSilenceMs;
+            double? preservedLatencyMs = _turnDurationMs - _tentativeSpeechEndMs;
             var shadowTelemetry = TakeStreakShadowTelemetryLocked(didResume: false);
             ResetActiveTurnStateLocked();
             ResetNeuralDetectorIfDirtyLocked();
@@ -971,7 +979,8 @@ public sealed class HybridVoiceActivityDetector
                     MinSpeechThresholdMs: minThresholdMs,
                     UtteranceMetrics: metrics,
                     RejectedAsFarField: false,
-                    SmartTurnShadowTelemetry: shadowTelemetry);
+                    SmartTurnShadowTelemetry: shadowTelemetry,
+                    PreservedTentativeEndpointLatencyMs: preservedLatencyMs);
             }
 
             double minPeakRms = Configuration.ClampedMinUtterancePeakRms;
@@ -982,7 +991,8 @@ public sealed class HybridVoiceActivityDetector
                     EndpointLatencyMs: measuredMs,
                     UtteranceMetrics: metrics,
                     RejectedAsFarField: true,
-                    SmartTurnShadowTelemetry: shadowTelemetry);
+                    SmartTurnShadowTelemetry: shadowTelemetry,
+                    PreservedTentativeEndpointLatencyMs: preservedLatencyMs);
             }
 
             return new HybridVadDecision(
@@ -1187,6 +1197,7 @@ public sealed class HybridVoiceActivityDetector
         _speechDurationMs = 0.0;
         _trailingSilenceMs = 0.0;
         _turnDurationMs = 0.0;
+        _tentativeSpeechEndMs = null;
         _utterancePeakRms = 0.0;
         _utteranceRmsSum = 0.0;
         _utteranceSpeechFrameCount = 0;

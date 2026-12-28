@@ -256,7 +256,8 @@ public sealed partial class AgentSession
                 return true;
             var kind = pending.Prompt.Target.Kind;
             if (uid is not null && bound && pending.VoiceUid == uid && pending.VoiceGeneration == voiceGeneration &&
-                metrics is { } heard && double.IsFinite(heard.PeakRms) && heard.PeakRms >= _options.VadActiveTurnMinPeakRms &&
+                metrics is { TranscriptRepaired: false } heard &&
+                double.IsFinite(heard.PeakRms) && heard.PeakRms >= _options.VadActiveTurnMinPeakRms &&
                 kind != ReviewActionKind.Payment && intent == kind)
                 pending.Respond(pending.Prompt.Id, true);
         }

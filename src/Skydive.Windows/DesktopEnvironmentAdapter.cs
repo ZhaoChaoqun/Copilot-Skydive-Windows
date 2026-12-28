@@ -119,6 +119,15 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     public string ActiveAppName => AppTracker.GetCurrentForegroundInfo().App;
 
+    internal string? TryGetDecisionApp()
+    {
+        if (!ActionGate.HasInteractiveDesktop() || !TryCaptureLiveFocus(out var focus) ||
+            !ActionGate.IsWindowCaptureAllowed(focus.WindowHandle))
+            return null;
+        var app = ExternalAppTracker.ResolveEffectiveApp(focus.WindowHandle, focus.ProcessId).AppName;
+        return GetForegroundWindow() == focus.WindowHandle ? app : null;
+    }
+
     public string ActiveWindowTitle => AppTracker.GetCurrentForegroundInfo().Title;
 
     public int ActiveExternalProcessId => AppTracker.GetActiveExternalAppPid() ?? 0;

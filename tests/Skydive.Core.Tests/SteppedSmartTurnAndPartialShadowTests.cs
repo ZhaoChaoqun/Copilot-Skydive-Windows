@@ -754,9 +754,11 @@ public static class SteppedSmartTurnAndPartialShadowTests
 
     private static void RunVoiceLiveV1IntermediateWireParsingTests(Action<bool, string> check)
     {
+        var sink = new CapturingTelemetrySink();
         using var client = new PersistentVoiceClient(
             vadConfiguration: new HybridVadConfiguration { SmartTurnProbeSilenceMs = 340, EarlySmartTurnMinSilenceMs = 220, EarlySmartTurnThreshold = 0.92 },
             turnDetectionMode: AzureTurnDetectionMode.ManualCommit,
+            telemetry: sink,
             outboundSenderOverride: _ => { });
 
         var events = new List<(string Kind, string Text, string? ItemId)>();
@@ -793,6 +795,16 @@ public static class SteppedSmartTurnAndPartialShadowTests
 
         check(events.SequenceEqual(expected),
             "PR51: Voice Live v1 intermediate parsing prioritizes json[intermediate], preserves leading spaces & explicit empty clear, and carries ItemId");
+
+        events.Clear();
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_5","delta":"\ufffd"}""");
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_5","delta":"open \ufffd calendar  📅"}""");
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_5","intermediate":" 明\ufffd天\n第二行"}""");
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"item_5","transcript":"\ufffd"}""");
+        var repairs = sink.ByEvent("voice.asr_replacement_chars_removed");
+        check(events.Select(e => e.Text).SequenceEqual(["open calendar  📅", " 明天\n第二行", ""]) &&
+              repairs.Count == 4 && repairs.All(f => f.Count == 2 && f["count"] is 1 && f["kind"] is "delta" or "intermediate"),
+            "Replacement-only deltas drop, fallback retracts, and repairs preserve spacing, CJK, emoji and line breaks without logging text");
     }
 
     private static async Task RunVoiceLiveIntermediateShadowTrackerTestsAsync(Action<bool, string> check)

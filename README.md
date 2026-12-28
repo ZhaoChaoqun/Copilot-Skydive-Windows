@@ -26,6 +26,10 @@
 
 ## 快速上手
 
+**v1.36 可选语音决策观察**：未设置 `SKYDIVE_DECISION_DEPLOYMENT` 时不请求决策服务。只有已部署 Microsoft Decision 的用户才需配置此项；设置后默认 `shadow`，会将有效的**语音转写片段、前台应用名和空闲状态**发给指定的 Azure AI 资源，不附带音频、窗口标题或截图。默认说话满 1.2 秒才开始判断，实际请求间隔至少 400 毫秒，850 毫秒未返回就放弃本次结果。`voice.cloud_decision_tick` 只记录判断、耗时等元数据，不记录原文。结果不触发规划、桌面控制或审批，正式执行仍需最终转写。`SKYDIVE_CLOUD_DECISION_MODE=off` 可关闭，Windows 暂不支持 `active`。
+
+默认从 `SKYDIVE_RESPONSES_ENDPOINT` 或 `AZURE_OPENAI_ENDPOINT` 的 Azure 资源名推导 Foundry 地址，也可设置 `SKYDIVE_DECISION_ENDPOINT=https://<资源名>.services.ai.azure.com`。只接受可信 HTTPS 地址，不跟随重定向。认证使用已缓存的 Entra 登录或单独的 `SKYDIVE_DECISION_API_KEY`，不复用 ASR/LLM 密钥，也不会为观察功能弹出登录窗口。锁屏或会话断开会停止语音与运行中的任务；解锁后请重新开启语音。转写中损坏的替换字符会被移除，修复过的最终转写不能用于语音批准。
+
 **v1.34 操作确认**：`confirm 毫秒 X,Y`（1–60000 毫秒，绝对画面坐标）仅显示空心倒计时环。按 `Tab` 或点击「继续」可提前结束等待。倒计时结束后会重新截屏判断，不会自动点击，也不会执行同批后续指令。`confirm.cancel`（或 `confirm cancel`）只能取消，不能批准。
 
 **高风险审批默认关闭**。在 `.env` 中设置 `SKYDIVE_ENTERPRISE_GUARDRAIL=1` 并重启，可对 Outlook 发送、Teams/Slack 组合发送键、资源管理器删除快捷键及 UI Automation 识别出的发送、提交、删除和支付按钮启用本地审批。它是针对已识别操作的额外保护，并不覆盖所有应用或自绘控件。点击「确认执行」或按 `Ctrl+Enter` 仅批准当前目标的一次操作；`Esc` 取消，普通回车不能批准。语音仅接受在确认框出现后开始、动作匹配的近场最终语句（例如「确认发送」「确认删除」），笼统的「确认」不批准高风险操作，付款和购买不能语音批准。15 秒超时、目标改变或权限撤销时不执行。
@@ -37,7 +41,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.35.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.35.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.36.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.36.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -70,6 +74,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.35.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.35.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.36.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.36.0-win-x64
 ```

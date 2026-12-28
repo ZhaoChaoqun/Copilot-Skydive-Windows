@@ -633,12 +633,15 @@ public sealed partial class PersistentVoiceClient : IDisposable
     /// <see cref="StreamingPartialTranscriptBuffer.ProvisionalSuffix"/>. Falls back to legacy keys
     /// (<c>transcript</c>, <c>delta</c>, <c>text</c>) ONLY when <c>"intermediate"</c> is absent.
     /// </summary>
-    public static bool TryParseIntermediateText(JsonElement root, out string intermediateText)
+    public static bool TryParseIntermediateText(JsonElement root, out string intermediateText) =>
+        TryParseIntermediateText(root, out intermediateText, out _);
+
+    private static bool TryParseIntermediateText(JsonElement root, out string intermediateText, out int removed)
     {
         if (GetProperty(root, "intermediate") is { ValueKind: JsonValueKind.String } explicitProp)
         {
-            string raw = explicitProp.GetString() ?? string.Empty;
-            intermediateText = string.IsNullOrWhiteSpace(raw) ? string.Empty : raw;
+            string text = CleanTranscript(explicitProp.GetString(), out removed);
+            intermediateText = string.IsNullOrWhiteSpace(text) ? string.Empty : text;
             return true;
         }
 
@@ -647,12 +650,39 @@ public sealed partial class PersistentVoiceClient : IDisposable
             ?? GetString(root, "text");
         if (!string.IsNullOrWhiteSpace(fallback))
         {
-            intermediateText = fallback.Trim();
+            intermediateText = CleanTranscript(fallback, out removed).Trim();
             return true;
         }
 
+        removed = 0;
         intermediateText = string.Empty;
         return false;
+    }
+
+    internal static string CleanTranscript(string? text, out int removed)
+    {
+        removed = 0;
+        if (text is null) return string.Empty;
+        int first = text.IndexOf('\uFFFD');
+        if (first < 0) return text;
+
+        var clean = new StringBuilder(text.Length).Append(text, 0, first);
+        bool atGap = false;
+        foreach (char c in text.AsSpan(first))
+        {
+            if (c == '\uFFFD')
+            {
+                removed++;
+                atGap = true;
+                continue;
+            }
+            // Collapse only a horizontal seam created by the repair, not ordinary ASR spacing.
+            if (atGap && c is ' ' or '\t' && clean.Length > 0 && clean[^1] is ' ' or '\t')
+                continue;
+            clean.Append(c);
+            atGap = false;
+        }
+        return clean.ToString();
     }
 
     /// <summary>
@@ -1062,7 +1092,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                                         fallbackMetrics: null,
                                         smartTurnProbe: null,
                                         promotionReason: "continuation_noise_cleared",
-                                        now: _nowProvider());
+                                        now: _nowProvider(),
+                                        preservedLatencyMs: decision.PreservedTentativeEndpointLatencyMs);
                                 }
                             }
                             if (ncPromo is { } p)
@@ -1618,7 +1649,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                                     fallbackMetrics: null,
                                     smartTurnProbe: null,
                                     promotionReason: "continuation_noise_cleared",
-                                    now: _nowProvider());
+                                    now: _nowProvider(),
+                                    preservedLatencyMs: decision.PreservedTentativeEndpointLatencyMs);
                             }
                         }
                         if (ncPromo is { } p)
@@ -3020,6 +3052,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         PartialASRShadowEvaluation? shadowEvalToEmit = null;
         string? shadowEvalUtteranceId = null;
         int? emptyCompletedRawLength = null;
+        int repairedCharacters = 0;
         TaskCompletionSource? completedToSignal = null;
         Dictionary<string, object?>? staleDropTelemetry = null;
         List<CancellationTokenSource>? deadlineCancels = null;
@@ -3062,7 +3095,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 case TranscriptPrefix + "delta":
                 {
                     if (hasError) break;
-                    string? delta = GetString(root, "delta") ?? GetString(root, "transcript");
+                    string delta = CleanTranscript(GetString(root, "delta") ?? GetString(root, "transcript"), out repairedCharacters);
                     if (string.IsNullOrEmpty(delta)) break;
 
                     if (ShouldDropStalePartialEventLocked(eventItemId))
@@ -3105,7 +3138,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 case TranscriptPrefix + "intermediate":
                 {
                     if (hasError) break;
-                    if (!TryParseIntermediateText(root, out string intermediateText))
+                    if (!TryParseIntermediateText(root, out string intermediateText, out repairedCharacters))
                         break;
 
                     if (ShouldDropStalePartialEventLocked(eventItemId))
@@ -3243,10 +3276,12 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             _lastSpeechStoppedMetrics = null;
                         }
 
-                        string? transcript = GetString(root, "transcript");
+                        string transcript = CleanTranscript(rawTranscriptCheck, out repairedCharacters);
+                        if (repairedCharacters != 0 && resolvedMetrics is not null)
+                            resolvedMetrics = resolvedMetrics with { TranscriptRepaired = true };
                         if (string.IsNullOrWhiteSpace(transcript))
                         {
-                            emptyCompletedRawLength = transcript?.Length ?? 0;
+                            emptyCompletedRawLength = rawTranscriptCheck.Length;
                             completedToEmit = (eventItemId, string.Empty, resolvedMetrics);
                             break;
                         }
@@ -3330,8 +3365,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
                                     _lastSpeechStoppedMetrics = null;
                                 }
 
-                                string rawTranscript = GetString(root, "transcript") ?? string.Empty;
-                                string trimmed = rawTranscript.Trim();
+                                string trimmed = CleanTranscript(rawTranscriptCheck, out repairedCharacters).Trim();
+                                if (repairedCharacters != 0 && resolvedMetrics is not null)
+                                    resolvedMetrics = resolvedMetrics with { TranscriptRepaired = true };
                                 if (trimmed.Length > 0 && trimmed.Length <= MaxTranscriptChars &&
                                     turnContext?.ShadowSnapshot is { } shadowSnapshot)
                                 {
@@ -3349,7 +3385,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                                             resolvedItemId,
                                             matchedSlot.Commit.UtteranceId,
                                             trimmed.Length <= MaxTranscriptChars ? trimmed : string.Empty,
-                                            resolvedMetrics),
+                                            resolvedMetrics, repairedCharacters != 0),
                                         ref serverDiscards,
                                         out chainTerminalToEmit))
                                 {
@@ -3390,7 +3426,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                                 }
                                 else if (trimmed.Length == 0)
                                 {
-                                    emptyCompletedRawLength = rawTranscript.Length;
+                                    emptyCompletedRawLength = rawTranscriptCheck.Length;
                                     completedToEmit = (resolvedItemId, string.Empty, resolvedMetrics);
                                 }
                             }
@@ -3526,6 +3562,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
 
         CancelAllCts(deadlineCancels);
+        if (repairedCharacters != 0)
+            _telemetry.RecordEvent("voice.asr_replacement_chars_removed", 0, new Dictionary<string, object?>
+            {
+                ["kind"] = type[TranscriptPrefix.Length..], ["count"] = repairedCharacters
+            });
         if (staleDropTelemetry is not null)
             _telemetry.RecordEvent("voice.asr_stale_final_dropped", 0, staleDropTelemetry);
         EmitDiscards(serverDiscards);

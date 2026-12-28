@@ -421,7 +421,7 @@ public static class PartialASRShadowEvaluator
          " abort that ", " dont open ", " do not open ", " dont launch ", " do not launch ", " dont start ",
          " do not start ", " dont send ", " do not send ", " stop opening ", " stop launching "];
 
-    private static bool IsCorrectionTail(string tail)
+    internal static bool IsCorrectionTail(string tail)
     {
         // A quoted example or a search object mentioning "don't open" is not a directive.
         string instructions = QuotedSpeech.Replace(tail, " ");

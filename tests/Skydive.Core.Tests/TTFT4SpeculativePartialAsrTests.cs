@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Channels;
 using Skydive.Core;
 
@@ -22,6 +23,10 @@ public static class TTFT4SpeculativePartialAsrTests
     public static async Task RunAsync(Action<bool, string> check)
     {
         await TestDotEnvParsingPrecedenceAndAzureEndpointNormalizationAsync(check);
+        await TestCloudDecisionShadowAsync(check);
+        await TestDecisionSingleFlightAsync(check);
+        await TestDecisionCadenceAsync(check);
+        await TestDecisionInvalidationAsync(check);
         TestSpeculativeKillSwitchAndStrictPromotionMatcher(check);
         await TestSpeculativeHitStreamingBuffersPromotesAtomicallyAndReplaysLiveFifoAsync(check);
         await TestSpeculativeHitAlreadyCompletedBeforeFinalFinalizesImmediatelyAsync(check);
@@ -810,13 +815,257 @@ public static class TTFT4SpeculativePartialAsrTests
             "TTFT-4: promoted speculative turn triggering item watermark compaction rolls back cleanly on cancel, and normal premature EOF throws");
     }
 
+    private const string PositiveDecision = """{"answers":{"can_start_now":{"type":"noul","noul":0.9},"is_cancel_or_correction":{"type":"noul","noul":0.1}}}""";
+    private static readonly SpeechUtteranceMetrics Near = new(.06, .03, 300, 10);
+
+    private sealed class DecisionHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            send(request);
+    }
+
+    private static Dictionary<string, string> DecisionConfig() => new()
+    {
+        ["AZURE_OPENAI_ENDPOINT"] = "https://unit.openai.azure.com/openai/v1/responses",
+        ["SKYDIVE_DECISION_DEPLOYMENT"] = "ms-decision-1-1"
+    };
+
+    private static async Task TestCloudDecisionShadowAsync(Action<bool, string> check)
+    {
+        double now = 0;
+        var telemetry = new RecordingTelemetry();
+        var config = DecisionConfig();
+        var bodies = new List<string>();
+        bool correctPeer = false;
+        var handler = new DecisionHandler(async request =>
+        {
+            correctPeer = request.Method == HttpMethod.Post &&
+                request.RequestUri?.AbsoluteUri == "https://unit.services.ai.azure.com/providers/microsoft/v1/systemone" &&
+                request.Headers.Authorization?.Scheme == "Bearer" && !request.Headers.Contains("api-key");
+            bodies.Add(await request.Content!.ReadAsStringAsync());
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(PositiveDecision) };
+        });
+        CloudDecisionSidecar? Create() => CloudDecisionSidecar.Create(FakeConnection, telemetry, () => "Editor",
+            key => config.GetValueOrDefault(key), handler, () => now);
+
+        config.Remove("SKYDIVE_DECISION_DEPLOYMENT");
+        bool noDeployment = Create() is null;
+        config = DecisionConfig();
+        config["SKYDIVE_CLOUD_DECISION_MODE"] = "off";
+        bool off = Create() is null;
+        config["SKYDIVE_CLOUD_DECISION_MODE"] = "active";
+        bool unsupported = Create() is null;
+        config.Remove("SKYDIVE_CLOUD_DECISION_MODE");
+        bool rejected = new[] { "http://unit.services.ai.azure.com", "https://unit.services.ai.azure.com.other.test",
+            "https://id@unit.services.ai.azure.com", "https://unit.services.ai.azure.com:8443",
+            "https://unit.services.ai.azure.com/other", "https://external.test" }.All(endpoint =>
+            {
+                config["SKYDIVE_DECISION_ENDPOINT"] = endpoint;
+                return Create() is null;
+            });
+        config.Remove("SKYDIVE_DECISION_ENDPOINT");
+        check(noDeployment && off && unsupported && rejected && bodies.Count == 0,
+            "Decision requires explicit deployment, observation-only mode and a trusted HTTPS Foundry origin");
+        check(!CloudDecisionSidecar.HasMeaningfulChange("open saf", "open safa") &&
+              CloudDecisionSidecar.HasMeaningfulChange("Search Alice", "Search Bob") &&
+              !CloudDecisionSidecar.HasMeaningfulChange("看看", "看看天") &&
+              CloudDecisionSidecar.HasMeaningfulChange("看看", "看看天气") &&
+              !CloudDecisionSidecar.HasMeaningfulChange("看看天气", "看看天气。"),
+            "Decision filters punctuation, unfinished Latin suffixes and single-character CJK churn");
+
+        var prompts = new List<string>();
+        var desktop = new ControllableDesktop();
+        var observer = Create()!;
+        using var session = CreateSpeculativeSession(new CapturePromptModel(prompts), desktop, telemetry, decision: observer);
+        session.ScreenAccessEnabled = session.DesktopControlEnabled = true;
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("first");
+        now = 1199;
+        session.OnVoicePartialTranscript("Find", "first", Near);
+        await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+        session.OnVoiceSpeechStopped(Near, "first", "Find");
+        now = 1300;
+        session.OnVoiceSpeechStarted("second");
+        now = 1600;
+        session.OnVoicePartialTranscript("private document", "second", Near);
+        await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+        bool waited = bodies.Count == 0;
+        await session.HandleVoiceFinalTranscriptAsync("Find", Near, "first");
+        await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+        var ticks = telemetry.Events.Where(e => e.Type == "voice.cloud_decision_tick").ToArray();
+        using var json = JsonDocument.Parse(bodies.Single());
+        var state = json.RootElement.GetProperty("state");
+        var questions = json.RootElement.GetProperty("questions");
+        string log = JsonSerializer.Serialize(ticks);
+        check(waited && correctPeer && json.RootElement.GetProperty("model").GetString() == "ms-decision-1-1" &&
+              state.GetProperty("user_partial_transcript").GetString() == "Find private document" &&
+              state.GetProperty("frontmost_app").GetString() == "Editor" && state.GetProperty("active_turn_status").GetString() == "idle" &&
+              questions.GetProperty("can_start_now").GetProperty("type").GetString() == "noul" &&
+              questions.GetProperty("is_cancel_or_correction").GetProperty("type").GetString() == "noul" &&
+              ticks.Length == 1 && ticks[0].Fields["would_dispatch"] is true &&
+              !log.Contains("private document") && !log.Contains("Editor") && !log.Contains("test-bearer-token") &&
+              prompts.Count == 0 && desktop.CaptureCount == 0 && desktop.ExecutedTools.Count == 0 && !session.HasActiveTurn,
+            "The first eligible cross-UID shadow joins only admitted Finals; a positive score logs no private text and starts no plan");
+        session.OnVoiceSpeechStopped(Near, "second", "private document");
+        await session.HandleVoiceFinalTranscriptAsync("public document", Near, "second");
+        check(prompts.Count == 1 && prompts[0].Contains("public document") && !prompts[0].Contains("private document"),
+            "Only the real Final enters the model after a positive observation");
+    }
+
+    private static async Task TestDecisionSingleFlightAsync(Action<bool, string> check)
+    {
+        var telemetry = new RecordingTelemetry();
+        var config = DecisionConfig();
+        config["SKYDIVE_DECISION_TIMEOUT_MS"] = "50";
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var posts = new ConcurrentQueue<string>();
+        double now = 0;
+        var handler = new DecisionHandler(async request =>
+        {
+            posts.Enqueue(await request.Content!.ReadAsStringAsync());
+            if (posts.Count == 1)
+                await release.Task;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(PositiveDecision) };
+        });
+        using var observer = CloudDecisionSidecar.Create(FakeConnection, telemetry, () => "Editor",
+            key => config.GetValueOrDefault(key), handler, () => Volatile.Read(ref now))!;
+        observer.Start("a", false);
+        Volatile.Write(ref now, 1200);
+        observer.Partial("a", "Search one");
+        await WaitUntilAsync(() => telemetry.Events.Any(e => e.Fields.GetValueOrDefault("abstain_reason") as string == "timeout"));
+        observer.Reset();
+        observer.Start("b", false);
+        Volatile.Write(ref now, 2600);
+        observer.Partial("b", "Search two");
+        observer.Partial("b", "Search three");
+        bool held = posts.Count == 1 && !observer.WhenIdle.IsCompleted;
+        release.TrySetResult();
+        await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3));
+        check(held && posts.Count == 2 && posts.Last().Contains("Search three") &&
+              telemetry.Events.Count(e => e.Fields.GetValueOrDefault("would_dispatch") is true) == 1,
+            "A logical timeout and reset keep the physical POST single-flight and drain only the latest eligible revision");
+
+        var bad = new[] { "true", "null", "1.1", "-0.01", "\"0.98\"" };
+        check(bad.All(value => !CloudDecisionSidecar.TryReadScores(
+                Encoding.UTF8.GetBytes(PositiveDecision.Replace("0.9", value)), out _, out _)) &&
+              !CloudDecisionSidecar.TryReadScores(Encoding.UTF8.GetBytes(PositiveDecision.Replace("\"noul\",\"noul\":", "1,\"noul\":")), out _, out _),
+            "A malformed or non-numeric decision cannot be interpreted as a score");
+    }
+
+    private static async Task TestDecisionCadenceAsync(Action<bool, string> check)
+    {
+        var config = DecisionConfig();
+        var telemetry = new RecordingTelemetry();
+        var auth = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var authStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new AzureConnection(ct =>
+        {
+            authStarted.TrySetResult();
+            return new ValueTask<string>(auth.Task.WaitAsync(ct));
+        });
+        var firstSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstReply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var starts = new ConcurrentQueue<double>();
+        double now = 0;
+        var handler = new DecisionHandler(async _ =>
+        {
+            starts.Enqueue(Volatile.Read(ref now));
+            if (starts.Count == 1)
+            {
+                firstSent.TrySetResult();
+                await firstReply.Task;
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(PositiveDecision) };
+        });
+        using var observer = CloudDecisionSidecar.Create(connection, telemetry, () => "Editor",
+            key => config.GetValueOrDefault(key), handler, () => Volatile.Read(ref now))!;
+        observer.Start("a", false);
+        Volatile.Write(ref now, 1200);
+        observer.Partial("a", "Search Alice");
+        await authStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Volatile.Write(ref now, 2000);
+        auth.SetResult("test-only");
+        await firstSent.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Volatile.Write(ref now, 2399);
+        observer.Partial("a", "Search Bob");
+        firstReply.SetResult();
+        await Task.Delay(35);
+        bool obsoleteIgnored = starts.Count == 1 && telemetry.Events.IsEmpty;
+        Volatile.Write(ref now, 2400);
+        await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+        check(obsoleteIgnored && starts.SequenceEqual([2000d, 2400d]) && telemetry.Events.Count == 1 &&
+              telemetry.Events.Single().Fields["would_dispatch"] is true,
+            "A revised partial discards the old positive result and retries at 400 ms measured from real POST, not from auth start");
+    }
+
+    private static async Task TestDecisionInvalidationAsync(Action<bool, string> check)
+    {
+        var config = DecisionConfig();
+        config["SKYDIVE_DECISION_MIN_ELAPSED_MS"] = "0";
+        var telemetry = new RecordingTelemetry();
+        var authenticating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var token = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new AzureConnection(ct =>
+        {
+            authenticating.TrySetResult();
+            return new ValueTask<string>(token.Task.WaitAsync(ct));
+        });
+        int posts = 0;
+        var handler = new DecisionHandler(_ =>
+        {
+            Interlocked.Increment(ref posts);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TemporaryRedirect));
+        });
+        string? app = "Test";
+        var observer = CloudDecisionSidecar.Create(connection, telemetry, () => app,
+            key => config.GetValueOrDefault(key), handler)!;
+        using var session = CreateSpeculativeSession(new CapturePromptModel([]), new ControllableDesktop(), telemetry, decision: observer);
+        session.ScreenAccessEnabled = session.DesktopControlEnabled = true;
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("live");
+        session.OnVoicePartialTranscript("Open editor", "live", Near);
+        await authenticating.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        session.OnVoiceMutedChanged(true);
+        token.SetResult("test-only");
+        await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+        session.OnVoiceMutedChanged(false);
+        session.OnVoiceSpeechStarted("empty");
+        session.OnVoicePartialTranscript("Read", "empty", Near, identityVerified: false);
+        session.OnVoicePartialTranscript("Read", "empty", Near);
+        await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+        session.OnVoiceUtteranceRejected();
+        session.OnVoiceSpeechStarted("guarded");
+        session.OnVoicePartialTranscript("Read", "unknown", Near);
+        session.OnVoicePartialTranscript("Read", "guarded", Near with { PeakRms = .001 });
+        session.OnVoicePartialTranscript("stop", "guarded", Near);
+        session.OnVoicePartialTranscript("Read", "guarded", Near);
+        await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+        bool rejected = posts == 0;
+        session.OnVoiceUtteranceRejected();
+        session.OnVoiceSpeechStarted("locked");
+        app = null;
+        session.OnVoicePartialTranscript("Read", "locked", Near);
+        await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+        app = "Test";
+        session.OnVoicePartialTranscript("Read again", "locked", Near);
+        await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+        check(rejected && posts == 0, "Mute during auth, fallback IDs, weak speech, stop and a locked desktop prevent POST even after recovery");
+        session.OnVoiceUtteranceRejected();
+        session.OnVoiceSpeechStarted("fresh");
+        session.OnVoicePartialTranscript("Read again", "fresh", Near);
+        await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+        check(posts == 1 && telemetry.Events.Any(e => e.Fields.GetValueOrDefault("abstain_reason") as string == "redirect_rejected"),
+            "A fresh onset restores shadow observation, not authority to follow a redirect");
+    }
+
     // MARK: - Helpers
 
     private static AgentSession CreateSpeculativeSession(
         IAgentModelClient model,
         IDesktopEnvironment desktop,
         ITelemetrySink telemetry,
-        Func<double>? monotonicNow = null) =>
+        Func<double>? monotonicNow = null,
+        CloudDecisionSidecar? decision = null) =>
         new(
             model,
             SkydiveWireProtocol.Default,
@@ -831,7 +1080,7 @@ public static class TTFT4SpeculativePartialAsrTests
                 SpeculativePartialAsrEnabled = true,
                 VadMinUtterancePeakRms = 0.015
             },
-            monotonicNowProvider: monotonicNow);
+            monotonicNowProvider: monotonicNow, cloudDecision: decision);
 
     private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 3000)
     {
