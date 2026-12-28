@@ -172,7 +172,7 @@ public sealed class ClientWebSocketAdapter : IVoiceSocketAdapter
     }
 }
 
-public sealed class PersistentVoiceClient : IDisposable
+public sealed partial class PersistentVoiceClient : IDisposable
 {
     public const int SampleRate = VoiceLive.SampleRate;
     public const int FrameBytes20ms = SampleRate * 2 / 50; // 960 bytes
@@ -720,10 +720,21 @@ public sealed class PersistentVoiceClient : IDisposable
                 string? currentTelemetryUid = null;
                 (string Text, string? ItemId, SpeechUtteranceMetrics? Metrics)? stableToEmit = null;
                 (Task Previous, TaskCompletionSource Gate)? sendSlot = null;
-                // PR #113 Round-1/2 P1: Serialize vad.Process + UID freeze/release + wire-order slot reservation
-                // atomically under _stateLock so reentrant calls/callbacks can NEVER interleave B's audio before A's commit!
+                Dictionary<string, object?>? tentativeCommitTelemetry = null;
+                Dictionary<string, object?>? tentativeContinuedTelemetry = null;
+                (Guid ChainId, Guid Token, string UtteranceId)? preallocatedTentative = null;
+                Guid? activeChainIdForFinalCommit = null;
+                Guid? noiseClearChainId = null;
+                ChainPromotionDispatch? promotionDispatch = null;
+                ulong startClearEpoch;
+                ulong startConnectionGen;
+
+                // PR #113 + PR #125: Serialize vad.Process + UID freeze/release + tentative/continuation chain
+                // transition + wire-order slot reservation atomically under _stateLock!
                 lock (_stateLock)
                 {
+                    startClearEpoch = _audioBufferClearEpoch;
+                    startConnectionGen = _connectionGeneration;
                     decision = vad.Process(pcmData);
                     if (decision.DidStartSpeech)
                     {
@@ -733,23 +744,81 @@ public sealed class PersistentVoiceClient : IDisposable
                     }
                     currentTelemetryUid = _activeDirectUtteranceId;
                     string? newlyStable = UpdateShadowStateForClientVadDecisionLocked(decision, now);
-                    if (newlyStable is not null && vad.IsSpeaking && !decision.ShouldCommit && !decision.ShouldClearBuffer)
+                    if (newlyStable is not null && vad.IsSpeaking &&
+                        !decision.ShouldTentativeCommit && !decision.ShouldCommit && !decision.ShouldClearBuffer)
+                    {
                         stableToEmit = TryBuildStablePartialEmissionLocked(newlyStable, _activeShadow.LatestItemId);
-                    if (decision.ShouldCommit)
+                    }
+
+                    if (decision.DidContinueAfterTentativeCommit)
+                        tentativeContinuedTelemetry = MarkActiveChainContinuedLocked(decision.TentativeResumePauseMs);
+
+                    if (decision.ShouldTentativeCommit)
                     {
                         shadowItemId = _activeShadow.LatestItemId;
                         preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
+                        Guid segToken = Guid.NewGuid();
+                        string segUid = AllocateShadowUtteranceIdLocked(shadowItemId);
+                        var (chainId, tFields) = RecordTentativeSegmentInActiveChainLocked(
+                            segToken,
+                            segUid,
+                            currentTelemetryUid,
+                            decision.UtteranceMetrics,
+                            preCommitSnapshot,
+                            committedAt: now,
+                            decision);
+                        preallocatedTentative = (chainId, segToken, segUid);
+                        tentativeCommitTelemetry = tFields;
+                    }
+                    else if (decision.ShouldCommit)
+                    {
+                        int activeIdx = FindActiveContinuationChainIndexLocked();
+                        if (decision.DidPromoteTentativeCommit && activeIdx >= 0)
+                        {
+                            _activeShadow.Reset();
+                            promotionDispatch = PrepareChainPromotionLocked(
+                                activeIdx,
+                                decision.EndpointLatencyMs,
+                                decision.UtteranceMetrics,
+                                decision.SmartTurnProbe,
+                                ResolvePromotionReason(decision),
+                                now);
+                        }
+                        else
+                        {
+                            shadowItemId = _activeShadow.LatestItemId;
+                            preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
+                            if (activeIdx >= 0)
+                                activeChainIdForFinalCommit = _continuationChains[activeIdx].Id;
+                        }
                     }
                     else if (decision.ShouldClearBuffer)
                     {
                         _activeShadow.Reset();
+                        int activeIdx = FindActiveContinuationChainIndexLocked();
+                        if (activeIdx >= 0)
+                        {
+                            // PR #125 P1 #1: Atomically transition active chain to PromotingAfterNoiseClear
+                            // BEFORE awaiting input_audio_buffer.clear so mid-clear segment-1 Finals stay bound!
+                            var noiseChain = _continuationChains[activeIdx];
+                            noiseChain.Phase = ContinuationChainPhase.PromotingAfterNoiseClear;
+                            noiseClearChainId = noiseChain.Id;
+                        }
                     }
+
                     if (decision.ShouldCommit || decision.ShouldClearBuffer || decision.DidEndSpeech)
                         _activeDirectUtteranceId = null;
-                    if (decision.ChunksToSend.Count > 0 || decision.ShouldCommit || decision.ShouldClearBuffer)
+
+                    if (decision.ChunksToSend.Count > 0 ||
+                        decision.ShouldTentativeCommit ||
+                        decision.ShouldCommit ||
+                        decision.ShouldClearBuffer)
+                    {
                         sendSlot = ReserveDirectSendSlotLocked();
+                    }
                 }
 
+                bool handedPreallocatedTentativeToCommit = false;
                 try
                 {
                     if (stableToEmit is { } st && Volatile.Read(ref _stopped) == 0)
@@ -769,6 +838,12 @@ public sealed class PersistentVoiceClient : IDisposable
                         LogSmartTurnShadowTelemetry(shadowTelemetry, shadowOutcome, currentTelemetryUid);
                     }
 
+                    if (tentativeContinuedTelemetry is not null)
+                        _telemetry.RecordEvent("smart_turn.tentative_continued", 0, tentativeContinuedTelemetry);
+
+                    if (tentativeCommitTelemetry is not null)
+                        _telemetry.RecordEvent("smart_turn.tentative_commit", 0, tentativeCommitTelemetry);
+
                     if (decision.DidStartSpeech && startedUtteranceId is not null)
                     {
                         TouchActivity();
@@ -785,14 +860,33 @@ public sealed class PersistentVoiceClient : IDisposable
                     if (sendSlot is { } slot)
                         await slot.Previous.ConfigureAwait(false);
 
+                    // For live WebSocket RunAsync mode (IsHybridPredictorLiveMode), wake hibernating socket lazily on speech!
+                    if (_outboundSenderOverride is null &&
+                        (decision.ChunksToSend.Count > 0 || decision.ShouldTentativeCommit ||
+                         (decision.ShouldCommit && promotionDispatch is null)))
+                    {
+                        _ = await EnsureConnectedAsync(ct).ConfigureAwait(false);
+                    }
+
+                    bool abortedByClearOrGen = false;
                     try
                     {
                         foreach (byte[] chunk in decision.ChunksToSend)
+                        {
+                            lock (_stateLock)
+                            {
+                                if (_audioBufferClearEpoch != startClearEpoch || _connectionGeneration != startConnectionGen)
+                                {
+                                    abortedByClearOrGen = true;
+                                    break;
+                                }
+                            }
                             await SendAudioAppendDirectAsync(chunk, ct).ConfigureAwait(false);
+                        }
                     }
                     catch
                     {
-                        if (decision.ShouldCommit && !string.IsNullOrEmpty(currentTelemetryUid))
+                        if (decision.ShouldCommit && activeChainIdForFinalCommit is null && !string.IsNullOrEmpty(currentTelemetryUid))
                         {
                             List<(string Uid, SpeechDiscardReason Reason)>? appendErrDiscards = null;
                             lock (_stateLock)
@@ -802,43 +896,156 @@ public sealed class PersistentVoiceClient : IDisposable
                         throw;
                     }
 
-                    if (decision.ShouldCommit)
+                    if (abortedByClearOrGen)
+                        return;
+
+                    if (preallocatedTentative is { } tentative)
                     {
-                        await SendCommitDirectAsync(
+                        bool stillOwned;
+                        lock (_stateLock)
+                        {
+                            stillOwned =
+                                _audioBufferClearEpoch == startClearEpoch &&
+                                _connectionGeneration == startConnectionGen &&
+                                FindChainIndexByIdLocked(tentative.ChainId, startConnectionGen) >= 0 &&
+                                FindChainIndexBySlotTokenLocked(tentative.Token, startConnectionGen) >= 0;
+                        }
+                        if (!stillOwned)
+                            return;
+
+                        handedPreallocatedTentativeToCommit = true;
+                        await SendTentativeCommitDirectAsync(
+                            tentative.ChainId,
+                            tentative.Token,
+                            tentative.UtteranceId,
+                            currentTelemetryUid,
                             decision.UtteranceMetrics,
                             preCommitSnapshot,
-                            decision.EndpointLatencyMs,
-                            decision.SmartTurnProbe,
-                            preferredItemId: shadowItemId,
-                            ct,
-                            explicitUtteranceId: currentTelemetryUid).ConfigureAwait(false);
+                            shadowItemId,
+                            commitReason: $"tentative_{vad.Configuration.ClampedSmartTurnTentativeCommitMs}ms",
+                            ct).ConfigureAwait(false);
                     }
-                    else if (decision.ShouldClearBuffer)
+                    else if (promotionDispatch is { } promo)
                     {
-                        SpeechDiscardReason discardReason = decision.RejectedAsFarField
-                            ? SpeechDiscardReason.FarField
-                            : SpeechDiscardReason.ShortBurst;
-                        List<(string Uid, SpeechDiscardReason Reason)>? directDiscards = null;
-                        lock (_stateLock)
-                            QueueDiscardLocked(ref directDiscards, currentTelemetryUid, discardReason);
-                        EmitDiscards(directDiscards);
-
-                        if (decision.RejectedAsFarField && decision.UtteranceMetrics is { } farMetrics)
-                            FarFieldRejected?.Invoke(farMetrics);
-                        else if (decision.DiscardedSpeechMs is { } discarded && discarded > 0)
-                            ShortBurstDiscarded?.Invoke((int)Math.Round(discarded), decision.MinSpeechThresholdMs ?? 0);
-
-                        await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
+                        CompleteChainPromotionDispatch(promo);
                         lock (_stateLock)
                         {
                             if (ConnectionState == VoiceConnectionState.Ready && !IsLocalVadSpeakingLocked() && !_serverVadSpeechActive)
                                 ResetDirectDormancyTimerLocked();
                         }
                     }
+                    else if (decision.ShouldCommit)
+                    {
+                        if (activeChainIdForFinalCommit is { } chainId)
+                        {
+                            await SendFinalSegmentCommitIntoChainAsync(
+                                chainId,
+                                startConnectionGen,
+                                decision.UtteranceMetrics,
+                                preCommitSnapshot,
+                                decision.EndpointLatencyMs,
+                                decision.SmartTurnProbe,
+                                shadowItemId,
+                                currentTelemetryUid,
+                                commitReason: decision.SmartTurnProbe?.Decision ?? "continuation_final",
+                                ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await SendCommitDirectAsync(
+                                decision.UtteranceMetrics,
+                                preCommitSnapshot,
+                                decision.EndpointLatencyMs,
+                                decision.SmartTurnProbe,
+                                preferredItemId: shadowItemId,
+                                ct,
+                                explicitUtteranceId: currentTelemetryUid).ConfigureAwait(false);
+                        }
+                    }
+                    else if (decision.ShouldClearBuffer)
+                    {
+                        if (noiseClearChainId is { } ncChainId)
+                        {
+                            try
+                            {
+                                await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
+                            }
+                            catch { /* non-fatal on continuation noise clear */ }
+
+                            ChainPromotionDispatch? ncPromo = null;
+                            lock (_stateLock)
+                            {
+                                int idx = FindChainIndexByIdLocked(ncChainId, startConnectionGen);
+                                if (idx >= 0)
+                                {
+                                    ncPromo = PrepareChainPromotionLocked(
+                                        idx,
+                                        decision.EndpointLatencyMs,
+                                        fallbackMetrics: null,
+                                        smartTurnProbe: null,
+                                        promotionReason: "continuation_noise_cleared",
+                                        now: _nowProvider());
+                                }
+                            }
+                            if (ncPromo is { } p)
+                                CompleteChainPromotionDispatch(p);
+
+                            lock (_stateLock)
+                            {
+                                if (ConnectionState == VoiceConnectionState.Ready && !IsLocalVadSpeakingLocked() && !_serverVadSpeechActive)
+                                    ResetDirectDormancyTimerLocked();
+                            }
+                        }
+                        else
+                        {
+                            SpeechDiscardReason discardReason = decision.RejectedAsFarField
+                                ? SpeechDiscardReason.FarField
+                                : SpeechDiscardReason.ShortBurst;
+                            List<(string Uid, SpeechDiscardReason Reason)>? directDiscards = null;
+                            lock (_stateLock)
+                                QueueDiscardLocked(ref directDiscards, currentTelemetryUid, discardReason);
+                            EmitDiscards(directDiscards);
+
+                            if (decision.RejectedAsFarField && decision.UtteranceMetrics is { } farMetrics)
+                                FarFieldRejected?.Invoke(farMetrics);
+                            else if (decision.DiscardedSpeechMs is { } discarded && discarded > 0)
+                                ShortBurstDiscarded?.Invoke((int)Math.Round(discarded), decision.MinSpeechThresholdMs ?? 0);
+
+                            await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
+                            lock (_stateLock)
+                            {
+                                if (ConnectionState == VoiceConnectionState.Ready && !IsLocalVadSpeakingLocked() && !_serverVadSpeechActive)
+                                    ResetDirectDormancyTimerLocked();
+                            }
+                        }
+                    }
                 }
                 finally
                 {
+                    // PR #125 R2 Claude P1-D: Guarantee any preallocated tentative segment token that was NOT
+                    // handed to SendTentativeCommitDirectAsync is resolved cleanly instead of leaking Pending!
+                    if (!handedPreallocatedTentativeToCommit && preallocatedTentative is { } leaked)
+                    {
+                        ChainTerminalEmission? orphanTerminal = null;
+                        List<(string Uid, SpeechDiscardReason Reason)>? orphanDiscards = null;
+                        lock (_stateLock)
+                        {
+                            _ = TryResolveContinuationSegmentLocked(
+                                leaked.Token,
+                                ContinuationSegment.Failed("commit_aborted", "Tentative commit aborted before transmission", null),
+                                ref orphanDiscards,
+                                out orphanTerminal);
+                        }
+                        EmitDiscards(orphanDiscards);
+                        if (orphanTerminal is { } t)
+                            EmitChainTerminalOutcome(t);
+                    }
                     sendSlot?.Gate.TrySetResult();
+                    bool shouldIsolate;
+                    lock (_stateLock)
+                        shouldIsolate = ShouldIsolateTaintedGenerationIntoDormancyLocked();
+                    if (shouldIsolate)
+                        TriggerTaintedGenerationDormancyIsolation();
                 }
                 break;
             }
@@ -891,37 +1098,69 @@ public sealed class PersistentVoiceClient : IDisposable
         }
     }
 
-    /// <summary>Commits the current audio buffer manually and snapshots partial ASR shadow state (PR #48).</summary>
+    /// <summary>Commits the current audio buffer manually and snapshots partial ASR shadow state (PR #48 + PR #125).</summary>
     public async Task CommitAudioBufferAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         double now = _nowProvider();
         double? stopLatencyMs = null;
         SpeechUtteranceMetrics? stopMetrics = null;
-        PartialASRShadowSnapshot preCommitSnapshot;
+        PartialASRShadowSnapshot preCommitSnapshot = new();
         SmartTurnShadowTelemetry? manualShadowTelemetry = null;
-        string? shadowItemId;
+        string? shadowItemId = null;
         string? committedTelemetryUid;
+        ChainPromotionDispatch? manualPromotion = null;
+        Guid? activeChainIdForManualFinal = null;
+        ulong startGen;
+        ulong startClearEpoch;
         (Task Previous, TaskCompletionSource Gate) sendSlot;
         lock (_stateLock)
         {
-            if (_turnDetectionMode == AzureTurnDetectionMode.ClientEnergyVad && _hybridVad is { IsSpeaking: true })
+            startGen = _connectionGeneration;
+            startClearEpoch = _audioBufferClearEpoch;
+            int activeChainIdx = FindActiveContinuationChainIndexLocked();
+            if (_turnDetectionMode == AzureTurnDetectionMode.ClientEnergyVad &&
+                _hybridVad is { IsSpeaking: true, IsTentativeCommitActive: true } &&
+                activeChainIdx >= 0)
             {
                 stopLatencyMs = _hybridVad.TrailingSilenceMs;
                 stopMetrics = _hybridVad.CurrentUtteranceMetrics;
-                _activeShadow.CheckPartialStability(now, stopLatencyMs.Value);
                 manualShadowTelemetry = _hybridVad.TakeShadowTelemetry(didResume: false);
                 _hybridVad.Reset();
+                _activeShadow.Reset();
+                committedTelemetryUid = _activeDirectUtteranceId;
+                _activeDirectUtteranceId = null;
+                manualPromotion = PrepareChainPromotionLocked(
+                    activeChainIdx,
+                    stopLatencyMs,
+                    stopMetrics,
+                    smartTurnProbe: null,
+                    promotionReason: "manual_commit",
+                    now);
+                sendSlot = ReserveDirectSendSlotLocked();
             }
             else
             {
-                _activeShadow.CheckPartialStability(now, _activeShadow.WallSilenceMs(now));
+                if (_turnDetectionMode == AzureTurnDetectionMode.ClientEnergyVad && _hybridVad is { IsSpeaking: true })
+                {
+                    stopLatencyMs = _hybridVad.TrailingSilenceMs;
+                    stopMetrics = _hybridVad.CurrentUtteranceMetrics;
+                    _activeShadow.CheckPartialStability(now, stopLatencyMs.Value);
+                    manualShadowTelemetry = _hybridVad.TakeShadowTelemetry(didResume: false);
+                    _hybridVad.Reset();
+                }
+                else
+                {
+                    _activeShadow.CheckPartialStability(now, _activeShadow.WallSilenceMs(now));
+                }
+                shadowItemId = _activeShadow.LatestItemId;
+                preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
+                committedTelemetryUid = _activeDirectUtteranceId;
+                _activeDirectUtteranceId = null;
+                if (activeChainIdx >= 0)
+                    activeChainIdForManualFinal = _continuationChains[activeChainIdx].Id;
+                sendSlot = ReserveDirectSendSlotLocked();
             }
-            shadowItemId = _activeShadow.LatestItemId;
-            preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
-            committedTelemetryUid = _activeDirectUtteranceId;
-            _activeDirectUtteranceId = null;
-            sendSlot = ReserveDirectSendSlotLocked();
         }
 
         try
@@ -930,6 +1169,31 @@ public sealed class PersistentVoiceClient : IDisposable
                 LogSmartTurnShadowTelemetry(manualShadowTelemetry, "manual_commit", committedTelemetryUid);
 
             await sendSlot.Previous.ConfigureAwait(false);
+            lock (_stateLock)
+            {
+                if (_audioBufferClearEpoch != startClearEpoch || _connectionGeneration != startGen)
+                    return;
+            }
+            if (manualPromotion is { } promo)
+            {
+                CompleteChainPromotionDispatch(promo);
+                return;
+            }
+            if (activeChainIdForManualFinal is { } chainId)
+            {
+                await SendFinalSegmentCommitIntoChainAsync(
+                    chainId,
+                    startGen,
+                    stopMetrics,
+                    preCommitSnapshot,
+                    stopLatencyMs,
+                    smartTurnProbe: null,
+                    shadowItemId,
+                    committedTelemetryUid,
+                    commitReason: "manual",
+                    ct).ConfigureAwait(false);
+                return;
+            }
             await SendCommitDirectAsync(
                 stopMetrics,
                 preCommitSnapshot,
@@ -945,19 +1209,29 @@ public sealed class PersistentVoiceClient : IDisposable
         }
     }
 
-    /// <summary>Clears any uncommitted audio on the server and resets local VAD + partial shadow state (PR #48 + PR #51 + PR #120).</summary>
+    /// <summary>
+    /// Clears only active in-progress capture (local VAD, unsubmitted audio buffer, and any active unpromoted
+    /// continuation chain) without wiping already-promoted finalized chains awaiting Finals (PR #125 P1 #5).
+    /// </summary>
     public async Task ClearAudioBufferAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         (Task Previous, TaskCompletionSource Gate)? sendSlot = null;
         List<(string Uid, SpeechDiscardReason Reason)>? discards = null;
+        List<CancellationTokenSource>? toCancel = null;
         lock (_stateLock)
         {
+            unchecked { _audioBufferClearEpoch++; }
             _hybridVad?.Reset();
             _turnDetector.Reset();
             _activeShadow.Reset();
-            QueueDiscardLocked(ref discards, _activeDirectUtteranceId, SpeechDiscardReason.Cleared);
-            QueueDiscardLocked(ref discards, _currentAudioUtteranceId, SpeechDiscardReason.Cleared);
+
+            var cancelledChainUids = CancelAllActiveContinuationChainsLocked(SpeechDiscardReason.Cleared, ref toCancel, ref discards);
+            if (_activeDirectUtteranceId is not null && !cancelledChainUids.Contains(_activeDirectUtteranceId))
+                QueueDiscardLocked(ref discards, _activeDirectUtteranceId, SpeechDiscardReason.Cleared);
+            if (_currentAudioUtteranceId is not null && !cancelledChainUids.Contains(_currentAudioUtteranceId))
+                QueueDiscardLocked(ref discards, _currentAudioUtteranceId, SpeechDiscardReason.Cleared);
+
             _activeDirectUtteranceId = null;
             _currentAudioUtteranceId = null;
             _serverVadSpeechActive = false;
@@ -967,6 +1241,7 @@ public sealed class PersistentVoiceClient : IDisposable
             if (ConnectionState == VoiceConnectionState.Ready)
                 sendSlot = ReserveDirectSendSlotLocked();
         }
+        CancelAllCts(toCancel);
         EmitDiscards(discards);
         try
         {
@@ -979,10 +1254,15 @@ public sealed class PersistentVoiceClient : IDisposable
         finally
         {
             sendSlot?.Gate.TrySetResult();
+            bool shouldIsolate;
+            lock (_stateLock)
+                shouldIsolate = ShouldIsolateTaintedGenerationIntoDormancyLocked();
+            if (shouldIsolate)
+                TriggerTaintedGenerationDormancyIsolation();
         }
     }
 
-    /// <summary>Forces an active ClientEnergyVad turn to finalize (commit if near-field + minSpeech met, else clear) (PR #48 + PR #120).</summary>
+    /// <summary>Forces an active ClientEnergyVad turn to finalize (commit if near-field + minSpeech met, else clear) (PR #48 + PR #120 + PR #125).</summary>
     public async Task FlushTurnIfSpeakingAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -994,39 +1274,83 @@ public sealed class PersistentVoiceClient : IDisposable
         PartialASRShadowSnapshot? preCommitSnapshot = null;
         string? shadowItemId = null;
         string? flushedTelemetryUid = null;
+        ChainPromotionDispatch? flushPromotion = null;
+        Guid? activeChainIdForFlushFinal = null;
+        Guid? noiseClearChainId = null;
+        ulong startGen;
+        ulong startClearEpoch;
         (Task Previous, TaskCompletionSource Gate)? sendSlot = null;
         List<(string Uid, SpeechDiscardReason Reason)>? discards = null;
+        List<CancellationTokenSource>? toCancel = null;
 
-        // PR #113 Round-1/2 P1 + PR #120: Serialize ForceEndTurn + UID freeze/clear + wire slot + discard reason atomically under _stateLock!
+        // PR #113 + PR #120 + PR #125: Serialize ForceEndTurn + UID freeze/clear + chain promotion/commit + wire slot atomically under _stateLock!
         lock (_stateLock)
         {
+            startGen = _connectionGeneration;
+            startClearEpoch = _audioBufferClearEpoch;
             double trailingBeforeForce = _hybridVad.TrailingSilenceMs;
             decision = _hybridVad.ForceEndTurn();
+            int activeChainIdx = FindActiveContinuationChainIndexLocked();
             if (decision.ShouldCommit)
             {
-                _activeShadow.CheckPartialStability(now, trailingBeforeForce);
-                shadowItemId = _activeShadow.LatestItemId;
-                preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
                 flushedTelemetryUid = _activeDirectUtteranceId;
                 _activeDirectUtteranceId = null;
-                if (ConnectionState == VoiceConnectionState.Ready)
+                if (decision.DidPromoteTentativeCommit && activeChainIdx >= 0)
+                {
+                    _activeShadow.Reset();
+                    flushPromotion = PrepareChainPromotionLocked(
+                        activeChainIdx,
+                        decision.EndpointLatencyMs,
+                        decision.UtteranceMetrics,
+                        decision.SmartTurnProbe,
+                        promotionReason: "flush",
+                        now);
                     sendSlot = ReserveDirectSendSlotLocked();
+                }
                 else
-                    QueueDiscardLocked(ref discards, flushedTelemetryUid, SpeechDiscardReason.CommitFailed);
+                {
+                    _activeShadow.CheckPartialStability(now, trailingBeforeForce);
+                    shadowItemId = _activeShadow.LatestItemId;
+                    preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
+                    if (ConnectionState == VoiceConnectionState.Ready)
+                    {
+                        if (activeChainIdx >= 0)
+                            activeChainIdForFlushFinal = _continuationChains[activeChainIdx].Id;
+                        sendSlot = ReserveDirectSendSlotLocked();
+                    }
+                    else
+                    {
+                        var cancelledUids = CancelAllActiveContinuationChainsLocked(SpeechDiscardReason.CommitFailed, ref toCancel, ref discards);
+                        if (flushedTelemetryUid is not null && !cancelledUids.Contains(flushedTelemetryUid))
+                            QueueDiscardLocked(ref discards, flushedTelemetryUid, SpeechDiscardReason.CommitFailed);
+                    }
+                }
             }
             else if (decision.ShouldClearBuffer)
             {
                 _activeShadow.Reset();
                 flushedTelemetryUid = _activeDirectUtteranceId;
                 _activeDirectUtteranceId = null;
-                SpeechDiscardReason reason = decision.RejectedAsFarField
-                    ? SpeechDiscardReason.FarField
-                    : SpeechDiscardReason.ShortBurst;
-                QueueDiscardLocked(ref discards, flushedTelemetryUid, reason);
-                if (ConnectionState == VoiceConnectionState.Ready)
-                    sendSlot = ReserveDirectSendSlotLocked();
+                if (activeChainIdx >= 0)
+                {
+                    var nc = _continuationChains[activeChainIdx];
+                    nc.Phase = ContinuationChainPhase.PromotingAfterNoiseClear;
+                    noiseClearChainId = nc.Id;
+                    if (ConnectionState == VoiceConnectionState.Ready)
+                        sendSlot = ReserveDirectSendSlotLocked();
+                }
+                else
+                {
+                    SpeechDiscardReason reason = decision.RejectedAsFarField
+                        ? SpeechDiscardReason.FarField
+                        : SpeechDiscardReason.ShortBurst;
+                    QueueDiscardLocked(ref discards, flushedTelemetryUid, reason);
+                    if (ConnectionState == VoiceConnectionState.Ready)
+                        sendSlot = ReserveDirectSendSlotLocked();
+                }
             }
         }
+        CancelAllCts(toCancel);
         EmitDiscards(discards);
 
         try
@@ -1042,20 +1366,71 @@ public sealed class PersistentVoiceClient : IDisposable
             if (sendSlot is { } slot)
             {
                 await slot.Previous.ConfigureAwait(false);
-                if (decision.ShouldCommit)
+                lock (_stateLock)
                 {
-                    await SendCommitDirectAsync(
-                        decision.UtteranceMetrics,
-                        preCommitSnapshot,
-                        decision.EndpointLatencyMs,
-                        decision.SmartTurnProbe,
-                        preferredItemId: shadowItemId,
-                        ct,
-                        explicitUtteranceId: flushedTelemetryUid).ConfigureAwait(false);
+                    if (_audioBufferClearEpoch != startClearEpoch || _connectionGeneration != startGen)
+                        return;
+                }
+
+                if (flushPromotion is { } promo)
+                {
+                    CompleteChainPromotionDispatch(promo);
+                }
+                else if (decision.ShouldCommit)
+                {
+                    if (activeChainIdForFlushFinal is { } chainId)
+                    {
+                        await SendFinalSegmentCommitIntoChainAsync(
+                            chainId,
+                            startGen,
+                            decision.UtteranceMetrics,
+                            preCommitSnapshot,
+                            decision.EndpointLatencyMs,
+                            decision.SmartTurnProbe,
+                            shadowItemId,
+                            flushedTelemetryUid,
+                            commitReason: "flush",
+                            ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await SendCommitDirectAsync(
+                            decision.UtteranceMetrics,
+                            preCommitSnapshot,
+                            decision.EndpointLatencyMs,
+                            decision.SmartTurnProbe,
+                            preferredItemId: shadowItemId,
+                            ct,
+                            explicitUtteranceId: flushedTelemetryUid).ConfigureAwait(false);
+                    }
                 }
                 else if (decision.ShouldClearBuffer)
                 {
-                    await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
+                    if (noiseClearChainId is { } ncId)
+                    {
+                        await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
+                        ChainPromotionDispatch? ncPromo = null;
+                        lock (_stateLock)
+                        {
+                            int idx = FindChainIndexByIdLocked(ncId, startGen);
+                            if (idx >= 0)
+                            {
+                                ncPromo = PrepareChainPromotionLocked(
+                                    idx,
+                                    decision.EndpointLatencyMs,
+                                    fallbackMetrics: null,
+                                    smartTurnProbe: null,
+                                    promotionReason: "continuation_noise_cleared",
+                                    now: _nowProvider());
+                            }
+                        }
+                        if (ncPromo is { } p)
+                            CompleteChainPromotionDispatch(p);
+                    }
+                    else
+                    {
+                        await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
+                    }
                 }
             }
         }
@@ -1291,6 +1666,12 @@ public sealed class PersistentVoiceClient : IDisposable
         ChannelWriter<OutboundCommand> outbound,
         CancellationToken ct)
     {
+        if (IsHybridPredictorLiveMode)
+        {
+            await RunHybridVadLiveAudioLoopAsync(audioStream, ct).ConfigureAwait(false);
+            return;
+        }
+
         var frameScratch = new byte[FrameBytes20ms];
         int frameFilled = 0;
         var uploadBatch = new byte[ChunkBytes40ms];
@@ -2312,6 +2693,8 @@ public sealed class PersistentVoiceClient : IDisposable
                 string? failedUtteranceId = null;
                 List<CancellationTokenSource>? toCancel = null;
                 List<(string Uid, SpeechDiscardReason Reason)>? errDiscards = null;
+                ChainTerminalEmission? chainErrTerminal = null;
+                bool handledByChain = false;
                 lock (_stateLock)
                 {
                     if (IsEventGenerationStaleLocked(eventGeneration))
@@ -2320,19 +2703,29 @@ public sealed class PersistentVoiceClient : IDisposable
                     var removed = RemoveOldestPendingCommitSlotLocked(unboundOnly: true, ref toCancel)
                         ?? RemoveOldestPendingCommitSlotLocked(unboundOnly: false, ref toCancel);
                     if (removed is not null)
+                    {
                         failedUtteranceId = removed.Context.UtteranceId;
+                        handledByChain = TryResolveContinuationSegmentLocked(
+                            removed.Token,
+                            ContinuationSegment.Failed(errCode, errMsg, removed.BoundItemId),
+                            ref errDiscards,
+                            out chainErrTerminal);
+                    }
                     if (_pendingCommitAck.TryDequeue(out var failedCommit))
                     {
                         failedUtteranceId ??= failedCommit.UtteranceId;
                         failedCommit.Finalized = true;
                         failedCommit.CompletedTcs.TrySetResult();
                     }
-                    QueueDiscardLocked(ref errDiscards, failedUtteranceId, SpeechDiscardReason.ServerError);
+                    if (!handledByChain)
+                        QueueDiscardLocked(ref errDiscards, failedUtteranceId, SpeechDiscardReason.ServerError);
                     _lastSpeechStoppedMetrics = null;
                 }
                 CancelAllCts(toCancel);
                 EmitDiscards(errDiscards);
-                if (Volatile.Read(ref _stopped) == 0)
+                if (chainErrTerminal is { } ce)
+                    EmitChainTerminalOutcome(ce);
+                else if (!handledByChain && Volatile.Read(ref _stopped) == 0)
                     TranscriptionErrorReceived?.Invoke(errCode, errMsg, failedUtteranceId);
                 return false;
             }
@@ -2354,7 +2747,7 @@ public sealed class PersistentVoiceClient : IDisposable
                     return false;
                 CommittedTurnContext? boundContext = RecordCommittedItemIdLocked(itemId, ref evictedCts);
 
-                if (Volatile.Read(ref _running) != 0 && _outboundSenderOverride is null)
+                if (Volatile.Read(ref _running) != 0 && _outboundSenderOverride is null && !IsHybridPredictorLiveMode)
                 {
                     if (_pendingCommitAck.TryDequeue(out var ctx))
                     {
@@ -2402,6 +2795,8 @@ public sealed class PersistentVoiceClient : IDisposable
         TaskCompletionSource? completedToSignal = null;
         Dictionary<string, object?>? staleDropTelemetry = null;
         List<CancellationTokenSource>? deadlineCancels = null;
+        ChainTerminalEmission? chainTerminalToEmit = null;
+        bool shouldIsolateTaintedDormancy = false;
 
         bool skippedStaleTranscript = false;
         lock (_stateLock)
@@ -2548,7 +2943,22 @@ public sealed class PersistentVoiceClient : IDisposable
                         break;
                     }
 
-                    bool liveAudioLoopMode = Volatile.Read(ref _running) != 0 && _outboundSenderOverride is null;
+                    if (eventItemId is not null && _suppressedItemIds.Contains(eventItemId))
+                    {
+                        RemoveCommittedItemIdLocked(eventItemId);
+                        RecordFinishedItemIdLocked(eventItemId);
+                        if (_outboundSenderOverride is not null &&
+                            ConnectionState == VoiceConnectionState.Ready &&
+                            !IsLocalVadSpeakingLocked() &&
+                            !_serverVadSpeechActive)
+                        {
+                            ResetDirectDormancyTimerLocked();
+                        }
+                        shouldIsolateTaintedDormancy = ShouldIsolateTaintedGenerationIntoDormancyLocked();
+                        break;
+                    }
+
+                    bool liveAudioLoopMode = Volatile.Read(ref _running) != 0 && _outboundSenderOverride is null && !IsHybridPredictorLiveMode;
 
                     if (liveAudioLoopMode)
                     {
@@ -2561,7 +2971,8 @@ public sealed class PersistentVoiceClient : IDisposable
                         if (!_byItemId.TryGetValue(eventItemId, out var ctx))
                             break;
 
-                        var (_, turnContext) = ConsumeCompletedItemLocked(root, ref deadlineCancels);
+                        var (_, matchedSlot) = ConsumeCompletedItemLocked(root, ref deadlineCancels);
+                        var turnContext = matchedSlot?.Context;
                         _consecutiveCommitTimeouts = 0;
                         _timedOutCommitRecords.RemoveAll(static r => r.BoundItemId is null);
                         _completedItemIds.Add(eventItemId);
@@ -2633,7 +3044,35 @@ public sealed class PersistentVoiceClient : IDisposable
                     }
                     else
                     {
-                        var (resolvedItemId, turnContext) = ConsumeCompletedItemLocked(root, ref deadlineCancels);
+                        ulong? suppressedSeq = OldestSuppressedSequenceForCurrentGenerationLocked();
+                        var (resolvedItemId, matchedSlot) = ConsumeCompletedItemLocked(
+                            root,
+                            ref deadlineCancels,
+                            maxFallbackSequenceExclusive: suppressedSeq);
+
+                        if (matchedSlot is null && suppressedSeq is not null)
+                        {
+                            // PR #125 R2/R3: On a generation tainted by an unacknowledged suppressed/muted commit,
+                            // any completed event failing exact bound-itemID correlation and not matching an older
+                            // pre-suppression slot belongs to the suppressed commit — drop cleanly!
+                            if (!string.IsNullOrEmpty(resolvedItemId))
+                            {
+                                RecordFinishedItemIdLocked(resolvedItemId);
+                                RecordSuppressedItemIdLocked(resolvedItemId);
+                            }
+                            shouldIsolateTaintedDormancy = ShouldIsolateTaintedGenerationIntoDormancyLocked();
+                            if (!shouldIsolateTaintedDormancy &&
+                                _outboundSenderOverride is not null &&
+                                ConnectionState == VoiceConnectionState.Ready &&
+                                !IsLocalVadSpeakingLocked() &&
+                                !_serverVadSpeechActive)
+                            {
+                                ResetDirectDormancyTimerLocked();
+                            }
+                            break;
+                        }
+
+                        var turnContext = matchedSlot?.Context;
                         _consecutiveCommitTimeouts = 0;
                         _timedOutCommitRecords.RemoveAll(static r => r.BoundItemId is null);
                         if (!string.IsNullOrEmpty(resolvedItemId))
@@ -2653,7 +3092,6 @@ public sealed class PersistentVoiceClient : IDisposable
                             bool statusOk = statusElem.ValueKind == JsonValueKind.Undefined || GetString(root, "status") == "completed";
                             if (statusOk)
                             {
-                                MarkUtteranceCompletedLocked(turnContext?.UtteranceId ?? resolvedItemId);
                                 SpeechUtteranceMetrics? resolvedMetrics = turnContext?.Metrics;
                                 if (resolvedMetrics is null && _lastSpeechStoppedMetrics is not null)
                                 {
@@ -2663,6 +3101,40 @@ public sealed class PersistentVoiceClient : IDisposable
 
                                 string rawTranscript = GetString(root, "transcript") ?? string.Empty;
                                 string trimmed = rawTranscript.Trim();
+                                if (trimmed.Length > 0 && trimmed.Length <= MaxTranscriptChars &&
+                                    turnContext?.ShadowSnapshot is { } shadowSnapshot)
+                                {
+                                    shadowEvalToEmit = PartialASRShadowEvaluator.Evaluate(shadowSnapshot, trimmed, completedAt);
+                                    shadowEvalUtteranceId = !string.IsNullOrWhiteSpace(turnContext.UtteranceId)
+                                        ? turnContext.UtteranceId
+                                        : resolvedItemId;
+                                }
+
+                                // PR #125: Route continuation chain segment completion through unified ledger!
+                                if (matchedSlot is not null &&
+                                    TryResolveContinuationSegmentLocked(
+                                        matchedSlot.Token,
+                                        ContinuationSegment.Ready(
+                                            resolvedItemId,
+                                            matchedSlot.Commit.UtteranceId,
+                                            trimmed.Length <= MaxTranscriptChars ? trimmed : string.Empty,
+                                            resolvedMetrics),
+                                        ref serverDiscards,
+                                        out chainTerminalToEmit))
+                                {
+                                    shouldIsolateTaintedDormancy = ShouldIsolateTaintedGenerationIntoDormancyLocked();
+                                    if (!shouldIsolateTaintedDormancy &&
+                                        _outboundSenderOverride is not null &&
+                                        ConnectionState == VoiceConnectionState.Ready &&
+                                        !IsLocalVadSpeakingLocked() &&
+                                        !_serverVadSpeechActive)
+                                    {
+                                        ResetDirectDormancyTimerLocked();
+                                    }
+                                    break;
+                                }
+
+                                MarkUtteranceCompletedLocked(turnContext?.UtteranceId ?? resolvedItemId);
                                 if (trimmed.Length > 0 && trimmed.Length <= MaxTranscriptChars)
                                 {
                                     string canonicalUid = !string.IsNullOrWhiteSpace(turnContext?.UtteranceId)
@@ -2670,12 +3142,6 @@ public sealed class PersistentVoiceClient : IDisposable
                                         : (resolvedItemId.Length > 0 ? resolvedItemId : _telemetry.AllocateUtteranceId());
                                     if (resolvedItemId.Length > 0)
                                         StoreUtteranceAliasLocked(resolvedItemId, canonicalUid);
-
-                                    if (turnContext?.ShadowSnapshot is { } shadowSnapshot)
-                                    {
-                                        shadowEvalToEmit = PartialASRShadowEvaluator.Evaluate(shadowSnapshot, trimmed, completedAt);
-                                        shadowEvalUtteranceId = canonicalUid;
-                                    }
 
                                     completedToEmit = (resolvedItemId, trimmed, resolvedMetrics);
                                     toEmit = new VoiceTranscriptEvent(
@@ -2694,15 +3160,32 @@ public sealed class PersistentVoiceClient : IDisposable
                             }
                             else
                             {
-                                QueueDiscardLocked(ref serverDiscards, turnContext?.UtteranceId ?? resolvedItemId, SpeechDiscardReason.ServerError);
+                                bool chainFailed = matchedSlot is not null &&
+                                    TryResolveContinuationSegmentLocked(
+                                        matchedSlot.Token,
+                                        ContinuationSegment.Failed("status_not_completed", "Transcription status not completed", resolvedItemId),
+                                        ref serverDiscards,
+                                        out chainTerminalToEmit);
+                                if (!chainFailed)
+                                    QueueDiscardLocked(ref serverDiscards, turnContext?.UtteranceId ?? resolvedItemId, SpeechDiscardReason.ServerError);
                             }
                         }
                         else
                         {
-                            QueueDiscardLocked(ref serverDiscards, turnContext?.UtteranceId ?? resolvedItemId, SpeechDiscardReason.ServerError);
+                            var (errCode, errMsg) = ExtractErrorInfo(root, "Transcription failed");
+                            bool chainFailed = matchedSlot is not null &&
+                                TryResolveContinuationSegmentLocked(
+                                    matchedSlot.Token,
+                                    ContinuationSegment.Failed(errCode, errMsg, resolvedItemId),
+                                    ref serverDiscards,
+                                    out chainTerminalToEmit);
+                            if (!chainFailed)
+                                QueueDiscardLocked(ref serverDiscards, turnContext?.UtteranceId ?? resolvedItemId, SpeechDiscardReason.ServerError);
                         }
 
-                        if (_outboundSenderOverride is not null &&
+                        shouldIsolateTaintedDormancy = ShouldIsolateTaintedGenerationIntoDormancyLocked();
+                        if (!shouldIsolateTaintedDormancy &&
+                            _outboundSenderOverride is not null &&
                             ConnectionState == VoiceConnectionState.Ready &&
                             !IsLocalVadSpeakingLocked() &&
                             !_serverVadSpeechActive)
@@ -2716,6 +3199,14 @@ public sealed class PersistentVoiceClient : IDisposable
                 case TranscriptPrefix + "failed":
                 case TranscriptPrefix + "cancelled":
                 {
+                    if (eventItemId is not null && _suppressedItemIds.Contains(eventItemId))
+                    {
+                        RemoveCommittedItemIdLocked(eventItemId);
+                        RecordFinishedItemIdLocked(eventItemId);
+                        shouldIsolateTaintedDormancy = ShouldIsolateTaintedGenerationIntoDormancyLocked();
+                        break;
+                    }
+
                     if (ConsumeTimedOutRecordIfMatchingLocked(eventItemId) is not null)
                     {
                         if (eventItemId is not null)
@@ -2731,19 +3222,21 @@ public sealed class PersistentVoiceClient : IDisposable
                         break;
                     }
 
-                    bool consumedCommit = false;
+                    ulong? suppressedSeq = OldestSuppressedSequenceForCurrentGenerationLocked();
+                    PendingCommitSlot? removedSlot = null;
                     string? failedSlotUid = null;
                     if (eventItemId is not null)
                     {
                         _completedItemIds.Add(eventItemId);
                         RemoveCommittedItemIdLocked(eventItemId);
                         RecordFinishedItemIdLocked(eventItemId);
-                        var removedSlot = RemovePendingCommitSlotLocked(eventItemId, fallbackUnboundOldest: true, ref deadlineCancels);
+                        removedSlot = RemovePendingCommitSlotLocked(
+                            eventItemId,
+                            fallbackUnboundOldest: true,
+                            ref deadlineCancels,
+                            maxFallbackSequenceExclusive: suppressedSeq);
                         if (removedSlot is not null)
-                        {
-                            consumedCommit = true;
                             failedSlotUid = removedSlot.Context.UtteranceId;
-                        }
 
                         if (_byItemId.Remove(eventItemId, out var ctx))
                         {
@@ -2752,19 +3245,42 @@ public sealed class PersistentVoiceClient : IDisposable
                             completedToSignal = ctx.CompletedTcs;
                         }
                     }
-                    else if (RemoveOldestPendingCommitSlotLocked(unboundOnly: false, ref deadlineCancels) is { } oldestRemoved)
+                    else
                     {
-                        consumedCommit = true;
-                        failedSlotUid = oldestRemoved.Context.UtteranceId;
+                        removedSlot = RemoveOldestPendingCommitSlotLocked(
+                            unboundOnly: false,
+                            ref deadlineCancels,
+                            maxSequenceExclusive: suppressedSeq);
+                        if (removedSlot is not null)
+                            failedSlotUid = removedSlot.Context.UtteranceId;
                     }
 
-                    if (!consumedCommit && !IsLocalVadSpeakingLocked() && !_serverVadSpeechActive)
+                    if (removedSlot is null && suppressedSeq is not null)
+                    {
+                        if (eventItemId is not null)
+                            RecordSuppressedItemIdLocked(eventItemId);
+                        shouldIsolateTaintedDormancy = ShouldIsolateTaintedGenerationIntoDormancyLocked();
+                        break;
+                    }
+
+                    if (removedSlot is null && !IsLocalVadSpeakingLocked() && !_serverVadSpeechActive)
                         _activeShadow.Reset();
+
+                    var (errCode, errMsg) = ExtractErrorInfo(root, "Transcription failed");
+                    if (removedSlot is not null &&
+                        TryResolveContinuationSegmentLocked(
+                            removedSlot.Token,
+                            ContinuationSegment.Failed(errCode, errMsg, eventItemId),
+                            ref serverDiscards,
+                            out chainTerminalToEmit))
+                    {
+                        shouldIsolateTaintedDormancy = ShouldIsolateTaintedGenerationIntoDormancyLocked();
+                        break;
+                    }
 
                     if (failedSlotUid is not null)
                         QueueDiscardLocked(ref serverDiscards, failedSlotUid, SpeechDiscardReason.ServerError);
 
-                    var (errCode, errMsg) = ExtractErrorInfo(root, "Transcription failed");
                     errorToEmit = (errCode, errMsg, eventItemId);
                     break;
                 }
@@ -2776,6 +3292,12 @@ public sealed class PersistentVoiceClient : IDisposable
         if (staleDropTelemetry is not null)
             _telemetry.RecordEvent("voice.asr_stale_final_dropped", 0, staleDropTelemetry);
         EmitDiscards(serverDiscards);
+
+        if (chainTerminalToEmit is { } chainTerminal)
+            EmitChainTerminalOutcome(chainTerminal);
+
+        if (shouldIsolateTaintedDormancy)
+            TriggerTaintedGenerationDormancyIsolation();
 
         if (Volatile.Read(ref _stopped) == 0)
         {
@@ -3049,22 +3571,37 @@ public sealed class PersistentVoiceClient : IDisposable
         Channel<OutboundCommand>? outbound;
         string? toCancel = null;
         List<(string Uid, SpeechDiscardReason Reason)>? muteDiscards = null;
+        List<CancellationTokenSource>? muteDeadlineCancels = null;
 
         lock (_stateLock)
         {
+            unchecked { _audioBufferClearEpoch++; }
             ClearPreRollLocked();
+            _hybridVad?.Reset();
             _activeShadow.Reset();
             _localAudioLoopSpeaking = false;
             _localAudioLoopTrailingSilenceMs = 0.0;
             _localAudioLoopUtteranceMetrics = null;
             outbound = _activeOutboundChannel;
 
+            var cancelledChainUids = CancelAllActiveContinuationChainsLocked(
+                SpeechDiscardReason.Cleared,
+                ref muteDeadlineCancels,
+                ref muteDiscards);
+            if (_activeDirectUtteranceId is not null)
+            {
+                if (!cancelledChainUids.Contains(_activeDirectUtteranceId))
+                    QueueDiscardLocked(ref muteDiscards, _activeDirectUtteranceId, SpeechDiscardReason.Cleared);
+                _activeDirectUtteranceId = null;
+            }
+
             if (_currentAudioUtteranceId != null)
             {
                 toCancel = _currentAudioUtteranceId;
                 _cancelledUtteranceIds.Add(toCancel);
                 _locallyDiscardedUtteranceIds.Add(toCancel);
-                QueueDiscardLocked(ref muteDiscards, toCancel, SpeechDiscardReason.Cleared);
+                if (!cancelledChainUids.Contains(toCancel))
+                    QueueDiscardLocked(ref muteDiscards, toCancel, SpeechDiscardReason.Cleared);
                 _currentAudioUtteranceId = null;
             }
 
@@ -3089,6 +3626,7 @@ public sealed class PersistentVoiceClient : IDisposable
                 _retryingPreRollSocketGen = -1;
             }
         }
+        CancelAllCts(muteDeadlineCancels);
         EmitDiscards(muteDiscards);
 
         if (toCancel != null && outbound != null)
@@ -3204,7 +3742,7 @@ public sealed class PersistentVoiceClient : IDisposable
 
     private string? UpdateShadowStateForClientVadDecisionLocked(HybridVadDecision decision, double now)
     {
-        if (decision.DidStartSpeech)
+        if (decision.DidStartSpeech || decision.DidContinueAfterTentativeCommit)
         {
             _activeShadow.Reset();
             _activeShadow.RecordVoicedFrame(now);
@@ -3352,7 +3890,8 @@ public sealed class PersistentVoiceClient : IDisposable
             DeadlineSeconds: deadlineSeconds,
             CommitReason: commitReason);
 
-        var slot = new PendingCommitSlot(token, commit, context, deadlineCts: null);
+        unchecked { _nextCommitSequence++; }
+        var slot = new PendingCommitSlot(token, _nextCommitSequence, commit, context, deadlineCts: null);
         _pendingCommitSlots.Add(slot);
         if (normalizedPrebound is not null)
             StoreUtteranceAliasLocked(normalizedPrebound, context.UtteranceId);
@@ -3369,6 +3908,14 @@ public sealed class PersistentVoiceClient : IDisposable
                 evictedCancels ??= [];
                 evictedCancels.Add(c);
             }
+            // Playbook A Risk #4: If an evicted slot belonged to a continuation chain, settle it cleanly
+            // instead of leaving a permanently Pending orphan segment!
+            List<(string Uid, SpeechDiscardReason Reason)>? evictedDiscards = null;
+            _ = TryResolveContinuationSegmentLocked(
+                evicted.Token,
+                ContinuationSegment.Failed("slot_evicted", "Pending commit slot evicted at capacity", evicted.BoundItemId),
+                ref evictedDiscards,
+                out _);
         }
     }
 
@@ -3475,11 +4022,15 @@ public sealed class PersistentVoiceClient : IDisposable
         return cancelledStreaming;
     }
 
-    private PendingCommitSlot? RemovePendingCommitSlotByTokenLocked(Guid token, ref List<CancellationTokenSource>? toCancel)
+    private PendingCommitSlot? RemovePendingCommitSlotByTokenLocked(
+        Guid token,
+        ref List<CancellationTokenSource>? toCancel,
+        ulong? expectedGeneration = null)
     {
         for (int i = 0; i < _pendingCommitSlots.Count; i++)
         {
-            if (_pendingCommitSlots[i].Token == token)
+            if (_pendingCommitSlots[i].Token == token &&
+                (expectedGeneration is null || _pendingCommitSlots[i].Commit.ConnectionGeneration == expectedGeneration.Value))
             {
                 var slot = _pendingCommitSlots[i];
                 _pendingCommitSlots.RemoveAt(i);
@@ -3497,7 +4048,8 @@ public sealed class PersistentVoiceClient : IDisposable
     private PendingCommitSlot? RemovePendingCommitSlotLocked(
         string itemId,
         bool fallbackUnboundOldest,
-        ref List<CancellationTokenSource>? toCancel)
+        ref List<CancellationTokenSource>? toCancel,
+        ulong? maxFallbackSequenceExclusive = null)
     {
         for (int i = 0; i < _pendingCommitSlots.Count; i++)
         {
@@ -3514,10 +4066,15 @@ public sealed class PersistentVoiceClient : IDisposable
                 return s;
             }
         }
-        return fallbackUnboundOldest ? RemoveOldestPendingCommitSlotLocked(unboundOnly: true, ref toCancel) : null;
+        return fallbackUnboundOldest
+            ? RemoveOldestPendingCommitSlotLocked(unboundOnly: true, ref toCancel, maxFallbackSequenceExclusive)
+            : null;
     }
 
-    private PendingCommitSlot? RemoveOldestPendingCommitSlotLocked(bool unboundOnly, ref List<CancellationTokenSource>? toCancel)
+    private PendingCommitSlot? RemoveOldestPendingCommitSlotLocked(
+        bool unboundOnly,
+        ref List<CancellationTokenSource>? toCancel,
+        ulong? maxSequenceExclusive = null)
     {
         int idx = -1;
         if (unboundOnly)
@@ -3536,6 +4093,8 @@ public sealed class PersistentVoiceClient : IDisposable
             idx = 0;
         }
         if (idx < 0)
+            return null;
+        if (maxSequenceExclusive is { } cap && _pendingCommitSlots[idx].CommitSequence >= cap)
             return null;
         var slot = _pendingCommitSlots[idx];
         _pendingCommitSlots.RemoveAt(idx);
@@ -3656,6 +4215,8 @@ public sealed class PersistentVoiceClient : IDisposable
         Dictionary<string, object?>? timeoutFields = null;
         Dictionary<string, object?>? recoveryFields = null;
         var timedOutNotifications = new List<(string UtteranceId, string? ItemId, ulong Gen, double ElapsedMs)>();
+        List<(string Uid, SpeechDiscardReason Reason)>? timeoutDiscards = null;
+        ChainTerminalEmission? chainTimeoutTerminal = null;
         IVoiceSocketAdapter? socketToClose = null;
         CancellationTokenSource? socketCtsToClose = null;
         Task? receiveTaskToWait = null;
@@ -3677,7 +4238,7 @@ public sealed class PersistentVoiceClient : IDisposable
                 return;
             }
 
-            var slot = RemovePendingCommitSlotByTokenLocked(token, ref toCancel);
+            var slot = RemovePendingCommitSlotByTokenLocked(token, ref toCancel, expectedGeneration: commitGeneration);
             if (slot is null)
                 return;
 
@@ -3687,8 +4248,6 @@ public sealed class PersistentVoiceClient : IDisposable
                 RemoveCommittedItemIdLocked(slot.BoundItemId);
                 RecordFinishedItemIdLocked(slot.BoundItemId);
             }
-            // PR #114 Round-1 P1 #1/#2: Settle live UtteranceContext alongside slot timeout so _byItemId/_pendingCommitAck never leak!
-            SettleTimedOutUtteranceContextLocked(slot.Commit.UtteranceId, slot.BoundItemId);
 
             RecordTimedOutCommitLocked(new TimedOutCommitRecord(
                 slot.Token,
@@ -3716,7 +4275,18 @@ public sealed class PersistentVoiceClient : IDisposable
             if (!string.IsNullOrEmpty(slot.Commit.CommitReason))
                 timeoutFields["commit_reason"] = slot.Commit.CommitReason;
 
-            timedOutNotifications.Add((slot.Commit.UtteranceId, slot.BoundItemId, slot.Commit.ConnectionGeneration, elapsedMs));
+            // Playbook A Risk #4: Resolve continuation chain segment strictly by token WITHOUT calling
+            // UID-wide SettleTimedOutUtteranceContextLocked (which would damage sibling segments!).
+            bool handledByChain = TryResolveContinuationSegmentLocked(
+                slot.Token,
+                ContinuationSegment.TimedOut(slot.Commit.UtteranceId, slot.BoundItemId, slot.Commit.ConnectionGeneration, elapsedMs),
+                ref timeoutDiscards,
+                out chainTimeoutTerminal);
+            if (!handledByChain)
+            {
+                SettleTimedOutUtteranceContextLocked(slot.Commit.UtteranceId, slot.BoundItemId);
+                timedOutNotifications.Add((slot.Commit.UtteranceId, slot.BoundItemId, slot.Commit.ConnectionGeneration, elapsedMs));
+            }
 
             bool wasUnacknowledged = slot.BoundItemId is null;
             bool thresholdReached = _stallRecoveryTimeoutThreshold > 0 &&
@@ -3743,10 +4313,13 @@ public sealed class PersistentVoiceClient : IDisposable
         }
 
         CancelAllCts(toCancel);
+        EmitDiscards(timeoutDiscards);
         if (timeoutFields is not null)
             _telemetry.RecordEvent("voice.asr_final_timeout", 0, timeoutFields);
         if (recoveryFields is not null)
             _telemetry.RecordEvent("voice.asr_stall_recovery_triggered", 0, recoveryFields);
+        if (chainTimeoutTerminal is { } ctTerminal)
+            EmitChainTerminalOutcome(ctTerminal);
 
         if (Volatile.Read(ref _stopped) == 0 && Volatile.Read(ref _disposed) == 0)
         {
@@ -3845,6 +4418,28 @@ public sealed class PersistentVoiceClient : IDisposable
         if (SettleAllLiveUtteranceContextsOnRecoveryLocked() is { } cancelledStreaming)
             notifications.Add((cancelledStreaming.UtteranceId, cancelledStreaming.ItemId, previousGen, 0.0));
 
+        // PR #125: Settle all continuation chains owned by `previousGen` so no pending chain orphans after stall recovery!
+        var handledChainTokens = new HashSet<Guid>();
+        for (int i = _continuationChains.Count - 1; i >= 0; i--)
+        {
+            var chain = _continuationChains[i];
+            if (chain.ConnectionGeneration != previousGen)
+                continue;
+            _continuationChains.RemoveAt(i);
+            if (chain.IsActiveCapture &&
+                string.Equals(_activeDirectUtteranceId, chain.TelemetryUtteranceId, StringComparison.Ordinal))
+            {
+                _hybridVad?.Reset();
+                _activeShadow.Reset();
+                _activeDirectUtteranceId = null;
+            }
+            foreach (Guid t in chain.PendingSlotTokens())
+                handledChainTokens.Add(t);
+            string stopId = chain.TelemetryUtteranceId ?? chain.StoppedUtteranceId ?? chain.LatestTentativeUtteranceId ?? string.Empty;
+            double chainElapsed = chain.LatestTentativeCommittedAt is { } ca ? Math.Max(0.0, (now - ca) * 1000.0) : 0.0;
+            notifications.Add((stopId, null, previousGen, chainElapsed));
+        }
+
         for (int i = _pendingCommitSlots.Count - 1; i >= 0; i--)
         {
             var slot = _pendingCommitSlots[i];
@@ -3862,6 +4457,8 @@ public sealed class PersistentVoiceClient : IDisposable
                 RecordFinishedItemIdLocked(slot.BoundItemId);
                 RecordTimedOutItemIdLocked(slot.BoundItemId);
             }
+            if (handledChainTokens.Contains(slot.Token))
+                continue;
             double elapsedMs = Math.Max(0.0, (now - slot.Commit.CommitMonotonicTime) * 1000.0);
             notifications.Add((slot.Commit.UtteranceId, slot.BoundItemId, previousGen, elapsedMs));
         }
@@ -3996,6 +4593,35 @@ public sealed class PersistentVoiceClient : IDisposable
 
     private CommittedTurnContext? RecordCommittedItemIdLocked(string itemId, ref List<CancellationTokenSource>? evictedCancels)
     {
+        if (_suppressedItemIds.Contains(itemId))
+            return null;
+
+        // Playbook A Risk #1: Check if an earlier unacknowledged muted/suppressed commit on this generation
+        // precedes the oldest unbound active slot. If so, consume this delayed server ACK onto `_suppressedItemIds`
+        // so it can NEVER bind a younger live slot!
+        ulong? suppressedSeq = OldestSuppressedSequenceForCurrentGenerationLocked();
+        if (suppressedSeq is { } cap && _pendingSuppressedUnboundAckCount > 0)
+        {
+            bool hasPreSuppressionUnbound = false;
+            for (int i = 0; i < _pendingCommitSlots.Count; i++)
+            {
+                if (_pendingCommitSlots[i].BoundItemId is null &&
+                    _pendingCommitSlots[i].Commit.ConnectionGeneration == _connectionGeneration &&
+                    _pendingCommitSlots[i].CommitSequence < cap)
+                {
+                    hasPreSuppressionUnbound = true;
+                    break;
+                }
+            }
+            if (!hasPreSuppressionUnbound)
+            {
+                _pendingSuppressedUnboundAckCount = Math.Max(0, _pendingSuppressedUnboundAckCount - 1);
+                RecordSuppressedItemIdLocked(itemId);
+                RecordFinishedItemIdLocked(itemId);
+                return null;
+            }
+        }
+
         _lastCommittedItemId = itemId;
         if (!_committedItemIds.Contains(itemId))
             _committedItemIds.Add(itemId);
@@ -4057,9 +4683,10 @@ public sealed class PersistentVoiceClient : IDisposable
             _committedItemIds.RemoveAt(idx);
     }
 
-    private (string ItemId, CommittedTurnContext? Context) ConsumeCompletedItemLocked(
+    private (string ItemId, PendingCommitSlot? Slot) ConsumeCompletedItemLocked(
         JsonElement root,
-        ref List<CancellationTokenSource>? toCancel)
+        ref List<CancellationTokenSource>? toCancel,
+        ulong? maxFallbackSequenceExclusive = null)
     {
         string? explicitId = NormalizeItemId(GetString(root, "item_id"));
         string itemId;
@@ -4079,16 +4706,16 @@ public sealed class PersistentVoiceClient : IDisposable
         }
 
         if (itemId.Length > 0 &&
-            RemovePendingCommitSlotLocked(itemId, fallbackUnboundOldest: true, ref toCancel) is { } matched)
+            RemovePendingCommitSlotLocked(itemId, fallbackUnboundOldest: true, ref toCancel, maxFallbackSequenceExclusive) is { } matched)
         {
             StoreUtteranceAliasLocked(itemId, matched.Context.UtteranceId);
-            return (itemId, matched.Context);
+            return (itemId, matched);
         }
 
         if (itemId.Length == 0 &&
-            RemoveOldestPendingCommitSlotLocked(unboundOnly: false, ref toCancel) is { } oldest)
+            RemoveOldestPendingCommitSlotLocked(unboundOnly: false, ref toCancel, maxFallbackSequenceExclusive) is { } oldest)
         {
-            return (itemId, oldest.Context);
+            return (itemId, oldest);
         }
 
         return (itemId, null);
@@ -4202,10 +4829,14 @@ public sealed class PersistentVoiceClient : IDisposable
         SpeechDiscardReason reason,
         string? excludeRetryingUid = null)
     {
+        unchecked { _audioBufferClearEpoch++; }
+        var notifiedUids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var slot in _pendingCommitSlots)
         {
-            if (string.IsNullOrEmpty(excludeRetryingUid) ||
-                !string.Equals(slot.Context.UtteranceId, excludeRetryingUid, StringComparison.Ordinal))
+            if ((string.IsNullOrEmpty(excludeRetryingUid) ||
+                !string.Equals(slot.Context.UtteranceId, excludeRetryingUid, StringComparison.Ordinal)) &&
+                !string.IsNullOrEmpty(slot.Context.UtteranceId) &&
+                notifiedUids.Add(slot.Context.UtteranceId))
             {
                 QueueDiscardLocked(ref discards, slot.Context.UtteranceId, reason);
             }
@@ -4215,14 +4846,31 @@ public sealed class PersistentVoiceClient : IDisposable
                 toCancel.Add(c);
             }
         }
-        if (string.IsNullOrEmpty(excludeRetryingUid) ||
-            !string.Equals(_activeDirectUtteranceId, excludeRetryingUid, StringComparison.Ordinal))
+        foreach (var chain in _continuationChains)
+        {
+            if (!string.IsNullOrEmpty(chain.TelemetryUtteranceId) &&
+                (string.IsNullOrEmpty(excludeRetryingUid) ||
+                 !string.Equals(chain.TelemetryUtteranceId, excludeRetryingUid, StringComparison.Ordinal)) &&
+                notifiedUids.Add(chain.TelemetryUtteranceId))
+            {
+                QueueDiscardLocked(ref discards, chain.TelemetryUtteranceId, reason);
+            }
+        }
+        _continuationChains.Clear();
+        if (!string.IsNullOrEmpty(_activeDirectUtteranceId) &&
+            (string.IsNullOrEmpty(excludeRetryingUid) ||
+             !string.Equals(_activeDirectUtteranceId, excludeRetryingUid, StringComparison.Ordinal)) &&
+            notifiedUids.Add(_activeDirectUtteranceId))
         {
             QueueDiscardLocked(ref discards, _activeDirectUtteranceId, reason);
         }
         _pendingCommitSlots.Clear();
         _committedItemIds.Clear();
         _recentlyFinishedItemIds.Clear();
+        _suppressedItemIds.Clear();
+        _suppressedItemIdOrder.Clear();
+        _oldestUnacknowledgedSuppressedCommit = null;
+        _pendingSuppressedUnboundAckCount = 0;
         _timedOutCommitRecords.Clear();
         _timedOutItemIds.Clear();
         _timedOutItemIdOrder.Clear();
@@ -4301,6 +4949,7 @@ public sealed class PersistentVoiceClient : IDisposable
         return _pendingCommitSlots.Any(s => string.Equals(s.BoundItemId, itemId, StringComparison.Ordinal))
             || _committedItemIds.Contains(itemId)
             || _recentlyFinishedItemIds.Contains(itemId)
+            || _suppressedItemIds.Contains(itemId)
             || _timedOutItemIds.Contains(itemId);
     }
 
@@ -4759,13 +5408,15 @@ public sealed class PersistentVoiceClient : IDisposable
 
     private sealed class PendingCommitSlot(
         Guid token,
+        ulong commitSequence,
         PendingAsrCommit commit,
         CommittedTurnContext context,
         CancellationTokenSource? deadlineCts)
     {
         public Guid Token { get; } = token;
+        public ulong CommitSequence { get; } = commitSequence;
         public PendingAsrCommit Commit { get; set; } = commit;
-        public CommittedTurnContext Context { get; } = context;
+        public CommittedTurnContext Context { get; set; } = context;
         public CancellationTokenSource? DeadlineCts { get; set; } = deadlineCts;
         public string? BoundItemId => Commit.ItemId;
     }

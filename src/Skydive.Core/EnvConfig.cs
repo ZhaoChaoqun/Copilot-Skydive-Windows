@@ -38,6 +38,7 @@ public static class SkydiveEnvConfig
     public const string SmartTurnRecheckIntervalMsEnvVar = "SKYDIVE_SMART_TURN_RECHECK_INTERVAL_MS";
     public const string SmartTurnEarlyMinSilenceMsEnvVar = "SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS";
     public const string SmartTurnEarlyThresholdEnvVar = "SKYDIVE_SMART_TURN_EARLY_THRESHOLD";
+    public const string SmartTurnTentativeCommitMsEnvVar = "SKYDIVE_SMART_TURN_TENTATIVE_COMMIT_MS";
     public const string SmartTurnShadowProbesEnvVar = "SKYDIVE_SMART_TURN_SHADOW_PROBES";
     public const string AsrFinalTimeoutSecondsEnvVar = "SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS";
     public const string KvWarmupEnvVar = "SKYDIVE_KV_WARMUP";
@@ -69,6 +70,8 @@ public static class SkydiveEnvConfig
     public const int DefaultSmartTurnEarlyMinSilenceMs = 380;
     /// <summary>High-confidence completion probability threshold in [0, 1] required for early stepped Smart-Turn commits (PR #113: calibrated to 0.91).</summary>
     public const double DefaultSmartTurnEarlyThreshold = 0.91;
+    /// <summary>Trailing silence (ms) at which a tentative cloud ASR commit starts while keeping the parallel continuation guard active until SmartTurnMaxSilenceMs (PR #125; 0 disables).</summary>
+    public const int DefaultSmartTurnTentativeCommitMs = 800;
     /// <summary>Opt-in observation-only passive 240ms/320ms Smart-Turn shadow telemetry probes (PR #113, default false).</summary>
     public const bool DefaultSmartTurnShadowProbesEnabled = false;
     /// <summary>Default per-utterance deadline (seconds) waiting for an ASR completed Final after commit (PR #114).</summary>
@@ -592,6 +595,36 @@ public static class SkydiveEnvConfig
 
     public static int ResolveSmartTurnEarlyMinSilenceMs(Func<string, string?>? envReader = null) =>
         ResolveSmartTurnEarlyMinSilenceMsOverride(envReader) ?? DefaultSmartTurnEarlyMinSilenceMs;
+
+    /// <summary>
+    /// Explicit environment override for <c>SKYDIVE_SMART_TURN_TENTATIVE_COMMIT_MS</c>, or <c>null</c> when unset/invalid.
+    /// Accepts <c>"0"</c>, <c>"off"</c>, <c>"false"</c>, <c>"none"</c>, or <c>"disabled"</c> to disable tentative ASR commits cleanly (PR #125).
+    /// </summary>
+    public static int? ResolveSmartTurnTentativeCommitMsOverride(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(SmartTurnTentativeCommitMsEnvVar);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        string trimmed = raw.Trim();
+        switch (trimmed.ToLowerInvariant())
+        {
+            case "0":
+            case "off":
+            case "false":
+            case "none":
+            case "disabled":
+                return 0;
+            default:
+                if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) && parsed >= 0)
+                    return parsed;
+                return null;
+        }
+    }
+
+    public static int ResolveSmartTurnTentativeCommitMs(Func<string, string?>? envReader = null) =>
+        ResolveSmartTurnTentativeCommitMsOverride(envReader) ?? DefaultSmartTurnTentativeCommitMs;
 
     /// <summary>
     /// Explicit environment override for <c>SKYDIVE_SMART_TURN_EARLY_THRESHOLD</c>, clamped to <c>[0, 1]</c>,

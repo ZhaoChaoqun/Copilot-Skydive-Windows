@@ -132,7 +132,15 @@ public sealed class VoicePartialTranscriptTracker
         lock (_gate)
         {
             if (!string.IsNullOrWhiteSpace(itemId))
-                _activePartialItemId = itemId.Trim();
+            {
+                string trimmed = itemId.Trim();
+                if (_activePartialItemId is not null &&
+                    !string.Equals(_activePartialItemId, trimmed, StringComparison.Ordinal))
+                {
+                    _buffer.Reset();
+                }
+                _activePartialItemId = trimmed;
+            }
             return _buffer.ApplyIntermediate(text);
         }
     }
@@ -142,7 +150,15 @@ public sealed class VoicePartialTranscriptTracker
         lock (_gate)
         {
             if (!string.IsNullOrWhiteSpace(itemId))
-                _activePartialItemId = itemId.Trim();
+            {
+                string trimmed = itemId.Trim();
+                if (_activePartialItemId is not null &&
+                    !string.Equals(_activePartialItemId, trimmed, StringComparison.Ordinal))
+                {
+                    _buffer.Reset();
+                }
+                _activePartialItemId = trimmed;
+            }
             return _buffer.ApplyDelta(text);
         }
     }

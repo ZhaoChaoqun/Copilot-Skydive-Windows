@@ -131,6 +131,7 @@ public sealed class HybridVadConfiguration
     public const int DefaultSmartTurnRecheckIntervalMs = SkydiveEnvConfig.DefaultSmartTurnRecheckIntervalMs;
     public const int DefaultEarlySmartTurnMinSilenceMs = SkydiveEnvConfig.DefaultSmartTurnEarlyMinSilenceMs;
     public const double DefaultEarlySmartTurnThreshold = SkydiveEnvConfig.DefaultSmartTurnEarlyThreshold;
+    public const int DefaultSmartTurnTentativeCommitMs = SkydiveEnvConfig.DefaultSmartTurnTentativeCommitMs;
     public const bool DefaultSmartTurnShadowProbesEnabled = SkydiveEnvConfig.DefaultSmartTurnShadowProbesEnabled;
     public static readonly (int First, int Second) ShadowProbeMilestonesMs = (240, 320);
 
@@ -185,6 +186,12 @@ public sealed class HybridVadConfiguration
     /// </summary>
     public bool SmartTurnShadowProbesEnabled { get; init; } = DefaultSmartTurnShadowProbesEnabled;
     public int SmartTurnMaxSilenceMs { get; init; } = 1200;
+    /// <summary>
+    /// Trailing silence duration (ms) at which a tentative cloud ASR commit starts while keeping the
+    /// parallel continuation guard active until <see cref="SmartTurnMaxSilenceMs"/> (default <c>800</c> ms; <c>0</c> disables).
+    /// Active strictly when <c>SmartTurnProbeSilenceMs &lt; SmartTurnTentativeCommitMs &lt; SmartTurnMaxSilenceMs</c> (PR #125).
+    /// </summary>
+    public int SmartTurnTentativeCommitMs { get; init; } = DefaultSmartTurnTentativeCommitMs;
     public float SileroStartThreshold { get; init; } = 0.50f;
     public float SileroStopThreshold { get; init; } = 0.35f;
     public int NeuralMinSpeechMs { get; init; } = 80;
@@ -197,12 +204,19 @@ public sealed class HybridVadConfiguration
     public int ClampedSmartTurnProbeSilenceMs => Math.Max(0, SmartTurnProbeSilenceMs);
     public int ClampedSmartTurnRecheckIntervalMs => Math.Max(1, SmartTurnRecheckIntervalMs);
     public int ClampedEarlySmartTurnMinSilenceMs => Math.Max(0, EarlySmartTurnMinSilenceMs);
+    public int ClampedSmartTurnMaxSilenceMs => Math.Max(ClampedSmartTurnProbeSilenceMs, Math.Max(0, SmartTurnMaxSilenceMs));
+    public int ClampedSmartTurnTentativeCommitMs => Math.Max(0, SmartTurnTentativeCommitMs);
     public double ClampedSmartTurnThreshold =>
         double.IsFinite(SmartTurnThreshold) ? Math.Clamp(SmartTurnThreshold, 0.0, 1.0) : 0.50;
 
     /// <summary>Whether stepped early Smart-Turn probing is active (<c>0 &lt; EarlySmartTurnMinSilenceMs &lt; SmartTurnProbeSilenceMs</c>).</summary>
     public bool HasEarlySteppedProbe =>
         ClampedEarlySmartTurnMinSilenceMs > 0 && ClampedEarlySmartTurnMinSilenceMs < ClampedSmartTurnProbeSilenceMs;
+
+    /// <summary>Whether decoupled tentative ASR commit + parallel continuation guard is active (<c>SmartTurnProbeSilenceMs &lt; SmartTurnTentativeCommitMs &lt; SmartTurnMaxSilenceMs</c>, PR #125).</summary>
+    public bool HasTentativeCommit =>
+        ClampedSmartTurnTentativeCommitMs > ClampedSmartTurnProbeSilenceMs &&
+        ClampedSmartTurnTentativeCommitMs < ClampedSmartTurnMaxSilenceMs;
 
     /// <summary>Effective high-confidence threshold applied during the early stepped zone, never lower than <see cref="ClampedSmartTurnThreshold"/>.</summary>
     public double EffectiveEarlySmartTurnThreshold => EarlySmartTurnThreshold;
@@ -233,6 +247,7 @@ public sealed class HybridVadConfiguration
         int earlyMinMs = baseConfig.EarlySmartTurnMinSilenceMs;
         double? earlyThresholdOverride = baseConfig._earlySmartTurnThresholdOverride;
         bool shadowProbesEnabled = baseConfig.SmartTurnShadowProbesEnabled;
+        int tentativeCommitMs = baseConfig.SmartTurnTentativeCommitMs;
         bool changed = false;
 
         if (probeSilenceMs == DefaultSmartTurnProbeSilenceMs &&
@@ -272,6 +287,13 @@ public sealed class HybridVadConfiguration
             changed = true;
         }
 
+        if (tentativeCommitMs == DefaultSmartTurnTentativeCommitMs &&
+            SkydiveEnvConfig.ResolveSmartTurnTentativeCommitMsOverride(envReader) is { } envTentativeMs)
+        {
+            tentativeCommitMs = envTentativeMs;
+            changed = true;
+        }
+
         if (!changed)
             return baseConfig;
 
@@ -293,6 +315,7 @@ public sealed class HybridVadConfiguration
             EarlySmartTurnMinSilenceMs = Math.Max(0, earlyMinMs),
             SmartTurnShadowProbesEnabled = shadowProbesEnabled,
             SmartTurnMaxSilenceMs = Math.Max(Math.Max(0, probeSilenceMs), Math.Max(0, maxSilenceMs)),
+            SmartTurnTentativeCommitMs = Math.Max(0, tentativeCommitMs),
             SileroStartThreshold = baseConfig.SileroStartThreshold,
             SileroStopThreshold = baseConfig.SileroStopThreshold,
             NeuralMinSpeechMs = baseConfig.NeuralMinSpeechMs,
@@ -328,7 +351,11 @@ public sealed record HybridVadDecision(
     SpeechUtteranceMetrics? UtteranceMetrics = null,
     bool RejectedAsFarField = false,
     SmartTurnShadowProbe? SmartTurnShadowProbe = null,
-    SmartTurnShadowTelemetry? SmartTurnShadowTelemetry = null);
+    SmartTurnShadowTelemetry? SmartTurnShadowTelemetry = null,
+    bool ShouldTentativeCommit = false,
+    bool DidPromoteTentativeCommit = false,
+    bool DidContinueAfterTentativeCommit = false,
+    double? TentativeResumePauseMs = null);
 
 /// <summary>
 /// 3-stage local Voice Activity &amp; End-of-Utterance detector for 24 kHz mono PCM16 frames
@@ -342,11 +369,13 @@ public sealed class HybridVoiceActivityDetector
 {
     private readonly object _gate = new();
     private readonly Queue<byte[]> _preRoll = new();
+    private readonly Queue<byte[]> _tentativeGuardPreRoll = new();
     private readonly List<byte[]> _pendingOnsetChunks = [];
     private readonly List<double> _pendingOnsetFrameRms = [];
     private readonly List<byte> _turnAudioBytes = [];
 
     private bool _isSpeaking;
+    private bool _tentativeCommitActive;
     private double _speechDurationMs;
     private double _trailingSilenceMs;
     private double _turnDurationMs;
@@ -378,6 +407,7 @@ public sealed class HybridVoiceActivityDetector
     }
 
     public bool IsSpeaking { get { lock (_gate) return _isSpeaking; } }
+    public bool IsTentativeCommitActive { get { lock (_gate) return _tentativeCommitActive; } }
     public double SpeechDurationMs { get { lock (_gate) return _speechDurationMs; } }
     public double TrailingSilenceMs { get { lock (_gate) return _trailingSilenceMs; } }
     public double TurnDurationMs { get { lock (_gate) return _turnDurationMs; } }
@@ -520,6 +550,10 @@ public sealed class HybridVoiceActivityDetector
             bool shouldCommit = false;
             bool shouldClearBuffer = false;
             bool rejectedAsFarField = false;
+            bool shouldTentativeCommit = false;
+            bool didPromoteTentativeCommit = false;
+            bool didContinueAfterTentativeCommit = false;
+            double? tentativeResumePauseMs = null;
             double? discardedSpeechMs = null;
             int? minSpeechThresholdMs = null;
             SpeechUtteranceMetrics? utteranceMetrics = null;
@@ -616,19 +650,41 @@ public sealed class HybridVoiceActivityDetector
                 {
                     if (_trailingSilenceMs > 0.0)
                         smartTurnShadowTelemetry = TakeStreakShadowTelemetryLocked(didResume: true);
-                    _speechDurationMs += chunkDurationMs;
+                    if (_tentativeCommitActive)
+                    {
+                        // PR #125: Voiced resumption inside [tentativeCommitMs, maxSilenceMs) guard window.
+                        // Flush buffered guard silence + new frame as segment 2, resetting segment-level speech
+                        // duration and RMS while preserving cumulative _turnDurationMs and _turnAudioBytes!
+                        didContinueAfterTentativeCommit = true;
+                        tentativeResumePauseMs = _trailingSilenceMs;
+                        _tentativeCommitActive = false;
+                        while (_tentativeGuardPreRoll.Count > 0)
+                            chunksToSend.Add(_tentativeGuardPreRoll.Dequeue());
+                        _speechDurationMs = chunkDurationMs;
+                        _utterancePeakRms = rms;
+                        _utteranceRmsSum = rms;
+                        _utteranceSpeechFrameCount = 1;
+                    }
+                    else
+                    {
+                        _speechDurationMs += chunkDurationMs;
+                        _utterancePeakRms = Math.Max(_utterancePeakRms, rms);
+                        _utteranceRmsSum += rms;
+                        _utteranceSpeechFrameCount++;
+                    }
                     _trailingSilenceMs = 0.0;
-                    _utterancePeakRms = Math.Max(_utterancePeakRms, rms);
-                    _utteranceRmsSum += rms;
-                    _utteranceSpeechFrameCount++;
                     _nextSmartTurnProbeSilenceMs = InitialSmartTurnProbeSilenceMsLocked();
+                    chunksToSend.Add(pcmData);
                 }
                 else
                 {
                     _trailingSilenceMs += chunkDurationMs;
+                    if (_tentativeCommitActive)
+                        AppendTentativeGuardPreRollLocked(pcmData);
+                    else
+                        chunksToSend.Add(pcmData);
                 }
 
-                chunksToSend.Add(pcmData);
                 if (Predictor is not null)
                     AppendTurnAudioLocked(pcmData);
             }
@@ -646,7 +702,13 @@ public sealed class HybridVoiceActivityDetector
                 utteranceMetrics = metrics;
                 didEndSpeech = true;
                 measuredEndpointLatencyMs = endpointLatency;
-                if (_speechDurationMs < activeMinSpeechMs)
+                if (_tentativeCommitActive)
+                {
+                    didPromoteTentativeCommit = true;
+                    shouldCommit = true;
+                    chunksToSend.Clear();
+                }
+                else if (_speechDurationMs < activeMinSpeechMs)
                 {
                     shouldClearBuffer = true;
                     discardedSpeechMs = _speechDurationMs;
@@ -815,6 +877,21 @@ public sealed class HybridVoiceActivityDetector
                                 }
                             }
                         }
+
+                        // PR #125: Independent of recheck cadence, start a tentative cloud ASR commit once trailing
+                        // silence reaches SmartTurnTentativeCommitMs (default 800ms) while keeping the parallel
+                        // continuation guard active up to SmartTurnMaxSilenceMs (1200ms). Same-frame didEndSpeech wins.
+                        if (!didEndSpeech &&
+                            !_tentativeCommitActive &&
+                            Configuration.HasTentativeCommit &&
+                            passesNearFieldFloor &&
+                            _trailingSilenceMs + epsilon >= Configuration.ClampedSmartTurnTentativeCommitMs)
+                        {
+                            _tentativeCommitActive = true;
+                            shouldTentativeCommit = true;
+                            utteranceMetrics = BuildUtteranceMetricsLocked();
+                            measuredEndpointLatencyMs = _trailingSilenceMs + (smartTurnProbe?.InferenceMs ?? 0.0);
+                        }
                     }
                 }
             }
@@ -844,7 +921,11 @@ public sealed class HybridVoiceActivityDetector
                 utteranceMetrics,
                 rejectedAsFarField,
                 smartTurnShadowProbe,
-                smartTurnShadowTelemetry);
+                smartTurnShadowTelemetry,
+                shouldTentativeCommit,
+                didPromoteTentativeCommit,
+                didContinueAfterTentativeCommit,
+                tentativeResumePauseMs);
         }
     }
 
@@ -863,11 +944,23 @@ public sealed class HybridVoiceActivityDetector
 
             int minThresholdMs = EffectiveMinSpeechMs;
             double accumulatedSpeechMs = _speechDurationMs;
+            bool wasTentativeActive = _tentativeCommitActive;
             var metrics = BuildUtteranceMetricsLocked();
             double measuredMs = _trailingSilenceMs;
             var shadowTelemetry = TakeStreakShadowTelemetryLocked(didResume: false);
             ResetActiveTurnStateLocked();
             ResetNeuralDetectorIfDirtyLocked();
+
+            if (wasTentativeActive)
+            {
+                return new HybridVadDecision(
+                    0.0, -120.0, 0.0, false, false, false, true, true, false, Array.Empty<byte[]>(),
+                    EndpointLatencyMs: measuredMs,
+                    UtteranceMetrics: metrics,
+                    RejectedAsFarField: false,
+                    SmartTurnShadowTelemetry: shadowTelemetry,
+                    DidPromoteTentativeCommit: true);
+            }
 
             if (accumulatedSpeechMs < minThresholdMs)
             {
@@ -1101,6 +1194,8 @@ public sealed class HybridVoiceActivityDetector
         _pendingOnsetFrameRms.Clear();
         _pendingOnsetDurationMs = 0.0;
         _nextSmartTurnProbeSilenceMs = null;
+        _tentativeCommitActive = false;
+        _tentativeGuardPreRoll.Clear();
         ResetStreakShadowStateLocked();
         _turnAudioBytes.Clear();
     }
@@ -1121,6 +1216,16 @@ public sealed class HybridVoiceActivityDetector
         _preRoll.Enqueue(chunk);
         while (_preRoll.Count > maxPreRoll)
             _preRoll.Dequeue();
+    }
+
+    private void AppendTentativeGuardPreRollLocked(byte[] chunk)
+    {
+        int maxPreRoll = Math.Max(0, Configuration.PreRollChunks);
+        if (maxPreRoll == 0)
+            return;
+        _tentativeGuardPreRoll.Enqueue(chunk);
+        while (_tentativeGuardPreRoll.Count > maxPreRoll)
+            _tentativeGuardPreRoll.Dequeue();
     }
 
     private void AppendTurnAudioLocked(byte[] chunk)
