@@ -950,6 +950,32 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         var stopped = await turn.WaitAsync(TimeSpan.FromSeconds(3));
         check(stopped.Interrupted && target.ExecutedTools.Count == 0 && active.ActiveVoiceHoldCount == 0,
             "A negative Final during HUD dismissal invalidates a physical approval before releasing its speech blocker");
+
+        foreach (string command in new[] { "停", "别发，改给小林" })
+        {
+            var closing = new ReviewHost { HideBarrier = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+            var guarded = new SteeringTestDesktop { ReviewHost = closing };
+            ModelTurnRequest? next = null;
+            using var session = CreateSession(new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey alt+s\n"),
+                (request, _) => { next = request; return Task.FromResult("done\n"); }), guarded, guardrail: true);
+            session.OnVoiceSessionStarted();
+            var work = session.SubmitTurnAsync("Review draft", false);
+            var pending = await WaitForReviewAsync(session);
+            session.OnVoiceSpeechStarted("one");
+            await session.HandleVoiceFinalTranscriptAsync("然后帮我", near, "one");
+            await closing.Closing.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            session.OnVoiceSpeechStarted("two");
+            await session.HandleVoiceFinalTranscriptAsync(command, near, "two");
+            closing.Respond!(pending.Id, true);
+            closing.HideBarrier.SetResult();
+            var result = await work.WaitAsync(TimeSpan.FromSeconds(3));
+            check(guarded.ExecutedTools.Count == 0 && session.ActiveVoiceHoldCount == 0 &&
+                  (command == "停" ? result.Interrupted && next is null :
+                      result.Completed && next?.UserText.EndsWith(command, StringComparison.Ordinal) == true &&
+                      !next.UserText.Contains("然后帮我")),
+                $"A closing approval cannot swallow '{command}' or revive its yielded plan");
+        }
     }
 
     private static async Task TestPersistentVoiceClientTypedDiscardAndPartialMetricsAsync(Action<bool, string> check)
@@ -1183,6 +1209,18 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         Add("f", "向右", 11.3);
         check(capped && inbox.Deliver(3).SequenceEqual([new SteeringInboxItem("e", "请帮我把收件人改成再给"), new("f", "向右")]),
             "The third incomplete fragment seals the group; a later instruction stays separate");
+        inbox.Acknowledge(3);
+        Add("g", "请帮我", 12);
+        Add("h", "打开", 12.1);
+        bool needsObject = !inbox.Window!.Ready.Task.IsCompleted;
+        Add("i", "日历", 12.2);
+        check(needsObject && inbox.Deliver(4).SequenceEqual([new SteeringInboxItem("i", "请帮我打开日历")]) &&
+              VoiceRouter.ClassifySteering("帮我打开") == SteeringFragment.Incomplete &&
+              VoiceRouter.ClassifySteering("and open") == SteeringFragment.Incomplete &&
+              VoiceRouter.ClassifySteering("please send") == SteeringFragment.Incomplete &&
+              VoiceRouter.ClassifySteering("发送邀请") == SteeringFragment.Complete &&
+              VoiceRouter.ClassifySteering("click Send") == SteeringFragment.Complete,
+            "A connector plus a dangling verb still waits for its object, without delaying a named button");
         check(VoiceRouter.ClassifySteering("please don't send, change it to") == SteeringFragment.Redirect &&
               VoiceRouter.ClassifySteering("先别发，改成") == SteeringFragment.Redirect &&
               VoiceRouter.ClassifySteering("cancel my meeting") == SteeringFragment.Complete &&
@@ -1199,7 +1237,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
     {
         var near = new SpeechUtteranceMetrics(0.035, 0.020, 500, 25);
         var timeout = TimeSpan.FromSeconds(3);
-        foreach (string scenario in new[] { "join", "redirect", "mute", "disconnect", "permission", "brake", "handoff", "timeout", "shadow", "off" })
+        foreach (string scenario in new[] { "join", "late", "redirect", "mute", "disconnect", "permission", "brake", "handoff", "timeout", "shadow", "off" })
         {
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1236,7 +1274,9 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 });
             var telemetry = new SteeringTestTelemetry();
             var mode = SkydiveEnvConfig.ResolveJevMode(_ => scenario is "shadow" or "off" ? scenario : null);
-            using var session = CreateSession(model, desktop, mode: mode, telemetry: telemetry);
+            double now = 12;
+            using var session = CreateSession(model, desktop, clock: scenario == "late" ? () => now : null,
+                mode: mode, telemetry: telemetry);
             session.OnVoiceSessionStarted();
             var work = session.SubmitTurnAsync("Draft a message", fromVoice: true);
             await entered.Task.WaitAsync(timeout);
@@ -1259,6 +1299,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                     await session.HandleVoiceFinalTranscriptAsync("duplicate", near, "s1");
                     await session.HandleVoiceFinalTranscriptAsync("别发", near with { PeakRms = 0.002 }, "far");
                     await Final("s2", "发给 Yulin 说晚上见");
+                    break;
+                case "late":
+                    now += 0.651;
+                    await Final("s2", "检查草稿");
                     break;
                 case "redirect":
                     await Final("s2", "麻烦别发，改给玉林");
@@ -1289,6 +1333,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             bool correct = scenario switch
             {
                 "join" => request?.UserText.EndsWith("然后帮我发给 Yulin 说晚上见", StringComparison.Ordinal) == true,
+                "late" => request?.UserText.EndsWith("然后帮我\n检查草稿", StringComparison.Ordinal) == true,
                 "redirect" => request?.UserText.EndsWith("麻烦别发，改给玉林", StringComparison.Ordinal) == true &&
                               !request.UserText.Contains("然后帮我"),
                 "mute" or "disconnect" or "permission" or "brake" => report.Interrupted && request is null,

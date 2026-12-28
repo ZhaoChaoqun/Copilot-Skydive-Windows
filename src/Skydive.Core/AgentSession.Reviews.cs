@@ -211,7 +211,8 @@ public sealed partial class AgentSession
 
         var segments = ActiveTurnBargeInGuard.NormalizeSegments(text);
         string compact = string.Concat(segments);
-        bool cancel = ActiveTurnBargeInGuard.IsStandaloneBrake(segments) ||
+        bool brake = ActiveTurnBargeInGuard.IsStandaloneBrake(segments);
+        bool cancel = brake ||
             compact.Contains("不要", StringComparison.Ordinal) || compact.Contains("别发", StringComparison.Ordinal) ||
             compact.Contains("取消", StringComparison.Ordinal) || compact.Contains("算了", StringComparison.Ordinal) ||
             segments.Any(word => word is "not" or "dont" or "cancel" or "stop" or "never" or "no");
@@ -234,12 +235,19 @@ public sealed partial class AgentSession
             lock (_turnControlGate)
             {
                 if (_activeTurn is { } turn && turn.Epoch == epoch &&
-                    Volatile.Read(ref _voiceSessionGeneration) == voiceGeneration &&
-                    ReferenceEquals(turn.Review, pending))
+                    Volatile.Read(ref _voiceSessionGeneration) == voiceGeneration)
                 {
-                    turn.Permit.InvalidateApprovedDispatch();
-                    if (pending is not null && !pending.Choice.TrySetResult(ActionReviewStatus.Cancelled))
-                        pending.Invalidated = true;
+                    // A yielded review may still be hiding. Route brakes and corrections through
+                    // the normal acoustic gate before releasing their hold, never as approvals.
+                    if (turn.SteeringInbox.Window is not null && turn.Permit.IsYielding &&
+                        (brake || ActiveTurnBargeInGuard.StartsWithBrakeClause(text, segments)))
+                        return false;
+                    if (ReferenceEquals(turn.Review, pending))
+                    {
+                        turn.Permit.InvalidateApprovedDispatch();
+                        if (pending is not null && !pending.Choice.TrySetResult(ActionReviewStatus.Cancelled))
+                            pending.Invalidated = true;
+                    }
                 }
             }
         }

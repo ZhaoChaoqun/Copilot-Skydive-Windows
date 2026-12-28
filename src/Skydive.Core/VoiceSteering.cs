@@ -102,11 +102,12 @@ public readonly record struct VoiceRouteDecision(VoiceRouteDecisionKind Kind, st
 /// </summary>
 public sealed class VoiceRouter
 {
-    private static readonly string[] IncompleteSuffixes =
+    private static readonly string[] ChineseLeadIns =
     [
         "然后", "并且", "而且", "顺便", "接着", "另外", "还有", "但是", "不过", "再",
         "帮我", "给我", "改一下", "改成", "换成", "如果", "把", "先", "给"
     ];
+    private static readonly string[] ChineseVerbs = ["打开", "启动", "切到", "发", "发送", "查", "找", "搜", "写", "点"];
 
     public ActiveTurnBargeInGuard Policy { get; }
 
@@ -146,15 +147,32 @@ public sealed class VoiceRouter
         if (ActiveTurnBargeInGuard.StartsWithBrakeClause(text, words))
             return SteeringFragment.Redirect;
 
-        string last = words[^1];
-        bool incomplete = text.EndsWith('…') || text.EndsWith("...", StringComparison.Ordinal) ||
-            IncompleteSuffixes.Any(suffix => last.EndsWith(suffix, StringComparison.Ordinal)) ||
-            last is "and" or "then" or "also" or "but" or "so" or "or" or "because" or "if" or "to" or "for" or "with" ||
-            words is [.., "help", "me"] or [.., "can" or "could", "you"] or [.., "give", "it"] or [.., "tell", "him" or "her"] ||
-            words.Count == 1 && last is "打开" or "启动" or "切到" or "发" or "发送" or "查" or "找" or "搜" or "写" or "点" or
-                "open" or "launch" or "send" or "check" or "search" or "click" or "type" or "message" or "please";
-        return incomplete ? SteeringFragment.Incomplete : SteeringFragment.Complete;
+        if (text.EndsWith('…') || text.EndsWith("...", StringComparison.Ordinal) || EndsInLeadIn(words, words.Count))
+            return SteeringFragment.Incomplete;
+
+        if (words[^1] is "open" or "launch" or "send" or "check" or "search" or "click" or "type" or "message")
+            return words.Count == 1 || EndsInLeadIn(words, words.Count - 1)
+                ? SteeringFragment.Incomplete : SteeringFragment.Complete;
+
+        string compact = string.Concat(words);
+        foreach (string verb in ChineseVerbs)
+        {
+            if (!compact.EndsWith(verb, StringComparison.Ordinal))
+                continue;
+            string before = compact[..^verb.Length];
+            if (before is "" or "请" or "麻烦" or "麻烦你" ||
+                ChineseLeadIns.Any(prefix => before.EndsWith(prefix, StringComparison.Ordinal)))
+                return SteeringFragment.Incomplete;
+        }
+        return SteeringFragment.Complete;
     }
+
+    private static bool EndsInLeadIn(List<string> words, int count) =>
+        words[count - 1] is "and" or "then" or "also" or "but" or "so" or "or" or "because" or "if" or
+            "to" or "for" or "with" or "please" ||
+        count > 1 && (words[count - 2], words[count - 1]) is ("help", "me") or ("can" or "could", "you")
+            or ("give", "it") or ("tell", "him" or "her") ||
+        ChineseLeadIns.Any(suffix => words[count - 1].EndsWith(suffix, StringComparison.Ordinal));
 }
 
 public readonly record struct SteeringInboxItem(string Id, string Text);
@@ -211,6 +229,10 @@ public sealed class SteeringInbox
             return false;
 
         item = item with { Text = item.Text.Trim() };
+        // Cancellation of the old response may take longer than the window. Check the
+        // absolute deadline even if the turn runner hasn't started waiting yet.
+        if (Window is { } previous && now >= previous.Deadline)
+            previous.Ready.TrySetResult();
         if (Window is { } group && !group.Ready.Task.IsCompleted)
         {
             // Only the undelivered tail is mutable. A redirect replaces it; prior in-flight work
@@ -221,8 +243,7 @@ public sealed class SteeringInbox
                 group.Count++;
             }
             _pending[^1] = item;
-            if (kind == SteeringFragment.Redirect || group.Count >= 3 || now >= group.Deadline ||
-                VoiceRouter.ClassifySteering(item.Text) != SteeringFragment.Incomplete)
+            if (kind != SteeringFragment.Incomplete || group.Count >= 3)
                 group.Ready.TrySetResult();
         }
         else
