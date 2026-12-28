@@ -94,8 +94,8 @@ public sealed class CloudDecisionSidecar : IDisposable
         int Milliseconds(string name, int fallback, int min, int max) =>
             int.TryParse(read(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) &&
             value >= min && value <= max ? value : fallback;
-        _minElapsedMs = Milliseconds("SKYDIVE_DECISION_MIN_ELAPSED_MS", 1200, 0, 60_000);
-        _cadenceMs = Milliseconds("SKYDIVE_DECISION_CADENCE_MS", 400, 50, 60_000);
+        _minElapsedMs = Milliseconds("SKYDIVE_DECISION_MIN_ELAPSED_MS", 1200, 1200, 60_000);
+        _cadenceMs = Milliseconds("SKYDIVE_DECISION_CADENCE_MS", 400, 400, 60_000);
         _timeoutMs = Milliseconds("SKYDIVE_DECISION_TIMEOUT_MS", 850, 10, 3000);
         _threshold = double.TryParse(read("SKYDIVE_DECISION_THRESHOLD"), NumberStyles.Float, CultureInfo.InvariantCulture,
             out double value) && value is >= 0 and <= 1 ? value : 0.85;

@@ -589,10 +589,16 @@ public sealed partial class AgentSession
                 {
                     lock (_turnControlGate)
                     {
-                        if (_activeTurn is null && ScreenAccessEnabled && DesktopControlEnabled && !IsPromotingSpeculative)
-                            _cloudDecision.Start(incomingCleanUid, preemptedPriorUtterance);
-                        else
-                            _cloudDecision.Reset();
+                        bool idle = _activeTurn is null && !IsPromotingSpeculative;
+                        // Serialize admission with both permission setters. A revocation drops the
+                        // exact sample that the worker rechecks under its own lock at POST time.
+                        lock (_snapshotGate)
+                        {
+                            if (idle && _screenAccessEnabled && _desktopControlEnabled)
+                                _cloudDecision.Start(incomingCleanUid, preemptedPriorUtterance);
+                            else
+                                _cloudDecision.Reset();
+                        }
                     }
                 }
                 if (!string.IsNullOrEmpty(_activeUtteranceId))
@@ -838,7 +844,7 @@ public sealed partial class AgentSession
         string text,
         string? itemId = null,
         SpeechUtteranceMetrics? utteranceMetrics = null,
-        bool identityVerified = true)
+        bool identityVerified = false)
     {
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
         if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false) ||
@@ -886,12 +892,13 @@ public sealed partial class AgentSession
             _transcriptBuffer = text ?? string.Empty;
             if (_cloudDecision is not null && _voiceUtteranceActive && !_awaitingVoiceUtteranceFinal)
             {
-                if (!identityVerified || normalizedItemId is null)
+                if (!identityVerified || normalizedItemId is null || !ScreenAccessEnabled || !DesktopControlEnabled)
                     _cloudDecision.Reset();
                 else if (normalizedItemId == _activeVoiceTelemetryUtteranceId)
                 {
-                    bool audible = utteranceMetrics is { } heard && double.IsFinite(heard.PeakRms) &&
-                        heard.PeakRms >= _options.VadMinUtterancePeakRms && heard.SpeechDurationMs >= 140;
+                    bool audible = utteranceMetrics is { FrameCount: > 0 } heard && double.IsFinite(heard.PeakRms) &&
+                        heard.PeakRms >= _options.VadMinUtterancePeakRms &&
+                        double.IsFinite(heard.SpeechDurationMs) && heard.SpeechDurationMs >= 140;
                     _cloudDecision.Partial(normalizedItemId, audible ? _transcriptBuffer : string.Empty);
                 }
             }

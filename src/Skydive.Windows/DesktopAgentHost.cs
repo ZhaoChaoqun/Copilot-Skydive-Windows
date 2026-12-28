@@ -501,9 +501,19 @@ public sealed class DesktopAgentHost : IDisposable
             session.OnVoiceUtteranceRejected("far_field");
         };
 
-        voice.SpeechStoppedWithContext += (stoppedItemId, authoritativePartial, _, metrics, _) =>
+        bool CanForwardSpeech()
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
+                return false;
+            if (ActionGate.HasInteractiveDesktop())
+                return _voiceForwardingGate.IsCurrent(generation);
+            _ = StopForUnavailableSessionAsync();
+            return false;
+        }
+
+        voice.SpeechStoppedWithContext += (stoppedItemId, authoritativePartial, _, metrics, _) =>
+        {
+            if (!CanForwardSpeech())
                 return;
             _partialTranscriptTracker.OnSpeechStopped();
             session.OnVoiceSpeechStopped(metrics, stoppedItemId, authoritativePartial);
@@ -519,9 +529,9 @@ public sealed class DesktopAgentHost : IDisposable
 
         void ForwardPartial(string combined, string? itemId, SpeechUtteranceMetrics? metrics)
         {
-            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
-            // The local HUD may tolerate an ASR fallback. A cloud observation must have an explicit binding.
-            bool bound = !string.IsNullOrWhiteSpace(itemId) && voice.PeekUtteranceIdForItem(itemId) == resolvedId;
+            bool bound = voice.TryResolveBoundUtteranceId(itemId, out var resolvedId);
+            if (!bound)
+                resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
             session.OnVoicePartialTranscript(combined, resolvedId, metrics, identityVerified: bound);
         }
 
@@ -575,13 +585,8 @@ public sealed class DesktopAgentHost : IDisposable
         CancellationToken voiceToken = cts.Token;
         voice.SpeechStarted += utteranceId =>
         {
-            if (!_voiceForwardingGate.IsCurrent(generation))
+            if (!CanForwardSpeech())
                 return;
-            if (!ActionGate.HasInteractiveDesktop())
-            {
-                _ = StopForUnavailableSessionAsync();
-                return;
-            }
 
             _partialTranscriptTracker.OnSpeechStarted();
             session.OnVoiceSpeechStarted(utteranceId);
@@ -616,13 +621,8 @@ public sealed class DesktopAgentHost : IDisposable
 
         voice.CompletedTranscriptReceived += (itemId, transcript, metrics) =>
         {
-            if (!_voiceForwardingGate.IsCurrent(generation) || voiceToken.IsCancellationRequested)
+            if (!CanForwardSpeech() || voiceToken.IsCancellationRequested)
                 return;
-            if (!ActionGate.HasInteractiveDesktop())
-            {
-                _ = StopForUnavailableSessionAsync();
-                return;
-            }
 
             _ = _partialTranscriptTracker.OnCompleted(itemId);
             string? resolvedUtteranceId = voice.ResolveUtteranceIdForCompletedItem(itemId);
@@ -641,7 +641,7 @@ public sealed class DesktopAgentHost : IDisposable
                     // PR #129 R2 P1 #1/#3: Gate Final admission strictly by voice generation inside _turnControlGate
                     // via entryStillValid, WITHOUT binding voiceToken to the adopted turn's execution CTS so stopping
                     // voice / minimizing HUD never cancels an already-adopted running turn!
-                    if (!_voiceForwardingGate.IsCurrent(generation) || voiceToken.IsCancellationRequested)
+                    if (!CanForwardSpeech() || voiceToken.IsCancellationRequested)
                         return;
                     var report = await session.HandleVoiceFinalTranscriptAsync(
                         transcript ?? string.Empty,

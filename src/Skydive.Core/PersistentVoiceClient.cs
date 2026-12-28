@@ -550,6 +550,43 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
     }
 
+    // HUD attribution can fall back to an active UID. A remote observation cannot. In direct
+    // and hybrid VAD the streaming UtteranceContext may not exist until after speech stops.
+    public bool TryResolveBoundUtteranceId(string? serverItemId, out string? uid)
+    {
+        uid = null;
+        string? item = NormalizeItemId(serverItemId);
+        if (item is null) return false;
+        lock (_stateLock)
+        {
+            string? current = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+            if (current is null || _activeShadow.BoundUid != current || _activeShadow.LatestItemId != item ||
+                _activeShadow.AmbiguousIdentity || IsStaleCommittedItemIdLocked(item) ||
+                (!IsLocalVadSpeakingLocked() && !_serverVadSpeechActive))
+                return false;
+            uid = current;
+            return true;
+        }
+    }
+
+    private void BindLivePartialLocked(string? item)
+    {
+        string? uid = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+        if (item is null || uid is null ||
+            (_activeShadow.LatestItemId is { } previous && previous != item) ||
+            (_activeShadow.BoundUid is { } bound && bound != uid) ||
+            (_activeShadow.OnsetItemId is { } onset && onset != item) ||
+            (_utteranceAliasMap.TryGetValue(item, out var alias) && alias != uid) ||
+            (_activeDirectUtteranceId is not null && (_pendingCommitAck.Count != 0 || _pendingCommitSlots.Count != 0)) ||
+            (_activeDirectUtteranceId is null && (_activeStreamingUtterance is not { Cancelled: false, Finalized: false } live ||
+                live.UtteranceId != uid || (live.ItemId is not null && live.ItemId != item))))
+        {
+            _activeShadow.AmbiguousIdentity = true;
+            return;
+        }
+        _activeShadow.BoundUid = uid;
+    }
+
     private void StoreStoppedPartialLocked(string? utteranceId, string? partialText)
     {
         if (string.IsNullOrWhiteSpace(utteranceId))
@@ -2869,6 +2906,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 _serverVadSpeechActive = true;
                 _activeDirectUtteranceId = utteranceId;
                 _activeShadow.Reset();
+                _activeShadow.OnsetItemId = NormalizeItemId(GetString(root, "item_id"));
                 _activeShadow.RecordVoicedFrame(now);
                 CancelDirectDormancyTimerLocked();
             }
@@ -3108,6 +3146,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     if (IsShadowTrackingActiveLocked() && !IsStaleCommittedItemIdLocked(eventItemId) && !belongsToOlderPendingCommit)
                     {
                         double now = _nowProvider();
+                        BindLivePartialLocked(eventItemId);
                         string? newlyStable = _activeShadow.RecordDelta(delta, eventItemId, now, CurrentTrailingSilenceMsForShadowLocked(now));
                         if (newlyStable is not null)
                             stablePartialToEmit = TryBuildStablePartialEmissionLocked(newlyStable, eventItemId ?? _activeShadow.LatestItemId);
@@ -3151,6 +3190,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     if (IsShadowTrackingActiveLocked() && !IsStaleCommittedItemIdLocked(eventItemId) && !belongsToOlderPendingCommit)
                     {
                         double now = _nowProvider();
+                        BindLivePartialLocked(eventItemId);
                         string? newlyStable = _activeShadow.RecordIntermediate(intermediateText, eventItemId, now, CurrentTrailingSilenceMsForShadowLocked(now));
                         if (newlyStable is not null)
                             stablePartialToEmit = TryBuildStablePartialEmissionLocked(newlyStable, eventItemId ?? _activeShadow.LatestItemId);
@@ -5780,6 +5820,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
         public double? LastVoicedFrameAt;
         public string? LatestPartialText;
         public string? LatestItemId;
+        public string? OnsetItemId;
+        public string? BoundUid;
+        public bool AmbiguousIdentity;
         public string? LastPartialNormalized;
         public double? LastPartialChangedAt;
         public double? FirstStablePartialAt;
@@ -5796,6 +5839,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
             LastVoicedFrameAt = null;
             LatestPartialText = null;
             LatestItemId = null;
+            OnsetItemId = null;
+            BoundUid = null;
+            AmbiguousIdentity = false;
             LastPartialNormalized = null;
             LastPartialChangedAt = null;
             FirstStablePartialAt = null;

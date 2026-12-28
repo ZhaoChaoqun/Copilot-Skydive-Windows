@@ -25,6 +25,7 @@ internal static class V131TentativeAsrCommitTests
         TestEnvConfigAndVadStateMachine(check);
         TestJoinContinuationSegmentsAndMergeMetrics(check);
         TestStreamingPartialBufferItemIdSwitch(check);
+        await TestLiveDecisionIdentityAsync(check);
         await TestBranchAPreArrivedFinalPromotionAndTelemetryAsync(check);
         await TestBranchBMultiHopContinuationAndOutOfOrderFinalsAsync(check);
         await TestP1_1ContinuationNoiseClearPromotesWithoutDroppingSegment1Async(check);
@@ -268,6 +269,40 @@ internal static class V131TentativeAsrCommitTests
               !client.HasActiveContinuationStateForTesting &&
               hasTelemetry,
             "v1.31 PR#125 Branch A: Pre-arrived tentative Final buffers until promotion, skips duplicate commit, emits SpeechStopped('') strictly before Completed");
+    }
+
+    private static async Task TestLiveDecisionIdentityAsync(Action<bool, string> check)
+    {
+        double now = 0;
+        using var hybrid = CreateDirectClient(new ConstantPredictor(0.1f), [], new CapturingSink(), () => now);
+        string? started = null;
+        string? bound = null;
+        hybrid.SpeechStarted += uid => started = uid;
+        hybrid.DeltaWithMetricsReceived += (_, item, _) => hybrid.TryResolveBoundUtteranceId(item, out bound);
+        for (int i = 0; i < 6; ++i)
+        {
+            await hybrid.AppendAudioPcm16Async(MakePcm(40, 0.12));
+            now += 0.04;
+        }
+        hybrid.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.delta","item_id":"item-h","delta":"read"}""");
+        bool recognized = started is not null && bound == started && !hybrid.TryResolveBoundUtteranceId(null, out _);
+        hybrid.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.delta","item_id":"different","delta":"other"}""");
+        check(recognized && bound is null, "A hybrid partial binds to the live onset before speech stop, not an anonymous or switched item");
+
+        using var server = new PersistentVoiceClient(vadConfiguration: new HybridVadConfiguration(),
+            turnDetectionMode: AzureTurnDetectionMode.ServerVad, outboundSenderOverride: _ => { });
+        await server.ConnectDirectAsync();
+        server.HandleServerEventJson("""{"type":"session.updated"}""");
+        server.SpeechStarted += uid => started = uid;
+        server.IntermediateHypothesisWithMetricsReceived += (_, item, _) => server.TryResolveBoundUtteranceId(item, out bound);
+        server.HandleServerEventJson("""{"type":"input_audio_buffer.speech_started","item_id":"server-a"}""");
+        server.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"server-a","intermediate":"find"}""");
+        bool first = bound == started && bound is not null;
+        server.HandleServerEventJson("""{"type":"input_audio_buffer.speech_stopped","item_id":"server-a"}""");
+        server.HandleServerEventJson("""{"type":"input_audio_buffer.speech_started","item_id":"server-b"}""");
+        server.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"server-b","intermediate":"new"}""");
+        check(first && !server.TryResolveBoundUtteranceId("server-b", out _) && !server.TryResolveBoundUtteranceId("server-a", out _),
+            "Server VAD binds its explicit onset but never treats an unverified item during an earlier pending commit as live");
     }
 
     private static async Task TestBranchBMultiHopContinuationAndOutOfOrderFinalsAsync(Action<bool, string> check)

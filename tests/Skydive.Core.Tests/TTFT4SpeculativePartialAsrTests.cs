@@ -864,6 +864,7 @@ public static class TTFT4SpeculativePartialAsrTests
                 return Create() is null;
             });
         config.Remove("SKYDIVE_DECISION_ENDPOINT");
+        config["SKYDIVE_DECISION_MIN_ELAPSED_MS"] = "0";
         check(noDeployment && off && unsupported && rejected && bodies.Count == 0,
             "Decision requires explicit deployment, observation-only mode and a trusted HTTPS Foundry origin");
         check(!CloudDecisionSidecar.HasMeaningfulChange("open saf", "open safa") &&
@@ -881,13 +882,13 @@ public static class TTFT4SpeculativePartialAsrTests
         session.OnVoiceSessionStarted();
         session.OnVoiceSpeechStarted("first");
         now = 1199;
-        session.OnVoicePartialTranscript("Find", "first", Near);
+        session.OnVoicePartialTranscript("Find", "first", Near, identityVerified: true);
         await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
         session.OnVoiceSpeechStopped(Near, "first", "Find");
         now = 1300;
         session.OnVoiceSpeechStarted("second");
         now = 1600;
-        session.OnVoicePartialTranscript("private document", "second", Near);
+        session.OnVoicePartialTranscript("private document", "second", Near, identityVerified: true);
         await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
         bool waited = bodies.Count == 0;
         await session.HandleVoiceFinalTranscriptAsync("Find", Near, "first");
@@ -955,6 +956,7 @@ public static class TTFT4SpeculativePartialAsrTests
     private static async Task TestDecisionCadenceAsync(Action<bool, string> check)
     {
         var config = DecisionConfig();
+        config["SKYDIVE_DECISION_CADENCE_MS"] = "50";
         var telemetry = new RecordingTelemetry();
         var auth = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var authStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1001,7 +1003,7 @@ public static class TTFT4SpeculativePartialAsrTests
     private static async Task TestDecisionInvalidationAsync(Action<bool, string> check)
     {
         var config = DecisionConfig();
-        config["SKYDIVE_DECISION_MIN_ELAPSED_MS"] = "0";
+        double now = 0;
         var telemetry = new RecordingTelemetry();
         var authenticating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var token = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1018,41 +1020,84 @@ public static class TTFT4SpeculativePartialAsrTests
         });
         string? app = "Test";
         var observer = CloudDecisionSidecar.Create(connection, telemetry, () => app,
-            key => config.GetValueOrDefault(key), handler)!;
+            key => config.GetValueOrDefault(key), handler, () => Volatile.Read(ref now))!;
         using var session = CreateSpeculativeSession(new CapturePromptModel([]), new ControllableDesktop(), telemetry, decision: observer);
         session.ScreenAccessEnabled = session.DesktopControlEnabled = true;
         session.OnVoiceSessionStarted();
-        session.OnVoiceSpeechStarted("live");
-        session.OnVoicePartialTranscript("Open editor", "live", Near);
+        void Start(string uid)
+        {
+            session.OnVoiceSpeechStarted(uid);
+            Volatile.Write(ref now, now + 1200);
+        }
+        Start("live");
+        session.OnVoicePartialTranscript("Open editor", "live", Near, identityVerified: true);
         await authenticating.Task.WaitAsync(TimeSpan.FromSeconds(2));
         session.OnVoiceMutedChanged(true);
         token.SetResult("test-only");
         await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
         session.OnVoiceMutedChanged(false);
-        session.OnVoiceSpeechStarted("empty");
-        session.OnVoicePartialTranscript("Read", "empty", Near, identityVerified: false);
+        Start("empty");
         session.OnVoicePartialTranscript("Read", "empty", Near);
+        session.OnVoicePartialTranscript("Read", "empty", Near, identityVerified: true);
         await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
         session.OnVoiceUtteranceRejected();
-        session.OnVoiceSpeechStarted("guarded");
-        session.OnVoicePartialTranscript("Read", "unknown", Near);
-        session.OnVoicePartialTranscript("Read", "guarded", Near with { PeakRms = .001 });
-        session.OnVoicePartialTranscript("stop", "guarded", Near);
-        session.OnVoicePartialTranscript("Read", "guarded", Near);
+        Start("guarded");
+        session.OnVoicePartialTranscript("Read", "unknown", Near, identityVerified: true);
+        session.OnVoicePartialTranscript("Read", "guarded", Near with { PeakRms = .001 }, identityVerified: true);
+        session.OnVoicePartialTranscript("stop", "guarded", Near, identityVerified: true);
+        session.OnVoicePartialTranscript("Read", "guarded", Near, identityVerified: true);
         await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
         bool rejected = posts == 0;
         session.OnVoiceUtteranceRejected();
-        session.OnVoiceSpeechStarted("locked");
+        Start("locked");
         app = null;
-        session.OnVoicePartialTranscript("Read", "locked", Near);
+        session.OnVoicePartialTranscript("Read", "locked", Near, identityVerified: true);
         await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
         app = "Test";
-        session.OnVoicePartialTranscript("Read again", "locked", Near);
+        session.OnVoicePartialTranscript("Read again", "locked", Near, identityVerified: true);
         await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
         check(rejected && posts == 0, "Mute during auth, fallback IDs, weak speech, stop and a locked desktop prevent POST even after recovery");
         session.OnVoiceUtteranceRejected();
-        session.OnVoiceSpeechStarted("fresh");
-        session.OnVoicePartialTranscript("Read again", "fresh", Near);
+        foreach (bool screen in new[] { true, false })
+        {
+            string uid = screen ? "revoke-screen" : "revoke-control";
+            var held = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var blockedConnection = new AzureConnection(ct =>
+            {
+                waiting.TrySetResult();
+                return new ValueTask<string>(held.Task.WaitAsync(ct));
+            });
+            var observing = CloudDecisionSidecar.Create(blockedConnection, telemetry, () => app,
+                key => config.GetValueOrDefault(key), handler, () => Volatile.Read(ref now))!;
+            using var gated = CreateSpeculativeSession(new CapturePromptModel([]), new ControllableDesktop(), telemetry, decision: observing);
+            gated.ScreenAccessEnabled = gated.DesktopControlEnabled = true;
+            gated.OnVoiceSessionStarted();
+            gated.OnVoiceSpeechStarted(uid);
+            Volatile.Write(ref now, now + 1200);
+            gated.OnVoicePartialTranscript("Read", uid, Near, identityVerified: true);
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            if (screen) gated.ScreenAccessEnabled = false;
+            else gated.DesktopControlEnabled = false;
+            gated.ScreenAccessEnabled = gated.DesktopControlEnabled = true;
+            held.SetResult("test-only");
+            gated.OnVoicePartialTranscript("Read again", uid, Near, identityVerified: true);
+            await observing.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            check(posts == 0, $"A permission cycle during auth requires a fresh speech onset ({uid})");
+        }
+        using var voice = new PersistentVoiceClient(new HybridVadConfiguration { MinOnsetFrames = 1 },
+            AzureTurnDetectionMode.ClientEnergyVad, outboundSenderOverride: _ => { });
+        voice.SpeechStarted += Start;
+        voice.IntermediateHypothesisWithMetricsReceived += (text, itemId, metrics) =>
+        {
+            bool bound = voice.TryResolveBoundUtteranceId(itemId, out var uid);
+            session.OnVoicePartialTranscript(text, uid, metrics, identityVerified: bound);
+        };
+        await voice.ConnectDirectAsync();
+        voice.HandleServerEventJson("""{"type":"session.updated"}""");
+        for (int i = 0; i < 6; ++i)
+            await voice.AppendAudioPcm16Async(MakeSinePcm16(40, 0.09));
+        voice.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"fresh-item","intermediate":"Read again"}""");
         await observer.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
         check(posts == 1 && telemetry.Events.Any(e => e.Fields.GetValueOrDefault("abstain_reason") as string == "redirect_rejected"),
             "A fresh onset restores shadow observation, not authority to follow a redirect");

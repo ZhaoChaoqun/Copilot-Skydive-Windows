@@ -926,12 +926,13 @@ public sealed partial class AgentSession : IDisposable
             {
                 if (_screenAccessEnabled == value)
                     return;
+                if (!value)
+                    _cloudDecision?.Reset();
                 _screenAccessEnabled = value;
             }
 
             if (!value)
             {
-                _cloudDecision?.Reset();
                 InvalidateActiveReview();
                 DiscardPendingSpeculative(reason: "screen_access_changed");
                 CancelSpeculativePromotionInFlight();
@@ -955,14 +956,13 @@ public sealed partial class AgentSession : IDisposable
             {
                 if (_desktopControlEnabled == value)
                     return;
+                if (!value)
+                    _cloudDecision?.Reset();
                 _desktopControlEnabled = value;
             }
 
             if (!value)
-            {
-                _cloudDecision?.Reset();
                 InvalidateActiveReview();
-            }
             UpdateSnapshot(s => s with { DesktopControlEnabled = value });
         }
     }
