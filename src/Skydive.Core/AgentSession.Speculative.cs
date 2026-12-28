@@ -122,6 +122,7 @@ public sealed partial class AgentSession
         RetirePendingSpeechLocked();
         lock (_turnControlGate)
         {
+            InvalidateSteeringWindowLocked();
             _hasDeferredPreemptedVoiceFragments = false;
             _unactedVoiceBuffer.Clear();
         }
@@ -147,7 +148,7 @@ public sealed partial class AgentSession
     /// </summary>
     public void InvalidateVoiceSessionGeneration(bool markSessionInactive = false)
     {
-        InvalidateActiveReview();
+        InvalidatePendingReviewAndSteering();
         if (!markSessionInactive)
         {
             lock (_voiceStateGate)
@@ -1852,7 +1853,8 @@ public sealed partial class AgentSession
                 case VoiceRouteDecisionKind.Steer:
                 {
                     // Yield the active plan FIRST so releasing the hold can never race a queued commit-risk action!
-                    bool steered = EnqueueSteering(finalPrompt, immutableTelemetryUid, EffectiveEntryStillValid, expectedTurnEpoch: initialRouteEpoch);
+                    bool steered = EnqueueSteering(finalPrompt, immutableTelemetryUid, EffectiveEntryStillValid,
+                        expectedTurnEpoch: initialRouteEpoch, mode: _options.JevMode);
                     ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
                     if (steered)
                         return null;

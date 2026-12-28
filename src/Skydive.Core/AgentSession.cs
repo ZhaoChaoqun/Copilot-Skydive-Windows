@@ -27,6 +27,7 @@ public sealed class AgentSessionOptions
     public int SearchLauncherVerificationPollIntervalMs { get; set; } = 25;
     /// <summary>Enables isolated Partial ASR speculative inference with Final verification gate (default true, `SKYDIVE_SPECULATIVE_PARTIAL_ASR`, PR #53).</summary>
     public bool SpeculativePartialAsrEnabled { get; set; } = SkydiveEnvConfig.ResolveSpeculativePartialAsrEnabled();
+    public JevMode JevMode { get; set; } = SkydiveEnvConfig.ResolveJevMode();
     /// <summary>Whether telemetry events may include short raw text previews (false redacts `discarded_preview` as `&lt;redacted:N&gt;`, PR #53).</summary>
     public bool KeepTelemetryText { get; set; } = true;
     /// <summary>Near-field utterance peak linear RMS floor for voice/speculative gating (PR #39 / #53).</summary>
@@ -915,7 +916,7 @@ public sealed partial class AgentSession : IDisposable
 
             if (!value)
             {
-                InvalidateActiveReview();
+                InvalidatePendingReviewAndSteering();
                 DiscardPendingSpeculative(reason: "screen_access_changed");
                 CancelSpeculativePromotionInFlight();
                 _captureCoordinator.InvalidatePrewarmedFrames();
@@ -944,7 +945,7 @@ public sealed partial class AgentSession : IDisposable
             }
 
             if (!value)
-                InvalidateActiveReview();
+                InvalidatePendingReviewAndSteering();
             UpdateSnapshot(s => s with { DesktopControlEnabled = value });
         }
     }
@@ -1908,7 +1909,7 @@ public sealed partial class AgentSession : IDisposable
                 // Steering can arrive while finalizing the initial speculative frame. It needs a
                 // new image-bearing request, never the cancelled speculative generation.
                 var promotedStep = step == 0 && !steeringContinuationPending ? promotedSpeculative : null;
-                if (promotedStep is null)
+                if (promotedStep is null && !steeringContinuationPending)
                 {
                     stepGeneration = _model.ReserveResponseGeneration();
                     lock (_turnControlGate)
@@ -1934,6 +1935,34 @@ public sealed partial class AgentSession : IDisposable
                     FinishTurnVisualActions(currentTurn, interrupted: true);
                     _captureCoordinator.InvalidatePrewarmedFrames();
 
+                    // Wait only in the owner of the yielded plan, never on the ASR event thread.
+                    // The next picture and response generation must both postdate the wait.
+                    SteeringInbox.CoalesceWindow? window;
+                    lock (_turnControlGate)
+                        window = currentTurn.SteeringInbox.Window;
+                    if (window is not null)
+                    {
+                        await window.WaitAsync(_monotonicNowProvider(), turnCt).ConfigureAwait(false);
+                        lock (_turnControlGate)
+                            stepStillOwned = CanDeliverSteeringLocked(currentTurn, turnCt);
+                        if (!stepStillOwned)
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                    }
+
+                    nextImages = [];
+                    if (currentTurn.PhysicalInput?.Current is null && ScreenAccessEnabled && IsCurrentTurn(currentTurn.Epoch, turnCt))
+                    {
+                        CapturedFrame fresh = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
+                        activeFrame = FinalizeFrame(fresh);
+                        SyncTransportPictureGeometryIfNeeded(activeFrame);
+                        InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
+                        int seq = _archive.RecordFrame(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight,
+                            activeFrame.ActiveApp, activeFrame.ActiveWindowTitle, "voice_steering", "fresh");
+                        _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "voice_steering", activeFrame.Jpeg);
+                        nextImages.Add(new FrameAttachment(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight,
+                            BuildFrameCaption(activeFrame, seq, changed: true, settled: true, clickPoint: null)));
+                        lastSentScreenSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
+                    }
                     if (currentTurn.PhysicalInput is { Current: not null } gate)
                     {
                         var observation = await CaptureForHandoffAsync(currentTurn, gate, turnCt).ConfigureAwait(false);
@@ -1960,15 +1989,12 @@ public sealed partial class AgentSession : IDisposable
                     bool steeringPermitValid;
                     lock (_turnControlGate)
                     {
-                        steeringPermitValid =
-                            ReferenceEquals(_activeTurn, currentTurn) &&
-                            !currentTurn.HardRevoked &&
-                            !currentTurn.Permit.IsRevoked &&
-                            currentTurn.Permit.IsYielding &&
-                            !turnCt.IsCancellationRequested;
+                        steeringPermitValid = CanDeliverSteeringLocked(currentTurn, turnCt);
 
                         if (steeringPermitValid)
                         {
+                            stepGeneration = _model.ReserveResponseGeneration();
+                            _activeResponseGeneration = stepGeneration;
                             deliveredSteeringItems = currentTurn.SteeringInbox.Deliver(forGeneration: stepGeneration);
                             oldPermitWaiters = currentTurn.Permit.RevokeDetachingWaiters();
                             var nextPermit = new ExecutionPermit(currentTurn.Epoch, _monotonicNowProvider);
@@ -2644,42 +2670,6 @@ public sealed partial class AgentSession : IDisposable
                         }
                     }
 
-                    FinishTurnVisualActions(currentTurn, interrupted: true);
-                    await currentTurn.PhysicalRelease.ConfigureAwait(false);
-                    if (_desktop.HeldInputs.Count > 0)
-                    {
-                        await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
-                        lastKnownInputTick = _desktop.GetLastInputTick();
-                    }
-                    _captureCoordinator.InvalidatePrewarmedFrames();
-                    var steerImages = new List<FrameAttachment>(1);
-                    if (currentTurn.PhysicalInput?.Current is null && ScreenAccessEnabled && IsCurrentTurn(currentTurn.Epoch, turnCt))
-                    {
-                        try
-                        {
-                            CapturedFrame freshSteer = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
-                            activeFrame = FinalizeFrame(freshSteer);
-                            SyncTransportPictureGeometryIfNeeded(activeFrame);
-                            InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
-                            int sSeq = _archive.RecordFrame(
-                                activeFrame.Jpeg,
-                                activeFrame.ImageWidth,
-                                activeFrame.ImageHeight,
-                                activeFrame.ActiveApp,
-                                activeFrame.ActiveWindowTitle,
-                                "voice_steering",
-                                "fresh");
-                            _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "voice_steering", activeFrame.Jpeg);
-                            steerImages.Add(new FrameAttachment(
-                                activeFrame.Jpeg,
-                                activeFrame.ImageWidth,
-                                activeFrame.ImageHeight,
-                                BuildFrameCaption(activeFrame, sSeq, changed: true, settled: true, clickPoint: null)));
-                            lastSentScreenSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
-                        }
-                        catch (OperationCanceledException) when (!turnCt.IsCancellationRequested) { }
-                    }
-                    nextImages = steerImages;
                     nextUserText = string.Empty;
                     isContinuation = true;
                     steeringContinuationPending = true;

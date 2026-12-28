@@ -86,6 +86,8 @@ public enum VoiceRouteDecisionKind
     Steer
 }
 
+internal enum SteeringFragment { Complete, Incomplete, Redirect }
+
 public readonly record struct VoiceRouteDecision(VoiceRouteDecisionKind Kind, string? IgnoreReason = null)
 {
     public static VoiceRouteDecision Ignore(string reason) => new(VoiceRouteDecisionKind.Ignore, reason);
@@ -100,6 +102,12 @@ public readonly record struct VoiceRouteDecision(VoiceRouteDecisionKind Kind, st
 /// </summary>
 public sealed class VoiceRouter
 {
+    private static readonly string[] IncompleteSuffixes =
+    [
+        "然后", "并且", "而且", "顺便", "接着", "另外", "还有", "但是", "不过", "再",
+        "帮我", "给我", "改一下", "改成", "换成", "如果", "把", "先", "给"
+    ];
+
     public ActiveTurnBargeInGuard Policy { get; }
 
     public VoiceRouter(ActiveTurnBargeInGuard policy)
@@ -129,6 +137,24 @@ public sealed class VoiceRouter
             return false;
         return ActiveTurnBargeInGuard.IsStandaloneBrake(ActiveTurnBargeInGuard.NormalizeSegments(text));
     }
+
+    internal static SteeringFragment ClassifySteering(string text)
+    {
+        var words = ActiveTurnBargeInGuard.NormalizeSegments(text);
+        if (words.Count == 0)
+            return SteeringFragment.Complete;
+        if (ActiveTurnBargeInGuard.StartsWithBrakeClause(text, words))
+            return SteeringFragment.Redirect;
+
+        string last = words[^1];
+        bool incomplete = text.EndsWith('…') || text.EndsWith("...", StringComparison.Ordinal) ||
+            IncompleteSuffixes.Any(suffix => last.EndsWith(suffix, StringComparison.Ordinal)) ||
+            last is "and" or "then" or "also" or "but" or "so" or "or" or "because" or "if" or "to" or "for" or "with" ||
+            words is [.., "help", "me"] or [.., "can" or "could", "you"] or [.., "give", "it"] or [.., "tell", "him" or "her"] ||
+            words.Count == 1 && last is "打开" or "启动" or "切到" or "发" or "发送" or "查" or "找" or "搜" or "写" or "点" or
+                "open" or "launch" or "send" or "check" or "search" or "click" or "type" or "message" or "please";
+        return incomplete ? SteeringFragment.Incomplete : SteeringFragment.Complete;
+    }
 }
 
 public readonly record struct SteeringInboxItem(string Id, string Text);
@@ -141,6 +167,29 @@ public readonly record struct SteeringInboxItem(string Id, string Text);
 /// </summary>
 public sealed class SteeringInbox
 {
+    internal sealed class CoalesceWindow(double startedAt, Func<bool> stillValid)
+    {
+        private const int WindowMs = 650;
+        public double Deadline { get; } = startedAt + WindowMs / 1000.0;
+        public Func<bool> StillValid { get; } = stillValid;
+        public int Count { get; set; } = 1;
+        public TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task WaitAsync(double now, CancellationToken ct)
+        {
+            double remainingMs = Math.Clamp(Math.Ceiling((Deadline - now) * 1000), 0, WindowMs);
+            try
+            {
+                await Ready.Task.WaitAsync(TimeSpan.FromMilliseconds(remainingMs), ct).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                Ready.TrySetResult();
+            }
+        }
+    }
+
+    internal CoalesceWindow? Window { get; private set; }
     private readonly List<SteeringInboxItem> _pending = [];
     private readonly List<SteeringInboxItem> _inFlight = [];
     private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
@@ -152,14 +201,36 @@ public sealed class SteeringInbox
     public bool HasPending => _pending.Count > 0;
     public bool HasSteered => _seen.Count > 0;
 
-    public bool Enqueue(SteeringInboxItem item)
+    public bool Enqueue(SteeringInboxItem item) => Enqueue(item, SteeringFragment.Complete, 0, null);
+
+    internal bool Enqueue(SteeringInboxItem item, SteeringFragment kind, double now, Func<bool>? deferredEntryValid)
     {
         if (string.IsNullOrWhiteSpace(item.Id) || string.IsNullOrWhiteSpace(item.Text))
             return false;
-        string trimmedText = item.Text.Trim();
         if (!_seen.Add(item.Id))
             return false;
-        _pending.Add(new SteeringInboxItem(item.Id, trimmedText));
+
+        item = item with { Text = item.Text.Trim() };
+        if (Window is { } group && !group.Ready.Task.IsCompleted)
+        {
+            // Only the undelivered tail is mutable. A redirect replaces it; prior in-flight work
+            // still belongs to its own response generation and can survive a model rollback.
+            if (kind != SteeringFragment.Redirect)
+            {
+                item = item with { Text = PersistentVoiceClient.JoinContinuationSegments([_pending[^1].Text, item.Text]) };
+                group.Count++;
+            }
+            _pending[^1] = item;
+            if (kind == SteeringFragment.Redirect || group.Count >= 3 || now >= group.Deadline ||
+                VoiceRouter.ClassifySteering(item.Text) != SteeringFragment.Incomplete)
+                group.Ready.TrySetResult();
+        }
+        else
+        {
+            _pending.Add(item);
+            if (kind == SteeringFragment.Incomplete && deferredEntryValid is not null)
+                Window = new CoalesceWindow(now, deferredEntryValid);
+        }
         return true;
     }
 
@@ -169,6 +240,7 @@ public sealed class SteeringInbox
     /// </summary>
     public IReadOnlyList<SteeringInboxItem> Deliver(ulong? forGeneration = null)
     {
+        Window = null;
         if (_pending.Count > 0)
         {
             _inFlight.AddRange(_pending);

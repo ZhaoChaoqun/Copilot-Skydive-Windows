@@ -28,10 +28,11 @@ public sealed partial class AgentSession
         get { lock (_turnControlGate) return _activeTurn?.Review is { Visible: true } pending ? pending.Prompt : null; }
     }
 
-    private void InvalidateActiveReview()
+    private void InvalidatePendingReviewAndSteering()
     {
         lock (_turnControlGate)
         {
+            InvalidateSteeringWindowLocked();
             _activeTurn?.Permit.InvalidateApprovedDispatch();
             if (_activeTurn?.Review is not { } pending)
                 return;

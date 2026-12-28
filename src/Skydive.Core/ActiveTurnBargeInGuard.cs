@@ -55,8 +55,10 @@ public sealed class ActiveTurnBargeInGuard
         "不对", "错了", "不是", "别", "等一下", "等等", "等会", "等会儿", "不要继续",
         "别发送", "不要发送", "别发送了", "不要发送了", "别发出去", "不要发出去", "别点那个", "不要点那个",
         "别删了", "不要删了", "别提交了", "不要提交了",
+        "别开", "别打开", "不要开", "不要打开", "别启动", "不要启动", "不用开", "不用打开",
         "停别发", "停别发了", "停不要发", "停不要发了", "停一下吧",
-        "no", "nope", "wrong", "wait", "holdon", "stopnow", "stopit", "stopplease", "cancelthat"
+        "no", "nope", "wrong", "wait", "holdon", "stopnow", "stopit", "stopplease", "cancelthat",
+        "cancelit", "abortit", "abortthat", "scratchthat"
     };
 
     private static readonly HashSet<string> StandaloneNegatedTrailingEn = new(StringComparer.Ordinal)
@@ -92,6 +94,8 @@ public sealed class ActiveTurnBargeInGuard
     [
         "嗯", "啊", "诶", "先", "快"
     ];
+
+    private static readonly string[] LeadingBrakePrefixesZh = [.. LeadingInterjectionPrefixesZh, "麻烦你", "麻烦", "请"];
 
     private static readonly HashSet<string> LeadingInterjectionWordsEn = new(StringComparer.Ordinal)
     {
@@ -179,11 +183,30 @@ public sealed class ActiveTurnBargeInGuard
 
             return words.Count == verbIndex + 1 ||
                    (words.Count == verbIndex + 2 && StandaloneNegatedTrailingEn.Contains(words[verbIndex + 1]));
-        });
+        }, LeadingBrakePrefixesZh);
     }
 
     public static bool IsStandaloneBrake(string? transcript) =>
         IsStandaloneBrake(NormalizeSegments(transcript));
+
+    internal static bool StartsWithBrakeClause(string text, List<string> segments)
+    {
+        int separator = text.AsSpan().IndexOfAny(",，。.;；:：!?！？、—-");
+        if (separator > 0 && IsStandaloneBrake(text[..separator]))
+            return true;
+
+        // Object-taking verbs ("cancel my meeting", "停止播放音乐") need an explicit boundary.
+        return MatchesAfterStrippingInterjections(segments, static (compact, _, words) =>
+            ShortCancelPrefixesZh.Any(prefix => prefix is not ("取消" or "停止" or "暂停") &&
+                compact.StartsWith(prefix, StringComparison.Ordinal)) ||
+            compact.StartsWith("别开", StringComparison.Ordinal) || compact.StartsWith("不要开", StringComparison.Ordinal) ||
+            compact.StartsWith("别打开", StringComparison.Ordinal) || compact.StartsWith("不要打开", StringComparison.Ordinal) ||
+            words is ["dont", var verb, ..] && CancelNegatedActionVerbsEn.Contains(verb) ||
+            words is ["do", "not", var action, ..] && CancelNegatedActionVerbsEn.Contains(action) ||
+            words is ["cancel" or "abort", "that" or "it", ..] or ["never", "mind", ..] or
+                     ["stop", "it" or "now" or "and", ..] or ["forget", "it", ..] or ["scratch", "that", ..],
+            LeadingBrakePrefixesZh);
+    }
 
     /// <summary>Server-side VAD can omit acoustic metrics; when present, peak RMS must be finite and >= base floor.</summary>
     public bool AllowsBasePeak(double? peakRms)
@@ -298,7 +321,8 @@ public sealed class ActiveTurnBargeInGuard
 
     private static bool MatchesAfterStrippingInterjections(
         List<string> segments,
-        Func<string, string, List<string>, bool> matcher)
+        Func<string, string, List<string>, bool> matcher,
+        string[]? prefixesZh = null)
     {
         var curSegments = new List<string>(segments);
         string curCompact = string.Concat(curSegments);
@@ -318,7 +342,7 @@ public sealed class ActiveTurnBargeInGuard
             }
             else
             {
-                foreach (string prefix in LeadingInterjectionPrefixesZh)
+                foreach (string prefix in prefixesZh ?? LeadingInterjectionPrefixesZh)
                 {
                     if (curCompact.StartsWith(prefix, StringComparison.Ordinal) && curCompact.Length > prefix.Length)
                     {

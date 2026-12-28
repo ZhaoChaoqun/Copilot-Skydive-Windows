@@ -578,25 +578,43 @@ public sealed partial class AgentSession
         });
     }
 
+    private void InvalidateSteeringWindowLocked()
+    {
+        if (_activeTurn is not { SteeringInbox.Window: { } window } turn)
+            return;
+        // The old plan has already yielded. Neither replay it nor send an empty continuation.
+        turn.AcceptingSteering = false;
+        turn.InterruptReason ??= "voice.steering_invalidated";
+        window.Ready.TrySetResult();
+    }
+
+    private bool CanDeliverSteeringLocked(TurnRunState turn, CancellationToken ct) =>
+        ReferenceEquals(_activeTurn, turn) && IsCurrentTurn(turn.Epoch, ct) &&
+        turn.AcceptingSteering && !turn.HardRevoked && turn.Permit.IsYielding &&
+        (turn.SteeringInbox.Window is not { } window || (!IsVoiceMutedNow && window.StillValid()));
+
     /// <summary>
     /// Enqueues cooperative voice steering onto the active turn, yielding ONLY the current step's
     /// model stream / sleep / unexecuted command tail while keeping the turn, epoch, and EffectLedger alive (PR #120).
     /// Returns <see langword="true"/> if accepted onto an active turn (returns <see langword="false"/> if the turn
     /// is absent or already entered its terminal/budget-summary closure so caller submits a clean new turn).
     /// </summary>
-    internal bool EnqueueSteering(string text, string uid, Func<bool>? entryStillValid = null, long? expectedTurnEpoch = null)
+    internal bool EnqueueSteering(string text, string uid, Func<bool>? entryStillValid = null,
+        long? expectedTurnEpoch = null, JevMode mode = JevMode.Off)
     {
         string trimmed = (text ?? string.Empty).Trim();
         string cleanUid = string.IsNullOrWhiteSpace(uid) ? _telemetry.AllocateUtteranceId() : uid.Trim();
         if (trimmed.Length == 0)
             return false;
 
+        var fragment = mode == JevMode.Off ? SteeringFragment.Complete : VoiceRouter.ClassifySteering(trimmed);
         List<TaskCompletionSource<bool>>? yieldWaiters = null;
         CancellationTokenSource? stepCtsToCancel = null;
         Guid? promotedToCancel = null;
         int queueDepth = 0;
         bool alreadyYielding = false;
         bool clearDesktopInk = false;
+        bool waiting;
 
         lock (_turnControlGate)
         {
@@ -613,10 +631,14 @@ public sealed partial class AgentSession
                 return false;
 
             alreadyYielding = active.YieldRequested;
-            if (!active.SteeringInbox.Enqueue(new SteeringInboxItem(cleanUid, trimmed)))
+            // Start a window only with the yield that owns it. A handoff already taking its
+            // fresh picture cannot safely acquire a new delay behind the runner's back.
+            if (!active.SteeringInbox.Enqueue(new SteeringInboxItem(cleanUid, trimmed), fragment,
+                    _monotonicNowProvider(), mode == JevMode.Active && !alreadyYielding ? entryStillValid : null))
                 return true; // Duplicate UID already enqueued
 
             queueDepth = active.SteeringInbox.Pending.Count;
+            waiting = active.SteeringInbox.Window is { Ready.Task.IsCompleted: false };
             if (!alreadyYielding)
             {
                 active.YieldRequested = true;
@@ -630,6 +652,20 @@ public sealed partial class AgentSession
             }
         }
 
+        if (mode != JevMode.Off)
+        {
+            var fields = new Dictionary<string, object?>
+            {
+                ["decision"] = fragment == SteeringFragment.Redirect ? "brake_and_steer" : "steer_coalesce",
+                ["mode"] = mode == JevMode.Active ? "active" : "shadow",
+                ["utterance_id"] = cleanUid,
+                ["active_turn"] = true,
+                ["would_hold"] = fragment == SteeringFragment.Incomplete,
+                ["should_flush"] = mode == JevMode.Shadow ? fragment != SteeringFragment.Incomplete : !waiting
+            };
+            _telemetry.RecordEvent("voice.jev_shadow_eval", Snapshot.TurnId, fields);
+            _telemetry.RecordEvent("voice.jev_decision", Snapshot.TurnId, fields);
+        }
         _telemetry.RecordEvent("voice.steering_enqueued", Snapshot.TurnId, new Dictionary<string, object?>
         {
             ["utterance_id"] = cleanUid,

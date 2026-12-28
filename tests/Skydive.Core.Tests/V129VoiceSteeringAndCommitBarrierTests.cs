@@ -21,6 +21,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         TestVoiceCommitRisk(check);
         TestVoiceRouterAndStandaloneBrake(check);
         TestSteeringInboxAndEffectLedger(check);
+        await TestBoundedSteeringInboxAsync(check);
         await TestExecutionPermitAsync(check);
         await TestIndependentInputBlockersAsync(check);
         TestPhysicalInputScopes(check);
@@ -37,6 +38,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await TestG1HoldAndBenignShortBurstReleaseAsync(check);
         await TestG2FailClosedOnServerErrorAndCommitFailedAsync(check);
         await TestG3CooperativeSteeringYieldAndEffectLedgerAsync(check);
+        await TestSteeringFragmentsAsync(check);
         await TestG4PartialBrakeAndCompoundFinalPromotionAsync(check);
         await TestG5ScopedSurvivingHoldsAndMuteFocusDriftAsync(check);
         await TestG6FocusDriftDuringVoiceHoldAbortsCommitAsync(check);
@@ -1153,6 +1155,159 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             $"v1.29 PR#120 G3: cooperative steering yields stepCts inside same turn/epoch, injects [EffectLedger]+[Voice steering], and skips old plan tail");
     }
 
+    private static async Task TestBoundedSteeringInboxAsync(Action<bool, string> check)
+    {
+        var inbox = new SteeringInbox();
+        bool Add(string uid, string text, double now) =>
+            inbox.Enqueue(new(uid, text), VoiceRouter.ClassifySteering(text), now, () => true);
+
+        Add("old", "Keep a copy", 1);
+        var previous = inbox.Deliver(1);
+        Add("a", "change the recipient and then", 10);
+        var window = inbox.Window!;
+        Add("b", "send to", 10.649);
+        bool waiting = !window.Ready.Task.IsCompleted && !Add("a", "duplicate", 10.649);
+        var atDeadline = window.WaitAsync(10.650, CancellationToken.None);
+        bool expired = atDeadline.IsCompletedSuccessfully;
+        await atDeadline;
+        var delivered = inbox.Deliver(2);
+        check(waiting && expired && inbox.Window is null && previous.Count == 1 &&
+              delivered.SequenceEqual([previous[0], new("b", "change the recipient and then send to")]) &&
+              inbox.Acknowledge(1) is null && inbox.Acknowledge(2) == "Keep a copy\nchange the recipient and then send to",
+            "A second connector at 649ms cannot extend the first deadline or replace unacknowledged steering");
+
+        Add("c", "请帮我", 11);
+        Add("d", "把收件人改成", 11.1);
+        Add("e", "再给", 11.2);
+        bool capped = inbox.Window!.Ready.Task.IsCompleted;
+        Add("f", "向右", 11.3);
+        check(capped && inbox.Deliver(3).SequenceEqual([new SteeringInboxItem("e", "请帮我把收件人改成再给"), new("f", "向右")]),
+            "The third incomplete fragment seals the group; a later instruction stays separate");
+        check(VoiceRouter.ClassifySteering("please don't send, change it to") == SteeringFragment.Redirect &&
+              VoiceRouter.ClassifySteering("先别发，改成") == SteeringFragment.Redirect &&
+              VoiceRouter.ClassifySteering("cancel my meeting") == SteeringFragment.Complete &&
+              VoiceRouter.ClassifySteering("停止播放音乐") == SteeringFragment.Complete &&
+              VoiceRouter.ClassifySteering("快点") == SteeringFragment.Complete &&
+              VoiceRouter.ClassifySteering("right") == SteeringFragment.Complete &&
+              VoiceRouter.ClassifySteering("open the photo") == SteeringFragment.Complete &&
+              VoiceRouter.ClassifySteering("OPEN.") == SteeringFragment.Incomplete &&
+              VoiceRouter.ClassifySteering("改一下收件人…") == SteeringFragment.Incomplete,
+            "Brake-and-redirect bypasses a dangling suffix; objects, directions and whole-word verbs remain distinct");
+    }
+
+    private static async Task TestSteeringFragmentsAsync(Action<bool, string> check)
+    {
+        var near = new SpeechUtteranceMetrics(0.035, 0.020, 500, 25);
+        var timeout = TimeSpan.FromSeconds(3);
+        foreach (string scenario in new[] { "join", "redirect", "mute", "disconnect", "permission", "brake", "handoff", "timeout", "shadow", "off" })
+        {
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var requests = new ConcurrentQueue<ModelTurnRequest>();
+            var input = scenario == "handoff" ? new PhysicalInputGate(new(0, 0, 0)) : null;
+            var elapsed = new System.Diagnostics.Stopwatch();
+            long? pictureMs = null;
+            var desktop = new SteeringTestDesktop
+            {
+                PhysicalInput = input,
+                LiveFrameTime = () =>
+                {
+                    if (elapsed.IsRunning)
+                        pictureMs ??= elapsed.ElapsedMilliseconds;
+                    return StreamThumbnailBuffer.MonotonicNowSeconds();
+                }
+            };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("move 100,100\n"),
+                async (_, ct) =>
+                {
+                    entered.SetResult();
+                    // A response can finish normally even after its cancellation has been requested.
+                    if (scenario == "timeout")
+                        await Task.Delay(Timeout.Infinite, ct);
+                    else
+                        await finish.Task.WaitAsync(timeout);
+                    return "press return\ndone\n";
+                },
+                (request, _) =>
+                {
+                    requests.Enqueue(request);
+                    return Task.FromResult("done\n");
+                });
+            var telemetry = new SteeringTestTelemetry();
+            var mode = SkydiveEnvConfig.ResolveJevMode(_ => scenario is "shadow" or "off" ? scenario : null);
+            using var session = CreateSession(model, desktop, mode: mode, telemetry: telemetry);
+            session.OnVoiceSessionStarted();
+            var work = session.SubmitTurnAsync("Draft a message", fromVoice: true);
+            await entered.Task.WaitAsync(timeout);
+            var old = session.ActiveExecutionPermitForTesting!;
+            long epoch = session.TurnEpoch;
+            async Task Final(string uid, string text)
+            {
+                session.OnVoiceSpeechStarted(uid);
+                session.OnVoiceSpeechStopped(near, uid);
+                await session.HandleVoiceFinalTranscriptAsync(text, near, uid);
+            }
+
+            elapsed.Start();
+            await Final("s1", "然后帮我");
+            bool yielded = old.BlocksDispatch(commit: true) && session.ActiveVoiceHoldCount == 0;
+            bool deferred = session.ActiveSteeringInboxForTesting?.Window is not null;
+            switch (scenario)
+            {
+                case "join":
+                    await session.HandleVoiceFinalTranscriptAsync("duplicate", near, "s1");
+                    await session.HandleVoiceFinalTranscriptAsync("别发", near with { PeakRms = 0.002 }, "far");
+                    await Final("s2", "发给 Yulin 说晚上见");
+                    break;
+                case "redirect":
+                    await Final("s2", "麻烦别发，改给玉林");
+                    break;
+                case "mute":
+                    session.OnVoiceMutedChanged(true);
+                    session.OnVoiceMutedChanged(false);
+                    break;
+                case "disconnect":
+                    session.OnVoiceDisconnected("closed");
+                    session.OnVoiceSessionStarted();
+                    break;
+                case "permission":
+                    session.ScreenAccessEnabled = false;
+                    session.ScreenAccessEnabled = true;
+                    break;
+                case "brake":
+                    await Final("s2", "请别发");
+                    break;
+                case "handoff":
+                    input!.ObserveScroll();
+                    await Final("s2", "检查草稿");
+                    break;
+            }
+            finish.SetResult();
+            var report = await work.WaitAsync(timeout);
+            var request = requests.SingleOrDefault();
+            bool correct = scenario switch
+            {
+                "join" => request?.UserText.EndsWith("然后帮我发给 Yulin 说晚上见", StringComparison.Ordinal) == true,
+                "redirect" => request?.UserText.EndsWith("麻烦别发，改给玉林", StringComparison.Ordinal) == true &&
+                              !request.UserText.Contains("然后帮我"),
+                "mute" or "disconnect" or "permission" or "brake" => report.Interrupted && request is null,
+                "handoff" => desktop.HandoffCaptures == 1 && input!.Current is null &&
+                             request is { Images.Count: 1 } && request.Images[0].Jpeg[2] == 1 &&
+                             request.UserText.Contains("NACK user-input") && request.UserText.Contains("然后帮我检查草稿"),
+                "timeout" => pictureMs >= 600 && request is { Images.Count: 1 } && request.UserText.Contains("然后帮我"),
+                "off" => !deferred && telemetry.LastDecision is null && request?.UserText.Contains("然后帮我") == true,
+                "shadow" => !deferred && request?.UserText.Contains("然后帮我") == true &&
+                            telemetry.LastDecision is { } fields && fields["would_hold"] is true &&
+                            !fields.Values.Contains("然后帮我"),
+                _ => false
+            };
+            check(yielded && old.IsRevoked && !desktop.ExecutedTools.Contains("press") && correct &&
+                  (request is null || report.Completed && session.TurnEpoch == epoch),
+                $"Steering {scenario}: one admitted intent, no old Return, no replay after a voice or turn boundary");
+        }
+    }
+
     private static async Task TestG4PartialBrakeAndCompoundFinalPromotionAsync(Action<bool, string> check)
     {
         var turnEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1940,14 +2095,15 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
     }
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, bool guardrail = false,
-        Func<double>? clock = null, bool captureOnStart = false)
+        Func<double>? clock = null, bool captureOnStart = false, JevMode mode = JevMode.Active,
+        ITelemetrySink? telemetry = null)
     {
         var session = new AgentSession(
             model,
             SkydiveWireProtocol.Default,
             desktop,
             new SteeringTestOverlay(),
-            new SteeringTestTelemetry(),
+            telemetry ?? new SteeringTestTelemetry(),
             new SteeringTestArchive(),
             new SteeringTestMemory(),
             new AgentSessionOptions
@@ -1955,6 +2111,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 EnableInterCommandPacing = false,
                 EnableAutoCaptureOnTurnStart = captureOnStart || desktop.ReviewHost is not null,
                 EnterpriseGuardrailEnabled = guardrail,
+                JevMode = mode,
                 MaxStepsPerTurn = 6
             }, monotonicNowProvider: clock);
         session.ScreenAccessEnabled = true;
@@ -2112,7 +2269,12 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
     {
         private int _u;
         public string? TelemetryDirectory => null;
-        public void RecordEvent(string eventType, int turn, IReadOnlyDictionary<string, object?>? fields = null) { }
+        public IReadOnlyDictionary<string, object?>? LastDecision { get; private set; }
+        public void RecordEvent(string eventType, int turn, IReadOnlyDictionary<string, object?>? fields = null)
+        {
+            if (eventType == "voice.jev_decision")
+                LastDecision = fields;
+        }
         public string? SaveFrame(int turn, int step, string tag, byte[] jpeg) => null;
         public string? GenerateHtmlReport() => null;
         public string AllocateUtteranceId() => $"u{Interlocked.Increment(ref _u):000}";

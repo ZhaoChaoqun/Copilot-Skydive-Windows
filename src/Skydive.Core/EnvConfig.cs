@@ -10,6 +10,13 @@ public enum TerraImageDetail
     High
 }
 
+public enum JevMode
+{
+    Off,
+    Shadow,
+    Active
+}
+
 /// <summary>
 /// Centralized, testable runtime environment configuration &amp; <c>.env</c> loader aligned 1:1 with macOS <c>EnvConfig</c>
 /// (dotenv parsing &amp; search-path precedence, <c>AZURE_OPENAI_ENDPOINT</c> / <c>AZURE_OPENAI_API_KEY</c>,
@@ -43,6 +50,7 @@ public static class SkydiveEnvConfig
     public const string AsrFinalTimeoutSecondsEnvVar = "SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS";
     public const string KvWarmupEnvVar = "SKYDIVE_KV_WARMUP";
     public const string SpeculativePartialAsrEnvVar = "SKYDIVE_SPECULATIVE_PARTIAL_ASR";
+    public const string JevModeEnvVar = "SKYDIVE_JEV_MODE";
     public const string VoiceCuesEnvVar = "SKYDIVE_VOICE_CUES";
 
     /// <summary>Default maximum output tokens per Terra response (PR #62 TPM hardening, clamped to 16..16384).</summary>
@@ -705,6 +713,14 @@ public static class SkydiveEnvConfig
             return true;
         return raw.Trim().ToLowerInvariant() is not ("0" or "false" or "off" or "no" or "disabled");
     }
+
+    public static JevMode ResolveJevMode(Func<string, string?>? envReader = null) =>
+        (envReader ?? GetValue)(JevModeEnvVar)?.Trim().ToLowerInvariant() switch
+        {
+            "off" or "0" or "false" or "no" or "disabled" or "none" => JevMode.Off,
+            "shadow" or "observe" or "dryrun" or "dry_run" => JevMode.Shadow,
+            _ => JevMode.Active
+        };
 
     /// <summary>
     /// Explicit environment override for <c>SKYDIVE_VOICE_CUES</c>, or <c>null</c> when unset/invalid (PR #57).
