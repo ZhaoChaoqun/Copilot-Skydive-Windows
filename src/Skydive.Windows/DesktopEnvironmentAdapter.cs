@@ -25,6 +25,8 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         CaptureService = new ScreenCaptureService(ActionGate, AppTracker);
         Actions = new DesktopActions(ActionGate, AppTracker);
         _mouseHookMonitor = new PhysicalMouseHookMonitor(_cursorSession.TakeoverTracker);
+        if (uiDispatcher is not null)
+            ReviewHost = new WindowsActionReviewHost(uiDispatcher, _mouseHookMonitor, Actions);
         WireVirtualCursorCallbacks();
         _ownsServices = true;
     }
@@ -58,6 +60,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     }
 
     public VirtualCursorSessionController CursorSession => _cursorSession;
+    public IActionReviewHost? ReviewHost { get; }
 
     public bool TryGetLiveCursorPixel(out DesktopPixel pixel) => Actions.TryGetCurrentCursorPixel(out pixel);
 
@@ -762,7 +765,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         return true;
     }
 
-    private static bool IsImplicitNormalized(double x, double y) =>
+    internal static bool IsImplicitNormalized(double x, double y) =>
         x is >= 0 and <= 1 && y is >= 0 and <= 1 && ((x > 0 && x < 1) || (y > 0 && y < 1));
 
     private static bool IsMouseHoldTarget(string? target)

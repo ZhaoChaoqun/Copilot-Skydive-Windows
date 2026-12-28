@@ -87,6 +87,8 @@ public sealed record RecallScreenAction(
     string? StartTime = null,
     string? EndTime = null) : WireAction;
 public sealed record SleepAction(int Milliseconds, bool Hard = false) : WireAction;
+public sealed record ConfirmAction(int Milliseconds, double X, double Y) : WireAction;
+public sealed record CancelReviewAction : WireAction;
 public sealed record ReadClipboardAction() : WireAction;
 public sealed record WriteClipboardAction(string Text) : WireAction;
 public sealed record ReadMemoryAction(string? FileName = null) : WireAction;
@@ -490,6 +492,7 @@ public readonly record struct LiveFocusIdentity(
 
 public interface IDesktopEnvironment
 {
+    IActionReviewHost? ReviewHost => null;
     string ActiveAppName { get; }
     string ActiveWindowTitle { get; }
     int ActiveExternalProcessId => 0;

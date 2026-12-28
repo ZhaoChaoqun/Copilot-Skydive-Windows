@@ -2026,6 +2026,7 @@ internal static class DesktopAgentChecks
         }
 
         await CheckInputBarriersAsync(ct);
+        await CheckReviewHudAsync();
 
         // PR #120 Round-3 P1 #6: Failed key-up in HotkeyAsync retains unreleased VK, retries UP first, and refuses new DOWN while UP still fails!
         {
@@ -2454,6 +2455,75 @@ internal static class DesktopAgentChecks
         }
         Check(events.All(p => p.ExtraInfo == PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag),
             "Pointer, scroll, keyboard, Unicode and cleanup events all carry the Win32 Skydive tag");
+    }
+
+    private static async Task CheckReviewHudAsync()
+    {
+        Check(DesktopActions.GuardedShortcut(new HotkeyAction("lalt+s"), "OUTLOOK", []) == ReviewActionKind.Send &&
+              DesktopActions.GuardedShortcut(new HotkeyAction("ctrl+enter"), "ms-teams", []) == ReviewActionKind.Send &&
+              DesktopActions.GuardedShortcut(new PressKeysAction("return"), "Slack", ["rctrl"]) == ReviewActionKind.Send &&
+              DesktopActions.GuardedShortcut(new HotkeyAction("shift+delete"), "explorer", []) == ReviewActionKind.Delete &&
+              DesktopActions.GuardedShortcut(new PressKeysAction("return"), "SearchHost", []) is null &&
+              DesktopActions.GuardedShortcut(new PressKeysAction("left"), "Teams", []) is null &&
+              DesktopActions.GuardedShortcut(new HotkeyAction("ctrl+enter"), "Code", []) is null,
+            "Windows guardrail recognizes only verified mail, message and Explorer shortcuts including held modifiers");
+        Check(WindowsActionReviewHost.ClassifyButton(System.Windows.Automation.ControlType.Button, "确认付款") == ReviewActionKind.Payment &&
+              WindowsActionReviewHost.ClassifyButton(System.Windows.Automation.ControlType.MenuItem, "Delete") == ReviewActionKind.Delete &&
+              WindowsActionReviewHost.ClassifyButton(System.Windows.Automation.ControlType.Text, "Send") is null &&
+              WindowsActionReviewHost.ClassifyButton(System.Windows.Automation.ControlType.Button, "Send feedback about the app") is null,
+            "Review classification requires an exact action label and a clickable UIA role");
+
+        var work = ScreenCaptureService.GetMonitorWorkAreaForPoint(new DesktopPixel(0, 0));
+        var point = new DesktopPixel((int)work.Right - 14, (int)work.Bottom - 14);
+        var target = new ActionReviewTarget(ReviewActionKind.Send, point, new(101, 1001, 1), "Outlook");
+        var prompt = new ActionReviewPrompt(Guid.NewGuid(), 12, 8, target, TimeSpan.FromSeconds(5));
+        var signals = new List<(Guid, bool)>();
+        var controls = new ReviewControls(prompt, (id, yes) => signals.Add((id, yes)));
+        Check(!controls.HandleKey(13, false, false, out _) && !controls.HandleKey(9, false, false, out _) &&
+              !controls.HandleKey(27, false, true, out _) && signals.Count == 0,
+            "Return, Tab and emergency combinations cannot approve a hard review");
+        controls.HandleKey(0xa2, false, false, out bool swallowedCtrl);
+        controls.HandleKey(13, false, false, out bool swallowed);
+        controls.HandleKey(13, false, false, out bool swallowedRepeat);
+        controls.HandleKey(13, true, false, out bool swallowedUp);
+        bool waiting = signals.Count == 0;
+        controls.HandleKey(0xa2, true, false, out _);
+        controls.Resolve(true);
+        Check(!swallowedCtrl && swallowed && swallowedRepeat && swallowedUp && waiting &&
+              signals.SequenceEqual([(prompt.Id, true)]), "Ctrl+Enter approves exactly once after release, never on autorepeat");
+
+        signals.Clear();
+        var softPrompt = prompt with { Id = Guid.NewGuid(), Target = target with { Kind = ReviewActionKind.Pacing } };
+        var soft = new ReviewControls(softPrompt, (id, yes) => signals.Add((id, yes)));
+        soft.HandleKey(9, false, false, out _);
+        soft.HandleKey(9, true, false, out _);
+        Check(signals.SequenceEqual([(softPrompt.Id, true)]), "Tab can finish pacing but cannot claim a hard approval");
+        signals.Clear();
+        var cancel = new ReviewControls(prompt, (id, yes) => signals.Add((id, yes)));
+        cancel.HandleKey(27, false, false, out _);
+        cancel.HandleKey(27, true, false, out _);
+        cancel.Resolve(true);
+        Check(signals.SequenceEqual([(prompt.Id, false)]), "Esc cancels once and prevents a late approval");
+        Check(!cancel.ConsumeButton(123, false), "Unobserved/synthetic UI button presses carry no approval");
+
+        using var hud = new ActionReviewHud(prompt, controls);
+        Check(hud.Show(), "Review HUD displayed using native capture exclusion");
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var ring = new WindowInteropHelper(hud.Ring).Handle;
+        var pill = new WindowInteropHelper(hud.Pill).Handle;
+        const int common = 0x08000000 | 0x80;
+        Check(!hud.Ring.IsActive && !hud.Pill.IsActive && (GetWindowLongW(ring, -20) & (common | 0x20)) == (common | 0x20) &&
+              (GetWindowLongW(pill, -20) & (common | 0x20)) == common &&
+              !ActionGate.IsInteractiveOwnWindow(ring) && ActionGate.IsInteractiveOwnWindow(pill),
+            "Only the non-activating pill is interactive; the hollow ring remains click-through");
+        Check(ScreenCaptureService.TryGetWindowDisplayAffinityForTesting(ring, out var ringAffinity) &&
+              ScreenCaptureService.TryGetWindowDisplayAffinityForTesting(pill, out var pillAffinity) &&
+              ScreenCaptureService.IsAffinityExcludedFromCapture(ringAffinity) &&
+              ScreenCaptureService.IsAffinityExcludedFromCapture(pillAffinity) &&
+              work.Contains(ExternalAppTracker.GetWindowBounds(pill)),
+            "Review surfaces are excluded from model screenshots and the pill fits inside the monitor work area");
+        hud.Dispose();
+        Check(!hud.IsTicking && !hud.Pill.IsVisible && !hud.Ring.IsVisible, "Dismissal leaves no review window or idle timer");
     }
 
     private static void Check(bool condition, string name)

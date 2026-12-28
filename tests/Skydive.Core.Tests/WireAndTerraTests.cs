@@ -74,6 +74,20 @@ public static class WireAndTerraTests
         })
             Reject(badMove, check, badMove);
 
+        check(SkydiveWireProtocol.ParseLine("confirm 750 16,20").Action is ConfirmAction(750, 16, 20) &&
+              SkydiveWireProtocol.ParseLine("confirm.cancel").Action is CancelReviewAction &&
+              SkydiveWireProtocol.ParseLine("confirm cancel").Action is CancelReviewAction &&
+              SkydiveWireProtocol.ParseAppActionJson("""{"command":"confirm","ms":1500,"point":{"x":20,"y":30}}""").Action
+                  is ConfirmAction(1500, 20, 30),
+            "Wire confirmation is a bounded absolute-point pause with cancel-only aliases");
+        foreach (string invalidReview in new[] { "confirm", "confirm 0 10,20", "confirm 60001 1,2", "confirm NaN 1,2",
+                     "confirm 20 +1,3", "confirm 20 1,-3", "confirm 20 1,NaN", "confirm 100 1,2 hard", "confirm approve", "confirm.cancel now" })
+            Reject(invalidReview, check, invalidReview);
+        check(!SkydiveEnvConfig.ResolveEnterpriseGuardrail(_ => null) &&
+              !SkydiveEnvConfig.ResolveEnterpriseGuardrail(_ => "maybe") &&
+              SkydiveEnvConfig.ResolveEnterpriseGuardrail(key => key == "SKYDIVE_ENTERPRISE_GUARDRAIL" ? "true" : null),
+            "Enterprise guardrail requires affirmative opt-in");
+
         // 2. click: anchor-only left|right|middle, no dedup
         check(((ClickAction)SkydiveWireProtocol.ParseLine("click").Action).Button == "left", "wire click default left");
         check(((ClickAction)SkydiveWireProtocol.ParseLine("click left").Action).Button == "left", "wire click left");

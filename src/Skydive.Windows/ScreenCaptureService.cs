@@ -1532,6 +1532,9 @@ public sealed class ScreenCaptureService : IDisposable
             out workArea);
     }
 
+    internal static double GetMonitorDpiScaleForPoint(DesktopPixel point) =>
+        TryGetMonitorDpiScale(MonitorFromPoint(new NativePoint(point.X, point.Y), MONITOR_DEFAULTTONEAREST));
+
     /// <summary>Queries the taskbar-safe work area (<c>MONITORINFO.rcWork</c>) for the monitor containing <paramref name="point"/>.</summary>
     public static PixelRect GetMonitorWorkAreaForPoint(DesktopPixel point)
     {

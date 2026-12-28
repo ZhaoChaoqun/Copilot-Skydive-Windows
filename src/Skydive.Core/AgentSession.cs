@@ -14,6 +14,7 @@ public sealed class AgentSessionOptions
     public int SettleMaxWaitMs { get; set; } = 900;
     public bool RequireScreenAccessForDesktop { get; set; } = true;
     public bool AllowDesktopControl { get; set; } = true;
+    public bool EnterpriseGuardrailEnabled { get; set; } = SkydiveEnvConfig.ResolveEnterpriseGuardrail();
     public bool EnableAutoCaptureOnTurnStart { get; set; } = true;
     public int PrefetchedFrameMaxAgeMs { get; set; } = 2000;
     /// <summary>Inter-command transition pacing (80ms after click/hotkey, 30ms between non-rapid press/text, 0ms rapid press).</summary>
@@ -52,7 +53,7 @@ public sealed partial class AgentSession : IDisposable
     {
         "move", "click", "hold", "release", "text", "press_keys", "hotkey",
         "scroll", "open_app", "open_url", "list_windows", "focus_window",
-        "read_clipboard", "write_clipboard"
+        "read_clipboard", "write_clipboard", "confirm", "confirm.cancel"
     };
 
     private static readonly HashSet<string> ScreenCaptureToolNames = new(StringComparer.OrdinalIgnoreCase)
@@ -74,6 +75,7 @@ public sealed partial class AgentSession : IDisposable
         public SteeringInbox SteeringInbox { get; } = new();
         public EffectLedger EffectLedger { get; } = new();
         public ExecutionPermit Permit { get; set; } = new(epoch, monotonicNow);
+        public PendingActionReview? Review { get; set; }
         public CancellationTokenSource? StepCts { get; set; }
         public bool YieldRequested { get; set; }
         public ulong? YieldingResponseGeneration { get; set; }
@@ -581,6 +583,7 @@ public sealed partial class AgentSession : IDisposable
 
     public void OnVoiceSessionStopped(bool triggerConsolidation = true)
     {
+        InvalidateActiveReview();
         // PR #120 Round-3 P1: Mark voice session inactive FIRST under `_voiceStateGate`, then synchronously
         // settle ALL partial brakes, voice commit holds, hold timers, and speech-stopped watchdog so a stopped
         // voice session can NEVER leak an orphan hold/timer into a subsequent text turn!
@@ -921,6 +924,7 @@ public sealed partial class AgentSession : IDisposable
 
             if (!value)
             {
+                InvalidateActiveReview();
                 DiscardPendingSpeculative(reason: "screen_access_changed");
                 CancelSpeculativePromotionInFlight();
                 _captureCoordinator.InvalidatePrewarmedFrames();
@@ -946,6 +950,8 @@ public sealed partial class AgentSession : IDisposable
                 _desktopControlEnabled = value;
             }
 
+            if (!value)
+                InvalidateActiveReview();
             UpdateSnapshot(s => s with { DesktopControlEnabled = value });
         }
     }
@@ -2297,6 +2303,8 @@ public sealed partial class AgentSession : IDisposable
                     {
                         if (terminationQueued)
                         {
+                            if (cmd.Action is CancelReviewAction && parsedCommands[^1].Action is ConfirmAction)
+                                parsedCommands[^1] = cmd;
                             CancelActiveStreamingInkPreviewIfAny();
                             continue;
                         }
@@ -2378,7 +2386,7 @@ public sealed partial class AgentSession : IDisposable
 
                         parsedCommands.Add(cmd);
 
-                        if (cmd.Action is DoneAction)
+                        if (cmd.Action is DoneAction or ConfirmAction or CancelReviewAction)
                         {
                             terminationQueued = true;
                             liveOverlayStreamingActive = false;
@@ -2932,6 +2940,7 @@ public sealed partial class AgentSession : IDisposable
                 SessionCaptureCoordinator.SleepScreenSnapshot? lastAttachedSleepSnapshot = null;
                 bool yieldedToSteeringInBatch = false;
                 int steeringYieldCommandIndex = parsedCommands.Count;
+                bool reviewBoundary = false;
 
                 for (int i = 0; i < parsedCommands.Count; i++)
                 {
@@ -3119,6 +3128,15 @@ public sealed partial class AgentSession : IDisposable
                         result = ToolExecutionResult.Failure(
                             "wire.parse_error",
                             $"{invalidCmd.ErrorMessage} {invalidCmd.UsageHint}".Trim());
+                    }
+                    else if (cmd.Action is CancelReviewAction)
+                    {
+                        totalToolCalls++;
+                        if (stepPermit.EvaluateReview() is { } pending)
+                            stepPermit.TryResolveReview(pending.Id, currentTurn.Epoch, approve: false);
+                        reviewBoundary = true;
+                        needsPostActionSettle = ScreenAccessEnabled;
+                        result = ToolExecutionResult.Success("{\"review\":\"cancelled_by_command\",\"executed\":false}");
                     }
                     else if (cmd.Action is TaskActivateAction taskActivate)
                     {
@@ -3653,6 +3671,7 @@ public sealed partial class AgentSession : IDisposable
                             bool executedAnyOsMutation = false;
                             bool dispatchYieldedToSteering = false;
                             bool dispatchUnknownOutcome = false;
+                            ActionReviewTarget? approvedTarget = null;
                             WithheldBeforeDispatchException? retryAfterBlock = null;
 
                             currentTurn.ExecutingNonSleepCommand = true;
@@ -3678,6 +3697,46 @@ public sealed partial class AgentSession : IDisposable
                                             break;
                                         }
                                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                    }
+
+                                    bool guarded = _options.EnterpriseGuardrailEnabled &&
+                                        cmd.Action is HotkeyAction or PressKeysAction or HoldAction or ClickAction { Button: "left" };
+                                    if (guarded || cmd.Action is ConfirmAction)
+                                    {
+                                        var review = await ReviewCommandAsync(currentTurn, stepPermit, stepGeneration, cmd,
+                                            frameForAction, anchoredPixel, preCommandFocus, approvedRevision,
+                                            parsedCommands.Any(static c => c.Action is CancelReviewAction), stepCt).ConfigureAwait(false);
+                                        if (IsSteeringYieldRequested())
+                                        {
+                                            dispatchYieldedToSteering = true;
+                                            break;
+                                        }
+                                        if (review.Status is { } status)
+                                        {
+                                            if (status != ActionReviewStatus.Approved &&
+                                                !(cmd.Action is ConfirmAction && status == ActionReviewStatus.Elapsed))
+                                            {
+                                                currentTurn.InterruptReason ??= $"review.{status.ToString().ToLowerInvariant()}";
+                                                RecordCancelledCommands(currentTurn.EffectLedger, parsedCommands, i);
+                                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                            }
+                                            reviewBoundary = true;
+                                            needsPostActionSettle = true;
+                                            if (cmd.Action is ConfirmAction)
+                                            {
+                                                result = ToolExecutionResult.Success("{\"review\":\"observe_again\",\"executed\":false}");
+                                                break;
+                                            }
+                                            approvedRevision = review.Revision;
+                                            approvedTarget = review.Target;
+                                        }
+                                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested ||
+                                            preCommandFocus is not { IsValid: true } guardedFocus || !FocusMatches(guardedFocus) ||
+                                            stepPermit.Revision != approvedRevision)
+                                        {
+                                            currentTurn.InterruptReason ??= "review.target_changed";
+                                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                        }
                                     }
 
                                     // PR #120 Round-1/2 P0/P1: Re-verify permissions, physical mouse takeover, AND user
@@ -3711,7 +3770,8 @@ public sealed partial class AgentSession : IDisposable
 
                                     try
                                     {
-                                        using var permitScope = ExecutionPermit.PushCurrent(stepPermit, approvedRevision);
+                                        using var permitScope = ExecutionPermit.PushCurrent(stepPermit, approvedRevision,
+                                            guarded ? preCommandFocus : null, approvedTarget);
                                         if (invalidatedVirtualAnchor && (isAnchorConsumingMouseHold || isAnchorConsumingScroll))
                                         {
                                             result = ToolExecutionResult.Failure(
@@ -3914,6 +3974,11 @@ public sealed partial class AgentSession : IDisposable
                                     catch (WithheldBeforeDispatchException withheld) when (!executedAnyOsMutation)
                                     {
                                         currentTurn.EffectLedger.EndExecutingExternalAction();
+                                        if (approvedTarget is not null)
+                                        {
+                                            currentTurn.InterruptReason ??= "review.approval_superseded";
+                                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                        }
                                         if (turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepPermit.IsRevoked)
                                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                         if (IsSteeringYieldRequested())
@@ -3972,7 +4037,12 @@ public sealed partial class AgentSession : IDisposable
                                 break;
                             }
 
-                            if (result.Ok || executedAnyOsMutation)
+                            if (cmd.Action is ConfirmAction)
+                            {
+                                // Pacing is a local observation boundary, not evidence of an executed action.
+                                needsPostActionSettle = true;
+                            }
+                            else if (result.Ok || executedAnyOsMutation)
                             {
                                 if (isExternalOsAction)
                                     currentTurn.EffectLedger.CompleteExecutingExternalAsExecuted(cmdDesc);
@@ -4160,6 +4230,12 @@ public sealed partial class AgentSession : IDisposable
                         }
                         if (i + 1 < parsedCommands.Count)
                             batchTruncated = true;
+                        break;
+                    }
+
+                    if (reviewBoundary)
+                    {
+                        RecordCancelledCommands(currentTurn.EffectLedger, parsedCommands, i + 1);
                         break;
                     }
 
@@ -4414,7 +4490,7 @@ public sealed partial class AgentSession : IDisposable
                             turnCt).ConfigureAwait(false);
                     }
 
-                    if (usedMotionStabilization)
+                    if (reviewBoundary || usedMotionStabilization)
                     {
                         settledFrame = await _desktop
                             .CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt)
@@ -5943,6 +6019,8 @@ public sealed partial class AgentSession : IDisposable
 
         foreach (string tool in _wire.SupportedToolNames)
         {
+            if (tool is "confirm" or "confirm.cancel" && (!allowScreen || _desktop.ReviewHost is null))
+                continue;
             if (DesktopControlToolNames.Contains(tool) && !allowDesktop)
                 continue;
             if (ScreenCaptureToolNames.Contains(tool) && !allowScreen)
@@ -6267,7 +6345,7 @@ public sealed partial class AgentSession : IDisposable
         MoveAction or ClickAction or HoldAction or ReleaseAction or
         TextAction or PressKeysAction or HotkeyAction or ScrollAction or
         OpenAppAction or OpenUrlAction or ListWindowsAction or FocusWindowAction or
-        ReadClipboardAction or WriteClipboardAction;
+        ReadClipboardAction or WriteClipboardAction or ConfirmAction;
 
     private static bool IsMutatingDesktopAction(WireAction action) => action is
         MoveAction or ClickAction or HoldAction or ReleaseAction or

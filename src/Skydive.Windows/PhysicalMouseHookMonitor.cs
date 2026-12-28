@@ -31,6 +31,19 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
     private HookRunState? _currentRun;
     private bool _disposed;
     private TakeoverBinding? _activeBinding;
+    private ReviewControls? _review;
+
+    internal bool ArmReview(long epoch, ReviewControls controls)
+    {
+        lock (_lifecycleGate)
+        {
+            if (!IsRunning || _currentRun?.Epoch != epoch || OwnInput.HasExternalInput || ReviewControls.HasHeldShortcut())
+                return false;
+            return Interlocked.CompareExchange(ref _review, controls, null) is null;
+        }
+    }
+
+    internal void DisarmReview(ReviewControls controls) => Interlocked.CompareExchange(ref _review, null, controls);
 
     public PhysicalMouseHookMonitor(PhysicalMouseTakeoverTracker tracker)
     {
@@ -156,6 +169,7 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
 
     private bool StopLocked()
     {
+        Volatile.Write(ref _review, null);
         HookRunState? run = _currentRun;
         if (run is null)
             return true;
@@ -198,13 +212,25 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
     {
         if (nCode >= 0 && lParam != 0 && !run.StopRequested)
         {
-            // Read only KBDLLHOOKSTRUCT event metadata. Never read, store or log key codes or text.
+            // Outside a live review only event metadata is inspected. No keystroke history or text.
             bool injected = (Marshal.ReadInt32(lParam, 8) & LLKHF_INJECTED) != 0;
             uint tick = unchecked((uint)Marshal.ReadInt32(lParam, 12));
             if (injected)
                 OwnInput.ObserveNative(tick, PhysicalMouseTakeoverTracker.IsSkydiveTaggedExtraInfo(unchecked((ulong)Marshal.ReadIntPtr(lParam, 16))));
             else
-                OwnInput.ObserveKeyboard(tick, ActionGate.GetForegroundWindow());
+            {
+                nint foreground = ActionGate.GetForegroundWindow();
+                var review = Volatile.Read(ref _review);
+                if (review is not null && review.Window == foreground && !OwnInput.HasExternalInput &&
+                    review.HandleKey(Marshal.ReadInt32(lParam), wParam is 0x101 or 0x105, ReviewControls.HasOtherModifier(), out bool swallow))
+                {
+                    OwnInput.ObserveNative(tick, own: true);
+                    if (swallow)
+                        return 1;
+                }
+                else
+                    OwnInput.ObserveKeyboard(tick, foreground);
+            }
         }
         return CallNextHookEx(0, nCode, wParam, lParam);
     }
@@ -220,10 +246,15 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
             bool triggered = false;
             var point = new DesktopPixel(info.pt.X, info.pt.Y);
 
-            if (!isInjected && ActionGate.IsOwnPointerTarget(point))
+            var review = Volatile.Read(ref _review);
+            // The user must be able to travel to the non-activating pill. Only motion is exempt;
+            // a button press or wheel outside our UI still latches takeover.
+            if (!isInjected && ((review is not null && msg == WM_MOUSEMOVE) || ActionGate.IsOwnPointerTarget(point)))
             {
                 OwnInput.ObserveNative(info.time, own: true);
                 _tracker.ObserveOwnWindowInput(point);
+                if (msg is WM_LBUTTONDOWN or WM_LBUTTONUP)
+                    review?.ObserveButton(info.time, msg == WM_LBUTTONUP);
             }
             else if (msg == WM_MOUSEMOVE)
             {
@@ -269,6 +300,7 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
     private const uint PM_NOREMOVE = 0x0000;
     private const int WM_MOUSEMOVE = 0x0200;
     private const int WM_LBUTTONDOWN = 0x0201;
+    private const int WM_LBUTTONUP = 0x0202;
     private const int WM_RBUTTONDOWN = 0x0204;
     private const int WM_MBUTTONDOWN = 0x0207;
     private const int WM_MOUSEWHEEL = 0x020A;

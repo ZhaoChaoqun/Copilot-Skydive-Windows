@@ -26,6 +26,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         TestReviewLifecycle(check);
         await TestDispatchFencesAsync(check);
         await TestReviewAndOwnInputAsync(check);
+        await TestLocalActionReviewsAsync(check);
+        await TestReviewVoiceAsync(check);
         await TestPersistentVoiceClientTypedDiscardAndPartialMetricsAsync(check);
         await TestG1HoldAndBenignShortBurstReleaseAsync(check);
         await TestG2FailClosedOnServerErrorAndCommitFailedAsync(check);
@@ -443,7 +445,147 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         check(interrupted.Interrupted && pendingHeader?.Contains("Review: awaiting explicit user approval") == true &&
               nextHeader?.Contains("Review:") == false && plan.LatestReviewOutcome?.Status == ActionReviewStatus.Invalidated &&
               !plan.TryResolveReview(review.Id, review.TurnEpoch, true, target.CurrentFocus) && target.ExecutedTools.Count == 0,
-            "Pending review is reported separately, blocks input, expires with its turn, and reserved confirm never permits trailing Return");
+            "Pending review is reported separately, blocks input, expires with its turn, and malformed confirm never permits trailing Return");
+    }
+
+    private sealed class ReviewHost(ReviewActionKind risk = ReviewActionKind.Send) : IActionReviewHost
+    {
+        public ActionReviewPrompt? Prompt { get; private set; }
+        public Action<Guid, bool>? Respond { get; private set; }
+        public int Inspections { get; private set; }
+        public int Hides { get; private set; }
+        public bool TargetChanged { get; set; }
+
+        public Task<ActionReviewTarget?> InspectAsync(WireAction action, CapturedFrame frame,
+            DesktopPixel? anchor, LiveFocusIdentity focus, CancellationToken ct)
+        {
+            Inspections++;
+            return Task.FromResult<ActionReviewTarget?>(new(
+                action is ConfirmAction ? ReviewActionKind.Pacing : risk, new(16, 20), focus, "TestApp",
+                ControlIdentity: TargetChanged ? "changed" : "original"));
+        }
+
+        public Task<bool> ShowAsync(ActionReviewPrompt prompt, Action<Guid, bool> respond, CancellationToken ct)
+        {
+            Prompt = prompt;
+            Respond = respond;
+            return Task.FromResult(true);
+        }
+
+        public Task HideAsync(Guid id)
+        {
+            if (Prompt?.Id == id) Hides++;
+            return Task.CompletedTask;
+        }
+    }
+
+    private static async Task<ActionReviewPrompt> WaitForReviewAsync(AgentSession session)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        ActionReviewPrompt? prompt;
+        while ((prompt = session.VisibleReviewForTesting) is null)
+            await Task.Delay(5, timeout.Token);
+        return prompt;
+    }
+
+    private static async Task TestLocalActionReviewsAsync(Action<bool, string> check)
+    {
+        var soft = new ReviewHost();
+        var desktop = new SteeringTestDesktop { ReviewHost = soft };
+        ModelTurnRequest? recheck = null;
+        var model = new SteeringTestModel(
+            (_, _) => Task.FromResult("confirm 40 16,20\nclick\npress return\n"),
+            (request, _) => { recheck = request; return Task.FromResult("done\n"); });
+        using (var session = CreateSession(model, desktop))
+        {
+            var report = await session.SubmitTurnAsync("Check this point", false).WaitAsync(TimeSpan.FromSeconds(3));
+            check(report.Completed && soft.Hides == 1 && desktop.ExecutedTools.Count == 0 &&
+                  desktop.Captures == 2 && recheck?.Images.Count > 0 && recheck.UserText.Contains("Review: pacing elapsed"),
+                $"Soft expiry closes the visible pause and sends a fresh frame, not the click/Return tail ({report.StopReason}, captures={desktop.Captures})");
+        }
+
+        var standardHost = new ReviewHost();
+        var standardDesktop = new SteeringTestDesktop { ReviewHost = standardHost };
+        using (var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\n")), standardDesktop))
+        {
+            await session.SubmitTurnAsync("Standard", false).WaitAsync(TimeSpan.FromSeconds(3));
+            check(standardHost.Inspections == 0 && standardDesktop.ExecutedTools.SequenceEqual(["hotkey"]),
+                "Standard mode does not inspect or intercept shortcuts");
+        }
+
+        foreach (string action in new[] { "approve", "deny", "window", "button", "permission", "expiry", "disconnect" })
+        {
+            double now = 100;
+            var host = new ReviewHost();
+            var d = new SteeringTestDesktop { ReviewHost = host };
+            var scripted = new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\npress return\n"));
+            using var session = CreateSession(scripted, d, guardrail: true, clock: () => Volatile.Read(ref now));
+            var work = session.SubmitTurnAsync("Send once", false);
+            var request = await WaitForReviewAsync(session);
+            var ledger = session.ActiveEffectLedgerForTesting!;
+            var permit = session.ActiveExecutionPermitForTesting!;
+            bool blocked = permit.BlocksDispatch(false) && ledger.IsEmpty && d.ExecutedTools.Count == 0;
+            host.Respond!(Guid.NewGuid(), true);
+            switch (action)
+            {
+                case "window": d.CurrentFocus = d.CurrentFocus with { WindowHandle = 202 }; break;
+                case "button": host.TargetChanged = true; break;
+                case "permission": session.DesktopControlEnabled = false; session.DesktopControlEnabled = true; break;
+                case "expiry": Volatile.Write(ref now, 116); break;
+                case "disconnect": session.InvalidateVoiceSessionGeneration(markSessionInactive: true); break;
+            }
+            if (action != "expiry")
+            {
+                host.Respond(request.Id, action != "deny");
+                host.Respond(request.Id, true);
+            }
+            var result = await work.WaitAsync(TimeSpan.FromSeconds(3));
+            bool allowed = action == "approve";
+            check(blocked && request.TurnEpoch == session.TurnEpoch && request.ResponseGeneration.HasValue &&
+                  host.Hides == 1 && permit.IsRevoked && session.VisibleReviewForTesting is null &&
+                  d.ExecutedTools.Count == (allowed ? 1 : 0) && ledger.ConfirmedCount == (allowed ? 1 : 0) &&
+                  (allowed ? result.Completed && d.ExecutedTools.Single() == "hotkey" : result.Interrupted),
+                $"Action review {action}: single approval belongs only to the original live target; no Return tail ({result.StopReason})");
+        }
+
+        var cancelled = new ReviewHost();
+        var noActions = new SteeringTestDesktop { ReviewHost = cancelled };
+        using var cancelSession = CreateSession(new SteeringTestModel(
+            (_, _) => Task.FromResult("confirm 8000 1,2\nconfirm.cancel\npress return\n")), noActions, guardrail: true);
+        await cancelSession.SubmitTurnAsync("Cancel review", false).WaitAsync(TimeSpan.FromSeconds(3));
+        check(cancelled.Prompt is null && noActions.ExecutedTools.Count == 0, "Model cancellation closes the response and cannot authorize trailing input");
+    }
+
+    private static async Task TestReviewVoiceAsync(Action<bool, string> check)
+    {
+        var near = new SpeechUtteranceMetrics(0.09, 0.04, 500, 25);
+        foreach (string scenario in new[] { "send", "negated", "payment", "far", "wrong-intent", "stale" })
+        {
+            var host = new ReviewHost(scenario == "payment" ? ReviewActionKind.Payment : ReviewActionKind.Send);
+            var desktop = new SteeringTestDesktop { ReviewHost = host };
+            using var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("hotkey ctrl+enter\n")), desktop, guardrail: true);
+            session.OnVoiceSessionStarted();
+            var work = session.SubmitTurnAsync("Review", false);
+            var prompt = await WaitForReviewAsync(session);
+            if (scenario != "stale")
+                session.OnVoiceSpeechStarted("approval");
+            session.OnVoicePartialTranscript("确认发送", "approval", near);
+            bool pending = desktop.ExecutedTools.Count == 0 && session.VisibleReviewForTesting?.Id == prompt.Id;
+            string phrase = scenario switch
+            {
+                "negated" => "确认先不要发送",
+                "wrong-intent" => "确认删除",
+                "payment" => "确认执行",
+                _ => "确认发送"
+            };
+            await session.HandleVoiceFinalTranscriptAsync(phrase, scenario == "far" ? near with { PeakRms = .003 } : near, "approval");
+            if (scenario is not ("send" or "negated"))
+                host.Respond!(prompt.Id, false);
+            var result = await work.WaitAsync(TimeSpan.FromSeconds(3));
+            check(pending && desktop.ExecutedTools.Count == (scenario == "send" ? 1 : 0) &&
+                  (scenario == "send" ? result.Completed : result.Interrupted),
+                $"Voice review {scenario}: only a near-field compatible Final bound at onset may approve ({result.StopReason})");
+        }
     }
 
     private static async Task TestPersistentVoiceClientTypedDiscardAndPartialMetricsAsync(Action<bool, string> check)
@@ -1329,7 +1471,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public void ResetConversation() { }
     }
 
-    private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop)
+    private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, bool guardrail = false,
+        Func<double>? clock = null)
     {
         var session = new AgentSession(
             model,
@@ -1342,9 +1485,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             new AgentSessionOptions
             {
                 EnableInterCommandPacing = false,
-                EnableAutoCaptureOnTurnStart = false,
+                EnableAutoCaptureOnTurnStart = desktop.ReviewHost is not null,
+                EnterpriseGuardrailEnabled = guardrail,
                 MaxStepsPerTurn = 6
-            });
+            }, monotonicNowProvider: clock);
         session.ScreenAccessEnabled = true;
         session.DesktopControlEnabled = true;
         return session;
@@ -1371,7 +1515,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public SteeringTestModel(params Func<ModelTurnRequest, CancellationToken, Task<string>>[] handlers) =>
             _handlers = new Queue<Func<ModelTurnRequest, CancellationToken, Task<string>>>(handlers);
 
-        public ulong ReserveResponseGeneration() => Interlocked.Increment(ref _gen);
+        public ulong? ReserveResponseGeneration() => Interlocked.Increment(ref _gen);
 
         public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct) =>
             StreamTurnAsync(request, onTextDelta, null, ct);
@@ -1395,6 +1539,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
     private sealed class SteeringTestDesktop : IDesktopEnvironment
     {
+        public IActionReviewHost? ReviewHost { get; init; }
+        public int Captures { get; private set; }
         public LiveFocusIdentity CurrentFocus { get; set; } = new(101, 1001, 1);
         public List<string> ExecutedTools { get; } = [];
         public Action<WireCommand>? BeforePost { get; set; }
@@ -1427,8 +1573,11 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             1, DateTimeOffset.UtcNow, [0xFF, 0xD8, 0xFF, 0xD9], 1000, 500,
             new PixelRect(0, 0, 1000, 500), 1, 1001, "TestApp", "TestWin");
 
-        public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct) =>
-            Task.FromResult(MakeFrame());
+        public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct)
+        {
+            Captures++;
+            return Task.FromResult(MakeFrame());
+        }
 
         public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct) =>
             Task.FromResult((MakeFrame(), true, true));

@@ -61,6 +61,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         "zoom",
         "recall_screen",
         "sleep",
+        "confirm",
+        "confirm.cancel",
         "inspect",
         "read_clipboard",
         "write_clipboard",
@@ -175,6 +177,10 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             sb.AppendLine("- recall_screen list [filter] | #<n> [#<m>...] | last <n>m|<n>s [filter] | HH:MM:SS-HH:MM:SS [filter]");
         if (enabled.Contains("sleep"))
             sb.AppendLine("- sleep [MS] [hard]  (0..60000 ms; plain sleep >= 500ms may early-exit when UI settles; sleep MS hard strictly waits the full duration)");
+        if (enabled.Contains("confirm"))
+            sb.AppendLine("- confirm MS X,Y  (1..60000 ms, absolute picture pixels only). Show a local pause at this point. End the batch here. After a fresh screenshot re-evaluate; timeout or Continue NEVER clicks or grants approval. Only the user can approve a locally guarded action.");
+        if (enabled.Contains("confirm.cancel"))
+            sb.AppendLine("- confirm.cancel  (or confirm cancel) cancels a review only; it can never approve an action.");
         if (enabled.Contains("inspect"))
             sb.AppendLine("- inspect  (return fresh focused Windows UI Automation control tree summary)");
         if (enabled.Contains("read_clipboard"))
@@ -483,6 +489,10 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             "zoom" => new WireCommand(lineIndex, line, "zoom", ParseZoom(line)),
             "recall_screen" => new WireCommand(lineIndex, line, "recall_screen", ParseRecallScreen(rest)),
             "sleep" => new WireCommand(lineIndex, line, "sleep", ParseSleep(line)),
+            "confirm" when rest.Equals("cancel", StringComparison.OrdinalIgnoreCase) =>
+                new WireCommand(lineIndex, line, "confirm.cancel", new CancelReviewAction()),
+            "confirm" => new WireCommand(lineIndex, line, "confirm", ParseConfirm(line)),
+            "confirm.cancel" => new WireCommand(lineIndex, line, "confirm.cancel", ParseNoArgs(line, verb, static () => new CancelReviewAction())),
             "inspect" => new WireCommand(lineIndex, line, "inspect", ParseNoArgs(line, "inspect", static () => new InspectAction())),
             "task.activate" => new WireCommand(lineIndex, line, "task.activate", ParseTaskActivate(rest)),
             "task.dismiss" => new WireCommand(lineIndex, line, "task.dismiss", ParseTaskDismiss(rest)),
@@ -1555,6 +1565,24 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                hh is >= 0 and <= 23 && mm is >= 0 and <= 59 && ss is >= 0 and <= 59;
     }
 
+    private static ConfirmAction ParseConfirm(string line)
+    {
+        string[] tokens = SplitWhitespace(line);
+        if (tokens.Length != 3 || tokens[2][0] is '+' or '-' ||
+            tokens[2].Contains(",+", StringComparison.Ordinal) || tokens[2].Contains(",-", StringComparison.Ordinal))
+            throw new AssistantException("Use confirm MS X,Y with absolute picture coordinates.");
+        var (x, y) = ParseCoordinatePair(tokens[2], "confirm");
+        return CreateConfirm(ParseStrictNumber(tokens[1], "confirm ms"), x, y);
+    }
+
+    private static ConfirmAction CreateConfirm(double duration, double x, double y)
+    {
+        if (!double.IsFinite(duration) || duration is < 1 or > 60_000 ||
+            !double.IsFinite(x) || !double.IsFinite(y) || x < 0 || y < 0)
+            throw new AssistantException("Use confirm MS X,Y with 1..60000 ms and absolute picture coordinates.");
+        return new ConfirmAction((int)Math.Ceiling(duration), x, y);
+    }
+
     private static SleepAction ParseSleep(string line)
     {
         string[] tokens = SplitWhitespace(line);
@@ -1624,6 +1652,24 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string command = (cmdProp.GetString() ?? string.Empty).Trim().ToLowerInvariant();
         switch (command)
         {
+            case "confirm":
+            {
+                JsonElement point = obj.TryGetProperty("point", out var nested) ? nested : obj;
+                if (point.ValueKind != JsonValueKind.Object ||
+                    !(obj.TryGetProperty("milliseconds", out var duration) || obj.TryGetProperty("ms", out duration) ||
+                      obj.TryGetProperty("duration", out duration)) ||
+                    !point.TryGetProperty("x", out var x) || !point.TryGetProperty("y", out var y) ||
+                    duration.ValueKind != JsonValueKind.Number || x.ValueKind != JsonValueKind.Number ||
+                    y.ValueKind != JsonValueKind.Number || obj.TryGetProperty("hard", out _) ||
+                    point.TryGetProperty("relative", out _) || point.TryGetProperty("normalized", out _))
+                    throw new AssistantException("confirm requires numeric milliseconds and an absolute x,y point.");
+                return new WireCommand(lineIndex, json, "confirm", CreateConfirm(duration.GetDouble(), x.GetDouble(), y.GetDouble()));
+            }
+            case "confirm.cancel":
+                if (obj.EnumerateObject().Count() != 1)
+                    throw new AssistantException("confirm.cancel takes no arguments.");
+                return new WireCommand(lineIndex, json, "confirm.cancel", new CancelReviewAction());
+
             case "sleep":
             {
                 string[] durationKeys = ["milliseconds", "ms", "duration"];

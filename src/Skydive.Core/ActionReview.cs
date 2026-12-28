@@ -1,5 +1,22 @@
 namespace Skydive.Core;
 
+public enum ReviewActionKind { Pacing, Send, Delete, Submit, Payment }
+
+public sealed record ActionReviewTarget(
+    ReviewActionKind Kind, DesktopPixel Point, LiveFocusIdentity Focus, string App,
+    string? ButtonLabel = null, string? ControlIdentity = null);
+
+public sealed record ActionReviewPrompt(
+    Guid Id, long TurnEpoch, ulong? ResponseGeneration, ActionReviewTarget Target, TimeSpan Duration);
+
+public interface IActionReviewHost
+{
+    Task<ActionReviewTarget?> InspectAsync(WireAction action, CapturedFrame frame, DesktopPixel? anchor,
+        LiveFocusIdentity focus, CancellationToken ct);
+    Task<bool> ShowAsync(ActionReviewPrompt prompt, Action<Guid, bool> respond, CancellationToken ct);
+    Task HideAsync(Guid id);
+}
+
 internal enum ActionReviewMode { SoftPacing, HardApproval }
 internal enum ActionReviewStatus { AwaitingUser, Elapsed, Expired, Approved, Cancelled, Invalidated }
 
@@ -101,7 +118,7 @@ public sealed partial class ExecutionPermit
             if (review is not null && review.Status != ActionReviewStatus.AwaitingUser)
                 _reportedOutcome = review.Id;
             // Observing an expired or invalidated hard request cannot double as cancelling it.
-            if (review?.Status == ActionReviewStatus.Elapsed)
+            if (_review?.Status == ActionReviewStatus.Elapsed)
                 ClearReviewLocked();
             return (review?.Summary, _revision);
         }
@@ -111,6 +128,30 @@ public sealed partial class ExecutionPermit
     {
         lock (_lock)
             return _review is not null || observedRevision < _lastReviewChange;
+    }
+
+    internal void InvalidateApprovedDispatch()
+    {
+        lock (_lock)
+        {
+            if (_lastReviewChange == _revision &&
+                _lastReviewOutcome is { Mode: ActionReviewMode.HardApproval, Status: ActionReviewStatus.Approved })
+                AdvanceRevisionLocked(ExecutionBlocker.PendingApproval);
+        }
+    }
+
+    internal void EndReview(Guid id, ActionReviewStatus status)
+    {
+        if (status is not (ActionReviewStatus.Expired or ActionReviewStatus.Elapsed or ActionReviewStatus.Invalidated))
+            throw new ArgumentOutOfRangeException(nameof(status));
+        lock (_lock)
+        {
+            if (_review is not { } review || review.Id != id)
+                return;
+            if (review.Status == ActionReviewStatus.AwaitingUser)
+                _lastReviewOutcome = review with { Status = status };
+            ClearReviewLocked();
+        }
     }
 
     // This consumes a review, not an authorization to inject input. There is no model approval path.

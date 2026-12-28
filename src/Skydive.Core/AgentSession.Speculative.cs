@@ -13,7 +13,8 @@ public sealed partial class AgentSession
         Stopped = 1 << 0,
         Speculated = 1 << 1,
         MismatchCounted = 1 << 2,
-        Resolved = 1 << 3
+        Resolved = 1 << 3,
+        ReviewBound = 1 << 4
     }
 
     private sealed class VoiceUtteranceLedger
@@ -122,6 +123,7 @@ public sealed partial class AgentSession
     /// </summary>
     public void InvalidateVoiceSessionGeneration(bool markSessionInactive = false)
     {
+        InvalidateActiveReview();
         if (!markSessionInactive)
         {
             lock (_voiceStateGate)
@@ -565,6 +567,8 @@ public sealed partial class AgentSession
             assignedTelemetryUid = incomingCleanUid ?? _telemetry.AllocateUtteranceId();
             bool turnBusy = HasActiveTurn || IsPromotingSpeculative;
             shouldHoldCommit = turnBusy;
+            if (turnBusy)
+                BindReviewVoiceOnset(incomingCleanUid);
             if (!turnBusy)
             {
                 bool preemptedAwaitingFinal = _awaitingVoiceUtteranceFinal;
@@ -1764,6 +1768,10 @@ public sealed partial class AgentSession
             _transcriptBuffer = text;
         }
         TryCancel(matchedWatchdog);
+
+        if (EffectiveEntryStillValid() &&
+            TryHandleReviewFinal(finalPrompt, normalizedItemId, utteranceMetrics, initialRouteEpoch, capturedVoiceGen))
+            return null;
 
         // 4. Active-turn cooperative voice router: Ignore / Brake / Merge / Steer (PR #39 + PR #120).
         if (HasActiveTurn || IsPromotingSpeculative)

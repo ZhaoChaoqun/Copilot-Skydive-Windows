@@ -397,6 +397,9 @@ public sealed class DesktopActions
         var postWarpGate = _actionGate.VerifyTargetAtPoint(at);
         if (!postWarpGate.Allowed)
             return ToolExecutionResult.Failure(postWarpGate.Code, postWarpGate.Message);
+        if (ExecutionPermit.CurrentApprovedTarget is { } reviewed &&
+            (at != reviewed.Point || !await WindowsActionReviewHost.VerifyButtonAsync(reviewed, ct).ConfigureAwait(false)))
+            return ToolExecutionResult.Failure("review.target_changed", "The approved button changed before dispatch.");
         ct.ThrowIfCancellationRequested();
         if (IsInputAborted?.Invoke() == true)
             return ToolExecutionResult.Failure("input.user_takeover", "Aborted click right before dispatch due to physical user takeover or environment change.");
@@ -1814,6 +1817,13 @@ public sealed class DesktopActions
         {
             if (gateWithPermit && IsInputAborted?.Invoke() == true)
                 throw new VoiceSupersededInputException("Physical takeover interrupted input dispatch.");
+            if (gateWithPermit && ExecutionPermit.CurrentGuardedFocus is { } focus &&
+                (GetForegroundWindow() != focus.WindowHandle ||
+                 GetWindowThreadProcessId(focus.WindowHandle, out int pid) == 0 || pid != focus.ProcessId))
+                throw new VoiceSupersededInputException("The reviewed foreground window changed.");
+            if (gateWithPermit && ExecutionPermit.CurrentApprovedTarget is not null &&
+                !ExecutionPermit.HasPostedInput && ReviewControls.HasHeldShortcut())
+                throw new VoiceSupersededInputException("A physical modifier or review shortcut is still pressed.");
             if (warp is { } target)
                 OnProgrammaticWarp?.Invoke(target);
             uint count = InvokeSendInput(inputs);
@@ -1822,7 +1832,9 @@ public sealed class DesktopActions
             return count;
         }
 
-        uint sent = gateWithPermit ? ExecutionPermit.PostInput(commitRisk, Send, expectedRevision) : Send();
+        uint sent = gateWithPermit
+            ? ExecutionPermit.PostInput(commitRisk || ExecutionPermit.CurrentApprovedTarget is not null, Send, expectedRevision)
+            : Send();
         if (sent != (uint)inputs.Length)
         {
             // PR #120 Round-1 P1 #9 + Round-3 P1: When a non-empty prefix (0 < sent < inputs.Length) was injected into the OS,
@@ -1949,6 +1961,39 @@ public sealed class DesktopActions
             "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
             _ => throw new ArgumentOutOfRangeException(nameof(normalizedButton))
         };
+
+    internal static ReviewActionKind? GuardedShortcut(WireAction action, string app, IReadOnlyList<string> held)
+    {
+        string? chord = action switch
+        {
+            HotkeyAction hotkey => hotkey.Chord,
+            PressKeysAction press => press.Key,
+            HoldAction hold => hold.Target,
+            _ => null
+        };
+        if (chord is null || !TryParseChord(chord, out var keys, out _))
+            return null;
+
+        string process = app.ToLowerInvariant();
+        bool outlook = process is "outlook" or "olk" or "hxoutlook";
+        bool messaging = outlook || process is "teams" or "ms-teams" or "slack";
+        ReviewActionKind? risk = null;
+        var mods = VoiceCommitRisk.ExtractHeldModifiers(held);
+        foreach (var key in keys)
+        {
+            mods |= VoiceCommitRisk.ModifierFlagFromVirtualKey(key.VirtualKey);
+            if ((messaging && mods == VoiceCommitRisk.ModifierFlags.Control && key.VirtualKey == VoiceCommitRisk.VkReturn) ||
+                (outlook && mods == VoiceCommitRisk.ModifierFlags.Alt && key.VirtualKey == VoiceCommitRisk.VkS))
+                risk = ReviewActionKind.Send;
+            if (process == "explorer" &&
+                ((key.VirtualKey == VoiceCommitRisk.VkDelete && mods is VoiceCommitRisk.ModifierFlags.None or VoiceCommitRisk.ModifierFlags.Shift) ||
+                 (key.VirtualKey == VoiceCommitRisk.VkD && mods == VoiceCommitRisk.ModifierFlags.Control)))
+                risk = ReviewActionKind.Delete;
+        }
+        if (risk is not null && keys.Count(k => VoiceCommitRisk.ModifierFlagFromVirtualKey(k.VirtualKey) == 0) != 1)
+            throw new AssistantException("需要确认的快捷键只能包含一个操作键。");
+        return risk;
+    }
 
     private static bool TryParseChord(string chord, out List<KeySpec> keys, out string? error)
     {

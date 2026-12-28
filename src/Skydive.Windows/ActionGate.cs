@@ -227,6 +227,9 @@ public sealed class ActionGate
         return GetGUIThreadInfo(0, ref gui) && (gui.hwndCapture == 0 || IsInteractiveOwnWindow(gui.hwndCapture));
     }
 
+    internal static bool IsPointOnWindow(DesktopPixel point, nint window) =>
+        window != 0 && GetAncestor(WindowFromPoint(new NativePoint(point.X, point.Y)), GA_ROOT) == window;
+
     public bool IsSystemChromeAtPoint(DesktopPixel pixel)
     {
         nint hwnd = WindowFromPoint(new NativePoint(pixel.X, pixel.Y));

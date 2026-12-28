@@ -32,6 +32,7 @@ public static class SkydiveEnvConfig
     public const string VadMinUtterancePeakRmsEnvVar = "SKYDIVE_VAD_MIN_UTTERANCE_PEAK_RMS";
     public const string VadActiveTurnMinPeakRmsEnvVar = "SKYDIVE_VAD_ACTIVE_TURN_MIN_PEAK_RMS";
     public const string PointerMarkerEnvVar = "SKYDIVE_POINTER_MARKER";
+    public const string EnterpriseGuardrailEnvVar = "SKYDIVE_ENTERPRISE_GUARDRAIL";
     public const string OverlayCapturableEnvVar = "SKYDIVE_OVERLAY_CAPTURABLE";
     public const string ClickEffectStyleEnvVar = "SKYDIVE_CLICK_EFFECT_STYLE";
     public const string SmartTurnProbeSilenceMsEnvVar = "SKYDIVE_SMART_TURN_PROBE_SILENCE_MS";
@@ -503,6 +504,9 @@ public static class SkydiveEnvConfig
         }
         return Math.Clamp(defaultValue, 0.0, MaxVadPeakRmsThreshold);
     }
+
+    public static bool ResolveEnterpriseGuardrail(Func<string, string?>? envReader = null) =>
+        ParseBoolDefaultFalse((envReader ?? GetValue)(EnterpriseGuardrailEnvVar));
 
     /// <summary>
     /// Enables opt-in red crosshair annotation on continuation screenshots sent to the model
