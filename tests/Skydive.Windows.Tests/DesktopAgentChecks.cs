@@ -340,6 +340,16 @@ internal static class DesktopAgentChecks
               listeningPngRetired && respondingPngRetired,
             "v1.27 PR115: Full-color brand_icon (1024x1024) & monochrome negative-space brand_mark (512x512) keep distinct roles and theme/muted/active tray renders");
 
+        using (var trayStateProbe = new TrayController())
+        {
+            trayStateProbe.UpdateActivityState(isActive: false, isMuted: true);
+            bool mutedApplied = !trayStateProbe.IsActiveForTesting && trayStateProbe.IsMutedForTesting;
+            trayStateProbe.UpdateActivityState(isActive: true, isMuted: false);
+            bool activeApplied = trayStateProbe.IsActiveForTesting && !trayStateProbe.IsMutedForTesting;
+            Check(mutedApplied && activeApplied,
+                "v1.27 PR115 Round-1: TrayController transitions cleanly between muted and active states without losing HICON state");
+        }
+
         var ema = new SkydiveAudioLevelEma(alpha: 0.25);
         double s1 = ema.Step(1.0);
         double s2 = ema.Step(1.0);

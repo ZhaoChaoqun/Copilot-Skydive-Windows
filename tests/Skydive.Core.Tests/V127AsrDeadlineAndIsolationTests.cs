@@ -24,6 +24,7 @@ public static class V127AsrDeadlineAndIsolationTests
         await TestExactPlusOneGenerationIsolationOnConsecutiveAcknowledgedTimeoutsAsync(check);
         await TestUnacknowledgedTimeoutMandatoryIsolationEvenDuringCooldownAsync(check);
         await TestLateFailureAfterTimeoutSwallowedCleanlyAsync(check);
+        await TestRound1RunAsyncLiveSocketRecoveryAndServerItemIdTimeoutMatchAsync(check);
     }
 
     private static async Task TestPerUtteranceDeadlineUnderContinuousSpeechAndStaleFinalDropAsync(Action<bool, string> check)
@@ -273,6 +274,151 @@ public static class V127AsrDeadlineAndIsolationTests
 
         check(Volatile.Read(ref errorCount) == 0,
             "v1.27 PR114: late transcription.failed for already-timed-out utterance is swallowed without duplicate error");
+    }
+
+    private static async Task TestRound1RunAsyncLiveSocketRecoveryAndServerItemIdTimeoutMatchAsync(Action<bool, string> check)
+    {
+        // 1. Round-1 P1 #4: Foreground partial sets server item_id ("item_srv_2") while telemetry holds canonical "u002".
+        // Unacknowledged timeout arrives with (utteranceId: "u002", itemId: null) -> MUST match foreground & clear HUD/speculation!
+        var telemetry = new RecordingTelemetry();
+        using var terra = new TerraResponsesClient(FakeConnection, new StubHandler((_, _) => StaticSse("r_ok", "done\n")));
+        using var session = new AgentSession(
+            terra, SkydiveWireProtocol.Default, new SimpleDesktop(), new NullOverlay(), telemetry, new NullArchive(), new NullMemory(),
+            new AgentSessionOptions { EnableInterCommandPacing = false, SpeculativePartialAsrEnabled = true, VadMinUtterancePeakRms = 0.015 });
+
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("u002");
+        session.OnVoicePartialTranscript("打开计算器", "item_srv_2");
+        session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.06, 0.03, 350, 15), itemId: "item_srv_2", authoritativePartial: "打开计算器");
+        await Task.Delay(30);
+        session.OnVoiceAsrCommitTimedOut("u002", itemId: null, connectionGeneration: 1);
+        bool partialAliasTimeoutMatched = !session.IsSpeechStoppedWatchdogArmedForTesting &&
+                                          !session.HasPendingSpeculativeTurnForTesting &&
+                                          !session.TranscriptFeedback.IsVisible;
+
+        // 2. Round-1 P1 #1/#2/#3: Real RunAsync + fake IVoiceSocketAdapter stall recovery settles _pendingCommitAck/_byItemId
+        // cleanly so gen-2's utterance commits & completes on its own clean context without inheriting gen-1's ACK!
+        int socketOpens = 0;
+        var timedOutFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gen2Completed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var liveClient = new PersistentVoiceClient(
+            vadConfiguration: HybridVadConfiguration.Default,
+            turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
+            telemetry: telemetry,
+            socketFactory: () =>
+            {
+                int idx = Interlocked.Increment(ref socketOpens);
+                return new ScriptedVoiceSocket(idx);
+            },
+            commitFinalTimeoutSeconds: 0.12,
+            stallRecoveryTimeoutThreshold: 1,
+            stallRecoveryCooldownSeconds: 0.0);
+
+        liveClient.AsrCommitTimedOut += (_, _, _, _) => timedOutFirst.TrySetResult();
+        liveClient.TranscriptReceived += ev =>
+        {
+            if (ev.IsFinal)
+                gen2Completed.TrySetResult(ev.Text);
+        };
+
+        var pcmChannel = System.Threading.Channels.Channel.CreateUnbounded<byte[]>();
+        using var runCts = new CancellationTokenSource();
+        Task runTask = liveClient.RunAsync(pcmChannel.Reader.ReadAllAsync(runCts.Token), runCts.Token);
+
+        byte[] speech = MakeSinePcm16(20, 0.08);
+        byte[] silence = new byte[speech.Length];
+
+        // Utterance 1 on socket #1: commits, server NEVER echoes committed/completed -> times out & triggers stall recovery -> opens socket #2!
+        for (int i = 0; i < 12; i++) pcmChannel.Writer.TryWrite(speech);
+        for (int i = 0; i < 45; i++) pcmChannel.Writer.TryWrite(silence);
+        await timedOutFirst.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await Task.Delay(120); // allow immediate gen-2 reconnect handshake
+
+        // Utterance 2 on socket #2: gets clean committed + completed on gen-2 without gen-1 ACK corruption!
+        for (int i = 0; i < 12; i++) pcmChannel.Writer.TryWrite(speech);
+        for (int i = 0; i < 45; i++) pcmChannel.Writer.TryWrite(silence);
+        string gen2Text = await gen2Completed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        pcmChannel.Writer.Complete();
+        await liveClient.StopAsync();
+        try { await runTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+
+        check(partialAliasTimeoutMatched &&
+              Volatile.Read(ref socketOpens) >= 2 &&
+              gen2Text == "gen2 clean final",
+            $"v1.27 Round-1 P1: partial server-item_id timeout matches foreground and live RunAsync stall recovery delivers clean gen-2 final (sockets={socketOpens}, text='{gen2Text}')");
+    }
+
+    private static byte[] MakeSinePcm16(int durationMs, double targetRms)
+    {
+        int samples = VoiceLive.SampleRate * durationMs / 1000;
+        double peak = Math.Clamp(targetRms * Math.Sqrt(2.0), 0.0, 1.0);
+        var buf = new byte[samples * 2];
+        for (int i = 0; i < samples; i++)
+        {
+            double v = peak * Math.Sin(2.0 * Math.PI * 300.0 * i / VoiceLive.SampleRate);
+            short s = (short)Math.Clamp((int)Math.Round(v * 32768.0), short.MinValue, short.MaxValue);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(i * 2, 2), s);
+        }
+        return buf;
+    }
+
+    private sealed class ScriptedVoiceSocket(int generationIndex) : IVoiceSocketAdapter
+    {
+        private readonly System.Threading.Channels.Channel<string?> _inbound = System.Threading.Channels.Channel.CreateUnbounded<string?>();
+        public System.Net.WebSockets.WebSocketState State { get; private set; } = System.Net.WebSockets.WebSocketState.None;
+
+        public Task ConnectAsync(Uri uri, IReadOnlyDictionary<string, string>? headers, CancellationToken ct)
+        {
+            State = System.Net.WebSockets.WebSocketState.Open;
+            _inbound.Writer.TryWrite("""{"type":"session.created","session":{"id":"s1"}}""");
+            return Task.CompletedTask;
+        }
+
+        public Task SendTextAsync(string text, CancellationToken ct)
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(text);
+            string? msgType = doc.RootElement.GetProperty("type").GetString();
+            if (msgType == "session.update")
+            {
+                string modelJson = System.Text.Json.JsonSerializer.Serialize(AzureConnection.SpeechModel);
+                _inbound.Writer.TryWrite(
+                    $"{{\"type\":\"session.updated\",\"session\":{{\"type\":\"transcription\",\"audio\":{{\"input\":{{\"format\":{{\"type\":\"audio/pcm\",\"rate\":24000}},\"transcription\":{{\"model\":{modelJson}}},\"turn_detection\":null}}}}}}}}");
+            }
+            else if (msgType == "input_audio_buffer.commit" && generationIndex >= 2)
+            {
+                _inbound.Writer.TryWrite("""{"type":"input_audio_buffer.committed","item_id":"item_g2_1"}""");
+                _inbound.Writer.TryWrite("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_g2_1","status":"completed","transcript":"gen2 clean final"}""");
+            }
+            return Task.CompletedTask;
+        }
+
+        public async Task<string?> ReceiveTextAsync(CancellationToken ct)
+        {
+            try
+            {
+                return await _inbound.Reader.ReadAsync(ct).ConfigureAwait(false);
+            }
+            catch (System.Threading.Channels.ChannelClosedException)
+            {
+                return null;
+            }
+        }
+
+        public Task CloseAsync(System.Net.WebSockets.WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken ct)
+        {
+            State = System.Net.WebSockets.WebSocketState.Closed;
+            _inbound.Writer.TryComplete();
+            return Task.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            State = System.Net.WebSockets.WebSocketState.Closed;
+            _inbound.Writer.TryComplete();
+            return ValueTask.CompletedTask;
+        }
     }
 
     private static HttpResponseMessage StaticSse(string id, string wireText)

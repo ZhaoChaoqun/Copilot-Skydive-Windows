@@ -302,9 +302,6 @@ public partial class HudWindow : Window
             UpdateAudioReactivity(0, 0);
 
         _tray?.UpdateTooltip($"Skydive · {snapshot.StatusText}");
-        _tray?.UpdateActivityState(
-            isActive: _agentBusy || _agentVoiceActive,
-            isMuted: !_agentVoiceActive && snapshot.StatusText.Contains("静音", StringComparison.Ordinal));
         SyncHudMode();
     }
 
@@ -507,6 +504,11 @@ public partial class HudWindow : Window
             _agentVoiceMuted = false;
         if (!_agentVoiceActive)
             _agentVoiceDormant = false;
+
+        // PR #115 Round-1 P1 fix: derive tray active/muted strictly from authoritative _agentVoiceMuted & isWorking.
+        bool trayMuted = _agentVoiceActive && _agentVoiceMuted && !isWorking;
+        bool trayActive = isWorking || ((_agentVoiceActive || legacyVoice) && !trayMuted);
+        _tray?.UpdateActivityState(isActive: trayActive, isMuted: trayMuted);
 
         ActiveOrbHost.Visibility = activeOrb ? Visibility.Visible : Visibility.Collapsed;
         Bar.Visibility = activeOrb ? Visibility.Collapsed : Visibility.Visible;

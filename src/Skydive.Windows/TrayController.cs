@@ -391,6 +391,9 @@ public sealed class TrayController : IDisposable
         });
     }
 
+    internal bool IsActiveForTesting => _isActive;
+    internal bool IsMutedForTesting => _isMuted;
+
     /// <summary>
     /// Updates the monochrome system tray mark's activity and mute presentation (PR #115),
     /// recreating the owned Win32 HICON only when visual state or Windows taskbar theme actually changes.
@@ -403,36 +406,42 @@ public sealed class TrayController : IDisposable
                 return;
 
             bool light = IsWindowsTaskbarLightTheme();
-            if (_isActive == isActive && _isMuted == isMuted && _isLightTaskbar == light)
+            if (_isActive == isActive && _isMuted == isMuted && _isLightTaskbar == light && _iconAdded)
                 return;
 
-            _isActive = isActive;
-            _isMuted = isMuted;
-            _isLightTaskbar = light;
-            RefreshTrayIconOnUi();
+            RefreshTrayIconOnUi(light, isActive, isMuted);
         });
     }
 
-    private void RefreshTrayIconOnUi()
+    private void RefreshTrayIconOnUi(bool lightTaskbar, bool isActive, bool isMuted)
     {
         if (_disposed)
             return;
 
-        double pulse = _isActive ? Math.PI / 2.0 : 0.0;
-        var (nextIcon, nextOwns) = CreateTrayIconOrFallback(_isLightTaskbar, _isActive, _isMuted, pulse);
+        double pulse = isActive ? Math.PI / 2.0 : 0.0;
+        var (nextIcon, nextOwns) = CreateTrayIconOrFallback(lightTaskbar, isActive, isMuted, pulse);
         nint oldIcon = _hIcon;
         bool oldOwns = _ownsIcon;
         _hIcon = nextIcon;
         _ownsIcon = nextOwns;
 
+        bool applied;
         if (_iconAdded)
         {
             var data = CreateNotifyIconData(NifIcon, _currentTooltip);
-            Shell_NotifyIconW(NimModify, ref data);
+            applied = Shell_NotifyIconW(NimModify, ref data);
         }
         else
         {
             AddTrayIconOnUi();
+            applied = _iconAdded;
+        }
+
+        if (applied)
+        {
+            _isLightTaskbar = lightTaskbar;
+            _isActive = isActive;
+            _isMuted = isMuted;
         }
 
         if (oldOwns && oldIcon != nint.Zero && oldIcon != _hIcon)
@@ -492,10 +501,7 @@ public sealed class TrayController : IDisposable
         {
             bool light = IsWindowsTaskbarLightTheme();
             if (light != _isLightTaskbar)
-            {
-                _isLightTaskbar = light;
-                RefreshTrayIconOnUi();
-            }
+                RefreshTrayIconOnUi(light, _isActive, _isMuted);
             return nint.Zero;
         }
 

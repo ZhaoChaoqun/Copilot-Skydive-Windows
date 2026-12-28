@@ -1056,16 +1056,26 @@ public sealed partial class AgentSession
         if (activeUid is null && activeId is null)
             return false;
 
-        bool matchesAny(string target) =>
-            (normUtt is not null && string.Equals(target, normUtt, StringComparison.Ordinal)) ||
-            (normItem is not null && string.Equals(target, normItem, StringComparison.Ordinal));
+        // PR #114 Round-1 P1 #4: Canonical utteranceId matching activeUid or activeId is authoritative
+        // (server itemId is simply the server-assigned alias for that same utterance, so it never contradicts a canonical uNNN match).
+        if (normUtt is not null)
+        {
+            if ((activeUid is not null && string.Equals(normUtt, activeUid, StringComparison.Ordinal)) ||
+                (activeId is not null && string.Equals(normUtt, activeId, StringComparison.Ordinal)))
+            {
+                return true;
+            }
+            if (activeUid is not null)
+                return false;
+        }
 
-        if (activeId is not null && !matchesAny(activeId))
-            return false;
-        if (activeUid is not null && !matchesAny(activeUid))
-            return false;
+        if (normItem is not null)
+        {
+            return (activeId is not null && string.Equals(normItem, activeId, StringComparison.Ordinal)) ||
+                   (activeUid is not null && string.Equals(normItem, activeUid, StringComparison.Ordinal));
+        }
 
-        return normUtt is not null || normItem is not null;
+        return false;
     }
 
     /// <summary>
@@ -1107,12 +1117,26 @@ public sealed partial class AgentSession
                 matchedForeground = true;
                 watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
                 capturedGen = _speechStoppedWatchdogGeneration;
+                string? matchedActiveId = _activeUtteranceId;
                 _awaitingVoiceUtteranceFinal = false;
                 _activeUtteranceId = null;
                 _activeVoiceTelemetryUtteranceId = null;
                 _transcriptBuffer = string.Empty;
                 activeVoice = _voiceSessionActive;
                 muted = _voiceMuted;
+
+                // PR #114 Round-1 P1 #5: Serialize speculative discard, prewarm clear, and HUD feedback clear
+                // under _voiceStateGate (matching HandleSpeechStoppedWatchdogTimeout) and scope speculative
+                // discard strictly to the timed-out foreground utterance (covering both canonical uNNN & server item_id)!
+                DiscardPendingSpeculative(
+                    reason: "asr_final_timeout",
+                    utteranceId: normUtt ?? normItem ?? matchedActiveId,
+                    onlyIfMatchesUtteranceId: normUtt ?? normItem,
+                    onlyIfMatchesAltUtteranceId: normItem ?? matchedActiveId);
+                ClearPrefetchedFrame();
+                lock (_latencyGate)
+                    _lastSpeechStoppedAtMonotonic = null;
+                _transcriptFeedback.Clear();
             }
         }
 
@@ -1120,18 +1144,23 @@ public sealed partial class AgentSession
             return;
 
         TryCancel(watchdogToCancel);
-        DiscardPendingSpeculative(reason: "asr_final_timeout", utteranceId: normUtt ?? normItem);
-        ClearPrefetchedFrame();
-        lock (_latencyGate)
-            _lastSpeechStoppedAtMonotonic = null;
-        _transcriptFeedback.Clear();
 
-        UpdateSnapshot(s => s with
+        UpdateSnapshot(s =>
         {
-            State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
-            StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
-            LiveTranscript = string.Empty,
-            VoiceActive = activeVoice
+            lock (_voiceStateGate)
+            {
+                if (_disposed || _speechStoppedWatchdogGeneration != capturedGen)
+                    return s;
+                activeVoice = _voiceSessionActive;
+                muted = _voiceMuted;
+            }
+            return s with
+            {
+                State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
+                StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
+                LiveTranscript = string.Empty,
+                VoiceActive = activeVoice
+            };
         });
 
         if (activeVoice && !muted)
@@ -1724,7 +1753,11 @@ public sealed partial class AgentSession
         return true;
     }
 
-    private void DiscardPendingSpeculative(string? reason, string? utteranceId = null)
+    private void DiscardPendingSpeculative(
+        string? reason,
+        string? utteranceId = null,
+        string? onlyIfMatchesUtteranceId = null,
+        string? onlyIfMatchesAltUtteranceId = null)
     {
         PendingSpeculativeTurn? pending;
         SpeculativeLaunchStatus status;
@@ -1732,6 +1765,17 @@ public sealed partial class AgentSession
         lock (_speculativeGate)
         {
             pending = _pendingSpeculativeTurn;
+            if (pending is not null &&
+                (onlyIfMatchesUtteranceId is not null || onlyIfMatchesAltUtteranceId is not null))
+            {
+                bool matched = !string.IsNullOrEmpty(pending.UtteranceId) &&
+                    ((onlyIfMatchesUtteranceId is not null &&
+                      string.Equals(pending.UtteranceId, onlyIfMatchesUtteranceId, StringComparison.Ordinal)) ||
+                     (onlyIfMatchesAltUtteranceId is not null &&
+                      string.Equals(pending.UtteranceId, onlyIfMatchesAltUtteranceId, StringComparison.Ordinal)));
+                if (!matched)
+                    return;
+            }
             _pendingSpeculativeTurn = null;
             status = pending?.LaunchStatus ?? SpeculativeLaunchStatus.Skipped;
             handleId = pending?.HandleId;
