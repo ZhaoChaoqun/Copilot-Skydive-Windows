@@ -375,15 +375,17 @@ public sealed partial class AgentSession
         bool activeVoice = false;
         bool muted = false;
 
-        // PR #120: Fail closed when a transcription error arrives while any voice hold exists
-        // (scoped to correlated UID if known, or fail closed without guessing UID if uncorrelated!).
+        // PR #120 Round-1 P1 #4: Fail closed scoped to current turn epoch when a transcription error arrives
+        // while voice holds exist (Wait: if SpeechDiscarded already claimed the UID, FailClosedHoldAsync is a clean no-op!).
         if (normalizedItemId is not null && HasVoiceHold(normalizedItemId))
         {
-            _ = Task.Run(() => FailClosedHoldAsync(normalizedItemId, "transcription_error"));
+            long capturedEpoch = TurnEpoch;
+            _ = Task.Run(() => FailClosedHoldAsync(normalizedItemId, "transcription_error", scopedEpoch: capturedEpoch));
         }
         else if (normalizedItemId is null && HasAnyVoiceHolds())
         {
-            _ = Task.Run(() => FailClosedHoldAsync(null, "uncorrelated_transcription_error"));
+            long capturedEpoch = TurnEpoch;
+            _ = Task.Run(() => FailClosedHoldAsync(null, "uncorrelated_transcription_error", scopedEpoch: capturedEpoch));
         }
 
         lock (_voiceStateGate)
@@ -1181,14 +1183,15 @@ public sealed partial class AgentSession
 
         if (normUtt is not null && HasVoiceHold(normUtt))
         {
-            // PR #120: Authoritative per-utterance ASR deadline expired while a commit-risk action may be
-            // held for this utterance — fail closed WITHOUT marking unrelated younger holds `.Resolved`!
+            // PR #120 Round-1 P1 #4: Authoritative per-utterance ASR deadline expired while a commit-risk action may be
+            // held for this utterance — synchronously revoke permit & claim hold, then scope interrupt to captured epoch!
             _telemetry.RecordEvent("voice.commit_barrier_timeout", Snapshot.TurnId, new Dictionary<string, object?>
             {
                 ["utterance_id"] = normUtt,
                 ["reason"] = "asr_commit_timed_out"
             });
-            _ = Task.Run(() => FailClosedHoldAsync(normUtt, "asr_commit_timed_out"));
+            long capturedEpoch = TurnEpoch;
+            _ = Task.Run(() => FailClosedHoldAsync(normUtt, "asr_commit_timed_out", scopedEpoch: capturedEpoch));
             return;
         }
 
@@ -1375,11 +1378,10 @@ public sealed partial class AgentSession
             return null;
         }
 
+        // PR #120 Round-1 P1 #4: If this utterance was ALREADY marked Resolved (e.g. ASR timeout or fail-closed discard),
+        // ignore duplicate late Finals WITHOUT calling ReleaseVoiceHold!
         if (normalizedItemId is not null && IsUtteranceResolved(normalizedItemId))
-        {
-            ReleaseVoiceHold(normalizedItemId);
             return null;
-        }
 
         // 1. Check item_id-scoped or anonymous cancelled-utterance drop FIRST.
         bool wasCancelledUtterance = false;
@@ -1662,8 +1664,10 @@ public sealed partial class AgentSession
 
                 case VoiceRouteDecisionKind.Brake:
                 {
-                    ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
-                    await InterruptInternalAsync("voice_brake", discardSpeechHolds: false).ConfigureAwait(false);
+                    // PR #120 Round-1 P0 #1: Synchronously revoke permit + detach braking UID under _turnControlGate
+                    // BEFORE interrupting — NEVER call ReleaseVoiceHold() which could open the commit barrier!
+                    long? brakingEpoch = RevokePermitAndDetachBrakingHold(normalizedItemId ?? immutableTelemetryUid);
+                    await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: brakingEpoch).ConfigureAwait(false);
                     return null;
                 }
 

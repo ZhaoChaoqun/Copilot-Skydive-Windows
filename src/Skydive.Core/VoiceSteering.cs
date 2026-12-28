@@ -230,6 +230,7 @@ public sealed class EffectLedger
     private int _confirmedCount;
     private int _cancelledCount;
     private bool _executingExternalAction;
+    private string? _executingExternalDescription;
 
     public EffectLedger(int maxEntriesPerBucket = DefaultMaxEntriesPerBucket)
     {
@@ -239,7 +240,50 @@ public sealed class EffectLedger
     public bool ExecutingExternalAction
     {
         get { lock (_gate) return _executingExternalAction; }
-        set { lock (_gate) _executingExternalAction = value; }
+        set
+        {
+            lock (_gate)
+            {
+                _executingExternalAction = value;
+                if (!value)
+                    _executingExternalDescription = null;
+            }
+        }
+    }
+
+    public void BeginExecutingExternalAction(string description)
+    {
+        lock (_gate)
+        {
+            _executingExternalAction = true;
+            _executingExternalDescription = Sanitize(description);
+        }
+    }
+
+    public void EndExecutingExternalAction()
+    {
+        lock (_gate)
+        {
+            _executingExternalAction = false;
+            _executingExternalDescription = null;
+        }
+    }
+
+    public void ConvertExecutingExternalToUnknownIfActive()
+    {
+        lock (_gate)
+        {
+            if (_executingExternalAction && !string.IsNullOrEmpty(_executingExternalDescription))
+            {
+                AppendLocked(_unknownOutcome, new EffectLedgerEntry(
+                    _executingExternalDescription,
+                    IsExternalAction: true,
+                    IsVisualAction: false,
+                    EffectLedgerStatus.DispatchedOutcomeUnknown));
+            }
+            _executingExternalAction = false;
+            _executingExternalDescription = null;
+        }
     }
 
     public int ConfirmedCount { get { lock (_gate) return _confirmedCount; } }
@@ -461,35 +505,47 @@ public sealed class ExecutionPermit
         }
     }
 
-    public void Release() => Transition(Phase.Open);
-    public void YieldPlan() => Transition(Phase.Yielding);
-    public void Revoke() => Transition(Phase.Revoked);
+    public void Release() => ResumeWaiters(TransitionDetachingWaiters(Phase.Open));
+    public void YieldPlan() => ResumeWaiters(TransitionDetachingWaiters(Phase.Yielding));
+    public void Revoke() => ResumeWaiters(TransitionDetachingWaiters(Phase.Revoked));
 
-    private void Transition(Phase next)
+    /// <summary>
+    /// Linearized transition helpers called strictly inside <c>AgentSession._turnControlGate</c>
+    /// (lock order <c>_turnControlGate -&gt; ExecutionPermit._lock</c>), returning detached waiters to be
+    /// resumed OUTSIDE <c>_turnControlGate</c> via <see cref="ResumeWaiters"/> so <c>_voiceHolds</c>
+    /// and permit phase can NEVER interleave out of order (PR #120 Round-1 P0 #2).
+    /// </summary>
+    internal List<TaskCompletionSource<bool>>? ReleaseDetachingWaiters() => TransitionDetachingWaiters(Phase.Open);
+    internal List<TaskCompletionSource<bool>>? YieldPlanDetachingWaiters() => TransitionDetachingWaiters(Phase.Yielding);
+    internal List<TaskCompletionSource<bool>>? RevokeDetachingWaiters() => TransitionDetachingWaiters(Phase.Revoked);
+
+    internal static void ResumeWaiters(List<TaskCompletionSource<bool>>? waiters)
     {
-        List<TaskCompletionSource<bool>>? toResume = null;
+        if (waiters is null)
+            return;
+        foreach (var waiter in waiters)
+            waiter.TrySetResult(true);
+    }
+
+    private List<TaskCompletionSource<bool>>? TransitionDetachingWaiters(Phase next)
+    {
         lock (_lock)
         {
             if (_phase == Phase.Revoked)
-                return;
+                return null;
             if (next == Phase.Open && _phase != Phase.Held)
-                return;
+                return null;
             if (_phase == next)
-                return;
+                return null;
 
             _phase = next;
             _revision++;
-            if (_waiters.Count > 0)
-            {
-                toResume = new List<TaskCompletionSource<bool>>(_waiters);
-                _waiters.Clear();
-            }
-        }
+            if (_waiters.Count == 0)
+                return null;
 
-        if (toResume is not null)
-        {
-            foreach (var waiter in toResume)
-                waiter.TrySetResult(true);
+            var toResume = new List<TaskCompletionSource<bool>>(_waiters);
+            _waiters.Clear();
+            return toResume;
         }
     }
 
@@ -540,8 +596,12 @@ public sealed class ExecutionPermit
     /// <summary>
     /// Executes synchronous HID dispatch <paramref name="body"/> strictly under the current permit lock
     /// (never pacing sleeps, UIA, or waits). If <see cref="Current"/> is <c>null</c>, runs unconditionally.
+    /// When <paramref name="expectedRevision"/> is supplied on a commit-risk dispatch and the permit revision
+    /// changed (e.g. a <c>Held -&gt; Open</c> cycle with possible focus drift occurred mid-operation), throws
+    /// <see cref="WithheldBeforeDispatchException"/> so the caller revalidates live focus (or marks Unknown
+    /// if a prefix was already dispatched) (PR #120 Round-1 P1 #8).
     /// </summary>
-    public static void Post(bool commit, Action body)
+    public static void Post(bool commit, Action body, ulong? expectedRevision = null)
     {
         ArgumentNullException.ThrowIfNull(body);
         ExecutionPermit? permit = Current;
@@ -551,10 +611,10 @@ public sealed class ExecutionPermit
             return;
         }
 
-        permit.ExecuteLocked(commit, body);
+        permit.ExecuteLocked(commit, body, expectedRevision);
     }
 
-    public void ExecuteLocked(bool commit, Action body)
+    public void ExecuteLocked(bool commit, Action body, ulong? expectedRevision = null)
     {
         ArgumentNullException.ThrowIfNull(body);
         lock (_lock)
@@ -562,6 +622,8 @@ public sealed class ExecutionPermit
             switch (_phase)
             {
                 case Phase.Open:
+                    if (commit && expectedRevision is { } expected && _revision != expected)
+                        throw new WithheldBeforeDispatchException("ExecutionPermit revision changed during multi-step operation; focus must be revalidated.");
                     body();
                     break;
                 case Phase.Held:

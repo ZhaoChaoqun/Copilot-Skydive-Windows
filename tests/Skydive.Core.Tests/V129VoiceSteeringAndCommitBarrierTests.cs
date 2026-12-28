@@ -29,6 +29,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await TestG4PartialBrakeAndCompoundFinalPromotionAsync(check);
         await TestG5ScopedSurvivingHoldsAndMuteFocusDriftAsync(check);
         await TestG6FocusDriftDuringVoiceHoldAbortsCommitAsync(check);
+        await TestRound1P0P1HardeningRegressionsAsync(check);
     }
 
     private static void TestVoiceCommitRisk(Action<bool, string> check)
@@ -524,6 +525,84 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         var report = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
         check(!report.Completed && desktop.ExecutedTools.Count == 0,
             "v1.29 PR#120 G6: focus drift during voice hold aborts commit-risk Return even after benign ShortBurst release");
+    }
+
+    private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)
+    {
+        // 1. P0 #1: Final Brake while commit-risk Return is actively suspended in WaitForCommitAsync MUST NEVER open barrier!
+        var modelRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var modelEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var desktop1 = new SteeringTestDesktop();
+        var model1 = new SteeringTestModel(async (_, ct) =>
+        {
+            modelEntered.TrySetResult();
+            await modelRelease.Task.WaitAsync(ct);
+            return "press return\n";
+        });
+        using var s1 = CreateSession(model1, desktop1);
+        s1.OnVoiceSessionStarted();
+        Task<AgentTurnReport> t1 = s1.SubmitTurnAsync("Submit", fromVoice: false);
+        await modelEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        s1.OnVoiceSpeechStarted("uBrake1");
+        modelRelease.TrySetResult();
+        await Task.Delay(50); // Return is now actively suspended inside permit.WaitForCommitAsync()!
+        await s1.HandleVoiceFinalTranscriptAsync("别发", new SpeechUtteranceMetrics(0.020, 0.012, 300, 15), "uBrake1");
+        var r1 = await t1.WaitAsync(TimeSpan.FromSeconds(3));
+        check(!r1.Completed && desktop1.ExecutedTools.Count == 0,
+            "v1.29 PR#120 R1 P0#1: Final Brake while Return waits at commit barrier revokes atomically with zero execution");
+
+        // 2. P0/P1 #3: DesktopControlEnabled revoked during voice hold -> benign ShortBurst wakes waiter -> Return blocked!
+        var enter2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rel2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var desktop2 = new SteeringTestDesktop();
+        var model2 = new SteeringTestModel(async (_, ct) =>
+        {
+            enter2.TrySetResult();
+            await rel2.Task.WaitAsync(ct);
+            return "press return\n";
+        }, (_, _) => Task.FromResult("done\n"));
+        using var s2 = CreateSession(model2, desktop2);
+        s2.OnVoiceSessionStarted();
+        Task<AgentTurnReport> t2 = s2.SubmitTurnAsync("Submit", fromVoice: false);
+        await enter2.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        s2.OnVoiceSpeechStarted("uPerm");
+        rel2.TrySetResult();
+        await Task.Delay(50);
+        s2.DesktopControlEnabled = false;
+        s2.OnVoiceSpeechDiscarded("uPerm", SpeechDiscardReason.ShortBurst);
+        _ = await t2.WaitAsync(TimeSpan.FromSeconds(3));
+        check(desktop2.ExecutedTools.Count == 0,
+            "v1.29 PR#120 R1 P0#3: revoking DesktopControlEnabled during voice hold blocks Return after benign release");
+
+        // 3. P1 #7: Left/right modifier aliases (`lalt+s`, `ralt+s`, `lctrl+lshift+d`, held `ralt` + `press s`) require barrier!
+        check(VoiceCommitRisk.RequiresBarrier(new HotkeyAction("lalt+s")) &&
+              VoiceCommitRisk.RequiresBarrier(new HotkeyAction("ralt+s")) &&
+              VoiceCommitRisk.RequiresBarrier(new HotkeyAction("lctrl+lshift+d")) &&
+              VoiceCommitRisk.RequiresBarrier(new PressKeysAction("s", 1), heldInputs: ["ralt"]),
+            "v1.29 PR#120 R1 P1#7: left/right modifier aliases never bypass VoiceCommitRisk barrier");
+
+        // 4. P1 #8: ExecutionPermit revision guard rejects Held->Open bump during multi-step commit-risk dispatch!
+        var revPermit = new ExecutionPermit();
+        using (ExecutionPermit.PushCurrent(revPermit))
+        {
+            ulong startRev = revPermit.Revision;
+            revPermit.Hold();
+            revPermit.Release();
+            bool revMismatchWithheld = false;
+            try { ExecutionPermit.Post(commit: true, static () => { }, expectedRevision: startRev); }
+            catch (WithheldBeforeDispatchException) { revMismatchWithheld = true; }
+            check(revMismatchWithheld,
+                "v1.29 PR#120 R1 P1#8: ExecutionPermit expectedRevision guard blocks Held->Open cycle mid-operation");
+        }
+
+        // 5. P1 #9: EffectLedger converts in-flight executing external action to unknown outcome on hard interrupt!
+        var ledger = new EffectLedger();
+        ledger.BeginExecutingExternalAction("press return");
+        ledger.ConvertExecutingExternalToUnknownIfActive();
+        check(ledger.UnknownOutcomeEntries.Count == 1 &&
+              ledger.InterruptedExternalSummary is { } sum &&
+              sum.Contains("unknown outcome: press return", StringComparison.Ordinal),
+            "v1.29 PR#120 R1 P1#9: EffectLedger preserves in-flight executing external action as unknown outcome on hard interrupt");
     }
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop)

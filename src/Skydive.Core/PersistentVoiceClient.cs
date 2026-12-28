@@ -654,9 +654,10 @@ public sealed class PersistentVoiceClient : IDisposable
         Interlocked.Exchange(ref _stopped, 0);
 
         List<CancellationTokenSource>? toCancel = null;
+        List<(string Uid, SpeechDiscardReason Reason)>? connectDiscards = null;
         lock (_stateLock)
         {
-            ClearCommitTrackingStateLocked(ref toCancel);
+            ClearCommitTrackingStateLocked(ref toCancel, ref connectDiscards, SpeechDiscardReason.Disconnected);
             CancelStallReconnectLocked(ref toCancel);
             _ = AllocateConnectionGenerationLocked();
             _serverVadSpeechActive = false;
@@ -664,6 +665,7 @@ public sealed class PersistentVoiceClient : IDisposable
             _turnDetector.Reset();
         }
         CancelAllCts(toCancel);
+        EmitDiscards(connectDiscards);
 
         SetConnectionState(VoiceConnectionState.Connecting);
         Interlocked.Increment(ref _connectCount);
@@ -770,8 +772,22 @@ public sealed class PersistentVoiceClient : IDisposable
                     if (sendSlot is { } slot)
                         await slot.Previous.ConfigureAwait(false);
 
-                    foreach (byte[] chunk in decision.ChunksToSend)
-                        await SendAudioAppendDirectAsync(chunk, ct).ConfigureAwait(false);
+                    try
+                    {
+                        foreach (byte[] chunk in decision.ChunksToSend)
+                            await SendAudioAppendDirectAsync(chunk, ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        if (decision.ShouldCommit && !string.IsNullOrEmpty(currentTelemetryUid))
+                        {
+                            List<(string Uid, SpeechDiscardReason Reason)>? appendErrDiscards = null;
+                            lock (_stateLock)
+                                QueueDiscardLocked(ref appendErrDiscards, currentTelemetryUid, SpeechDiscardReason.CommitFailed);
+                            EmitDiscards(appendErrDiscards);
+                        }
+                        throw;
+                    }
 
                     if (decision.ShouldCommit)
                     {
@@ -1118,6 +1134,7 @@ public sealed class PersistentVoiceClient : IDisposable
 
         Task outboundTask = OutboundLoopAsync(outbound.Reader, runToken);
         Task dormancyTask = IdleDormancyMonitorAsync(runToken);
+        bool runFaulted = false;
         try
         {
             Task audioTask = AudioLoopAsync(audioStream, outbound.Writer, runToken);
@@ -1149,23 +1166,27 @@ public sealed class PersistentVoiceClient : IDisposable
         }
         catch (Exception ex)
         {
+            runFaulted = true;
             Faulted?.Invoke(ex);
             throw;
         }
         finally
         {
+            SpeechDiscardReason shutdownDiscardReason = runFaulted
+                ? SpeechDiscardReason.Disconnected
+                : SpeechDiscardReason.Cleared;
             Interlocked.Exchange(ref _stopped, 1);
             outbound.Writer.TryComplete();
             try { runCts.Cancel(); } catch { /* ignore */ }
 
-            CancelAllUtterancesAndClearPreRoll();
+            CancelAllUtterancesAndClearPreRoll(shutdownDiscardReason);
 
             try { await outboundTask.ConfigureAwait(false); }
             catch { /* expected on cancellation */ }
             try { await dormancyTask.ConfigureAwait(false); }
             catch { /* expected on cancellation */ }
 
-            await CloseAndDisposeActiveSocketAsync(VoiceConnectionState.Disconnected).ConfigureAwait(false);
+            await CloseAndDisposeActiveSocketAsync(VoiceConnectionState.Disconnected, shutdownDiscardReason).ConfigureAwait(false);
 
             lock (_stateLock)
             {
@@ -1822,8 +1843,9 @@ public sealed class PersistentVoiceClient : IDisposable
             {
                 if (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
                     throw;
-                // Transparently recover once if an idle socket went half-open just before speech began.
-                await HandleSocketClosedAsync(socket, gen, isError: true).ConfigureAwait(false);
+                // PR #120 Round-1 P1 #10: Transparently recover once if an idle socket went half-open just before speech began,
+                // EXCLUDING the retrying utteranceId from Disconnected settlement until retries are actually exhausted!
+                await HandleSocketClosedAsync(socket, gen, isError: true, excludeRetryingUid: utteranceId).ConfigureAwait(false);
                 lock (_stateLock)
                 {
                     if (!Muted && Volatile.Read(ref _stopped) == 0)
@@ -2336,11 +2358,7 @@ public sealed class PersistentVoiceClient : IDisposable
                     if (ShouldDropStalePartialEventLocked(eventItemId))
                         break;
 
-                    bool belongsToOlderPendingCommit = eventItemId is not null &&
-                        (_utteranceAliasMap.TryGetValue(eventItemId, out string? aliasedDeltaUid) &&
-                         !string.Equals(aliasedDeltaUid, _activeDirectUtteranceId ?? _currentAudioUtteranceId, StringComparison.Ordinal)) ||
-                        (_pendingCommitAck.Count > 0 && _activeStreamingUtterance is not null &&
-                         eventItemId is not null && _activeStreamingUtterance.ItemId is null);
+                    bool belongsToOlderPendingCommit = IsPartialBelongingToOlderPendingCommitLocked(eventItemId);
 
                     if (IsShadowTrackingActiveLocked() && !IsStaleCommittedItemIdLocked(eventItemId) && !belongsToOlderPendingCommit)
                     {
@@ -2350,10 +2368,12 @@ public sealed class PersistentVoiceClient : IDisposable
                             stablePartialToEmit = TryBuildStablePartialEmissionLocked(newlyStable, eventItemId ?? _activeShadow.LatestItemId);
                     }
 
-                    SpeechUtteranceMetrics? deltaMetrics = CurrentPartialMetricsLocked();
+                    // PR #120 Round-1 P1 #10: Never borrow newer utterance B's live RMS or bind an older/ambiguous
+                    // partial onto B's active streaming context!
+                    SpeechUtteranceMetrics? deltaMetrics = belongsToOlderPendingCommit ? null : CurrentPartialMetricsLocked();
                     deltaToEmit = (delta, eventItemId, deltaMetrics);
 
-                    UtteranceContext? ctx = ResolveUtteranceLocked(eventItemId, bindIfActive: true);
+                    UtteranceContext? ctx = ResolveUtteranceLocked(eventItemId, bindIfActive: !belongsToOlderPendingCommit);
                     if (ctx != null && !ctx.Cancelled && !ctx.Finalized &&
                         ctx.PartialBuffer.ConfirmedPrefix.Length + delta.Length <= MaxTranscriptChars)
                     {
@@ -2379,7 +2399,9 @@ public sealed class PersistentVoiceClient : IDisposable
                     if (ShouldDropStalePartialEventLocked(eventItemId))
                         break;
 
-                    if (IsShadowTrackingActiveLocked() && !IsStaleCommittedItemIdLocked(eventItemId))
+                    bool belongsToOlderPendingCommit = IsPartialBelongingToOlderPendingCommitLocked(eventItemId);
+
+                    if (IsShadowTrackingActiveLocked() && !IsStaleCommittedItemIdLocked(eventItemId) && !belongsToOlderPendingCommit)
                     {
                         double now = _nowProvider();
                         string? newlyStable = _activeShadow.RecordIntermediate(intermediateText, eventItemId, now, CurrentTrailingSilenceMsForShadowLocked(now));
@@ -2387,10 +2409,10 @@ public sealed class PersistentVoiceClient : IDisposable
                             stablePartialToEmit = TryBuildStablePartialEmissionLocked(newlyStable, eventItemId ?? _activeShadow.LatestItemId);
                     }
 
-                    SpeechUtteranceMetrics? interMetrics = CurrentPartialMetricsLocked();
+                    SpeechUtteranceMetrics? interMetrics = belongsToOlderPendingCommit ? null : CurrentPartialMetricsLocked();
                     intermediateToEmit = (intermediateText, eventItemId, interMetrics);
 
-                    UtteranceContext? ctx = ResolveUtteranceLocked(eventItemId, bindIfActive: true);
+                    UtteranceContext? ctx = ResolveUtteranceLocked(eventItemId, bindIfActive: !belongsToOlderPendingCommit);
                     if (ctx != null && !ctx.Cancelled && !ctx.Finalized)
                     {
                         string provisional = ctx.PartialBuffer.ConfirmedPrefix + intermediateText;
@@ -2760,7 +2782,11 @@ public sealed class PersistentVoiceClient : IDisposable
         return null;
     }
 
-    private async Task HandleSocketClosedAsync(IVoiceSocketAdapter deadSocket, long generation, bool isError)
+    private async Task HandleSocketClosedAsync(
+        IVoiceSocketAdapter deadSocket,
+        long generation,
+        bool isError,
+        string? excludeRetryingUid = null)
     {
         CancellationTokenSource? oldCts = null;
         List<CancellationTokenSource>? toCancel = null;
@@ -2778,8 +2804,9 @@ public sealed class PersistentVoiceClient : IDisposable
                 _activeConnectionGeneration = null;
                 shouldDispose = true;
 
-                // Fail/settle any utterances that were in-flight on this closed socket so nothing hangs.
-                FailInFlightUtterancesLocked(ref toCancel, ref closeDiscards, SpeechDiscardReason.Disconnected);
+                // Fail/settle any utterances that were in-flight on this closed socket so nothing hangs
+                // (excluding a single utterance currently performing transparent pre-roll retry).
+                FailInFlightUtterancesLocked(ref toCancel, ref closeDiscards, SpeechDiscardReason.Disconnected, excludeRetryingUid);
             }
         }
         CancelAllCts(toCancel);
@@ -2808,16 +2835,18 @@ public sealed class PersistentVoiceClient : IDisposable
         _ = isError;
     }
 
-    private async Task CloseAndDisposeActiveSocketAsync(VoiceConnectionState finalState)
+    private async Task CloseAndDisposeActiveSocketAsync(
+        VoiceConnectionState finalState,
+        SpeechDiscardReason? explicitDiscardReason = null)
     {
         IVoiceSocketAdapter? socketToClose;
         CancellationTokenSource? socketCts;
         Task? receiveTask;
         List<CancellationTokenSource>? toCancel = null;
         List<(string Uid, SpeechDiscardReason Reason)>? stopDiscards = null;
-        SpeechDiscardReason closeReason = finalState == VoiceConnectionState.Disconnected && Volatile.Read(ref _stopped) != 0
+        SpeechDiscardReason closeReason = explicitDiscardReason ?? (finalState == VoiceConnectionState.Disconnected && Volatile.Read(ref _stopped) != 0
             ? SpeechDiscardReason.Cleared
-            : SpeechDiscardReason.Disconnected;
+            : SpeechDiscardReason.Disconnected);
 
         lock (_stateLock)
         {
@@ -2952,13 +2981,13 @@ public sealed class PersistentVoiceClient : IDisposable
             outbound.Writer.TryWrite(new OutboundCommand(OutboundCommandKind.CancelUtterance, toCancel, null));
     }
 
-    private void CancelAllUtterancesAndClearPreRoll()
+    private void CancelAllUtterancesAndClearPreRoll(SpeechDiscardReason? explicitReason = null)
     {
         List<CancellationTokenSource>? toCancel = null;
         List<(string Uid, SpeechDiscardReason Reason)>? discards = null;
-        SpeechDiscardReason reason = Volatile.Read(ref _stopped) != 0
+        SpeechDiscardReason reason = explicitReason ?? (Volatile.Read(ref _stopped) != 0
             ? SpeechDiscardReason.Cleared
-            : SpeechDiscardReason.Disconnected;
+            : SpeechDiscardReason.Disconnected);
         lock (_stateLock)
         {
             ClearPreRollLocked();
@@ -2973,11 +3002,16 @@ public sealed class PersistentVoiceClient : IDisposable
     private void FailInFlightUtterancesLocked(
         ref List<CancellationTokenSource>? toCancel,
         ref List<(string Uid, SpeechDiscardReason Reason)>? discards,
-        SpeechDiscardReason reason)
+        SpeechDiscardReason reason,
+        string? excludeRetryingUid = null)
     {
         if (_activeStreamingUtterance != null)
         {
-            QueueDiscardLocked(ref discards, _activeStreamingUtterance.UtteranceId, reason);
+            if (string.IsNullOrEmpty(excludeRetryingUid) ||
+                !string.Equals(_activeStreamingUtterance.UtteranceId, excludeRetryingUid, StringComparison.Ordinal))
+            {
+                QueueDiscardLocked(ref discards, _activeStreamingUtterance.UtteranceId, reason);
+            }
             _activeStreamingUtterance.Cancelled = true;
             _activeStreamingUtterance.Finalized = true;
             _activeStreamingUtterance.CompletedTcs.TrySetResult();
@@ -2987,7 +3021,11 @@ public sealed class PersistentVoiceClient : IDisposable
 
         while (_pendingCommitAck.TryDequeue(out var pending))
         {
-            QueueDiscardLocked(ref discards, pending.UtteranceId, reason);
+            if (string.IsNullOrEmpty(excludeRetryingUid) ||
+                !string.Equals(pending.UtteranceId, excludeRetryingUid, StringComparison.Ordinal))
+            {
+                QueueDiscardLocked(ref discards, pending.UtteranceId, reason);
+            }
             pending.Cancelled = true;
             pending.Finalized = true;
             pending.CompletedTcs.TrySetResult();
@@ -2996,14 +3034,18 @@ public sealed class PersistentVoiceClient : IDisposable
 
         foreach (var (itemId, ctx) in _byItemId)
         {
-            QueueDiscardLocked(ref discards, ctx.UtteranceId, reason);
+            if (string.IsNullOrEmpty(excludeRetryingUid) ||
+                !string.Equals(ctx.UtteranceId, excludeRetryingUid, StringComparison.Ordinal))
+            {
+                QueueDiscardLocked(ref discards, ctx.UtteranceId, reason);
+            }
             _completedItemIds.Add(itemId);
             ctx.Cancelled = true;
             ctx.Finalized = true;
             ctx.CompletedTcs.TrySetResult();
         }
         _byItemId.Clear();
-        ClearCommitTrackingStateLocked(ref toCancel, ref discards, reason);
+        ClearCommitTrackingStateLocked(ref toCancel, ref discards, reason, excludeRetryingUid);
         CancelStallReconnectLocked(ref toCancel);
         _serverVadSpeechActive = false;
         _localAudioLoopSpeaking = false;
@@ -3931,21 +3973,59 @@ public sealed class PersistentVoiceClient : IDisposable
         return (itemId, null);
     }
 
+    private bool IsPartialBelongingToOlderPendingCommitLocked(string? eventItemId)
+    {
+        if (eventItemId is null)
+            return false;
+        string? activeUid = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+        if (_utteranceAliasMap.TryGetValue(eventItemId, out string? aliasedUid) &&
+            !string.Equals(aliasedUid, activeUid, StringComparison.Ordinal))
+        {
+            return true;
+        }
+        if (_pendingCommitAck.Count > 0 && _activeStreamingUtterance is not null &&
+            _activeStreamingUtterance.ItemId is null)
+        {
+            return true;
+        }
+        if (_pendingCommitSlots.Count > 0 && !string.IsNullOrEmpty(activeUid))
+        {
+            foreach (var slot in _pendingCommitSlots)
+            {
+                if (!string.Equals(slot.Context.UtteranceId, activeUid, StringComparison.Ordinal) &&
+                    (slot.BoundItemId is null || string.Equals(slot.BoundItemId, eventItemId, StringComparison.Ordinal)))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private void ClearCommitTrackingStateLocked(
         ref List<CancellationTokenSource>? toCancel,
         ref List<(string Uid, SpeechDiscardReason Reason)>? discards,
-        SpeechDiscardReason reason)
+        SpeechDiscardReason reason,
+        string? excludeRetryingUid = null)
     {
         foreach (var slot in _pendingCommitSlots)
         {
-            QueueDiscardLocked(ref discards, slot.Context.UtteranceId, reason);
+            if (string.IsNullOrEmpty(excludeRetryingUid) ||
+                !string.Equals(slot.Context.UtteranceId, excludeRetryingUid, StringComparison.Ordinal))
+            {
+                QueueDiscardLocked(ref discards, slot.Context.UtteranceId, reason);
+            }
             if (slot.DeadlineCts is { } c)
             {
                 toCancel ??= [];
                 toCancel.Add(c);
             }
         }
-        QueueDiscardLocked(ref discards, _activeDirectUtteranceId, reason);
+        if (string.IsNullOrEmpty(excludeRetryingUid) ||
+            !string.Equals(_activeDirectUtteranceId, excludeRetryingUid, StringComparison.Ordinal))
+        {
+            QueueDiscardLocked(ref discards, _activeDirectUtteranceId, reason);
+        }
         _pendingCommitSlots.Clear();
         _committedItemIds.Clear();
         _recentlyFinishedItemIds.Clear();

@@ -76,6 +76,7 @@ public sealed partial class AgentSession : IDisposable
         public bool YieldRequested { get; set; }
         public ulong? YieldingResponseGeneration { get; set; }
         public bool ExecutingNonSleepCommand { get; set; }
+        public bool AcceptingSteering { get; set; } = true;
     }
 
     private readonly IAgentModelClient _model;
@@ -907,8 +908,8 @@ public sealed partial class AgentSession : IDisposable
             return false;
 
         _captureCoordinator.InvalidatePrewarmedFrames();
+        turn.EffectLedger.ConvertExecutingExternalToUnknownIfActive();
         string? summary = turn.EffectLedger.InterruptedExternalSummary;
-        turn.EffectLedger.ExecutingExternalAction = false;
         if (!string.IsNullOrWhiteSpace(summary))
             _lastInterruptedActionSummary = summary;
         return true;
@@ -1680,11 +1681,22 @@ public sealed partial class AgentSession : IDisposable
                 if (isSteeringStep)
                 {
                     steeringContinuationPending = false;
-                    ExecutionPermit? oldPermitToRevoke;
+
+                    // PR #120 Round-1 P1 #5: Centralize pre-steering cleanup so even late steering arriving
+                    // during WaitForSettleAsync ALWAYS releases held inputs, seals open ink, and refreshes frame!
+                    if (_desktop.HeldInputs.Count > 0)
+                    {
+                        await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                        lastKnownInputTick = _desktop.GetLastInputTick();
+                    }
+                    FinishTurnVisualActions(currentTurn, interrupted: true);
+                    _captureCoordinator.InvalidatePrewarmedFrames();
+
+                    List<TaskCompletionSource<bool>>? oldPermitWaiters;
                     lock (_turnControlGate)
                     {
                         deliveredSteeringItems = currentTurn.SteeringInbox.Deliver(forGeneration: stepGeneration);
-                        oldPermitToRevoke = currentTurn.Permit;
+                        oldPermitWaiters = currentTurn.Permit.RevokeDetachingWaiters();
                         var nextPermit = new ExecutionPermit();
                         _focusDriftedDuringVoiceHold = false;
                         if (_voiceHolds.Count > 0)
@@ -1700,7 +1712,7 @@ public sealed partial class AgentSession : IDisposable
                         currentTurn.YieldRequested = false;
                         currentTurn.YieldingResponseGeneration = null;
                     }
-                    oldPermitToRevoke?.Revoke();
+                    ExecutionPermit.ResumeWaiters(oldPermitWaiters);
 
                     // PR #108 + PR #120: Deliver any sealed interrupted-drawing summary into the steering step
                     // BEFORE resetting per-subgoal VisualProgress so a rollback on this steering step preserves it!
@@ -2062,7 +2074,7 @@ public sealed partial class AgentSession : IDisposable
                                         bool aborted;
                                         lock (overlayChainGate)
                                             aborted = liveOverlayChainAborted;
-                                        if (aborted || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                        if (aborted || !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested)
                                         {
                                             tcs.TrySetCanceled(turnCt);
                                             return;
@@ -2227,10 +2239,40 @@ public sealed partial class AgentSession : IDisposable
 
                 async Task PrepareSteeringYieldContinuationAsync(IReadOnlyList<WireCommand> unexecuted, int startIdx)
                 {
-                    RecordCancelledCommands(currentTurn.EffectLedger, unexecuted, startIdx);
+                    // PR #120 Round-1 P1 #11: Abort queued streamed overlays FIRST, await in-flight prefix,
+                    // then record ONLY genuinely unexecuted commands as CancelledUnexecuted while crediting
+                    // already-executed streamed overlays as ConfirmedExecuted!
+                    lock (overlayChainGate)
+                        liveOverlayChainAborted = true;
                     CancelActiveStreamingInkPreviewIfAny();
                     _overlayProjector.CancelAllStreamingInkTextsSafe();
                     try { await liveOverlayChain.ConfigureAwait(false); } catch { }
+
+                    for (int idx = startIdx; idx < unexecuted.Count; idx++)
+                    {
+                        WireCommand skipped = unexecuted[idx];
+                        if (skipped.Action is ProseNarrationAction or SayAction or DoneAction)
+                            continue;
+                        if (streamedOverlayResults.TryGetValue(skipped.LineIndex, out var preTask) &&
+                            preTask.IsCompletedSuccessfully &&
+                            preTask.Result.Ok)
+                        {
+                            currentTurn.EffectLedger.RecordExecuted(
+                                SessionCaptureCoordinator.FormatCompactExternalActionDescription(skipped.Action),
+                                isExternalAction: false,
+                                isVisualAction: true);
+                        }
+                        else
+                        {
+                            bool isExt = SessionCaptureCoordinator.IsExternalOsAction(skipped.Action);
+                            bool isVis = IsVisualOverlayCommand(skipped.Action);
+                            currentTurn.EffectLedger.RecordCancelled(
+                                SessionCaptureCoordinator.FormatCompactExternalActionDescription(skipped.Action),
+                                isExternalAction: isExt,
+                                isVisualAction: isVis);
+                        }
+                    }
+
                     FinishTurnVisualActions(currentTurn, interrupted: true);
                     if (_desktop.HeldInputs.Count > 0)
                     {
@@ -2269,6 +2311,10 @@ public sealed partial class AgentSession : IDisposable
                     nextUserText = string.Empty;
                     isContinuation = true;
                     steeringContinuationPending = true;
+                    // PR #120 Round-1 P1 #6: Grant 1 step grace if accepted steering yielded the final budget step
+                    // so accepted steering is NEVER silently lost into summary-only budget exhaustion!
+                    if (step + 1 >= maxSteps && maxSteps < int.MaxValue)
+                        maxSteps++;
                 }
 
                 ModelTurnOutcome outcome;
@@ -2340,13 +2386,16 @@ public sealed partial class AgentSession : IDisposable
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                 }
 
-                // PR #120 Playbook A invariant: Acknowledge committed model history (steering + visual summary)
-                // STRICTLY BEFORE yielding to steering so an already-committed generation is NEVER redelivered!
+                // PR #120 Playbook A + Round-1 P2 #12: Acknowledge committed model history STRICTLY BEFORE
+                // yielding to steering; when versioned (`stepGeneration` non-null), require exact generation match
+                // (never letting untagged null outcome ack versioned steering!).
                 if (outcome.CompletedCleanly || outcome.IsIncomplete)
                 {
-                    ulong? committedGen = outcome.ResponseGeneration ?? stepGeneration;
+                    ulong? committedGen = stepGeneration.HasValue ? outcome.ResponseGeneration : null;
+                    bool generationMatches = !stepGeneration.HasValue || committedGen == stepGeneration;
                     AcknowledgeSteering(currentTurn, committedGen);
-                    CommitDeliveredVisualSummary(currentTurn);
+                    if (generationMatches)
+                        CommitDeliveredVisualSummary(currentTurn);
                 }
 
                 if (IsSteeringYieldRequested())
@@ -2435,7 +2484,14 @@ public sealed partial class AgentSession : IDisposable
                 bool hasNonProseCommands = parsedCommands.Any(static c => c.Action is not ProseNarrationAction);
                 if (!hasNonProseCommands)
                 {
-                    if (IsSteeringYieldRequested())
+                    bool yieldBeforePlainDone;
+                    lock (_turnControlGate)
+                    {
+                        yieldBeforePlainDone = currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending;
+                        if (!yieldBeforePlainDone)
+                            currentTurn.AcceptingSteering = false;
+                    }
+                    if (yieldBeforePlainDone)
                     {
                         await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
                         continue;
@@ -3231,8 +3287,34 @@ public sealed partial class AgentSession : IDisposable
                                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                     }
 
+                                    // PR #120 Round-1 P0/P1 #3: Re-verify permissions, physical mouse takeover, AND user
+                                    // input tick on EVERY wake/retry right before dispatching to the OS!
+                                    if (!DesktopControlEnabled || (_options.RequireScreenAccessForDesktop && !ScreenAccessEnabled))
+                                    {
+                                        result = ToolExecutionResult.Failure("permission.denied", "Desktop control permission was revoked before dispatch.");
+                                        break;
+                                    }
+                                    uint liveTickNow = _desktop.GetLastInputTick();
+                                    bool livePhysicalTakeover = cursorSession?.TakeoverTracker.IsTakenOver == true;
+                                    if (livePhysicalTakeover || liveTickNow != lastKnownInputTick)
+                                    {
+                                        currentTurn.InterruptReason = "user.interrupted";
+                                        _telemetry.RecordEvent("turn.user_interrupted", currentTurn.TurnId, new Dictionary<string, object?>
+                                        {
+                                            ["step"] = step + 1,
+                                            ["tool"] = cmd.ToolName,
+                                            ["previous_tick"] = lastKnownInputTick,
+                                            ["current_tick"] = liveTickNow,
+                                            ["physical_mouse_takeover"] = livePhysicalTakeover
+                                        });
+                                        if (_desktop.HeldInputs.Count > 0)
+                                            await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                                        await SafeHideAgentCursorAsync().ConfigureAwait(false);
+                                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                    }
+
                                     if (isExternalOsAction)
-                                        currentTurn.EffectLedger.ExecutingExternalAction = true;
+                                        currentTurn.EffectLedger.BeginExecutingExternalAction(cmdDesc);
 
                                     try
                                     {
@@ -3417,7 +3499,7 @@ public sealed partial class AgentSession : IDisposable
                                     }
                                     catch (WithheldBeforeDispatchException)
                                     {
-                                        currentTurn.EffectLedger.ExecutingExternalAction = false;
+                                        currentTurn.EffectLedger.EndExecutingExternalAction();
                                         if (turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepPermit.IsRevoked)
                                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                         if (IsSteeringYieldRequested())
@@ -3454,7 +3536,7 @@ public sealed partial class AgentSession : IDisposable
                                     }
                                     catch (PartiallyDispatchedOutcomeUnknownException partialEx)
                                     {
-                                        currentTurn.EffectLedger.ExecutingExternalAction = false;
+                                        currentTurn.EffectLedger.EndExecutingExternalAction();
                                         currentTurn.EffectLedger.RecordDispatchedOutcomeUnknown(
                                             cmdDesc,
                                             isExternalAction: isExternalOsAction,
@@ -3465,7 +3547,7 @@ public sealed partial class AgentSession : IDisposable
                                     }
                                     catch (VoiceSupersededInputException)
                                     {
-                                        currentTurn.EffectLedger.ExecutingExternalAction = false;
+                                        currentTurn.EffectLedger.EndExecutingExternalAction();
                                         if (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
                                         {
                                             dispatchYieldedToSteering = true;
@@ -3478,7 +3560,7 @@ public sealed partial class AgentSession : IDisposable
                             finally
                             {
                                 currentTurn.ExecutingNonSleepCommand = false;
-                                currentTurn.EffectLedger.ExecutingExternalAction = false;
+                                currentTurn.EffectLedger.EndExecutingExternalAction();
                             }
 
                             if (dispatchYieldedToSteering)
@@ -3808,7 +3890,22 @@ public sealed partial class AgentSession : IDisposable
                     shouldContinue = false;
                 bool terminalAllowed = !shouldContinue;
 
-                if (yieldedToSteeringInBatch || IsSteeringYieldRequested())
+                bool shouldYieldBeforeTerminal = yieldedToSteeringInBatch;
+                if (!shouldYieldBeforeTerminal && terminalAllowed)
+                {
+                    lock (_turnControlGate)
+                    {
+                        shouldYieldBeforeTerminal = currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending;
+                        if (!shouldYieldBeforeTerminal)
+                            currentTurn.AcceptingSteering = false;
+                    }
+                }
+                else if (!shouldYieldBeforeTerminal)
+                {
+                    shouldYieldBeforeTerminal = IsSteeringYieldRequested();
+                }
+
+                if (shouldYieldBeforeTerminal)
                 {
                     await PrepareSteeringYieldContinuationAsync(parsedCommands, steeringYieldCommandIndex).ConfigureAwait(false);
                     continue;
@@ -3918,9 +4015,17 @@ public sealed partial class AgentSession : IDisposable
                     }
                     else if (activeFrame is not null)
                     {
-                        (settledFrame, changed, settled) = await _desktop
-                            .WaitForSettleAsync(activeFrame, _options.SettleMaxWaitMs, turnCt)
-                            .ConfigureAwait(false);
+                        try
+                        {
+                            (settledFrame, changed, settled) = await _desktop
+                                .WaitForSettleAsync(activeFrame, _options.SettleMaxWaitMs, stepCt)
+                                .ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
+                        {
+                            await PrepareSteeringYieldContinuationAsync(parsedCommands, parsedCommands.Count).ConfigureAwait(false);
+                            continue;
+                        }
                     }
                     else
                     {
@@ -4256,7 +4361,11 @@ public sealed partial class AgentSession : IDisposable
                 }
             }
 
-            // Budget exhaustion (51883f5): ONE final summary-only turn with 0 tools enabled (["say", "done"]).
+            // Budget exhaustion (51883f5 + PR #120 Round-1 P1 #6): refuse new steering once entering
+            // summary-only budget closure so late voice submits as a clean new turn instead of dropping!
+            lock (_turnControlGate)
+                currentTurn.AcceptingSteering = false;
+
             if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
@@ -4473,19 +4582,23 @@ public sealed partial class AgentSession : IDisposable
     public Task InterruptAsync(string reason = "user_stop") =>
         InterruptInternalAsync(reason, discardSpeechHolds: true);
 
-    internal async Task InterruptInternalAsync(string reason, bool discardSpeechHolds)
+    internal async Task InterruptInternalAsync(
+        string reason,
+        bool discardSpeechHolds,
+        long? expectedTurnEpoch = null,
+        bool preserveAnonymousPartialBrake = false)
     {
         TurnRunState? active;
         Guid? promotedToCancel;
         bool wasActive;
-        ExecutionPermit? permitToRevoke;
+        List<TaskCompletionSource<bool>>? permitWaiters;
         CancellationTokenSource? stepCtsToCancel;
 
         if (discardSpeechHolds)
         {
             ClearAllPartialBrakes(markResolved: true);
         }
-        else
+        else if (!preserveAnonymousPartialBrake)
         {
             lock (_voiceStateGate)
                 _hasAnonymousPartialBrake = false;
@@ -4493,6 +4606,11 @@ public sealed partial class AgentSession : IDisposable
 
         lock (_turnControlGate)
         {
+            // PR #120 Round-1 P1 #4: Scoped async interrupts (partial brake / fail-closed hold) MUST NOT
+            // tear down a newer replacement turn epoch!
+            if (expectedTurnEpoch is { } expected && TurnEpoch != expected)
+                return;
+
             _unactedVoiceBuffer.Clear();
             _activeTurnRawVoicePrompt = null;
             _activeTurnVoiceUtteranceId = null;
@@ -4500,7 +4618,9 @@ public sealed partial class AgentSession : IDisposable
             _activeTurnStartedAtUtc = null;
             active = _activeTurn;
             wasActive = active is not null;
-            permitToRevoke = active?.Permit;
+            if (active is not null)
+                active.AcceptingSteering = false;
+            permitWaiters = active?.Permit.RevokeDetachingWaiters();
             stepCtsToCancel = active?.StepCts;
             _ = HandleInterruptedExternalActionsIfNeeded(active);
             promotedToCancel = _activePromotedSpeculativeId;
@@ -4516,7 +4636,7 @@ public sealed partial class AgentSession : IDisposable
             _epochCoordinator.Advance();
         }
 
-        permitToRevoke?.Revoke();
+        ExecutionPermit.ResumeWaiters(permitWaiters);
         // PR #120: Keep surviving younger voiceHolds and their timers intact when discardSpeechHolds == false!
         if (discardSpeechHolds)
             ReleaseVoiceHolds(discard: true);

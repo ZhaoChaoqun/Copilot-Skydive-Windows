@@ -612,6 +612,7 @@ public sealed class DesktopActions
         {
             bool calcContainsReturn = calcVks.Contains(VoiceCommitRisk.VkReturn);
             ExecutionPermit.CheckDispatch(calcContainsReturn);
+            ulong? permitRev = ExecutionPermit.Current?.Revision;
             int sentCalcKeys = 0;
             foreach (ushort vk in calcVks)
             {
@@ -619,12 +620,16 @@ public sealed class DesktopActions
                 {
                     ct.ThrowIfCancellationRequested();
                     bool vkCommit = vk == VoiceCommitRisk.VkReturn;
-                    SendKeyTap(vk, isExtended: false, gateWithPermit: true, commitRisk: vkCommit);
+                    SendKeyTap(vk, isExtended: false, gateWithPermit: true, commitRisk: vkCommit, expectedRevision: vkCommit ? permitRev : null);
                     sentCalcKeys++;
                     if (sentCalcKeys < calcVks.Count)
                         await Task.Delay(15, ct).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (sentCalcKeys > 0 && ex is WithheldBeforeDispatchException or VoiceSupersededInputException or OperationCanceledException)
+                catch (PartiallyDispatchedOutcomeUnknownException)
+                {
+                    throw;
+                }
+                catch (Exception) when (sentCalcKeys > 0)
                 {
                     throw new PartiallyDispatchedOutcomeUnknownException(
                         $"calculator text interrupted after {sentCalcKeys}/{calcVks.Count} key(s)");
@@ -674,7 +679,11 @@ public sealed class DesktopActions
                 if (iPos < literal.Length)
                     await Task.Delay(5, ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (sentChars > 0 && ex is WithheldBeforeDispatchException or VoiceSupersededInputException or OperationCanceledException)
+            catch (PartiallyDispatchedOutcomeUnknownException)
+            {
+                throw;
+            }
+            catch (Exception) when (sentChars > 0)
             {
                 throw new PartiallyDispatchedOutcomeUnknownException(
                     $"text interrupted after {sentChars}/{literal.Length} char(s)");
@@ -767,6 +776,7 @@ public sealed class DesktopActions
             heldMods = ExtractHeldModifierFlagsLocked();
         bool pressCommitRisk = VoiceCommitRisk.RequiresBarrierForVirtualKey(keySpec.VirtualKey, heldMods);
         ExecutionPermit.CheckDispatch(pressCommitRisk);
+        ulong? pressPermitRev = ExecutionPermit.Current?.Revision;
 
         // PR #36: Deduplicated ~25ms/key pacing (10ms hold + 15ms settle) for rapid unmodified regular keys
         // without double-sleeping in AgentSession, while preserving full ~42ms pacing (18ms + 24ms) for
@@ -778,10 +788,14 @@ public sealed class DesktopActions
             try
             {
                 ct.ThrowIfCancellationRequested();
-                SendKeyEvent(keySpec.VirtualKey, keyUp: false, keySpec.IsExtended, gateWithPermit: true, commitRisk: pressCommitRisk);
+                SendKeyEvent(keySpec.VirtualKey, keyUp: false, keySpec.IsExtended, gateWithPermit: true, commitRisk: pressCommitRisk, expectedRevision: pressCommitRisk ? pressPermitRev : null);
                 dispatchedTaps++;
             }
-            catch (Exception ex) when (dispatchedTaps > 0 && ex is WithheldBeforeDispatchException or VoiceSupersededInputException or OperationCanceledException)
+            catch (PartiallyDispatchedOutcomeUnknownException)
+            {
+                throw;
+            }
+            catch (Exception) when (dispatchedTaps > 0)
             {
                 throw new PartiallyDispatchedOutcomeUnknownException(
                     $"press {keySpec.CanonicalName} interrupted after {dispatchedTaps}/{repeat} tap(s)");
@@ -866,8 +880,14 @@ public sealed class DesktopActions
         VoiceCommitRisk.ModifierFlags heldModsForChord;
         lock (_heldLock)
             heldModsForChord = ExtractHeldModifierFlagsLocked();
-        bool chordCommitRisk = VoiceCommitRisk.RequiresBarrierForKeyToken(resolvedChord, heldModsForChord);
+        // PR #120 Round-1 P1 #7: Compute chord commit risk directly from resolved VirtualKeys + held VKs so
+        // left/right modifier aliases (`lalt+s`, `ralt`, `lctrl+lshift+d`) can NEVER bypass the commit barrier!
+        var chordVirtualKeys = new ushort[keys.Count];
+        for (int idx = 0; idx < keys.Count; idx++)
+            chordVirtualKeys[idx] = keys[idx].VirtualKey;
+        bool chordCommitRisk = VoiceCommitRisk.RequiresBarrierForVirtualKeys(chordVirtualKeys, heldModsForChord);
         ExecutionPermit.CheckDispatch(chordCommitRisk);
+        ulong? chordPermitRev = ExecutionPermit.Current?.Revision;
 
         var pressed = new List<KeySpec>(keys.Count);
         try
@@ -877,10 +897,14 @@ public sealed class DesktopActions
                 try
                 {
                     ct.ThrowIfCancellationRequested();
-                    SendKeyEvent(k.VirtualKey, keyUp: false, k.IsExtended, gateWithPermit: true, commitRisk: chordCommitRisk);
+                    SendKeyEvent(k.VirtualKey, keyUp: false, k.IsExtended, gateWithPermit: true, commitRisk: chordCommitRisk, expectedRevision: chordCommitRisk ? chordPermitRev : null);
                     pressed.Add(k);
                 }
-                catch (Exception ex) when (pressed.Count > 0 && ex is WithheldBeforeDispatchException or VoiceSupersededInputException or OperationCanceledException)
+                catch (PartiallyDispatchedOutcomeUnknownException)
+                {
+                    throw;
+                }
+                catch (Exception) when (pressed.Count > 0)
                 {
                     throw new PartiallyDispatchedOutcomeUnknownException(
                         $"hotkey {trimmed} interrupted after {pressed.Count}/{keys.Count} key(s)");
@@ -1471,7 +1495,7 @@ public sealed class DesktopActions
         SendInputs([input], gateWithPermit, commitRisk: false);
     }
 
-    private static void SendKeyEvent(ushort vk, bool keyUp, bool isExtended, bool gateWithPermit = false, bool commitRisk = false)
+    private static void SendKeyEvent(ushort vk, bool keyUp, bool isExtended, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null)
     {
         uint flags = 0;
         if (isExtended) flags |= KEYEVENTF_EXTENDEDKEY;
@@ -1492,10 +1516,10 @@ public sealed class DesktopActions
             }
         };
         // Key-up events are NEVER gated by ExecutionPermit!
-        SendInputs([input], gateWithPermit: !keyUp && gateWithPermit, commitRisk: !keyUp && commitRisk);
+        SendInputs([input], gateWithPermit: !keyUp && gateWithPermit, commitRisk: !keyUp && commitRisk, expectedRevision: !keyUp ? expectedRevision : null);
     }
 
-    private static void SendKeyTap(ushort vk, bool isExtended, bool gateWithPermit = false, bool commitRisk = false)
+    private static void SendKeyTap(ushort vk, bool isExtended, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null)
     {
         uint ext = isExtended ? KEYEVENTF_EXTENDEDKEY : 0;
         ushort scanCode = (ushort)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
@@ -1526,7 +1550,7 @@ public sealed class DesktopActions
                 }
             }
         };
-        SendInputs(inputs, gateWithPermit, commitRisk);
+        SendInputs(inputs, gateWithPermit, commitRisk, expectedRevision);
     }
 
     private static void AddUnicodeChar(List<INPUT> batch, char ch)
@@ -1564,18 +1588,14 @@ public sealed class DesktopActions
         VoiceCommitRisk.ModifierFlags flags = VoiceCommitRisk.ModifierFlags.None;
         foreach (var k in _heldKeys)
         {
-            switch (k.CanonicalName.ToLowerInvariant())
-            {
-                case "ctrl" or "control": flags |= VoiceCommitRisk.ModifierFlags.Control; break;
-                case "shift": flags |= VoiceCommitRisk.ModifierFlags.Shift; break;
-                case "alt" or "option" or "menu": flags |= VoiceCommitRisk.ModifierFlags.Alt; break;
-                case "win" or "windows" or "cmd" or "command" or "super" or "meta": flags |= VoiceCommitRisk.ModifierFlags.Win; break;
-            }
+            flags |= VoiceCommitRisk.ModifierFlagFromVirtualKey(k.VirtualKey);
+            if (VoiceCommitRisk.TryParseModifierToken(k.CanonicalName, out var byName))
+                flags |= byName;
         }
         return flags;
     }
 
-    private static void SendInputs(INPUT[] inputs, bool gateWithPermit = false, bool commitRisk = false)
+    private static void SendInputs(INPUT[] inputs, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null)
     {
         if (inputs.Length == 0) return;
 
@@ -1599,7 +1619,7 @@ public sealed class DesktopActions
                 sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
                 if (sent != (uint)inputs.Length)
                     err = Marshal.GetLastWin32Error();
-            });
+            }, expectedRevision);
         }
         else
         {
@@ -1610,12 +1630,18 @@ public sealed class DesktopActions
 
         if (sent != (uint)inputs.Length)
         {
-            // Round-1 P1: Compensate any unpaired mouse/keyboard DOWN injected in the partial prefix before throwing!
+            // PR #120 Round-1 P1 #9: When a non-empty prefix (0 < sent < inputs.Length) was injected into the OS,
+            // compensate any unpaired DOWN events AND throw PartiallyDispatchedOutcomeUnknownException so callers
+            // NEVER misclassify a potentially-triggered click/key as an ordinary failure or retry blindly!
             if (sent > 0)
+            {
                 TryCompensatePartialPrefixDownInputs(inputs, (int)Math.Min(sent, (uint)inputs.Length), tag);
+                throw new PartiallyDispatchedOutcomeUnknownException(
+                    $"SendInput partially injected {sent}/{inputs.Length} event(s) (win32_err={err}); compensated unpaired DOWNs.");
+            }
             if (err != 0)
                 throw new Win32Exception(err);
-            throw new InvalidOperationException($"SendInput injected only {sent}/{inputs.Length} events (blocked by UIPI or security boundary).");
+            throw new InvalidOperationException($"SendInput injected 0/{inputs.Length} events (blocked by UIPI or security boundary).");
         }
     }
 

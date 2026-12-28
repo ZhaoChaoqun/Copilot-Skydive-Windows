@@ -63,32 +63,72 @@ public static class VoiceCommitRisk
         }
 
         ModifierFlags chordMods = activeModifiers;
-        ushort primaryVk = 0;
+        var chordVks = new List<ushort>(4);
         string[] parts = normalized.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         foreach (string part in parts)
         {
-            switch (part)
+            if (TryParseModifierToken(part, out ModifierFlags mod))
             {
-                case "ctrl" or "control":
-                    chordMods |= ModifierFlags.Control;
-                    break;
-                case "shift":
-                    chordMods |= ModifierFlags.Shift;
-                    break;
-                case "alt" or "option" or "opt" or "menu":
-                    chordMods |= ModifierFlags.Alt;
-                    break;
-                case "win" or "windows" or "cmd" or "command" or "super" or "meta":
-                    chordMods |= ModifierFlags.Win;
-                    break;
-                default:
-                    if (TryParseKeyCommitVk(part, out ushort vk))
-                        primaryVk = vk;
-                    break;
+                chordMods |= mod;
+            }
+            else if (TryParseKeyCommitVk(part, out ushort vk))
+            {
+                chordVks.Add(vk);
             }
         }
 
-        return primaryVk != 0 && RequiresBarrierForVirtualKey(primaryVk, chordMods);
+        foreach (ushort vk in chordVks)
+        {
+            if (RequiresBarrierForVirtualKey(vk, chordMods))
+                return true;
+        }
+        return false;
+    }
+
+    public static bool TryParseModifierToken(string? rawToken, out ModifierFlags flag)
+    {
+        flag = ModifierFlags.None;
+        if (string.IsNullOrWhiteSpace(rawToken))
+            return false;
+        switch (rawToken.Trim().ToLowerInvariant())
+        {
+            case "ctrl" or "control" or "lctrl" or "rctrl" or "leftctrl" or "rightctrl" or "leftcontrol" or "rightcontrol" or "lcontrol" or "rcontrol":
+                flag = ModifierFlags.Control;
+                return true;
+            case "shift" or "lshift" or "rshift" or "leftshift" or "rightshift":
+                flag = ModifierFlags.Shift;
+                return true;
+            case "alt" or "option" or "opt" or "menu" or "lalt" or "ralt" or "leftalt" or "rightalt" or "lmenu" or "rmenu" or "lopt" or "ropt":
+                flag = ModifierFlags.Alt;
+                return true;
+            case "win" or "windows" or "cmd" or "command" or "super" or "meta" or "lwin" or "rwin" or "leftwin" or "rightwin" or "lcmd" or "rcmd":
+                flag = ModifierFlags.Win;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    public static ModifierFlags ModifierFlagFromVirtualKey(ushort vk) => vk switch
+    {
+        0x11 or 0xA2 or 0xA3 => ModifierFlags.Control,
+        0x10 or 0xA0 or 0xA1 => ModifierFlags.Shift,
+        0x12 or 0xA4 or 0xA5 => ModifierFlags.Alt,
+        0x5B or 0x5C => ModifierFlags.Win,
+        _ => ModifierFlags.None
+    };
+
+    public static bool RequiresBarrierForVirtualKeys(IReadOnlyList<ushort> virtualKeys, ModifierFlags activeModifiers)
+    {
+        ModifierFlags combined = activeModifiers;
+        foreach (ushort vk in virtualKeys)
+            combined |= ModifierFlagFromVirtualKey(vk);
+        foreach (ushort vk in virtualKeys)
+        {
+            if (RequiresBarrierForVirtualKey(vk, combined))
+                return true;
+        }
+        return false;
     }
 
     public static ModifierFlags ExtractHeldModifiers(IReadOnlyList<string>? heldInputs)
@@ -99,21 +139,8 @@ public static class VoiceCommitRisk
         ModifierFlags flags = ModifierFlags.None;
         foreach (string h in heldInputs)
         {
-            switch (h?.Trim().ToLowerInvariant())
-            {
-                case "ctrl" or "control":
-                    flags |= ModifierFlags.Control;
-                    break;
-                case "shift":
-                    flags |= ModifierFlags.Shift;
-                    break;
-                case "alt" or "option" or "menu":
-                    flags |= ModifierFlags.Alt;
-                    break;
-                case "win" or "windows" or "cmd" or "command" or "super" or "meta":
-                    flags |= ModifierFlags.Win;
-                    break;
-            }
+            if (TryParseModifierToken(h, out ModifierFlags mod))
+                flags |= mod;
         }
         return flags;
     }
