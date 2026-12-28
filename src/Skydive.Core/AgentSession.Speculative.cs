@@ -122,13 +122,17 @@ public sealed partial class AgentSession
     /// </summary>
     public void InvalidateVoiceSessionGeneration(bool markSessionInactive = false)
     {
-        Interlocked.Increment(ref _voiceSessionGeneration);
         if (!markSessionInactive)
+        {
+            lock (_voiceStateGate)
+                Interlocked.Increment(ref _voiceSessionGeneration);
             return;
+        }
 
         CancellationTokenSource? watchdogToCancel;
         lock (_voiceStateGate)
         {
+            Interlocked.Increment(ref _voiceSessionGeneration);
             _voiceSessionActive = false;
             unchecked { _speechStoppedWatchdogGeneration++; }
             watchdogToCancel = _speechStoppedWatchdogCts;
@@ -1126,6 +1130,9 @@ public sealed partial class AgentSession
 
     private void HandleSpeechStoppedWatchdogTimeout(ulong expectedGeneration, double timeoutSeconds)
     {
+        // PR #129 R8 P1 #4: Sample TurnEpoch BEFORE the first HasActiveTurn check so a replacement text turn B
+        // starting right after HasActiveTurn advances TurnEpoch and blocks UpdateSnapshotIf from overwriting Thinking!
+        long capturedEpoch = TurnEpoch;
         bool activeVoice;
         bool muted;
         lock (_voiceStateGate)
@@ -1160,7 +1167,6 @@ public sealed partial class AgentSession
 
         bool stillValidAfterTimeout;
         long capturedVoiceGen;
-        long capturedEpoch = TurnEpoch;
         lock (_voiceStateGate)
         {
             stillValidAfterTimeout = !_disposed && _voiceSessionActive && _speechStoppedWatchdogGeneration == expectedGeneration;
@@ -1274,6 +1280,8 @@ public sealed partial class AgentSession
             return;
         }
 
+        // PR #129 R8 P1 #4: Sample TurnEpoch BEFORE HasActiveTurn inside _voiceStateGate!
+        long capturedEpochFinalTimeout = TurnEpoch;
         lock (_voiceStateGate)
         {
             if (normUtt is not null)
@@ -1326,7 +1334,6 @@ public sealed partial class AgentSession
 
         bool stillValidFinalTimeout;
         long capturedVoiceGenFinalTimeout;
-        long capturedEpochFinalTimeout = TurnEpoch;
         lock (_voiceStateGate)
         {
             stillValidFinalTimeout = !_disposed && _voiceSessionActive && _speechStoppedWatchdogGeneration == capturedGen;
