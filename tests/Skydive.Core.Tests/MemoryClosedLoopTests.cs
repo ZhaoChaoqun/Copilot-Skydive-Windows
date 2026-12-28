@@ -220,6 +220,21 @@ public static class MemoryClosedLoopTests
             ]);
         bool errRecoveryTriggers = MemoryConsolidationTrigger.Evaluate([errorRecovery]) == MemoryConsolidationReason.FallbackRetryPattern;
 
+        var failed = new MemoryTrajectoryRecord("Failed input", ExecutedCommands: [new("click", "click left", false)]);
+        var edit = new MemoryTrajectoryRecord("Draft", ExecutedCommands: [new("text", "text draft", true)]);
+        var navigate = new MemoryTrajectoryRecord("Open calendar", ExecutedCommands:
+            [new("hotkey", "hotkey search", true), new("text", "text Calendar", true), new("press", "press enter", true)]);
+        bool separate = !MemoryConsolidationTrigger.MatchesFallbackRetryPattern([failed, edit]) &&
+                        !MemoryConsolidationTrigger.MatchesFallbackRetryPattern([edit, navigate]);
+        bool navigation = !MemoryConsolidationTrigger.MatchesFallbackRetryPattern(
+            [edit with { ExecutedCommands = [.. edit.EffectiveExecutedCommands, .. navigate.EffectiveExecutedCommands] }]);
+        bool fields = new[] { new MemoryExecutedCommand("click", "click left", true), new("press", "press return", true) }
+            .All(boundary => !MemoryConsolidationTrigger.MatchesFallbackRetryPattern(
+                [edit with { ExecutedCommands = [.. edit.EffectiveExecutedCommands, boundary, new("press", "press ctrl+a", true),
+                    new("text", "text body", true), new("press", "press enter", true)] }]));
+        check(separate && navigation && fields && fallbackTriggers && errRecoveryTriggers,
+            "Memory retry detection does not combine turns, navigation or submitted fields into a correction");
+
         var zhCue = new MemoryTrajectoryRecord("记住以后默认用简体中文回答");
         var enCue = new MemoryTrajectoryRecord("From now on always prefer concise bullet lists");
         bool explicitCuesTrigger = MemoryConsolidationTrigger.Evaluate([zhCue]) == MemoryConsolidationReason.ExplicitUserCue &&

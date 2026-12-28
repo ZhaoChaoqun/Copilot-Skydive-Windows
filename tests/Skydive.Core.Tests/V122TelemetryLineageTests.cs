@@ -114,6 +114,18 @@ internal static class V122TelemetryLineageTests
 
         check(prunedLockstep && poppedLockstep && expiredLockstep,
             "v1.22 PR96: UnactedVoiceFragmentBuffer keeps co-stored utterance_ids strictly in lockstep across max-N pruning, popping, and >10s expiry");
+
+        var continuous = new UnactedVoiceFragmentBuffer();
+        continuous.Record("first", t0, t0, "a");
+        continuous.Record("second", t0.AddSeconds(12), t0.AddSeconds(12), "b");
+        continuous.Record("third", t0.AddSeconds(24), t0.AddSeconds(24), "c");
+        var atCap = continuous.ComposePromptWithLineage("fourth", "d", t0.AddSeconds(30));
+        var pastCap = continuous.ComposePromptWithLineage("fourth", "d", t0.AddSeconds(31));
+        var idle = continuous.ComposePromptWithLineage("fresh", "e", t0.AddSeconds(39.01));
+        check(atCap.UtteranceIds.SequenceEqual(["a", "b", "c", "d"]) &&
+              pastCap.UtteranceIds.SequenceEqual(["b", "c", "d"]) && !pastCap.Prompt.Contains("first") &&
+              idle.UtteranceIds.SequenceEqual(["e"]),
+            "Continuous clauses survive 12s pauses, expire individually past 30s and all expire after 15s idle");
     }
 
     private static async Task TestEndToEndVoiceAndMultiRoundCallIdLineageAsync(Action<bool, string> check)

@@ -153,6 +153,45 @@ public static class MacOsParityV114Wave1Tests
                 "PR32 #29 review fix: non-cancellable pre-action prefetch completing after external action is discarded");
         }
 
+        var suspended = new TaskCompletionSource<CapturedFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var onsetDesktop = new ConfigurableFakeDesktop { NextFrame = composedWithBackdrop };
+        using (var session = new AgentSession(new ScriptedStepModel("done\n"), SkydiveWireProtocol.Default,
+                   onsetDesktop, new TrackingOverlay(), NullTelemetrySink.Instance, new SimpleArchive(), new SimpleMemory(),
+                   clock: () => now))
+        {
+            session.OnVoiceSessionStarted();
+            session.OnVoiceSpeechStarted("one");
+            await session.PreFetchVoiceFrameAsync();
+            session.OnVoiceSpeechStarted("two");
+            bool replaced = !session.CaptureCoordinator.TryPeekFreshPrefetchedFrame(out _, out _);
+            onsetDesktop.OnCaptureAsync = _ => suspended.Task;
+            var prefetch = session.PreFetchVoiceFrameAsync();
+            bool miss = !session.CaptureCoordinator.TryConsumeFreshPrefetchedFrame(false, out _, out _);
+            suspended.SetResult(composedWithBackdrop);
+            await prefetch.WaitAsync(TimeSpan.FromSeconds(2));
+            check(replaced && miss && !session.CaptureCoordinator.TryPeekFreshPrefetchedFrame(out _, out _),
+                "A new onset invalidates its predecessor and consumption fences a late, non-cancellable prefetch");
+
+            var queuedBeforeLock = session.OnVoiceSpeechStarted("before-lock");
+            session.CaptureCoordinator.FinalizeCapturedFrame(composedWithBackdrop);
+            session.InvalidateVoiceSessionGeneration(markSessionInactive: true);
+            session.CaptureCoordinator.Reset();
+            bool cleared = session.LatestCapturedFrame is null && session.LatestBackdropJpeg is null &&
+                           session.ActiveCapturedDisplayHandle == 0 && session.CaptureCoordinator.LastFullFrameWidth == 0;
+            session.OnVoiceSessionStarted();
+            var freshOnset = session.OnVoiceSpeechStarted("after-unlock");
+            onsetDesktop.OnCaptureAsync = null;
+            onsetDesktop.NextFrame = composedWithBackdrop with { FrameId = 11 };
+            await session.PreFetchVoiceFrameAsync(onsetRevision: freshOnset);
+            int captures = onsetDesktop.CaptureCount;
+            await session.PreFetchVoiceFrameAsync(onsetRevision: queuedBeforeLock);
+            bool fresh = session.CaptureCoordinator.TryConsumeFreshPrefetchedFrame(false, out var accepted, out _);
+            await session.PreFetchVoiceFrameAsync(onsetRevision: freshOnset);
+            check(cleared && fresh && accepted?.FrameId == 11 && onsetDesktop.CaptureCount == captures &&
+                  !session.CaptureCoordinator.TryPeekFreshPrefetchedFrame(out _, out _),
+                "A queued pre-lock worker cannot replace the new frame; the fresh onset can only be consumed once");
+        }
+
         // 4. Issue #29: Single-use Tier-2 interrupted external action summary
         var interruptGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var firstActionDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

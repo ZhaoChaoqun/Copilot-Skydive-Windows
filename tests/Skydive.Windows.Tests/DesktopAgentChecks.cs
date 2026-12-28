@@ -784,6 +784,22 @@ internal static class DesktopAgentChecks
                   singleStd.ImageWidth == 1056 && singleStd.Jpeg.Length > 0 && singleStd.BackdropJpeg == singleStd.Jpeg && afterStd == 1 &&
                   singleRoi.IsZoomed && singleRoi.ImageWidth == 400 && singleRoi.ImageHeight == 300 && afterRoi == 2,
                 "PR33 #31: ScreenCaptureService single-encode skips raw intermediate JPEG, scales standard capture to 1056px, and encodes ROI crop once");
+
+            // Change sessions at the overlay fence, before any real window or display can be read.
+            capSvc.TargetWindowHandle = -1;
+            capSvc.EnsureOverlayPublishedForCaptureAsync = (_, _) =>
+            {
+                capSvc.InvalidateDesktopFrames();
+                return Task.FromResult(false);
+            };
+            bool staleCaptureRejected = false;
+            try { await capSvc.CaptureScreenAsync(false, null, ct); }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("session changed", StringComparison.Ordinal))
+            {
+                staleCaptureRejected = true;
+            }
+            Check(staleCaptureRejected && capSvc.GetLatestStreamThumbnailSample() is null && capSvc.JpegEncodeCount == afterRoi,
+                "Capture queued before a session switch cannot publish pixels or a thumbnail after it");
         }
 
         // 15c. PR #36: ScreenCaptureService.ComputeMaxBlockMad local 4x4 tile sensitivity

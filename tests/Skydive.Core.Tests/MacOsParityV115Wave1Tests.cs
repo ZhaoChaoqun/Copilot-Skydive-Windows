@@ -374,14 +374,14 @@ public static class MacOsParityV115Wave1Tests
         bool afterActionNoCoalesce = !receivedUserTexts[5].Contains("[Earlier unexecuted voice]", StringComparison.Ordinal) &&
                                      receivedUserTexts[5].Contains("Interrupted prior turn executed: press up", StringComparison.Ordinal);
 
-        // Stale un-acted fragment (> 10.0s) expires instead of coalescing
+        // An idle gap longer than the speech window expires the prior fragment.
         var e7 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var g7 = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         modelEntered.Enqueue(e7); modelGates.Enqueue(g7);
-        clock = clock.AddSeconds(10.5);
+        clock = clock.AddSeconds(15.5);
         var t7 = session.SubmitTurnAsync("右", fromVoice: true);
         await e7.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        bool expiredAfter10s = !receivedUserTexts[6].Contains("[Earlier unexecuted voice]", StringComparison.Ordinal);
+        bool expiredAfterIdle = !receivedUserTexts[6].Contains("[Earlier unexecuted voice]", StringComparison.Ordinal);
 
         // Max 4 earlier fragments enforced
         g7.TrySetResult("say \"ok\"\ndone\n");
@@ -405,8 +405,8 @@ public static class MacOsParityV115Wave1Tests
         bool interruptCleared = session.UnactedVoiceFragmentCount == 0;
 
         check(t2Coalesced && t3Coalesced && cancelDiscarded && cancelNotBuffered &&
-              afterActionNoCoalesce && expiredAfter10s && max4Enforced && interruptCleared,
-            $"PR47: Un-acted voice coalesces (<=4 within 10s), discards on cancel, skips after external action, expires >10s, and clears on interrupt (t2={t2Coalesced}, t3={t3Coalesced}, cancel={cancelDiscarded}, noCancelBuf={cancelNotBuffered}, afterAct={afterActionNoCoalesce}, exp10s={expiredAfter10s}, max4={max4Enforced}, intClr={interruptCleared})");
+              afterActionNoCoalesce && expiredAfterIdle && max4Enforced && interruptCleared,
+            $"Unacted voice coalesces up to 4 clauses, discards on cancel, skips after external action and clears on interrupt (t2={t2Coalesced}, t3={t3Coalesced}, cancel={cancelDiscarded}, noCancelBuf={cancelNotBuffered}, afterAct={afterActionNoCoalesce}, expired={expiredAfterIdle}, max4={max4Enforced}, intClr={interruptCleared})");
 
         // 3. Cancelled un-acted preference ("记住以后默认用英文" -> "算了") MUST NOT leak into UnconsolidatedTrajectories,
         //    and a sleep-only interrupted voice turn STILL coalesces!

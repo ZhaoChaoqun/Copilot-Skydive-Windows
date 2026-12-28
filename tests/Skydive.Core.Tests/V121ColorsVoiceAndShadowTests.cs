@@ -21,6 +21,8 @@ internal static class V121ColorsVoiceAndShadowTests
         TestSkydiveNamedColorsAndInkPenUp(check);
         await TestBoundedStopErrorSelfHealAsync(check);
         await TestPreemptedVoiceFinalDeferralAndFlushAsync(check);
+        await TestLateFinalIsolationAsync(check);
+        await TestDeferredReplayDoesNotRefreshLifetimeAsync(check);
     }
 
     private static void TestHudCapsuleShadowInvariants(Action<bool, string> check)
@@ -212,7 +214,71 @@ internal static class V121ColorsVoiceAndShadowTests
         }
     }
 
-    private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, ITelemetrySink telemetry) =>
+    private static async Task TestLateFinalIsolationAsync(Action<bool, string> check)
+    {
+        var model = new V121Model((_, _) => Task.FromResult("say \"OK\"\ndone\n"));
+        using var session = CreateSession(model, new V121Desktop(), NullTelemetrySink.Instance);
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("earlier");
+        session.OnVoiceSpeechStopped(itemId: "earlier");
+        session.OnVoiceSpeechStarted("newer");
+        session.OnVoiceSpeechStopped(itemId: "newer");
+        var newer = await session.HandleVoiceFinalTranscriptAsync("Open calendar", itemId: "newer");
+        var late = await session.HandleVoiceFinalTranscriptAsync("Open mail", itemId: "earlier");
+        check(newer is { Completed: true } && late is null && model.UserTexts.Count == 1,
+            "A delayed nonempty Final cannot start a second turn after its successor was submitted");
+
+        session.OnVoiceSpeechStarted("before-lock");
+        session.OnVoiceSpeechStopped(itemId: "before-lock");
+        session.OnVoiceSpeechStarted("at-lock");
+        session.InvalidateVoiceSessionGeneration(markSessionInactive: true);
+        var stop = session.BeginEmergencyInterruptSynchronously("windows_session_unavailable");
+        await session.CompleteEmergencyInterruptAsync(stop, "windows_session_unavailable");
+        session.OnVoiceSessionStopped(triggerConsolidation: false);
+        var closed = await session.HandleVoiceFinalTranscriptAsync("While locked", itemId: "closed");
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("fresh");
+        var old = await session.HandleVoiceFinalTranscriptAsync("Before lock", itemId: "before-lock");
+        var stale = await session.HandleVoiceFinalTranscriptAsync("At lock", itemId: "at-lock");
+        session.OnVoiceSpeechStopped(itemId: "fresh");
+        var fresh = await session.HandleVoiceFinalTranscriptAsync("Read the page", itemId: "fresh");
+        check(closed is null && old is null && stale is null && fresh is { Completed: true } &&
+              model.UserTexts.Count == 2 && model.UserTexts[^1].Contains("Read the page") &&
+              !model.UserTexts[^1].Contains("lock", StringComparison.OrdinalIgnoreCase),
+            "Session invalidation retires active and preempted UIDs, rejects closed-session Finals and accepts fresh speech");
+    }
+
+    private static async Task TestDeferredReplayDoesNotRefreshLifetimeAsync(Action<bool, string> check)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var model = new V121Model((_, ct) =>
+        {
+            entered.TrySetResult();
+            return finish.Task.WaitAsync(ct);
+        }, (_, _) => Task.FromResult("done\n"));
+        using var session = CreateSession(model, new V121Desktop(), NullTelemetrySink.Instance, () => now);
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("a");
+        session.OnVoiceSpeechStopped(itemId: "a");
+        session.OnVoiceSpeechStarted("b");
+        await session.HandleVoiceFinalTranscriptAsync("earlier clause", itemId: "a");
+        now = now.AddSeconds(14);
+        session.OnVoiceSpeechStopped(itemId: "b");
+        var replay = session.HandleVoiceFinalTranscriptAsync("...", itemId: "b");
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        now = now.AddSeconds(2);
+        var replacement = await session.SubmitTurnAsync("new request", fromVoice: true);
+        finish.TrySetResult("done\n");
+        await replay;
+        check(replacement.Completed && model.UserTexts.Count == 2 && model.UserTexts[0].Contains("earlier clause") &&
+              !model.UserTexts[1].Contains("earlier clause"),
+            "Replaying a deferred Final after noise does not refresh its lifetime for a later barge-in");
+    }
+
+    private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, ITelemetrySink telemetry,
+        Func<DateTimeOffset>? clock = null) =>
         new(
             model,
             SkydiveWireProtocol.Default,
@@ -221,7 +287,7 @@ internal static class V121ColorsVoiceAndShadowTests
             telemetry,
             new V121Archive(),
             new V121Memory(),
-            new AgentSessionOptions { EnableInterCommandPacing = false });
+            new AgentSessionOptions { EnableInterCommandPacing = false }, clock: clock);
 
     private sealed class V121Desktop : IDesktopEnvironment
     {

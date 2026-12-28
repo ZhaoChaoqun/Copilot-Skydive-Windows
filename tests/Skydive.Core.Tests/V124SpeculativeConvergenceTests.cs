@@ -25,6 +25,7 @@ public static class V124SpeculativeConvergenceTests
         await TestEntryFirstDuplicateUtteranceDedupAndNegativeControlAsync(check);
         await TestSpeculativeAttemptStateCrossThreadDispatchRaceAsync(check);
         await TestFailClosedOnsetPrewarmInvalidationBeforeSkipAsync(check);
+        await TestFragmentExpiryBeforeSpeculationAsync(check);
         await TestTwoPhasePromotionAbortRollbackAndPostConfirmNoRollbackAsync(check);
         await TestCancelInFlightTurnRestoresAwaitingRollbackAndBlocksCompactionAsync(check);
         await TestPostAwaitContextDriftAbortsPromotionAtomicallyAndFallsBackFreshAsync(check);
@@ -197,6 +198,36 @@ public static class V124SpeculativeConvergenceTests
 
         check(cancelledBeforeDispatch && dispatchedThenCancelled && preDispatchZeroPenalty,
             "v1.24 PR111: SpeculativeAttemptState prevents pre-dispatch HTTP leaks and suppresses mismatch strikes when request_dispatched == false");
+    }
+
+    private static async Task TestFragmentExpiryBeforeSpeculationAsync(Action<bool, string> check)
+    {
+        var start = DateTimeOffset.UtcNow;
+        var now = start;
+        var metrics = new SpeechUtteranceMetrics(0.06, 0.03, 350, 15);
+        using var model = new TerraResponsesClient(FakeConnection, new StubHandler((_, _) => StaticSse("fresh", "done\n")));
+        var telemetry = new RecordingTelemetry();
+        using var session = CreateSession(model, new TestDesktop(), telemetry, () => now);
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("first");
+        session.OnVoiceSpeechStopped(itemId: "first");
+        session.OnVoiceSpeechStarted("second");
+        await session.HandleVoiceFinalTranscriptAsync("private earlier clause", metrics, "first");
+        now = start.AddSeconds(10);
+        session.OnVoicePartialTranscript("a continued clause", "second", metrics, identityVerified: true);
+        now = start.AddSeconds(20);
+        session.OnVoiceSpeechStarted("third");
+        session.OnVoicePartialTranscript("unbound", "third", metrics, identityVerified: false);
+        bool stillLive = session.HasDeferredPreemptedVoiceFragmentsForTesting && session.UnactedVoiceFragmentCount == 1;
+        now = start.AddSeconds(26);
+        session.OnVoiceSpeechStopped(metrics, "third", "Show calendar");
+        var evictions = telemetry.Events.Where(e => e.Type == "voice.unacted_fragment_evicted").ToArray();
+        check(stillLive && session.HasPendingSpeculativeTurnForTesting &&
+              !session.HasDeferredPreemptedVoiceFragmentsForTesting && session.UnactedVoiceFragmentCount == 0 &&
+              evictions.Length == 1 && Equals(evictions[0].Fields["reason"], "ttl_expired") &&
+              Equals(evictions[0].Fields["oldest_age_ms"], 26000.0) &&
+              !System.Text.Json.JsonSerializer.Serialize(evictions).Contains("private earlier clause"),
+            "Only admitted partials extend speech; raw VAD and unbound text cannot block later speculation or leak expired text");
     }
 
     private static async Task TestFailClosedOnsetPrewarmInvalidationBeforeSkipAsync(Action<bool, string> check)
@@ -591,7 +622,8 @@ public static class V124SpeculativeConvergenceTests
     private static AgentSession CreateSession(
         IAgentModelClient model,
         IDesktopEnvironment desktop,
-        ITelemetrySink telemetry) =>
+        ITelemetrySink telemetry,
+        Func<DateTimeOffset>? clock = null) =>
         new(
             model,
             SkydiveWireProtocol.Default,
@@ -605,7 +637,7 @@ public static class V124SpeculativeConvergenceTests
                 EnableInterCommandPacing = false,
                 SpeculativePartialAsrEnabled = true,
                 VadMinUtterancePeakRms = 0.015
-            });
+            }, clock: clock);
 
     private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 3000)
     {

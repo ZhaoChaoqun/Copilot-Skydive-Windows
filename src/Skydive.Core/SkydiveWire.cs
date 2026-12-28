@@ -164,7 +164,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (enabled.Contains("hotkey"))
             sb.AppendLine("- hotkey <chord>  (Windows chords: ctrl+c, ctrl+v, ctrl+z, alt+tab, alt+f4, win+d, win+tab, show_desktop, task_view, desktop_left, desktop_right, search)");
         if (enabled.Contains("scroll"))
-            sb.AppendLine("- scroll dy=N [dx=N] [at=x,y] | scroll N  (positive dy scrolls down)");
+            sb.AppendLine("- scroll dy=N [dx=N] [at=x,y] | scroll N  (positive dy scrolls down; negative dy scrolls up)");
         if (enabled.Contains("list_windows"))
             sb.AppendLine("- list_windows");
         if (enabled.Contains("focus_window"))
@@ -247,7 +247,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         sb.AppendLine("- Visual replies: avoid placing overlays inside `Composer rect`; default to `ink text1` fit-content pills for on-screen callouts and use `platter` + `label` only for structured multi-item cards; run `clear` (or reuse `label id`) before resizing/replacing text.");
         sb.AppendLine("- Visible overlays & canvases: floating canvases, glass platters, and committed desktop drawings (including answers) are visible in screenshots. Check existing marks and text before drawing to avoid duplicates. Never click your own decorations or labels, and never click your Canvas title bar, header, or close/clear buttons — use `canvas close`, `canvas clear`, `canvas move`, or `canvas resize` instead.");
         sb.AppendLine("- Brief progress narration: put any brief natural-language progress narration on its own separate line followed by a newline (\\n) before the first command (e.g., `Checking the window.`) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; keep it to one short sentence, never multi-paragraph prose.");
-        sb.AppendLine("- Launch apps naturally via Windows Search (hotkey search / sleep 250 / text AppName / press return / sleep 800) or click visible icons; open URLs via browser address bar (hotkey ctrl+l / text https://... / press return). Never emit backticks, code fences, or deprecated open_app/open_url/drag.");
+        sb.AppendLine("- Direct action first: inspect the current screenshot. Use the active window or a clearly visible tab, item, button, or field directly instead of navigating again. Only if the target is not visible, use in-app search, Windows Search (hotkey search / sleep 250 / text AppName / press return / sleep 800), or the browser address bar (hotkey ctrl+l / text https://... / press return). Never emit backticks, code fences, or deprecated open_app/open_url/drag.");
         sb.AppendLine();
         sb.AppendLine("Examples:");
         sb.AppendLine("Launch Calculator (narration on its own line, continue — no `done`):");

@@ -65,6 +65,7 @@ public sealed class SessionCaptureCoordinator
 
     private PrefetchedFrame? _prefetchedFrame;
     private CancellationTokenSource? _speechOnsetPrefetchCts;
+    private long _onsetRevision;
     private CapturedFrame? _latestCapturedFrame;
     private byte[]? _latestBackdropJpeg;
     private nint _activeCapturedDisplayHandle;
@@ -197,7 +198,7 @@ public sealed class SessionCaptureCoordinator
     /// 3. Switch overlay active display (`SetActiveDisplay`) and re-project (`SyncOverlayState`) when display changed
     /// 4. Publish <see cref="ActiveCapturedDisplayHandle"/> LAST so synchronous observers never read stale overlays.
     /// </summary>
-    public CapturedFrame FinalizeCapturedFrame(CapturedFrame finalFrame, byte[]? backdropJpeg = null)
+    public CapturedFrame FinalizeCapturedFrame(CapturedFrame finalFrame, byte[]? backdropJpeg = null, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(finalFrame);
 
@@ -208,12 +209,14 @@ public sealed class SessionCaptureCoordinator
             ? finalFrame
             : finalFrame with { BackdropJpeg = uncomposedBackdrop };
 
-        // Step 1: Set latest frame & uncomposed primary backdrop (#27).
-        Volatile.Write(ref _latestCapturedFrame, frameWithBackdrop);
-        Volatile.Write(ref _latestBackdropJpeg, uncomposedBackdrop);
-
-        // Step 2: Update coordinate space & full-frame geometry BEFORE switching display / projecting overlays.
-        RecordFullFrameDimensions(frameWithBackdrop);
+        // Serialize publication with session invalidation, but never invoke the UI while holding the gate.
+        lock (_stateGate)
+        {
+            ct.ThrowIfCancellationRequested();
+            Volatile.Write(ref _latestCapturedFrame, frameWithBackdrop);
+            Volatile.Write(ref _latestBackdropJpeg, uncomposedBackdrop);
+            RecordFullFrameDimensions(frameWithBackdrop);
+        }
         _overlay.UpdateCoordinateSpace(frameWithBackdrop);
 
         // Step 3: Switch overlay active display and sync projection if the display changed.
@@ -229,6 +232,7 @@ public sealed class SessionCaptureCoordinator
             bool handleChanged;
             lock (_stateGate)
             {
+                ct.ThrowIfCancellationRequested();
                 handleChanged = _activeCapturedDisplayHandle != capturedDisplay;
                 _activeCapturedDisplayHandle = capturedDisplay;
             }
@@ -245,68 +249,64 @@ public sealed class SessionCaptureCoordinator
         Volatile.Write(ref _latestBackdropJpeg, null);
     }
 
-    public void RecordExternalOsActionExecuted()
+    public void RecordExternalOsActionExecuted() => EndOnset(out _, out _, _clock());
+
+    public long InvalidatePrewarmedFrames() => EndOnset(out _, out _);
+
+    private long EndOnset(out PrefetchedFrame? candidate, out DateTimeOffset lastExternalAt, DateTimeOffset? actionAt = null)
     {
-        DateTimeOffset now = _clock();
         CancellationTokenSource? toCancel;
+        long revision;
         lock (_prefetchGate)
         {
-            if (now > _lastExternalActionAtUtc)
-                _lastExternalActionAtUtc = now;
+            revision = ++_onsetRevision;
+            if (actionAt > _lastExternalActionAtUtc)
+                _lastExternalActionAtUtc = actionAt.Value;
+            lastExternalAt = _lastExternalActionAtUtc;
+            candidate = _prefetchedFrame;
             _prefetchedFrame = null;
             toCancel = _speechOnsetPrefetchCts;
             _speechOnsetPrefetchCts = null;
         }
-        if (toCancel is not null)
-        {
-            try { toCancel.Cancel(); } catch { }
-            try { toCancel.Dispose(); } catch { }
-        }
+        CancelPrefetch(toCancel);
+        return revision;
     }
 
-    public void InvalidatePrewarmedFrames()
+    private static void CancelPrefetch(CancellationTokenSource? source)
     {
-        CancellationTokenSource? toCancel;
-        lock (_prefetchGate)
-        {
-            _prefetchedFrame = null;
-            toCancel = _speechOnsetPrefetchCts;
-            _speechOnsetPrefetchCts = null;
-        }
-        if (toCancel is not null)
-        {
-            try { toCancel.Cancel(); } catch { }
-            try { toCancel.Dispose(); } catch { }
-        }
+        try { source?.Cancel(); }
+        catch (ObjectDisposedException) { } // The capture completed and disposed its own source.
     }
 
-    public async Task PreFetchVoiceFrameAsync(int turnId, Func<bool> isScreenAccessEnabled, CancellationToken ct = default)
+    public async Task PreFetchVoiceFrameAsync(int turnId, Func<bool> isScreenAccessEnabled, CancellationToken ct = default,
+        long? onsetRevision = null)
     {
-        if (!isScreenAccessEnabled())
-        {
-            InvalidatePrewarmedFrames();
+        if (!isScreenAccessEnabled() || ct.IsCancellationRequested)
             return;
-        }
 
-        DateTimeOffset onsetCaptureStartedAt = _clock();
-        int onsetPid = _desktop.ActiveExternalProcessId;
-        nint onsetWindowHandle = _desktop.ActiveExternalWindowHandle;
-        nint onsetDisplayHandle = _desktop.ActiveDisplayHandle;
-        var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        CancellationTokenSource linkedCts;
         CancellationTokenSource? previousCts;
         lock (_prefetchGate)
         {
+            // A queued worker may start *after* another onset, consumption or session stop.
+            if (onsetRevision is { } expected && expected != _onsetRevision)
+                return;
+            ++_onsetRevision;
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             previousCts = _speechOnsetPrefetchCts;
             _speechOnsetPrefetchCts = linkedCts;
-        }
-        if (previousCts is not null)
-        {
-            try { previousCts.Cancel(); } catch { }
-            try { previousCts.Dispose(); } catch { }
+            _prefetchedFrame = null;
         }
 
         try
         {
+            CancelPrefetch(previousCts);
+            if (linkedCts.IsCancellationRequested || !isScreenAccessEnabled())
+                return;
+            DateTimeOffset onsetCaptureStartedAt = _clock();
+            int onsetPid = _desktop.ActiveExternalProcessId;
+            nint onsetWindowHandle = _desktop.ActiveExternalWindowHandle;
+            nint onsetDisplayHandle = _desktop.ActiveDisplayHandle;
             var sw = Stopwatch.StartNew();
             CapturedFrame frame = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, linkedCts.Token)
                 .ConfigureAwait(false);
@@ -339,7 +339,7 @@ public sealed class SessionCaptureCoordinator
             bool stored = false;
             lock (_prefetchGate)
             {
-                if (ReferenceEquals(_speechOnsetPrefetchCts, linkedCts) &&
+                if (ReferenceEquals(_speechOnsetPrefetchCts, linkedCts) && !linkedCts.IsCancellationRequested &&
                     onsetCaptureStartedAt >= _lastExternalActionAtUtc &&
                     capturedAt >= _lastExternalActionAtUtc)
                 {
@@ -470,14 +470,7 @@ public sealed class SessionCaptureCoordinator
         frame = null;
         ageMs = double.PositiveInfinity;
 
-        PrefetchedFrame? candidate;
-        DateTimeOffset lastExternalAt;
-        lock (_prefetchGate)
-        {
-            candidate = _prefetchedFrame;
-            _prefetchedFrame = null;
-            lastExternalAt = _lastExternalActionAtUtc;
-        }
+        EndOnset(out var candidate, out var lastExternalAt);
 
         if (invalidatedByInterruptedTurn || candidate is null)
             return false;
@@ -966,7 +959,7 @@ public sealed class SessionCaptureCoordinator
             _activeCapturedDisplayHandle = 0;
             _lastFullFrameWidth = 0;
             _lastFullFrameHeight = 0;
+            ClearLatestFrame();
         }
-        ClearLatestFrame();
     }
 }

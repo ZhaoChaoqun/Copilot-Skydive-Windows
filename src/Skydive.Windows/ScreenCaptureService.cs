@@ -75,6 +75,8 @@ public sealed class ScreenCaptureService : IDisposable
     internal readonly record struct TimedPixels(byte[] Bgra, int Width, int Height, double CapturedAt);
     private TimedPixels? _cachedPixels;
     private readonly StreamThumbnailBuffer _thumbnailBuffer = new(capacity: 8);
+    private long _desktopRevision;
+    private long _poolRevision;
     private long _jpegEncodeCount;
 
     private long _nextFrameId;
@@ -84,6 +86,17 @@ public sealed class ScreenCaptureService : IDisposable
 
     public StreamThumbnailSample? GetLatestStreamThumbnailSample(nint? targetMonitorHandle = null, double maxAgeSeconds = 2.0) =>
         _thumbnailBuffer.GetLatestSample(targetMonitorHandle, maxAgeSeconds: maxAgeSeconds);
+
+    internal void InvalidateDesktopFrames()
+    {
+        // Do not block a session switch on WGC or the UI thread. The next capture reopens the pool.
+        lock (_signalLock)
+        {
+            Interlocked.Increment(ref _desktopRevision);
+            _cachedPixels = null;
+            _thumbnailBuffer.Reset();
+        }
+    }
 
     public static double ComputeMaxBlockMad(byte[] a, byte[] b) =>
         LumaThumbnailMetrics.ComputeMaxBlockMad(a, b, LumaWidth, LumaHeight, LumaThumbnailMetrics.DefaultBlockSize);
@@ -349,7 +362,8 @@ public sealed class ScreenCaptureService : IDisposable
     {
         byte[] luma = ComputeLumaThumbnail(bgra, width, height);
         var target = new CaptureTargetInfo(true, monitorHandle, monitorHandle, 0, desktopBounds, "Synthetic", "Frame");
-        var raw = new RawCaptureResult(bgra, width, height, luma, target, DateTimeOffset.UtcNow, StreamThumbnailBuffer.MonotonicNowSeconds());
+        var raw = new RawCaptureResult(bgra, width, height, luma, target, DateTimeOffset.UtcNow, StreamThumbnailBuffer.MonotonicNowSeconds(),
+            Volatile.Read(ref _desktopRevision));
         return await BuildCapturedFrameAsync(raw, highDetail, roiOnFullImage, encodeJpeg, ct).ConfigureAwait(false);
     }
 
@@ -798,10 +812,19 @@ public sealed class ScreenCaptureService : IDisposable
         byte[] LumaThumbnail,
         CaptureTargetInfo Target,
         DateTimeOffset CapturedAtUtc,
-        double CapturedAtMonotonic);
+        double CapturedAtMonotonic,
+        long DesktopRevision);
+
+    private void VerifyDesktopRevision(long revision, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (revision != Volatile.Read(ref _desktopRevision))
+            throw new InvalidOperationException("The Windows session changed during capture.");
+    }
 
     private async Task<RawCaptureResult> CaptureRawFrameAsync(bool fastPoll, CancellationToken ct, bool forceFresh = false)
     {
+        long revision = Volatile.Read(ref _desktopRevision);
         double started = StreamThumbnailBuffer.MonotonicNowSeconds();
         long seqAfterRender = Volatile.Read(ref _arrivedSeq);
         bool requireFreshFrame = forceFresh;
@@ -821,6 +844,14 @@ public sealed class ScreenCaptureService : IDisposable
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            VerifyDesktopRevision(revision, ct);
+            if (!ActionGate.HasInteractiveDesktop())
+                throw new InvalidOperationException("Screen capture requires an unlocked Windows desktop.");
+            if (_poolRevision != revision)
+            {
+                DisposeSessionLocked();
+                _poolRevision = revision;
+            }
 
             var target = ResolveCaptureTarget();
             TimedPixels? pixels = null;
@@ -844,6 +875,10 @@ public sealed class ScreenCaptureService : IDisposable
                 }
             }
 
+            VerifyDesktopRevision(revision, ct);
+            if (!ActionGate.HasInteractiveDesktop())
+                throw new InvalidOperationException("The Windows desktop became unavailable during capture.");
+
             // WGC SystemRelativeTime and Stopwatch both use QPC. Never re-stamp old pooled
             // pixels at encode time or accept a frame already in flight before the handoff.
             if (forceFresh)
@@ -860,13 +895,16 @@ public sealed class ScreenCaptureService : IDisposable
                 var live = CaptureViaGdiFallback(target, forceFresh);
                 pixels = new TimedPixels(live.Bgra, live.Width, live.Height, started);
             }
-            if (_session is not null)
-                _cachedPixels = pixels;
-
             byte[] luma = ComputeLumaThumbnail(pixels.Value.Bgra, pixels.Value.Width, pixels.Value.Height);
-            if (!_thumbnailBuffer.IsRunning || _thumbnailBuffer.DisplayHandle != target.MonitorHandle)
-                _thumbnailBuffer.Start(target.MonitorHandle, excludedSelf: true);
-            _thumbnailBuffer.RecordFrame(luma);
+            lock (_signalLock)
+            {
+                VerifyDesktopRevision(revision, ct);
+                if (_session is not null)
+                    _cachedPixels = pixels;
+                if (!_thumbnailBuffer.IsRunning || _thumbnailBuffer.DisplayHandle != target.MonitorHandle)
+                    _thumbnailBuffer.Start(target.MonitorHandle, excludedSelf: true);
+                _thumbnailBuffer.RecordFrame(luma);
+            }
 
             return new RawCaptureResult(
                 pixels.Value.Bgra,
@@ -875,7 +913,8 @@ public sealed class ScreenCaptureService : IDisposable
                 luma,
                 target,
                 DateTimeOffset.UtcNow,
-                Math.Min(started, pixels.Value.CapturedAt));
+                Math.Min(started, pixels.Value.CapturedAt),
+                revision);
         }
         finally
         {
@@ -1050,10 +1089,13 @@ public sealed class ScreenCaptureService : IDisposable
 
             if (newestFrame is null)
             {
-                var cached = OnWgcTimeout(_cachedPixels, requireFreshFrame && !needsReset);
-                if (cached is not null)
-                    _thumbnailBuffer.RecordIdleHeartbeat();
-                return cached;
+                lock (_signalLock)
+                {
+                    var cached = OnWgcTimeout(_cachedPixels, requireFreshFrame && !needsReset);
+                    if (cached is not null)
+                        _thumbnailBuffer.RecordIdleHeartbeat();
+                    return cached;
+                }
             }
 
             var contentSize = newestFrame.ContentSize;
@@ -1352,6 +1394,7 @@ public sealed class ScreenCaptureService : IDisposable
                 windowBounds = wb;
         }
 
+        VerifyDesktopRevision(raw.DesktopRevision, ct);
         long frameId = Interlocked.Increment(ref _nextFrameId);
         return new CapturedFrame(
             FrameId: frameId,

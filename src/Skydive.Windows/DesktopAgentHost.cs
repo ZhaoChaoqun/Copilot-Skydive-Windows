@@ -101,16 +101,29 @@ public sealed class DesktopAgentHost : IDisposable
 
     private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
     {
-        if (!_disposed && e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionLogoff
+        if (_disposed)
+            return;
+        if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionLogoff
             or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
             _ = StopForUnavailableSessionAsync();
+        else if (e.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect)
+            InvalidateDesktopFrames();
+    }
+
+    private void InvalidateDesktopFrames()
+    {
+        _desktop?.CaptureService.InvalidateDesktopFrames();
+        _session?.CaptureCoordinator.Reset();
     }
 
     private async Task StopForUnavailableSessionAsync()
     {
         try
         {
-            await EmergencyStopAsync(SessionUnavailable).ConfigureAwait(false);
+            // EmergencyStop revokes forwarding and the active turn synchronously, before teardown awaits.
+            Task stop = EmergencyStopAsync(SessionUnavailable);
+            InvalidateDesktopFrames();
+            await stop.ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or OperationCanceledException)
         {
@@ -309,6 +322,8 @@ public sealed class DesktopAgentHost : IDisposable
             var sw = Stopwatch.StartNew();
             try
             {
+                if (_disposed || !ActionGate.HasInteractiveDesktop())
+                    return;
                 EnsureSession();
                 var httpWarm = _prewarmCoordinator!.PrewarmResponsesConnectionAsync();
                 Task screenWarm = includeScreen && _screenAccessEnabled && _desktop != null
@@ -336,6 +351,8 @@ public sealed class DesktopAgentHost : IDisposable
     public async Task<AgentTurnReport> SubmitTextAsync(string prompt, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!ActionGate.HasInteractiveDesktop())
+            throw new AssistantException("请解锁 Windows 桌面后再提交任务。");
         var session = EnsureSession();
         _prewarmCoordinator?.CancelAllPrewarmTasks();
         session.ScreenAccessEnabled = _screenAccessEnabled;
@@ -385,6 +402,8 @@ public sealed class DesktopAgentHost : IDisposable
         if (_qaAudioSource is null)
             AudioCaptureEngine.RequireInputDevice();
         var session = EnsureSession();
+        if (_disposed || !_voiceForwardingGate.IsCurrent(generation))
+            return;
         session.ScreenAccessEnabled = _screenAccessEnabled;
         session.DesktopControlEnabled = _desktopControlEnabled;
         session.OnVoiceSessionStarted();
@@ -474,7 +493,7 @@ public sealed class DesktopAgentHost : IDisposable
 
         voice.ShortBurstDiscarded += (discardedMs, thresholdMs) =>
         {
-            if (!_voiceForwardingGate.IsCurrent(generation))
+            if (!CanForwardSpeech())
                 return;
             _telemetry?.RecordEvent("vad.short_burst_discarded", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
             {
@@ -487,7 +506,7 @@ public sealed class DesktopAgentHost : IDisposable
 
         voice.FarFieldRejected += metrics =>
         {
-            if (!_voiceForwardingGate.IsCurrent(generation))
+            if (!CanForwardSpeech())
                 return;
             _telemetry?.RecordEvent("vad.far_field_rejected", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
             {
@@ -521,46 +540,48 @@ public sealed class DesktopAgentHost : IDisposable
 
         voice.SpeechDiscarded += (utteranceId, reason) =>
         {
-            if (!_voiceForwardingGate.IsCurrent(generation))
+            if (!CanForwardSpeech())
                 return;
             _partialTranscriptTracker.Reset(clearSpeechActive: false);
             session.OnVoiceSpeechDiscarded(utteranceId, reason);
         };
 
-        void ForwardPartial(string combined, string? itemId, SpeechUtteranceMetrics? metrics)
+        void ForwardPartial(string combined, string? itemId, SpeechUtteranceMetrics? metrics, bool stable = false)
         {
             bool bound = voice.TryResolveBoundUtteranceId(itemId, out var resolvedId);
             if (!bound)
                 resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
-            session.OnVoicePartialTranscript(combined, resolvedId, metrics, identityVerified: bound);
+            if (stable)
+                session.OnVoiceStablePartialTranscript(combined, metrics, resolvedId, identityVerified: bound);
+            else
+                session.OnVoicePartialTranscript(combined, resolvedId, metrics, identityVerified: bound);
         }
 
         voice.IntermediateHypothesisWithMetricsReceived += (text, itemId, metrics) =>
         {
-            if (!_voiceForwardingGate.IsCurrent(generation))
+            if (!CanForwardSpeech())
                 return;
             ForwardPartial(_partialTranscriptTracker.OnIntermediate(text, itemId), itemId, metrics);
         };
 
         voice.DeltaWithMetricsReceived += (text, itemId, metrics) =>
         {
-            if (!_voiceForwardingGate.IsCurrent(generation))
+            if (!CanForwardSpeech())
                 return;
             ForwardPartial(_partialTranscriptTracker.OnDelta(text, itemId), itemId, metrics);
         };
 
         voice.StablePartialReceived += (text, itemId, metrics) =>
         {
-            if (!_voiceForwardingGate.IsCurrent(generation))
+            if (!CanForwardSpeech())
                 return;
-            string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
-            session.OnVoiceStablePartialTranscript(text, metrics, resolvedId);
+            ForwardPartial(text, itemId, metrics, stable: true);
         };
 
         voice.TranscriptionErrorReceived += (code, message, itemId) =>
         {
             _ = code;
-            if (!_voiceForwardingGate.IsCurrent(generation))
+            if (!CanForwardSpeech())
                 return;
             _partialTranscriptTracker.OnError(itemId);
             // PR #111 Round-1 P1: Error resolution is strictly read-only without fallback to speaking Utterance B!
@@ -569,7 +590,7 @@ public sealed class DesktopAgentHost : IDisposable
 
         voice.AsrCommitTimedOut += (utteranceId, itemId, connectionGen, _) =>
         {
-            if (!_voiceForwardingGate.IsCurrent(generation))
+            if (!CanForwardSpeech())
                 return;
             string? activePartial = _partialTranscriptTracker.ActivePartialItemId;
             if (activePartial is not null &&
@@ -589,10 +610,10 @@ public sealed class DesktopAgentHost : IDisposable
                 return;
 
             _partialTranscriptTracker.OnSpeechStarted();
-            session.OnVoiceSpeechStarted(utteranceId);
+            long? onset = session.OnVoiceSpeechStarted(utteranceId);
 
             // PR #39 review fix: skip prewarm screenshot capture & HUD phase transition while an active turn is running!
-            if (IsAgentTurnActive)
+            if (onset is null || IsAgentTurnActive)
                 return;
 
             // PR #49: re-warm KV Cache (if idle > 240s before Turn 1) and pooled HTTP/2 socket silently while speaking.
@@ -606,12 +627,14 @@ public sealed class DesktopAgentHost : IDisposable
                 {
                     try
                     {
-                        if (_voiceForwardingGate.IsCurrent(generation) && !voiceToken.IsCancellationRequested)
-                            await session.PreFetchVoiceFrameAsync(voiceToken).ConfigureAwait(false);
+                        if (CanForwardSpeech() && !voiceToken.IsCancellationRequested)
+                            await session.PreFetchVoiceFrameAsync(voiceToken, onset).ConfigureAwait(false);
                     }
-                    catch
+                    catch (OperationCanceledException) when (voiceToken.IsCancellationRequested) { }
+                    catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Runtime.InteropServices.COMException)
                     {
-                        // Best-effort prefetch; errors surface if turn actually runs.
+                        _telemetry?.RecordEvent("voice.prefetch_failed", session.Snapshot.TurnId,
+                            new Dictionary<string, object?> { ["error"] = ex.GetType().Name });
                     }
                 });
             }
@@ -648,7 +671,7 @@ public sealed class DesktopAgentHost : IDisposable
                         metrics,
                         resolvedUtteranceId,
                         CancellationToken.None,
-                        entryStillValid: () => _voiceForwardingGate.IsCurrent(generation)).ConfigureAwait(false);
+                        entryStillValid: () => _voiceForwardingGate.IsCurrent(generation) && ActionGate.HasInteractiveDesktop()).ConfigureAwait(false);
                     if (report is null)
                         return;
 

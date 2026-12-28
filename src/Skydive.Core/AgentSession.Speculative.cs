@@ -51,10 +51,10 @@ public sealed partial class AgentSession
             return true;
         }
 
-        public void Clear()
+        public void ResolveAll()
         {
-            _flags.Clear();
-            _order.Clear();
+            foreach (string uid in _order)
+                _flags[uid] = VoiceUtteranceFlags.Resolved;
         }
     }
 
@@ -117,8 +117,21 @@ public sealed partial class AgentSession
 
     private void AdvanceVoiceGeneration()
     {
-        _cloudDecision?.Reset();
         Interlocked.Increment(ref _voiceSessionGeneration);
+        _cloudDecision?.Reset();
+        MarkUtteranceResolved(_activeUtteranceId);
+        MarkUtteranceResolved(_activeVoiceTelemetryUtteranceId);
+        ResolvePreemptedUtterancesLocked();
+        _activeUtteranceId = null;
+        _activeVoiceTelemetryUtteranceId = null;
+        _voiceUtteranceActive = false;
+        _awaitingVoiceUtteranceFinal = false;
+        _transcriptBuffer = string.Empty;
+        lock (_turnControlGate)
+        {
+            _hasDeferredPreemptedVoiceFragments = false;
+            _unactedVoiceBuffer.Clear();
+        }
     }
 
     /// <summary>
@@ -351,23 +364,20 @@ public sealed partial class AgentSession
 
     public void OnVoiceSessionStarted()
     {
-        ClearAllPartialBrakes(markResolved: false);
+        ClearAllPartialBrakes(markResolved: true);
         ReleaseVoiceHolds(discard: true);
         CancelSpeechStoppedWatchdog();
         DiscardPendingSpeculative(reason: "cancelled");
         ResetSpeculativeMismatchBackoff();
         CancelSpeculativePromotionInFlight();
-        ResetCancelledUtteranceTracking();
-        ClearDeferredPreemptedVoiceState(clearBuffer: true);
+        ClearPrefetchedFrame();
         lock (_voiceStateGate)
         {
             AdvanceVoiceGeneration();
+            ResetCancelledUtteranceTracking();
             _voiceSessionActive = true;
             _voiceMuted = false;
             Volatile.Write(ref _voiceMutedFlag, 0);
-            _voiceUtteranceActive = false;
-            _awaitingVoiceUtteranceFinal = false;
-            _transcriptBuffer = string.Empty;
         }
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = null;
@@ -382,10 +392,7 @@ public sealed partial class AgentSession
             _voiceMuted = isMuted;
             Volatile.Write(ref _voiceMutedFlag, isMuted ? 1 : 0);
             if (isMuted)
-            {
                 InvalidateVoiceSessionGeneration();
-                _activeVoiceTelemetryUtteranceId = null;
-            }
         }
 
         if (isMuted)
@@ -395,7 +402,7 @@ public sealed partial class AgentSession
             CancelSpeechStoppedWatchdog();
             DiscardPendingSpeculative(reason: "cancelled");
             CancelSpeculativePromotionInFlight();
-            ClearDeferredPreemptedVoiceState(clearBuffer: !hadActive);
+            ClearPrefetchedFrame();
             if (!hadActive)
                 ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: true);
         }
@@ -412,7 +419,6 @@ public sealed partial class AgentSession
         ResetSpeculativeMismatchBackoff();
         CancelSpeculativePromotionInFlight();
         ResetCancelledUtteranceTracking();
-        ClearDeferredPreemptedVoiceState(clearBuffer: true);
         lock (_voiceStateGate)
         {
             _voiceSessionActive = false;
@@ -553,10 +559,11 @@ public sealed partial class AgentSession
         }
     }
 
-    public void OnVoiceSpeechStarted(string? utteranceId = null)
+    /// <returns>The single-use prefetch revision for an admitted idle onset; null for rejected or busy speech.</returns>
+    public long? OnVoiceSpeechStarted(string? utteranceId = null)
     {
         CancellationTokenSource? watchdogToCancel;
-        bool shouldClearHud = false;
+        long? onsetRevision = null;
         string? assignedTelemetryUid = null;
         bool shouldHoldCommit = false;
 
@@ -564,14 +571,10 @@ public sealed partial class AgentSession
         // PR #120: Clear one-shot anonymous partial brake immediately on a new onset while preserving
         // UID/itemId-keyed pending partial-brake revisions across newer speech onsets.
         lock (_voiceStateGate)
-            _hasAnonymousPartialBrake = false;
-        if (incomingCleanUid is not null && IsUtteranceResolved(incomingCleanUid))
-            return;
-
-        lock (_voiceStateGate)
         {
-            if (!_voiceSessionActive || _voiceMuted)
-                return;
+            if (!_voiceSessionActive || _voiceMuted || IsUtteranceResolved(incomingCleanUid))
+                return null;
+            _hasAnonymousPartialBrake = false;
             watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
             assignedTelemetryUid = incomingCleanUid ?? _telemetry.AllocateUtteranceId();
             bool turnBusy = HasActiveTurn || IsPromotingSpeculative;
@@ -583,6 +586,9 @@ public sealed partial class AgentSession
             }
             if (!turnBusy)
             {
+                onsetRevision = _captureCoordinator.InvalidatePrewarmedFrames();
+                lock (_turnControlGate)
+                    HasLiveDeferredFragmentsLocked(_voiceClock());
                 bool preemptedAwaitingFinal = _awaitingVoiceUtteranceFinal;
                 bool preemptedPriorUtterance = preemptedAwaitingFinal || _voiceUtteranceActive;
                 if (_cloudDecision is not null)
@@ -623,7 +629,6 @@ public sealed partial class AgentSession
                 _activeUtteranceId = null;
                 _activeVoiceTelemetryUtteranceId = assignedTelemetryUid;
                 _transcriptBuffer = string.Empty;
-                shouldClearHud = true;
             }
         }
 
@@ -641,12 +646,13 @@ public sealed partial class AgentSession
 
         TryCancel(watchdogToCancel);
         DiscardPendingSpeculative(reason: "cancelled");
-        if (!shouldClearHud)
-            return;
+        if (onsetRevision is null)
+            return null;
 
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = null;
         _transcriptFeedback.Clear();
+        return onsetRevision;
     }
 
     private void RecordPreemptedUtteranceIdLocked(string id)
@@ -664,19 +670,53 @@ public sealed partial class AgentSession
         }
     }
 
-    private void ClearDeferredPreemptedVoiceState(bool clearBuffer = false)
+    private void ResolvePreemptedUtterancesLocked()
     {
-        lock (_voiceStateGate)
+        foreach (string uid in _preemptedUtteranceIds)
+            MarkUtteranceResolved(uid);
+        _preemptedUtteranceIds.Clear();
+        _preemptedUtteranceOrder.Clear();
+        _pendingAnonymousPreemptedFinalCount = 0;
+    }
+
+    private void OnVoiceFragmentsEvicted(string reason, int count, double ageMs)
+    {
+        _cloudDecision?.Reset();
+        if (_unactedVoiceBuffer.IsEmpty)
+            _hasDeferredPreemptedVoiceFragments = false;
+        _telemetry.RecordEvent("voice.unacted_fragment_evicted", Snapshot.TurnId, new Dictionary<string, object?>
         {
-            _preemptedUtteranceIds.Clear();
-            _preemptedUtteranceOrder.Clear();
-            _pendingAnonymousPreemptedFinalCount = 0;
-        }
+            ["reason"] = reason,
+            ["evicted_count"] = count,
+            ["oldest_age_ms"] = Math.Round(ageMs, 1),
+            ["remaining_count"] = _unactedVoiceBuffer.Count
+        });
+    }
+
+    private bool HasLiveDeferredFragmentsLocked(DateTimeOffset now)
+    {
+        if (!_hasDeferredPreemptedVoiceFragments)
+            return false;
+        _unactedVoiceBuffer.PruneExpired(now);
+        _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
+        return _hasDeferredPreemptedVoiceFragments;
+    }
+
+    private bool IsAudiblePartial(SpeechUtteranceMetrics? metrics) =>
+        metrics is { FrameCount: > 0 } heard && double.IsFinite(heard.PeakRms) &&
+        heard.PeakRms >= _options.VadMinUtterancePeakRms &&
+        double.IsFinite(heard.SpeechDurationMs) && heard.SpeechDurationMs >= 140;
+
+    private void NoteAdmittedPartialLocked(string? text, string? uid, SpeechUtteranceMetrics? metrics, bool verified)
+    {
+        if (!verified || !_voiceUtteranceActive || _awaitingVoiceUtteranceFinal ||
+            uid is null || uid != _activeVoiceTelemetryUtteranceId || !IsAudiblePartial(metrics) ||
+            string.IsNullOrWhiteSpace(text) || VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(text, hasActiveTurn: false))
+            return;
         lock (_turnControlGate)
         {
-            _hasDeferredPreemptedVoiceFragments = false;
-            if (clearBuffer)
-                _unactedVoiceBuffer.Clear();
+            if (_hasDeferredPreemptedVoiceFragments)
+                _unactedVoiceBuffer.NoteSpeechActivity(_voiceClock());
         }
     }
 
@@ -735,109 +775,40 @@ public sealed partial class AgentSession
         // PR #129 R6 P1 #4: Use the caller's enqueue-time voice generation whenever supplied so a queued background
         // worker can NEVER adopt a post-stop/post-disconnect generation after StopVoiceAsync!
         long capturedVoiceGen = expectedVoiceSessionGeneration ?? Volatile.Read(ref _voiceSessionGeneration);
-        bool VoiceStillCurrent() =>
-            Volatile.Read(ref _voiceSessionGeneration) == capturedVoiceGen &&
-            (entryStillValid is null || entryStillValid());
-        if (!VoiceStillCurrent())
-            return null;
-
+        ulong onsetGeneration;
+        long claimedEpoch;
         lock (_voiceStateGate)
         {
-            if (_disposed || !_voiceSessionActive || _voiceMuted || _voiceUtteranceActive || _awaitingVoiceUtteranceFinal)
+            if (_disposed || !_voiceSessionActive || _voiceMuted || _voiceUtteranceActive ||
+                _awaitingVoiceUtteranceFinal || _voiceSessionGeneration != capturedVoiceGen)
                 return null;
-            if (expectedWatchdogGeneration is { } expectedGen && _speechStoppedWatchdogGeneration != expectedGen)
+            onsetGeneration = _speechStoppedWatchdogGeneration;
+            if (expectedWatchdogGeneration is { } expectedGen && onsetGeneration != expectedGen)
                 return null;
-        }
-        if (HasActiveTurn || IsPromotingSpeculative)
-            return null;
-
-        // Atomically claim the entire deferred batch under _turnControlGate (preserving exact original fragments
-        // so re-queuing on Utterance C preemption never drops earlier timestamps or utterance_ids!) and freeze
-        // claimedEpoch + capturedVoiceGen so a stale deferred replay can NEVER run after StopVoice / EmergencyStop (R4 P1 #2).
-        string? composedPrompt = null;
-        IReadOnlyList<string> flushedUtteranceIds = [];
-        List<UnactedVoiceFragment>? claimedFragments = null;
-        int totalBuffered = 0;
-        long claimedEpoch = 0;
-        lock (_turnControlGate)
-        {
-            if (!VoiceStillCurrent())
-                return null;
-            if (!_hasDeferredPreemptedVoiceFragments || _activeTurn is not null)
-                return null;
-            claimedEpoch = TurnEpoch;
-
-            DateTimeOffset now = _clock();
-            _unactedVoiceBuffer.PruneExpired(now);
-            totalBuffered = _unactedVoiceBuffer.Count;
-            if (totalBuffered == 0)
-            {
-                _hasDeferredPreemptedVoiceFragments = false;
-                return null;
-            }
-
-            claimedFragments = _unactedVoiceBuffer.Entries.ToList();
-            UnactedVoiceFragment? latest = _unactedVoiceBuffer.PopLatestFragment(now);
-            if (latest is null || string.IsNullOrEmpty(latest.Text))
-            {
-                _hasDeferredPreemptedVoiceFragments = false;
-                return null;
-            }
-
-            var composed = _unactedVoiceBuffer.ComposePromptWithLineage(latest.Text, latest.UtteranceId, now);
-            composedPrompt = composed.Prompt;
-            flushedUtteranceIds = composed.UtteranceIds;
-            _unactedVoiceBuffer.Clear();
-            _hasDeferredPreemptedVoiceFragments = false;
-        }
-
-        // Re-check right before submitting: discard cleanly on mute/disconnect/dispose (NEVER re-queue!);
-        // ONLY re-queue original fragments verbatim when a brand-new active utterance C preempted in the same unmuted session!
-        bool sessionClosedOrMuted;
-        bool preemptedByNewUtterance;
-        lock (_voiceStateGate)
-        {
-            sessionClosedOrMuted = _disposed || !_voiceSessionActive || _voiceMuted;
-            preemptedByNewUtterance = !sessionClosedOrMuted &&
-                                      (_voiceUtteranceActive || _awaitingVoiceUtteranceFinal ||
-                                       (expectedWatchdogGeneration is { } g && _speechStoppedWatchdogGeneration != g));
-            if (!sessionClosedOrMuted && !preemptedByNewUtterance)
-                _transcriptBuffer = composedPrompt!;
-        }
-        if (sessionClosedOrMuted || !VoiceStillCurrent())
-            return null;
-        if (preemptedByNewUtterance && claimedFragments is not null)
-        {
             lock (_turnControlGate)
             {
-                if (!VoiceStillCurrent() || TurnEpoch != claimedEpoch)
+                if (_activeTurn is not null || IsPromotingSpeculative || !HasLiveDeferredFragmentsLocked(_voiceClock()))
                     return null;
-                DateTimeOffset now = _clock();
-                foreach (var frag in claimedFragments)
-                    _unactedVoiceBuffer.Record(frag.Text, frag.CapturedAtUtc, now, frag.UtteranceId);
-                _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
+                claimedEpoch = TurnEpoch;
             }
-            return null;
         }
 
-        var flushFields = new Dictionary<string, object?>
-        {
-            ["reason"] = reason,
-            ["fragment_count"] = totalBuffered
-        };
-        if (flushedUtteranceIds.Count > 0)
-            flushFields["utterance_ids"] = flushedUtteranceIds;
-        _telemetry.RecordEvent("voice.deferred_fragments_flushed", Snapshot.TurnId, flushFields);
-        return await SubmitTurnCoreAsync(
-            composedPrompt!,
+        // Claim in the adoption lock, not here. A new onset invalidates the replay without
+        // taking anything out of the buffer or resetting any fragment's lifetime.
+        bool VoiceStillCurrent() =>
+            Volatile.Read(ref _voiceSessionGeneration) == capturedVoiceGen &&
+            Volatile.Read(ref _speechStoppedWatchdogGeneration) == onsetGeneration &&
+            (entryStillValid is null || entryStillValid());
+        var report = await SubmitTurnCoreAsync(
+            string.Empty,
             fromVoice: true,
             ct,
             promotedSpeculative: null,
             forceFreshCapture: false,
-            explicitUtteranceIds: flushedUtteranceIds,
-            explicitVoiceFragments: claimedFragments,
+            deferredFlushReason: reason,
             entryStillValid: VoiceStillCurrent,
             expectedEpochForFallback: claimedEpoch).ConfigureAwait(false);
+        return report.TurnId == 0 ? null : report;
     }
 
     public void OnVoicePartialTranscript(
@@ -890,16 +861,14 @@ public sealed partial class AgentSession
             }
 
             _transcriptBuffer = text ?? string.Empty;
+            NoteAdmittedPartialLocked(text, normalizedItemId, utteranceMetrics, identityVerified);
             if (_cloudDecision is not null && _voiceUtteranceActive && !_awaitingVoiceUtteranceFinal)
             {
                 if (!identityVerified || normalizedItemId is null || !ScreenAccessEnabled || !DesktopControlEnabled)
                     _cloudDecision.Reset();
                 else if (normalizedItemId == _activeVoiceTelemetryUtteranceId)
                 {
-                    bool audible = utteranceMetrics is { FrameCount: > 0 } heard && double.IsFinite(heard.PeakRms) &&
-                        heard.PeakRms >= _options.VadMinUtterancePeakRms &&
-                        double.IsFinite(heard.SpeechDurationMs) && heard.SpeechDurationMs >= 140;
-                    _cloudDecision.Partial(normalizedItemId, audible ? _transcriptBuffer : string.Empty);
+                    _cloudDecision.Partial(normalizedItemId, IsAudiblePartial(utteranceMetrics) ? _transcriptBuffer : string.Empty);
                 }
             }
         }
@@ -911,7 +880,8 @@ public sealed partial class AgentSession
     public void OnVoiceStablePartialTranscript(
         string text,
         SpeechUtteranceMetrics? utteranceMetrics = null,
-        string? itemId = null)
+        string? itemId = null,
+        bool identityVerified = false)
     {
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
         if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false) ||
@@ -955,7 +925,10 @@ public sealed partial class AgentSession
             }
 
             if (!string.IsNullOrWhiteSpace(text))
+            {
                 _transcriptBuffer = text.Trim();
+                NoteAdmittedPartialLocked(text, normalizedItemId, utteranceMetrics, identityVerified);
+            }
         }
         // TTFT-4.1 (PR #111): Stable partials update transcript/Shadow state ONLY and NEVER launch
         // active speculative inference — OnVoiceSpeechStopped is the sole single-shot speculative trigger.
@@ -1447,6 +1420,11 @@ public sealed partial class AgentSession
         // same live voice session (e.g. after idle/busy double-Esc), a stale Final can NEVER brake, steer, or preempt a newer turn!
         long initialRouteEpoch = TurnEpoch;
         long capturedVoiceGen = Volatile.Read(ref _voiceSessionGeneration);
+        lock (_voiceStateGate)
+        {
+            if (_disposed || !_voiceSessionActive || _voiceMuted || _voiceSessionGeneration != capturedVoiceGen)
+                return null;
+        }
         bool EffectiveEntryStillValid() =>
             Volatile.Read(ref _voiceSessionGeneration) == capturedVoiceGen &&
             (entryStillValid is null || entryStillValid());
@@ -1538,7 +1516,7 @@ public sealed partial class AgentSession
                             {
                                 if (!RevisedEntryStillValid())
                                     return null;
-                                DateTimeOffset now = _clock();
+                                DateTimeOffset now = _voiceClock();
                                 _unactedVoiceBuffer.Record(revisedTrimmed, now, now, normalizedItemId, allowCompoundRedirect: true);
                                 _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
                             }
@@ -1728,14 +1706,18 @@ public sealed partial class AgentSession
         bool snapshotUtteranceActive = false;
         bool snapshotAwaitingFinal = false;
         string? immutableTelemetryUid;
+        CancellationTokenSource? matchedWatchdog = null;
         lock (_voiceStateGate)
         {
+            if (!EffectiveEntryStillValid() || IsUtteranceResolved(normalizedItemId))
+                return null;
             if (!HasActiveTurn && !IsPromotingSpeculative)
             {
                 isPreemptedOlderUtterance = ConsumePreemptedOlderUtteranceMatchLocked(normalizedItemId);
                 snapshotUtteranceActive = _voiceUtteranceActive;
                 snapshotAwaitingFinal = _awaitingVoiceUtteranceFinal;
             }
+            MarkUtteranceResolved(normalizedItemId);
             if (isPreemptedOlderUtterance)
             {
                 immutableTelemetryUid = normalizedItemId;
@@ -1748,8 +1730,19 @@ public sealed partial class AgentSession
                 immutableTelemetryUid = matchesCurrent
                     ? (_activeVoiceTelemetryUtteranceId ?? normalizedItemId)
                     : (normalizedItemId ?? _activeVoiceTelemetryUtteranceId);
+                if (matchesCurrent || _activeUtteranceId is null)
+                {
+                    // Close the predecessor window before waiting for a speculative promotion.
+                    ResolvePreemptedUtterancesLocked();
+                    _awaitingVoiceUtteranceFinal = false;
+                    _voiceUtteranceActive = false;
+                    _activeUtteranceId = null;
+                    matchedWatchdog = DetachSpeechStoppedWatchdogLocked();
+                }
+                _transcriptBuffer = text;
             }
         }
+        TryCancel(matchedWatchdog);
         immutableTelemetryUid ??= _telemetry.AllocateUtteranceId();
 
         if (isPreemptedOlderUtterance)
@@ -1759,6 +1752,8 @@ public sealed partial class AgentSession
                 int discardedBuffered;
                 lock (_turnControlGate)
                 {
+                    if (!EffectiveEntryStillValid() || TurnEpoch != initialRouteEpoch)
+                        return null;
                     _cloudDecision?.Reset();
                     discardedBuffered = _unactedVoiceBuffer.ClearAndCount();
                     _hasDeferredPreemptedVoiceFragments = false;
@@ -1782,7 +1777,7 @@ public sealed partial class AgentSession
                     // stale Final from an ended session can NEVER pollute a newer session's unacted voice buffer!
                     if (!EffectiveEntryStillValid() || TurnEpoch != initialRouteEpoch)
                         return null;
-                    DateTimeOffset now = _clock();
+                    DateTimeOffset now = _voiceClock();
                     _unactedVoiceBuffer.Record(finalPrompt, now, now, immutableTelemetryUid);
                     bufferedCount = _unactedVoiceBuffer.Count;
                     _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
@@ -1801,34 +1796,13 @@ public sealed partial class AgentSession
             return null;
         }
 
-        // 3. Non-empty final transcript: atomically detach matching utterance's watchdog under _voiceStateGate
-        // so a stale final can never cancel a newer utterance's watchdog (PR #65 Codex P1).
-        CancellationTokenSource? matchedWatchdog = null;
-        lock (_voiceStateGate)
-        {
-            bool belongsToCurrent = normalizedItemId is null ||
-                                    _activeUtteranceId is null ||
-                                    string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal);
-            if (belongsToCurrent)
-            {
-                _awaitingVoiceUtteranceFinal = false;
-                _voiceUtteranceActive = false;
-                _activeUtteranceId = null;
-                matchedWatchdog = DetachSpeechStoppedWatchdogLocked();
-            }
-            _transcriptBuffer = text;
-        }
-        TryCancel(matchedWatchdog);
-
-        if (EffectiveEntryStillValid() &&
+        if (!EffectiveEntryStillValid() ||
             TryHandleReviewFinal(finalPrompt, normalizedItemId, utteranceMetrics, initialRouteEpoch, capturedVoiceGen))
             return null;
 
         // 4. Active-turn cooperative voice router: Ignore / Brake / Merge / Steer (PR #39 + PR #120).
         if (HasActiveTurn || IsPromotingSpeculative)
         {
-            if (normalizedItemId is not null)
-                MarkUtteranceResolved(normalizedItemId);
             DiscardPendingSpeculative(reason: "cancelled");
             bool unacted;
             lock (_turnControlGate)
@@ -1908,10 +1882,7 @@ public sealed partial class AgentSession
         }
 
         if (normalizedItemId is not null)
-        {
-            MarkUtteranceResolved(normalizedItemId);
             ReleaseVoiceHold(normalizedItemId);
-        }
 
         // 5. Idle noise-final drop (punctuation-only etc.) — clear noise B's telemetry UID before flushing
         // deferred earlier fragments so noise B can NEVER contaminate replayed fragment A's lineage!
@@ -2020,6 +1991,13 @@ public sealed partial class AgentSession
     {
         lock (_voiceStateGate)
         {
+            // ASR UIDs are session-wide and survive microphone restarts. Retain bounded
+            // tombstones so delayed Finals cannot attach to speech after an unlock.
+            MarkUtteranceResolved(_activeUtteranceId);
+            MarkUtteranceResolved(_activeVoiceTelemetryUtteranceId);
+            foreach (string uid in _cancelledUtteranceIds)
+                MarkUtteranceResolved(uid);
+            ResolvePreemptedUtterancesLocked();
             _activeUtteranceId = null;
             _activeVoiceTelemetryUtteranceId = null;
             _cancelledUtteranceIds.Clear();
@@ -2027,12 +2005,9 @@ public sealed partial class AgentSession
             _stoppedOrSupersededUtteranceIds.Clear();
             _stoppedOrSupersededUtteranceOrder.Clear();
             _pendingAnonymousCancelledFinalCount = 0;
-            _preemptedUtteranceIds.Clear();
-            _preemptedUtteranceOrder.Clear();
-            _pendingAnonymousPreemptedFinalCount = 0;
+            lock (_speculativeGate)
+                _voiceUtteranceLedger.ResolveAll();
         }
-        lock (_speculativeGate)
-            _voiceUtteranceLedger.Clear();
         lock (_turnControlGate)
             _hasDeferredPreemptedVoiceFragments = false;
     }
@@ -2313,7 +2288,7 @@ public sealed partial class AgentSession
         // skip speculating on the bare trailing partial so incomplete partials never waste tokens or trip cooldown.
         bool hasBufferedDeferred;
         lock (_turnControlGate)
-            hasBufferedDeferred = _hasDeferredPreemptedVoiceFragments && !_unactedVoiceBuffer.IsEmpty;
+            hasBufferedDeferred = HasLiveDeferredFragmentsLocked(_voiceClock());
         if (hasBufferedDeferred)
         {
             RecordSpeculativeSkipped("deferred_voice_fragments", resolvedUid);
@@ -2701,7 +2676,7 @@ public sealed partial class AgentSession
             return "annotations_cleared";
         bool hasDeferred;
         lock (_turnControlGate)
-            hasDeferred = _hasDeferredPreemptedVoiceFragments;
+            hasDeferred = HasLiveDeferredFragmentsLocked(_voiceClock());
         if (hasDeferred)
             return "deferred_fragments_added";
         return null;

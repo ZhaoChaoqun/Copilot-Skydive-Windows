@@ -152,13 +152,10 @@ public sealed partial class AgentSession : IDisposable
     private const int MaxConsolidationRetries = 3;
     private readonly Dictionary<Guid, (CancellationTokenSource Cts, Task Task)> _pendingVfsPatchTasks = [];
 
-    // PR #47: Unexecuted voice fragment coalescing state
+    // Keep original timestamps and UIDs in one place through deferral, replay and unacted barge-in.
     private readonly UnactedVoiceFragmentBuffer _unactedVoiceBuffer = new();
+    private readonly Func<DateTimeOffset> _voiceClock;
     private string? _activeTurnInputSource;
-    private string? _activeTurnRawVoicePrompt;
-    private string? _activeTurnVoiceUtteranceId;
-    private List<UnactedVoiceFragment>? _activeTurnVoiceFragments;
-    private DateTimeOffset? _activeTurnStartedAtUtc;
     private string? _activeTurnTaskId;
 
     // PR #50: Monotonic TTFT latency telemetry milestones & live streaming ink text1 dismissal state
@@ -424,6 +421,10 @@ public sealed partial class AgentSession : IDisposable
         _options = options ?? new AgentSessionOptions();
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _monotonicNowProvider = monotonicNowProvider ?? DefaultMonotonicSeconds;
+        var voiceOrigin = DateTimeOffset.UtcNow;
+        long timestamp = Stopwatch.GetTimestamp();
+        _voiceClock = clock ?? (() => voiceOrigin + Stopwatch.GetElapsedTime(timestamp));
+        _unactedVoiceBuffer.Evicted += OnVoiceFragmentsEvicted;
         _waitController = new AdaptiveWaitController(_epochCoordinator, _desktop, _telemetry, _options);
         _captureCoordinator = new SessionCaptureCoordinator(_desktop, _overlay, _telemetry, _options, crosshairAnnotator, _clock);
         _overlayProjector = new DesktopOverlayProjector(_overlay);
@@ -590,32 +591,16 @@ public sealed partial class AgentSession : IDisposable
 
     public void OnVoiceSessionStopped(bool triggerConsolidation = true)
     {
-        InvalidateActiveReview();
-        // PR #120 Round-3 P1: Mark voice session inactive FIRST under `_voiceStateGate`, then synchronously
-        // settle ALL partial brakes, voice commit holds, hold timers, and speech-stopped watchdog so a stopped
-        // voice session can NEVER leak an orphan hold/timer into a subsequent text turn!
+        InvalidateVoiceSessionGeneration(markSessionInactive: true);
         lock (_voiceStateGate)
         {
-            AdvanceVoiceGeneration();
-            _voiceSessionActive = false;
             _voiceMuted = false;
             Volatile.Write(ref _voiceMutedFlag, 0);
         }
         ClearAllPartialBrakes(markResolved: true);
         ReleaseVoiceHolds(discard: true);
-        CancelSpeechStoppedWatchdog();
 
-        bool hadActive;
-        lock (_turnControlGate)
-        {
-            hadActive = _activeTurn is not null;
-            _unactedVoiceBuffer.Clear();
-            _activeTurnRawVoicePrompt = null;
-            _activeTurnVoiceUtteranceId = null;
-            _activeTurnVoiceFragments = null;
-            _activeTurnStartedAtUtc = null;
-        }
-
+        bool hadActive = HasActiveTurn;
         DiscardPendingSpeculative(reason: "cancelled");
         ResetSpeculativeMismatchBackoff();
         CancelSpeculativePromotionInFlight();
@@ -984,8 +969,8 @@ public sealed partial class AgentSession : IDisposable
         }
     }
 
-    public Task PreFetchVoiceFrameAsync(CancellationToken ct = default) =>
-        _captureCoordinator.PreFetchVoiceFrameAsync(Snapshot.TurnId, () => ScreenAccessEnabled, ct);
+    public Task PreFetchVoiceFrameAsync(CancellationToken ct = default, long? onsetRevision = null) =>
+        _captureCoordinator.PreFetchVoiceFrameAsync(Snapshot.TurnId, () => ScreenAccessEnabled, ct, onsetRevision);
 
     /// <summary>
     /// Handles an empty final transcript (`completed("")`) cleanly (aligned with macOS 00e911e + PR #50/#53):
@@ -1291,8 +1276,7 @@ public sealed partial class AgentSession : IDisposable
         PromotedSpeculativeContext? promotedSpeculative,
         bool forceFreshCapture,
         string? voiceUtteranceId = null,
-        IReadOnlyList<string>? explicitUtteranceIds = null,
-        IReadOnlyList<UnactedVoiceFragment>? explicitVoiceFragments = null,
+        string? deferredFlushReason = null,
         bool allowCompoundRedirect = false,
         Func<bool>? entryStillValid = null,
         long? expectedEpochForFallback = null,
@@ -1314,7 +1298,6 @@ public sealed partial class AgentSession : IDisposable
         }
 
         var turnStopwatch = Stopwatch.StartNew();
-        DateTimeOffset nowUtc = _clock();
         string trimmedInput = userInput.Trim();
         TurnRunState? previousTurn = null;
         TurnRunState currentTurn = null!;
@@ -1326,35 +1309,23 @@ public sealed partial class AgentSession : IDisposable
         string effectivePrompt = string.Empty;
         IReadOnlyList<string> turnUtteranceIds = [];
 
-        // PR #86 + PR #96: Clear preempted utterance IDs under _voiceStateGate, then atomically read & clear
-        // _hasDeferredPreemptedVoiceFragments inside _turnControlGate right beside _unactedVoiceBuffer (zero race window!).
-        // Explicit replayed fragments/utteranceIds MUST NEVER steal or clear an unrelated global _activeVoiceTelemetryUtteranceId!
-        bool hasExplicitLineage = explicitUtteranceIds is { Count: > 0 } || explicitVoiceFragments is { Count: > 0 };
+        // Read the UID here, but do not retire speech on behalf of a rejected submission.
+        long submissionGeneration = Volatile.Read(ref _voiceSessionGeneration);
         string? resolvedVoiceUid = string.IsNullOrWhiteSpace(voiceUtteranceId) ? null : voiceUtteranceId.Trim();
-        lock (_voiceStateGate)
+        if (fromVoice && resolvedVoiceUid is null && deferredFlushReason is null)
         {
-            if (fromVoice && resolvedVoiceUid is null && !hasExplicitLineage)
-            {
+            lock (_voiceStateGate)
                 resolvedVoiceUid = _activeVoiceTelemetryUtteranceId;
-                _activeVoiceTelemetryUtteranceId = null;
-            }
-            else if (resolvedVoiceUid is not null &&
-                     string.Equals(_activeVoiceTelemetryUtteranceId, resolvedVoiceUid, StringComparison.Ordinal))
-            {
-                _activeVoiceTelemetryUtteranceId = null;
-            }
-            _preemptedUtteranceIds.Clear();
-            _preemptedUtteranceOrder.Clear();
-            _pendingAnonymousPreemptedFinalCount = 0;
+            resolvedVoiceUid ??= _telemetry.AllocateUtteranceId();
         }
-        if (fromVoice && resolvedVoiceUid is null && !hasExplicitLineage)
-            resolvedVoiceUid = _telemetry.AllocateUtteranceId();
 
         bool rejectedPromoted = false;
         bool rejectedOnlyForClearRevision = false;
         bool rejectedNonPromoted = false;
         lock (_turnControlGate)
         {
+            DateTimeOffset nowUtc = _voiceClock();
+            bool hadDeferredFragments = fromVoice && HasLiveDeferredFragmentsLocked(nowUtc);
             // PR #111 Round-1/2 P1 #1/#2 + PR #129 R1/R2 P1 #3/#5 + P2 #1:
             // Atomically verify epoch, no concurrent turn, mute, cancellation, voice entry gate, desktopClearRevision,
             // and two-phase Terra adoption inside _turnControlGate!
@@ -1371,7 +1342,7 @@ public sealed partial class AgentSession : IDisposable
                 // after B started speculating so the merged A+B request is never lost behind B-only speculation!
                 bool clearOrDeferredDrifted = !hardRejected &&
                     (CurrentDesktopClearRevision != promotedSpeculative.ExpectedDesktopClearRevision ||
-                     _hasDeferredPreemptedVoiceFragments);
+                     hadDeferredFragments);
                 if (hardRejected || clearOrDeferredDrifted ||
                     (promotedSpeculative.Snapshot.ResponseGeneration is { } confirmGen &&
                      !_model.TryConfirmPromotedSpeculativeAdoption(confirmGen)))
@@ -1382,6 +1353,7 @@ public sealed partial class AgentSession : IDisposable
             }
             else if (externalCt.IsCancellationRequested ||
                      (entryStillValid is not null && !entryStillValid()) ||
+                     (deferredFlushReason is not null && (!hadDeferredFragments || _activeTurn is not null || IsPromotingSpeculative)) ||
                      (expectedEpochForFallback is { } reqEpoch && TurnEpoch != reqEpoch) ||
                      (ownedPromotionTaskId is { } ownProm && !IsSpeculativePromotionTaskCurrent(ownProm)))
             {
@@ -1404,7 +1376,6 @@ public sealed partial class AgentSession : IDisposable
                         }
                     }
                 }
-                bool hadDeferredFragments = _hasDeferredPreemptedVoiceFragments;
             _hasDeferredPreemptedVoiceFragments = false;
             previousTurn = _activeTurn;
             previousPromotedSpeculativeId = _activePromotedSpeculativeId;
@@ -1414,10 +1385,6 @@ public sealed partial class AgentSession : IDisposable
                 ? p.Snapshot.Id
                 : null;
             bool previousWasUnactedVoiceTurn = false;
-            string? previousRawVoicePrompt = _activeTurnRawVoicePrompt;
-            string? previousVoiceUid = _activeTurnVoiceUtteranceId;
-            List<UnactedVoiceFragment>? previousVoiceFragments = _activeTurnVoiceFragments;
-            DateTimeOffset? previousStartedAtUtc = _activeTurnStartedAtUtc;
 
             if (previousTurn is not null)
             {
@@ -1465,102 +1432,56 @@ public sealed partial class AgentSession : IDisposable
                 }
             }
 
-            if (fromVoice)
+            string rawVisualGoal = trimmedInput;
+            if (deferredFlushReason is not null)
             {
-                bool isCancelInput = allowCompoundRedirect
-                    ? ActiveTurnBargeInGuard.IsStandaloneBrake(trimmedInput)
-                    : ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmedInput);
-                if (isCancelInput)
+                var replay = _unactedVoiceBuffer.ComposeRetainedPrompt();
+                effectivePrompt = userInput = trimmedInput = replay.Prompt;
+                turnUtteranceIds = replay.UtteranceIds;
+                rawVisualGoal = string.Join(" | ", _unactedVoiceBuffer.Entries.Select(static f => f.Text));
+                _telemetry.RecordEvent("voice.deferred_fragments_flushed", Snapshot.TurnId, new Dictionary<string, object?>
                 {
-                    int discardedBuffered = _unactedVoiceBuffer.ClearAndCount();
-                    int totalDiscarded = discardedBuffered + (previousWasUnactedVoiceTurn ? 1 : 0);
-                    if (totalDiscarded > 0)
-                    {
-                        _telemetry.RecordEvent("voice.unacted_discarded", Snapshot.TurnId, new Dictionary<string, object?>
-                        {
-                            ["reason"] = "explicit_cancel",
-                            ["discarded_count"] = totalDiscarded
-                        });
-                    }
-                    effectivePrompt = trimmedInput;
-                    turnUtteranceIds = explicitUtteranceIds is { Count: > 0 }
-                        ? explicitUtteranceIds
-                        : (resolvedVoiceUid is not null ? [resolvedVoiceUid] : []);
-                    _activeTurnVoiceFragments = null;
-                }
-                else
+                    ["reason"] = deferredFlushReason,
+                    ["fragment_count"] = _unactedVoiceBuffer.Count,
+                    ["utterance_ids"] = turnUtteranceIds
+                });
+            }
+            else if (fromVoice)
+            {
+                if (!previousWasUnactedVoiceTurn && !hadDeferredFragments)
+                    _unactedVoiceBuffer.Clear();
+                var composed = _unactedVoiceBuffer.ComposePromptWithLineage(trimmedInput, resolvedVoiceUid, nowUtc, allowCompoundRedirect);
+                effectivePrompt = composed.Prompt;
+                turnUtteranceIds = composed.UtteranceIds;
+                if (composed.DiscardedCount > 0)
                 {
-                    if (previousWasUnactedVoiceTurn)
+                    _telemetry.RecordEvent("voice.unacted_discarded", Snapshot.TurnId, new Dictionary<string, object?>
                     {
-                        if (previousVoiceFragments is { Count: > 0 })
-                        {
-                            _unactedVoiceBuffer.Clear();
-                            foreach (var prevFrag in previousVoiceFragments)
-                                _unactedVoiceBuffer.Record(prevFrag.Text, prevFrag.CapturedAtUtc, nowUtc, prevFrag.UtteranceId, allowCompoundRedirect: true);
-                        }
-                        else if (!string.IsNullOrWhiteSpace(previousRawVoicePrompt))
-                        {
-                            _unactedVoiceBuffer.Record(previousRawVoicePrompt, previousStartedAtUtc ?? nowUtc, nowUtc, previousVoiceUid, allowCompoundRedirect: true);
-                        }
-                    }
-                    else if (!hadDeferredFragments)
-                    {
-                        _unactedVoiceBuffer.Clear();
-                    }
-
-                    // Preserve exact original fragments so secondary barge-in BEFORE any external action
-                    // restores every original fragment text + utterance_id verbatim without clobbering!
-                    if (explicitVoiceFragments is { Count: > 0 })
-                    {
-                        _activeTurnVoiceFragments = explicitVoiceFragments.ToList();
-                    }
-                    else
-                    {
-                        var turnFragments = new List<UnactedVoiceFragment>(_unactedVoiceBuffer.Entries.Count + 1);
-                        _unactedVoiceBuffer.PruneExpired(nowUtc);
-                        foreach (var bufferedFrag in _unactedVoiceBuffer.Entries)
-                            turnFragments.Add(bufferedFrag);
-                        if (!string.IsNullOrWhiteSpace(trimmedInput))
-                            turnFragments.Add(new UnactedVoiceFragment(trimmedInput, nowUtc, resolvedVoiceUid));
-                        _activeTurnVoiceFragments = turnFragments;
-                    }
-
-                    var composed = _unactedVoiceBuffer.ComposePromptWithLineage(trimmedInput, resolvedVoiceUid, nowUtc, allowCompoundRedirect);
-                    effectivePrompt = composed.Prompt;
-                    turnUtteranceIds = explicitUtteranceIds is { Count: > 0 }
-                        ? explicitUtteranceIds
-                        : composed.UtteranceIds;
-                    if (composed.CoalescedCount > 0)
-                    {
-                        var coalesceFields = new Dictionary<string, object?>
-                        {
-                            ["fragment_count"] = composed.CoalescedCount,
-                            ["utterance_ids"] = turnUtteranceIds
-                        };
-                        if (hadDeferredFragments)
-                            coalesceFields["deferred_before_submit"] = true;
-                        _telemetry.RecordEvent("voice.unacted_coalesced", Snapshot.TurnId, coalesceFields);
-                    }
+                        ["reason"] = "explicit_cancel",
+                        ["discarded_count"] = composed.DiscardedCount
+                    });
                 }
-                _activeTurnRawVoicePrompt = trimmedInput;
-                _activeTurnVoiceUtteranceId = resolvedVoiceUid ?? (turnUtteranceIds.Count > 0 ? turnUtteranceIds[^1] : null);
+                if (composed.CoalescedCount > 0)
+                {
+                    rawVisualGoal = string.Join(" | ", _unactedVoiceBuffer.Entries.Select(static f => f.Text).Append(trimmedInput));
+                    var coalesceFields = new Dictionary<string, object?>
+                    {
+                        ["fragment_count"] = composed.CoalescedCount,
+                        ["utterance_ids"] = turnUtteranceIds
+                    };
+                    if (hadDeferredFragments)
+                        coalesceFields["deferred_before_submit"] = true;
+                    _telemetry.RecordEvent("voice.unacted_coalesced", Snapshot.TurnId, coalesceFields);
+                }
+                _unactedVoiceBuffer.Record(trimmedInput, nowUtc, nowUtc, resolvedVoiceUid, allowCompoundRedirect);
             }
             else
             {
                 _unactedVoiceBuffer.Clear();
-                _activeTurnRawVoicePrompt = null;
-                _activeTurnVoiceUtteranceId = null;
-                _activeTurnVoiceFragments = null;
                 effectivePrompt = trimmedInput;
             }
 
             _activeTurnInputSource = fromVoice ? "voice" : "text";
-            _activeTurnStartedAtUtc = nowUtc;
-
-            // PR #108: Initialize per-turn bounded visual progress context using coalesced raw clauses (not wrapper text).
-            string rawVisualGoal = fromVoice && _activeTurnVoiceFragments is { Count: > 0 } frags
-                ? string.Join(" | ", frags.Select(static f => f.Text))
-                : trimmedInput;
 
             long nextEpoch = AdvanceTurnEpoch();
             int nextTurnId = Interlocked.Increment(ref _turnCounter);
@@ -1686,11 +1607,15 @@ public sealed partial class AgentSession : IDisposable
 
         lock (_voiceStateGate)
         {
-            _awaitingVoiceUtteranceFinal = false;
-            _voiceUtteranceActive = false;
-            _transcriptBuffer = string.Empty;
-            if (!fromVoice)
+            if (submissionGeneration == _voiceSessionGeneration && TurnEpoch == currentTurn.Epoch &&
+                (!fromVoice || _activeVoiceTelemetryUtteranceId is null || _activeVoiceTelemetryUtteranceId == resolvedVoiceUid))
+            {
+                ResolvePreemptedUtterancesLocked();
+                _awaitingVoiceUtteranceFinal = false;
+                _voiceUtteranceActive = false;
+                _transcriptBuffer = string.Empty;
                 _activeVoiceTelemetryUtteranceId = null;
+            }
         }
         if (promotedSpeculative is not null)
         {
@@ -1756,6 +1681,7 @@ public sealed partial class AgentSession : IDisposable
             }
 
             CancellationToken turnCt = currentTurn.Cts.Token;
+            CapturedFrame FinalizeFrame(CapturedFrame frame) => _captureCoordinator.FinalizeCapturedFrame(frame, ct: turnCt);
             if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
@@ -1834,7 +1760,7 @@ public sealed partial class AgentSession : IDisposable
                 ClearPrefetchedFrame();
                 if (promotedSpeculative.Frame is { } specFrame)
                 {
-                    activeFrame = _captureCoordinator.FinalizeCapturedFrame(specFrame);
+                    activeFrame = FinalizeFrame(specFrame);
                     SyncTransportPictureGeometryIfNeeded(activeFrame);
                     int seq = _archive.RecordFrame(
                         activeFrame.Jpeg,
@@ -1895,7 +1821,7 @@ public sealed partial class AgentSession : IDisposable
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
                 // Atomic Issue #35 frame finalization: LatestFrame+Backdrop -> CoordinateSpace -> Overlay Display Sync -> DisplayHandle publish.
-                activeFrame = _captureCoordinator.FinalizeCapturedFrame(activeFrame!);
+                activeFrame = FinalizeFrame(activeFrame!);
                 SyncTransportPictureGeometryIfNeeded(activeFrame);
 
                 int seq = _archive.RecordFrame(
@@ -2019,7 +1945,7 @@ public sealed partial class AgentSession : IDisposable
                     {
                         var observation = await CaptureForHandoffAsync(currentTurn, gate, turnCt).ConfigureAwait(false);
                         handoff = observation.Fence;
-                        activeFrame = _captureCoordinator.FinalizeCapturedFrame(observation.Frame);
+                        activeFrame = FinalizeFrame(observation.Frame);
                         SyncTransportPictureGeometryIfNeeded(activeFrame);
                         InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                         awaitingLauncherVerification = false;
@@ -2119,11 +2045,7 @@ public sealed partial class AgentSession : IDisposable
                         nextUserText = sbSteer.ToString();
 
                         lock (_turnControlGate)
-                        {
-                            _activeTurnRawVoicePrompt = steeringRequest;
-                            _activeTurnVoiceUtteranceId = deliveredSteeringItems[^1].Id;
                             _activeTurnInputSource = "voice";
-                        }
                         _transcriptFeedback.ShowAcknowledged(steeringRequest, "voice");
                         _telemetry.RecordEvent("voice.steering_delivered", currentTurn.TurnId, new Dictionary<string, object?>
                         {
@@ -2743,7 +2665,7 @@ public sealed partial class AgentSession : IDisposable
                         try
                         {
                             CapturedFrame freshSteer = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
-                            activeFrame = _captureCoordinator.FinalizeCapturedFrame(freshSteer);
+                            activeFrame = FinalizeFrame(freshSteer);
                             SyncTransportPictureGeometryIfNeeded(activeFrame);
                             InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                             int sSeq = _archive.RecordFrame(
@@ -3348,7 +3270,7 @@ public sealed partial class AgentSession : IDisposable
                             capSw.Stop();
                             totalCaptureMs += capSw.ElapsedMilliseconds;
 
-                            activeFrame = _captureCoordinator.FinalizeCapturedFrame(captured);
+                            activeFrame = FinalizeFrame(captured);
                             SyncTransportPictureGeometryIfNeeded(activeFrame);
                             InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                             needsPostActionSettle = false;
@@ -3394,7 +3316,7 @@ public sealed partial class AgentSession : IDisposable
                         {
                             if (activeFrame is null)
                             {
-                                activeFrame = _captureCoordinator.FinalizeCapturedFrame(
+                                activeFrame = FinalizeFrame(
                                     await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false));
                             }
 
@@ -3410,7 +3332,7 @@ public sealed partial class AgentSession : IDisposable
                                 capSw.Stop();
                                 totalCaptureMs += capSw.ElapsedMilliseconds;
 
-                                activeFrame = _captureCoordinator.FinalizeCapturedFrame(zoomed);
+                                activeFrame = FinalizeFrame(zoomed);
                                 InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                                 needsPostActionSettle = false;
                                 if (lastPointerAction is { } prevZoomPointer)
@@ -3480,7 +3402,7 @@ public sealed partial class AgentSession : IDisposable
                                 capSw.Stop();
                                 totalCaptureMs += capSw.ElapsedMilliseconds;
 
-                                activeFrame = _captureCoordinator.FinalizeCapturedFrame(postFrame);
+                                activeFrame = FinalizeFrame(postFrame);
                                 SyncTransportPictureGeometryIfNeeded(activeFrame);
                                 needsPostActionSettle = false;
 
@@ -3545,7 +3467,7 @@ public sealed partial class AgentSession : IDisposable
                                 capSw.Stop();
                                 totalCaptureMs += capSw.ElapsedMilliseconds;
 
-                                activeFrame = _captureCoordinator.FinalizeCapturedFrame(postFrame);
+                                activeFrame = FinalizeFrame(postFrame);
                                 SyncTransportPictureGeometryIfNeeded(activeFrame);
                                 needsPostActionSettle = false;
 
@@ -3615,7 +3537,7 @@ public sealed partial class AgentSession : IDisposable
                                 ExitReason: earlyExited ? SleepExitReason.EarlyExit : SleepExitReason.Completed);
                             _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
 
-                            activeFrame = _captureCoordinator.FinalizeCapturedFrame(settledFrame);
+                            activeFrame = FinalizeFrame(settledFrame);
                             SyncTransportPictureGeometryIfNeeded(activeFrame);
                             if (changed)
                                 InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
@@ -4266,7 +4188,7 @@ public sealed partial class AgentSession : IDisposable
 
                                 if (result.ExplicitFrame is { } returnedFrame)
                                 {
-                                    activeFrame = _captureCoordinator.FinalizeCapturedFrame(returnedFrame);
+                                    activeFrame = FinalizeFrame(returnedFrame);
                                     SyncTransportPictureGeometryIfNeeded(activeFrame);
                                     InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                                     if (lastPointerAction is { } prevExplicitPointer)
@@ -4654,7 +4576,7 @@ public sealed partial class AgentSession : IDisposable
                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
                     // Atomic Issue #35 frame finalization + uncomposed backdrop preservation (#27).
-                    activeFrame = _captureCoordinator.FinalizeCapturedFrame(settledFrame);
+                    activeFrame = FinalizeFrame(settledFrame);
                     SyncTransportPictureGeometryIfNeeded(activeFrame);
                     InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
 
@@ -4769,7 +4691,7 @@ public sealed partial class AgentSession : IDisposable
                                 turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                         }
 
-                        activeFrame = _captureCoordinator.FinalizeCapturedFrame(freshRecheck);
+                        activeFrame = FinalizeFrame(freshRecheck);
                         SyncTransportPictureGeometryIfNeeded(activeFrame);
                         InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
 
@@ -5104,10 +5026,6 @@ public sealed partial class AgentSession : IDisposable
             lock (_turnControlGate)
             {
                 _unactedVoiceBuffer.Clear();
-                _activeTurnRawVoicePrompt = null;
-                _activeTurnVoiceUtteranceId = null;
-                _activeTurnVoiceFragments = null;
-                _activeTurnStartedAtUtc = null;
                 _focusDriftedDuringVoiceHold = false;
                 // Do NOT null _activePromotedSpeculativeId here if it belongs to this turn's unconsumed
                 // promotedSpeculative; finally inspects & cancels it before clearing.
@@ -5263,10 +5181,6 @@ public sealed partial class AgentSession : IDisposable
         {
             hadActive = _activeTurn is not null || IsPromotingSpeculative || HasPendingSpeculativeTurnForTesting;
             _unactedVoiceBuffer.Clear();
-            _activeTurnRawVoicePrompt = null;
-            _activeTurnVoiceUtteranceId = null;
-            _activeTurnVoiceFragments = null;
-            _activeTurnStartedAtUtc = null;
 
             active = _activeTurn;
             if (active is not null)
@@ -5406,10 +5320,6 @@ public sealed partial class AgentSession : IDisposable
                 return;
 
             _unactedVoiceBuffer.Clear();
-            _activeTurnRawVoicePrompt = null;
-            _activeTurnVoiceUtteranceId = null;
-            _activeTurnVoiceFragments = null;
-            _activeTurnStartedAtUtc = null;
             active = _activeTurn;
             wasActive = active is not null;
             if (active is not null)
@@ -5489,10 +5399,6 @@ public sealed partial class AgentSession : IDisposable
         lock (_turnControlGate)
         {
             _unactedVoiceBuffer.Clear();
-            _activeTurnRawVoicePrompt = null;
-            _activeTurnVoiceUtteranceId = null;
-            _activeTurnVoiceFragments = null;
-            _activeTurnStartedAtUtc = null;
             active = _activeTurn;
             wasActive = active is not null;
             if (active is not null)
@@ -5566,10 +5472,6 @@ public sealed partial class AgentSession : IDisposable
         lock (_turnControlGate)
         {
             _unactedVoiceBuffer.Clear();
-            _activeTurnRawVoicePrompt = null;
-            _activeTurnVoiceUtteranceId = null;
-            _activeTurnVoiceFragments = null;
-            _activeTurnStartedAtUtc = null;
             _activeTurnInputSource = null;
             _activePromotedSpeculativeId = null;
             _activeResponseGeneration = _model.ReserveResponseGeneration();
@@ -5669,10 +5571,6 @@ public sealed partial class AgentSession : IDisposable
         lock (_turnControlGate)
         {
             _unactedVoiceBuffer.Clear();
-            _activeTurnRawVoicePrompt = null;
-            _activeTurnVoiceUtteranceId = null;
-            _activeTurnVoiceFragments = null;
-            _activeTurnStartedAtUtc = null;
             AdvanceTurnEpoch();
             active = _activeTurn;
             if (active is not null)
@@ -5745,10 +5643,6 @@ public sealed partial class AgentSession : IDisposable
             {
                 RecordActiveTurnTrajectoryIfNonEmpty(interrupted: false);
                 _unactedVoiceBuffer.Clear();
-                _activeTurnRawVoicePrompt = null;
-                _activeTurnVoiceUtteranceId = null;
-                _activeTurnVoiceFragments = null;
-                _activeTurnStartedAtUtc = null;
                 _activePromotedSpeculativeId = null;
                 _focusDriftedDuringVoiceHold = false;
                 _activeTurn = null;

@@ -192,9 +192,11 @@ public static class MemoryConsolidationTrigger
         return false;
     }
 
-    public static bool MatchesFallbackRetryPattern(IReadOnlyList<MemoryTrajectoryRecord> records)
+    public static bool MatchesFallbackRetryPattern(IReadOnlyList<MemoryTrajectoryRecord> records) =>
+        records.Any(static record => HasRetryWithinTurn(record.EffectiveExecutedCommands));
+
+    private static bool HasRetryWithinTurn(IReadOnlyList<MemoryExecutedCommand> commands)
     {
-        var commands = records.SelectMany(static r => r.EffectiveExecutedCommands).ToList();
         if (commands.Count < 2)
             return false;
 
@@ -206,13 +208,15 @@ public static class MemoryConsolidationTrigger
         foreach (var cmd in commands)
         {
             string tool = (cmd.Tool ?? string.Empty).Trim().ToLowerInvariant();
-            if (sawReplacedText && cmd.Ok)
+            bool submit = tool == "press" && IsSubmitPress(cmd.RawLine);
+            if (sawReplacedText && cmd.Ok && (tool is "click" or "text" || submit))
+                return true;
+            if (cmd.Ok && (tool is "click" or "hotkey" || submit))
             {
-                if (tool is "click" or "hotkey" or "text" ||
-                    (tool == "press" && IsSubmitPress(cmd.RawLine)))
-                {
-                    return true;
-                }
+                lastTextPayload = null;
+                sawClearOrRetarget = false;
+                sawReplacedText = false;
+                continue;
             }
 
             if (tool == "text")
@@ -242,7 +246,7 @@ public static class MemoryConsolidationTrigger
             }
             else if (lastTextPayload is not null && !sawReplacedText)
             {
-                if (tool == "hotkey" || (tool == "press" && IsClearOrRetargetPress(cmd.RawLine)))
+                if (tool == "press" && IsClearOrRetargetPress(cmd.RawLine))
                     sawClearOrRetarget = true;
             }
         }
