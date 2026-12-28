@@ -396,7 +396,7 @@ public sealed class DesktopActions
         {
             return ToolExecutionResult.Failure("input.cursor_drifted", "Aborted click because cursor position could not be verified on target before dispatch.");
         }
-        var postWarpGate = _actionGate.VerifyTargetAtPoint(at);
+        var postWarpGate = _actionGate.VerifyTargetAtPoint(at, blockSystemChrome: false, out nint clickedWindow);
         if (!postWarpGate.Allowed)
             return ToolExecutionResult.Failure(postWarpGate.Code, postWarpGate.Message);
         if (ExecutionPermit.CurrentApprovedTarget is { } reviewed &&
@@ -414,7 +414,7 @@ public sealed class DesktopActions
             JsonSerializer.Serialize(new { ok = true, button = normalizedButton, x = at.X, y = at.Y }),
             visualChange: true,
             mutatesDesktop: true,
-            landedPixel: at);
+            landedPixel: at) with { KeyboardTarget = VerifiedKeyboardTarget(clickedWindow) };
     }
 
     public async Task<ToolExecutionResult> HoldAsync(string target, DesktopPixel? at, CancellationToken ct,
@@ -847,6 +847,10 @@ public sealed class DesktopActions
             visualChange: true,
             mutatesDesktop: true);
     }
+
+    private LiveFocusIdentity? VerifiedKeyboardTarget(nint expectedWindow) =>
+        expectedWindow != 0 && ReadKeyboardFocus() is { IsValid: true } focus && focus.WindowHandle == expectedWindow
+            ? focus : null;
 
     private LiveFocusIdentity? ReadKeyboardFocus()
     {
@@ -1303,6 +1307,8 @@ public sealed class DesktopActions
             return ToolExecutionResult.Failure(gate.Code, gate.Message);
 
         bool focused = await FocusHwndAsync(chosen.Handle, ct).ConfigureAwait(false);
+        if (!focused)
+            return ToolExecutionResult.Failure("window.focus_failed", "The requested window did not take foreground focus.");
         return ToolExecutionResult.Success(
             JsonSerializer.Serialize(new
             {
@@ -1313,7 +1319,7 @@ public sealed class DesktopActions
                 wasMinimized = chosen.IsMinimized
             }),
             visualChange: true,
-            mutatesDesktop: true);
+            mutatesDesktop: true) with { KeyboardTarget = VerifiedKeyboardTarget(chosen.Handle) };
     }
 
     public async Task<ToolExecutionResult> OpenAppAsync(string appName, CancellationToken ct)

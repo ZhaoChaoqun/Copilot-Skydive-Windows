@@ -1287,6 +1287,41 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 "A local shortcut cannot retarget the following text and submit to a different window");
         }
 
+        foreach (string target in new[] { "click", "focus_window \"Editor\"" })
+        {
+            var changed = new SteeringTestDesktop { ObserverReady = true };
+            changed.OnExecute = cmd =>
+            {
+                if (cmd.Action is ClickAction or FocusWindowAction)
+                    changed.CurrentFocus = new(201, 2010, 1);
+                else if (cmd.Action is HotkeyAction)
+                    changed.CurrentFocus = new(201, 2011, 1);
+            };
+            var afterTarget = new SteeringTestModel(
+                (_, _) => Task.FromResult($"{target}\nhotkey ctrl+l\ntext Report\npress return\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(afterTarget, changed, captureOnStart: true);
+            await session.SubmitTurnAsync("Type into the selected window", false);
+            check(changed.ExecutedTools.Count == 2 && changed.ExecutedTools[^1] == "hotkey",
+                $"An explicit {target} must pin its new destination before a later popup steals focus");
+        }
+
+        foreach (bool verified in new[] { true, false })
+        {
+            var selected = new SteeringTestDesktop { ObserverReady = true, ReportKeyboardTarget = verified };
+            selected.OnExecute = cmd =>
+            {
+                if (cmd.Action is ClickAction)
+                    selected.CurrentFocus = new(202, 2020, 1);
+            };
+            var selection = new SteeringTestModel((_, _) => Task.FromResult("click\ntext Notes\npress return\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(selection, selected, captureOnStart: true);
+            await session.SubmitTurnAsync("Type in the selected window", false);
+            check(selected.ExecutedTools.SequenceEqual(verified ? ["click", "text", "press"] : ["click"]),
+                $"Following text requires an acknowledged click destination (verified={verified})");
+        }
+
         foreach (bool drift in new[] { true, false })
         {
             var desktop = new SteeringTestDesktop();
@@ -1986,6 +2021,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public uint OwnTick { get; set; }
         public bool HasExternalInput { get; set; }
         public bool? ObserverReady { get; init; }
+        public bool ReportKeyboardTarget { get; init; } = true;
         public PhysicalInputGate? PhysicalInput { get; init; }
         public int HandoffCaptures { get; private set; }
         public Func<double?>? LiveFrameTime { get; init; }
@@ -2047,7 +2083,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 ExecutedTools.Add(command.ToolName);
                 OnExecute?.Invoke(command);
             });
-            return Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}", visualChange: true, mutatesDesktop: true));
+            return Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}", visualChange: true, mutatesDesktop: true) with
+            {
+                KeyboardTarget = ReportKeyboardTarget && command.Action is ClickAction or FocusWindowAction ? CurrentFocus : null
+            });
         }
 
         public Task<int> ReleaseAllHeldInputsAsync()

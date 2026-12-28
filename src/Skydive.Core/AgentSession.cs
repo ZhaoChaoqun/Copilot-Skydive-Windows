@@ -2945,6 +2945,7 @@ public sealed partial class AgentSession : IDisposable
                 nint observedWindow = activeFrame?.WindowHandle ?? 0;
                 bool continuingQuery = awaitingLauncherVerification && preHotkeyLauncherSnapshot?.QueryFocus is not null;
                 LiveFocusIdentity? typedTarget = null;
+                bool keyboardNeedsObservation = false;
                 (string ActionName, DesktopPixel? ScreenPixel, (double X, double Y)? ImagePoint)? lastPointerAction = null;
                 CapturedFrame? lastAttachedSourceFrame = null;
                 SessionCaptureCoordinator.SleepScreenSnapshot? lastAttachedSleepSnapshot = null;
@@ -3708,7 +3709,8 @@ public sealed partial class AgentSession : IDisposable
                                         dispatchYieldedToSteering = true;
                                         break;
                                     }
-                                    if ((pinKeyboard && inputObservationStarted == true && preCommandFocus is not { IsValid: true }) ||
+                                    if ((keyboard && keyboardNeedsObservation) ||
+                                        (pinKeyboard && inputObservationStarted == true && preCommandFocus is not { IsValid: true }) ||
                                         (checkFrameOwner && preCommandFocus?.WindowHandle != observedWindow) ||
                                         (coupledTarget is { } original && (preCommandFocus is not { IsValid: true } live || !original.Matches(live))))
                                     {
@@ -4131,9 +4133,16 @@ public sealed partial class AgentSession : IDisposable
                                 }
                                 else if (cmd.Action is ClickAction or FocusWindowAction || SessionCaptureCoordinator.IsSubmitKeyPress(cmd.Action))
                                 {
-                                    typedTarget = null;
                                     if (cmd.Action is ClickAction or FocusWindowAction)
-                                        observedWindow = 0;
+                                    {
+                                        typedTarget = result.KeyboardTarget;
+                                        keyboardNeedsObservation = inputObservationStarted == true && typedTarget is not { IsValid: true };
+                                        observedWindow = typedTarget?.WindowHandle ?? observedWindow;
+                                    }
+                                    else
+                                    {
+                                        typedTarget = null;
+                                    }
                                     awaitingLauncherVerification = false;
                                     launcherVerificationUsesSnapshot = false;
                                     preHotkeyLauncherSnapshot = null;
@@ -4266,6 +4275,8 @@ public sealed partial class AgentSession : IDisposable
                     if (!result.Ok)
                     {
                         anyFailed = true;
+                        if (cmd.Action is FocusWindowAction)
+                            needsPostActionSettle = ScreenAccessEnabled;
                         lock (overlayChainGate)
                             liveOverlayChainAborted = true;
                         try { await liveOverlayChain.ConfigureAwait(false); } catch { /* drained aborted tail */ }

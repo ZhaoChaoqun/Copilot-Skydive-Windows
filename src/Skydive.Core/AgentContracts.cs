@@ -265,6 +265,9 @@ public sealed record ToolExecutionResult(
     CapturedFrame? ExplicitFrame = null,
     IReadOnlyList<FrameAttachment>? RecalledFrames = null)
 {
+    /// <summary>Verified destination of an explicit click or window activation, not a later foreground sample.</summary>
+    public LiveFocusIdentity? KeyboardTarget { get; init; }
+
     public static ToolExecutionResult Success(
         string summaryObjectOrJson,
         bool visualChange = false,

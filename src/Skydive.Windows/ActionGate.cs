@@ -312,8 +312,12 @@ public sealed class ActionGate
 
     public GateDecision VerifyTargetAtPoint(DesktopPixel pixel) => VerifyTargetAtPoint(pixel, blockSystemChrome: false);
 
-    public GateDecision VerifyTargetAtPoint(DesktopPixel pixel, bool blockSystemChrome)
+    public GateDecision VerifyTargetAtPoint(DesktopPixel pixel, bool blockSystemChrome) =>
+        VerifyTargetAtPoint(pixel, blockSystemChrome, out _);
+
+    internal GateDecision VerifyTargetAtPoint(DesktopPixel pixel, bool blockSystemChrome, out nint verifiedWindow)
     {
+        verifiedWindow = 0;
         if (AllowAllForUnitTests)
             return GateDecision.Allow;
 
@@ -350,6 +354,7 @@ public sealed class ActionGate
                 return rootDecision;
         }
 
+        verifiedWindow = root;
         return GateDecision.Allow;
     }
 
