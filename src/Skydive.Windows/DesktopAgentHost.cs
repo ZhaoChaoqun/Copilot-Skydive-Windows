@@ -507,6 +507,20 @@ public sealed class DesktopAgentHost : IDisposable
             session.OnVoiceTranscriptionError(message, voice.PeekUtteranceIdForItem(itemId, allowFallbackToActive: false));
         };
 
+        voice.AsrCommitTimedOut += (utteranceId, itemId, connectionGen, _) =>
+        {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
+            string? activePartial = _partialTranscriptTracker.ActivePartialItemId;
+            if (activePartial is not null &&
+                (string.Equals(activePartial, itemId, StringComparison.Ordinal) ||
+                 string.Equals(activePartial, utteranceId, StringComparison.Ordinal)))
+            {
+                _partialTranscriptTracker.Reset(clearSpeechActive: false);
+            }
+            session.OnVoiceAsrCommitTimedOut(utteranceId, itemId, connectionGen);
+        };
+
         voice.SpeechStarted += utteranceId =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))

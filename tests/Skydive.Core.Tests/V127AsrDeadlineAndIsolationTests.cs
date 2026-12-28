@@ -1,0 +1,350 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using Skydive.Core;
+
+namespace Skydive.Core.Tests;
+
+/// <summary>
+/// Regression suite for Windows v1.27.0 (macOS PR #114 / Issue #106):
+/// per-utterance 3s ASR commit deadlines, monotonic connectionGeneration isolation,
+/// stale Final quarantine, bounded stall-recovery reconnect, mandatory unacknowledged timeout isolation
+/// during reconnect cooldown, and foreground-strict AgentSession timeout handling &amp; watchdog alignment.
+/// </summary>
+public static class V127AsrDeadlineAndIsolationTests
+{
+    private static readonly byte[] FakeJpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+    private static readonly AzureConnection FakeConnection = new(_ => ValueTask.FromResult("test-bearer-token"));
+
+    public static async Task RunAsync(Action<bool, string> check)
+    {
+        await TestPerUtteranceDeadlineUnderContinuousSpeechAndStaleFinalDropAsync(check);
+        await TestForegroundStrictTimeoutAndWatchdogAlignmentAsync(check);
+        await TestExactPlusOneGenerationIsolationOnConsecutiveAcknowledgedTimeoutsAsync(check);
+        await TestUnacknowledgedTimeoutMandatoryIsolationEvenDuringCooldownAsync(check);
+        await TestLateFailureAfterTimeoutSwallowedCleanlyAsync(check);
+    }
+
+    private static async Task TestPerUtteranceDeadlineUnderContinuousSpeechAndStaleFinalDropAsync(Action<bool, string> check)
+    {
+        var telemetry = new RecordingTelemetry();
+        var timedOutEvents = new ConcurrentQueue<(string Utt, string? Item, ulong Gen)>();
+        var completedTexts = new ConcurrentQueue<(string Item, string Text)>();
+        var timeoutTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var voice = new PersistentVoiceClient(
+            vadConfiguration: HybridVadConfiguration.Default,
+            turnDetectionMode: AzureTurnDetectionMode.ServerVad,
+            telemetry: telemetry,
+            outboundSenderOverride: _ => { },
+            commitFinalTimeoutSeconds: 0.12,
+            stallRecoveryTimeoutThreshold: 5);
+
+        voice.AsrCommitTimedOut += (utt, item, gen, _) =>
+        {
+            timedOutEvents.Enqueue((utt, item, gen));
+            timeoutTcs.TrySetResult();
+        };
+        voice.CompletedTranscriptReceived += (item, text, _) => completedTexts.Enqueue((item, text));
+
+        await voice.ConnectDirectAsync();
+        voice.HandleServerEventJson("""{"type":"session.updated"}""");
+
+        // Utterance 1 commits (item_1), then continuous speech starts Utterance 2 immediately!
+        voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_started"}""");
+        voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_stopped","item_id":"item_1"}""");
+        voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_started"}"""); // Utterance 2 begins before u1 Final arrives
+
+        // Utterance 1's independent deadline expires cleanly despite Utterance 2 speaking!
+        await timeoutTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Now Utterance 2 stops and gets its timely Final (item_2), while stale item_1 arrives late!
+        voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_stopped","item_id":"item_2"}""");
+        voice.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"stale backlog"}""");
+        voice.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_2","transcript":"fresh utterance"}""");
+
+        var timedOut = timedOutEvents.ToArray();
+        var completed = completedTexts.ToArray();
+        bool timeoutLogged = telemetry.Events.Any(e =>
+            e.Type == "voice.asr_final_timeout" &&
+            string.Equals(e.Fields["item_id"]?.ToString(), "item_1", StringComparison.Ordinal));
+        bool staleDroppedLogged = telemetry.Events.Any(e =>
+            e.Type == "voice.asr_stale_final_dropped" &&
+            string.Equals(e.Fields["reason"]?.ToString(), "timed_out_utterance", StringComparison.Ordinal) &&
+            string.Equals(e.Fields["item_id"]?.ToString(), "item_1", StringComparison.Ordinal));
+
+        check(timedOut.Length == 1 &&
+              timedOut[0].Item == "item_1" &&
+              completed.Length == 1 &&
+              completed[0] == ("item_2", "fresh utterance") &&
+              timeoutLogged &&
+              staleDroppedLogged,
+            "v1.27 PR114: independent per-utterance deadline expires under continuous speech, drops stale Final, and delivers fresh utterance cleanly");
+    }
+
+    private static async Task TestForegroundStrictTimeoutAndWatchdogAlignmentAsync(Action<bool, string> check)
+    {
+        // 1. Watchdog alignment with SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS
+        bool default5s = Math.Abs(AgentSession.ResolveFallbackSpeechStoppedTimeoutSeconds(_ => null) - 5.0) < 1e-9;
+        bool disabled0s = Math.Abs(AgentSession.ResolveFallbackSpeechStoppedTimeoutSeconds(k => k == SkydiveEnvConfig.AsrFinalTimeoutSecondsEnvVar ? "0" : null) - 0.0) < 1e-9;
+        bool extended8s = Math.Abs(AgentSession.ResolveFallbackSpeechStoppedTimeoutSeconds(k => k == SkydiveEnvConfig.AsrFinalTimeoutSecondsEnvVar ? "6.0" : null) - 8.0) < 1e-9;
+        bool floor5s = Math.Abs(AgentSession.ResolveFallbackSpeechStoppedTimeoutSeconds(k => k == SkydiveEnvConfig.AsrFinalTimeoutSecondsEnvVar ? "2.0" : null) - 5.0) < 1e-9;
+
+        // 2. Foreground-strict OnVoiceAsrCommitTimedOut: stale timeout for u_old MUST NOT disturb foreground u_new,
+        // while matching timeout for u_new discards pending speculation with reason "asr_final_timeout" and clears HUD!
+        int httpCalls = 0;
+        var handler = new StubHandler((_, _) =>
+        {
+            Interlocked.Increment(ref httpCalls);
+            return StaticSse("r_spec", "say \"ok\"\ndone\n");
+        });
+        using var terra = new TerraResponsesClient(FakeConnection, handler);
+        var telemetry = new RecordingTelemetry();
+        var desktop = new SimpleDesktop();
+        using var session = new AgentSession(
+            terra, SkydiveWireProtocol.Default, desktop, new NullOverlay(), telemetry, new NullArchive(), new NullMemory(),
+            new AgentSessionOptions { EnableInterCommandPacing = false, SpeculativePartialAsrEnabled = true, VadMinUtterancePeakRms = 0.015 });
+
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("u_new");
+        session.OnVoicePartialTranscript("打开设置", "u_new");
+        session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.06, 0.03, 350, 15), "u_new", "打开设置");
+        await Task.Delay(35);
+
+        // Stale timeout for older u_old MUST NOT touch u_new's HUD, watchdog, or pending speculation!
+        session.OnVoiceAsrCommitTimedOut("u_old", "item_old", 1);
+        bool survivedStaleTimeout = session.IsSpeechStoppedWatchdogArmedForTesting &&
+                                    session.HasPendingSpeculativeTurnForTesting &&
+                                    session.TranscriptFeedback.IsVisible;
+
+        // Matching timeout for foreground u_new clears HUD, disarms watchdog, and logs speculative.outcome reason="asr_final_timeout"!
+        session.OnVoiceAsrCommitTimedOut("u_new", "item_new", 1);
+        bool clearedMatchingForeground = !session.IsSpeechStoppedWatchdogArmedForTesting &&
+                                         !session.HasPendingSpeculativeTurnForTesting &&
+                                         !session.TranscriptFeedback.IsVisible &&
+                                         telemetry.Events.Any(e =>
+                                             e.Type == "speculative.outcome" &&
+                                             e.Fields["hit"] is false &&
+                                             string.Equals(e.Fields["reason"]?.ToString(), "asr_final_timeout", StringComparison.Ordinal));
+
+        check(default5s && disabled0s && extended8s && floor5s && survivedStaleTimeout && clearedMatchingForeground,
+            "v1.27 PR114: watchdog aligns with SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS and OnVoiceAsrCommitTimedOut strictly matches foreground utterance");
+    }
+
+    private static async Task TestExactPlusOneGenerationIsolationOnConsecutiveAcknowledgedTimeoutsAsync(Action<bool, string> check)
+    {
+        var telemetry = new RecordingTelemetry();
+        var completed = new ConcurrentQueue<string>();
+        int timeoutHits = 0;
+        var twoTimeouts = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var voice = new PersistentVoiceClient(
+            vadConfiguration: HybridVadConfiguration.Default,
+            turnDetectionMode: AzureTurnDetectionMode.ServerVad,
+            telemetry: telemetry,
+            outboundSenderOverride: _ => { },
+            commitFinalTimeoutSeconds: 0.10,
+            stallRecoveryTimeoutThreshold: 2,
+            stallRecoveryCooldownSeconds: 10.0);
+
+        voice.AsrCommitTimedOut += (_, _, _, _) =>
+        {
+            if (Interlocked.Increment(ref timeoutHits) >= 2)
+                twoTimeouts.TrySetResult();
+        };
+        voice.CompletedTranscriptReceived += (_, txt, _) => completed.Enqueue(txt);
+
+        await voice.ConnectDirectAsync();
+        voice.HandleServerEventJson("""{"type":"session.updated"}""");
+        ulong genBefore = voice.CurrentConnectionGeneration;
+
+        // Two consecutive acknowledged commits (item_a, item_b) time out -> exact +1 generation & +1 reconnectCount!
+        voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_stopped","item_id":"item_a"}""");
+        await Task.Delay(160);
+        voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_stopped","item_id":"item_b"}""");
+        await twoTimeouts.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await Task.Delay(30);
+
+        ulong genAfter = voice.CurrentConnectionGeneration;
+        int reconnectsAfter = voice.ReconnectCount;
+
+        // Late gen-1 Final arrives tagged with connectionGeneration: genBefore -> MUST be dropped with reason="stale_connection_generation"!
+        voice.HandleServerEventJson(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_late_g1","transcript":"ghost"}""",
+            connectionGeneration: genBefore);
+
+        bool staleGenDropped = telemetry.Events.Any(e =>
+            e.Type == "voice.asr_stale_final_dropped" &&
+            string.Equals(e.Fields["reason"]?.ToString(), "stale_connection_generation", StringComparison.Ordinal));
+        bool recoveryLogged = telemetry.Events.Any(e =>
+            e.Type == "voice.asr_stall_recovery_triggered" &&
+            string.Equals(e.Fields["reason"]?.ToString(), "asr_commit_backlog_stall", StringComparison.Ordinal));
+
+        check(genBefore == 1 &&
+              genAfter == 2 &&
+              reconnectsAfter == 1 &&
+              completed.IsEmpty &&
+              staleGenDropped &&
+              recoveryLogged,
+            $"v1.27 PR114: 2 consecutive acknowledged timeouts advance exact +1 generation ({genBefore}->{genAfter}) & reconnectCount ({reconnectsAfter}) and drop stale gen-1 Finals");
+    }
+
+    private static async Task TestUnacknowledgedTimeoutMandatoryIsolationEvenDuringCooldownAsync(Action<bool, string> check)
+    {
+        var telemetry = new RecordingTelemetry();
+        var completed = new ConcurrentQueue<string>();
+        int timeouts = 0;
+        var firstTimeout = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondTimeout = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var voice = new PersistentVoiceClient(
+            vadConfiguration: HybridVadConfiguration.Default,
+            turnDetectionMode: AzureTurnDetectionMode.ManualCommit,
+            telemetry: telemetry,
+            outboundSenderOverride: _ => { },
+            commitFinalTimeoutSeconds: 0.10,
+            stallRecoveryTimeoutThreshold: 5,
+            stallRecoveryCooldownSeconds: 10.0);
+
+        voice.AsrCommitTimedOut += (_, _, _, _) =>
+        {
+            int n = Interlocked.Increment(ref timeouts);
+            if (n == 1) firstTimeout.TrySetResult();
+            if (n == 2) secondTimeout.TrySetResult();
+        };
+        voice.CompletedTranscriptReceived += (_, txt, _) => completed.Enqueue(txt);
+
+        await voice.ConnectDirectAsync();
+        voice.HandleServerEventJson("""{"type":"session.updated"}""");
+
+        // Unacknowledged commit #1 (server never echoes input_audio_buffer.committed -> boundItemId == null):
+        // MUST immediately isolate gen-1 -> gen-2 & reconnectCount == 1!
+        await voice.CommitAudioBufferAsync();
+        await firstTimeout.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await Task.Delay(30);
+        bool firstIsolated = voice.CurrentConnectionGeneration == 2 && voice.ReconnectCount == 1;
+
+        // Re-mark gen-2 Ready, then trigger unacknowledged commit #2 WITHIN the 10s cooldown:
+        // MUST STILL isolate gen-2 immediately (ActiveConnectionGeneration == null) while throttling ONLY reconnectCount!
+        voice.HandleServerEventJson("""{"type":"session.updated"}""", connectionGeneration: 2);
+        await voice.CommitAudioBufferAsync();
+        await secondTimeout.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await Task.Delay(30);
+
+        bool secondMandatoryIsolated = voice.ActiveConnectionGeneration is null &&
+                                       voice.ReconnectCount == 1 &&
+                                       telemetry.Events.Any(e =>
+                                           e.Type == "voice.asr_stall_recovery_triggered" &&
+                                           string.Equals(e.Fields["reason"]?.ToString(), "asr_commit_unacknowledged_timeout", StringComparison.Ordinal) &&
+                                           e.Fields.TryGetValue("throttled_by_cooldown", out object? throttled) &&
+                                           throttled is true);
+
+        // Delayed gen-2 echo arriving after mandatory isolation MUST be dropped cleanly!
+        voice.HandleServerEventJson(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_g2_late","transcript":"late g2"}""",
+            connectionGeneration: 2);
+
+        check(firstIsolated && secondMandatoryIsolated && completed.IsEmpty,
+            "v1.27 PR114: unacknowledged commit timeout enforces mandatory generation isolation even during 10s reconnect cooldown and blocks delayed echoes");
+    }
+
+    private static async Task TestLateFailureAfterTimeoutSwallowedCleanlyAsync(Action<bool, string> check)
+    {
+        var errorCount = 0;
+        var timeoutTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var voice = new PersistentVoiceClient(
+            vadConfiguration: HybridVadConfiguration.Default,
+            turnDetectionMode: AzureTurnDetectionMode.ServerVad,
+            outboundSenderOverride: _ => { },
+            commitFinalTimeoutSeconds: 0.10,
+            stallRecoveryTimeoutThreshold: 5);
+
+        voice.AsrCommitTimedOut += (_, _, _, _) => timeoutTcs.TrySetResult();
+        voice.TranscriptionErrorReceived += (_, _, _) => Interlocked.Increment(ref errorCount);
+
+        await voice.ConnectDirectAsync();
+        voice.HandleServerEventJson("""{"type":"session.updated"}""");
+        voice.HandleServerEventJson("""{"type":"input_audio_buffer.speech_stopped","item_id":"item_fail_late"}""");
+        await timeoutTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Late failed event for already-timed-out item MUST be swallowed cleanly (zero duplicate error notification!)
+        voice.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.failed","item_id":"item_fail_late","error":{"code":"server_error","message":"late fail"}}""");
+
+        check(Volatile.Read(ref errorCount) == 0,
+            "v1.27 PR114: late transcription.failed for already-timed-out utterance is swallowed without duplicate error");
+    }
+
+    private static HttpResponseMessage StaticSse(string id, string wireText)
+    {
+        string delta = System.Text.Json.JsonSerializer.Serialize(new { type = "response.output_text.delta", delta = wireText });
+        string sse =
+            $"data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{id}\"}}}}\n\n" +
+            $"data: {delta}\n\n" +
+            $"data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"{id}\",\"status\":\"completed\"}}}}\n\n" +
+            "data: [DONE]\n\n";
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+        };
+    }
+
+    private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> fn) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(fn(request, cancellationToken));
+    }
+
+    private sealed class RecordingTelemetry : ITelemetrySink
+    {
+        public sealed record Entry(string Type, int TurnId, Dictionary<string, object?> Fields);
+        public ConcurrentQueue<Entry> Events { get; } = new();
+        public string? TelemetryDirectory => null;
+        public void RecordEvent(string eventType, int turnId, IReadOnlyDictionary<string, object?>? fields = null) =>
+            Events.Enqueue(new Entry(eventType, turnId, fields is null ? [] : new Dictionary<string, object?>(fields)));
+        public string? SaveFrame(int turnId, int step, string tag, byte[] jpegBytes) => null;
+        public string? GenerateHtmlReport() => null;
+    }
+
+    private sealed class SimpleDesktop : IDesktopEnvironment
+    {
+        public string ActiveAppName => "TestApp";
+        public string ActiveWindowTitle => "Win";
+        public int ActiveExternalProcessId => 100;
+        public nint ActiveExternalWindowHandle => 2001;
+        public nint ActiveDisplayHandle => 101;
+        public IReadOnlyList<string> HeldInputs => [];
+        public uint GetLastInputTick() => 1;
+        public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
+        public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct) =>
+            Task.FromResult(new CapturedFrame(1, DateTimeOffset.UtcNow, FakeJpeg, 1280, 720, new PixelRect(0, 0, 1920, 1080), 101, 2001, "TestApp", "Win"));
+        public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct) =>
+            Task.FromResult((baseline, true, true));
+        public Task<ToolExecutionResult> ExecuteDesktopActionAsync(WireCommand command, CapturedFrame activeFrame, DesktopPixel? anchoredPixel, (double X, double Y)? anchoredImagePoint, CancellationToken ct) =>
+            Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}"));
+        public Task<int> ReleaseAllHeldInputsAsync() => Task.FromResult(0);
+        public Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<WindowDescriptor>>([]);
+    }
+
+    private sealed class NullOverlay : IOverlayPresenter
+    {
+        public Task<ToolExecutionResult> ApplyOverlayAsync(WireCommand command, CapturedFrame? activeFrame, CancellationToken ct) =>
+            Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}"));
+        public Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct) => Task.CompletedTask;
+        public Task HideAgentCursorAsync(CancellationToken ct) => Task.CompletedTask;
+        public string DescribeVisibleOverlays() => string.Empty;
+    }
+
+    private sealed class NullArchive : IScreenArchive
+    {
+        public int RecordFrame(byte[] jpeg, int width, int height, string app, string windowTitle, string action, string hint) => 1;
+        public IReadOnlyList<ArchivedFrameInfo> QueryList(string? filter = null) => [];
+        public IReadOnlyList<FrameAttachment> RecallFrames(RecallScreenAction query) => [];
+    }
+
+    private sealed class NullMemory : IMemoryStore
+    {
+        public string ReadMemory(string? fileName = null) => string.Empty;
+        public string PatchMemory(string fileName, string content, string mode) => "ok";
+    }
+}

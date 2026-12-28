@@ -298,7 +298,8 @@ internal static class DesktopAgentChecks
               AudioCaptureEngine.DeviceError(unchecked((int)0x88890004)).Message.Contains("断开"),
             "AudioCaptureEngine exposes distinct Windows error diagnostics");
 
-        // 7. v1.18 PR #59/#61 + v1.25 PR #112 brand assets: legacy crystal orb PNGs are retired while brand_icon (1024x1024) & brand_mark (512x512) load cleanly
+        // 7. v1.18 PR #59/#61 + v1.25 PR #112 + v1.27 PR #115 brand assets & separate monochrome tray mark:
+        // full-color brand_icon (1024x1024, opaque center) vs monochrome negative-space template brand_mark (512x512, transparent center/corner, opaque lobe)
         var brandIcon = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/brand_icon.png", UriKind.Absolute));
         var brandMark = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/brand_mark.png", UriKind.Absolute));
         bool listeningPngRetired = false;
@@ -307,10 +308,37 @@ internal static class DesktopAgentChecks
         bool respondingPngRetired = false;
         try { _ = new BitmapImage(new Uri("pack://application:,,,/Skydive.Windows;component/Assets/skydive_responding.png", UriKind.Absolute)); }
         catch (IOException) { respondingPngRetired = true; }
+
+        byte SampleAlpha(BitmapSource src, int x, int y)
+        {
+            var fmt = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
+            byte[] px = new byte[4];
+            fmt.CopyPixels(new Int32Rect(x, y, 1, 1), px, 4, 0);
+            return px[3];
+        }
+        bool artworkRolesDistinct =
+            SampleAlpha(brandIcon, 512, 512) >= 250 &&
+            SampleAlpha(brandMark, 256, 256) <= 5 &&
+            SampleAlpha(brandMark, 256, 100) >= 250 &&
+            SampleAlpha(brandMark, 0, 0) <= 5;
+        byte[]? trayDarkIdle = TrayController.RenderTrayMarkPixelsForTesting(32, lightTaskbar: false, isActive: false, isMuted: false);
+        byte[]? trayLightIdle = TrayController.RenderTrayMarkPixelsForTesting(32, lightTaskbar: true, isActive: false, isMuted: false);
+        byte[]? trayDarkMuted = TrayController.RenderTrayMarkPixelsForTesting(32, lightTaskbar: false, isActive: false, isMuted: true);
+        byte[]? trayPulseHi = TrayController.RenderTrayMarkPixelsForTesting(32, lightTaskbar: false, isActive: true, isMuted: false, pulsePhase: Math.PI / 2.0);
+        byte[]? trayPulseLo = TrayController.RenderTrayMarkPixelsForTesting(32, lightTaskbar: false, isActive: true, isMuted: false, pulsePhase: -Math.PI / 2.0);
+        bool trayVariantsDistinct = trayDarkIdle is not null &&
+                                    trayLightIdle is not null &&
+                                    trayDarkMuted is not null &&
+                                    trayPulseHi is not null &&
+                                    trayPulseLo is not null &&
+                                    !trayDarkIdle.SequenceEqual(trayLightIdle) &&
+                                    !trayDarkIdle.SequenceEqual(trayDarkMuted) &&
+                                    !trayPulseHi.SequenceEqual(trayPulseLo);
         Check(brandIcon.PixelWidth == 1024 && brandIcon.PixelHeight == 1024 &&
               brandMark.PixelWidth == 512 && brandMark.PixelHeight == 512 &&
+              artworkRolesDistinct && trayVariantsDistinct &&
               listeningPngRetired && respondingPngRetired,
-            "v1.25 PR112: Legacy crystal orb PNGs are retired while updated brand_icon (1024x1024) & brand_mark (512x512) load cleanly");
+            "v1.27 PR115: Full-color brand_icon (1024x1024) & monochrome negative-space brand_mark (512x512) keep distinct roles and theme/muted/active tray renders");
 
         var ema = new SkydiveAudioLevelEma(alpha: 0.25);
         double s1 = ema.Step(1.0);

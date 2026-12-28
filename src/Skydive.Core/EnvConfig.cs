@@ -36,6 +36,7 @@ public static class SkydiveEnvConfig
     public const string SmartTurnEarlyMinSilenceMsEnvVar = "SKYDIVE_SMART_TURN_EARLY_MIN_SILENCE_MS";
     public const string SmartTurnEarlyThresholdEnvVar = "SKYDIVE_SMART_TURN_EARLY_THRESHOLD";
     public const string SmartTurnShadowProbesEnvVar = "SKYDIVE_SMART_TURN_SHADOW_PROBES";
+    public const string AsrFinalTimeoutSecondsEnvVar = "SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS";
     public const string KvWarmupEnvVar = "SKYDIVE_KV_WARMUP";
     public const string SpeculativePartialAsrEnvVar = "SKYDIVE_SPECULATIVE_PARTIAL_ASR";
     public const string VoiceCuesEnvVar = "SKYDIVE_VOICE_CUES";
@@ -65,6 +66,12 @@ public static class SkydiveEnvConfig
     public const double DefaultSmartTurnEarlyThreshold = 0.91;
     /// <summary>Opt-in observation-only passive 240ms/320ms Smart-Turn shadow telemetry probes (PR #113, default false).</summary>
     public const bool DefaultSmartTurnShadowProbesEnabled = false;
+    /// <summary>Default per-utterance deadline (seconds) waiting for an ASR completed Final after commit (PR #114).</summary>
+    public const double DefaultAsrFinalTimeoutSeconds = 3.0;
+    /// <summary>Consecutive timed-out ASR commits required before triggering bounded WebSocket stall recovery (PR #114).</summary>
+    public const int DefaultAsrStallRecoveryTimeoutThreshold = 2;
+    /// <summary>Minimum interval (seconds) between bounded ASR stall-recovery reconnect attempts (PR #114).</summary>
+    public const double DefaultAsrStallRecoveryCooldownSeconds = 10.0;
 
     private static readonly object DotEnvGate = new();
     private static IReadOnlyDictionary<string, string>? _cachedDotEnv;
@@ -570,6 +577,27 @@ public static class SkydiveEnvConfig
 
     public static bool ResolveSmartTurnShadowProbesEnabled(Func<string, string?>? envReader = null) =>
         ResolveSmartTurnShadowProbesEnabledOverride(envReader) ?? DefaultSmartTurnShadowProbesEnabled;
+
+    /// <summary>
+    /// Explicit environment override for <c>SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS</c> (<c>&lt;= 0</c> returns <c>0.0</c> to disable),
+    /// or <c>null</c> when unset/invalid (PR #114).
+    /// </summary>
+    public static double? ResolveAsrFinalTimeoutSecondsOverride(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(AsrFinalTimeoutSecondsEnvVar);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        if (double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) &&
+            double.IsFinite(parsed))
+        {
+            return parsed > 0.0 ? parsed : 0.0;
+        }
+        return null;
+    }
+
+    public static double ResolveAsrFinalTimeoutSeconds(Func<string, string?>? envReader = null) =>
+        ResolveAsrFinalTimeoutSecondsOverride(envReader) ?? DefaultAsrFinalTimeoutSeconds;
 
     /// <summary>
     /// Enables isolated 1-token Tier-1 KV Prompt Cache warmup on <c>/openai/v1/responses</c>

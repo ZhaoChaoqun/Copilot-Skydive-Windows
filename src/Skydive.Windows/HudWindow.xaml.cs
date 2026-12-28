@@ -302,6 +302,9 @@ public partial class HudWindow : Window
             UpdateAudioReactivity(0, 0);
 
         _tray?.UpdateTooltip($"Skydive · {snapshot.StatusText}");
+        _tray?.UpdateActivityState(
+            isActive: _agentBusy || _agentVoiceActive,
+            isMuted: !_agentVoiceActive && snapshot.StatusText.Contains("静音", StringComparison.Ordinal));
         SyncHudMode();
     }
 

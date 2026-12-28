@@ -15,6 +15,7 @@ public sealed class TrayController : IDisposable
 {
     private const uint TrayIconId = 0x534B0001;
     private const int WmNull = 0x0000;
+    private const int WmSettingChange = 0x001A;
     private const int WmContextMenu = 0x007B;
     private const int WmLButtonUp = 0x0202;
     private const int WmRButtonUp = 0x0205;
@@ -54,6 +55,9 @@ public sealed class TrayController : IDisposable
     private nint _hIcon;
     private bool _ownsIcon;
     private bool _iconAdded;
+    private bool _isActive;
+    private bool _isMuted;
+    private bool _isLightTaskbar;
     private bool _disposed;
     private string _currentTooltip = "Skydive";
 
@@ -215,7 +219,8 @@ public sealed class TrayController : IDisposable
         };
 
         RefreshDisplayMenuOnUi();
-        (_hIcon, _ownsIcon) = CreateOrbIconOrFallback();
+        _isLightTaskbar = IsWindowsTaskbarLightTheme();
+        (_hIcon, _ownsIcon) = CreateTrayIconOrFallback(_isLightTaskbar, _isActive, _isMuted);
         AddTrayIconOnUi();
     }
 
@@ -386,6 +391,54 @@ public sealed class TrayController : IDisposable
         });
     }
 
+    /// <summary>
+    /// Updates the monochrome system tray mark's activity and mute presentation (PR #115),
+    /// recreating the owned Win32 HICON only when visual state or Windows taskbar theme actually changes.
+    /// </summary>
+    public void UpdateActivityState(bool isActive, bool isMuted)
+    {
+        RunOnUi(() =>
+        {
+            if (_disposed)
+                return;
+
+            bool light = IsWindowsTaskbarLightTheme();
+            if (_isActive == isActive && _isMuted == isMuted && _isLightTaskbar == light)
+                return;
+
+            _isActive = isActive;
+            _isMuted = isMuted;
+            _isLightTaskbar = light;
+            RefreshTrayIconOnUi();
+        });
+    }
+
+    private void RefreshTrayIconOnUi()
+    {
+        if (_disposed)
+            return;
+
+        double pulse = _isActive ? Math.PI / 2.0 : 0.0;
+        var (nextIcon, nextOwns) = CreateTrayIconOrFallback(_isLightTaskbar, _isActive, _isMuted, pulse);
+        nint oldIcon = _hIcon;
+        bool oldOwns = _ownsIcon;
+        _hIcon = nextIcon;
+        _ownsIcon = nextOwns;
+
+        if (_iconAdded)
+        {
+            var data = CreateNotifyIconData(NifIcon, _currentTooltip);
+            Shell_NotifyIconW(NimModify, ref data);
+        }
+        else
+        {
+            AddTrayIconOnUi();
+        }
+
+        if (oldOwns && oldIcon != nint.Zero && oldIcon != _hIcon)
+            DestroyIcon(oldIcon);
+    }
+
     private void AddTrayIconOnUi()
     {
         if (_disposed || _hwnd == nint.Zero)
@@ -435,6 +488,17 @@ public sealed class TrayController : IDisposable
             return nint.Zero;
         }
 
+        if (msg == WmSettingChange)
+        {
+            bool light = IsWindowsTaskbarLightTheme();
+            if (light != _isLightTaskbar)
+            {
+                _isLightTaskbar = light;
+                RefreshTrayIconOnUi();
+            }
+            return nint.Zero;
+        }
+
         if (msg == TrayCallbackMessage)
         {
             int mouseMsg = (int)(lParam.ToInt64() & 0xFFFF);
@@ -480,10 +544,34 @@ public sealed class TrayController : IDisposable
     }
 
     /// <summary>
-    /// Dynamically renders a crisp 32x32 anti-aliased blue/violet Skydive orb HICON using CreateIconIndirect,
-    /// falling back to the standard application icon if GDI allocation fails.
+    /// Reads Windows 10/11 taskbar appearance (<c>SystemUsesLightTheme</c>) so the monochrome Skydive tray mark
+    /// tints dark ink on light taskbars and white ink on dark taskbars (Windows equivalent of macOS <c>isTemplate</c>, PR #115).
     /// </summary>
-    private static (nint Icon, bool OwnsIcon) CreateOrbIconOrFallback()
+    private static bool IsWindowsTaskbarLightTheme()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                writable: false);
+            object? val = key?.GetValue("SystemUsesLightTheme");
+            return val is int i && i != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Renders a crisp 32x32 monochrome Skydive tray HICON from <c>Assets/brand_mark.png</c> tinted for the
+    /// active Windows taskbar theme (with active scale and muted clear-gutter slash, PR #115), falling back cleanly.
+    /// </summary>
+    private static (nint Icon, bool OwnsIcon) CreateTrayIconOrFallback(
+        bool lightTaskbar,
+        bool isActive,
+        bool isMuted,
+        double pulsePhase = 0.0)
     {
         const int size = 32;
         nint hColor = nint.Zero;
@@ -510,7 +598,8 @@ public sealed class TrayController : IDisposable
             if (hColor == nint.Zero || bitsPtr == nint.Zero)
                 return FallbackIcon();
 
-            byte[] pixels = TryRenderBrandIconPixels(size) ?? RenderProceduralOrbPixels(size);
+            byte[] pixels = TryRenderTrayMarkPixels(size, lightTaskbar, isActive, isMuted, pulsePhase)
+                ?? RenderProceduralOrbPixels(size);
             Marshal.Copy(pixels, 0, bitsPtr, pixels.Length);
 
             byte[] maskBytes = new byte[size * (size / 8)];
@@ -541,28 +630,119 @@ public sealed class TrayController : IDisposable
         }
     }
 
-    private static byte[]? TryRenderBrandIconPixels(int size)
+    internal static byte[]? RenderTrayMarkPixelsForTesting(
+        int size,
+        bool lightTaskbar,
+        bool isActive,
+        bool isMuted,
+        double pulsePhase = 0.0) =>
+        TryRenderTrayMarkPixels(size, lightTaskbar, isActive, isMuted, pulsePhase);
+
+    private static byte[]? TryRenderTrayMarkPixels(
+        int size,
+        bool lightTaskbar,
+        bool isActive,
+        bool isMuted,
+        double pulsePhase)
     {
         try
         {
             var bmp = new System.Windows.Media.Imaging.BitmapImage();
             bmp.BeginInit();
-            bmp.UriSource = new Uri("pack://application:,,,/Skydive.Windows;component/Assets/brand_icon.png", UriKind.Absolute);
+            bmp.UriSource = new Uri("pack://application:,,,/Skydive.Windows;component/Assets/brand_mark.png", UriKind.Absolute);
             bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
             bmp.EndInit();
             bmp.Freeze();
+
+            bool mutedOnly = isMuted && !isActive;
+            double pulse = isActive ? 0.5 + 0.5 * Math.Sin(pulsePhase) : 0.0;
+            double scale = size / 18.0;
+            double inset = (1.0 - pulse * 0.75) * scale;
+            double drawSpan = Math.Max(1.0, size - inset * 2.0);
 
             var dv = new System.Windows.Media.DrawingVisual();
             using (var dc = dv.RenderOpen())
             {
                 System.Windows.Media.RenderOptions.SetBitmapScalingMode(dv, System.Windows.Media.BitmapScalingMode.HighQuality);
-                dc.DrawImage(bmp, new Rect(0, 0, size, size));
+                dc.DrawImage(bmp, new Rect(inset, inset, drawSpan, drawSpan));
             }
             var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(
                 size, size, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
             rtb.Render(dv);
             byte[] pixels = new byte[size * size * 4];
             rtb.CopyPixels(pixels, size * 4, 0);
+
+            // Tint template alpha mask cleanly for light/dark Windows taskbar (#18181B vs #FFFFFF).
+            byte inkR = lightTaskbar ? (byte)0x18 : (byte)0xFF;
+            byte inkG = lightTaskbar ? (byte)0x18 : (byte)0xFF;
+            byte inkB = lightTaskbar ? (byte)0x1B : (byte)0xFF;
+            double opacity = mutedOnly ? 0.5 : 1.0;
+
+            for (int i = 0; i < pixels.Length; i += 4)
+            {
+                byte srcA = pixels[i + 3];
+                if (srcA == 0)
+                {
+                    pixels[i] = pixels[i + 1] = pixels[i + 2] = 0;
+                    continue;
+                }
+                double aNorm = (srcA / 255.0) * opacity;
+                byte outA = (byte)Math.Clamp(Math.Round(aNorm * 255.0), 0, 255);
+                pixels[i + 0] = (byte)Math.Round(inkB * aNorm);
+                pixels[i + 1] = (byte)Math.Round(inkG * aNorm);
+                pixels[i + 2] = (byte)Math.Round(inkR * aNorm);
+                pixels[i + 3] = outA;
+            }
+
+            if (mutedOnly)
+            {
+                // Cut a crisp transparent gutter around the diagonal mute slash so it remains legible on any taskbar.
+                double x0 = 2.0 * scale;
+                double y0 = 16.0 * scale;
+                double x1 = 16.0 * scale;
+                double y1 = 2.0 * scale;
+                double dx = x1 - x0;
+                double dy = y1 - y0;
+                double lenSq = dx * dx + dy * dy;
+                double gutterHalf = (3.5 * scale) * 0.5;
+                double strokeHalf = (1.5 * scale) * 0.5;
+
+                for (int y = 0; y < size; y++)
+                {
+                    double py = y + 0.5;
+                    for (int x = 0; x < size; x++)
+                    {
+                        double px = x + 0.5;
+                        double t = Math.Clamp(((px - x0) * dx + (py - y0) * dy) / lenSq, 0.0, 1.0);
+                        double cx = x0 + t * dx;
+                        double cy = y0 + t * dy;
+                        double dist = Math.Sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
+                        int idx = (y * size + x) * 4;
+
+                        if (dist <= gutterHalf + 0.75)
+                        {
+                            double clearCoverage = Math.Clamp(gutterHalf + 0.5 - dist, 0.0, 1.0);
+                            double keep = 1.0 - clearCoverage;
+                            pixels[idx + 0] = (byte)Math.Round(pixels[idx + 0] * keep);
+                            pixels[idx + 1] = (byte)Math.Round(pixels[idx + 1] * keep);
+                            pixels[idx + 2] = (byte)Math.Round(pixels[idx + 2] * keep);
+                            pixels[idx + 3] = (byte)Math.Round(pixels[idx + 3] * keep);
+                        }
+
+                        if (dist <= strokeHalf + 0.75)
+                        {
+                            double slashA = Math.Clamp(strokeHalf + 0.5 - dist, 0.0, 1.0);
+                            double dstA = pixels[idx + 3] / 255.0;
+                            double outA = slashA + dstA * (1.0 - slashA);
+                            pixels[idx + 0] = (byte)Math.Clamp(Math.Round(inkB * slashA + pixels[idx + 0] * (1.0 - slashA)), 0, 255);
+                            pixels[idx + 1] = (byte)Math.Clamp(Math.Round(inkG * slashA + pixels[idx + 1] * (1.0 - slashA)), 0, 255);
+                            pixels[idx + 2] = (byte)Math.Clamp(Math.Round(inkR * slashA + pixels[idx + 2] * (1.0 - slashA)), 0, 255);
+                            pixels[idx + 3] = (byte)Math.Clamp(Math.Round(outA * 255.0), 0, 255);
+                        }
+                    }
+                }
+            }
+
             return pixels;
         }
         catch

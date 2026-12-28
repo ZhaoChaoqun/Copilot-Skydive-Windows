@@ -122,7 +122,22 @@ public sealed partial class AgentSession
     private int _pendingAnonymousPreemptedFinalCount;
     private bool _hasDeferredPreemptedVoiceFragments;
     public const double DefaultSpeechStoppedFinalTimeoutSeconds = 5.0;
-    internal double SpeechStoppedFinalTimeoutSeconds = DefaultSpeechStoppedFinalTimeoutSeconds;
+
+    /// <summary>
+    /// Aligns <see cref="AgentSession"/>'s fallback foreground HUD watchdog with <c>SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS</c>
+    /// so it never fires before (or when disabled alongside) <see cref="PersistentVoiceClient"/>'s authoritative per-utterance deadline (PR #114).
+    /// </summary>
+    public static double ResolveFallbackSpeechStoppedTimeoutSeconds(Func<string, string?>? envReader = null)
+    {
+        double? asrOverride = SkydiveEnvConfig.ResolveAsrFinalTimeoutSecondsOverride(envReader);
+        if (asrOverride is null)
+            return DefaultSpeechStoppedFinalTimeoutSeconds;
+        if (asrOverride.Value <= 0.0)
+            return 0.0;
+        return Math.Max(DefaultSpeechStoppedFinalTimeoutSeconds, asrOverride.Value + 2.0);
+    }
+
+    internal double SpeechStoppedFinalTimeoutSeconds = ResolveFallbackSpeechStoppedTimeoutSeconds();
     private CancellationTokenSource? _speechStoppedWatchdogCts;
     private ulong _speechStoppedWatchdogGeneration;
 
@@ -916,7 +931,13 @@ public sealed partial class AgentSession
         CancellationTokenSource cts;
         CancellationToken token;
         ulong generation;
-        double timeoutSeconds = Math.Max(0.01, SpeechStoppedFinalTimeoutSeconds);
+        double configuredTimeout = SpeechStoppedFinalTimeoutSeconds;
+        if (!double.IsFinite(configuredTimeout) || configuredTimeout <= 0.0)
+        {
+            CancelSpeechStoppedWatchdog();
+            return;
+        }
+        double timeoutSeconds = Math.Max(0.01, configuredTimeout);
 
         lock (_voiceStateGate)
         {
@@ -1023,6 +1044,112 @@ public sealed partial class AgentSession
                 // Never allow unobserved task exceptions from background watchdog flush.
             }
         });
+    }
+
+    private bool MatchesForegroundUtteranceLocked(string? utteranceId, string? itemId)
+    {
+        string? normUtt = string.IsNullOrWhiteSpace(utteranceId) ? null : utteranceId.Trim();
+        string? normItem = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        string? activeUid = string.IsNullOrWhiteSpace(_activeVoiceTelemetryUtteranceId) ? null : _activeVoiceTelemetryUtteranceId;
+        string? activeId = string.IsNullOrWhiteSpace(_activeUtteranceId) ? null : _activeUtteranceId;
+
+        if (activeUid is null && activeId is null)
+            return false;
+
+        bool matchesAny(string target) =>
+            (normUtt is not null && string.Equals(target, normUtt, StringComparison.Ordinal)) ||
+            (normItem is not null && string.Equals(target, normItem, StringComparison.Ordinal));
+
+        if (activeId is not null && !matchesAny(activeId))
+            return false;
+        if (activeUid is not null && !matchesAny(activeUid))
+            return false;
+
+        return normUtt is not null || normItem is not null;
+    }
+
+    /// <summary>
+    /// Stateless foreground-strict handler for per-utterance 3s ASR commit deadlines from
+    /// <see cref="PersistentVoiceClient.AsrCommitTimedOut"/> (PR #114 / Issue #106):
+    /// marks the timed-out utterance superseded without clobbering any newer active utterance, and clears the
+    /// HUD/watchdog/pending speculation (reason <c>"asr_final_timeout"</c>) ONLY when it strictly matches the foreground awaiting utterance.
+    /// </summary>
+    public void OnVoiceAsrCommitTimedOut(string? utteranceId, string? itemId = null, ulong connectionGeneration = 0)
+    {
+        _ = connectionGeneration;
+        string? normUtt = string.IsNullOrWhiteSpace(utteranceId) ? null : utteranceId.Trim();
+        string? normItem = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        CancellationTokenSource? watchdogToCancel = null;
+        bool matchedForeground = false;
+        bool activeVoice = false;
+        bool muted = false;
+        ulong capturedGen = 0;
+
+        lock (_voiceStateGate)
+        {
+            if (normUtt is not null)
+            {
+                RecordStoppedOrSupersededUtteranceIdLocked(normUtt);
+                _preemptedUtteranceIds.Remove(normUtt);
+            }
+            if (normItem is not null)
+            {
+                RecordStoppedOrSupersededUtteranceIdLocked(normItem);
+                _preemptedUtteranceIds.Remove(normItem);
+            }
+
+            if (_awaitingVoiceUtteranceFinal &&
+                !HasActiveTurn &&
+                !IsPromotingSpeculative &&
+                !_voiceUtteranceActive &&
+                MatchesForegroundUtteranceLocked(normUtt, normItem))
+            {
+                matchedForeground = true;
+                watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
+                capturedGen = _speechStoppedWatchdogGeneration;
+                _awaitingVoiceUtteranceFinal = false;
+                _activeUtteranceId = null;
+                _activeVoiceTelemetryUtteranceId = null;
+                _transcriptBuffer = string.Empty;
+                activeVoice = _voiceSessionActive;
+                muted = _voiceMuted;
+            }
+        }
+
+        if (!matchedForeground)
+            return;
+
+        TryCancel(watchdogToCancel);
+        DiscardPendingSpeculative(reason: "asr_final_timeout", utteranceId: normUtt ?? normItem);
+        ClearPrefetchedFrame();
+        lock (_latencyGate)
+            _lastSpeechStoppedAtMonotonic = null;
+        _transcriptFeedback.Clear();
+
+        UpdateSnapshot(s => s with
+        {
+            State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
+            StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
+            LiveTranscript = string.Empty,
+            VoiceActive = activeVoice
+        });
+
+        if (activeVoice && !muted)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await FlushDeferredVoiceFragmentsIfNeededAsync(
+                        "asr_final_timeout",
+                        expectedWatchdogGeneration: capturedGen).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Never allow unobserved task exceptions from background timeout flush.
+                }
+            });
+        }
     }
 
     /// <summary>
