@@ -305,17 +305,22 @@ public sealed partial class AgentSession
     /// NEVER calling <c>Release()</c> on the revoked permit (PR #120 Round-1 P0 #1).
     /// Returns the captured turn epoch to scope asynchronous teardown.
     /// </summary>
-    internal long RevokePermitAndDetachBrakingHold(string? brakingUid)
+    internal long? RevokePermitAndDetachBrakingHold(string? brakingUid, Func<bool>? entryStillValid = null)
     {
         string? cleanUid = string.IsNullOrWhiteSpace(brakingUid) ? null : brakingUid.Trim();
         CancellationTokenSource? timerToCancel = null;
         CancellationTokenSource? stepCtsToCancel = null;
         CancellationTokenSource? promoCtsToCancel = null;
         List<TaskCompletionSource<bool>>? waitersToResume = null;
-        long capturedEpoch;
+        long? capturedEpoch;
 
         lock (_turnControlGate)
         {
+            // PR #129 R3 P1 #1: Re-verify voice generation inside _turnControlGate so a stale Final from a stopped
+            // voice session can NEVER brake or revoke a brand-new replacement turn!
+            if (entryStillValid is not null && !entryStillValid())
+                return null;
+
             _ = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel);
             if (_activeTurn is not null)
             {
@@ -567,7 +572,7 @@ public sealed partial class AgentSession
     /// Returns <see langword="true"/> if accepted onto an active turn (returns <see langword="false"/> if the turn
     /// is absent or already entered its terminal/budget-summary closure so caller submits a clean new turn).
     /// </summary>
-    internal bool EnqueueSteering(string text, string uid)
+    internal bool EnqueueSteering(string text, string uid, Func<bool>? entryStillValid = null)
     {
         string trimmed = (text ?? string.Empty).Trim();
         string cleanUid = string.IsNullOrWhiteSpace(uid) ? _telemetry.AllocateUtteranceId() : uid.Trim();
@@ -583,6 +588,11 @@ public sealed partial class AgentSession
 
         lock (_turnControlGate)
         {
+            // PR #129 R3 P1 #1: Re-verify voice generation inside _turnControlGate so a stale Final from a stopped
+            // voice session can NEVER steer or yield a newer replacement turn!
+            if (entryStillValid is not null && !entryStillValid())
+                return false;
+
             TurnRunState? active = _activeTurn;
             if (active is null || !active.AcceptingSteering || active.HardRevoked || active.Permit.IsRevoked)
                 return false;

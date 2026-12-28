@@ -655,8 +655,11 @@ public sealed partial class AgentSession
     private async Task<AgentTurnReport?> FlushDeferredVoiceFragmentsIfNeededAsync(
         string reason,
         ulong? expectedWatchdogGeneration = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<bool>? entryStillValid = null)
     {
+        if (entryStillValid is not null && !entryStillValid())
+            return null;
         lock (_voiceStateGate)
         {
             if (_disposed || !_voiceSessionActive || _voiceMuted || _voiceUtteranceActive || _awaitingVoiceUtteranceFinal)
@@ -668,15 +671,20 @@ public sealed partial class AgentSession
             return null;
 
         // Atomically claim the entire deferred batch under _turnControlGate (preserving exact original fragments
-        // so re-queuing on Utterance C preemption never drops earlier timestamps or utterance_ids!).
+        // so re-queuing on Utterance C preemption never drops earlier timestamps or utterance_ids!) and freeze
+        // claimedEpoch so a stale deferred replay can NEVER preempt an intervening Stop or replacement turn (R3 P1 #2).
         string? composedPrompt = null;
         IReadOnlyList<string> flushedUtteranceIds = [];
         List<UnactedVoiceFragment>? claimedFragments = null;
         int totalBuffered = 0;
+        long claimedEpoch = 0;
         lock (_turnControlGate)
         {
+            if (entryStillValid is not null && !entryStillValid())
+                return null;
             if (!_hasDeferredPreemptedVoiceFragments || _activeTurn is not null)
                 return null;
+            claimedEpoch = TurnEpoch;
 
             DateTimeOffset now = _clock();
             _unactedVoiceBuffer.PruneExpired(now);
@@ -744,7 +752,9 @@ public sealed partial class AgentSession
             promotedSpeculative: null,
             forceFreshCapture: false,
             explicitUtteranceIds: flushedUtteranceIds,
-            explicitVoiceFragments: claimedFragments).ConfigureAwait(false);
+            explicitVoiceFragments: claimedFragments,
+            entryStillValid: entryStillValid,
+            expectedEpochForFallback: claimedEpoch).ConfigureAwait(false);
     }
 
     public void OnVoicePartialTranscript(
@@ -1346,7 +1356,7 @@ public sealed partial class AgentSession
                         // PR #120 Round-2 P1: If the partial brake ALREADY revoked the old turn's permit while it's
                         // still unwinding, EnqueueSteering returns false — fall back cleanly to SubmitTurnCoreAsync
                         // so the revised compound Final is NEVER swallowed!
-                        if (EnqueueSteering(revisedTrimmed, normalizedItemId ?? _telemetry.AllocateUtteranceId()))
+                        if (EnqueueSteering(revisedTrimmed, normalizedItemId ?? _telemetry.AllocateUtteranceId(), entryStillValid))
                             return null;
                         return await SubmitTurnCoreAsync(
                             revisedTrimmed,
@@ -1548,7 +1558,7 @@ public sealed partial class AgentSession
 
             if (!HasActiveTurn)
             {
-                var flushed = await FlushDeferredVoiceFragmentsIfNeededAsync("empty_newer_final", expectedWatchdogGeneration: null, ct).ConfigureAwait(false);
+                var flushed = await FlushDeferredVoiceFragmentsIfNeededAsync("empty_newer_final", expectedWatchdogGeneration: null, ct, entryStillValid).ConfigureAwait(false);
                 if (flushed is not null)
                     return flushed;
 
@@ -1690,19 +1700,22 @@ public sealed partial class AgentSession
 
                 case VoiceRouteDecisionKind.Brake:
                 {
-                    // PR #120 Round-1 P0 #1: Synchronously revoke permit + detach braking UID under _turnControlGate
-                    // BEFORE interrupting — NEVER call ReleaseVoiceHold() which could open the commit barrier!
-                    long? brakingEpoch = RevokePermitAndDetachBrakingHold(normalizedItemId ?? immutableTelemetryUid);
-                    await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: brakingEpoch).ConfigureAwait(false);
+                    // PR #120 Round-1 P0 #1 + PR #129 R3 P1 #1: Re-verify voice generation inside _turnControlGate
+                    // before revoking permit — if the voice session was already stopped, drop cleanly without touching any new turn!
+                    long? brakingEpoch = RevokePermitAndDetachBrakingHold(normalizedItemId ?? immutableTelemetryUid, entryStillValid);
+                    if (brakingEpoch is { } validEpoch)
+                        await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: validEpoch).ConfigureAwait(false);
                     return null;
                 }
 
                 case VoiceRouteDecisionKind.Steer:
                 {
                     // Yield the active plan FIRST so releasing the hold can never race a queued commit-risk action!
-                    bool steered = EnqueueSteering(finalPrompt, immutableTelemetryUid);
+                    bool steered = EnqueueSteering(finalPrompt, immutableTelemetryUid, entryStillValid);
                     ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
                     if (steered)
+                        return null;
+                    if (entryStillValid is not null && !entryStillValid())
                         return null;
                     // Active turn finished just before EnqueueSteering — fall through cleanly to submit as new turn!
                     return await SubmitTurnCoreAsync(
@@ -1748,7 +1761,7 @@ public sealed partial class AgentSession
                 if (string.Equals(_activeVoiceTelemetryUtteranceId, immutableTelemetryUid, StringComparison.Ordinal))
                     _activeVoiceTelemetryUtteranceId = null;
             }
-            var flushedNoise = await FlushDeferredVoiceFragmentsIfNeededAsync("noise_newer_final", expectedWatchdogGeneration: null, ct).ConfigureAwait(false);
+            var flushedNoise = await FlushDeferredVoiceFragmentsIfNeededAsync("noise_newer_final", expectedWatchdogGeneration: null, ct, entryStillValid).ConfigureAwait(false);
             if (flushedNoise is not null)
                 return flushedNoise;
 
@@ -2556,8 +2569,10 @@ public sealed partial class AgentSession
 
         if (TurnEpoch != pending.TurnEpoch)
         {
+            // PR #129 R3 P1 #3: An intervening turn/stop already advanced TurnEpoch — discard stale Final cleanly
+            // instead of re-submitting and preempting the replacement turn!
             DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid).ConfigureAwait(false);
+            return null;
         }
 
         if (initialStatus == SpeculativeLaunchStatus.Skipped)
@@ -2567,7 +2582,7 @@ public sealed partial class AgentSession
                 if (ReferenceEquals(_pendingSpeculativeTurn, pending))
                     _pendingSpeculativeTurn = null;
             }
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid).ConfigureAwait(false);
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
         }
 
         // PR #53 Round-2 P1 fix: verify context invariants (app/window/display/memory) BEFORE strict text
@@ -2577,19 +2592,19 @@ public sealed partial class AgentSession
         {
             DiscardPendingSpeculative(reason: contextMiss, utteranceId: effectiveUid);
             ClearPrefetchedFrame();
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid).ConfigureAwait(false);
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
         }
 
         if (!PartialASRShadowEvaluator.MatchesForSpeculativePromotion(pending.PartialText, finalPrompt))
         {
             DiscardPendingSpeculative(reason: "text_mismatch", utteranceId: effectiveUid);
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid).ConfigureAwait(false);
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
         }
 
         if (initialStatus == SpeculativeLaunchStatus.Failed)
         {
             DiscardPendingSpeculative(reason: initialFailureReason ?? "speculative_failed", utteranceId: effectiveUid);
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid).ConfigureAwait(false);
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
         }
 
         double finalArrivedAtMonotonic = _monotonicNowProvider();

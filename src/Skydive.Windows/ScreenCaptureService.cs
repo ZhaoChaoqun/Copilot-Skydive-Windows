@@ -164,18 +164,21 @@ public sealed class ScreenCaptureService : IDisposable
         return string.Join("; ", parts);
     }
 
-    internal static double GetMonitorDpiScale(nint hMonitor) => TryGetMonitorDpiScale(hMonitor);
-
-    private static double TryGetMonitorDpiScale(nint hMonitor)
+    internal static double? TryGetMonitorDpiScaleExact(nint hMonitor)
     {
+        if (hMonitor == nint.Zero)
+            return null;
         try
         {
             if (GetDpiForMonitor(hMonitor, 0 /* MDT_EFFECTIVE_DPI */, out uint dpiX, out _) == 0 && dpiX >= 72)
                 return dpiX / 96.0;
         }
         catch { }
-        return 1.0;
+        return null;
     }
+
+    private static double TryGetMonitorDpiScale(nint hMonitor) =>
+        TryGetMonitorDpiScaleExact(hMonitor) ?? 1.0;
 
     public static bool ApplyOverlayCaptureAffinity(nint hwnd, bool capturable)
     {

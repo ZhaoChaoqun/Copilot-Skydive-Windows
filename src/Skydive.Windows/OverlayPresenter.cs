@@ -814,9 +814,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             : Task.FromResult(false);
     }
 
-    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds) => RemoveShapeGroup(shapeIds, desktopOnly: false, displayHandle: null);
+    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds) => RemoveShapeGroup(shapeIds, desktopOnly: false, displayHandle: null, exactDisplayMatch: false);
 
-    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds, bool desktopOnly, nint? displayHandle = null)
+    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds, bool desktopOnly, nint? displayHandle = null, bool exactDisplayMatch = false)
     {
         if (_disposed || shapeIds is null || shapeIds.Count == 0 ||
             _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
@@ -824,15 +824,15 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             return false;
         }
 
-        _inkLayer.RemoveStrokesById(shapeIds, displayHandle, desktopOnly: desktopOnly);
-        return _canvas?.RemoveShapeGroup(shapeIds, desktopOnly: desktopOnly, displayHandle: displayHandle) ?? false;
+        _inkLayer.RemoveStrokesById(shapeIds, displayHandle, desktopOnly: desktopOnly, exactDisplayMatch: exactDisplayMatch);
+        return _canvas?.RemoveShapeGroup(shapeIds, desktopOnly: desktopOnly, displayHandle: displayHandle, exactDisplayMatch: exactDisplayMatch) ?? false;
     }
 
-    public bool RemoveLabel(string labelId) => RemoveLabel(labelId, source: null, desktopOnly: false, displayHandle: null);
+    public bool RemoveLabel(string labelId) => RemoveLabel(labelId, source: null, desktopOnly: false, displayHandle: null, exactDisplayMatch: false);
 
-    public bool RemoveLabel(string labelId, FloatingLabelSource? source) => RemoveLabel(labelId, source, desktopOnly: false, displayHandle: null);
+    public bool RemoveLabel(string labelId, FloatingLabelSource? source) => RemoveLabel(labelId, source, desktopOnly: false, displayHandle: null, exactDisplayMatch: false);
 
-    public bool RemoveLabel(string labelId, FloatingLabelSource? source, bool desktopOnly, nint? displayHandle = null)
+    public bool RemoveLabel(string labelId, FloatingLabelSource? source, bool desktopOnly, nint? displayHandle = null, bool exactDisplayMatch = false)
     {
         if (_disposed || string.IsNullOrWhiteSpace(labelId) ||
             _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
@@ -844,12 +844,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (source is null or FloatingLabelSource.Ink)
         {
             _pillContrastCache.TryRemove(trimmed, out _);
-            if (displayHandle is { } d && d != 0)
-                _inkLayer.RemoveTextsBySyncIds(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { trimmed }, d);
+            if (exactDisplayMatch || (displayHandle is { } d && d != 0))
+                _inkLayer.RemoveTextsBySyncIds(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { trimmed }, displayHandle, exactDisplayMatch: exactDisplayMatch);
             else
                 _inkLayer.RemoveTextBySyncId(trimmed);
         }
-        return _canvas?.RemoveLabel(trimmed, source, desktopOnly: desktopOnly, displayHandle: displayHandle) ?? false;
+        return _canvas?.RemoveLabel(trimmed, source, desktopOnly: desktopOnly, displayHandle: displayHandle, exactDisplayMatch: exactDisplayMatch) ?? false;
     }
 
     public bool ProjectStreamingInkText1(Guid streamingId, PartialInkText1Preview preview, CapturedFrame? activeFrame)
@@ -1104,7 +1104,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (result.RemovedLabelIds.Count > 0)
         {
             var idSet = new HashSet<string>(result.RemovedLabelIds, StringComparer.OrdinalIgnoreCase);
-            _inkLayer.RemoveTextsBySyncIds(idSet, displayHandle);
+            _inkLayer.RemoveTextsBySyncIds(idSet, displayHandle, exactDisplayMatch: exactDisplayMatch);
             foreach (string id in result.RemovedLabelIds)
                 _pillContrastCache.TryRemove(id, out _);
         }
@@ -1956,7 +1956,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     {
         if (ShapeGroupDismissed is { } handler)
             handler(shapeIds);
-        else if (RemoveShapeGroup(shapeIds, desktopOnly: true, displayHandle: displayHandle))
+        else if (RemoveShapeGroup(shapeIds, desktopOnly: true, displayHandle: displayHandle, exactDisplayMatch: true))
             SyncOverlayState();
     }
 
@@ -1970,14 +1970,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     {
         if (source is not null)
         {
-            if (RemoveLabel(labelId, source, desktopOnly: true, displayHandle: displayHandle))
+            if (RemoveLabel(labelId, source, desktopOnly: true, displayHandle: displayHandle, exactDisplayMatch: true))
                 SyncOverlayState();
             LabelDismissed?.Invoke(labelId);
             return;
         }
         if (LabelDismissed is { } handler)
             handler(labelId);
-        else if (RemoveLabel(labelId, source: null, desktopOnly: true, displayHandle: displayHandle))
+        else if (RemoveLabel(labelId, source: null, desktopOnly: true, displayHandle: displayHandle, exactDisplayMatch: true))
             SyncOverlayState();
     }
 

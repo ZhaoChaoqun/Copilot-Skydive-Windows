@@ -803,23 +803,25 @@ public sealed class DesktopAgentHost : IDisposable
 
     public Task EmergencyStopAsync(string reason = "user_emergency_stop")
     {
-        // PR #129 R2 P1 #1/#2:
+        // PR #129 R3 P1 #4/#5:
         // 1) Synchronously freeze voice forwarding BEFORE returning so no late Final can pass admission;
-        // 2) Synchronously snapshot busy state, revoke active ExecutionPermit, and advance TurnEpoch WITHOUT
-        //    holding _sync or calling Dispatcher.Invoke (eliminating both AB-BA deadlock and busy->idle misclassification!);
-        // 3) Complete scoped async teardown strictly outside _sync using the frozen hadActiveTask + stopEpoch!
+        // 2) If a previous emergency stop is still draining voice teardown AND a brand-new turn started since then,
+        //    DO NOT coalesce onto the stale stop — synchronously detach/revoke the new turn right now!
+        // 3) Synchronously detach active turn, record interrupted external actions & trajectory, revoke ExecutionPermit,
+        //    and advance TurnEpoch WITHOUT holding _sync or calling Dispatcher.Invoke (zero AB-BA deadlock!).
         _voiceForwardingGate.DisableAndAdvance();
 
         CancellationTokenSource? voiceCtsToCancel = null;
         Task? existingTask = null;
         bool hadVoice = false;
         long stopCueGen = 0;
+        bool hasNewWorkToInterrupt = _session?.HasActiveWorkForStop ?? false;
         var stopTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         lock (_sync)
         {
             voiceCtsToCancel = _voiceCts;
-            if (_activeEmergencyStopTask is { IsCompleted: false } existing)
+            if (_activeEmergencyStopTask is { IsCompleted: false } existing && !hasNewWorkToInterrupt && !_voiceActive && _voiceClient == null)
             {
                 existingTask = existing;
             }
@@ -837,9 +839,8 @@ public sealed class DesktopAgentHost : IDisposable
             return existingTask;
         }
 
-        (bool hadActiveTask, long stopEpoch) = _session is not null
-            ? _session.BeginEmergencyInterruptSynchronously(reason)
-            : (false, 0L);
+        AgentSession.EmergencyInterruptToken? interruptToken = _session?.BeginEmergencyInterruptSynchronously(reason);
+        bool hadActiveTask = interruptToken?.HadActiveWork ?? false;
 
         try { voiceCtsToCancel?.Cancel(); } catch { }
 
@@ -847,7 +848,7 @@ public sealed class DesktopAgentHost : IDisposable
         {
             try
             {
-                await ExecuteEmergencyStopCoreAsync(reason, hadVoice, hadActiveTask, stopEpoch, stopCueGen).ConfigureAwait(false);
+                await ExecuteEmergencyStopCoreAsync(reason, hadVoice, hadActiveTask, interruptToken, stopCueGen).ConfigureAwait(false);
                 stopTcs.TrySetResult();
             }
             catch (Exception ex)
@@ -867,12 +868,17 @@ public sealed class DesktopAgentHost : IDisposable
         return stopTcs.Task;
     }
 
-    private async Task ExecuteEmergencyStopCoreAsync(string reason, bool hadVoice, bool hadActiveTask, long stopEpoch, long stopCueGen)
+    private async Task ExecuteEmergencyStopCoreAsync(
+        string reason,
+        bool hadVoice,
+        bool hadActiveTask,
+        AgentSession.EmergencyInterruptToken? interruptToken,
+        long stopCueGen)
     {
         InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
         _prewarmCoordinator?.CancelAllPrewarmTasks();
-        if (_session != null)
-            await _session.InterruptScopedAsync(reason, stopEpoch).ConfigureAwait(false);
+        if (_session != null && interruptToken is not null)
+            await _session.CompleteEmergencyInterruptAsync(interruptToken, reason).ConfigureAwait(false);
         // PR #129: Interrupting an active turn preserves desktop annotations so answer cards stay readable;
         // stopping an idle voice session clears desktop annotations via ClearDesktopAnnotationsByUser().
         await StopVoiceAsync(playCue: false, clearDesktopAnnotations: !hadActiveTask).ConfigureAwait(false);

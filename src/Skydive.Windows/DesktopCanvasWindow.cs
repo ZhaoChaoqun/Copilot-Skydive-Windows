@@ -377,7 +377,7 @@ public sealed class DesktopCanvasWindow : Window
     /// first and only falling back to other displays if no match exists on the active display
     /// (aligned 1:1 with macOS PR #40 Issue #34 multi-display isolation).
     /// </summary>
-    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds, bool pushUndo = true, bool desktopOnly = false, nint? displayHandle = null) => RunOnUi(() =>
+    public bool RemoveShapeGroup(IReadOnlySet<string> shapeIds, bool pushUndo = true, bool desktopOnly = false, nint? displayHandle = null, bool exactDisplayMatch = false) => RunOnUi(() =>
     {
         if (shapeIds is null || shapeIds.Count == 0)
             return false;
@@ -389,15 +389,17 @@ public sealed class DesktopCanvasWindow : Window
             return false;
 
         bool ScopeOk(ShapeSceneItem s) => !desktopOnly || string.IsNullOrWhiteSpace(s.CanvasId);
-        bool explicitDisplay = displayHandle is { } d && d != 0;
-        nint targetDisplay = explicitDisplay ? displayHandle!.Value : _activeDisplayHandle;
+        bool explicitDisplay = exactDisplayMatch || (displayHandle is { } d && d != 0);
+        nint targetDisplay = displayHandle is { } dh && dh != 0 ? dh : (exactDisplayMatch ? 0 : _activeDisplayHandle);
 
         bool anyRemoved = false;
-        if (targetDisplay != 0)
+        if (exactDisplayMatch || targetDisplay != 0)
         {
-            bool DisplayMatches(ShapeSceneItem s) => explicitDisplay
-                ? s.DisplayHandle == targetDisplay
-                : (s.DisplayHandle == targetDisplay || s.DisplayHandle is null || s.DisplayHandle.Value == 0);
+            bool DisplayMatches(ShapeSceneItem s) => exactDisplayMatch
+                ? (s.DisplayHandle ?? 0) == targetDisplay
+                : (explicitDisplay
+                    ? s.DisplayHandle == targetDisplay
+                    : (s.DisplayHandle == targetDisplay || s.DisplayHandle is null || s.DisplayHandle.Value == 0));
             bool activeMatch = _shapes.Any(s => ScopeOk(s) && normalized.Contains(s.Id) && DisplayMatches(s));
             if (activeMatch)
             {
@@ -428,7 +430,7 @@ public sealed class DesktopCanvasWindow : Window
     /// Removes a dismissed floating label / ink text1 pill by ID, optional source, desktop-only scope, and optional
     /// explicit display handle so same-ID `.drawing`/`.ink` or multi-display/canvas labels never cross-delete.
     /// </summary>
-    public bool RemoveLabel(string labelId, FloatingLabelSource? source = null, bool desktopOnly = false, nint? displayHandle = null) => RunOnUi(() =>
+    public bool RemoveLabel(string labelId, FloatingLabelSource? source = null, bool desktopOnly = false, nint? displayHandle = null, bool exactDisplayMatch = false) => RunOnUi(() =>
     {
         if (string.IsNullOrWhiteSpace(labelId))
             return false;
@@ -439,17 +441,19 @@ public sealed class DesktopCanvasWindow : Window
             string.Equals(l.Id, trimmed, StringComparison.OrdinalIgnoreCase) &&
             (source is null || l.Source == source.Value);
 
-        bool explicitDisplay = displayHandle is { } d && d != 0;
-        nint targetDisplay = explicitDisplay ? displayHandle!.Value : _activeDisplayHandle;
+        bool explicitDisplay = exactDisplayMatch || (displayHandle is { } d && d != 0);
+        nint targetDisplay = displayHandle is { } dh && dh != 0 ? dh : (exactDisplayMatch ? 0 : _activeDisplayHandle);
 
         int idx = -1;
-        if (targetDisplay != 0)
+        if (exactDisplayMatch || targetDisplay != 0)
         {
             idx = _labels.FindLastIndex(l =>
                 Matches(l) &&
-                (explicitDisplay
-                    ? l.DisplayHandle == targetDisplay
-                    : (l.DisplayHandle == targetDisplay || l.DisplayHandle is null || l.DisplayHandle.Value == 0)));
+                (exactDisplayMatch
+                    ? (l.DisplayHandle ?? 0) == targetDisplay
+                    : (explicitDisplay
+                        ? l.DisplayHandle == targetDisplay
+                        : (l.DisplayHandle == targetDisplay || l.DisplayHandle is null || l.DisplayHandle.Value == 0))));
         }
         if (idx < 0 && !explicitDisplay)
             idx = _labels.FindLastIndex(Matches);
@@ -984,14 +988,18 @@ public sealed class DesktopCanvasWindow : Window
 
     private double GetActiveMonitorDpiScaleOnUi(nint displayHandle)
     {
-        if (displayHandle != 0)
-        {
-            double monitorScale = ScreenCaptureService.GetMonitorDpiScale(displayHandle);
-            if (double.IsFinite(monitorScale) && monitorScale >= 0.75)
-                return monitorScale;
-        }
         var (m11, m22) = GetDeviceToDipScaleOnUi();
-        double avg = (m11 + m22) * 0.5;
+        return GetActiveMonitorDpiScaleOnUi(displayHandle, m11, m22);
+    }
+
+    private static double GetActiveMonitorDpiScaleOnUi(nint displayHandle, double fallbackM11, double fallbackM22)
+    {
+        if (ScreenCaptureService.TryGetMonitorDpiScaleExact(displayHandle) is { } monitorScale &&
+            double.IsFinite(monitorScale) && monitorScale >= 0.75)
+        {
+            return monitorScale;
+        }
+        double avg = (fallbackM11 + fallbackM22) * 0.5;
         return avg > 0 ? 1.0 / avg : 1.0;
     }
 
@@ -3185,7 +3193,7 @@ public sealed class DesktopCanvasWindow : Window
     private FloatingLabelResolvedLayout ResolveLabelLayoutPhysicalOnUi(LabelSceneItem item, double m11, double m22)
     {
         // PR #129 R2 P2 #3: Share exact target-monitor effective DPI across WPF rendering, hover hit-test, and platter containment!
-        double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle);
+        double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
         var (baseSize, _) = ResolveTypography(item.Style);
         double fontSize = item.Size is > 0 && double.IsFinite(item.Size.Value)
             ? Math.Clamp(item.Size.Value, 8.0, 120.0)
@@ -3279,14 +3287,20 @@ public sealed class DesktopCanvasWindow : Window
             ? defaultTextColor
             : ParseOverlayColor(item.Color, defaultTextColor);
 
+        // PR #129 R3 P2 #2: Align rendered font size and pill padding in WPF HWND DIP space with the target monitor's
+        // effective DPI scale used by ResolveLabelLayoutPhysicalOnUi / InkCloseHitTester (renderScale == 1.0 on equal DPI!).
+        double targetDpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
+        double renderScale = Math.Max(0.5, targetDpiScale * ((m11 + m22) * 0.5));
+        double renderedFontSize = fontSize * renderScale;
+
         // Unified taskbar- and platter-safe MaxWidth from FloatingLabelLayoutResolver (macOS PR #109).
-        double maxTextWidth = Math.Max(48.0, layout.MaxTextWidth * m11);
+        double maxTextWidth = Math.Max(48.0 * renderScale, layout.MaxTextWidth * m11);
         string displayText = item.IsStreaming && string.IsNullOrEmpty(item.Text) ? " " : item.Text;
         var textBlock = new TextBlock
         {
             Text = displayText,
             FontFamily = UiFontFamily,
-            FontSize = fontSize,
+            FontSize = renderedFontSize,
             FontWeight = fontWeight,
             Foreground = new SolidColorBrush(textColor),
             TextWrapping = TextWrapping.Wrap,
@@ -3336,14 +3350,14 @@ public sealed class DesktopCanvasWindow : Window
                 borderColor = Color.FromArgb(0x55, 0xFF, 0xFF, 0xFF);
             }
 
-            // PR #109 + #131 Round-1: Single source of truth for pill padding shared with FloatingLabelLayoutResolver
-            // and InkCloseHitTester so layout clamping, hover-close hit bounds, and WPF rendering NEVER diverge!
-            var (padX, padY) = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, fontSize, scale: 1.0);
+            // PR #109 + #131 Round-1 + #129 R3 P2 #2: Single source of truth for pill padding scaled identically to
+            // ResolveLabelLayoutPhysicalOnUi & InkCloseHitTester across mixed-DPI monitors!
+            var (padX, padY) = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, renderedFontSize, scale: renderScale);
             double corner;
             UIElement pillContent = textBlock;
             if (item.IsInkText)
             {
-                double singleLinePillH = Math.Max(28.0, fontSize * 1.35 + padY * 2.0);
+                double singleLinePillH = Math.Max(28.0 * renderScale, renderedFontSize * 1.35 + padY * 2.0);
                 double settledPillW = Math.Max(44.0, layout.EstimatedWidth * m11);
                 double settledPillH = Math.Max(singleLinePillH, layout.EstimatedHeight * m22);
                 int charCount = Math.Max(1, displayText.Length);

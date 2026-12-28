@@ -1229,18 +1229,26 @@ public sealed class InkLayerEngine
         }
     }
 
-    public bool RemoveTextsBySyncIds(IReadOnlySet<string> syncIds, nint? displayHandle = null)
+    public bool RemoveTextsBySyncIds(IReadOnlySet<string> syncIds, nint? displayHandle = null, bool exactDisplayMatch = false)
     {
         if (syncIds is null || syncIds.Count == 0)
             return false;
         lock (_gate)
         {
             bool any = false;
-            bool filterDisplay = displayHandle is { } d && d != 0;
+            nint targetDisplay = displayHandle ?? 0;
+            bool filterDisplay = exactDisplayMatch || targetDisplay != 0;
             foreach (var (disp, st) in _statesByDisplay)
             {
-                if (filterDisplay && disp != displayHandle!.Value && disp != 0)
+                if (exactDisplayMatch)
+                {
+                    if (disp != targetDisplay)
+                        continue;
+                }
+                else if (filterDisplay && disp != targetDisplay && disp != 0)
+                {
                     continue;
+                }
                 if (st.Texts.RemoveAll(t => string.IsNullOrWhiteSpace(t.CanvasId) && syncIds.Contains(t.SyncId)) > 0)
                     any = true;
                 if (_stashedTextsByStreamingId.TryGetValue(disp, out var stashMap))
@@ -1263,18 +1271,26 @@ public sealed class InkLayerEngine
         }
     }
 
-    public bool RemoveStrokesById(IReadOnlySet<string> ids, nint? displayHandle = null, bool desktopOnly = false)
+    public bool RemoveStrokesById(IReadOnlySet<string> ids, nint? displayHandle = null, bool desktopOnly = false, bool exactDisplayMatch = false)
     {
         if (ids is null || ids.Count == 0)
             return false;
         lock (_gate)
         {
             bool any = false;
-            bool filterDisplay = displayHandle is { } d && d != 0;
+            nint targetDisplay = displayHandle ?? 0;
+            bool filterDisplay = exactDisplayMatch || targetDisplay != 0;
             foreach (var (disp, st) in _statesByDisplay)
             {
-                if (filterDisplay && disp != displayHandle!.Value && disp != 0)
+                if (exactDisplayMatch)
+                {
+                    if (disp != targetDisplay)
+                        continue;
+                }
+                else if (filterDisplay && disp != targetDisplay && disp != 0)
+                {
                     continue;
+                }
                 if (st.Strokes.RemoveAll(s => ids.Contains(s.Id) && (!desktopOnly || string.IsNullOrWhiteSpace(s.CanvasId))) > 0)
                     any = true;
             }

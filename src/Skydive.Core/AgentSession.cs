@@ -4987,21 +4987,55 @@ public sealed partial class AgentSession : IDisposable
         }
     }
 
-    /// <summary>
-    /// Synchronously freezes busy state, revokes any active turn's ExecutionPermit, cancels its CTS, cancels in-flight
-    /// speculative promotion, and advances TurnEpoch WITHOUT touching any UI Dispatcher (zero AB-BA deadlock risk; PR #129 R2 P1 #2).
-    /// </summary>
-    public (bool HadActiveWork, long RevokedEpoch) BeginEmergencyInterruptSynchronously(string reason = "user_emergency_stop")
+    public sealed class EmergencyInterruptToken
     {
+        internal EmergencyInterruptToken(
+            bool hadActiveWork,
+            long revokedEpoch,
+            object? detachedTurn,
+            Guid? promotedToCancel,
+            ulong? cancelBarrierGeneration)
+        {
+            HadActiveWork = hadActiveWork;
+            RevokedEpoch = revokedEpoch;
+            DetachedTurn = detachedTurn;
+            PromotedToCancel = promotedToCancel;
+            CancelBarrierGeneration = cancelBarrierGeneration;
+        }
+
+        public bool HadActiveWork { get; }
+        public long RevokedEpoch { get; }
+        internal object? DetachedTurn { get; }
+        internal Guid? PromotedToCancel { get; }
+        internal ulong? CancelBarrierGeneration { get; }
+    }
+
+    /// <summary>
+    /// Synchronously freezes busy state, detaches any active turn, records interrupted external actions and memory
+    /// trajectory, revokes its ExecutionPermit, cancels its CTS, cancels in-flight speculative promotion, and advances
+    /// TurnEpoch WITHOUT touching any UI Dispatcher (zero AB-BA deadlock, zero lost action summaries; PR #129 R3 P1 #5).
+    /// </summary>
+    public EmergencyInterruptToken BeginEmergencyInterruptSynchronously(string reason = "user_emergency_stop")
+    {
+        ClearAllPartialBrakes(markResolved: true);
+
         TurnRunState? active;
         List<TaskCompletionSource<bool>>? permitWaiters = null;
         CancellationTokenSource? stepCtsToCancel = null;
+        Guid? promotedToCancel;
+        ulong? cancelBarrierGeneration;
         bool hadActive;
         long newEpoch;
+
         lock (_turnControlGate)
         {
             hadActive = _activeTurn is not null || IsPromotingSpeculative || HasPendingSpeculativeTurnForTesting;
-            newEpoch = _epochCoordinator.Advance();
+            _unactedVoiceBuffer.Clear();
+            _activeTurnRawVoicePrompt = null;
+            _activeTurnVoiceUtteranceId = null;
+            _activeTurnVoiceFragments = null;
+            _activeTurnStartedAtUtc = null;
+
             active = _activeTurn;
             if (active is not null)
             {
@@ -5010,14 +5044,77 @@ public sealed partial class AgentSession : IDisposable
                 active.InterruptReason ??= reason;
                 permitWaiters = active.Permit.RevokeDetachingWaiters();
                 stepCtsToCancel = active.StepCts;
+                _ = HandleInterruptedExternalActionsIfNeeded(active);
+                RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
+                _activeTurn = null;
             }
+
+            promotedToCancel = _activePromotedSpeculativeId;
+            _activePromotedSpeculativeId = null;
+            _focusDriftedDuringVoiceHold = false;
+            cancelBarrierGeneration = _model.ReserveResponseGeneration();
+            _activeResponseGeneration = cancelBarrierGeneration;
+            newEpoch = _epochCoordinator.Advance();
         }
+
         ExecutionPermit.ResumeWaiters(permitWaiters);
+        ReleaseVoiceHolds(discard: true);
         TryCancel(stepCtsToCancel);
         if (active is not null)
             TryCancel(active.Cts);
         CancelSpeculativePromotionInFlight();
-        return (hadActive, newEpoch);
+
+        return new EmergencyInterruptToken(hadActive, newEpoch, active, promotedToCancel, cancelBarrierGeneration);
+    }
+
+    /// <summary>
+    /// Completes asynchronous teardown for a synchronously detached <see cref="EmergencyInterruptToken"/> without
+    /// ever clobbering a newer turn that may have started after <see cref="EmergencyInterruptToken.RevokedEpoch"/>.
+    /// </summary>
+    public async Task CompleteEmergencyInterruptAsync(EmergencyInterruptToken token, string reason = "user_emergency_stop")
+    {
+        ArgumentNullException.ThrowIfNull(token);
+        var active = token.DetachedTurn as TurnRunState;
+
+        if (TurnEpoch == token.RevokedEpoch)
+        {
+            DiscardPendingSpeculative(reason: "cancelled");
+            CancelSpeechStoppedWatchdog();
+            ResetStreamingPreviewState();
+            _overlayProjector.CancelAllStreamingInkTextsSafe();
+            ResetTurnLatencyMilestones();
+            ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: !token.HadActiveWork);
+        }
+
+        if (active is not null)
+            FinishTurnVisualActions(active, interrupted: true);
+        else if (TurnEpoch == token.RevokedEpoch)
+            FinishTurnVisualActions(null, interrupted: true);
+
+        if (token.PromotedToCancel is { } promId)
+            await _model.CancelPromotedSpeculativeResponseAsync(promId).ConfigureAwait(false);
+        else
+            _model.CancelInFlightTurn(token.CancelBarrierGeneration);
+
+        if (TurnEpoch == token.RevokedEpoch)
+        {
+            if (_desktop.HeldInputs.Count > 0)
+                await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+
+            await SafeHideAgentCursorAsync().ConfigureAwait(false);
+
+            _telemetry.RecordEvent("turn.interrupted", active?.TurnId ?? Snapshot.TurnId, new Dictionary<string, object?>
+            {
+                ["reason"] = reason
+            });
+
+            UpdateSnapshot(s => s with
+            {
+                State = AgentSessionState.Interrupted,
+                StatusText = $"Interrupted ({reason})",
+                HeldInputs = _desktop.HeldInputs.ToArray()
+            });
+        }
     }
 
     public Task InterruptScopedAsync(string reason, long expectedTurnEpoch) =>

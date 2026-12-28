@@ -323,8 +323,8 @@ internal static class V132InkClusterPlatterClearTests
         var activeForSync = session.SubmitTurnAsync("Running task", fromVoice: false, CancellationToken.None);
         await model.TurnStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        var (hadWorkSync, revokedEpoch) = session.BeginEmergencyInterruptSynchronously("test_emergency");
-        await session.InterruptScopedAsync("test_emergency", revokedEpoch);
+        var emergencyToken = session.BeginEmergencyInterruptSynchronously("test_emergency");
+        await session.CompleteEmergencyInterruptAsync(emergencyToken, "test_emergency");
         await activeForSync.WaitAsync(TimeSpan.FromSeconds(5));
 
         int callsBeforeStale = model.CapturedUserTexts.Count;
@@ -334,11 +334,11 @@ internal static class V132InkClusterPlatterClearTests
             itemId: "late_1",
             ct: CancellationToken.None,
             entryStillValid: () => false);
-        check(hadWorkSync &&
+        check(emergencyToken.HadActiveWork &&
               overlay.HasAnnotations &&
               staleReport is null &&
               model.CapturedUserTexts.Count == callsBeforeStale,
-            "v1.32 PR#129 R2 P1#1-#3: BeginEmergencyInterruptSynchronously freezes busy state & revokes immediately while entryStillValid blocks late voice Finals");
+            "v1.32 PR#129 R2/R3 P1#1-#5: BeginEmergencyInterruptSynchronously atomically detaches turn & preserves summaries while entryStillValid blocks late voice Finals");
     }
 
     private sealed class MockClearableOverlay : IOverlayPresenter
