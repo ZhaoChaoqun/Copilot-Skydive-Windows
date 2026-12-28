@@ -1,5 +1,6 @@
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -2695,6 +2696,68 @@ internal static class DesktopAgentChecks
                 $"The final permit check refuses Return on a missing, replaced or relocated target ({lost})");
         }
         currentFocus = originalFocus;
+        var document = (TextAction)SkydiveWireProtocol.ParseAppActionJson(
+            """{"command":"text","text":"C:\\new\\draft\n\tsecond 🚀  "}""").Action;
+        nint edit = 0;
+        actions.DocumentEditForTesting = () => edit;
+        int beforeDocument = events.Count;
+        using (ExecutionPermit.PushCurrent(permit, permit.Revision, originalFocus))
+        {
+            var unknownEditor = await actions.TypeTextAsync(document, ct);
+            edit = 1101;
+            var search = await actions.TypeTextAsync(document, ct, expectedForegroundHwnd: originalFocus.WindowHandle);
+            var raw = await actions.TypeTextAsync(document.Literal, ct);
+            Check(unknownEditor.Code == "input.document_target_required" && search.Code == unknownEditor.Code &&
+                  raw.Code == "input.invalid_text" && events.Count == beforeDocument &&
+                  ActionGate.IsWritableDocumentEdit("RichEditD2DPT", 4) &&
+                  !ActionGate.IsWritableDocumentEdit("Edit", 0) && !ActionGate.IsWritableDocumentEdit("Edit", 0x24) &&
+                  !ActionGate.IsWritableDocumentEdit("RichEdit50W", 0x804) && !ActionGate.IsWritableDocumentEdit("Browser", 4),
+                "Document text fails before any post on unverified, search, single-line, password and read-only targets");
+        }
+        permit.Hold();
+        using (ExecutionPermit.PushCurrent(permit, permit.Revision, originalFocus))
+        {
+            bool blocked = false;
+            try { await actions.TypeTextAsync(document, ct); }
+            catch (WithheldBeforeDispatchException ex) { blocked = ex.CommitRisk; }
+            Check(blocked && events.Count == beforeDocument, "A live voice hold blocks the entire document, including its first character");
+        }
+        permit.Release();
+        using (ExecutionPermit.PushCurrent(permit, permit.Revision, originalFocus))
+        {
+            var sent = await actions.TypeTextAsync(document, ct);
+            var packets = events.Skip(beforeDocument).ToList();
+            string posted = new(packets.Where(p => !p.IsKeyUp).Select(p => (char)p.ScanCode).ToArray());
+            Check(sent.Ok && packets.Count == document.Literal.Length * 2 &&
+                  packets.All(p => p.IsKeyboard && p.IsUnicode && p.VirtualKey == 0) &&
+                  posted == "C:\\new\\draft\r\tsecond 🚀  ",
+                "Verified document input emits literal Unicode packets, never Return/Tab virtual keys or paste chords");
+        }
+        var longDocument = (TextAction)SkydiveWireProtocol.ParseAppActionJson(
+            JsonSerializer.Serialize(new { command = "text", text = new string('x', 32) + "\nsecond" })).Action;
+        foreach (bool moveFocus in new[] { true, false })
+        {
+            int before = events.Count;
+            edit = 1101;
+            afterPost = () =>
+            {
+                if (moveFocus)
+                    edit = 1102;
+                else
+                {
+                    permit.Hold();
+                    permit.Release();
+                }
+            };
+            using var scope = ExecutionPermit.PushCurrent(permit, permit.Revision, originalFocus);
+            bool partial = false;
+            try { await actions.TypeTextAsync(longDocument, ct); }
+            catch (PartiallyDispatchedOutcomeUnknownException) { partial = true; }
+            Check(partial && events.Count == before + 64 && events.Skip(before).All(e => e.ScanCode == 'x'),
+                $"A {(moveFocus ? "same-window editor switch" : "voice pause/resume cycle")} stops before the newline without replaying the prefix");
+        }
+        actions.DocumentEditForTesting = null;
+        afterPost = null;
         using (ExecutionPermit.PushCurrent(permit, permit.Revision))
         {
             afterPost = () => permit.AddBlocker(ExecutionBlocker.PendingApproval);

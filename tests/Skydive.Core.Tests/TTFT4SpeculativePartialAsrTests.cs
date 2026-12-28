@@ -38,6 +38,7 @@ public static class TTFT4SpeculativePartialAsrTests
         await TestItemIdCancellationHygieneLockedActiveUtteranceIdAndLateEmptyProtectionAsync(check);
         await TestHygiene2EmptyAsrCompletedClearsTranscribingHudBackToListeningEndToEndAsync(check);
         await TestHygiene3ResponseIncompleteDiscardsHalfLineAndRedactsPreviewAsync(check);
+        await TestDocumentRecoveryAsync(check);
         await TestCancelledPromotionDoesNotCancelTurnBAndExistentialResponseGenerationAsync(check);
         await TestPromoteAfterItemCompactionRollsBackOnCancelAndNormalPrematureEofThrowsAsync(check);
     }
@@ -710,6 +711,47 @@ public static class TTFT4SpeculativePartialAsrTests
               Convert.ToInt32(discardEvent.Fields["discarded_chars"]) == 5 &&
               string.Equals(discardEvent.Fields["discarded_preview"]?.ToString(), "<redacted:5>", StringComparison.Ordinal),
             "TTFT-4 Hygiene 3: response.incomplete discards truncated trailing half-line command without executing and redacts preview when KeepTelemetryText=false");
+    }
+
+    private static async Task TestDocumentRecoveryAsync(Action<bool, string> check)
+    {
+        foreach (var (name, head, tail, incomplete) in new[]
+        {
+            ("spilled Markdown", "text # Draft\n", "private body\nhotkey ctrl+s\npress enter\ndone\n", false),
+            ("bare text", "text\n", "private body\npress enter\n", false),
+            ("open block", "text <<END_TEXT\n", "private body\npress return", true),
+            ("pending line", "text private body\n", "press ret", true),
+            ("truncated reply after submit", "text private body\n", "press return\n", true)
+        })
+        {
+            int calls = 0;
+            var handler = new StreamingStubHandler((_, _) => ++calls == 1
+                ? StaticSseResponse(
+                    """{"type":"response.created","response":{"id":"r_text"}}""",
+                    Delta(head), Delta(tail[..5]), Delta(tail[5..]),
+                    incomplete
+                        ? """{"type":"response.incomplete","response":{"id":"r_text","status":"incomplete"}}"""
+                        : """{"type":"response.completed","response":{"id":"r_text","status":"completed"}}""")
+                : StaticSseResponse(
+                    """{"type":"response.created","response":{"id":"r_retry"}}""",
+                    Delta("say \"Recovered\"\ndone\n"),
+                    """{"type":"response.completed","response":{"id":"r_retry","status":"completed"}}"""));
+            using var terra = new TerraResponsesClient(FakeConnection, handler);
+            var desktop = new ControllableDesktop();
+            var telemetry = new RecordingTelemetry();
+            using var session = new AgentSession(terra, SkydiveWireProtocol.Default, desktop,
+                new NullOverlay(), telemetry, new NullArchive(), new NullMemory(),
+                new AgentSessionOptions { EnableInterCommandPacing = false, KeepTelemetryText = false });
+            var narration = new List<ProseNarrationEvent>();
+            session.NarrationUpdated += narration.Add;
+            var result = await session.SubmitTurnAsync("Write the draft", fromVoice: false);
+            check(result.Completed && result.FinalSay == "Recovered" && calls == 2 &&
+                  desktop.ExecutedTools.Count == 0 && desktop.CaptureCount >= 2 &&
+                  narration.All(e => string.IsNullOrEmpty(e.Text) || e.Text == "Recovered") &&
+                  telemetry.Events.Count(e => e.Type == "wire.parse_error") == 1 &&
+                  !telemetry.Events.Any(e => e.Fields.Values.Any(v => v is string s && s.Contains("private body"))),
+                $"Text guard recovers on a fresh frame without typing, saving or narrating {name}");
+        }
     }
 
     // MARK: - 12. Cancelled Promotion Isolation & Existential IAgentModelClient ResponseGeneration

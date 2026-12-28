@@ -144,6 +144,7 @@ public sealed class SessionCaptureCoordinator
         PressKeysAction p when !string.IsNullOrWhiteSpace(p.Key) => p.Repeat > 1 ? $"press {p.Key} {p.Repeat}" : $"press {p.Key}",
         PressKeysAction => "press",
         ClickAction c => $"click {c.Button}",
+        TextAction { IsStructured: true } => "text (document)",
         TextAction t when !string.IsNullOrEmpty(t.Literal) => t.Literal.Length > 24 ? $"text {t.Literal[..24]}…" : $"text {t.Literal}",
         TextAction => "text",
         MoveAction m => $"move {(int)Math.Round(m.X)},{(int)Math.Round(m.Y)}",

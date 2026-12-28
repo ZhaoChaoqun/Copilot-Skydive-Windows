@@ -59,9 +59,11 @@ public sealed class DesktopActions
     // no new DOWN is dispatched until every pending release actually succeeds).
     private readonly List<HeldKeyEntry> _pendingReleaseKeys = [];
     private string? _pendingReleaseMouseButton;
-    internal readonly record struct SyntheticInputProbe(bool IsKeyboard, ushort VirtualKey, bool IsKeyUp, uint MouseFlags, nuint ExtraInfo);
+    internal readonly record struct SyntheticInputProbe(bool IsKeyboard, ushort VirtualKey, bool IsKeyUp, uint MouseFlags, nuint ExtraInfo,
+        ushort ScanCode = 0, bool IsUnicode = false);
     internal Func<IReadOnlyList<SyntheticInputProbe>, uint>? SendInputInvokerForTesting { get; set; }
     internal Func<LiveFocusIdentity?>? KeyboardFocusForTesting { get; set; }
+    internal Func<nint>? DocumentEditForTesting { get; set; }
     internal bool CalculatorForTesting { get; set; }
 
     private readonly record struct HeldKeyEntry(string CanonicalName, ushort VirtualKey, bool IsExtended);
@@ -709,13 +711,17 @@ public sealed class DesktopActions
         return true;
     }
 
-    public async Task<ToolExecutionResult> TypeTextAsync(string literal, CancellationToken ct, nint expectedForegroundHwnd = 0)
+    public Task<ToolExecutionResult> TypeTextAsync(string literal, CancellationToken ct, nint expectedForegroundHwnd = 0) =>
+        TypeTextAsync(new TextAction(literal), ct, expectedForegroundHwnd);
+
+    internal async Task<ToolExecutionResult> TypeTextAsync(TextAction text, CancellationToken ct, nint expectedForegroundHwnd = 0)
     {
         ct.ThrowIfCancellationRequested();
 
         if (!TryDrainPendingReleasesBeforeDown(out var pendingReleaseFailure))
             return pendingReleaseFailure!;
 
+        string literal = text.Literal;
         if (string.IsNullOrEmpty(literal))
             return ToolExecutionResult.Failure("input.invalid_text", "Text literal cannot be empty.");
 
@@ -726,9 +732,15 @@ public sealed class DesktopActions
                 $"Text exceeds maximum length of {MaxTypeTextLength} UTF-16 code units.");
         }
 
+        bool document = false;
         for (int i = 0; i < literal.Length; i++)
         {
             char c = literal[i];
+            if (text.IsStructured && c is '\n' or '\t')
+            {
+                document = true;
+                continue;
+            }
             if (char.IsControl(c) || c is '\u2028' or '\u2029')
             {
                 return ToolExecutionResult.Failure(
@@ -747,8 +759,23 @@ public sealed class DesktopActions
         // Bind before the asynchronous UIA policy probe. Direct callers without an
         // ambient command permit must also keep the same target for every chunk.
         var textTarget = ExecutionPermit.CurrentGuardedFocus ?? ReadKeyboardFocus();
-        if (textTarget is not { IsValid: true })
+        if (textTarget is not { IsValid: true } target)
             return ToolExecutionResult.Failure("input.keyboard_target_changed", "No verified foreground text target.");
+
+        nint documentEdit = 0;
+        if (document)
+        {
+            // Multiline is never an alternative way to submit in search, terminals, browsers or chat.
+            if (ExecutionPermit.CurrentApprovedRevision is null || ExecutionPermit.CurrentGuardedFocus is null ||
+                expectedForegroundHwnd != 0 || HeldInputs.Count != 0 ||
+                (SendInputInvokerForTesting is null &&
+                 !ExternalAppTracker.ResolveProcessName(target.ProcessId).Equals("Notepad", StringComparison.OrdinalIgnoreCase)) ||
+                (documentEdit = ReadDocumentEdit(target)) == 0)
+            {
+                return ToolExecutionResult.Failure("input.document_target_required",
+                    "Multiline text requires a verified writable document editor. Nothing was typed. Do not retry with Return, Tab or paste.");
+            }
+        }
 
         var gate = _actionGate.VerifyTextInputAllowed();
         if (!gate.Allowed)
@@ -759,7 +786,7 @@ public sealed class DesktopActions
 
         // Windows 11 UWP Calculator (CalculatorApp) listens to virtual keydowns rather than KEYEVENTF_UNICODE.
         // Dispatch calculator expressions via numpad/digit VKs (immune to Chinese IME) when Calculator is foreground.
-        if (IsCalculatorForeground() && TryTypeCalculatorKeys(literal, out var calcVks))
+        if (!text.IsStructured && IsCalculatorForeground() && TryTypeCalculatorKeys(literal, out var calcVks))
         {
             bool calcContainsReturn = calcVks.Contains(VoiceCommitRisk.VkReturn);
             ExecutionPermit.CheckDispatch(calcContainsReturn);
@@ -794,7 +821,8 @@ public sealed class DesktopActions
         }
 
         // Send UTF-16 code units via SendInput(KEYEVENTF_UNICODE) with zero clipboard usage.
-        ExecutionPermit.CheckDispatch(commit: false);
+        ExecutionPermit.CheckDispatch(commit: document);
+        ulong? documentRevision = document ? ExecutionPermit.CurrentApprovedRevision : null;
         const int maxUnitsPerChunk = 32;
         var batch = new List<INPUT>(maxUnitsPerChunk * 2);
         int iPos = 0;
@@ -818,7 +846,8 @@ public sealed class DesktopActions
                 }
                 else
                 {
-                    AddUnicodeChar(batch, literal[iPos]);
+                    // Edit/RichEdit take a CR character for a line break, not a Return key event.
+                    AddUnicodeChar(batch, literal[iPos] == '\n' ? '\r' : literal[iPos]);
                     iPos++;
                 }
             }
@@ -826,7 +855,8 @@ public sealed class DesktopActions
             try
             {
                 ct.ThrowIfCancellationRequested();
-                SendInputs(batch.ToArray(), gateWithPermit: true, commitRisk: false, keyboardTarget: textTarget);
+                SendInputs(batch.ToArray(), gateWithPermit: true, commitRisk: document,
+                    expectedRevision: documentRevision, keyboardTarget: textTarget, documentEdit: documentEdit);
                 sentChars += (iPos - chunkStart);
                 if (iPos < literal.Length)
                     await Task.Delay(5, ct).ConfigureAwait(false);
@@ -866,6 +896,10 @@ public sealed class DesktopActions
         nint monitor = ScreenCaptureService.GetActiveMonitorHandle(foregroundHwnd: hwnd);
         return GetForegroundWindow() == hwnd ? new LiveFocusIdentity(pid, hwnd, monitor) : null;
     }
+
+    private nint ReadDocumentEdit(LiveFocusIdentity target) =>
+        SendInputInvokerForTesting is not null ? DocumentEditForTesting?.Invoke() ?? 0 :
+        ReviewControls.HasHeldShortcut() ? 0 : ActionGate.FocusedDocumentEdit(target);
 
     private bool IsCalculatorForeground()
     {
@@ -1833,7 +1867,9 @@ public sealed class DesktopActions
             {
                 bool isKb = inputs[i].Type == INPUT_KEYBOARD;
                 probes[i] = isKb
-                    ? new SyntheticInputProbe(true, inputs[i].Union.Keyboard.VirtualKey, (inputs[i].Union.Keyboard.Flags & KEYEVENTF_KEYUP) != 0, 0, inputs[i].Union.Keyboard.ExtraInfo)
+                    ? new SyntheticInputProbe(true, inputs[i].Union.Keyboard.VirtualKey, (inputs[i].Union.Keyboard.Flags & KEYEVENTF_KEYUP) != 0, 0,
+                        inputs[i].Union.Keyboard.ExtraInfo, inputs[i].Union.Keyboard.ScanCode,
+                        (inputs[i].Union.Keyboard.Flags & KEYEVENTF_UNICODE) != 0)
                     : new SyntheticInputProbe(false, 0, false, inputs[i].Union.Mouse.Flags, inputs[i].Union.Mouse.ExtraInfo);
             }
             return hook(probes);
@@ -1842,7 +1878,8 @@ public sealed class DesktopActions
     }
 
     private void SendInputs(INPUT[] inputs, bool gateWithPermit = false, bool commitRisk = false,
-        ulong? expectedRevision = null, DesktopPixel? warp = null, LiveFocusIdentity? keyboardTarget = null)
+        ulong? expectedRevision = null, DesktopPixel? warp = null, LiveFocusIdentity? keyboardTarget = null,
+        nint documentEdit = 0)
     {
         if (inputs.Length == 0) return;
 
@@ -1868,7 +1905,7 @@ public sealed class DesktopActions
                     ? ReadKeyboardFocus() is { IsValid: true } live && focus.Matches(live)
                     : GetForegroundWindow() == focus.WindowHandle &&
                       GetWindowThreadProcessId(focus.WindowHandle, out int pid) != 0 && pid == focus.ProcessId;
-                if (!matches)
+                if (!matches || (documentEdit != 0 && ReadDocumentEdit(focus) != documentEdit))
                     throw new VoiceSupersededInputException("The foreground input target changed.");
             }
             if (gateWithPermit && ExecutionPermit.CurrentApprovedTarget is not null &&

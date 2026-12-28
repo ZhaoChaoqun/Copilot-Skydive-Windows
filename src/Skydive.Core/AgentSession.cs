@@ -2810,6 +2810,15 @@ public sealed partial class AgentSession : IDisposable
                     // PR #53 Hygiene Fix #3: response.incomplete MUST discard any unfinalized partial line or
                     // unterminated patch block instead of flushing half-line commands through parser.Finish().
                     CancelActiveStreamingInkPreviewIfAny();
+                    int textIndex = parsedCommands.FindIndex(c => c.Action is TextAction);
+                    if (textIndex >= 0 || parser.HasPendingText)
+                    {
+                        // Preserve completed non-text work, but never post a truncated edit or its dependent save.
+                        if (textIndex >= 0)
+                            parsedCommands.RemoveRange(textIndex, parsedCommands.Count - textIndex);
+                        parsedCommands.Add(SkydiveWireProtocol.RejectedText(parsedCommands.Count,
+                            "Incomplete text response. No text or following actions were sent."));
+                    }
                     string? discarded = parser.DiscardIncompleteTrailingBuffer();
                     if (!string.IsNullOrEmpty(discarded))
                     {
@@ -2853,7 +2862,9 @@ public sealed partial class AgentSession : IDisposable
                     continue;
                 }
 
-                string rawWireFull = stepRawWire.ToString();
+                bool rejectedText = parsedCommands.Any(c => c.Action is InvalidCommandAction { RejectsText: true });
+                string rawWireFull = _options.KeepTelemetryText && !rejectedText
+                    ? stepRawWire.ToString() : $"<redacted:{stepRawWire.Length}>";
                 bool rawWireTruncated = rawWireFull.Length > 4000;
                 string rawWireLogged = rawWireTruncated ? rawWireFull[..4000] : rawWireFull;
                 _telemetry.RecordEvent("model.turn", currentTurn.TurnId, new Dictionary<string, object?>
@@ -3732,7 +3743,8 @@ public sealed partial class AgentSession : IDisposable
                                     }
 
                                     bool guarded = _options.EnterpriseGuardrailEnabled &&
-                                        cmd.Action is HotkeyAction or PressKeysAction or HoldAction or ClickAction { Button: "left" };
+                                        cmd.Action is HotkeyAction or PressKeysAction or HoldAction or ClickAction { Button: "left" }
+                                            or TextAction { IsStructured: true };
                                     if (guarded || cmd.Action is ConfirmAction)
                                     {
                                         var review = await ReviewCommandAsync(currentTurn, stepPermit, stepGeneration, cmd,
@@ -4274,7 +4286,7 @@ public sealed partial class AgentSession : IDisposable
                     if (!result.Ok)
                     {
                         anyFailed = true;
-                        if (cmd.Action is FocusWindowAction)
+                        if (cmd.Action is FocusWindowAction or InvalidCommandAction { RejectsText: true } or TextAction { IsStructured: true })
                             needsPostActionSettle = ScreenAccessEnabled;
                         lock (overlayChainGate)
                             liveOverlayChainAborted = true;
@@ -4562,7 +4574,7 @@ public sealed partial class AgentSession : IDisposable
                             turnCt).ConfigureAwait(false);
                     }
 
-                    if (reviewBoundary || motion is not null)
+                    if (reviewBoundary || rejectedText || motion is not null)
                     {
                         settledFrame = await _desktop
                             .CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt)

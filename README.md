@@ -26,6 +26,10 @@
 
 ## 快速上手
 
+**v1.40 多行输入保护**：单行 `text` 保留路径和尾部空格，不解释 `\n`。多行正文使用单行 JSON `{"command":"text","text":"第一行\n第二行"}`，或用 `text <<END_TEXT` 单独起行，以顶格的 `END_TEXT` 单独收尾。上限为 4096 个 UTF-16 单元。块里的命令、代码围栏和空行都是正文。正文溢出、格式错误或文本响应被截断时，Skydive 不会把残缺文字当作旁白或继续执行后面的保存、提交指令。
+
+含换行或制表符的正文只发送到已核实的 Windows 记事本原生多行编辑区，不借用剪贴板，不模拟回车或 Tab 快捷键。找不到合适的编辑区时拒绝输入；分块输入中途切换控件或被用户接管时停止，不重放已发部分。
+
 **v1.39 多屏标注与答案卡**：同一屏幕上，新答案卡与旧卡大幅重叠时，会一起替换旧底板和专属文字。更改同一张卡的颜色或圆角不会删除文字。不同应用的卡片不会仅因位置相同而互相替换。每块屏幕和每个白板独立计算标注上限。新一轮提问会清理临时回复，保留具名 `ink text1`。
 
 模型发出 `clear` 只清当前屏的桌面标注，`clear <名称>` 可移除当前屏的指定标注。清除白板内容请用 `canvas clear`，关闭白板用 `canvas close`。空闲时双击 `Esc` 清除所有屏幕的桌面标注，保留白板；显式 `clear all` 连白板一起清除。
@@ -49,7 +53,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.39.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.39.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.40.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.40.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -82,6 +86,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.39.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.39.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.40.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.40.0-win-x64
 ```

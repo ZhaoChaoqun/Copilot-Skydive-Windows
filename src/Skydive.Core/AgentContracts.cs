@@ -73,7 +73,10 @@ public sealed record MoveAction(double X, double Y, bool RelativeX, bool Relativ
 public sealed record ClickAction(string Button = "left") : WireAction;
 public sealed record HoldAction(string Target, double? X = null, double? Y = null, bool RelativeX = false, bool RelativeY = false) : WireAction;
 public sealed record ReleaseAction() : WireAction;
-public sealed record TextAction(string Literal) : WireAction;
+public sealed record TextAction(string Literal) : WireAction
+{
+    public bool IsStructured { get; internal init; }
+}
 public sealed record PressKeysAction(string Key, int Repeat = 1) : WireAction;
 public sealed record HotkeyAction(string Chord) : WireAction;
 public sealed record ScrollAction(int Dy, int Dx = 0, double? AtX = null, double? AtY = null) : WireAction;
@@ -235,7 +238,7 @@ public sealed record TaskActivateAction(string TaskId) : WireAction;
 public sealed record TaskDismissAction(string TaskId) : WireAction;
 public sealed record TaskFinishAction(string? TaskId = null) : WireAction;
 public sealed record ProseNarrationAction(string Text) : WireAction;
-public sealed record InvalidCommandAction(string ErrorMessage, string UsageHint) : WireAction;
+public sealed record InvalidCommandAction(string ErrorMessage, string UsageHint, bool RejectsText = false) : WireAction;
 
 public sealed record ProseNarrationEvent(
     string Text,
@@ -948,6 +951,7 @@ public interface IWireStreamParser
     string PartialLine => string.Empty;
     bool InsidePatch => false;
     bool InsideCodeFence => false;
+    bool HasPendingText => false;
     /// <summary>Classifies the current incomplete pre-newline line for safe visual streaming (PR #50).</summary>
     PartialLinePreview GetCurrentPartialPreview((double Width, double Height)? pictureBounds = null) =>
         PartialLinePreview.None;

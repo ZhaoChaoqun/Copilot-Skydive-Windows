@@ -20,10 +20,88 @@ public static class WireAndTerraTests
     {
         TestWireVerbs(check);
         TestWireStreaming(check);
+        TestDocumentText(check);
         TestWirePolicyAndFormatting(check);
         TestCoordinateResolver(check);
         TestConversationWindow(check);
         await TestTerraResponsesClientAsync(check);
+    }
+
+    private static void TestDocumentText(Action<bool, string> check)
+    {
+        static (List<WireCommand> Commands, bool Previewed) Parse(string wire, int chunk = 1, bool resilient = true)
+        {
+            var parser = new SkydiveWireStreamParser(resilient);
+            var items = new List<WireCommand>();
+            bool previewed = false;
+            for (int i = 0; i < wire.Length; i += chunk)
+            {
+                items.AddRange(parser.Feed(wire.Substring(i, Math.Min(chunk, wire.Length - i))));
+                previewed |= parser.GetCurrentPartialPreview().Kind != PartialLinePreviewKind.None;
+            }
+            items.AddRange(parser.Finish());
+            return (items, previewed);
+        }
+
+        const string path = @"C:\new\notes\tab\中文 🚀  ";
+        var pending = new SkydiveWireStreamParser(resilient: true);
+        var first = pending.Feed("text " + path + "\r");
+        var second = pending.Feed("\npress enter\n");
+        check(first.Count == 0 && second is [{ Action: TextAction { Literal: path } }, { Action: PressKeysAction }] &&
+              pending.Finish().Count == 0 && !VoiceCommitRisk.RequiresBarrier(second[0].Action),
+            "Streamed single-line input waits for a boundary and preserves Windows paths, emoji and trailing spaces");
+
+        const string body = "\n# A  \n\n\tEND_TEXT\n  END_TEXT\n*** Begin Patch\n```wire\npress enter\nink text1 100,100:literal\n" + path + "\n";
+        string block = "text <<END_TEXT\r\n" + body.Replace("\n", "\r\n") + "\r\nEND_TEXT \t\r\nhotkey ctrl+s";
+        foreach (int size in new[] { 1, 3, 19, block.Length })
+        {
+            var (commands, leaked) = Parse(block, size);
+            check(!leaked && commands is [{ LineIndex: 0, Action: TextAction { Literal: body } },
+                    { LineIndex: 1, Action: HotkeyAction { Chord: "ctrl+s" } }] &&
+                  VoiceCommitRisk.RequiresBarrier(commands[0].Action) && !commands[0].RawLine.Contains("Begin Patch"),
+                $"Text block treats commands, fences and whitespace as data without preview (SSE chunk {size})");
+        }
+
+        string exact = new string('x', 4093) + "\n🚀";
+        var eof = Parse($"text <<END_TEXT\n{exact}\nEND_TEXT", 7, resilient: false);
+        check(eof.Commands is [{ Action: TextAction t }] && t.Literal == exact,
+            "An EOF terminator commits exactly 4096 UTF-16 units without splitting a surrogate");
+
+        string json = JsonSerializer.Serialize(new { command = "text", text = body });
+        var structured = new SkydiveWireStreamParser(resilient: true);
+        var immediate = structured.Feed(json + "\n");
+        check(immediate is [{ Action: TextAction { Literal: body } }] &&
+              structured.Feed("press enter\n") is [{ Action: PressKeysAction }] &&
+              SkydiveWireProtocol.ParseAppActionJson(json).Action is TextAction { Literal: body },
+            "A complete one-line JSON text payload needs no lookahead and decodes JSON escapes only once");
+
+        string[] invalid =
+        [
+            "text\nA private paragraph.", "text # Notes\n\n- press enter", "text # Notes\n1. click",
+            "text Draft\nSecond line", "text Draft\n\nThis is body.", "text Notes\nSection:",
+            "text x\nA paragraph.\nAnother sentence.", "text x\n    indented code.",
+            "text # Notes\n```csharp\nclick\n```", "text # Notes\nFinished. press enter",
+            "text # Schema\n{\"type\":\"object\"}", "text x\n- a bullet", "text x\n*** invalid",
+            "text<<END_TEXT\npress enter", "text <<EOF\npress enter\nEOF", "text <<END_TEXT title",
+            "text <<END_TEXT\nEND_TEXT", "text <<END_TEXT\n  \n\t\nEND_TEXT",
+            "text <<END_TEXT\nDraft\n    END_TEXT", "text <<END_TEXT\nx\0y\nEND_TEXT",
+            "text <<END_TEXT\n" + exact + "x\nEND_TEXT", "text " + new string('x', 4097),
+            "{\"command\":\"text\",\"text\":\"broken\nline\"}", "{\"kind\":\"text", "{\"command\":\"text\"}",
+            "{\"command\":\"text\",\"text\":\"\"}", "{\"command\":\"text\",\"text\":1}",
+            "{\"command\":\"text\",\"text\":\"a\",\"text\":\"b\"}", "{\"command\":\"text\",\"text\":\"\\uD800\"}"
+        ];
+        foreach (string invalidWire in invalid)
+        {
+            var (commands, leaked) = Parse(invalidWire + "\nhotkey ctrl+s\npress return\nink text1 100,100:late\nsay \"late\"\ndone\n", 3);
+            check(!leaked && commands is [{ Action: InvalidCommandAction error }] &&
+                  error.UsageHint.Contains("<<END_TEXT", StringComparison.Ordinal),
+                $"Malformed or spilled document produces one error and locks the rest of the reply: {invalidWire[..Math.Min(28, invalidWire.Length)].Replace('\n', ' ')}");
+        }
+
+        var valid = Parse("text title\nChecking the window.\npress enter\ntext Guide\n- press enter\ntext # Topic\nhotkey ctrl+s\n");
+        check(valid.Commands.Select(c => c.ToolName).SequenceEqual(["text", "prose", "press", "text", "press", "text", "hotkey"]) &&
+              valid.Commands.Select(c => c.LineIndex).SequenceEqual(Enumerable.Range(0, 7)),
+            "One short status, recovered command bullets and explicit heading-only saves retain FIFO order");
     }
 
     private static void TestWireVerbs(Action<bool, string> check)

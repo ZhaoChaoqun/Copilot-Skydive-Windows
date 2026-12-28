@@ -57,6 +57,8 @@ public static class MacOsParityV113Tests
             // Fresh parser per case because `stop` sets _doneSeen.
             var p = SkydiveWireProtocol.Default.CreateResilientStreamParser();
             var items = p.Feed(c.Line + "\n");
+            if (c.ExpectedTool == "text")
+                items = items.Concat(p.Finish()).ToList();
             bool ok = items.Count == 2 &&
                       items[0].Action is ProseNarrationAction prose && prose.Text == c.ExpectedProse &&
                       items[1].ToolName == c.ExpectedTool && items[1].RawLine == c.ExpectedRaw;

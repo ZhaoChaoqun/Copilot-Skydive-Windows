@@ -24,7 +24,9 @@ public sealed class ActionGate
     private const int GWL_STYLE = -16;
     private const int GWL_EXSTYLE = -20;
     private const int WS_EX_TRANSPARENT = 0x20;
+    private const int ES_MULTILINE = 0x0004;
     private const int ES_PASSWORD = 0x0020;
+    private const int ES_READONLY = 0x0800;
     private const int SM_XVIRTUALSCREEN = 76;
     private const int SM_YVIRTUALSCREEN = 77;
     private const int SM_CXVIRTUALSCREEN = 78;
@@ -556,6 +558,30 @@ public sealed class ActionGate
         int style = GetWindowLongW(info.hwndFocus, GWL_STYLE);
         return (style & ES_PASSWORD) != 0;
     }
+
+    // Only native document controls have a sufficiently precise focus identity for multiline input.
+    internal static nint FocusedDocumentEdit(LiveFocusIdentity target)
+    {
+        uint thread = GetWindowThreadProcessId(target.WindowHandle, out int pid);
+        var info = new GUITHREADINFO { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
+        if (thread == 0 || pid != target.ProcessId || !GetGUIThreadInfo(thread, ref info))
+            return 0;
+        nint edit = info.hwndFocus;
+        if (edit == 0 || GetAncestor(edit, GA_ROOT) != target.WindowHandle ||
+            GetWindowThreadProcessId(edit, out int owner) == 0 || owner != pid ||
+            !IsWindowEnabled(edit) || !IsWindowVisible(edit))
+            return 0;
+
+        var name = new StringBuilder(64);
+        if (GetClassNameW(edit, name, name.Capacity) <= 0 ||
+            !IsWritableDocumentEdit(name.ToString(), GetWindowLongW(edit, GWL_STYLE)))
+            return 0;
+        return GetForegroundWindow() == target.WindowHandle ? edit : 0;
+    }
+
+    internal static bool IsWritableDocumentEdit(string className, int style) =>
+        (style & (ES_MULTILINE | ES_PASSWORD | ES_READONLY)) == ES_MULTILINE &&
+        className.ToUpperInvariant() is "EDIT" or "RICHEDITD2DPT" or "RICHEDIT50W" or "RICHEDIT20W";
 
     private static ElevationState QueryTokenElevated(int pid)
     {

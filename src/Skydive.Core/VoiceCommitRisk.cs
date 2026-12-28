@@ -187,7 +187,7 @@ public static class VoiceCommitRisk
         if (string.IsNullOrEmpty(literal))
             return false;
 
-        if (literal.IndexOfAny(['\r', '\n']) >= 0)
+        if (literal.IndexOfAny(['\r', '\n', '\t']) >= 0)
             return true;
 
         // Windows 11 UWP Calculator maps '=' directly to VK_RETURN in DesktopActions.TryTypeCalculatorKeys!
