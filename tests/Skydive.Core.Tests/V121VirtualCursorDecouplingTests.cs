@@ -27,9 +27,12 @@ internal static class V121VirtualCursorDecouplingTests
         var tracker = new PhysicalMouseTakeoverTracker(takeoverTravelPixels: 20.0);
         ulong tag = PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag;
 
+        // 0. v1.28.1 P0 regression guard: Windows win32k truncates MOUSEINPUT.dwExtraInfo to low 32 bits in WH_MOUSE_LL.
+        bool tagFits32Bit = tag > 0 && tag <= 0x7FFF_FFFFUL && (ulong)(uint)tag == tag;
+
         // 1. Skydive-tagged injected moves never trigger physical movement or takeover
-        var rTagged = tracker.ObserveMouseMove(new DesktopPixel(500, 300), isInjected: true, extraInfo: tag, nowMs: 100);
-        bool taggedIgnored = !rTagged.IsPhysical && !rTagged.TriggeredTakeover && !tracker.HasPhysicalMovement && !tracker.IsTakenOver;
+        var rTagged = tracker.ObserveMouseMove(new DesktopPixel(500, 300), isInjected: true, extraInfo: (uint)tag, nowMs: 100);
+        bool taggedIgnored = tagFits32Bit && !rTagged.IsPhysical && !rTagged.TriggeredTakeover && !tracker.HasPhysicalMovement && !tracker.IsTakenOver;
 
         // 2. Untagged injected move within 60ms & 3px of recorded programmatic warp also ignored (driver tolerance)
         tracker.RecordProgrammaticWarp(new DesktopPixel(600, 400), nowMs: 120);
@@ -48,9 +51,9 @@ internal static class V121VirtualCursorDecouplingTests
         var p5 = tracker.ObserveMouseMove(new DesktopPixel(932, 500), isInjected: false, extraInfo: 0, nowMs: 230);
         bool interleavedTakeover = p5.IsPhysical && p5.TriggeredTakeover && tracker.IsTakenOver && tracker.CumulativePhysicalTravelPixels >= 20.0;
 
-        // 4. Physical click triggers immediate takeover while Skydive-tagged click does not
+        // 4. Physical click triggers immediate takeover while Skydive-tagged click (even after 32-bit win32k delivery) does not
         tracker.Reset();
-        bool taggedClickIgnored = !tracker.ObserveMouseButtonOrWheel(isInjected: true, extraInfo: tag) && !tracker.IsTakenOver;
+        bool taggedClickIgnored = !tracker.ObserveMouseButtonOrWheel(isInjected: true, extraInfo: (uint)tag) && !tracker.IsTakenOver;
         bool physicalClickTakeover = tracker.ObserveMouseButtonOrWheel(isInjected: false, extraInfo: 0) && tracker.IsTakenOver && tracker.HasPhysicalMovement;
 
         check(

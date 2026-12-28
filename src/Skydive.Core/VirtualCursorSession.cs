@@ -26,10 +26,12 @@ public readonly record struct MouseObservationResult(
 public sealed class PhysicalMouseTakeoverTracker
 {
     /// <summary>
-    /// 64-bit magic tag stamped onto <c>MOUSEINPUT.dwExtraInfo</c> / <c>KEYBDINPUT.dwExtraInfo</c>
-    /// for all Skydive-injected OS inputs. Truncated safely to 32-bit on x86 via <c>unchecked((nuint)...)</c>.
+    /// Positive 32-bit magic tag stamped onto <c>MOUSEINPUT.dwExtraInfo</c> / <c>KEYBDINPUT.dwExtraInfo</c>
+    /// for all Skydive-injected OS inputs. MUST stay strictly within <c>0x0000_0001..0x7FFF_FFFF</c> because
+    /// Windows <c>win32k</c> truncates <c>MOUSEINPUT.dwExtraInfo</c> to the low 32 bits when delivering
+    /// <c>MSLLHOOKSTRUCT.dwExtraInfo</c> to <c>WH_MOUSE_LL</c> (v1.28.1 P0 hotfix).
     /// </summary>
-    public const ulong SkydiveInjectedExtraInfoTag = 0x534B5944_49564501UL;
+    public const ulong SkydiveInjectedExtraInfoTag = 0x534B5901UL;
 
     public const double DefaultTakeoverTravelPixels = 20.0;
     public const int ProgrammaticWarpMatchTolerancePx = 3;
@@ -60,7 +62,7 @@ public sealed class PhysicalMouseTakeoverTracker
     public long TakeoverSequence { get { lock (_gate) return _takeoverSequence; } }
 
     public static bool IsSkydiveTaggedExtraInfo(ulong extraInfo) =>
-        extraInfo == (ulong)unchecked((nuint)SkydiveInjectedExtraInfoTag);
+        extraInfo == SkydiveInjectedExtraInfoTag;
 
     public void Reset()
     {
