@@ -183,6 +183,7 @@ public partial class HudWindow : Window
 
         if (_agentHost == null) return;
 
+        ComponentDispatcher.ThreadFilterMessage += ObserveOwnInput;
         _hotKeys = new GlobalHotKeyManager();
         _hotKeys.VoiceHotKeyPressed += () => Dispatcher.InvokeAsync(async () => await HandleSpeakAsync());
         _hotKeys.ComposeHotKeyPressed += () => Dispatcher.InvokeAsync(() =>
@@ -235,6 +236,9 @@ public partial class HudWindow : Window
         _tray.OpenFullPanelRequested += () => Dispatcher.InvokeAsync(() => OpenPanel());
         _tray.ExitRequested += () => Dispatcher.InvokeAsync(Close);
     }
+
+    private void ObserveOwnInput(ref MSG message, ref bool handled) =>
+        _agentHost?.OwnInput?.ObserveMessage(message, message.hwnd == _hwnd && Draft.IsKeyboardFocusWithin);
 
     private async Task HandleTraySignInAsync()
     {
@@ -1613,6 +1617,7 @@ public partial class HudWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        ComponentDispatcher.ThreadFilterMessage -= ObserveOwnInput;
         nint existingHwnd = Volatile.Read(ref _hwnd);
         if (existingHwnd != nint.Zero && HwndSource.FromHwnd(existingHwnd) is { } hwndSource)
             hwndSource.RemoveHook(HudWndProc);

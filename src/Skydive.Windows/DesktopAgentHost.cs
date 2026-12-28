@@ -102,6 +102,7 @@ public sealed class DesktopAgentHost : IDisposable
     public string? TelemetryEventsPath => _telemetry?.EventsFilePath;
     public string VisibleOverlaySummary => _overlay?.DescribeVisibleOverlays() ?? string.Empty;
     public AgentSessionState CurrentAgentState => _session?.Snapshot.State ?? AgentSessionState.Idle;
+    internal OwnWindowInput? OwnInput => _desktop?.OwnInput;
 
     public bool DesktopAgentMode
     {

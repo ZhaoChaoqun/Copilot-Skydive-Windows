@@ -60,7 +60,7 @@ public sealed partial class AgentSession : IDisposable
         "see_screen", "zoom"
     };
 
-    private sealed class TurnRunState(long epoch, int turnId, CancellationTokenSource cts, string visualGoal = "")
+    private sealed class TurnRunState(long epoch, int turnId, CancellationTokenSource cts, Func<double> monotonicNow, string visualGoal)
     {
         public long Epoch { get; } = epoch;
         public int TurnId { get; } = turnId;
@@ -73,7 +73,7 @@ public sealed partial class AgentSession : IDisposable
         public bool VisualActionsFinished;
         public SteeringInbox SteeringInbox { get; } = new();
         public EffectLedger EffectLedger { get; } = new();
-        public ExecutionPermit Permit { get; set; } = new();
+        public ExecutionPermit Permit { get; set; } = new(epoch, monotonicNow);
         public CancellationTokenSource? StepCts { get; set; }
         public bool YieldRequested { get; set; }
         public ulong? YieldingResponseGeneration { get; set; }
@@ -1542,7 +1542,7 @@ public sealed partial class AgentSession : IDisposable
             long nextEpoch = _epochCoordinator.Advance();
             int nextTurnId = Interlocked.Increment(ref _turnCounter);
             var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
-            currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts, rawVisualGoal)
+            currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts, _monotonicNowProvider, rawVisualGoal)
             {
                 StartedDesktopClearRevision = CurrentDesktopClearRevision
             };
@@ -1990,7 +1990,7 @@ public sealed partial class AgentSession : IDisposable
                         {
                             deliveredSteeringItems = currentTurn.SteeringInbox.Deliver(forGeneration: stepGeneration);
                             oldPermitWaiters = currentTurn.Permit.RevokeDetachingWaiters();
-                            var nextPermit = new ExecutionPermit();
+                            var nextPermit = new ExecutionPermit(currentTurn.Epoch, _monotonicNowProvider);
                             _focusDriftedDuringVoiceHold = false;
                             if (_voiceHolds.Count > 0)
                             {
@@ -2115,6 +2115,8 @@ public sealed partial class AgentSession : IDisposable
                     }
                 }
                 IReadOnlyList<string> memoryUpdateNotices = ConsumeMemoryUpdateNotices();
+                ExecutionPermit stepPermit = currentTurn.Permit;
+                var (reviewSummary, observedRevision) = stepPermit.ObserveReviewForStep();
                 string turnHeader = _wire.BuildTurnHeader(
                     _clock(),
                     _sessionClock.Elapsed.TotalSeconds,
@@ -2130,7 +2132,8 @@ public sealed partial class AgentSession : IDisposable
                     interruptedActionsSummary: stepInterruptedSummary,
                     memoryUpdateNotices: memoryUpdateNotices,
                     interruptedDrawingSummary: stepInterruptedDrawing,
-                    userClearedAnnotationsNotice: stepUserClearedNotice);
+                    userClearedAnnotationsNotice: stepUserClearedNotice,
+                    reviewSummary: reviewSummary);
                 string framedUserText = string.IsNullOrWhiteSpace(turnHeader)
                     ? nextUserText
                     : $"{turnHeader}\n\n{nextUserText}";
@@ -3551,9 +3554,9 @@ public sealed partial class AgentSession : IDisposable
                             // Pre-action guard 3: User takeover detection via real-time WH_MOUSE_LL tracker OR GetLastInputTick.
                             uint currentTick = _desktop.GetLastInputTick();
                             bool physicalMouseTakeover = cursorSession?.TakeoverTracker.IsTakenOver == true;
-                            if (physicalMouseTakeover || currentTick != lastKnownInputTick)
+                            if (physicalMouseTakeover || HasUnattributedInput(ref lastKnownInputTick, currentTick))
                             {
-                                currentTurn.InterruptReason = "user.interrupted";
+                                BlockForPhysicalTakeover(currentTurn);
                                 _telemetry.RecordEvent("turn.user_interrupted", currentTurn.TurnId, new Dictionary<string, object?>
                                 {
                                     ["step"] = step + 1,
@@ -3646,9 +3649,7 @@ public sealed partial class AgentSession : IDisposable
                             bool executedAnyOsMutation = false;
                             bool dispatchYieldedToSteering = false;
                             bool dispatchUnknownOutcome = false;
-                            ExecutionPermit stepPermit;
-                            lock (_turnControlGate)
-                                stepPermit = currentTurn.Permit;
+                            WithheldBeforeDispatchException? retryAfterBlock = null;
 
                             currentTurn.ExecutingNonSleepCommand = true;
                             result = ToolExecutionResult.Failure("action.aborted", "Action did not run.");
@@ -3657,7 +3658,8 @@ public sealed partial class AgentSession : IDisposable
                                 while (true)
                                 {
                                     var (allowedToDispatch, approvedRevision) = await MayDispatchCommandAsync(
-                                        cmd, currentTurn, preCommandFocus, stepCt, turnCt).ConfigureAwait(false);
+                                        cmd, currentTurn, stepPermit, observedRevision, preCommandFocus, stepCt, turnCt,
+                                        retryAfterBlock, isVirtualMove).ConfigureAwait(false);
                                     if (!allowedToDispatch)
                                     {
                                         if (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
@@ -3677,9 +3679,9 @@ public sealed partial class AgentSession : IDisposable
                                     }
                                     uint liveTickNow = _desktop.GetLastInputTick();
                                     bool livePhysicalTakeover = cursorSession?.TakeoverTracker.IsTakenOver == true;
-                                    if (livePhysicalTakeover || liveTickNow != lastKnownInputTick)
+                                    if (livePhysicalTakeover || HasUnattributedInput(ref lastKnownInputTick, liveTickNow))
                                     {
-                                        currentTurn.InterruptReason = "user.interrupted";
+                                        BlockForPhysicalTakeover(currentTurn);
                                         _telemetry.RecordEvent("turn.user_interrupted", currentTurn.TurnId, new Dictionary<string, object?>
                                         {
                                             ["step"] = step + 1,
@@ -3727,10 +3729,10 @@ public sealed partial class AgentSession : IDisposable
                                             {
                                                 monitorReady = _desktop.TryStartPhysicalMouseMonitor(currentTurn.Epoch, () =>
                                                 {
-                                                    currentTurn.InterruptReason = "user.interrupted";
-                                                    long takeoverEpoch = cursorSession.Dismiss(CursorDismissReason.PhysicalTakeover, out _);
+                                                    if (BlockForPhysicalTakeover(currentTurn, cursorSession) is not { } takeoverEpoch)
+                                                        return;
+                                                    TryCancel(currentTurn.Cts);
                                                     _overlay.DismissCursorsForEpoch(takeoverEpoch);
-                                                    try { currentTurn.Cts.Cancel(); } catch { }
                                                 });
                                                 if (monitorReady)
                                                     physicalMouseMonitorStarted = true;
@@ -3808,12 +3810,16 @@ public sealed partial class AgentSession : IDisposable
                                                     new WireCommand(cmd.LineIndex, "press backspace", "press", new PressKeysAction("backspace", 1))
                                                 ];
                                                 ToolExecutionResult? clearFailure = null;
+                                                ulong? postedPrefixRevision = null;
                                                 foreach (WireCommand clearStep in clearSteps)
                                                 {
                                                     var (stepAllowed, clearApprovedRev) = await MayDispatchCommandAsync(
-                                                        clearStep, currentTurn, preCommandFocus, stepCt, turnCt).ConfigureAwait(false);
+                                                        clearStep, currentTurn, stepPermit, observedRevision, preCommandFocus, stepCt, turnCt,
+                                                        postedPrefixRevision: postedPrefixRevision).ConfigureAwait(false);
                                                     if (!stepAllowed)
                                                     {
+                                                        if (executedAnyOsMutation)
+                                                            throw new PartiallyDispatchedOutcomeUnknownException("Search clear interrupted after selecting the query.");
                                                         if (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
                                                         {
                                                             dispatchYieldedToSteering = true;
@@ -3828,9 +3834,10 @@ public sealed partial class AgentSession : IDisposable
                                                         clearFailure = ToolExecutionResult.Failure("permission.denied", "Desktop control permission was revoked before Search clear step.");
                                                         break;
                                                     }
-                                                    if (cursorSession?.TakeoverTracker.IsTakenOver == true || _desktop.GetLastInputTick() != lastKnownInputTick)
+                                                    if (cursorSession?.TakeoverTracker.IsTakenOver == true || HasUnattributedInput(ref lastKnownInputTick, _desktop.GetLastInputTick()))
                                                     {
-                                                        currentTurn.InterruptReason = "user.interrupted";
+                                                        BlockForPhysicalTakeover(currentTurn);
+                                                        currentTurn.EffectLedger.ConvertExecutingExternalToUnknownIfActive();
                                                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                                     }
 
@@ -3857,6 +3864,7 @@ public sealed partial class AgentSession : IDisposable
                                                         break;
                                                     }
                                                     executedAnyOsMutation = true;
+                                                    postedPrefixRevision = clearApprovedRev;
                                                     lastKnownInputTick = _desktop.GetLastInputTick();
                                                 }
 
@@ -3889,9 +3897,11 @@ public sealed partial class AgentSession : IDisposable
                                                 executedAnyOsMutation = true;
                                         }
 
+                                        if (!result.Ok && (executedAnyOsMutation || ExecutionPermit.HasPostedInput))
+                                            throw new PartiallyDispatchedOutcomeUnknownException($"Input interrupted after a partial dispatch ({result.Code}).");
                                         break; // Dispatch attempt finished cleanly
                                     }
-                                    catch (WithheldBeforeDispatchException)
+                                    catch (WithheldBeforeDispatchException withheld) when (!executedAnyOsMutation)
                                     {
                                         currentTurn.EffectLedger.EndExecutingExternalAction();
                                         if (turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepPermit.IsRevoked)
@@ -3902,35 +3912,13 @@ public sealed partial class AgentSession : IDisposable
                                             break;
                                         }
 
-                                        LiveFocusIdentity? retryBaseline;
-                                        lock (_turnControlGate)
-                                            retryBaseline = _holdFocusBaseline ?? preCommandFocus;
-                                        bool reopened = await stepPermit.WaitForCommitAsync(stepCt).ConfigureAwait(false);
-                                        if (!reopened || turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepPermit.IsRevoked)
-                                        {
-                                            if (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
-                                            {
-                                                dispatchYieldedToSteering = true;
-                                                break;
-                                            }
-                                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                                        }
-                                        bool drifted;
-                                        lock (_turnControlGate)
-                                        {
-                                            drifted = _focusDriftedDuringVoiceHold || (retryBaseline is { } rb && !FocusMatches(rb));
-                                            _focusDriftedDuringVoiceHold = false;
-                                        }
-                                        if (drifted)
-                                        {
-                                            AbortForFocusChangedDuringSpeech(currentTurn, cmd);
-                                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                                        }
+                                        retryAfterBlock = withheld;
                                         continue;
                                     }
-                                    catch (PartiallyDispatchedOutcomeUnknownException partialEx)
+                                    catch (Exception partialEx) when (partialEx is PartiallyDispatchedOutcomeUnknownException ||
+                                        (executedAnyOsMutation && partialEx is WithheldBeforeDispatchException or VoiceSupersededInputException))
                                     {
-                                        currentTurn.EffectLedger.CompleteExecutingExternalAsUnknown(cmdDesc);
+                                        currentTurn.EffectLedger.ConvertExecutingExternalToUnknownIfActive();
                                         dispatchUnknownOutcome = true;
                                         result = ToolExecutionResult.Failure("input.partially_dispatched_outcome_unknown", partialEx.Message);
                                         break;
@@ -3964,8 +3952,13 @@ public sealed partial class AgentSession : IDisposable
                             {
                                 anyFailed = true;
                                 batchTruncated = true;
+                                needsPostActionSettle = true;
+                                if (_desktop.HeldInputs.Count > 0)
+                                    await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
                                 RecordCancelledCommands(currentTurn.EffectLedger, parsedCommands, i + 1);
                                 lineResults.Add(new WireLineResult(cmd.RawLine, cmd.ToolName, false, result.SummaryJson));
+                                if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || IsTurnHardRevoked(currentTurn))
+                                    return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                 break;
                             }
 
@@ -4938,6 +4931,7 @@ public sealed partial class AgentSession : IDisposable
         }
         finally
         {
+            currentTurn.Permit.Revoke();
             // PR #91: Guaranteed pointer session dismissal, WH_MOUSE_LL teardown, and conditional OS cursor restoration
             // (ONLY on clean non-takeover completion; NEVER snaps back when user moved the mouse!).
             if (physicalMouseMonitorStarted)
@@ -5599,6 +5593,13 @@ public sealed partial class AgentSession : IDisposable
     {
         string reason = turn.InterruptReason ?? "cancelled";
 
+        lock (_turnControlGate)
+        {
+            // A hook or the caller can cancel directly during a drag, without going through InterruptAsync.
+            if (ReferenceEquals(_activeTurn, turn) && turn.Epoch == TurnEpoch)
+                HandleInterruptedExternalActionsIfNeeded(turn);
+        }
+
         _telemetry.RecordEvent("turn.done", turn.TurnId, new Dictionary<string, object?>
         {
             ["completed"] = false,
@@ -5634,6 +5635,29 @@ public sealed partial class AgentSession : IDisposable
 
     private bool IsCurrentTurn(long epoch, CancellationToken ct) =>
         !_disposed && !ct.IsCancellationRequested && epoch == TurnEpoch;
+
+    private bool HasUnattributedInput(ref uint previous, uint current)
+    {
+        if (current == previous)
+            return false;
+        if (!_desktop.TryConsumeOwnUiInputTick(current))
+            return true;
+        previous = current;
+        return false;
+    }
+
+    private long? BlockForPhysicalTakeover(TurnRunState turn, VirtualCursorSessionController? cursor = null)
+    {
+        lock (_turnControlGate)
+        {
+            if (!ReferenceEquals(_activeTurn, turn) || turn.Epoch != TurnEpoch)
+                return null;
+            turn.InterruptReason = "user.interrupted";
+            turn.HardRevoked = true;
+            turn.Permit.AddBlocker(ExecutionBlocker.PhysicalYield);
+            return cursor?.Dismiss(CursorDismissReason.PhysicalTakeover, out _);
+        }
+    }
 
     private bool IsTurnHardRevoked(TurnRunState turn)
     {

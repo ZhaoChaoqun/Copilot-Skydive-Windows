@@ -44,14 +44,17 @@ public static class SpeechDiscardReasonExtensions
 
 /// <summary>
 /// Thrown atomically from <see cref="ExecutionPermit.Post"/> / <see cref="ExecutionPermit.CheckDispatch"/>
-/// when a commit-risk desktop action encounters a <c>Held</c> or <c>Yielding</c> permit BEFORE any OS
+/// when an interactive action encounters a blocker BEFORE any OS
 /// input has been dispatched, allowing <see cref="AgentSession"/> to await commit resolution asynchronously
 /// and revalidate live focus without blocking any worker thread or input lock (PR #120).
 /// </summary>
 public sealed class WithheldBeforeDispatchException : Exception
 {
-    public WithheldBeforeDispatchException(string? message = null)
-        : base(message ?? "Input withheld before dispatch while spoken correction is being resolved.") { }
+    public bool CommitRisk { get; }
+
+    public WithheldBeforeDispatchException(string? message = null, bool commitRisk = false)
+        : base(message ?? "Input withheld before dispatch; recheck the execution permit and focus.") =>
+        CommitRisk = commitRisk;
 }
 
 /// <summary>
@@ -473,41 +476,51 @@ public sealed class EffectLedger
     }
 }
 
-/// <summary>
-/// Atomic execution permit scoped per step/plan via <see cref="AsyncLocal{T}"/> (aligned 1:1 with macOS PR #120).
-/// Guarantees mutual exclusion between <see cref="Revoke"/>/<see cref="Hold"/> and synchronous HID posting
-/// (<c>SendInput</c>) without ever blocking any thread inside the permit lock: a late <c>Held</c> or <c>Yielding</c>
-/// state throws <see cref="WithheldBeforeDispatchException"/> immediately so the async runner suspends cleanly
-/// via <see cref="WaitForCommitAsync"/> and revalidates live focus before retrying.
-/// Key-up, mouse-up, and <c>ReleaseAllHeldInputsAsync</c> MUST NEVER be gated by this permit.
-/// </summary>
-public sealed class ExecutionPermit
+[Flags]
+public enum ExecutionBlocker
 {
-    private enum Phase
+    None = 0,
+    VoiceCorrection = 1,
+    PhysicalYield = 2,
+    PendingApproval = 4
+}
+
+/// <summary>
+/// An execution plan can yield or be revoked independently of temporary input blockers.
+/// Only synchronous HID posting belongs inside the permit lock. Never gate key-up or mouse-up.
+/// </summary>
+public sealed partial class ExecutionPermit
+{
+    private enum Lifecycle
     {
-        Open,
-        Held,
+        Active,
         Yielding,
         Revoked
     }
 
-    private readonly record struct PermitScopeState(ExecutionPermit Permit, ulong? ApprovedRevision);
+    private const ExecutionBlocker InteractiveBlockers = ExecutionBlocker.PhysicalYield | ExecutionBlocker.PendingApproval;
+    private sealed record PermitScopeState(ExecutionPermit Permit, ulong? ApprovedRevision)
+    {
+        public bool HasPostedInput { get; set; }
+    }
 
     private static readonly AsyncLocal<PermitScopeState?> CurrentHolder = new();
 
     private readonly object _lock = new();
-    private Phase _phase = Phase.Open;
+    private Lifecycle _lifecycle;
+    private ExecutionBlocker _blockers;
     private ulong _revision;
+    private ulong _lastInteractiveRevision;
     private readonly List<TaskCompletionSource<bool>> _waiters = [];
 
     public static ExecutionPermit? Current => CurrentHolder.Value?.Permit;
     public static ulong? CurrentApprovedRevision => CurrentHolder.Value?.ApprovedRevision;
+    public static bool HasPostedInput => CurrentHolder.Value?.HasPostedInput == true;
 
     /// <summary>
     /// Binds <paramref name="permit"/> (and optional session-approved <paramref name="approvedRevision"/>
     /// captured right after focus/permission revalidation) into <see cref="AsyncLocal{T}"/> so EVERY
-    /// downstream commit-risk HID DOWN verifies no <c>Held -&gt; Open</c> cycle occurred during UIA/warp setup
-    /// (PR #120 Round-2 P1).
+    /// downstream HID post verifies that no relevant pause/resume cycle occurred during setup.
     /// </summary>
     public static IDisposable PushCurrent(ExecutionPermit? permit, ulong? approvedRevision = null)
     {
@@ -527,27 +540,54 @@ public sealed class ExecutionPermit
         }
     }
 
-    public bool IsOpen { get { lock (_lock) return _phase == Phase.Open; } }
-    public bool IsHeld { get { lock (_lock) return _phase == Phase.Held; } }
-    public bool IsYielding { get { lock (_lock) return _phase == Phase.Yielding; } }
-    public bool IsRevoked { get { lock (_lock) return _phase == Phase.Revoked; } }
+    public bool IsOpen { get { lock (_lock) return _lifecycle == Lifecycle.Active && _blockers == ExecutionBlocker.None; } }
+    public bool IsHeld { get { lock (_lock) return _lifecycle == Lifecycle.Active && _blockers != ExecutionBlocker.None; } }
+    public bool IsYielding { get { lock (_lock) return _lifecycle == Lifecycle.Yielding; } }
+    public bool IsRevoked { get { lock (_lock) return _lifecycle == Lifecycle.Revoked; } }
+    public ExecutionBlocker ActiveBlockers { get { lock (_lock) return _blockers; } }
     public ulong Revision { get { lock (_lock) return _revision; } }
 
-    public void Hold()
+    public bool BlocksDispatch(bool commit)
     {
         lock (_lock)
+            return BlocksDispatchLocked(commit);
+    }
+
+    private bool BlocksDispatchLocked(bool commit) =>
+        _lifecycle == Lifecycle.Revoked || (_blockers & InteractiveBlockers) != 0 ||
+        (commit && (_lifecycle == Lifecycle.Yielding || (_blockers & ExecutionBlocker.VoiceCorrection) != 0));
+
+    public void Hold() => AddBlocker(ExecutionBlocker.VoiceCorrection);
+    public void Release() => RemoveBlocker(ExecutionBlocker.VoiceCorrection);
+    public void YieldPlan() => ResumeWaiters(YieldPlanDetachingWaiters());
+    public void Revoke() => ResumeWaiters(RevokeDetachingWaiters());
+
+    public void AddBlocker(ExecutionBlocker blocker)
+    {
+        ValidateBlocker(blocker);
+        lock (_lock)
         {
-            if (_phase == Phase.Open)
-            {
-                _phase = Phase.Held;
-                _revision++;
-            }
+            if (_lifecycle == Lifecycle.Revoked || (_blockers & blocker) != 0)
+                return;
+            _blockers |= blocker;
+            AdvanceRevisionLocked(blocker);
         }
     }
 
-    public void Release() => ResumeWaiters(TransitionDetachingWaiters(Phase.Open));
-    public void YieldPlan() => ResumeWaiters(TransitionDetachingWaiters(Phase.Yielding));
-    public void Revoke() => ResumeWaiters(TransitionDetachingWaiters(Phase.Revoked));
+    public void RemoveBlocker(ExecutionBlocker blocker) => ResumeWaiters(RemoveBlockerDetachingWaiters(blocker));
+
+    private static void ValidateBlocker(ExecutionBlocker blocker)
+    {
+        if (blocker is not (ExecutionBlocker.VoiceCorrection or ExecutionBlocker.PhysicalYield or ExecutionBlocker.PendingApproval))
+            throw new ArgumentOutOfRangeException(nameof(blocker), "Change one execution blocker at a time.");
+    }
+
+    private void AdvanceRevisionLocked(ExecutionBlocker blocker)
+    {
+        _revision++;
+        if ((blocker & InteractiveBlockers) != 0)
+            _lastInteractiveRevision = _revision;
+    }
 
     /// <summary>
     /// Linearized transition helpers called strictly inside <c>AgentSession._turnControlGate</c>
@@ -555,9 +595,30 @@ public sealed class ExecutionPermit
     /// resumed OUTSIDE <c>_turnControlGate</c> via <see cref="ResumeWaiters"/> so <c>_voiceHolds</c>
     /// and permit phase can NEVER interleave out of order (PR #120 Round-1 P0 #2).
     /// </summary>
-    internal List<TaskCompletionSource<bool>>? ReleaseDetachingWaiters() => TransitionDetachingWaiters(Phase.Open);
-    internal List<TaskCompletionSource<bool>>? YieldPlanDetachingWaiters() => TransitionDetachingWaiters(Phase.Yielding);
-    internal List<TaskCompletionSource<bool>>? RevokeDetachingWaiters() => TransitionDetachingWaiters(Phase.Revoked);
+    internal List<TaskCompletionSource<bool>>? ReleaseDetachingWaiters() =>
+        RemoveBlockerDetachingWaiters(ExecutionBlocker.VoiceCorrection);
+
+    internal List<TaskCompletionSource<bool>>? RemoveBlockerDetachingWaiters(ExecutionBlocker blocker)
+    {
+        ValidateBlocker(blocker);
+        lock (_lock)
+        {
+            if ((_blockers & blocker) == 0 || (blocker == ExecutionBlocker.PendingApproval && _review is not null))
+                return null;
+            return RemoveBlockerLocked(blocker);
+        }
+    }
+
+    private List<TaskCompletionSource<bool>>? RemoveBlockerLocked(ExecutionBlocker blocker)
+    {
+        _blockers &= ~blocker;
+        AdvanceRevisionLocked(blocker);
+        // Non-commit waiters may now run even when voice correction is still active.
+        return DetachWaitersLocked();
+    }
+
+    internal List<TaskCompletionSource<bool>>? YieldPlanDetachingWaiters() => TransitionDetachingWaiters(Lifecycle.Yielding);
+    internal List<TaskCompletionSource<bool>>? RevokeDetachingWaiters() => TransitionDetachingWaiters(Lifecycle.Revoked);
 
     internal static void ResumeWaiters(List<TaskCompletionSource<bool>>? waiters)
     {
@@ -567,44 +628,45 @@ public sealed class ExecutionPermit
             waiter.TrySetResult(true);
     }
 
-    private List<TaskCompletionSource<bool>>? TransitionDetachingWaiters(Phase next)
+    private List<TaskCompletionSource<bool>>? TransitionDetachingWaiters(Lifecycle next)
     {
         lock (_lock)
         {
-            if (_phase == Phase.Revoked)
-                return null;
-            if (next == Phase.Open && _phase != Phase.Held)
-                return null;
-            if (_phase == next)
+            if (_lifecycle == Lifecycle.Revoked || _lifecycle == next)
                 return null;
 
-            _phase = next;
+            InvalidateReviewLocked();
+            _lifecycle = next;
+            if (next == Lifecycle.Revoked)
+                _blockers = ExecutionBlocker.None;
             _revision++;
-            if (_waiters.Count == 0)
-                return null;
-
-            var toResume = new List<TaskCompletionSource<bool>>(_waiters);
-            _waiters.Clear();
-            return toResume;
+            return DetachWaitersLocked();
         }
     }
 
-    /// <summary>
-    /// Asynchronously suspends while <see cref="IsHeld"/> is true, waking immediately on
-    /// <see cref="Release"/>, <see cref="YieldPlan"/>, <see cref="Revoke"/>, or <paramref name="ct"/> cancellation.
-    /// Returns <see langword="true"/> strictly when the permit returned to <see cref="IsOpen"/> without cancellation.
-    /// </summary>
-    public async Task<bool> WaitForCommitAsync(CancellationToken ct = default)
+    private List<TaskCompletionSource<bool>>? DetachWaitersLocked()
+    {
+        if (_waiters.Count == 0)
+            return null;
+        var toResume = new List<TaskCompletionSource<bool>>(_waiters);
+        _waiters.Clear();
+        return toResume;
+    }
+
+    public Task<bool> WaitForCommitAsync(CancellationToken ct = default) => WaitForDispatchAsync(commit: true, ct);
+
+    public async Task<bool> WaitForDispatchAsync(bool commit, CancellationToken ct = default)
     {
         while (!ct.IsCancellationRequested)
         {
             TaskCompletionSource<bool>? waiter = null;
             lock (_lock)
             {
-                if (_phase == Phase.Open)
-                    return !ct.IsCancellationRequested;
-                if (_phase != Phase.Held)
+                // A named review requires a new observation, never an automatic replay of queued input.
+                if (_lifecycle != Lifecycle.Active || _review is not null)
                     return false;
+                if (!BlocksDispatchLocked(commit))
+                    return !ct.IsCancellationRequested;
 
                 waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _waiters.Add(waiter);
@@ -633,6 +695,16 @@ public sealed class ExecutionPermit
     /// <summary>Pre-flight non-blocking permit verification before cursor warp or multi-step setup.</summary>
     public static void CheckDispatch(bool commit) => Post(commit, static () => { });
 
+    /// <summary>Each PushCurrent scope represents one command. Never retry an already posted prefix.</summary>
+    public static uint PostInput(bool commit, Func<uint> post, ulong? expectedRevision = null)
+    {
+        uint sent = 0;
+        Post(commit, () => sent = post(), expectedRevision);
+        if (sent != 0 && CurrentHolder.Value is { } scope)
+            scope.HasPostedInput = true;
+        return sent;
+    }
+
     /// <summary>
     /// Executes synchronous HID dispatch <paramref name="body"/> strictly under the current permit lock
     /// (never pacing sleeps, UIA, or waits). If <see cref="Current"/> is <c>null</c>, runs unconditionally.
@@ -651,8 +723,15 @@ public sealed class ExecutionPermit
             return;
         }
 
-        ulong? effectiveExpected = expectedRevision ?? scope.Value.ApprovedRevision;
-        scope.Value.Permit.ExecuteLocked(commit, body, effectiveExpected);
+        ulong? effectiveExpected = expectedRevision ?? scope.ApprovedRevision;
+        try
+        {
+            scope.Permit.ExecuteLocked(commit, body, effectiveExpected);
+        }
+        catch (Exception ex) when (scope.HasPostedInput && ex is WithheldBeforeDispatchException or VoiceSupersededInputException)
+        {
+            throw new PartiallyDispatchedOutcomeUnknownException("Input interrupted after part of the command was dispatched.");
+        }
     }
 
     public void ExecuteLocked(bool commit, Action body, ulong? expectedRevision = null)
@@ -660,22 +739,14 @@ public sealed class ExecutionPermit
         ArgumentNullException.ThrowIfNull(body);
         lock (_lock)
         {
-            switch (_phase)
-            {
-                case Phase.Open:
-                    if (commit && expectedRevision is { } expected && _revision != expected)
-                        throw new WithheldBeforeDispatchException("ExecutionPermit revision changed during multi-step operation; focus must be revalidated.");
-                    body();
-                    break;
-                case Phase.Held:
-                case Phase.Yielding:
-                    if (commit)
-                        throw new WithheldBeforeDispatchException();
-                    body();
-                    break;
-                case Phase.Revoked:
-                    throw new VoiceSupersededInputException();
-            }
+            if (_lifecycle == Lifecycle.Revoked)
+                throw new VoiceSupersededInputException();
+            if (BlocksDispatchLocked(commit))
+                throw new WithheldBeforeDispatchException(commitRisk: commit);
+            // A full pause/resume invalidates even non-commit setup; voice-only cycles do not.
+            if (expectedRevision is { } expected && (commit ? expected != _revision : expected < _lastInteractiveRevision))
+                throw new WithheldBeforeDispatchException("Execution permit changed during setup; revalidate focus.", commit);
+            body();
         }
     }
 }

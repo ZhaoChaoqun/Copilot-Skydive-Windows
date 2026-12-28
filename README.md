@@ -26,8 +26,10 @@
 
 ## 快速上手
 
+**v1.33 输入保护**：在 Skydive 输入框打字或点击可交互窗口不再直接视为接管。操作穿透浮层下的其他应用仍会中止当前任务。语音纠正只暂停可能提交的操作；若拖动、滚动或组合按键已部分发出就被拦截，Skydive 会释放按键、停止本批后续动作，不自动重放。审批状态仅为内部基础，`confirm` / `confirm.cancel` 尚未作为模型指令开放。
+
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压自包含便携发布包（`dist\Skydive-v1.15-win-arm64.zip` 或 `dist\Skydive-v1.15-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.33.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.33.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -60,6 +62,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\Skydive-v1.15-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\Skydive-v1.15-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.33.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.33.0-win-x64
 ```

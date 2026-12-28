@@ -22,6 +22,8 @@ public sealed class ActionGate
     private const int ERROR_ACCESS_DENIED = 5;
     private const uint GA_ROOT = 2;
     private const int GWL_STYLE = -16;
+    private const int GWL_EXSTYLE = -20;
+    private const int WS_EX_TRANSPARENT = 0x20;
     private const int ES_PASSWORD = 0x0020;
     private const int SM_XVIRTUALSCREEN = 76;
     private const int SM_YVIRTUALSCREEN = 77;
@@ -204,6 +206,27 @@ public sealed class ActionGate
         "TopLevelOverflowWindow"
     };
 
+    internal static bool IsInteractiveOwnWindow(nint hwnd)
+    {
+        if (hwnd == 0 || GetWindowThreadProcessId(hwnd, out int pid) == 0 || pid != Environment.ProcessId)
+            return false;
+        nint root = GetAncestor(hwnd, GA_ROOT);
+        if (root == 0 || !IsWindowVisible(root) || !IsWindowEnabled(root) ||
+            GetWindowThreadProcessId(root, out int rootPid) == 0 || rootPid != pid)
+            return false;
+        int style = GetWindowLongW(root, GWL_EXSTYLE);
+        return (style != 0 || Marshal.GetLastWin32Error() == 0) && (style & WS_EX_TRANSPARENT) == 0;
+    }
+
+    internal static bool IsOwnPointerTarget(DesktopPixel point)
+    {
+        // Hit-test the actual topmost HWND. A covered window or an external drag over the HUD is not ours.
+        if (!IsInteractiveOwnWindow(WindowFromPoint(new NativePoint(point.X, point.Y))))
+            return false;
+        var gui = new GUITHREADINFO { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
+        return GetGUIThreadInfo(0, ref gui) && (gui.hwndCapture == 0 || IsInteractiveOwnWindow(gui.hwndCapture));
+    }
+
     public bool IsSystemChromeAtPoint(DesktopPixel pixel)
     {
         nint hwnd = WindowFromPoint(new NativePoint(pixel.X, pixel.Y));
@@ -263,6 +286,9 @@ public sealed class ActionGate
 
     public GateDecision VerifyTargetAtPoint(DesktopPixel pixel, bool blockSystemChrome)
     {
+        if (AllowAllForUnitTests)
+            return GateDecision.Allow;
+
         int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -558,6 +584,12 @@ public sealed class ActionGate
     private static extern bool IsWindow(nint hwnd);
 
     [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowEnabled(nint hwnd);
+
+    [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();
 
     [DllImport("user32.dll")]
@@ -581,7 +613,7 @@ public sealed class ActionGate
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int GetWindowTextW(nint hwnd, StringBuilder lpString, int nMaxCount);
 
-    [DllImport("user32.dll", ExactSpelling = true)]
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern int GetWindowLongW(nint hwnd, int nIndex);
 
     [DllImport("kernel32.dll", SetLastError = true)]

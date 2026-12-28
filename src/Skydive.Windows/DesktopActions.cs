@@ -59,7 +59,7 @@ public sealed class DesktopActions
     // no new DOWN is dispatched until every pending release actually succeeds).
     private readonly List<HeldKeyEntry> _pendingReleaseKeys = [];
     private string? _pendingReleaseMouseButton;
-    internal readonly record struct SyntheticInputProbe(bool IsKeyboard, ushort VirtualKey, bool IsKeyUp, uint MouseFlags);
+    internal readonly record struct SyntheticInputProbe(bool IsKeyboard, ushort VirtualKey, bool IsKeyUp, uint MouseFlags, nuint ExtraInfo);
     internal Func<IReadOnlyList<SyntheticInputProbe>, uint>? SendInputInvokerForTesting { get; set; }
 
     private readonly record struct HeldKeyEntry(string CanonicalName, ushort VirtualKey, bool IsExtended);
@@ -231,11 +231,7 @@ public sealed class DesktopActions
         return false;
     }
 
-    public void SendSyntheticCursorWarp(DesktopPixel target)
-    {
-        OnProgrammaticWarp?.Invoke(target);
-        SendAbsoluteMouseMove(target.X, target.Y);
-    }
+    public void SendSyntheticCursorWarp(DesktopPixel target) => SendAbsoluteMouseMove(target, restoring: true);
 
     public async Task<ToolExecutionResult> MoveMouseAsync(DesktopPixel target, double? speed, CancellationToken ct, bool virtualOnly = false)
     {
@@ -352,11 +348,7 @@ public sealed class DesktopActions
             landedPixel: target);
     }
 
-    private void SendTrackedAbsoluteMouseMove(int x, int y)
-    {
-        OnProgrammaticWarp?.Invoke(new DesktopPixel(x, y));
-        SendAbsoluteMouseMove(x, y);
-    }
+    private void SendTrackedAbsoluteMouseMove(int x, int y) => SendAbsoluteMouseMove(new DesktopPixel(x, y), restoring: false);
 
     public async Task<ToolExecutionResult> ClickAsync(DesktopPixel at, string button, CancellationToken ct)
     {
@@ -1481,6 +1473,7 @@ public sealed class DesktopActions
                 ct.ThrowIfCancellationRequested();
                 try
                 {
+                    ExecutionPermit.CheckDispatch(commit: false);
                     uint beforeSeq = GetClipboardSequenceNumber();
                     WpfClipboard.SetDataObject(text, copy: true);
                     uint afterSeq = GetClipboardSequenceNumber();
@@ -1580,6 +1573,8 @@ public sealed class DesktopActions
 
     private async Task<bool> FocusHwndAsync(nint hwnd, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+        ExecutionPermit.CheckDispatch(commit: false);
         if (IsIconic(hwnd))
             ShowWindow(hwnd, SW_RESTORE);
 
@@ -1606,13 +1601,13 @@ public sealed class DesktopActions
         return GetCursorPos(out var pt) ? new DesktopPixel(pt.X, pt.Y) : new DesktopPixel(0, 0);
     }
 
-    private void SendAbsoluteMouseMove(int x, int y)
+    private void SendAbsoluteMouseMove(DesktopPixel target, bool restoring)
     {
         int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        var (normX, normY) = NormalizeVirtualDesktopPoint(x, y, vx, vy, vw, vh);
+        var (normX, normY) = NormalizeVirtualDesktopPoint(target.X, target.Y, vx, vy, vw, vh);
 
         var input = new INPUT
         {
@@ -1627,7 +1622,7 @@ public sealed class DesktopActions
                 }
             }
         };
-        SendInputs([input]);
+        SendInputs([input], gateWithPermit: !restoring, warp: target);
     }
 
     private void SendMouseFlag(uint flag, bool gateWithPermit = false, bool commitRisk = false)
@@ -1791,15 +1786,15 @@ public sealed class DesktopActions
             {
                 bool isKb = inputs[i].Type == INPUT_KEYBOARD;
                 probes[i] = isKb
-                    ? new SyntheticInputProbe(true, inputs[i].Union.Keyboard.VirtualKey, (inputs[i].Union.Keyboard.Flags & KEYEVENTF_KEYUP) != 0, 0)
-                    : new SyntheticInputProbe(false, 0, false, inputs[i].Union.Mouse.Flags);
+                    ? new SyntheticInputProbe(true, inputs[i].Union.Keyboard.VirtualKey, (inputs[i].Union.Keyboard.Flags & KEYEVENTF_KEYUP) != 0, 0, inputs[i].Union.Keyboard.ExtraInfo)
+                    : new SyntheticInputProbe(false, 0, false, inputs[i].Union.Mouse.Flags, inputs[i].Union.Mouse.ExtraInfo);
             }
             return hook(probes);
         }
         return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
     }
 
-    private void SendInputs(INPUT[] inputs, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null)
+    private void SendInputs(INPUT[] inputs, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null, DesktopPixel? warp = null)
     {
         if (inputs.Length == 0) return;
 
@@ -1814,24 +1809,20 @@ public sealed class DesktopActions
                 inputs[i].Union.Keyboard.ExtraInfo = tag;
         }
 
-        uint sent = 0;
         int err = 0;
-        if (gateWithPermit)
+        uint Send()
         {
-            ExecutionPermit.Post(commitRisk, () =>
-            {
-                sent = InvokeSendInput(inputs);
-                if (sent != (uint)inputs.Length && SendInputInvokerForTesting is null)
-                    err = Marshal.GetLastWin32Error();
-            }, expectedRevision);
-        }
-        else
-        {
-            sent = InvokeSendInput(inputs);
-            if (sent != (uint)inputs.Length && SendInputInvokerForTesting is null)
+            if (gateWithPermit && IsInputAborted?.Invoke() == true)
+                throw new VoiceSupersededInputException("Physical takeover interrupted input dispatch.");
+            if (warp is { } target)
+                OnProgrammaticWarp?.Invoke(target);
+            uint count = InvokeSendInput(inputs);
+            if (count != (uint)inputs.Length && SendInputInvokerForTesting is null)
                 err = Marshal.GetLastWin32Error();
+            return count;
         }
 
+        uint sent = gateWithPermit ? ExecutionPermit.PostInput(commitRisk, Send, expectedRevision) : Send();
         if (sent != (uint)inputs.Length)
         {
             // PR #120 Round-1 P1 #9 + Round-3 P1: When a non-empty prefix (0 < sent < inputs.Length) was injected into the OS,
@@ -1843,6 +1834,8 @@ public sealed class DesktopActions
                 throw new PartiallyDispatchedOutcomeUnknownException(
                     $"SendInput partially injected {sent}/{inputs.Length} event(s) (win32_err={err}); compensated unpaired DOWNs.");
             }
+            if (gateWithPermit && ExecutionPermit.HasPostedInput)
+                throw new PartiallyDispatchedOutcomeUnknownException($"SendInput stopped after an earlier post (win32_err={err}).");
             if (err != 0)
                 throw new Win32Exception(err);
             throw new InvalidOperationException($"SendInput injected 0/{inputs.Length} events (blocked by UIPI or security boundary).");

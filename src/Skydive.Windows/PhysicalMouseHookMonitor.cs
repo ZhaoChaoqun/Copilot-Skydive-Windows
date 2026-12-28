@@ -195,11 +195,16 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
             bool isInjected = (info.flags & LLMHF_INJECTED) != 0;
             ulong extra = info.dwExtraInfo.ToUInt64();
             bool triggered = false;
+            var point = new DesktopPixel(info.pt.X, info.pt.Y);
 
-            if (msg == WM_MOUSEMOVE)
+            if (!isInjected && ActionGate.IsOwnPointerTarget(point))
+            {
+                _tracker.ObserveOwnWindowInput(point);
+            }
+            else if (msg == WM_MOUSEMOVE)
             {
                 var obs = _tracker.ObserveMouseMove(
-                    new DesktopPixel(info.pt.X, info.pt.Y),
+                    point,
                     isInjected,
                     extra,
                     PhysicalMouseTakeoverTracker.CurrentMonotonicMs());

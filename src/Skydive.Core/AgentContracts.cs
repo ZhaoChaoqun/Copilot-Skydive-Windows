@@ -569,6 +569,7 @@ public interface IDesktopEnvironment
     /// </summary>
     StreamThumbnailSample? GetLatestStreamThumbnail() => null;
     uint GetLastInputTick();
+    bool TryConsumeOwnUiInputTick(uint tick) => false;
     Task<bool> RestoreExternalFocusAsync(CancellationToken ct);
     Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct);
     Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct);
@@ -965,7 +966,8 @@ public interface IWireProtocol
         string? interruptedActionsSummary = null,
         IReadOnlyList<string>? memoryUpdateNotices = null,
         string? interruptedDrawingSummary = null,
-        string? userClearedAnnotationsNotice = null) => string.Empty;
+        string? userClearedAnnotationsNotice = null,
+        string? reviewSummary = null) => string.Empty;
     string FormatWireResults(
         IReadOnlyList<WireLineResult> results,
         bool hasScreenshot,

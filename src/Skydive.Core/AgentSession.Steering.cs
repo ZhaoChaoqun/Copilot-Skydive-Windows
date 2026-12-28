@@ -712,74 +712,70 @@ public sealed partial class AgentSession
     private async Task<(bool Allowed, ulong ApprovedRevision)> MayDispatchCommandAsync(
         WireCommand cmd,
         TurnRunState currentTurn,
+        ExecutionPermit permit,
+        ulong observedRevision,
         LiveFocusIdentity? preSettleFocus,
         CancellationToken stepCt,
-        CancellationToken turnCt)
+        CancellationToken turnCt,
+        WithheldBeforeDispatchException? retry = null,
+        bool virtualOnly = false,
+        ulong? postedPrefixRevision = null)
     {
-        if (turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+        if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested)
             return (false, 0);
 
-        ExecutionPermit permit;
-        bool yielding;
-        lock (_turnControlGate)
+        bool interactive = !virtualOnly && cmd.Action is not (ReleaseAction or ListWindowsAction or ReadClipboardAction);
+        bool commit = interactive && (retry?.CommitRisk == true ||
+            VoiceCommitRisk.RequiresBarrier(cmd.Action, _desktop.HeldInputs, _desktop.ActiveAppName));
+        bool revalidateFocus = retry is not null;
+        LiveFocusIdentity? baseline = preSettleFocus;
+        while (true)
         {
-            yielding = currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending;
-            permit = currentTurn.Permit;
-        }
-        if (yielding || permit.IsRevoked)
-            return (false, 0);
-
-        bool requiresBarrier = VoiceCommitRisk.RequiresBarrier(cmd.Action, _desktop.HeldInputs, _desktop.ActiveAppName);
-        if (!requiresBarrier)
-            return (true, permit.Revision);
-
-        if (permit.IsHeld)
-        {
-            LiveFocusIdentity? baseline;
-            lock (_turnControlGate)
-                baseline = _holdFocusBaseline ?? preSettleFocus;
-            baseline ??= TryCaptureLiveFocusSnapshot();
-
-            bool opened = await permit.WaitForCommitAsync(stepCt).ConfigureAwait(false);
-            if (!opened || turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt))
-                return (false, 0);
-
-            bool stillYielding;
             bool drifted;
-            ulong approvedRev;
             lock (_turnControlGate)
             {
-                stillYielding = currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending;
-                drifted = _focusDriftedDuringVoiceHold || (baseline is { } b && !FocusMatches(b));
-                _focusDriftedDuringVoiceHold = false;
-                approvedRev = permit.Revision;
+                if (!ReferenceEquals(currentTurn, _activeTurn) || !ReferenceEquals(permit, currentTurn.Permit) ||
+                    !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested ||
+                    currentTurn.HardRevoked || currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending ||
+                    permit.IsYielding || permit.IsRevoked)
+                    return (false, 0);
+
+                // Read the revision before testing the gate, so even a complete block/unblock
+                // cycle during the remaining setup is detected at the final HID post.
+                ulong revision = permit.Revision;
+                if (!interactive)
+                    return (true, revision);
+                if (permit.RequiresFreshReviewObservation(observedRevision))
+                {
+                    currentTurn.InterruptReason = "input.review_required";
+                    return (false, 0);
+                }
+                if (postedPrefixRevision is { } prefix && (prefix != revision || permit.BlocksDispatch(commit)))
+                    return (false, 0);
+                if (commit)
+                    baseline ??= _holdFocusBaseline;
+                drifted = (commit && _focusDriftedDuringVoiceHold) ||
+                          (revalidateFocus && (baseline is not { } focus || !FocusMatches(focus)));
+                if (commit)
+                    _focusDriftedDuringVoiceHold = false;
+                if (!drifted && !permit.BlocksDispatch(commit))
+                    return (true, revision);
             }
-            if (stillYielding || permit.IsRevoked)
-                return (false, 0);
             if (drifted)
             {
                 AbortForFocusChangedDuringSpeech(currentTurn, cmd);
                 return (false, 0);
             }
-            return (true, approvedRev);
-        }
 
-        bool priorDrift;
-        ulong openRev;
-        lock (_turnControlGate)
-        {
-            priorDrift = _focusDriftedDuringVoiceHold;
-            if (priorDrift)
-                _focusDriftedDuringVoiceHold = false;
-            openRev = permit.Revision;
+            if (permit.BlocksDispatch(commit: false) && _desktop.HeldInputs.Count != 0)
+            {
+                currentTurn.InterruptReason = "input.blocked_with_held_inputs";
+                return (false, 0);
+            }
+            if (!await permit.WaitForDispatchAsync(commit, stepCt).ConfigureAwait(false))
+                return (false, 0);
+            revalidateFocus = true;
         }
-        if (priorDrift)
-        {
-            AbortForFocusChangedDuringSpeech(currentTurn, cmd);
-            return (false, 0);
-        }
-
-        return (true, openRev);
     }
 
     private void AbortForFocusChangedDuringSpeech(TurnRunState currentTurn, WireCommand cmd)

@@ -22,6 +22,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         TestVoiceRouterAndStandaloneBrake(check);
         TestSteeringInboxAndEffectLedger(check);
         await TestExecutionPermitAsync(check);
+        await TestIndependentInputBlockersAsync(check);
+        TestReviewLifecycle(check);
+        await TestDispatchFencesAsync(check);
+        await TestReviewAndOwnInputAsync(check);
         await TestPersistentVoiceClientTypedDiscardAndPartialMetricsAsync(check);
         await TestG1HoldAndBenignShortBurstReleaseAsync(check);
         await TestG2FailClosedOnServerErrorAndCommitFailedAsync(check);
@@ -184,6 +188,213 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
         check(ran == 2 && withheldThrown && suspendedWhileHeld && resumedOpen && supersededThrown && !waitAfterRevoke,
             "v1.29 PR#120: ExecutionPermit enforces atomic Hold/Release/Revoke with async non-blocking WaitForCommitAsync");
+    }
+
+    private static async Task TestIndependentInputBlockersAsync(Action<bool, string> check)
+    {
+        var permit = new ExecutionPermit();
+        permit.Hold();
+        permit.AddBlocker(ExecutionBlocker.PendingApproval);
+        permit.AddBlocker(ExecutionBlocker.PhysicalYield);
+        var navigation = permit.WaitForDispatchAsync(commit: false);
+        var submit = permit.WaitForCommitAsync();
+        permit.Release();
+        permit.RemoveBlocker(ExecutionBlocker.PhysicalYield);
+        check(!navigation.IsCompleted && !submit.IsCompleted && permit.BlocksDispatch(false),
+            "Releasing voice and physical yield cannot open a pending approval");
+        permit.Hold();
+        permit.RemoveBlocker(ExecutionBlocker.PendingApproval);
+        check(await navigation.WaitAsync(TimeSpan.FromSeconds(1)) && !submit.IsCompleted,
+            "Clearing the last physical/approval blocker wakes navigation under a voice hold");
+        permit.Release();
+        check(await submit.WaitAsync(TimeSpan.FromSeconds(1)), "Commit waits for all three blockers");
+
+        using (ExecutionPermit.PushCurrent(permit, permit.Revision))
+        {
+            permit.Hold();
+            permit.Release();
+            ExecutionPermit.CheckDispatch(commit: false);
+            permit.AddBlocker(ExecutionBlocker.PhysicalYield);
+            permit.RemoveBlocker(ExecutionBlocker.PhysicalYield);
+            bool withheld = false;
+            try { ExecutionPermit.PostInput(false, () => 1); }
+            catch (WithheldBeforeDispatchException) { withheld = true; }
+            check(withheld && !ExecutionPermit.HasPostedInput,
+                "A full physical pause/resume invalidates navigation setup even though a voice-only cycle does not");
+        }
+
+        using (ExecutionPermit.PushCurrent(permit, permit.Revision))
+        {
+            ExecutionPermit.PostInput(false, () => 1);
+            permit.AddBlocker(ExecutionBlocker.PhysicalYield);
+            bool partial = false;
+            try { ExecutionPermit.CheckDispatch(commit: false); }
+            catch (PartiallyDispatchedOutcomeUnknownException) { partial = true; }
+            check(partial, "A preflight check after a posted prefix cannot request a whole-command retry");
+        }
+        using var cancel = new CancellationTokenSource();
+        var cancelled = permit.WaitForDispatchAsync(false, cancel.Token);
+        var yielding = permit.WaitForDispatchAsync(false);
+        cancel.Cancel();
+        permit.YieldPlan();
+        permit.RemoveBlocker(ExecutionBlocker.PhysicalYield);
+        check(!await cancelled && !await yielding && permit.IsYielding && !permit.IsOpen,
+            "Cancellation and steering close blocked waits without resurrecting the old plan");
+    }
+
+    private static void TestReviewLifecycle(Action<bool, string> check)
+    {
+        double now = 20;
+        var permit = new ExecutionPermit(7, () => now);
+        var focus = new LiveFocusIdentity(1, 100, 5);
+        var target = new DesktopPixel(110, 70);
+        ActionReview? Start(ActionReviewMode mode) => permit.BeginReview(mode, focus, target, TimeSpan.FromSeconds(1));
+        permit.Hold();
+        var hard = Start(ActionReviewMode.HardApproval)!;
+        permit.Release();
+        permit.RemoveBlocker(ExecutionBlocker.PendingApproval);
+        check(Start(ActionReviewMode.SoftPacing) is null && permit.BlocksDispatch(false) &&
+              !permit.TryResolveReview(hard.Id, 6, true, focus) && !permit.TryResolveReview(Guid.NewGuid(), 7, false),
+            "An active review only accepts its own epoch and ID; generic release cannot approve it");
+        now = hard.DeadlineSeconds;
+        check(!permit.TryResolveReview(hard.Id, 7, true, focus) && permit.BlocksDispatch(false) &&
+              permit.ObserveReviewForStep().Summary?.Contains("expired") == true,
+            "Hard approval expires closed at the monotonic deadline");
+
+        var replacement = Start(ActionReviewMode.HardApproval)!;
+        check(replacement.Id != hard.Id && !permit.TryResolveReview(hard.Id, 7, false) &&
+              permit.LatestReviewOutcome is { Status: ActionReviewStatus.Expired } expired && expired.Id == hard.Id,
+            "Expiry does not wedge a fresh request and stale cancel preserves the original outcome");
+        check(!permit.TryResolveReview(replacement.Id, 7, true, focus with { WindowHandle = 101 }) &&
+              !permit.TryResolveReview(replacement.Id, 7, true, focus) && permit.TryResolveReview(replacement.Id, 7, false) &&
+              permit.LatestReviewOutcome?.Status == ActionReviewStatus.Invalidated,
+            "Focus drift permanently invalidates an approval even when the original HWND returns");
+
+        var soft = Start(ActionReviewMode.SoftPacing)!;
+        ulong stale = permit.Revision;
+        now = soft.DeadlineSeconds;
+        var observation = permit.ObserveReviewForStep();
+        check(observation.Summary?.Contains("elapsed") == true && permit.IsOpen &&
+              permit.RequiresFreshReviewObservation(stale) && !permit.RequiresFreshReviewObservation(observation.Revision) &&
+              !permit.TryResolveReview(soft.Id, 7, true, focus) && permit.LatestReviewOutcome?.Status == ActionReviewStatus.Elapsed,
+            "Elapsed pacing needs a new observation and is not an approval");
+        var approved = Start(ActionReviewMode.HardApproval)!;
+        permit.AddBlocker(ExecutionBlocker.PhysicalYield);
+        check(permit.TryResolveReview(approved.Id, 7, true, focus) && !permit.TryResolveReview(approved.Id, 7, true, focus) &&
+              permit.ActiveBlockers == ExecutionBlocker.PhysicalYield && permit.RequiresFreshReviewObservation(observation.Revision),
+            "Explicit approval is single-use, cannot resume a queued action, and cannot clear physical yield");
+        permit.RemoveBlocker(ExecutionBlocker.PhysicalYield);
+        var redirected = Start(ActionReviewMode.HardApproval)!;
+        permit.YieldPlan();
+        check(!permit.TryResolveReview(redirected.Id, 7, true, focus) && permit.EvaluateReview() is null &&
+              permit.LatestReviewOutcome?.Status == ActionReviewStatus.Invalidated && permit.IsYielding,
+            "Steering invalidates pending reviews before the turn gets its replacement permit");
+    }
+
+    private static async Task TestDispatchFencesAsync(Action<bool, string> check)
+    {
+        var desktop = new SteeringTestDesktop();
+        var pending = new TaskCompletionSource<ExecutionPermit>(TaskCreationOptions.RunContinuationsAsynchronously);
+        desktop.BeforePost = _ =>
+        {
+            var permit = ExecutionPermit.Current!;
+            permit.AddBlocker(ExecutionBlocker.PhysicalYield);
+            desktop.BeforePost = null;
+            pending.SetResult(permit);
+        };
+        using (var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("move 12,30\n")), desktop))
+        {
+            var turn = session.SubmitTurnAsync("Navigate", fromVoice: false);
+            var permit = await pending.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            desktop.CurrentFocus = desktop.CurrentFocus with { WindowHandle = 202 };
+            permit.RemoveBlocker(ExecutionBlocker.PhysicalYield);
+            var report = await turn.WaitAsync(TimeSpan.FromSeconds(3));
+            check(report.Interrupted && desktop.ExecutedTools.Count == 0,
+                "A non-commit command blocked during setup rechecks the HWND before any retry");
+        }
+
+        foreach (bool search in new[] { false, true })
+        {
+            var d = new SteeringTestDesktop { SearchFocused = search };
+            string command = search ? "hotkey search" : "move 10,20";
+            var model = new SteeringTestModel((_, _) => Task.FromResult($"{command}\npress return\n"));
+            using var session = CreateSession(model, d);
+            int attempts = 0;
+            EffectLedger? ledger = null;
+            void PauseAndResume()
+            {
+                var permit = ExecutionPermit.Current!;
+                permit.AddBlocker(ExecutionBlocker.PendingApproval);
+                permit.RemoveBlocker(ExecutionBlocker.PendingApproval);
+            }
+            d.BeforePost = _ =>
+            {
+                attempts++;
+                ledger = session.ActiveEffectLedgerForTesting;
+                if (!search && attempts == 1)
+                {
+                    ExecutionPermit.PostInput(false, () => 1);
+                    PauseAndResume();
+                }
+            };
+            if (search)
+                d.OnExecute = _ => PauseAndResume();
+            await session.SubmitTurnAsync("Test a compound action", fromVoice: false).WaitAsync(TimeSpan.FromSeconds(3));
+            check(attempts == 1 && ledger?.UnknownOutcomeEntries.Count == 1 && ledger.ConfirmedCount == 0 &&
+                  ledger.CancelledCount == 1 && d.ExecutedTools.Count == (search ? 1 : 0),
+                $"Paused {command} prefix is recorded unknown once, never replayed, and truncates Return");
+        }
+
+        using var cancel = new CancellationTokenSource();
+        var interrupted = new SteeringTestDesktop
+        {
+            BeforePost = _ =>
+            {
+                ExecutionPermit.PostInput(false, () => 1);
+                cancel.Cancel();
+                cancel.Token.ThrowIfCancellationRequested();
+            }
+        };
+        using var cancelled = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("move 10,20\npress return\n")), interrupted);
+        var stopped = await cancelled.SubmitTurnAsync("Move", false, cancel.Token).WaitAsync(TimeSpan.FromSeconds(3));
+        check(stopped.Interrupted && interrupted.ExecutedTools.Count == 0 &&
+              cancelled.LastInterruptedActionSummary?.Contains("unknown outcome: move") == true,
+            "Direct cancellation after a pointer post preserves an unknown receipt for the next turn");
+    }
+
+    private static async Task TestReviewAndOwnInputAsync(Action<bool, string> check)
+    {
+        var desktop = new SteeringTestDesktop();
+        var inputModel = new SteeringTestModel(
+            (_, _) => { desktop.OwnTick = desktop.InputTick = 2; return Task.FromResult("press a\n"); },
+            (_, _) => { desktop.InputTick = 3; return Task.FromResult("press b\n"); });
+        using (var session = CreateSession(inputModel, desktop))
+        {
+            var report = await session.SubmitTurnAsync("Type", fromVoice: false).WaitAsync(TimeSpan.FromSeconds(3));
+            check(report.Interrupted && report.StopReason == "user.interrupted" && desktop.ExecutedTools.Count == 1,
+                "A delivered composer tick rebases once across both checks; the next external tick interrupts");
+        }
+
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? pendingHeader = null, nextHeader = null;
+        var reviewModel = new SteeringTestModel(
+            async (_, ct) => { ready.SetResult(); await resume.Task.WaitAsync(ct); return "see_screen\n"; },
+            (request, _) => { pendingHeader = request.UserText; return Task.FromResult("press return\n"); },
+            (request, _) => { nextHeader = request.UserText; return Task.FromResult("confirm 1,2\npress return\n"); });
+        var target = new SteeringTestDesktop();
+        using var reviewSession = CreateSession(reviewModel, target);
+        var work = reviewSession.SubmitTurnAsync("Observe", fromVoice: false);
+        await ready.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var plan = reviewSession.ActiveExecutionPermitForTesting!;
+        var review = plan.BeginReview(ActionReviewMode.HardApproval, target.CurrentFocus, new(1, 2), TimeSpan.FromMinutes(1))!;
+        resume.SetResult();
+        var interrupted = await work.WaitAsync(TimeSpan.FromSeconds(3));
+        await reviewSession.SubmitTurnAsync("Start over", fromVoice: false).WaitAsync(TimeSpan.FromSeconds(3));
+        check(interrupted.Interrupted && pendingHeader?.Contains("Review: awaiting explicit user approval") == true &&
+              nextHeader?.Contains("Review:") == false && plan.LatestReviewOutcome?.Status == ActionReviewStatus.Invalidated &&
+              !plan.TryResolveReview(review.Id, review.TurnEpoch, true, target.CurrentFocus) && target.ExecutedTools.Count == 0,
+            "Pending review is reported separately, blocks input, expires with its turn, and reserved confirm never permits trailing Return");
     }
 
     private static async Task TestPersistentVoiceClientTypedDiscardAndPartialMetricsAsync(Action<bool, string> check)
@@ -1137,7 +1348,11 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
     {
         public LiveFocusIdentity CurrentFocus { get; set; } = new(101, 1001, 1);
         public List<string> ExecutedTools { get; } = [];
+        public Action<WireCommand>? BeforePost { get; set; }
         public Action<WireCommand>? OnExecute { get; set; }
+        public bool SearchFocused { get; init; }
+        public uint InputTick { get; set; } = 1;
+        public uint OwnTick { get; set; }
         public string ActiveAppName => "TestApp";
         public string ActiveWindowTitle => "TestWin";
         public int ActiveExternalProcessId => CurrentFocus.ProcessId;
@@ -1145,7 +1360,15 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public nint ActiveDisplayHandle => CurrentFocus.DisplayHandle;
         public IReadOnlyList<string> HeldInputs { get; } = [];
         public bool TryCaptureLiveFocus(out LiveFocusIdentity focus) { focus = CurrentFocus; return focus.IsValid; }
-        public uint GetLastInputTick() => 1;
+        public uint GetLastInputTick() => InputTick;
+        public bool TryConsumeOwnUiInputTick(uint tick)
+        {
+            if (tick != OwnTick) return false;
+            OwnTick = 0;
+            return true;
+        }
+        public (bool Active, SearchLauncherWindowSnapshot? Snapshot) CaptureSearchLauncherSnapshot() =>
+            SearchFocused ? (true, SearchLauncherWindowSnapshot.Empty with { QueryFocus = new(CurrentFocus.WindowHandle) }) : (false, null);
         public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
 
         private static CapturedFrame MakeFrame() => new(
@@ -1163,6 +1386,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         {
             ct.ThrowIfCancellationRequested();
             bool commit = VoiceCommitRisk.RequiresBarrier(command.Action, HeldInputs, ActiveAppName);
+            BeforePost?.Invoke(command);
             ExecutionPermit.Post(commit, () =>
             {
                 ExecutedTools.Add(command.ToolName);

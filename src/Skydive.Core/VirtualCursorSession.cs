@@ -93,6 +93,16 @@ public sealed class PhysicalMouseTakeoverTracker
         }
     }
 
+    public void ObserveOwnWindowInput(DesktopPixel position)
+    {
+        lock (_gate)
+        {
+            // Rebase the next delta and suppress cursor snap-back without claiming external takeover.
+            _lastObservedPhysicalPixel = position;
+            _hasPhysicalMovement = true;
+        }
+    }
+
     public MouseObservationResult ObserveMouseMove(
         DesktopPixel position,
         bool isInjected,

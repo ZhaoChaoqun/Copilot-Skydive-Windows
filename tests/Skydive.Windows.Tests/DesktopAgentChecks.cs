@@ -215,6 +215,17 @@ internal static class DesktopAgentChecks
         probeWindow.Show();
         var hwnd = new WindowInteropHelper(probeWindow).Handle;
         Check(hwnd != 0, "Synthetic probe window created");
+        var ownInput = new OwnWindowInput();
+        var key = new MSG { hwnd = hwnd, message = 0x100, time = -2 };
+        ownInput.ObserveMessage(key, composing: false);
+        bool ignoredNonComposer = !ownInput.TryConsume(uint.MaxValue - 1);
+        ownInput.ObserveMessage(key, composing: true);
+        Check(ignoredNonComposer && !ownInput.TryConsume(uint.MaxValue) &&
+              ownInput.TryConsume(uint.MaxValue - 1) && !ownInput.TryConsume(uint.MaxValue - 1),
+            "Composer attribution consumes only its own exact unsigned message timestamp once");
+        ownInput.ObserveMessage(new MSG { hwnd = hwnd, message = 0x201, time = 42 }, composing: false);
+        Check(ownInput.TryConsume(42) && !ownInput.TryConsume(43),
+            "A delivered interactive-window click cannot exempt a newer external tick");
         Check(!ScreenCaptureService.ApplyOverlayCaptureAffinity(0, true) &&
               ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, false) &&
               ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, true) &&
@@ -265,6 +276,7 @@ internal static class DesktopAgentChecks
               forbiddenStillBlocked,
             "ActionGate.VerifyHotkeyAllowed allows global shell chords on self HWND while blocking app chords on self and forbidden processes");
         probeWindow.Close();
+        Check(!ActionGate.IsInteractiveOwnWindow(hwnd), "A closed auxiliary window is not an input exemption");
 
         // 6. ExternalAppTracker, UWP App Aliases, CursorSpeedPreset, Canvas topInset & AudioCaptureEngine diagnostics
         Check(DesktopCanvasWindow.CanvasTitleBarTopInset == 34.0, "Floating canvas uses 34px topInset below title bar (macOS 966ab77)");
@@ -955,6 +967,7 @@ internal static class DesktopAgentChecks
             {
                 int ex = GetWindowLongW(entry.Hwnd, GWL_EXSTYLE);
                 Check(!entry.Win.ShowActivated &&
+                      !ActionGate.IsInteractiveOwnWindow(entry.Hwnd) &&
                       !entry.Win.ShowInTaskbar &&
                       !entry.Win.Focusable &&
                       !entry.Win.IsHitTestVisible &&
@@ -1991,6 +2004,8 @@ internal static class DesktopAgentChecks
                 "v1.28.1 P0: Live Win32 WH_MOUSE_LL receives 32-bit SkydiveInjectedExtraInfoTag from SendInput with zero false takeover");
         }
 
+        await CheckInputBarriersAsync(ct);
+
         // PR #120 Round-3 P1 #6: Failed key-up in HotkeyAsync retains unreleased VK, retries UP first, and refuses new DOWN while UP still fails!
         {
             var testGate = new ActionGate { AllowAllForUnitTests = true };
@@ -2341,6 +2356,83 @@ internal static class DesktopAgentChecks
         using var ms = new MemoryStream();
         encoder.Save(ms);
         return ms.ToArray();
+    }
+
+    private static async Task CheckInputBarriersAsync(CancellationToken ct)
+    {
+        var tracker = new PhysicalMouseTakeoverTracker();
+        tracker.RecordProgrammaticWarp(new(10, 20), 0);
+        tracker.ObserveMouseMove(new(15, 20), false, 0, 1);
+        tracker.ObserveOwnWindowInput(new(600, 200));
+        var nextMove = tracker.ObserveMouseMove(new(601, 200), false, 0, 2);
+        Check(tracker.HasPhysicalMovement && !tracker.IsTakenOver && nextMove.CumulativeTravelPixels == 6 &&
+              tracker.ObserveMouseButtonOrWheel(false, 0),
+            "Own-window movement suppresses snap-back and rebases the next delta without hiding external travel or clicks");
+
+        var events = new List<DesktopActions.SyntheticInputProbe>();
+        var actions = new DesktopActions(new ActionGate { AllowAllForUnitTests = true }) { SpeedPreset = CursorSpeedPreset.Fast };
+        Action? afterPost = null;
+        int warps = 0;
+        actions.OnProgrammaticWarp = _ => warps++;
+        actions.SendInputInvokerForTesting = batch =>
+        {
+            events.AddRange(batch);
+            afterPost?.Invoke();
+            return (uint)batch.Count;
+        };
+        var permit = new ExecutionPermit();
+        permit.AddBlocker(ExecutionBlocker.PendingApproval);
+        using (ExecutionPermit.PushCurrent(permit, permit.Revision))
+        {
+            bool blocked = false;
+            try { await actions.MoveMouseAsync(new(40, 50), null, ct); }
+            catch (WithheldBeforeDispatchException) { blocked = true; }
+            Check(blocked && events.Count == 0 && warps == 0, "A blocked pointer step neither posts nor claims a programmatic warp");
+        }
+        permit.RemoveBlocker(ExecutionBlocker.PendingApproval);
+        permit.Hold();
+        using (ExecutionPermit.PushCurrent(permit, permit.Revision))
+        {
+            await actions.MoveMouseAsync(new(40, 50), null, ct);
+            await actions.TypeTextAsync(new string('z', 37), ct);
+            Check(events.Count == 75 && warps == 1 && events.Count(p => p.IsKeyboard) == 74,
+                "Voice correction allows navigation and non-submit Unicode chunks");
+        }
+        permit.Release();
+        using (ExecutionPermit.PushCurrent(permit, permit.Revision))
+        {
+            afterPost = () => permit.AddBlocker(ExecutionBlocker.PendingApproval);
+            bool partial = false;
+            try { await actions.ScrollAsync(1, 1, null, ct); }
+            catch (PartiallyDispatchedOutcomeUnknownException) { partial = true; }
+            afterPost = null;
+            Check(partial && events.Count(p => p.MouseFlags == 0x800) == 1 && events.All(p => p.MouseFlags != 0x1000),
+                "An approval between scroll axes prevents the second wheel post and forbids replay");
+        }
+        permit.RemoveBlocker(ExecutionBlocker.PendingApproval);
+        using (ExecutionPermit.PushCurrent(permit, permit.Revision))
+        {
+            Check((await actions.HoldAsync("left", null, ct)).Ok && (await actions.HoldAsync("shift", null, ct)).Ok,
+                "Synthetic mouse and key holds established for release testing");
+        }
+        using (ExecutionPermit.PushCurrent(permit, permit.Revision))
+        {
+            afterPost = () => permit.AddBlocker(ExecutionBlocker.PhysicalYield);
+            bool partial = false;
+            int beforeDrag = events.Count;
+            try { await actions.MoveMouseAsync(new(80, 90), null, ct); }
+            catch (PartiallyDispatchedOutcomeUnknownException) { partial = true; }
+            afterPost = null;
+            Check(partial && events.Count == beforeDrag + 1 && warps == 2,
+                "Physical yield between drag steps stops at the posted prefix with no retry or phantom warp");
+            permit.Revoke();
+            actions.IsInputAborted = () => true;
+            await actions.ReleaseAllHeldInputsAsync();
+            Check(actions.HeldInputs.Count == 0 && events.Any(p => p.MouseFlags == 4) && events.Any(p => p.IsKeyUp && p.VirtualKey != 0),
+                "Mouse-up and key-up remain available after physical takeover and revocation");
+        }
+        Check(events.All(p => p.ExtraInfo == PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag),
+            "Pointer, scroll, keyboard, Unicode and cleanup events all carry the Win32 Skydive tag");
     }
 
     private static void Check(bool condition, string name)

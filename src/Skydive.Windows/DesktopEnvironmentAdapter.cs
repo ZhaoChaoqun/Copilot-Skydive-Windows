@@ -221,6 +221,8 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         CaptureService.GetLatestStreamThumbnailSample(CaptureService.TargetMonitorHandle);
 
     public uint GetLastInputTick() => Actions.GetLastInputTick();
+    internal OwnWindowInput OwnInput { get; } = new();
+    public bool TryConsumeOwnUiInputTick(uint tick) => OwnInput.TryConsume(tick);
 
     public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) =>
         AppTracker.RestoreExternalFocusAsync(ct);

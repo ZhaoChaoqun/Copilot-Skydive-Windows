@@ -60,9 +60,11 @@ internal static class Program
         var hud = new HudWindow();
         hud.Show();
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-        Check(hud.Topmost && hud.ActualWidth < 260 && hud.ActualHeight < 100 &&
+        // The HWND includes transparent shadow padding; only the visible capsule is the compact control.
+        Check(hud.Topmost && hud.Bar.IsVisible && hud.Bar.ActualWidth is > 0 and < 260 && hud.Bar.ActualHeight is > 0 and < 100 &&
+              ActionGate.IsInteractiveOwnWindow(new WindowInteropHelper(hud).Handle) &&
               !hud.Editor.IsVisible && !hud.Card.IsVisible && !hud.Panel.IsVisible,
-            "Startup shows only a compact floating bar");
+            "Startup shows only a compact interactive floating bar");
         double center = hud.Left + hud.ActualWidth / 2;
         hud.ComposeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         hud.Draft.AppendText("draft");
