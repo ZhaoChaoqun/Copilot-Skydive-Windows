@@ -1060,6 +1060,88 @@ internal static class V131TentativeAsrCommitTests
             check(vadResetOnReconnect && commitsBeforeDisconnect == 1 && commitsAfterDisconnect == 1,
                 "v1.31 PR#125 R1 P1#7: Disconnect/reconnect during guard window resets HybridVAD and never emits an orphan empty commit");
         }
+
+        // 7. R2 P1 #1: Duplicate ACK for already-bound A MUST NOT consume muted B's suppressed placeholder!
+        {
+            double now = 750.0;
+            var finals = new List<string>();
+            using var client = CreateDirectClient(new ConstantPredictor(0.10f), [], new CapturingSink(), () => now);
+            client.CompletedTranscriptReceived += (_, text, _) => finals.Add(text);
+
+            // A promoted & ALREADY ACKed as `dup_ack_A`
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 30; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"dup_ack_A"}""");
+
+            // B tentative (unbound) -> cleared (suppressed placeholder queued)
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 20; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            await client.ClearAudioBufferAsync();
+
+            // C promoted (unbound)
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 30; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+
+            // Server replays duplicate ACK for A! MUST be idempotent and leave B's placeholder intact!
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"dup_ack_A"}""");
+            // Next ACK is B -> MUST be consumed by B's placeholder!
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"dup_ack_B_muted"}""");
+            // Next ACK is C -> MUST bind C!
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"dup_ack_C"}""");
+
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"dup_ack_A","transcript":"A完整"}""");
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"dup_ack_B_muted","transcript":"B丢弃"}""");
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"dup_ack_C","transcript":"C完整"}""");
+
+            check(finals.SequenceEqual(["A完整", "C完整"]) &&
+                  client.PendingCommitSlotCountForTesting == 0 &&
+                  !client.HasActiveContinuationStateForTesting,
+                "v1.31 PR#125 R2 P1#1: Duplicate ACK for bound A is idempotent and leaves muted B placeholder intact so B never binds C");
+        }
+
+        // 8. R2 P1 #5/#6: ClearAudioBufferAsync triggered inside SmartTurnProbed on frozen continuation final segment preserves Finalized chain!
+        {
+            double now = 800.0;
+            var finals = new List<string>();
+            int probeNum = 0;
+            bool clearedOnFlip = false;
+            PersistentVoiceClient? clientRef = null;
+            using var client = CreateDirectClient(
+                new DelegatePredictor(() => ++probeNum >= 10 ? 0.90f : 0.10f), // seg 1 holds through 800ms, seg 2 flips early at ~480ms!
+                [],
+                new CapturingSink(),
+                () => now);
+            clientRef = client;
+            Task? clearTask = null;
+            client.SmartTurnProbed += probe =>
+            {
+                if (probe.Decision == "commit" && !clearedOnFlip)
+                {
+                    clearedOnFlip = true;
+                    // Synchronously advances _audioBufferClearEpoch under _stateLock and queues clear AFTER this sendSlot!
+                    clearTask = clientRef!.ClearAudioBufferAsync();
+                }
+            };
+            client.CompletedTranscriptReceived += (_, text, _) => finals.Add(text);
+
+            // Seg 1 (240ms + 800ms -> tentative commit #1)
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 20; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"fz_seg1"}""");
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"fz_seg1","transcript":"打开"}""");
+
+            // Seg 2 resumes -> flips at ~480ms -> SmartTurnProbed invokes ClearAudioBufferAsync -> frozen tail MUST still commit & complete!
+            for (int i = 0; i < 2; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 16 && !clearedOnFlip; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            if (clearTask is not null)
+                await clearTask;
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"fz_seg2"}""");
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"fz_seg2","transcript":"音乐"}""");
+
+            check(clearedOnFlip && finals.SequenceEqual(["打开音乐"]) && !client.HasActiveContinuationStateForTesting,
+                "v1.31 PR#125 R2 P1#5/#6: ClearAudioBufferAsync during SmartTurnProbed never aborts or deletes an already-frozen Finalized continuation tail");
+        }
     }
 
     private sealed class ColdWakeAndDelayedFinalFakeSocket(Action onAppend) : IVoiceSocketAdapter

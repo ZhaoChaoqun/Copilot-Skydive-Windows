@@ -886,8 +886,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     if (sendSlot is { } slot)
                         await slot.Previous.ConfigureAwait(false);
 
-                    // PR #125 R1 P1 #3: On live cold-start or hibernation wake, legitimately adopt the newly opened
-                    // connectionGeneration ONLY after re-verifying clearEpoch & open socket so first speech pre-roll is never dropped!
+                    // PR #125 R1 P1 #3 + R2 P1 #5/#6: On live cold-start or hibernation wake, legitimately adopt the newly opened
+                    // connectionGeneration ONLY after re-verifying clearEpoch (skipped for already-frozen Finalized continuation tails!)
+                    bool isFrozenFinalSegment = preallocatedFinalSeg is not null;
                     if (_outboundSenderOverride is null &&
                         (decision.ChunksToSend.Count > 0 || decision.ShouldTentativeCommit ||
                          (decision.ShouldCommit && promotionDispatch is null)))
@@ -900,7 +901,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             _ = await EnsureConnectedAsync(ct).ConfigureAwait(false);
                             lock (_stateLock)
                             {
-                                if (_audioBufferClearEpoch != startClearEpoch)
+                                if (!isFrozenFinalSegment && _audioBufferClearEpoch != startClearEpoch)
                                     return;
                                 if (GetOpenSocketLocked() is null)
                                     return;
@@ -926,7 +927,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         {
                             lock (_stateLock)
                             {
-                                if (_audioBufferClearEpoch != startClearEpoch || _connectionGeneration != startConnectionGen)
+                                if ((!isFrozenFinalSegment && _audioBufferClearEpoch != startClearEpoch) ||
+                                    _connectionGeneration != startConnectionGen)
                                 {
                                     abortedByClearOrGen = true;
                                     break;
@@ -3788,7 +3790,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     pendingTasks.Add(delivery);
             }
             directTail = _directSendTail;
-            hasHybridPending = _pendingCommitSlots.Count > 0 || _continuationChains.Count > 0 || !directTail.IsCompleted;
+            hasHybridPending = _pendingCommitSlots.Count > 0 ||
+                               _continuationChains.Count > 0 ||
+                               _inFlightTerminalDispatchCount > 0 ||
+                               !directTail.IsCompleted;
         }
 
         if (pendingTasks.Count == 0 && !hasHybridPending)
@@ -3805,12 +3810,18 @@ public sealed partial class PersistentVoiceClient : IDisposable
             if (!directTail.IsCompleted)
                 await directTail.WaitAsync(drainToken).ConfigureAwait(false);
 
-            // PR #125 R1 P1 #8: Bounded drain for Hybrid Live pending slots & continuation chains after clean EOF!
+            // PR #125 R1/R2 P1 #8: Bounded drain for Hybrid Live pending slots, continuation chains, AND
+            // in-flight terminal outcome callbacks after clean EOF!
             while (!drainToken.IsCancellationRequested && Volatile.Read(ref _stopped) == 0)
             {
                 bool stillPending;
                 lock (_stateLock)
-                    stillPending = _pendingCommitSlots.Count > 0 || _continuationChains.Count > 0 || !_directSendTail.IsCompleted;
+                {
+                    stillPending = _pendingCommitSlots.Count > 0 ||
+                                   _continuationChains.Count > 0 ||
+                                   _inFlightTerminalDispatchCount > 0 ||
+                                   !_directSendTail.IsCompleted;
+                }
                 if (!stillPending)
                     break;
                 await Task.Delay(15, drainToken).ConfigureAwait(false);
@@ -3840,7 +3851,6 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             unchecked { _audioBufferClearEpoch++; }
             ClearPreRollLocked();
-            bool hadHybridSpeaking = _hybridVad is { IsSpeaking: true };
             _hybridVad?.Reset();
             _activeShadow.Reset();
             _localAudioLoopSpeaking = false;
@@ -3852,7 +3862,6 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 SpeechDiscardReason.Cleared,
                 ref muteDeadlineCancels,
                 ref muteDiscards);
-            bool hadHybridActive = hadHybridSpeaking || cancelledChainUids.Count > 0 || _activeDirectUtteranceId is not null;
             if (_activeDirectUtteranceId is not null)
             {
                 if (!cancelledChainUids.Contains(_activeDirectUtteranceId))
@@ -3860,9 +3869,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 _activeDirectUtteranceId = null;
             }
 
-            // PR #125 R1 P1 #4: Reserve a reliable ordered `input_audio_buffer.clear` on `_directSendTail`
-            // synchronously inside _stateLock so rapid Muted=true -> false between chunks NEVER skips server clear!
-            if (hadHybridActive && _hybridVad is not null && ConnectionState == VoiceConnectionState.Ready)
+            // PR #125 R1/R2 P1 #4: Reserve a reliable ordered `input_audio_buffer.clear` on `_directSendTail`
+            // synchronously inside _stateLock for ALL Ready Hybrid sessions (even if VAD just ended on the final
+            // frame and released _activeDirectUtteranceId while its append was still in flight!).
+            if (_hybridVad is not null && ConnectionState == VoiceConnectionState.Ready)
             {
                 muteClearGen = _connectionGeneration;
                 muteClearSendSlot = ReserveDirectSendSlotLocked();
@@ -4214,7 +4224,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 evicted.Token,
                 ContinuationSegment.Failed("slot_evicted", "Pending commit slot evicted at capacity", evicted.BoundItemId),
                 ref evictedDiscards,
-                out _);
+                out _,
+                trackTerminalDispatch: false);
         }
     }
 
@@ -4895,6 +4906,18 @@ public sealed partial class PersistentVoiceClient : IDisposable
         if (_suppressedItemIds.Contains(itemId) || _completedItemIds.Contains(itemId))
             return null;
 
+        // PR #125 R2 P1 #1: Idempotently match an ALREADY-BOUND live slot BEFORE consuming any suppressed
+        // unbound placeholder so a duplicate server ACK for A NEVER steals B's suppressed placeholder!
+        for (int i = 0; i < _pendingCommitSlots.Count; i++)
+        {
+            if (string.Equals(_pendingCommitSlots[i].BoundItemId, itemId, StringComparison.Ordinal))
+            {
+                var existingBound = _pendingCommitSlots[i].Context;
+                StoreUtteranceAliasLocked(itemId, existingBound.UtteranceId);
+                return existingBound;
+            }
+        }
+
         // PR #125 R1 P1 #1: Exact ordered merge between quarantined unbound commits and live unbound slots —
         // supports arbitrary interleaved non-contiguous mutes (A, B-muted, C, D-muted) without ever swallowing C!
         if (TryConsumeLeadingSuppressedUnboundCommitLocked())
@@ -4909,30 +4932,17 @@ public sealed partial class PersistentVoiceClient : IDisposable
             _committedItemIds.Add(itemId);
 
         CommittedTurnContext? bound = null;
-        // 1. Already pre-bound at server-VAD speech_stopped: keep alias without double-binding.
+        // Bind FIFO to oldest unbound active commit on current synchronized generation.
         for (int i = 0; i < _pendingCommitSlots.Count; i++)
         {
-            if (string.Equals(_pendingCommitSlots[i].BoundItemId, itemId, StringComparison.Ordinal))
+            if (_pendingCommitSlots[i].BoundItemId is null &&
+                _pendingCommitSlots[i].Commit.ConnectionGeneration == _connectionGeneration)
             {
-                bound = _pendingCommitSlots[i].Context;
+                var slot = _pendingCommitSlots[i];
+                slot.Commit = slot.Commit with { ItemId = itemId };
+                bound = slot.Context;
                 StoreUtteranceAliasLocked(itemId, bound.UtteranceId);
                 break;
-            }
-        }
-        // 2. Bind FIFO to oldest unbound active commit on current synchronized generation.
-        if (bound is null)
-        {
-            for (int i = 0; i < _pendingCommitSlots.Count; i++)
-            {
-                if (_pendingCommitSlots[i].BoundItemId is null &&
-                    _pendingCommitSlots[i].Commit.ConnectionGeneration == _connectionGeneration)
-                {
-                    var slot = _pendingCommitSlots[i];
-                    slot.Commit = slot.Commit with { ItemId = itemId };
-                    bound = slot.Context;
-                    StoreUtteranceAliasLocked(itemId, bound.UtteranceId);
-                    break;
-                }
             }
         }
 

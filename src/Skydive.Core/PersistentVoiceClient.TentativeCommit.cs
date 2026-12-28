@@ -178,6 +178,9 @@ public sealed partial class PersistentVoiceClient
     // in exact commitSequence order without ever swallowing C or binding D onto C!
     private readonly List<(ulong Generation, ulong Sequence)> _suppressedUnboundCommitQueue = [];
     private ulong _audioBufferClearEpoch;
+    // PR #125 R2 P1 #8: Counts claimed chain terminal outcomes currently executing callbacks outside `_stateLock`
+    // so DrainPendingUtterancesAsync on clean stream EOF NEVER sets `_stopped = 1` mid-delivery!
+    private int _inFlightTerminalDispatchCount;
 
     internal bool HasActiveContinuationStateForTesting
     {
@@ -708,7 +711,8 @@ public sealed partial class PersistentVoiceClient
         Guid slotToken,
         ContinuationSegment resolution,
         ref List<(string Uid, SpeechDiscardReason Reason)>? discards,
-        out ChainTerminalEmission? terminalToEmit)
+        out ChainTerminalEmission? terminalToEmit,
+        bool trackTerminalDispatch = true)
     {
         terminalToEmit = null;
         int idx = FindChainIndexBySlotTokenLocked(slotToken);
@@ -736,7 +740,8 @@ public sealed partial class PersistentVoiceClient
                 terminalToEmit = BuildTerminalEmissionLocked(
                     chain,
                     emitSpeechStoppedFirst: resolution.Kind == SegmentResolutionKind.TimedOut,
-                    ref discards);
+                    ref discards,
+                    trackTerminalDispatch);
                 return true;
             }
             return true;
@@ -746,7 +751,7 @@ public sealed partial class PersistentVoiceClient
         if (chain.SpeechStoppedDispatched && chain.AllSegmentsResolved && !chain.TerminalEmitted)
         {
             _continuationChains.RemoveAt(idx);
-            terminalToEmit = BuildTerminalEmissionLocked(chain, emitSpeechStoppedFirst: false, ref discards);
+            terminalToEmit = BuildTerminalEmissionLocked(chain, emitSpeechStoppedFirst: false, ref discards, trackTerminalDispatch);
         }
         return true;
     }
@@ -754,7 +759,8 @@ public sealed partial class PersistentVoiceClient
     private ChainTerminalEmission? BuildTerminalEmissionLocked(
         ContinuationUtteranceChain chain,
         bool emitSpeechStoppedFirst,
-        ref List<(string Uid, SpeechDiscardReason Reason)>? discards)
+        ref List<(string Uid, SpeechDiscardReason Reason)>? discards,
+        bool trackTerminalDispatch = true)
     {
         if (chain.TerminalEmitted)
             return null;
@@ -798,10 +804,11 @@ public sealed partial class PersistentVoiceClient
             }
         }
 
+        ChainTerminalEmission? result = null;
         if (firstTimeout is { } t)
         {
             string timeoutUid = chain.TelemetryUtteranceId ?? t.UtteranceId;
-            return new ChainTerminalEmission(
+            result = new ChainTerminalEmission(
                 TelemetryUtteranceId: chain.TelemetryUtteranceId,
                 StoppedUtteranceId: timeoutUid,
                 IsTimeout: true,
@@ -818,11 +825,10 @@ public sealed partial class PersistentVoiceClient
                 SpeechStoppedUtteranceId: timeoutUid,
                 SpeechStoppedMetrics: chain.LatestTentativeMetrics);
         }
-
-        if (firstFailure is { } f)
+        else if (firstFailure is { } f)
         {
             QueueDiscardLocked(ref discards, chain.TelemetryUtteranceId ?? finalUtteranceId, SpeechDiscardReason.ServerError);
-            return new ChainTerminalEmission(
+            result = new ChainTerminalEmission(
                 TelemetryUtteranceId: chain.TelemetryUtteranceId,
                 StoppedUtteranceId: finalUtteranceId,
                 IsTimeout: false,
@@ -839,15 +845,14 @@ public sealed partial class PersistentVoiceClient
                 SpeechStoppedUtteranceId: null,
                 SpeechStoppedMetrics: null);
         }
-
-        if (readyTexts.Count > 0 || sawAnyReady)
+        else if (readyTexts.Count > 0 || sawAnyReady)
         {
             string mergedText = readyTexts.Count > 0 ? JoinContinuationSegments(readyTexts) : string.Empty;
             SpeechUtteranceMetrics? mergedMetrics = MergeUtteranceMetrics(readyMetrics) ?? chain.LatestTentativeMetrics;
             if (!string.IsNullOrEmpty(finalItemId) && !string.IsNullOrEmpty(finalUtteranceId))
                 StoreUtteranceAliasLocked(finalItemId, finalUtteranceId);
             MarkUtteranceCompletedLocked(finalUtteranceId);
-            return new ChainTerminalEmission(
+            result = new ChainTerminalEmission(
                 TelemetryUtteranceId: chain.TelemetryUtteranceId,
                 StoppedUtteranceId: finalUtteranceId,
                 IsTimeout: false,
@@ -865,63 +870,73 @@ public sealed partial class PersistentVoiceClient
                 SpeechStoppedMetrics: null);
         }
 
-        return null;
+        if (result is not null && trackTerminalDispatch)
+            _inFlightTerminalDispatchCount++;
+        return result;
     }
 
     private void EmitChainTerminalOutcome(ChainTerminalEmission emission)
     {
-        if (Volatile.Read(ref _stopped) != 0 || Volatile.Read(ref _disposed) != 0)
-            return;
-
-        if (emission.EmitSpeechStoppedFirst)
+        try
         {
-            SpeechStoppedWithContext?.Invoke(
-                emission.SpeechStoppedUtteranceId,
-                string.Empty,
-                null,
-                emission.SpeechStoppedMetrics,
-                null);
-            SpeechStopped?.Invoke(null, emission.SpeechStoppedMetrics, null);
-        }
+            if (Volatile.Read(ref _stopped) != 0 || Volatile.Read(ref _disposed) != 0)
+                return;
 
-        if (emission.IsTimeout)
-        {
-            AsrCommitTimedOut?.Invoke(
-                emission.StoppedUtteranceId ?? string.Empty,
-                emission.ItemId,
-                emission.TimeoutGeneration,
-                emission.TimeoutElapsedMs);
-            return;
-        }
-
-        if (emission.IsError)
-        {
-            TranscriptionErrorReceived?.Invoke(
-                emission.ErrorCode ?? "transcription_failed",
-                emission.ErrorMessage ?? "Transcription failed",
-                emission.ItemId ?? emission.TelemetryUtteranceId);
-            return;
-        }
-
-        if (emission.IsCompleted)
-        {
-            string itemId = emission.ItemId ?? string.Empty;
-            string transcript = emission.Transcript ?? string.Empty;
-            string canonicalUid = !string.IsNullOrWhiteSpace(emission.StoppedUtteranceId)
-                ? emission.StoppedUtteranceId!
-                : (!string.IsNullOrWhiteSpace(itemId) ? itemId : _telemetry.AllocateUtteranceId());
-
-            CompletedTranscriptReceived?.Invoke(itemId, transcript, emission.Metrics);
-            if (transcript.Length > 0)
+            if (emission.EmitSpeechStoppedFirst)
             {
-                TranscriptReceived?.Invoke(new VoiceTranscriptEvent(
-                    canonicalUid,
-                    transcript,
-                    IsFinal: true,
-                    UtteranceMetrics: emission.Metrics,
-                    ItemId: itemId,
-                    Kind: VoiceTranscriptEventKind.Completed));
+                SpeechStoppedWithContext?.Invoke(
+                    emission.SpeechStoppedUtteranceId,
+                    string.Empty,
+                    null,
+                    emission.SpeechStoppedMetrics,
+                    null);
+                SpeechStopped?.Invoke(null, emission.SpeechStoppedMetrics, null);
             }
+
+            if (emission.IsTimeout)
+            {
+                AsrCommitTimedOut?.Invoke(
+                    emission.StoppedUtteranceId ?? string.Empty,
+                    emission.ItemId,
+                    emission.TimeoutGeneration,
+                    emission.TimeoutElapsedMs);
+                return;
+            }
+
+            if (emission.IsError)
+            {
+                TranscriptionErrorReceived?.Invoke(
+                    emission.ErrorCode ?? "transcription_failed",
+                    emission.ErrorMessage ?? "Transcription failed",
+                    emission.ItemId ?? emission.TelemetryUtteranceId);
+                return;
+            }
+
+            if (emission.IsCompleted)
+            {
+                string itemId = emission.ItemId ?? string.Empty;
+                string transcript = emission.Transcript ?? string.Empty;
+                string canonicalUid = !string.IsNullOrWhiteSpace(emission.StoppedUtteranceId)
+                    ? emission.StoppedUtteranceId!
+                    : (!string.IsNullOrWhiteSpace(itemId) ? itemId : _telemetry.AllocateUtteranceId());
+
+                CompletedTranscriptReceived?.Invoke(itemId, transcript, emission.Metrics);
+                if (transcript.Length > 0)
+                {
+                    TranscriptReceived?.Invoke(new VoiceTranscriptEvent(
+                        canonicalUid,
+                        transcript,
+                        IsFinal: true,
+                        UtteranceMetrics: emission.Metrics,
+                        ItemId: itemId,
+                        Kind: VoiceTranscriptEventKind.Completed));
+                }
+            }
+        }
+        finally
+        {
+            lock (_stateLock)
+                _inFlightTerminalDispatchCount = Math.Max(0, _inFlightTerminalDispatchCount - 1);
         }
     }
 
