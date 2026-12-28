@@ -1310,7 +1310,6 @@ public sealed partial class AgentSession : IDisposable
         IReadOnlyList<string> turnUtteranceIds = [];
 
         // Read the UID here, but do not retire speech on behalf of a rejected submission.
-        long submissionGeneration = Volatile.Read(ref _voiceSessionGeneration);
         string? resolvedVoiceUid = string.IsNullOrWhiteSpace(voiceUtteranceId) ? null : voiceUtteranceId.Trim();
         if (fromVoice && resolvedVoiceUid is null && deferredFlushReason is null)
         {
@@ -1322,6 +1321,10 @@ public sealed partial class AgentSession : IDisposable
         bool rejectedPromoted = false;
         bool rejectedOnlyForClearRevision = false;
         bool rejectedNonPromoted = false;
+        CancellationTokenSource? retiredWatchdog = null;
+        // Publish the turn and retire the speech it replaces together, before any
+        // prewarm cancellation callbacks can deliver the next onset or Final.
+        lock (_voiceStateGate)
         lock (_turnControlGate)
         {
             DateTimeOffset nowUtc = _voiceClock();
@@ -1362,6 +1365,11 @@ public sealed partial class AgentSession : IDisposable
 
             if (!rejectedPromoted && !rejectedNonPromoted)
             {
+                if (!fromVoice || _activeVoiceTelemetryUtteranceId is null || _activeVoiceTelemetryUtteranceId == resolvedVoiceUid)
+                {
+                    RetirePendingSpeechLocked();
+                    retiredWatchdog = DetachSpeechStoppedWatchdogLocked();
+                }
                 // PR #129 R2 P2 #1: If a completed speculative response was just confirmed adopted inside _turnControlGate,
                 // atomically consume its revision-matched UserClearedAnnotationsNotice right here so an immediate
                 // interrupt before step 0 can NEVER re-deliver the notice on the next turn!
@@ -1516,6 +1524,7 @@ public sealed partial class AgentSession : IDisposable
             }
             }
         }
+        TryCancel(retiredWatchdog);
         ExecutionPermit.ResumeWaiters(previousPermitWaiters);
 
         if (rejectedNonPromoted)
@@ -1605,18 +1614,6 @@ public sealed partial class AgentSession : IDisposable
             _model.CancelPrewarmTasks();
         }
 
-        lock (_voiceStateGate)
-        {
-            if (submissionGeneration == _voiceSessionGeneration && TurnEpoch == currentTurn.Epoch &&
-                (!fromVoice || _activeVoiceTelemetryUtteranceId is null || _activeVoiceTelemetryUtteranceId == resolvedVoiceUid))
-            {
-                ResolvePreemptedUtterancesLocked();
-                _awaitingVoiceUtteranceFinal = false;
-                _voiceUtteranceActive = false;
-                _transcriptBuffer = string.Empty;
-                _activeVoiceTelemetryUtteranceId = null;
-            }
-        }
         if (promotedSpeculative is not null)
         {
             ResetSpeculativeMismatchBackoff();

@@ -190,6 +190,15 @@ public static class MacOsParityV114Wave1Tests
             check(cleared && fresh && accepted?.FrameId == 11 && onsetDesktop.CaptureCount == captures &&
                   !session.CaptureCoordinator.TryPeekFreshPrefetchedFrame(out _, out _),
                 "A queued pre-lock worker cannot replace the new frame; the fresh onset can only be consumed once");
+
+            await session.PreFetchVoiceFrameAsync();
+            onsetDesktop.ActivePidProvider = () =>
+            {
+                session.CaptureCoordinator.RecordExternalOsActionExecuted();
+                return 0;
+            };
+            check(!session.CaptureCoordinator.TryConsumeFreshPrefetchedFrame(false, out _, out _),
+                "An external action during live focus validation invalidates even a same-tick prefetch");
         }
 
         // 4. Issue #29: Single-use Tier-2 interrupted external action summary

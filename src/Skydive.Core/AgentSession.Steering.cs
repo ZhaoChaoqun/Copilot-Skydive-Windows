@@ -77,7 +77,7 @@ public sealed partial class AgentSession
                 {
                     lock (_turnControlGate)
                     {
-                        if (!_disposed)
+                        if (!_disposed && !IsUtteranceResolved(cleanUid))
                         {
                             _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
                             if (_voiceHolds.TryGetValue(cleanUid, out var existing))

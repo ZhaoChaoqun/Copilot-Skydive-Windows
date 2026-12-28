@@ -23,6 +23,7 @@ internal static class V121ColorsVoiceAndShadowTests
         await TestPreemptedVoiceFinalDeferralAndFlushAsync(check);
         await TestLateFinalIsolationAsync(check);
         await TestDeferredReplayDoesNotRefreshLifetimeAsync(check);
+        await TestVoiceAdmissionBoundariesAsync(check);
     }
 
     private static void TestHudCapsuleShadowInvariants(Action<bool, string> check)
@@ -248,6 +249,44 @@ internal static class V121ColorsVoiceAndShadowTests
             "Session invalidation retires active and preempted UIDs, rejects closed-session Finals and accepts fresh speech");
     }
 
+    private static async Task TestVoiceAdmissionBoundariesAsync(Action<bool, string> check)
+    {
+        var model = new V121Model((_, _) => Task.FromResult("say \"OK\"\ndone\n"));
+        using var session = CreateSession(model, new V121Desktop(), NullTelemetrySink.Instance);
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("pending");
+        session.OnVoiceSpeechStopped(itemId: "pending");
+        await session.SubmitTurnAsync("Use this instead", fromVoice: false);
+        var obsolete = await session.HandleVoiceFinalTranscriptAsync("Stale command", itemId: "pending");
+        check(obsolete is null && model.UserTexts.Count == 1 && session.ActiveUtteranceIdForTesting is null,
+            "A submitted text turn retires the pending voice UID before a delayed Final can run");
+
+        session.OnVoiceSpeechStarted("real");
+        session.OnVoiceSpeechStopped(itemId: "real");
+        session.OnVoiceSpeechStarted("noise");
+        session.OnVoiceSpeechStopped(itemId: "noise");
+        int before = model.UserTexts.Count;
+        await session.HandleVoiceFinalTranscriptAsync("...", itemId: "noise");
+        var real = await session.HandleVoiceFinalTranscriptAsync("Read calendar", itemId: "real");
+        check(real is { Completed: true } && model.UserTexts.Count == before + 1 &&
+              model.UserTexts[^1].Contains("Read calendar"),
+            "A punctuation-only successor cannot retire a real Final which arrives just after it");
+
+        session.OnVoiceSpeechStarted("adopting");
+        session.OnVoiceSpeechStopped(itemId: "adopting");
+        model.OnCancelPrewarm = () =>
+        {
+            model.OnCancelPrewarm = null;
+            session.OnVoiceSpeechStarted("barge");
+            session.OnVoiceSpeechStopped(itemId: "barge");
+        };
+        await session.HandleVoiceFinalTranscriptAsync("First task", itemId: "adopting");
+        bool held = session.ActiveVoiceHoldCount == 1;
+        await session.HandleVoiceFinalTranscriptAsync("...", itemId: "barge");
+        check(held && session.ActiveVoiceHoldCount == 0,
+            "Barge-in during adoption holds only the new UID and never re-arms the already resolved one");
+    }
+
     private static async Task TestDeferredReplayDoesNotRefreshLifetimeAsync(Action<bool, string> check)
     {
         var now = DateTimeOffset.UtcNow;
@@ -309,6 +348,8 @@ internal static class V121ColorsVoiceAndShadowTests
     private sealed class V121Model(params Func<ModelTurnRequest, CancellationToken, Task<string>>[] turns) : IAgentModelClient
     {
         private int _idx;
+        public Action? OnCancelPrewarm { get; set; }
+        public void CancelPrewarmTasks() => OnCancelPrewarm?.Invoke();
         public List<string> UserTexts { get; } = [];
         public async Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct)
         {

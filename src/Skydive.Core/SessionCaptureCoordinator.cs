@@ -281,8 +281,14 @@ public sealed class SessionCaptureCoordinator
     public async Task PreFetchVoiceFrameAsync(int turnId, Func<bool> isScreenAccessEnabled, CancellationToken ct = default,
         long? onsetRevision = null)
     {
-        if (!isScreenAccessEnabled() || ct.IsCancellationRequested)
+        if (ct.IsCancellationRequested)
             return;
+        if (!isScreenAccessEnabled())
+        {
+            if (onsetRevision is null)
+                InvalidatePrewarmedFrames();
+            return;
+        }
 
         CancellationTokenSource linkedCts;
         CancellationTokenSource? previousCts;
@@ -470,7 +476,7 @@ public sealed class SessionCaptureCoordinator
         frame = null;
         ageMs = double.PositiveInfinity;
 
-        EndOnset(out var candidate, out var lastExternalAt);
+        long revision = EndOnset(out var candidate, out var lastExternalAt);
 
         if (invalidatedByInterruptedTurn || candidate is null)
             return false;
@@ -499,8 +505,16 @@ public sealed class SessionCaptureCoordinator
             return false;
         }
 
-        frame = candidate.Frame;
-        return true;
+        // Foreground probes run outside the gate. Reject any intervening input, new
+        // onset or permission/session change even when the clock did not advance.
+        ageMs = (_clock() - candidate.CapturedAtUtc).TotalMilliseconds;
+        lock (_prefetchGate)
+        {
+            if (revision != _onsetRevision || ageMs < 0 || ageMs >= _options.PrefetchedFrameMaxAgeMs)
+                return false;
+            frame = candidate.Frame;
+            return true;
+        }
     }
 
     /// <summary>

@@ -208,10 +208,12 @@ public static class MemoryConsolidationTrigger
         foreach (var cmd in commands)
         {
             string tool = (cmd.Tool ?? string.Empty).Trim().ToLowerInvariant();
-            bool submit = tool == "press" && IsSubmitPress(cmd.RawLine);
+            string key = tool is "press" or "hotkey" ? ExtractKeyToken(cmd.RawLine) : string.Empty;
+            bool submit = tool == "press" && SubmitKeyTokens.Contains(key);
+            bool retarget = cmd.Ok && ClearOrRetargetKeyTokens.Contains(key);
             if (sawReplacedText && cmd.Ok && (tool is "click" or "text" || submit))
                 return true;
-            if (cmd.Ok && (tool is "click" or "hotkey" || submit))
+            if (cmd.Ok && (tool == "click" || submit || (tool == "hotkey" && !retarget)))
             {
                 lastTextPayload = null;
                 sawClearOrRetarget = false;
@@ -244,10 +246,9 @@ public static class MemoryConsolidationTrigger
                     sawClearOrRetarget = false;
                 }
             }
-            else if (lastTextPayload is not null && !sawReplacedText)
+            else if (retarget && lastTextPayload is not null && !sawReplacedText)
             {
-                if (tool == "press" && IsClearOrRetargetPress(cmd.RawLine))
-                    sawClearOrRetarget = true;
+                sawClearOrRetarget = true;
             }
         }
 
@@ -308,19 +309,15 @@ public static class MemoryConsolidationTrigger
         return trimmed.ToLowerInvariant();
     }
 
-    private static string ExtractPressKeyToken(string? rawLine)
+    private static string ExtractKeyToken(string? rawLine)
     {
         string trimmed = (rawLine ?? string.Empty).Trim().ToLowerInvariant();
         if (trimmed.StartsWith("press ", StringComparison.Ordinal))
             return trimmed[6..].Trim();
+        if (trimmed.StartsWith("hotkey ", StringComparison.Ordinal))
+            return trimmed[7..].Trim();
         return trimmed;
     }
-
-    private static bool IsClearOrRetargetPress(string? rawLine) =>
-        ClearOrRetargetKeyTokens.Contains(ExtractPressKeyToken(rawLine));
-
-    private static bool IsSubmitPress(string? rawLine) =>
-        SubmitKeyTokens.Contains(ExtractPressKeyToken(rawLine));
 }
 
 /// <summary>

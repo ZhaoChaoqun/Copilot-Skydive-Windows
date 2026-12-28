@@ -119,6 +119,16 @@ public sealed partial class AgentSession
     {
         Interlocked.Increment(ref _voiceSessionGeneration);
         _cloudDecision?.Reset();
+        RetirePendingSpeechLocked();
+        lock (_turnControlGate)
+        {
+            _hasDeferredPreemptedVoiceFragments = false;
+            _unactedVoiceBuffer.Clear();
+        }
+    }
+
+    private void RetirePendingSpeechLocked()
+    {
         MarkUtteranceResolved(_activeUtteranceId);
         MarkUtteranceResolved(_activeVoiceTelemetryUtteranceId);
         ResolvePreemptedUtterancesLocked();
@@ -127,11 +137,6 @@ public sealed partial class AgentSession
         _voiceUtteranceActive = false;
         _awaitingVoiceUtteranceFinal = false;
         _transcriptBuffer = string.Empty;
-        lock (_turnControlGate)
-        {
-            _hasDeferredPreemptedVoiceFragments = false;
-            _unactedVoiceBuffer.Clear();
-        }
     }
 
     /// <summary>
@@ -1017,9 +1022,7 @@ public sealed partial class AgentSession
                         if (normalizedItemId is not null)
                             _activeUtteranceId = normalizedItemId;
                     }
-                    stoppedTelemetryUid = (_activeUtteranceId is null && _activeVoiceTelemetryUtteranceId is not null)
-                        ? _activeVoiceTelemetryUtteranceId
-                        : (normalizedItemId ?? _activeVoiceTelemetryUtteranceId);
+                    stoppedTelemetryUid = normalizedItemId ?? _activeVoiceTelemetryUtteranceId;
                     if (!string.IsNullOrEmpty(stoppedTelemetryUid))
                     {
                         lock (_speculativeGate)
@@ -1705,6 +1708,7 @@ public sealed partial class AgentSession
         bool isPreemptedOlderUtterance = false;
         bool snapshotUtteranceActive = false;
         bool snapshotAwaitingFinal = false;
+        bool noiseOnly = VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(finalPrompt, hasActiveTurn: false);
         string? immutableTelemetryUid;
         CancellationTokenSource? matchedWatchdog = null;
         lock (_voiceStateGate)
@@ -1732,8 +1736,10 @@ public sealed partial class AgentSession
                     : (normalizedItemId ?? _activeVoiceTelemetryUtteranceId);
                 if (matchesCurrent || _activeUtteranceId is null)
                 {
-                    // Close the predecessor window before waiting for a speculative promotion.
-                    ResolvePreemptedUtterancesLocked();
+                    // Only a real successor supersedes outstanding speech. A cough or
+                    // punctuation-only Final can arrive before the previous actual words.
+                    if (!noiseOnly)
+                        ResolvePreemptedUtterancesLocked();
                     _awaitingVoiceUtteranceFinal = false;
                     _voiceUtteranceActive = false;
                     _activeUtteranceId = null;
@@ -1747,6 +1753,8 @@ public sealed partial class AgentSession
 
         if (isPreemptedOlderUtterance)
         {
+            if (noiseOnly)
+                return null;
             if (ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(finalPrompt))
             {
                 int discardedBuffered;
@@ -1886,7 +1894,7 @@ public sealed partial class AgentSession
 
         // 5. Idle noise-final drop (punctuation-only etc.) — clear noise B's telemetry UID before flushing
         // deferred earlier fragments so noise B can NEVER contaminate replayed fragment A's lineage!
-        if (VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(finalPrompt, hasActiveTurn: false))
+        if (noiseOnly)
         {
             lock (_voiceStateGate)
             {
@@ -1993,13 +2001,9 @@ public sealed partial class AgentSession
         {
             // ASR UIDs are session-wide and survive microphone restarts. Retain bounded
             // tombstones so delayed Finals cannot attach to speech after an unlock.
-            MarkUtteranceResolved(_activeUtteranceId);
-            MarkUtteranceResolved(_activeVoiceTelemetryUtteranceId);
+            RetirePendingSpeechLocked();
             foreach (string uid in _cancelledUtteranceIds)
                 MarkUtteranceResolved(uid);
-            ResolvePreemptedUtterancesLocked();
-            _activeUtteranceId = null;
-            _activeVoiceTelemetryUtteranceId = null;
             _cancelledUtteranceIds.Clear();
             _cancelledUtteranceOrder.Clear();
             _stoppedOrSupersededUtteranceIds.Clear();

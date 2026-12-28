@@ -210,6 +210,14 @@ public static class MemoryClosedLoopTests
                 new MemoryExecutedCommand("text", "text 下午好", true)
             ]);
         bool fallbackTriggers = MemoryConsolidationTrigger.Evaluate([fallback]) == MemoryConsolidationReason.FallbackRetryPattern;
+        var chord = SkydiveWireProtocol.ParseLine("hotkey ctrl+a");
+        var windowsRetry = fallback with
+        {
+            ExecutedCommands = [new("text", "text first", true), new(chord.ToolName, chord.RawLine, true),
+                new("text", "text corrected", true), new("click", "click left", true)]
+        };
+        check(MemoryConsolidationTrigger.MatchesFallbackRetryPattern([windowsRetry]),
+            "Windows hotkey ctrl+a selects the previous query for replacement rather than changing apps");
 
         var errorRecovery = new MemoryTrajectoryRecord(
             UserPrompt: "打开搜索栏",
