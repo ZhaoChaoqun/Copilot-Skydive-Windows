@@ -77,6 +77,33 @@ internal static class V130TrackBAlignmentTests
         check(parsedExact && rejectedEmptyLabel && rejectedEmptyInk && streamingMonotonic,
             "v1.30 PR#127: ink text1/label unescape \\n & \\\\ preserving Windows paths, reject empty \\n-only payloads, and hold back dangling \\ while streaming");
 
+        // 3b. Drive & UNC paths round-trip faithfully across streaming preview and final parse when backslashes are escaped (R1 #5)
+        string driveFinal = ((LabelAction)SkydiveWireProtocol.ParseLine("""ink text1 white 12 100,100:C:\\new\\notes.txt""", 7).Action).Text;
+        string uncFinal = ((LabelAction)SkydiveWireProtocol.ParseLine("""ink text1 white 12 100,100:\\\\server\\share\\file""", 8).Action).Text;
+        string? driveStream = SkydiveWireProtocol.ParsePartialInkText1("""ink text1 white 12 100,100:C:\\new\\notes.txt""", (1280, 720))?.Text;
+        string? uncStream = SkydiveWireProtocol.ParsePartialInkText1("""ink text1 white 12 100,100:\\\\server\\share\\file""", (1280, 720))?.Text;
+        string sysPrompt = SkydiveWireProtocol.Default.BuildSystemPrompt(["label"], 1280, 720);
+        check(driveFinal == @"C:\new\notes.txt" &&
+              driveStream == @"C:\new\notes.txt" &&
+              uncFinal == @"\\server\share\file" &&
+              uncStream == @"\\server\share\file" &&
+              sysPrompt.Contains(@"use \n for line breaks and \\ for literal backslashes", StringComparison.Ordinal),
+            "v1.30 PR#127 R1#5: Escaped drive/UNC paths match across streaming preview and final parse and prompt documents \\n and \\\\ escaping");
+
+        // 3c. Streaming preview with trailing `\n` shrinking on final Trim() restores non-overlapping stashed formal label (R1 P1#1)
+        var engine = new InkLayerEngine(pictureWidth: 1280, pictureHeight: 720);
+        var neighbor = engine.CommitFormalText1(100, 127, "Existing", color: "white", size: 12);
+        var streamId = Guid.NewGuid();
+        // Streaming preview `"A\n"` has 2 lines (~34px tall), overlapping `(100, 127)` and stashing `neighbor`
+        _ = engine.BeginOrUpdateStreamingText1(streamId, 100, 100, "A\n", color: "white", size: 12);
+        bool stashedDuringPreview = !engine.Texts.Any(t => t.Id == neighbor.Id);
+        // Finalization receives trimmed `"A"` (1 line, ~19px tall) which no longer intersects `(100, 127)` -> MUST restore `neighbor`!
+        _ = engine.FinalizeStreamingText1(streamId, 100, 100, "A", color: "white", size: 12);
+        bool restoredAfterFinalize = engine.Texts.Any(t => t.Id == neighbor.Id) &&
+                                     engine.Texts.Any(t => t.Id == streamId && t.Text == "A" && !t.IsStreaming);
+        check(stashedDuringPreview && restoredAfterFinalize,
+            "v1.30 PR#127 R1 P1#1: FinalizeStreamingText1 restores stashed formal label that no longer overlaps finalized ink bounds");
+
         // 4. Multiline layout & bounding-box sizing scale cleanly with logical line count
         var display = new OverlayRect(0, 0, 1512, 982);
         var (_, singleBadgeH) = FloatingLabelLayoutResolver.EstimateBadgeSize("第一行。", 24, true, 600, 1.0);
@@ -184,39 +211,99 @@ internal static class V130TrackBAlignmentTests
 
     private static async Task TestEntraAuthRejectedAutoClearOn401And403Async(Action<bool, string> check)
     {
-        int rejectCount = 0;
-        var conn = new AzureConnection(
-            _ => ValueTask.FromResult("fake-entra-token"),
-            envReader: _ => null,
-            onAuthRejected: () => Interlocked.Increment(ref rejectCount));
+        var rejectedTokens = new List<string>();
+        string? cachedToken = "token-v1";
+        int issuedCount = 0;
 
-        // 1. TerraResponsesClient HTTP 403 -> invokes onAuthRejected once
-        using (var terra403 = new TerraResponsesClient(conn, new StaticStatusHandler(HttpStatusCode.Forbidden, "{\"error\":\"forbidden\"}")))
+        var conn = new AzureConnection(
+            _ =>
+            {
+                if (cachedToken is null)
+                {
+                    issuedCount++;
+                    cachedToken = $"token-v{issuedCount + 1}";
+                }
+                return ValueTask.FromResult(cachedToken);
+            },
+            envReader: _ => null,
+            onAuthRejected: rejected =>
+            {
+                rejectedTokens.Add(rejected);
+                if (string.Equals(cachedToken, rejected, StringComparison.Ordinal))
+                    cachedToken = null;
+            });
+
+        // 1. TerraResponsesClient HTTP 403 -> invalidates exact rejected Bearer `token-v1` so next request actually sends `token-v2`!
+        var observedAuthHeaders = new List<string?>();
+        using (var terra = new TerraResponsesClient(conn, new ObservingStatusHandler(req =>
         {
-            bool threw = false;
-            try { _ = await terra403.StreamTurnAsync(new ModelTurnRequest("hi", "sys", []), _ => { }, CancellationToken.None); }
-            catch (AssistantException) { threw = true; }
-            check(threw && rejectCount == 1,
-                "v1.30 Entra UX: TerraResponsesClient HTTP 403 invalidates cached Entra token via onAuthRejected");
+            observedAuthHeaders.Add(req.Headers.Authorization?.Parameter);
+            return observedAuthHeaders.Count == 1
+                ? (HttpStatusCode.Forbidden, "{\"error\":\"forbidden\"}")
+                : (HttpStatusCode.InternalServerError, "probe-stop");
+        })))
+        {
+            try { _ = await terra.StreamTurnAsync(new ModelTurnRequest("hi", "sys", []), _ => { }, CancellationToken.None); }
+            catch (AssistantException) { }
+            try { _ = await terra.StreamTurnAsync(new ModelTurnRequest("hi2", "sys", []), _ => { }, CancellationToken.None); }
+            catch (AssistantException) { }
+
+            check(rejectedTokens.Count == 1 &&
+                  rejectedTokens[0] == "token-v1" &&
+                  observedAuthHeaders.Count == 2 &&
+                  observedAuthHeaders[0] == "token-v1" &&
+                  observedAuthHeaders[1] == "token-v2",
+                "v1.30 Entra UX R1 P1#2: HTTP 403 invalidates exact rejected Bearer token-v1 and second request acquires & sends fresh token-v2");
         }
 
-        // 2. AzureResponses HTTP 401 -> invokes onAuthRejected once
+        // 2. Stale 401/403 notification for old `token-v1` MUST NOT invalidate newer `token-v2`!
+        conn.NotifyAuthRejected("token-v1");
+        check(cachedToken == "token-v2",
+            "v1.30 Entra UX R1 P1#2: Stale rejection for older token-v1 never clobbers newer token-v2");
+
+        // 3. AzureResponses HTTP 401 invalidates current `token-v2` and HTTP 500 does NOT spuriously invalidate!
         using (var resp401 = new AzureResponses(new StaticStatusHandler(HttpStatusCode.Unauthorized, "{\"error\":\"unauthorized\"}")))
         {
             bool threw = false;
             try { _ = await resp401.AskAsync(conn, "hi", [], null, new Progress<string>(), CancellationToken.None); }
             catch (AssistantException) { threw = true; }
-            check(threw && rejectCount == 2,
-                "v1.30 Entra UX: AzureResponses HTTP 401 invalidates cached Entra token via onAuthRejected");
+            check(threw && cachedToken is null && rejectedTokens.Contains("token-v2"),
+                "v1.30 Entra UX: AzureResponses HTTP 401 invalidates exact rejected Bearer token-v2");
         }
 
-        // 3. HTTP 500 must NOT invalidate cached Entra token
+        int countBefore500 = rejectedTokens.Count;
         using (var resp500 = new AzureResponses(new StaticStatusHandler(HttpStatusCode.InternalServerError, "oops")))
         {
             try { _ = await resp500.AskAsync(conn, "hi", [], null, new Progress<string>(), CancellationToken.None); }
             catch (AssistantException) { }
-            check(rejectCount == 2,
+            check(rejectedTokens.Count == countBefore500 && cachedToken == "token-v3",
                 "v1.30 Entra UX: Non-auth HTTP 500 does not spuriously invalidate cached Entra token");
+        }
+
+        // 4. API-key auth HTTP 401/403 MUST NEVER invoke Entra onAuthRejected callback!
+        int apiKeyRejectCalls = 0;
+        var apiKeyConn = new AzureConnection(
+            _ => ValueTask.FromResult("unused-entra-token"),
+            envReader: key => key == SkydiveEnvConfig.AzureApiKeyEnvVar ? "sk-test-api-key" : null,
+            onAuthRejected: _ => Interlocked.Increment(ref apiKeyRejectCalls));
+        using (var apiKeyResp = new AzureResponses(new StaticStatusHandler(HttpStatusCode.Forbidden, "{\"error\":\"bad key\"}")))
+        {
+            try { _ = await apiKeyResp.AskAsync(apiKeyConn, "hi", [], null, new Progress<string>(), CancellationToken.None); }
+            catch (AssistantException) { }
+            check(apiKeyRejectCalls == 0,
+                "v1.30 Entra UX R1 P1#2: API-key 403 never triggers Entra Bearer token cache invalidation");
+        }
+    }
+
+    private sealed class ObservingStatusHandler(Func<HttpRequestMessage, (HttpStatusCode Status, string Body)> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var (status, body) = responder(request);
+            return Task.FromResult(new HttpResponseMessage(status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            });
         }
     }
 

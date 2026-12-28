@@ -955,9 +955,19 @@ public sealed class DesktopCanvasWindow : Window
                 if (stash is { Count: > 0 })
                     _stashedFormalLabelsByStreamingId[id] = stash;
             }
-            else
+            else if (_stashedFormalLabelsByStreamingId.Remove(id, out var finalizedStash) && finalizedStash is { Count: > 0 })
             {
-                _stashedFormalLabelsByStreamingId.Remove(id);
+                // PR #127 Round-1 P1 #1: Restore any stashed formal label that no longer intersects the finalized
+                // bounds (e.g. streaming preview had a trailing \n before final Trim!).
+                foreach (var stashed in finalizedStash)
+                {
+                    if (_labels.Any(l => l.SemanticKey == stashed.SemanticKey))
+                        continue;
+                    var stashedBounds = InkTextLayout.EstimatePictureBounds(
+                        stashed.PictureX, stashed.PictureY, stashed.Text, stashed.PictureFontSize, stashed.BackgroundEnabled, stashed.PictureWidth);
+                    if (!stashedBounds.Intersects(newBounds))
+                        _labels.Add(stashed);
+                }
             }
         }
 
@@ -2950,12 +2960,60 @@ public sealed class DesktopCanvasWindow : Window
                 borderColor = Color.FromArgb(0x55, 0xFF, 0xFF, 0xFF);
             }
 
-            double padX = Math.Clamp(fontSize * 0.65, 10.0, Math.Max(24.0, fontSize * 0.65));
-            double padY = Math.Clamp(fontSize * 0.30, 5.0, Math.Max(12.0, fontSize * 0.30));
-            // PR #131: Scale ink text1 pill corner radius proportionally on large pills without an artificial 28pt cap.
-            double corner = item.IsInkText
-                ? Math.Max(10.0, fontSize * 0.55)
-                : Math.Clamp(fontSize * 0.55, 10.0, 28.0);
+            // PR #109 + #131 Round-1: Single source of truth for pill padding shared with FloatingLabelLayoutResolver
+            // and InkCloseHitTester so layout clamping, hover-close hit bounds, and WPF rendering NEVER diverge!
+            var (padX, padY) = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, fontSize, scale: 1.0);
+            double corner;
+            UIElement pillContent = textBlock;
+            if (item.IsInkText)
+            {
+                double singleLinePillH = Math.Max(28.0, fontSize * 1.35 + padY * 2.0);
+                double settledPillW = Math.Max(44.0, layout.EstimatedWidth * m11);
+                double settledPillH = Math.Max(singleLinePillH, layout.EstimatedHeight * m22);
+                int charCount = Math.Max(1, displayText.Length);
+                var pillFrame = item.IsStreaming
+                    ? InkTextPillTiming.Default.Evaluate(InkTextPillTiming.Default.MiniPillEnd + 0.05, charCount, isStreaming: true)
+                    : InkTextPillFrameState.Settled(charCount);
+                var pillGeom = InkTextPillGeometry.Compute(
+                    pillFrame,
+                    settledPillWidth: settledPillW,
+                    settledPillHeight: settledPillH,
+                    singleLinePillHeight: singleLinePillH,
+                    interpolatedTextWidth: Math.Max(0.0, settledPillW - padX * 2.0),
+                    interpolatedTextHeight: Math.Max(0.0, settledPillH - padY * 2.0),
+                    horizontalPadding: padX,
+                    verticalPadding: padY);
+                corner = pillGeom.PillCornerRadius;
+
+                if (item.IsStreaming)
+                {
+                    double dotDiameter = Math.Max(6.0, pillGeom.DotInnerWhiteRadius * 2.0);
+                    double dotGap = Math.Max(4.0, pillGeom.DotOuterRadius * 0.45);
+                    var dot = new Ellipse
+                    {
+                        Width = dotDiameter,
+                        Height = dotDiameter,
+                        Fill = new SolidColorBrush(textColor),
+                        Opacity = 0.92,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(dotGap, 0, 0, 0),
+                        IsHitTestVisible = false
+                    };
+                    var row = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    row.Children.Add(textBlock);
+                    row.Children.Add(dot);
+                    pillContent = row;
+                }
+            }
+            else
+            {
+                corner = Math.Clamp(fontSize * 0.55, 10.0, 28.0);
+            }
+
             visual = new Border
             {
                 CornerRadius = new CornerRadius(corner),
@@ -2970,12 +3028,54 @@ public sealed class DesktopCanvasWindow : Window
                     BlurRadius = 14,
                     ShadowDepth = 3
                 },
-                Child = textBlock
+                Child = pillContent
             };
         }
 
         return (visual, pos);
     }
+
+    internal (double CornerRadius, double PadH, double PadV, double? StreamingDotDiameter) InspectInkText1VisualForTesting(
+        string text,
+        double fontSize,
+        bool isStreaming) => RunOnUi(() =>
+    {
+        var item = new LabelSceneItem(
+            "probe_ink",
+            100, 100,
+            text,
+            Color: "white",
+            Style: null,
+            Size: fontSize,
+            Emphasized: false,
+            Background: "black",
+            CanvasId: null,
+            IsInkText: true,
+            BackgroundEnabled: true,
+            AttachedAppPid: null,
+            PictureX: 100, PictureY: 100, PictureWidth: 1280, PictureHeight: 720, PictureFontSize: fontSize,
+            DesktopLeft: 0, DesktopTop: 0, DesktopWidth: 1920, DesktopHeight: 1080,
+            DisplayHandle: null,
+            IsStreaming: isStreaming);
+        var (visual, _) = BuildLabelVisual(item, precomputedLayout: null, m11: 1.0, m22: 1.0);
+        if (visual is Border b)
+        {
+            double? dotDiameter = null;
+            if (b.Child is StackPanel sp)
+            {
+                foreach (var child in sp.Children)
+                {
+                    if (child is Ellipse ell)
+                    {
+                        dotDiameter = ell.Width;
+                        break;
+                    }
+                }
+            }
+            return (b.CornerRadius.TopLeft, b.Padding.Left, b.Padding.Top, dotDiameter);
+        }
+        return (0.0, 0.0, 0.0, (double?)null);
+    });
 
     private static double MonotonicNowSeconds() =>
         System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;

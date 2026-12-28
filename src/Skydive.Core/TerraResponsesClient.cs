@@ -1524,7 +1524,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     .ConfigureAwait(false);
                 statusCode = (int)resp.StatusCode;
                 if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                    _connection.NotifyAuthRejected();
+                    _connection.NotifyAuthRejected(AzureConnection.TryExtractBearerToken(request));
                 if (statusCode == 429)
                 {
                     headerRetryAfter = TerraRateLimitGate.ExtractRetryAfterSeconds(resp);
@@ -1752,7 +1752,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     .ConfigureAwait(false);
                 statusCode = (int)resp.StatusCode;
                 if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                    _connection.NotifyAuthRejected();
+                    _connection.NotifyAuthRejected(AzureConnection.TryExtractBearerToken(probe));
                 if (statusCode == 429)
                     _rateLimitGate.Arm(TerraRateLimitGate.ExtractRetryAfterSeconds(resp));
             }
@@ -2906,7 +2906,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         return;
                     }
 
-                    HandleSpeculativeFailure(entry, ServiceError(response.StatusCode, _options.Model).Message, detail);
+                    HandleSpeculativeFailure(entry, ServiceError(response.StatusCode, _options.Model, AzureConnection.TryExtractBearerToken(httpRequest)).Message, detail);
                     return;
                 }
 
@@ -3415,7 +3415,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                             continue;
                         }
 
-                        throw ServiceError(response.StatusCode, _options.Model);
+                        throw ServiceError(response.StatusCode, _options.Model, AzureConnection.TryExtractBearerToken(httpRequest));
                     }
 
                     if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream",
@@ -3657,10 +3657,10 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         }
     }
 
-    private AssistantException ServiceError(HttpStatusCode status, string model)
+    private AssistantException ServiceError(HttpStatusCode status, string model, string? rejectedBearerToken = null)
     {
         if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-            _connection.NotifyAuthRejected();
+            _connection.NotifyAuthRejected(rejectedBearerToken);
         return new AssistantException(status switch
         {
             HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => AzureConnection.AccessDenied,

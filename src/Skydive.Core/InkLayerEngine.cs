@@ -458,7 +458,19 @@ public sealed class InkLayerEngine
                     state: state);
                 if (_stashedTextsByStreamingId.TryGetValue(display, out var stashMap))
                 {
-                    stashMap.Remove(id);
+                    if (stashMap.Remove(id, out var stashedList) && stashedList is { Count: > 0 })
+                    {
+                        // PR #127 Round-1 P1 #1: Restore any stashed formal label that no longer intersects the
+                        // finalized ink text1's committed bounds (e.g. preview had trailing \n before final Trim!).
+                        var committedBounds = committed.EstimatedPictureBounds(_pictureWidth);
+                        foreach (var stashed in stashedList)
+                        {
+                            if (state.Texts.Any(t => t.Id == stashed.Id))
+                                continue;
+                            if (!stashed.EstimatedPictureBounds(_pictureWidth).Intersects(committedBounds))
+                                state.Texts.Add(stashed);
+                        }
+                    }
                     if (stashMap.Count == 0)
                         _stashedTextsByStreamingId.Remove(display);
                 }

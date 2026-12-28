@@ -6,7 +6,7 @@ namespace Skydive.Core;
 public sealed class AzureConnection(
     Func<CancellationToken, ValueTask<string>> acquireToken,
     Func<string, string?>? envReader = null,
-    Action? onAuthRejected = null)
+    Action<string>? onAuthRejected = null)
 {
     public const string DefaultResource = "your-resource";
     public const string DefaultChatModel = "gpt-4.1";
@@ -25,10 +25,38 @@ public sealed class AzureConnection(
     internal const string AccessDenied = "当前微软账号无法访问此 Azure AI 服务。请用有资源权限的工作账号重新登录，或联系管理员授予 Cognitive Services OpenAI User 与 Cognitive Services User 权限。";
 
     /// <summary>
-    /// Invalidates any cached Entra ID token after an upstream HTTP 401/403 so subsequent requests acquire a
-    /// fresh token immediately (picking up newly granted RBAC roles without restarting the app).
+    /// Extracts the Bearer token from an outgoing HTTP request (returns <see langword="null"/> for API-key auth).
     /// </summary>
-    internal void NotifyAuthRejected() => onAuthRejected?.Invoke();
+    internal static string? TryExtractBearerToken(HttpRequestMessage? request) =>
+        request?.Headers.Authorization is { Scheme: var scheme, Parameter: { Length: > 0 } token } &&
+        string.Equals(scheme, "Bearer", StringComparison.OrdinalIgnoreCase)
+            ? token
+            : null;
+
+    /// <summary>
+    /// Extracts the Bearer token from WebSocket/HTTP auth headers (returns <see langword="null"/> for API-key auth).
+    /// </summary>
+    internal static string? TryExtractBearerToken(IReadOnlyDictionary<string, string>? headers)
+    {
+        if (headers is null || !headers.TryGetValue("Authorization", out string? raw) || string.IsNullOrWhiteSpace(raw))
+            return null;
+        return AuthenticationHeaderValue.TryParse(raw, out var parsed) &&
+               string.Equals(parsed.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) &&
+               !string.IsNullOrEmpty(parsed.Parameter)
+            ? parsed.Parameter
+            : null;
+    }
+
+    /// <summary>
+    /// Invalidates the exact rejected Entra ID Bearer token after an upstream HTTP 401/403 so subsequent requests
+    /// acquire a genuinely fresh token (picking up newly granted RBAC roles without restarting the app).
+    /// No-ops when <paramref name="rejectedBearerToken"/> is null/empty (e.g. API-key auth).
+    /// </summary>
+    internal void NotifyAuthRejected(string? rejectedBearerToken)
+    {
+        if (!string.IsNullOrEmpty(rejectedBearerToken))
+            onAuthRejected?.Invoke(rejectedBearerToken);
+    }
 
     /// <summary>
     /// Extracts the Azure resource host prefix from <c>AZURE_OPENAI_ENDPOINT</c>

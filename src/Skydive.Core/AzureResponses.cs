@@ -80,7 +80,7 @@ public sealed class AzureResponses : IDisposable
                 if (!response.IsSuccessStatusCode)
                 {
                     if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                        connection.NotifyAuthRejected();
+                        connection.NotifyAuthRejected(AzureConnection.TryExtractBearerToken(request));
                     throw ServiceError(response.StatusCode);
                 }
                 if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream",

@@ -67,16 +67,16 @@ public sealed class ClientWebSocketAdapter : IVoiceSocketAdapter
     private readonly ClientWebSocket _socket = new();
     private readonly HttpMessageInvoker _transport;
     private readonly bool _ownsTransport;
-    private readonly Action? _onAuthRejected;
+    private readonly Action<string>? _onAuthRejected;
     private int _disposed;
 
-    public ClientWebSocketAdapter(Action? onAuthRejected = null)
+    public ClientWebSocketAdapter(Action<string>? onAuthRejected = null)
         : this(new HttpMessageInvoker(AzureConnection.CreateHandler()), ownsTransport: true, onAuthRejected) { }
 
-    internal ClientWebSocketAdapter(HttpMessageHandler handler, Action? onAuthRejected = null)
+    internal ClientWebSocketAdapter(HttpMessageHandler handler, Action<string>? onAuthRejected = null)
         : this(new HttpMessageInvoker(handler), ownsTransport: true, onAuthRejected) { }
 
-    private ClientWebSocketAdapter(HttpMessageInvoker transport, bool ownsTransport, Action? onAuthRejected)
+    private ClientWebSocketAdapter(HttpMessageInvoker transport, bool ownsTransport, Action<string>? onAuthRejected)
     {
         _transport = transport;
         _ownsTransport = ownsTransport;
@@ -101,8 +101,11 @@ public sealed class ClientWebSocketAdapter : IVoiceSocketAdapter
         catch (Exception ex) when (ex is WebSocketException or HttpRequestException or IOException)
         {
             ct.ThrowIfCancellationRequested();
-            if (_socket.HttpStatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                _onAuthRejected?.Invoke();
+            if (_socket.HttpStatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden &&
+                AzureConnection.TryExtractBearerToken(headers) is { } rejectedBearer)
+            {
+                _onAuthRejected?.Invoke(rejectedBearer);
+            }
             throw new AssistantException(_socket.HttpStatusCode switch
             {
                 HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => AzureConnection.AccessDenied,

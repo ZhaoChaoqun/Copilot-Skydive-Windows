@@ -2065,6 +2065,53 @@ internal static class DesktopAgentChecks
                 hud.Close();
             }
         }
+
+        // PR #131 + Round-1 #3/#4: DesktopCanvasWindow uses FloatingLabelLayoutResolver.PillPadding single source of truth
+        // and consumes InkTextPillGeometry.Compute for proportional corner radius and streaming dot at 24 DIP vs 120 DIP!
+        {
+            var canvas = new DesktopCanvasWindow();
+            try
+            {
+                var v24 = canvas.InspectInkText1VisualForTesting("Hello", fontSize: 24.0, isStreaming: true);
+                var v120 = canvas.InspectInkText1VisualForTesting("Hello", fontSize: 120.0, isStreaming: true);
+                var expectedPad24 = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, 24.0, scale: 1.0);
+                var expectedPad120 = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, 120.0, scale: 1.0);
+
+                bool padUnified =
+                    Math.Abs(v24.PadH - expectedPad24.Horizontal) < 0.01 &&
+                    Math.Abs(v24.PadV - expectedPad24.Vertical) < 0.01 &&
+                    Math.Abs(v120.PadH - expectedPad120.Horizontal) < 0.01 &&
+                    Math.Abs(v120.PadV - expectedPad120.Vertical) < 0.01;
+                bool geomProportional =
+                    v120.CornerRadius > 28.0 &&
+                    v120.CornerRadius > v24.CornerRadius * 2.5 &&
+                    v24.StreamingDotDiameter is > 6.0 &&
+                    v120.StreamingDotDiameter is > 0.0 &&
+                    v120.StreamingDotDiameter.Value > v24.StreamingDotDiameter.Value * 2.5;
+
+                // PR #127 R1 P1#1: DesktopCanvasWindow restores non-overlapping stashed formal label when streaming preview shrinks on finalize!
+                _ = canvas.AddLabel(
+                    new LabelAction(100, 127, "Neighbor", Color: "white", Size: 12, Background: "black", Id: "nbr1", IsInkText: true, BackgroundEnabled: true),
+                    pictureX: 100, pictureY: 127, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 12, isStreaming: false);
+                _ = canvas.AddLabel(
+                    new LabelAction(100, 100, "A\n", Color: "white", Size: 12, Background: "black", Id: "stream1", IsInkText: true, BackgroundEnabled: true),
+                    pictureX: 100, pictureY: 100, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 12, isStreaming: true);
+                bool stashedInCanvas = !canvas.DescribeVisibleOverlays().Contains("nbr1", StringComparison.Ordinal);
+                _ = canvas.AddLabel(
+                    new LabelAction(100, 100, "A", Color: "white", Size: 12, Background: "black", Id: "stream1", IsInkText: true, BackgroundEnabled: true),
+                    pictureX: 100, pictureY: 100, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 12, isStreaming: false);
+                string afterFinalizeDesc = canvas.DescribeVisibleOverlays();
+                bool restoredInCanvas = afterFinalizeDesc.Contains("nbr1", StringComparison.Ordinal) &&
+                                        afterFinalizeDesc.Contains("stream1", StringComparison.Ordinal);
+
+                Check(padUnified && geomProportional && stashedInCanvas && restoredInCanvas,
+                    "v1.30 PR#127/#131 R1: DesktopCanvasWindow shares FloatingLabelLayoutResolver.PillPadding, scales corner/dot via InkTextPillGeometry, and restores non-overlapping stashed formal labels on finalize");
+            }
+            finally
+            {
+                canvas.Close();
+            }
+        }
     }
 
     private sealed class TestQARpcHost(DesktopAgentHost host, QAAudioFixtureSource source) : IQARpcHostActions

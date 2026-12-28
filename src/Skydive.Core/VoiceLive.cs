@@ -45,7 +45,7 @@ public sealed class VoiceLive : IDisposable
         {
             cancellation.ThrowIfCancellationRequested();
             if (socket.HttpStatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                connection.NotifyAuthRejected();
+                connection.NotifyAuthRejected(AzureConnection.TryExtractBearerToken(authHeaders));
             throw new AssistantException(socket.HttpStatusCode switch
             {
                 HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => AzureConnection.AccessDenied,

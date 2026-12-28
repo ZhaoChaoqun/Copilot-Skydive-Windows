@@ -195,8 +195,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             sb.AppendLine("- clear_highlights");
         if (enabled.Contains("label"))
         {
-            sb.AppendLine("- label X,Y [color ...] [style ...] [size N] [emphasized] [bg=off|glass|dark|white|<color>] [id ...] [canvas ...] : TEXT");
-            sb.AppendLine("- ink text1 [COLOR] [SIZE] X,Y:TEXT  (auto fit-content pill; match pill contrast to backdrop: `ink text1 black` for white pill on dark windows, `ink text1 white` for black pill on light windows; `ink bg on [COLOR]` / `ink bg off` tints or hides the per-label pill)");
+            sb.AppendLine("- label X,Y [color ...] [style ...] [size N] [emphasized] [bg=off|glass|dark|white|<color>] [id ...] [canvas ...] : TEXT  (use \\n for line breaks and \\\\ for literal backslashes such as Windows paths)");
+            sb.AppendLine("- ink text1 [COLOR] [SIZE] X,Y:TEXT  (auto fit-content pill; use \\n for line breaks and \\\\ for literal backslashes such as Windows paths; match pill contrast to backdrop: `ink text1 black` for white pill on dark windows, `ink text1 white` for black pill on light windows; `ink bg on [COLOR]` / `ink bg off` tints or hides the per-label pill)");
         }
         if (enabled.Contains("clear_labels"))
             sb.AppendLine("- clear_labels");
