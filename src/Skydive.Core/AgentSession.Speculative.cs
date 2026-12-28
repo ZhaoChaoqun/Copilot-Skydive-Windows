@@ -542,7 +542,7 @@ public sealed partial class AgentSession
         }
 
         if (shouldHoldCommit && !string.IsNullOrEmpty(assignedTelemetryUid))
-            HoldVoiceCommit(assignedTelemetryUid, timeoutSeconds: 90.0);
+            HoldVoiceCommit(assignedTelemetryUid, timeoutSeconds: 90.0, requireVoiceSessionActive: true);
 
         if (!string.IsNullOrEmpty(assignedTelemetryUid))
         {
@@ -956,7 +956,7 @@ public sealed partial class AgentSession
                 double holdTimeout = double.IsFinite(SpeechStoppedFinalTimeoutSeconds) && SpeechStoppedFinalTimeoutSeconds > 0.0
                     ? SpeechStoppedFinalTimeoutSeconds
                     : 35.0;
-                HoldVoiceCommit(stoppedTelemetryUid, holdTimeout);
+                HoldVoiceCommit(stoppedTelemetryUid, holdTimeout, requireVoiceSessionActive: true);
             }
             return;
         }
@@ -1888,15 +1888,34 @@ public sealed partial class AgentSession
 
     private void CancelSpeculativePromotionInFlight()
     {
-        CancellationTokenSource? toCancel;
+        _ = InvalidateSpeculativePromotionDetachingCts(out var toCancel);
+        TryCancel(toCancel);
+    }
+
+    /// <summary>
+    /// Atomically invalidates any in-flight speculative promotion under <c>_speculativeGate</c>, returning
+    /// its CTS for lock-free cancellation. Safe to invoke inside <c>_turnControlGate</c>
+    /// (lock order <c>_turnControlGate -&gt; _speculativeGate</c>, PR #120 Round-3 P1).
+    /// </summary>
+    private bool InvalidateSpeculativePromotionDetachingCts(out CancellationTokenSource? toCancel)
+    {
         lock (_speculativeGate)
         {
+            bool wasPromoting = _isPromotingSpeculative;
             unchecked { _speculativePromotionTaskId++; }
             toCancel = _speculativePromotionCts;
             _speculativePromotionCts = null;
             _isPromotingSpeculative = false;
+            return wasPromoting;
         }
-        TryCancel(toCancel);
+    }
+
+    private bool IsSpeculativePromotionTaskCurrent(ulong? promotionTaskId)
+    {
+        if (promotionTaskId is not { } id)
+            return false;
+        lock (_speculativeGate)
+            return _isPromotingSpeculative && _speculativePromotionTaskId == id;
     }
 
     private void ResetSpeculativeMismatchBackoff()
@@ -2573,6 +2592,7 @@ public sealed partial class AgentSession
 
         bool IsStillEligibleToSubmit() =>
             !promotionCts.IsCancellationRequested &&
+            IsSpeculativePromotionTaskCurrent(promotionTaskId) &&
             verifyEpoch == TurnEpoch &&
             !HasActiveTurn &&
             !IsVoiceMutedNow;

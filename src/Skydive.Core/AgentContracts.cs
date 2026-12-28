@@ -867,6 +867,16 @@ public interface IAgentModelClient
     Task CancelPromotedSpeculativeResponseAsync(Guid id) => Task.CompletedTask;
     void CancelInFlightTurn() { }
     /// <summary>
+    /// Generation-scoped variant of <see cref="CancelInFlightTurn()"/> (PR #120 Round-3 P1):
+    /// cancels/rolls back only when the client's active stream generation is still &lt;= <paramref name="maxGenerationToCancel"/>,
+    /// preventing an old turn's async teardown from aborting a newer replacement turn's live stream.
+    /// </summary>
+    void CancelInFlightTurn(ulong? maxGenerationToCancel)
+    {
+        if (maxGenerationToCancel is null)
+            CancelInFlightTurn();
+    }
+    /// <summary>
     /// Runs an isolated, non-mutating 1-token Tier-1 KV Prompt Cache warmup when supported (PR #49).
     /// </summary>
     Task<TerraKvWarmupOutcome> PrewarmKvCacheAsync(double maxIdleSeconds = 240.0, CancellationToken ct = default) =>

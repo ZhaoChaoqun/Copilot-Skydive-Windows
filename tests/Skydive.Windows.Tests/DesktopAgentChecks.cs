@@ -1990,6 +1990,52 @@ internal static class DesktopAgentChecks
             Check(started && roundTripOk,
                 "v1.28.1 P0: Live Win32 WH_MOUSE_LL receives 32-bit SkydiveInjectedExtraInfoTag from SendInput with zero false takeover");
         }
+
+        // PR #120 Round-3 P1 #6: Failed key-up in HotkeyAsync retains unreleased VK, retries UP first, and refuses new DOWN while UP still fails!
+        {
+            var testGate = new ActionGate { AllowAllForUnitTests = true };
+            var actions = new DesktopActions(testGate);
+            bool failAltUp = true;
+            int sDownCount = 0;
+            int altUpRetryCount = 0;
+            actions.SendInputInvokerForTesting = probes =>
+            {
+                foreach (var p in probes)
+                {
+                    if (p.IsKeyboard && p.VirtualKey == 0xA4 && p.IsKeyUp)
+                    {
+                        altUpRetryCount++;
+                        if (failAltUp)
+                            return 0; // Simulate Alt key-up failure!
+                    }
+                    if (p.IsKeyboard && p.VirtualKey == 0x53 && !p.IsKeyUp)
+                        sDownCount++;
+                }
+                return (uint)probes.Count;
+            };
+
+            bool threwUnknown = false;
+            try { _ = await actions.HotkeyAsync("alt+s", CancellationToken.None); }
+            catch (PartiallyDispatchedOutcomeUnknownException) { threwUnknown = true; }
+
+            bool altTrackedAfterFail = actions.HeldInputs.Any(h => string.Equals(h, "alt", StringComparison.OrdinalIgnoreCase));
+            int sDownBeforeRetry = sDownCount;
+
+            // Next `press s` MUST retry Alt UP first and REFUSE to dispatch `s` DOWN while Alt UP still fails!
+            var refused = await actions.PressKeyAsync("s", 1, CancellationToken.None);
+            bool sRefusedWhileStuck = !refused.Ok &&
+                                      string.Equals(refused.Code, "input.pending_release_failed", StringComparison.Ordinal) &&
+                                      sDownCount == sDownBeforeRetry &&
+                                      altUpRetryCount >= 2;
+
+            // Once Alt UP succeeds, `press s` drains Alt UP cleanly and dispatches `s`!
+            failAltUp = false;
+            var recovered = await actions.PressKeyAsync("s", 1, CancellationToken.None);
+            bool recoveredCleanly = recovered.Ok && actions.HeldInputs.Count == 0 && sDownCount == sDownBeforeRetry + 1;
+
+            Check(threwUnknown && altTrackedAfterFail && sRefusedWhileStuck && recoveredCleanly,
+                "v1.29 PR#120 R3 P1#6: Failed key-up retains unreleased VK, retries UP first, and refuses new DOWN until UP succeeds");
+        }
     }
 
     private sealed class TestQARpcHost(DesktopAgentHost host, QAAudioFixtureSource source) : IQARpcHostActions

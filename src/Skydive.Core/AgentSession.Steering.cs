@@ -51,7 +51,7 @@ public sealed partial class AgentSession
             return _voiceHolds.Count > 0;
     }
 
-    internal void HoldVoiceCommit(string uid, double timeoutSeconds)
+    internal void HoldVoiceCommit(string uid, double timeoutSeconds, bool requireVoiceSessionActive = false)
     {
         if (string.IsNullOrWhiteSpace(uid))
             return;
@@ -64,21 +64,51 @@ public sealed partial class AgentSession
         CancellationTokenSource timerCts = new();
         CancellationToken timerToken = timerCts.Token;
 
-        // PR #120 Round-1 P0 #2: Linearize _voiceHolds mutation AND ExecutionPermit.Hold() strictly under
-        // _turnControlGate (lock order _turnControlGate -> ExecutionPermit._lock) so concurrent Hold/Release
-        // can NEVER reorder across threads!
-        lock (_turnControlGate)
+        // PR #120 Round-1 P0 #2 + Round-3 P1: Linearize voice-session active check, _voiceHolds mutation,
+        // and ExecutionPermit.Hold() strictly under lock order `_voiceStateGate -> _turnControlGate -> ExecutionPermit._lock`
+        // so StopVoiceAsync / mute / concurrent Hold/Release can NEVER leave orphaned holds!
+        bool acquired = false;
+        if (requireVoiceSessionActive)
         {
-            if (_disposed)
+            lock (_voiceStateGate)
             {
-                timerCts.Dispose();
-                return;
+                if (_voiceSessionActive && !_voiceMuted)
+                {
+                    lock (_turnControlGate)
+                    {
+                        if (!_disposed)
+                        {
+                            _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
+                            if (_voiceHolds.TryGetValue(cleanUid, out var existing))
+                                previousTimer = existing;
+                            _voiceHolds[cleanUid] = timerCts;
+                            _activeTurn?.Permit.Hold();
+                            acquired = true;
+                        }
+                    }
+                }
             }
-            _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
-            if (_voiceHolds.TryGetValue(cleanUid, out var existing))
-                previousTimer = existing;
-            _voiceHolds[cleanUid] = timerCts;
-            _activeTurn?.Permit.Hold();
+        }
+        else
+        {
+            lock (_turnControlGate)
+            {
+                if (!_disposed)
+                {
+                    _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
+                    if (_voiceHolds.TryGetValue(cleanUid, out var existing))
+                        previousTimer = existing;
+                    _voiceHolds[cleanUid] = timerCts;
+                    _activeTurn?.Permit.Hold();
+                    acquired = true;
+                }
+            }
+        }
+
+        if (!acquired)
+        {
+            timerCts.Dispose();
+            return;
         }
 
         TryCancel(previousTimer);
@@ -151,6 +181,8 @@ public sealed partial class AgentSession
         List<CancellationTokenSource>? timersToCancel = null;
         List<string>? uidsToResolve = null;
         List<TaskCompletionSource<bool>>? waitersToResume = null;
+        CancellationTokenSource? stepCtsToCancel = null;
+        CancellationTokenSource? promoCtsToCancel = null;
         int remainingHolds;
         bool shouldInterrupt;
         long? capturedEpoch = null;
@@ -184,10 +216,31 @@ public sealed partial class AgentSession
                 return;
             }
 
-            waitersToResume = _activeTurn?.Permit.RevokeDetachingWaiters();
-            capturedEpoch = _activeTurn?.Epoch;
+            // PR #120 Round-3 P0 + P1: Mark active turn terminally HardRevoked inside `_turnControlGate` so
+            // steering delivery can NEVER mint a new Open permit, AND atomically invalidate any in-flight
+            // speculative promotion under `_turnControlGate -> _speculativeGate` while ALWAYS scoping async
+            // teardown to a concrete non-null TurnEpoch!
+            bool wasPromoting = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel);
+            if (_activeTurn is not null)
+            {
+                _activeTurn.HardRevoked = true;
+                _activeTurn.AcceptingSteering = false;
+                waitersToResume = _activeTurn.Permit.RevokeDetachingWaiters();
+                stepCtsToCancel = _activeTurn.StepCts;
+                capturedEpoch = _activeTurn.Epoch;
+                shouldInterrupt = true;
+            }
+            else if (wasPromoting)
+            {
+                capturedEpoch = TurnEpoch;
+                shouldInterrupt = true;
+            }
+            else
+            {
+                shouldInterrupt = false;
+            }
+
             remainingHolds = _voiceHolds.Count;
-            shouldInterrupt = _activeTurn is not null || IsPromotingSpeculative;
             if (!shouldInterrupt && remainingHolds == 0)
             {
                 _holdFocusBaseline = null;
@@ -205,6 +258,8 @@ public sealed partial class AgentSession
         }
 
         ExecutionPermit.ResumeWaiters(waitersToResume);
+        TryCancel(promoCtsToCancel);
+        TryCancel(stepCtsToCancel);
         if (timersToCancel is not null)
         {
             foreach (var cts in timersToCancel)
@@ -250,22 +305,37 @@ public sealed partial class AgentSession
     /// NEVER calling <c>Release()</c> on the revoked permit (PR #120 Round-1 P0 #1).
     /// Returns the captured turn epoch to scope asynchronous teardown.
     /// </summary>
-    internal long? RevokePermitAndDetachBrakingHold(string? brakingUid)
+    internal long RevokePermitAndDetachBrakingHold(string? brakingUid)
     {
         string? cleanUid = string.IsNullOrWhiteSpace(brakingUid) ? null : brakingUid.Trim();
         CancellationTokenSource? timerToCancel = null;
+        CancellationTokenSource? stepCtsToCancel = null;
+        CancellationTokenSource? promoCtsToCancel = null;
         List<TaskCompletionSource<bool>>? waitersToResume = null;
-        long? capturedEpoch;
+        long capturedEpoch;
 
         lock (_turnControlGate)
         {
-            waitersToResume = _activeTurn?.Permit.RevokeDetachingWaiters();
-            capturedEpoch = _activeTurn?.Epoch;
+            _ = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel);
+            if (_activeTurn is not null)
+            {
+                _activeTurn.HardRevoked = true;
+                _activeTurn.AcceptingSteering = false;
+                waitersToResume = _activeTurn.Permit.RevokeDetachingWaiters();
+                stepCtsToCancel = _activeTurn.StepCts;
+                capturedEpoch = _activeTurn.Epoch;
+            }
+            else
+            {
+                capturedEpoch = TurnEpoch;
+            }
             if (cleanUid is not null)
                 _voiceHolds.Remove(cleanUid, out timerToCancel);
         }
 
         ExecutionPermit.ResumeWaiters(waitersToResume);
+        TryCancel(promoCtsToCancel);
+        TryCancel(stepCtsToCancel);
         TryCancel(timerToCancel);
         return capturedEpoch;
     }
@@ -514,7 +584,7 @@ public sealed partial class AgentSession
         lock (_turnControlGate)
         {
             TurnRunState? active = _activeTurn;
-            if (active is null || !active.AcceptingSteering || active.Permit.IsRevoked)
+            if (active is null || !active.AcceptingSteering || active.HardRevoked || active.Permit.IsRevoked)
                 return false;
 
             alreadyYielding = active.YieldRequested;

@@ -54,6 +54,13 @@ public sealed class DesktopActions
     private readonly object _heldLock = new();
     private readonly List<HeldKeyEntry> _heldKeys = [];
     private string? _heldMouseButton;
+    // PR #120 Round-3 P1: Track any key or mouse button whose UP event failed so it is NEVER
+    // forgotten (subsequent modifier classification stays accurate, ReleaseAll retries it, and
+    // no new DOWN is dispatched until every pending release actually succeeds).
+    private readonly List<HeldKeyEntry> _pendingReleaseKeys = [];
+    private string? _pendingReleaseMouseButton;
+    internal readonly record struct SyntheticInputProbe(bool IsKeyboard, ushort VirtualKey, bool IsKeyUp, uint MouseFlags);
+    internal Func<IReadOnlyList<SyntheticInputProbe>, uint>? SendInputInvokerForTesting { get; set; }
 
     private readonly record struct HeldKeyEntry(string CanonicalName, ushort VirtualKey, bool IsExtended);
     private readonly record struct KeySpec(string CanonicalName, ushort VirtualKey, bool IsExtended);
@@ -169,14 +176,25 @@ public sealed class DesktopActions
         {
             lock (_heldLock)
             {
-                if (_heldMouseButton is null && _heldKeys.Count == 0)
+                if (_heldMouseButton is null &&
+                    _pendingReleaseMouseButton is null &&
+                    _heldKeys.Count == 0 &&
+                    _pendingReleaseKeys.Count == 0)
                     return Array.Empty<string>();
 
-                var list = new List<string>(_heldKeys.Count + (_heldMouseButton is null ? 0 : 1));
+                var list = new List<string>(_heldKeys.Count + _pendingReleaseKeys.Count + 2);
                 if (_heldMouseButton is not null)
                     list.Add(_heldMouseButton);
+                if (_pendingReleaseMouseButton is not null &&
+                    !string.Equals(_pendingReleaseMouseButton, _heldMouseButton, StringComparison.OrdinalIgnoreCase))
+                    list.Add(_pendingReleaseMouseButton);
                 foreach (var k in _heldKeys)
                     list.Add(k.CanonicalName);
+                foreach (var k in _pendingReleaseKeys)
+                {
+                    if (!_heldKeys.Any(h => h.VirtualKey == k.VirtualKey))
+                        list.Add(k.CanonicalName);
+                }
                 return list;
             }
         }
@@ -344,6 +362,9 @@ public sealed class DesktopActions
     {
         ct.ThrowIfCancellationRequested();
 
+        if (!TryDrainPendingReleasesBeforeDown(out var pendingReleaseFailure))
+            return pendingReleaseFailure!;
+
         string normalizedButton = NormalizeMouseButton(button);
         if (string.IsNullOrEmpty(normalizedButton))
             return ToolExecutionResult.Failure("input.invalid_button", $"Unsupported mouse button '{button}'.");
@@ -402,6 +423,9 @@ public sealed class DesktopActions
     public async Task<ToolExecutionResult> HoldAsync(string target, DesktopPixel? at, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+
+        if (!TryDrainPendingReleasesBeforeDown(out var pendingReleaseFailure))
+            return pendingReleaseFailure!;
 
         if (string.IsNullOrWhiteSpace(target))
             return ToolExecutionResult.Failure("input.invalid_target", "Hold target cannot be empty.");
@@ -526,29 +550,58 @@ public sealed class DesktopActions
     public Task<int> ReleaseAllHeldInputsAsync()
     {
         string? mouseButton;
+        string? pendingMouseButton;
         List<HeldKeyEntry> keys;
         lock (_heldLock)
         {
             mouseButton = _heldMouseButton;
             _heldMouseButton = null;
-            keys = [.. _heldKeys];
+            pendingMouseButton = _pendingReleaseMouseButton;
+            _pendingReleaseMouseButton = null;
+
+            keys = new List<HeldKeyEntry>(_heldKeys.Count + _pendingReleaseKeys.Count);
+            foreach (var k in _heldKeys)
+                keys.Add(k);
+            foreach (var pk in _pendingReleaseKeys)
+            {
+                if (!keys.Any(existing => existing.VirtualKey == pk.VirtualKey))
+                    keys.Add(pk);
+            }
             _heldKeys.Clear();
+            _pendingReleaseKeys.Clear();
         }
 
         int released = 0;
 
-        if (mouseButton is not null)
+        string? buttonToRelease = mouseButton ?? pendingMouseButton;
+        if (buttonToRelease is not null)
         {
             try
             {
-                var (_, upFlag) = GetMouseButtonFlags(mouseButton);
+                var (_, upFlag) = GetMouseButtonFlags(buttonToRelease);
                 SendMouseFlag(upFlag);
+                released++;
             }
             catch
             {
-                // Always continue releasing remaining held inputs.
+                // PR #120 Round-3 P1: Retain unreleased mouse button so future actions retry release before any DOWN!
+                RecordPendingReleaseMouseButton(buttonToRelease);
             }
-            released++;
+        }
+        if (pendingMouseButton is not null &&
+            mouseButton is not null &&
+            !string.Equals(pendingMouseButton, mouseButton, StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var (_, upFlag) = GetMouseButtonFlags(pendingMouseButton);
+                SendMouseFlag(upFlag);
+                released++;
+            }
+            catch
+            {
+                RecordPendingReleaseMouseButton(pendingMouseButton);
+            }
         }
 
         for (int i = keys.Count - 1; i >= 0; i--)
@@ -556,20 +609,104 @@ public sealed class DesktopActions
             try
             {
                 SendKeyEvent(keys[i].VirtualKey, keyUp: true, keys[i].IsExtended);
+                released++;
             }
             catch
             {
-                // Always continue releasing remaining held inputs.
+                // PR #120 Round-3 P1: Retain unreleased VK so future modifier risk checks and retries observe it!
+                RecordPendingReleaseKey(keys[i]);
             }
-            released++;
         }
 
         return Task.FromResult(released);
     }
 
+    private void RecordPendingReleaseKey(HeldKeyEntry entry)
+    {
+        lock (_heldLock)
+        {
+            if (!_pendingReleaseKeys.Any(k => k.VirtualKey == entry.VirtualKey))
+                _pendingReleaseKeys.Add(entry);
+        }
+    }
+
+    private void RecordPendingReleaseMouseButton(string button)
+    {
+        if (string.IsNullOrWhiteSpace(button))
+            return;
+        lock (_heldLock)
+            _pendingReleaseMouseButton = button;
+    }
+
+    private bool TryDrainPendingReleasesBeforeDown(out ToolExecutionResult? failure)
+    {
+        string? pendingMouse;
+        List<HeldKeyEntry>? pendingKeys = null;
+        lock (_heldLock)
+        {
+            if (_pendingReleaseMouseButton is null && _pendingReleaseKeys.Count == 0)
+            {
+                failure = null;
+                return true;
+            }
+            pendingMouse = _pendingReleaseMouseButton;
+            _pendingReleaseMouseButton = null;
+            if (_pendingReleaseKeys.Count > 0)
+            {
+                pendingKeys = [.. _pendingReleaseKeys];
+                _pendingReleaseKeys.Clear();
+            }
+        }
+
+        var stillFailed = new List<string>();
+        if (pendingMouse is not null)
+        {
+            try
+            {
+                var (_, upFlag) = GetMouseButtonFlags(pendingMouse);
+                SendMouseFlag(upFlag);
+            }
+            catch
+            {
+                RecordPendingReleaseMouseButton(pendingMouse);
+                stillFailed.Add(pendingMouse);
+            }
+        }
+
+        if (pendingKeys is not null)
+        {
+            for (int i = pendingKeys.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    SendKeyEvent(pendingKeys[i].VirtualKey, keyUp: true, pendingKeys[i].IsExtended);
+                }
+                catch
+                {
+                    RecordPendingReleaseKey(pendingKeys[i]);
+                    stillFailed.Add(pendingKeys[i].CanonicalName);
+                }
+            }
+        }
+
+        if (stillFailed.Count > 0)
+        {
+            failure = ToolExecutionResult.Failure(
+                "input.pending_release_failed",
+                $"Refused new input because prior unreleased input(s) still failed to release: {string.Join(", ", stillFailed)}.");
+            return false;
+        }
+
+        failure = null;
+        return true;
+    }
+
     public async Task<ToolExecutionResult> TypeTextAsync(string literal, CancellationToken ct, nint expectedForegroundHwnd = 0)
     {
         ct.ThrowIfCancellationRequested();
+
+        if (!TryDrainPendingReleasesBeforeDown(out var pendingReleaseFailure))
+            return pendingReleaseFailure!;
 
         if (string.IsNullOrEmpty(literal))
             return ToolExecutionResult.Failure("input.invalid_text", "Text literal cannot be empty.");
@@ -731,6 +868,9 @@ public sealed class DesktopActions
     {
         ct.ThrowIfCancellationRequested();
 
+        if (!TryDrainPendingReleasesBeforeDown(out var pendingReleaseFailure))
+            return pendingReleaseFailure!;
+
         if (string.IsNullOrWhiteSpace(key))
             return ToolExecutionResult.Failure("input.unknown_key", "Key name cannot be empty.");
 
@@ -801,6 +941,7 @@ public sealed class DesktopActions
                     $"press {keySpec.CanonicalName} interrupted after {dispatchedTaps}/{repeat} tap(s)");
             }
 
+            bool keyReleased = false;
             bool keyUpFailed = false;
             try
             {
@@ -808,15 +949,35 @@ public sealed class DesktopActions
             }
             catch (OperationCanceledException) when (dispatchedTaps < repeat)
             {
-                try { SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended); } catch { keyUpFailed = true; }
+                try
+                {
+                    SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended);
+                    keyReleased = true;
+                }
+                catch
+                {
+                    keyUpFailed = true;
+                    RecordPendingReleaseKey(new HeldKeyEntry(keySpec.CanonicalName, keySpec.VirtualKey, keySpec.IsExtended));
+                }
                 throw new PartiallyDispatchedOutcomeUnknownException(
                     $"press {keySpec.CanonicalName} interrupted during tap {dispatchedTaps}/{repeat}");
             }
             finally
             {
-                // Key-up is NEVER gated by ExecutionPermit!
-                try { SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended); }
-                catch { keyUpFailed = true; }
+                if (!keyReleased)
+                {
+                    // Key-up is NEVER gated by ExecutionPermit!
+                    try
+                    {
+                        SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended);
+                        keyReleased = true;
+                    }
+                    catch
+                    {
+                        keyUpFailed = true;
+                        RecordPendingReleaseKey(new HeldKeyEntry(keySpec.CanonicalName, keySpec.VirtualKey, keySpec.IsExtended));
+                    }
+                }
             }
             if (keyUpFailed)
             {
@@ -854,6 +1015,9 @@ public sealed class DesktopActions
     public async Task<ToolExecutionResult> HotkeyAsync(string chord, CancellationToken ct, nint expectedForegroundHwnd = 0)
     {
         ct.ThrowIfCancellationRequested();
+
+        if (!TryDrainPendingReleasesBeforeDown(out var pendingReleaseFailure))
+            return pendingReleaseFailure!;
 
         if (string.IsNullOrWhiteSpace(chord))
             return ToolExecutionResult.Failure("input.invalid_chord", "Hotkey chord cannot be empty.");
@@ -933,6 +1097,7 @@ public sealed class DesktopActions
                 catch
                 {
                     chordReleaseFailed = true;
+                    RecordPendingReleaseKey(new HeldKeyEntry(pressed[i].CanonicalName, pressed[i].VirtualKey, pressed[i].IsExtended));
                 }
             }
         }
@@ -951,6 +1116,9 @@ public sealed class DesktopActions
     public async Task<ToolExecutionResult> ScrollAsync(int dy, int dx, DesktopPixel? at, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+
+        if (!TryDrainPendingReleasesBeforeDown(out var pendingReleaseFailure))
+            return pendingReleaseFailure!;
 
         if (IsInputAborted?.Invoke() == true)
             return ToolExecutionResult.Failure("input.user_takeover", "Aborted scroll due to physical user takeover.");
@@ -1438,7 +1606,7 @@ public sealed class DesktopActions
         return GetCursorPos(out var pt) ? new DesktopPixel(pt.X, pt.Y) : new DesktopPixel(0, 0);
     }
 
-    private static void SendAbsoluteMouseMove(int x, int y)
+    private void SendAbsoluteMouseMove(int x, int y)
     {
         int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -1462,7 +1630,7 @@ public sealed class DesktopActions
         SendInputs([input]);
     }
 
-    private static void SendMouseFlag(uint flag, bool gateWithPermit = false, bool commitRisk = false)
+    private void SendMouseFlag(uint flag, bool gateWithPermit = false, bool commitRisk = false)
     {
         var input = new INPUT
         {
@@ -1475,7 +1643,7 @@ public sealed class DesktopActions
         SendInputs([input], gateWithPermit, commitRisk);
     }
 
-    private static void SendMouseButtons(uint downFlag, uint upFlag, bool gateWithPermit = false, bool commitRisk = false)
+    private void SendMouseButtons(uint downFlag, uint upFlag, bool gateWithPermit = false, bool commitRisk = false)
     {
         var inputs = new INPUT[2];
         inputs[0] = new INPUT
@@ -1491,7 +1659,7 @@ public sealed class DesktopActions
         SendInputs(inputs, gateWithPermit, commitRisk);
     }
 
-    private static void SendMouseWheel(uint wheelFlag, int delta, bool gateWithPermit = false)
+    private void SendMouseWheel(uint wheelFlag, int delta, bool gateWithPermit = false)
     {
         var input = new INPUT
         {
@@ -1508,7 +1676,7 @@ public sealed class DesktopActions
         SendInputs([input], gateWithPermit, commitRisk: false);
     }
 
-    private static void SendKeyEvent(ushort vk, bool keyUp, bool isExtended, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null)
+    private void SendKeyEvent(ushort vk, bool keyUp, bool isExtended, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null)
     {
         uint flags = 0;
         if (isExtended) flags |= KEYEVENTF_EXTENDEDKEY;
@@ -1532,7 +1700,7 @@ public sealed class DesktopActions
         SendInputs([input], gateWithPermit: !keyUp && gateWithPermit, commitRisk: !keyUp && commitRisk, expectedRevision: !keyUp ? expectedRevision : null);
     }
 
-    private static void SendKeyTap(ushort vk, bool isExtended, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null)
+    private void SendKeyTap(ushort vk, bool isExtended, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null)
     {
         uint ext = isExtended ? KEYEVENTF_EXTENDEDKEY : 0;
         ushort scanCode = (ushort)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
@@ -1605,10 +1773,33 @@ public sealed class DesktopActions
             if (VoiceCommitRisk.TryParseModifierToken(k.CanonicalName, out var byName))
                 flags |= byName;
         }
+        foreach (var k in _pendingReleaseKeys)
+        {
+            flags |= VoiceCommitRisk.ModifierFlagFromVirtualKey(k.VirtualKey);
+            if (VoiceCommitRisk.TryParseModifierToken(k.CanonicalName, out var byName))
+                flags |= byName;
+        }
         return flags;
     }
 
-    private static void SendInputs(INPUT[] inputs, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null)
+    private uint InvokeSendInput(INPUT[] inputs)
+    {
+        if (SendInputInvokerForTesting is { } hook)
+        {
+            var probes = new SyntheticInputProbe[inputs.Length];
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                bool isKb = inputs[i].Type == INPUT_KEYBOARD;
+                probes[i] = isKb
+                    ? new SyntheticInputProbe(true, inputs[i].Union.Keyboard.VirtualKey, (inputs[i].Union.Keyboard.Flags & KEYEVENTF_KEYUP) != 0, 0)
+                    : new SyntheticInputProbe(false, 0, false, inputs[i].Union.Mouse.Flags);
+            }
+            return hook(probes);
+        }
+        return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+    }
+
+    private void SendInputs(INPUT[] inputs, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null)
     {
         if (inputs.Length == 0) return;
 
@@ -1629,23 +1820,23 @@ public sealed class DesktopActions
         {
             ExecutionPermit.Post(commitRisk, () =>
             {
-                sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
-                if (sent != (uint)inputs.Length)
+                sent = InvokeSendInput(inputs);
+                if (sent != (uint)inputs.Length && SendInputInvokerForTesting is null)
                     err = Marshal.GetLastWin32Error();
             }, expectedRevision);
         }
         else
         {
-            sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
-            if (sent != (uint)inputs.Length)
+            sent = InvokeSendInput(inputs);
+            if (sent != (uint)inputs.Length && SendInputInvokerForTesting is null)
                 err = Marshal.GetLastWin32Error();
         }
 
         if (sent != (uint)inputs.Length)
         {
-            // PR #120 Round-1 P1 #9: When a non-empty prefix (0 < sent < inputs.Length) was injected into the OS,
-            // compensate any unpaired DOWN events AND throw PartiallyDispatchedOutcomeUnknownException so callers
-            // NEVER misclassify a potentially-triggered click/key as an ordinary failure or retry blindly!
+            // PR #120 Round-1 P1 #9 + Round-3 P1: When a non-empty prefix (0 < sent < inputs.Length) was injected into the OS,
+            // compensate any unpaired DOWN events (retaining any uncompensated UP in _pendingRelease*!) AND throw
+            // PartiallyDispatchedOutcomeUnknownException so callers NEVER misclassify or blindly retry!
             if (sent > 0)
             {
                 TryCompensatePartialPrefixDownInputs(inputs, (int)Math.Min(sent, (uint)inputs.Length), tag);
@@ -1658,7 +1849,7 @@ public sealed class DesktopActions
         }
     }
 
-    private static void TryCompensatePartialPrefixDownInputs(INPUT[] inputs, int sentCount, nuint tag)
+    private void TryCompensatePartialPrefixDownInputs(INPUT[] inputs, int sentCount, nuint tag)
     {
         bool leftDown = false, rightDown = false, middleDown = false;
         var heldKeys = new List<(ushort Vk, ushort Scan, uint Flags)>();
@@ -1721,7 +1912,25 @@ public sealed class DesktopActions
         if (compensations.Count > 0)
         {
             var arr = compensations.ToArray();
-            _ = SendInput((uint)arr.Length, arr, Marshal.SizeOf<INPUT>());
+            uint compSent = InvokeSendInput(arr);
+            if (compSent < (uint)arr.Length)
+            {
+                for (int i = (int)compSent; i < arr.Length; i++)
+                {
+                    if (arr[i].Type == INPUT_MOUSE)
+                    {
+                        uint f = arr[i].Union.Mouse.Flags;
+                        if ((f & MOUSEEVENTF_LEFTUP) != 0) RecordPendingReleaseMouseButton("left");
+                        else if ((f & MOUSEEVENTF_RIGHTUP) != 0) RecordPendingReleaseMouseButton("right");
+                        else if ((f & MOUSEEVENTF_MIDDLEUP) != 0) RecordPendingReleaseMouseButton("middle");
+                    }
+                    else if (arr[i].Type == INPUT_KEYBOARD && arr[i].Union.Keyboard.VirtualKey != 0)
+                    {
+                        var k = arr[i].Union.Keyboard;
+                        RecordPendingReleaseKey(new HeldKeyEntry($"vk_{k.VirtualKey:X2}", k.VirtualKey, (k.Flags & KEYEVENTF_EXTENDEDKEY) != 0));
+                    }
+                }
+            }
         }
     }
 

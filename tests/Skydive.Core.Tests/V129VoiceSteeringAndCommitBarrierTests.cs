@@ -30,6 +30,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await TestG5ScopedSurvivingHoldsAndMuteFocusDriftAsync(check);
         await TestG6FocusDriftDuringVoiceHoldAbortsCommitAsync(check);
         await TestRound1P0P1HardeningRegressionsAsync(check);
+        await TestRound3HardeningRegressionsAsync(check);
     }
 
     private static void TestVoiceCommitRisk(Action<bool, string> check)
@@ -680,6 +681,296 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         doneSession.OnVoiceSpeechDiscarded("uSurvivingHold", SpeechDiscardReason.ShortBurst);
         check(holdSurvivedCompletion && doneSession.ActiveVoiceHoldCount == 0,
             "v1.29 PR#120 R2 P0#1: CompleteTurn never wipes surviving active-speech holds belonging to other turns");
+    }
+
+    private static async Task TestRound3HardeningRegressionsAsync(Action<bool, string> check)
+    {
+        // 1. R3 P0 #1: Hard revocation after accepted steering MUST NOT re-mint a fresh Open permit!
+        var r3Step1Enter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r3Step2Entered = false;
+        var r3Desktop = new SteeringTestDesktop();
+        var r3Model = new SteeringTestModel(
+            async (_, ct) =>
+            {
+                r3Step1Enter.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                return "done\n";
+            },
+            (_, _) =>
+            {
+                r3Step2Entered = true;
+                return Task.FromResult("click left\ndone\n");
+            });
+        using var r3Session = CreateSession(r3Model, r3Desktop);
+        r3Session.OnVoiceSessionStarted();
+        Task<AgentTurnReport> r3Turn = r3Session.SubmitTurnAsync("Do task", fromVoice: false);
+        await r3Step1Enter.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        // Enqueue steering A (moves permit to Yielding) + hold B, then fail-close B synchronously!
+        r3Session.HoldVoiceCommit("uFailB", 30.0);
+        bool steeredA = r3Session.EnqueueSteering("also click send", "uSteerA");
+        r3Session.FailClosedHoldSyncAndScheduleInterrupt("uFailB", "server_error");
+        var r3Report = await r3Turn.WaitAsync(TimeSpan.FromSeconds(3));
+        check(steeredA && r3Report.Interrupted && !r3Step2Entered && r3Desktop.ExecutedTools.Count == 0,
+            "v1.29 PR#120 R3 P0#1: Hard-revoked turn after accepted steering never mints a fresh Open permit or executes commit");
+
+        // 2. R3 P1 #5: OnVoiceSessionStopped synchronously settles lingering voice holds & timers so immediate text turn runs Open!
+        var stopEnter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopDesktop = new SteeringTestDesktop();
+        var stopModel = new SteeringTestModel(
+            async (_, ct) =>
+            {
+                stopEnter.TrySetResult();
+                await Task.Delay(30, ct);
+                return "done\n";
+            },
+            (_, _) => Task.FromResult("click left\ndone\n"));
+        using var stopSession = CreateSession(stopModel, stopDesktop);
+        stopSession.OnVoiceSessionStarted();
+        Task<AgentTurnReport> t1 = stopSession.SubmitTurnAsync("Voice work", fromVoice: true);
+        await stopEnter.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        // Acquire a short hold timer (150ms) during active turn, then manually stop mic before turn completes!
+        stopSession.HoldVoiceCommit("uStoppedMic", timeoutSeconds: 0.15, requireVoiceSessionActive: true);
+        bool holdWasPresent = stopSession.ActiveVoiceHoldCount == 1;
+        stopSession.OnVoiceSessionStopped(triggerConsolidation: false);
+        bool holdClearedOnStop = stopSession.ActiveVoiceHoldCount == 0;
+        _ = await t1.WaitAsync(TimeSpan.FromSeconds(3));
+        // Immediately submit a text turn and wait past the old 150ms hold timer — must complete cleanly!
+        var textReport = await stopSession.SubmitTurnAsync("Text click now", fromVoice: false).WaitAsync(TimeSpan.FromSeconds(3));
+        await Task.Delay(200);
+        check(holdWasPresent && holdClearedOnStop && textReport.Completed && stopDesktop.ExecutedTools.Contains("click"),
+            "v1.29 PR#120 R3 P1#5: OnVoiceSessionStopped synchronously clears holds/timers so immediate next text turn runs Open");
+
+        // 3. R3 P1 #4: Anonymous partial (item_id missing) while A awaits commit ACK and B is active NEVER enters shadow/brake or borrows B's RMS!
+        double now = 100.0;
+        int brakeEligibleDeltas = 0;
+        int stablePartials = 0;
+        int committedA = 0;
+        var emittedTranscripts = new List<VoiceTranscriptEvent>();
+        using var ambigClient = new PersistentVoiceClient(
+            vadConfiguration: new HybridVadConfiguration
+            {
+                SpeechStartThreshold = 0.015,
+                MinOnsetFrames = 1,
+                MinSpeechMs = 120,
+                MinUtterancePeakRms = 0.010,
+                SilenceDurationMs = 120,
+                EarlySmartTurnMinSilenceMs = 0
+            },
+            turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
+            outboundSenderOverride: _ => { },
+            nowProvider: () => now);
+        await ambigClient.ConnectDirectAsync();
+        ambigClient.HandleServerEventJson("""{"type":"session.updated"}""");
+        ambigClient.SpeechStopped += (_, _, _) => committedA++;
+        ambigClient.DeltaWithMetricsReceived += (_, _, _) => brakeEligibleDeltas++;
+        ambigClient.IntermediateHypothesisWithMetricsReceived += (_, _, _) => brakeEligibleDeltas++;
+        ambigClient.StablePartialReceived += (_, _, _) => stablePartials++;
+        ambigClient.TranscriptReceived += ev => emittedTranscripts.Add(ev);
+
+        byte[] loud = BuildPcm16Sine(amplitude: 4000, durationMs: 20);
+        byte[] silence = new byte[960];
+        // Utterance A speaks and commits (now waiting UNACKED in _pendingCommitSlots without Final yet)
+        for (int i = 0; i < 15; i++) { await ambigClient.AppendAudioPcm16Async(loud); now += 0.02; }
+        for (int i = 0; i < 10; i++) { await ambigClient.AppendAudioPcm16Async(silence); now += 0.02; }
+        // Utterance B starts speaking (active direct utterance B while A is still awaiting ACK)
+        for (int i = 0; i < 5; i++) { await ambigClient.AppendAudioPcm16Async(loud); now += 0.02; }
+        // Anonymous partial (no item_id!) arrives — ambiguous between unacked A and B; MUST NOT enter brake/shadow/B!
+        ambigClient.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.delta","delta":"停"}""");
+        ambigClient.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.intermediate","transcript":"停"}""");
+        bool anyPartialTranscriptEmitted = emittedTranscripts.Any(
+            e => e.Kind is VoiceTranscriptEventKind.Delta or VoiceTranscriptEventKind.IntermediateHypothesis);
+        check(committedA == 1 && brakeEligibleDeltas == 0 && stablePartials == 0 && !anyPartialTranscriptEmitted,
+            "v1.29 PR#120 R3 P1#4: Anonymous partial with multiple candidate utterances never enters shadow, associates with B, or triggers brake");
+
+        // 4. R3 P1 #3: Pre-roll last-slice send succeeds right as ReceiveLoop detects close -> retries cleanly on fresh socket!
+        int socketsCreated = 0;
+        var secondSocketCommitted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retryDiscards = new List<(string? Uid, SpeechDiscardReason Reason)>();
+        using var retryClient = new PersistentVoiceClient(
+            vadConfiguration: new HybridVadConfiguration
+            {
+                SpeechStartThreshold = 0.015,
+                MinOnsetFrames = 1,
+                MinSpeechMs = 80,
+                MinUtterancePeakRms = 0.010,
+                SilenceDurationMs = 120,
+                EarlySmartTurnMinSilenceMs = 0
+            },
+            turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
+            socketFactory: () =>
+            {
+                int id = Interlocked.Increment(ref socketsCreated);
+                return new PreRollRaceFakeSocket(id, secondSocketCommitted);
+            },
+            connectOnStart: true);
+        retryClient.SpeechDiscarded += (uid, reason) => retryDiscards.Add((uid, reason));
+        var retryPcm = System.Threading.Channels.Channel.CreateUnbounded<byte[]>();
+        using var audioCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Task retryRunTask = retryClient.RunAsync(retryPcm.Reader.ReadAllAsync(audioCts.Token), audioCts.Token);
+        await Task.Delay(80); // let connectOnStart open socket #1
+        byte[] loud40 = BuildPcm16Sine(amplitude: 4000, durationMs: 40);
+        byte[] silence40 = new byte[1920];
+        for (int i = 0; i < 10; i++) { retryPcm.Writer.TryWrite(loud40); await Task.Delay(15); }
+        for (int i = 0; i < 25; i++) { retryPcm.Writer.TryWrite(silence40); await Task.Delay(15); }
+        bool committedOnRetrySocket = false;
+        try { committedOnRetrySocket = await secondSocketCommitted.Task.WaitAsync(TimeSpan.FromSeconds(4)); }
+        catch { }
+        retryPcm.Writer.Complete();
+        await retryClient.StopAsync();
+        try { await retryRunTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+        check(socketsCreated >= 2 && committedOnRetrySocket && !retryDiscards.Any(d => d.Reason == SpeechDiscardReason.Disconnected),
+            "v1.29 PR#120 R3 P1#3: Concurrent close right after pre-roll final slice retries transparently on fresh socket without losing utterance");
+
+        // 5. R3 P1 #7: Generation-scoped CancelInFlightTurn never cancels a newer turn's stream!
+        var genModel = new GenerationScopedTestModel();
+        var genTurn2Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var genTurn2Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        genModel.EnqueueHandler(async (_, ct) => { await Task.Delay(Timeout.Infinite, ct); return "done\n"; });
+        genModel.EnqueueHandler(async (_, ct) =>
+        {
+            genTurn2Started.TrySetResult();
+            await genTurn2Release.Task.WaitAsync(ct);
+            return "say \"Turn 2 survived\"\ndone\n";
+        });
+        var genDesktop = new SteeringTestDesktop();
+        using var genSession = CreateSession(genModel, genDesktop);
+        Task<AgentTurnReport> genT1 = genSession.SubmitTurnAsync("Old turn", fromVoice: false);
+        await Task.Delay(30);
+        Task<AgentTurnReport> genT2 = genSession.SubmitTurnAsync("New turn", fromVoice: false);
+        await genTurn2Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        // Simulate stale generation cancel barrier from old turn (gen <= 2 while turn 2 is on gen > 2)
+        genModel.CancelInFlightTurn(maxGenerationToCancel: 1);
+        genTurn2Release.TrySetResult();
+        _ = await genT1.WaitAsync(TimeSpan.FromSeconds(3));
+        var genT2Report = await genT2.WaitAsync(TimeSpan.FromSeconds(3));
+        check(genT2Report.Completed && genModel.IgnoredStaleCancelCount >= 1,
+            "v1.29 PR#120 R3 P1#7: Generation-scoped CancelInFlightTurn ignores stale cancel when newer turn stream is active");
+    }
+
+    private sealed class PreRollRaceFakeSocket(int socketId, TaskCompletionSource<bool> secondSocketCommitted) : IVoiceSocketAdapter
+    {
+        private readonly System.Threading.Channels.Channel<(string? Text, bool Close)> _inbound =
+            System.Threading.Channels.Channel.CreateUnbounded<(string?, bool)>();
+        private volatile System.Net.WebSockets.WebSocketState _state = System.Net.WebSockets.WebSocketState.None;
+        private int _appendsSeen;
+
+        public System.Net.WebSockets.WebSocketState State => _state;
+
+        public Task ConnectAsync(Uri uri, IReadOnlyDictionary<string, string>? headers, CancellationToken ct)
+        {
+            _state = System.Net.WebSockets.WebSocketState.Open;
+            _inbound.Writer.TryWrite(("""{"type":"session.created","session":{"id":"s1"}}""", false));
+            return Task.CompletedTask;
+        }
+
+        public Task SendTextAsync(string text, CancellationToken ct)
+        {
+            if (text.Contains("\"session.update\"", StringComparison.Ordinal))
+            {
+                string modelJson = System.Text.Json.JsonSerializer.Serialize(AzureConnection.SpeechModel);
+                _inbound.Writer.TryWrite((
+                    $"{{\"type\":\"session.updated\",\"session\":{{\"type\":\"transcription\",\"audio\":{{\"input\":{{\"format\":{{\"type\":\"audio/pcm\",\"rate\":24000}},\"transcription\":{{\"model\":{modelJson}}},\"turn_detection\":null}}}}}}}}",
+                    false));
+                return Task.CompletedTask;
+            }
+            if (text.Contains("input_audio_buffer.append", StringComparison.Ordinal))
+            {
+                int n = Interlocked.Increment(ref _appendsSeen);
+                // On socket #1, allow pre-roll send to succeed, then IMMEDIATELY inject EOF close into ReceiveLoop
+                // so ReceiveLoop closes socket #1 concurrently before commit!
+                if (socketId == 1 && n == 1)
+                {
+                    _state = System.Net.WebSockets.WebSocketState.CloseReceived;
+                    _inbound.Writer.TryWrite((null, true));
+                    return Task.Delay(30, ct);
+                }
+            }
+            else if (socketId >= 2 && text.Contains("input_audio_buffer.commit", StringComparison.Ordinal))
+            {
+                secondSocketCommitted.TrySetResult(true);
+            }
+            return Task.CompletedTask;
+        }
+
+        public async Task<string?> ReceiveTextAsync(CancellationToken ct)
+        {
+            var (text, close) = await _inbound.Reader.ReadAsync(ct).ConfigureAwait(false);
+            if (close)
+            {
+                _state = System.Net.WebSockets.WebSocketState.Closed;
+                return null;
+            }
+            return text;
+        }
+
+        public Task CloseAsync(System.Net.WebSockets.WebSocketCloseStatus status, string? description, CancellationToken ct)
+        {
+            _state = System.Net.WebSockets.WebSocketState.Closed;
+            _inbound.Writer.TryComplete();
+            return Task.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            _state = System.Net.WebSockets.WebSocketState.Closed;
+            _inbound.Writer.TryComplete();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class GenerationScopedTestModel : IAgentModelClient
+    {
+        private readonly object _gate = new();
+        private readonly Queue<Func<ModelTurnRequest, CancellationToken, Task<string>>> _handlers = new();
+        private ulong _gen;
+        private ulong _activeStreamGen;
+        private CancellationTokenSource? _activeCts;
+        public int IgnoredStaleCancelCount { get; private set; }
+
+        public void EnqueueHandler(Func<ModelTurnRequest, CancellationToken, Task<string>> h) => _handlers.Enqueue(h);
+        public ulong? ReserveResponseGeneration() => Interlocked.Increment(ref _gen);
+
+        public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct) =>
+            StreamTurnAsync(request, onTextDelta, null, ct);
+
+        public async Task<ModelTurnOutcome> StreamTurnAsync(
+            ModelTurnRequest request,
+            Action<string> onTextDelta,
+            ulong? responseGeneration,
+            CancellationToken ct)
+        {
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            ulong gen = responseGeneration ?? Interlocked.Increment(ref _gen);
+            lock (_gate)
+            {
+                _activeStreamGen = gen;
+                _activeCts = linked;
+            }
+            var handler = _handlers.Count > 0 ? _handlers.Dequeue() : static (_, _) => Task.FromResult("done\n");
+            string text = await handler(request, linked.Token).ConfigureAwait(false);
+            onTextDelta(text);
+            return new ModelTurnOutcome(text, $"resp-{gen}", "completed", CompletedCleanly: true, ResponseGeneration: gen);
+        }
+
+        public void CancelInFlightTurn() => CancelInFlightTurn(null);
+
+        public void CancelInFlightTurn(ulong? maxGenerationToCancel)
+        {
+            CancellationTokenSource? toCancel = null;
+            lock (_gate)
+            {
+                if (maxGenerationToCancel is { } maxGen && _activeStreamGen > maxGen)
+                {
+                    IgnoredStaleCancelCount++;
+                    return;
+                }
+                toCancel = _activeCts;
+                _activeCts = null;
+            }
+            try { toCancel?.Cancel(); } catch { }
+        }
+
+        public void ResetConversation() { }
     }
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop)

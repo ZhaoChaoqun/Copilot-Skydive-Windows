@@ -1851,6 +1851,11 @@ public sealed class PersistentVoiceClient : IDisposable
                         : preRoll.AsSpan(offset, length).ToArray();
                     await SendAudioAppendAsync(socket, slice, ct).ConfigureAwait(false);
                 }
+                // PR #120 Round-3 P1: Verify socket generation and active utterance context inside the SAME
+                // `_stateLock` BEFORE clearing `_retryingPreRollUid`! If ReceiveLoop closed the socket right
+                // as the final pre-roll slice completed in the send buffer, ReceiveLoop exempted `utteranceId`
+                // from discard while marking it cancelled — we MUST detect that atomically and retry on attempt 1!
+                bool socketDiedDuringPreRoll = false;
                 lock (_stateLock)
                 {
                     if (string.Equals(_retryingPreRollUid, utteranceId, StringComparison.Ordinal))
@@ -1858,8 +1863,39 @@ public sealed class PersistentVoiceClient : IDisposable
                         _retryingPreRollUid = null;
                         _retryingPreRollSocketGen = -1;
                     }
+
+                    if (attempt == 0 &&
+                        !Muted &&
+                        Volatile.Read(ref _stopped) == 0 &&
+                        !ct.IsCancellationRequested)
+                    {
+                        bool sameOpenSocket =
+                            _socketGeneration == gen &&
+                            ReferenceEquals(_socket, socket) &&
+                            socket.State == WebSocketState.Open;
+                        bool activeStillAlive =
+                            _activeStreamingUtterance != null &&
+                            string.Equals(_activeStreamingUtterance.UtteranceId, utteranceId, StringComparison.Ordinal) &&
+                            !_activeStreamingUtterance.Cancelled &&
+                            !_cancelledUtteranceIds.Contains(utteranceId);
+                        if (!sameOpenSocket || !activeStillAlive)
+                        {
+                            socketDiedDuringPreRoll = true;
+                            _cancelledUtteranceIds.Remove(utteranceId);
+                        }
+                    }
                 }
-                return;
+
+                if (!socketDiedDuringPreRoll)
+                    return;
+
+                await HandleSocketClosedAsync(socket, gen, isError: true, excludeRetryingUid: utteranceId).ConfigureAwait(false);
+                lock (_stateLock)
+                {
+                    if (!Muted && Volatile.Read(ref _stopped) == 0)
+                        _cancelledUtteranceIds.Remove(utteranceId);
+                }
+                continue;
             }
             catch (Exception ex) when (attempt == 0 && ex is WebSocketException or IOException or ObjectDisposedException)
             {
@@ -2398,6 +2434,8 @@ public sealed class PersistentVoiceClient : IDisposable
                         break;
 
                     bool belongsToOlderPendingCommit = IsPartialBelongingToOlderPendingCommitLocked(eventItemId);
+                    bool suppressBrakeAndMetrics = belongsToOlderPendingCommit ||
+                                                   (string.IsNullOrWhiteSpace(eventItemId) && HasAnyOlderPendingCommitSlotLocked());
 
                     if (IsShadowTrackingActiveLocked() && !IsStaleCommittedItemIdLocked(eventItemId) && !belongsToOlderPendingCommit)
                     {
@@ -2407,10 +2445,10 @@ public sealed class PersistentVoiceClient : IDisposable
                             stablePartialToEmit = TryBuildStablePartialEmissionLocked(newlyStable, eventItemId ?? _activeShadow.LatestItemId);
                     }
 
-                    // PR #120 Round-2 P1: Ambiguous/older partials MUST NEVER borrow newer utterance B's live RMS
-                    // OR pass null metrics into the partial-brake path (where AllowsBasePeak(null) == true)!
-                    SpeechUtteranceMetrics? deltaMetrics = belongsToOlderPendingCommit ? null : CurrentPartialMetricsLocked();
-                    deltaToEmit = (delta, eventItemId, deltaMetrics, !belongsToOlderPendingCommit);
+                    // PR #120 Round-2/3 P1: Ambiguous/older/anonymous-when-multiple partials MUST NEVER borrow newer
+                    // utterance B's live RMS OR pass null metrics into the partial-brake path!
+                    SpeechUtteranceMetrics? deltaMetrics = suppressBrakeAndMetrics ? null : CurrentPartialMetricsLocked();
+                    deltaToEmit = (delta, eventItemId, deltaMetrics, !suppressBrakeAndMetrics);
 
                     UtteranceContext? ctx = ResolveUtteranceLocked(eventItemId, bindIfActive: !belongsToOlderPendingCommit);
                     if (ctx != null && !ctx.Cancelled && !ctx.Finalized &&
@@ -2439,6 +2477,8 @@ public sealed class PersistentVoiceClient : IDisposable
                         break;
 
                     bool belongsToOlderPendingCommit = IsPartialBelongingToOlderPendingCommitLocked(eventItemId);
+                    bool suppressBrakeAndMetrics = belongsToOlderPendingCommit ||
+                                                   (string.IsNullOrWhiteSpace(eventItemId) && HasAnyOlderPendingCommitSlotLocked());
 
                     if (IsShadowTrackingActiveLocked() && !IsStaleCommittedItemIdLocked(eventItemId) && !belongsToOlderPendingCommit)
                     {
@@ -2448,8 +2488,8 @@ public sealed class PersistentVoiceClient : IDisposable
                             stablePartialToEmit = TryBuildStablePartialEmissionLocked(newlyStable, eventItemId ?? _activeShadow.LatestItemId);
                     }
 
-                    SpeechUtteranceMetrics? interMetrics = belongsToOlderPendingCommit ? null : CurrentPartialMetricsLocked();
-                    intermediateToEmit = (intermediateText, eventItemId, interMetrics, !belongsToOlderPendingCommit);
+                    SpeechUtteranceMetrics? interMetrics = suppressBrakeAndMetrics ? null : CurrentPartialMetricsLocked();
+                    intermediateToEmit = (intermediateText, eventItemId, interMetrics, !suppressBrakeAndMetrics);
 
                     UtteranceContext? ctx = ResolveUtteranceLocked(eventItemId, bindIfActive: !belongsToOlderPendingCommit);
                     if (ctx != null && !ctx.Cancelled && !ctx.Finalized)
@@ -2811,6 +2851,9 @@ public sealed class PersistentVoiceClient : IDisposable
             return null;
         }
 
+        if (!bindIfActive)
+            return null;
+
         if (_activeStreamingUtterance is { Cancelled: false, Finalized: false } current)
             return current;
 
@@ -3022,6 +3065,14 @@ public sealed class PersistentVoiceClient : IDisposable
                 active.CompletedTcs.TrySetResult();
                 _activeStreamingUtterance = null;
             }
+
+            if (!string.IsNullOrEmpty(_retryingPreRollUid))
+            {
+                _cancelledUtteranceIds.Add(_retryingPreRollUid);
+                QueueDiscardLocked(ref muteDiscards, _retryingPreRollUid, SpeechDiscardReason.Cleared);
+                _retryingPreRollUid = null;
+                _retryingPreRollSocketGen = -1;
+            }
         }
         EmitDiscards(muteDiscards);
 
@@ -3041,6 +3092,13 @@ public sealed class PersistentVoiceClient : IDisposable
             ClearPreRollLocked();
             QueueDiscardLocked(ref discards, _currentAudioUtteranceId, reason);
             _currentAudioUtteranceId = null;
+            if (!string.IsNullOrEmpty(_retryingPreRollUid))
+            {
+                _cancelledUtteranceIds.Add(_retryingPreRollUid);
+                QueueDiscardLocked(ref discards, _retryingPreRollUid, reason);
+                _retryingPreRollUid = null;
+                _retryingPreRollSocketGen = -1;
+            }
             FailInFlightUtterancesLocked(ref toCancel, ref discards, reason);
         }
         CancelAllCts(toCancel);
@@ -4021,11 +4079,84 @@ public sealed class PersistentVoiceClient : IDisposable
         return (itemId, null);
     }
 
+    private bool HasAnyOlderPendingCommitSlotLocked()
+    {
+        string? activeUid = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+        if (_pendingCommitAck.Count > 0)
+        {
+            if (_activeStreamingUtterance is not null || _pendingCommitAck.Count > 1)
+                return true;
+            if (!string.IsNullOrEmpty(activeUid))
+            {
+                foreach (var pending in _pendingCommitAck)
+                {
+                    if (!string.Equals(pending.UtteranceId, activeUid, StringComparison.Ordinal))
+                        return true;
+                }
+            }
+        }
+        if (_pendingCommitSlots.Count > 0)
+        {
+            if (string.IsNullOrEmpty(activeUid) && _pendingCommitSlots.Count > 1)
+                return true;
+            foreach (var slot in _pendingCommitSlots)
+            {
+                if (!string.IsNullOrEmpty(activeUid) &&
+                    !string.Equals(slot.Context.UtteranceId, activeUid, StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        if (_byItemId.Count > 0 && !string.IsNullOrEmpty(activeUid))
+        {
+            foreach (var kv in _byItemId)
+            {
+                if (!kv.Value.Finalized && !kv.Value.Cancelled &&
+                    !string.Equals(kv.Value.UtteranceId, activeUid, StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     private bool IsPartialBelongingToOlderPendingCommitLocked(string? eventItemId)
     {
-        if (eventItemId is null)
-            return false;
         string? activeUid = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+        // PR #120 Round-3 P1: When an older utterance is still awaiting commit ACK / unbound while a newer
+        // utterance is speaking, an anonymous partial (`eventItemId` missing) is genuinely ambiguous and MUST
+        // NEVER enter shadow, associate with the newer utterance, borrow its live RMS, or trigger partial brake!
+        if (string.IsNullOrWhiteSpace(eventItemId))
+        {
+            if (_pendingCommitAck.Count > 0)
+            {
+                if (_activeStreamingUtterance is not null || _pendingCommitAck.Count > 1)
+                    return true;
+                if (!string.IsNullOrEmpty(activeUid))
+                {
+                    foreach (var pending in _pendingCommitAck)
+                    {
+                        if (!string.Equals(pending.UtteranceId, activeUid, StringComparison.Ordinal))
+                            return true;
+                    }
+                }
+            }
+            if (_pendingCommitSlots.Count > 0)
+            {
+                int unboundCount = 0;
+                foreach (var slot in _pendingCommitSlots)
+                {
+                    if (slot.BoundItemId is not null)
+                        continue;
+                    unboundCount++;
+                    if (!string.IsNullOrEmpty(activeUid) &&
+                        !string.Equals(slot.Context.UtteranceId, activeUid, StringComparison.Ordinal))
+                        return true;
+                }
+                if (string.IsNullOrEmpty(activeUid) && unboundCount > 1)
+                    return true;
+            }
+            return false;
+        }
+
         if (_utteranceAliasMap.TryGetValue(eventItemId, out string? aliasedUid) &&
             !string.Equals(aliasedUid, activeUid, StringComparison.Ordinal))
         {

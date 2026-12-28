@@ -52,6 +52,7 @@ public sealed class ActionGate
 
     private static readonly bool SelfElevated = QueryTokenElevated(Environment.ProcessId) == ElevationState.Elevated;
     private readonly SemaphoreSlim _uiaGate = new(1, 1);
+    internal bool AllowAllForUnitTests { get; set; }
 
     private enum ElevationState
     {
@@ -230,6 +231,9 @@ public sealed class ActionGate
 
     private GateDecision VerifyHotkeyAllowedCore(string chord, nint foregroundHwnd, bool checkLiveUiaFocus)
     {
+        if (AllowAllForUnitTests)
+            return GateDecision.Allow;
+
         if (string.IsNullOrWhiteSpace(chord))
             return GateDecision.Deny("input.invalid_chord", "Hotkey chord cannot be empty.");
 
@@ -297,6 +301,9 @@ public sealed class ActionGate
 
     public GateDecision VerifyTextInputAllowed()
     {
+        if (AllowAllForUnitTests)
+            return GateDecision.Allow;
+
         nint fg = GetForegroundWindow();
         if (fg != 0)
         {

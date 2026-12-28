@@ -77,6 +77,7 @@ public sealed partial class AgentSession : IDisposable
         public ulong? YieldingResponseGeneration { get; set; }
         public bool ExecutingNonSleepCommand { get; set; }
         public bool AcceptingSteering { get; set; } = true;
+        public bool HardRevoked { get; set; }
     }
 
     private readonly IAgentModelClient _model;
@@ -471,6 +472,19 @@ public sealed partial class AgentSession : IDisposable
 
     public void OnVoiceSessionStopped(bool triggerConsolidation = true)
     {
+        // PR #120 Round-3 P1: Mark voice session inactive FIRST under `_voiceStateGate`, then synchronously
+        // settle ALL partial brakes, voice commit holds, hold timers, and speech-stopped watchdog so a stopped
+        // voice session can NEVER leak an orphan hold/timer into a subsequent text turn!
+        lock (_voiceStateGate)
+        {
+            _voiceSessionActive = false;
+            _voiceMuted = false;
+            Volatile.Write(ref _voiceMutedFlag, 0);
+        }
+        ClearAllPartialBrakes(markResolved: true);
+        ReleaseVoiceHolds(discard: true);
+        CancelSpeechStoppedWatchdog();
+
         bool hadActive;
         lock (_turnControlGate)
         {
@@ -482,8 +496,6 @@ public sealed partial class AgentSession : IDisposable
             _activeTurnStartedAtUtc = null;
         }
 
-        _voiceSessionActive = false;
-        _voiceMuted = false;
         DiscardPendingSpeculative(reason: "cancelled");
         ResetSpeculativeMismatchBackoff();
         CancelSpeculativePromotionInFlight();
@@ -1137,6 +1149,9 @@ public sealed partial class AgentSession : IDisposable
         TurnRunState? previousTurn = null;
         TurnRunState currentTurn = null!;
         Guid? previousPromotedSpeculativeId = null;
+        ulong? previousCancelBarrierGeneration = null;
+        List<TaskCompletionSource<bool>>? previousPermitWaiters = null;
+        string initialActiveApp = _desktop.ActiveAppName;
         bool invalidatedPrewarmedFrame = forceFreshCapture;
         string effectivePrompt = string.Empty;
         IReadOnlyList<string> turnUtteranceIds = [];
@@ -1176,6 +1191,7 @@ public sealed partial class AgentSession : IDisposable
                 if (externalCt.IsCancellationRequested ||
                     _activeTurn is not null ||
                     TurnEpoch != promotedSpeculative.ExpectedEpoch ||
+                    !IsSpeculativePromotionTaskCurrent(promotedSpeculative.PromotionTaskId) ||
                     IsVoiceMutedNow ||
                     (promotedSpeculative.Snapshot.ResponseGeneration is { } confirmGen &&
                      !_model.TryConfirmPromotedSpeculativeAdoption(confirmGen)))
@@ -1203,7 +1219,10 @@ public sealed partial class AgentSession : IDisposable
 
             if (previousTurn is not null)
             {
-                previousTurn.Permit.Revoke();
+                previousTurn.HardRevoked = true;
+                previousTurn.AcceptingSteering = false;
+                previousPermitWaiters = previousTurn.Permit.RevokeDetachingWaiters();
+                previousCancelBarrierGeneration = _model.ReserveResponseGeneration();
                 bool hasExternalAction = previousTurn.EffectLedger.HasExternalSideEffect || previousTurn.EffectLedger.ConfirmedCount > 0;
 
                 bool hasVfsMutation;
@@ -1356,8 +1375,22 @@ public sealed partial class AgentSession : IDisposable
                 _holdFocusBaseline = null;
             }
             _activeTurn = currentTurn;
+            // PR #120 Round-3 P1: Initialize active turn trajectory atomically under `_turnControlGate -> _memoryGate`
+            // right alongside `_activeTurn` so an exiting older turn's CompleteTurn can NEVER record or wipe it!
+            lock (_memoryGate)
+            {
+                _activeTurnUserPrompt = effectivePrompt;
+                _activeTurnFrontmostApps.Clear();
+                if (!string.IsNullOrWhiteSpace(initialActiveApp))
+                    _activeTurnFrontmostApps.Add(initialActiveApp);
+                _activeTurnExecutedMemoryCommands.Clear();
+                _activeTurnAppliedLongTermMemoryPatch = false;
+                _activeTurnAppliedAnyVfsPatch = false;
+                _activeTurnPatchSummariesCount = 0;
+            }
             }
         }
+        ExecutionPermit.ResumeWaiters(previousPermitWaiters);
 
         if (rejectedPromoted && promotedSpeculative is not null)
         {
@@ -1407,18 +1440,6 @@ public sealed partial class AgentSession : IDisposable
         string turnSource = fromVoice ? "voice" : "text";
         _transcriptFeedback.ShowAcknowledged(trimmedInput, turnSource);
 
-        lock (_memoryGate)
-        {
-            _activeTurnUserPrompt = effectivePrompt;
-            _activeTurnFrontmostApps.Clear();
-            if (!string.IsNullOrWhiteSpace(_desktop.ActiveAppName))
-                _activeTurnFrontmostApps.Add(_desktop.ActiveAppName);
-            _activeTurnExecutedMemoryCommands.Clear();
-            _activeTurnAppliedLongTermMemoryPatch = false;
-            _activeTurnAppliedAnyVfsPatch = false;
-            _activeTurnPatchSummariesCount = 0;
-        }
-
         if (previousTurn is not null)
         {
             // PR #108 P0: Cancel old turn CTS FIRST, then seal active ink & publish visual handoff OUTSIDE _turnControlGate!
@@ -1428,7 +1449,7 @@ public sealed partial class AgentSession : IDisposable
             if (previousPromotedSpeculativeId is { } prevPromoted)
                 await _model.CancelPromotedSpeculativeResponseAsync(prevPromoted).ConfigureAwait(false);
             else
-                _model.CancelInFlightTurn();
+                _model.CancelInFlightTurn(previousCancelBarrierGeneration);
             _telemetry.RecordEvent("turn.interrupted", previousTurn.TurnId, new Dictionary<string, object?>
             {
                 ["reason"] = previousTurn.InterruptReason ?? "new_turn",
@@ -1662,12 +1683,22 @@ public sealed partial class AgentSession : IDisposable
                 ulong? stepGeneration = null;
                 IReadOnlyList<SteeringInboxItem> deliveredSteeringItems = [];
 
+                bool stepStillOwned;
                 lock (_turnControlGate)
                 {
-                    currentTurn.StepCts = stepCts;
-                    if (!steeringContinuationPending && (currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending))
-                        steeringContinuationPending = true;
+                    stepStillOwned = ReferenceEquals(_activeTurn, currentTurn) &&
+                                     !currentTurn.HardRevoked &&
+                                     !currentTurn.Permit.IsRevoked &&
+                                     !turnCt.IsCancellationRequested;
+                    if (stepStillOwned)
+                    {
+                        currentTurn.StepCts = stepCts;
+                        if (!steeringContinuationPending && (currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending))
+                            steeringContinuationPending = true;
+                    }
                 }
+                if (!stepStillOwned)
+                    return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
                 if (!(step == 0 && promotedSpeculative is not null))
                 {
@@ -1692,27 +1723,46 @@ public sealed partial class AgentSession : IDisposable
                     FinishTurnVisualActions(currentTurn, interrupted: true);
                     _captureCoordinator.InvalidatePrewarmedFrames();
 
+                    // PR #120 Round-3 P0 #1: Re-verify turn ownership, HardRevoked == false, and Yielding
+                    // (non-Revoked) permit atomically under `_turnControlGate` BEFORE minting a fresh Open permit!
                     List<TaskCompletionSource<bool>>? oldPermitWaiters;
+                    bool steeringPermitValid;
                     lock (_turnControlGate)
                     {
-                        deliveredSteeringItems = currentTurn.SteeringInbox.Deliver(forGeneration: stepGeneration);
-                        oldPermitWaiters = currentTurn.Permit.RevokeDetachingWaiters();
-                        var nextPermit = new ExecutionPermit();
-                        _focusDriftedDuringVoiceHold = false;
-                        if (_voiceHolds.Count > 0)
+                        steeringPermitValid =
+                            ReferenceEquals(_activeTurn, currentTurn) &&
+                            !currentTurn.HardRevoked &&
+                            !currentTurn.Permit.IsRevoked &&
+                            currentTurn.Permit.IsYielding &&
+                            !turnCt.IsCancellationRequested;
+
+                        if (steeringPermitValid)
                         {
-                            _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
-                            nextPermit.Hold();
+                            deliveredSteeringItems = currentTurn.SteeringInbox.Deliver(forGeneration: stepGeneration);
+                            oldPermitWaiters = currentTurn.Permit.RevokeDetachingWaiters();
+                            var nextPermit = new ExecutionPermit();
+                            _focusDriftedDuringVoiceHold = false;
+                            if (_voiceHolds.Count > 0)
+                            {
+                                _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
+                                nextPermit.Hold();
+                            }
+                            else
+                            {
+                                _holdFocusBaseline = null;
+                            }
+                            currentTurn.Permit = nextPermit;
+                            currentTurn.YieldRequested = false;
+                            currentTurn.YieldingResponseGeneration = null;
                         }
                         else
                         {
-                            _holdFocusBaseline = null;
+                            oldPermitWaiters = currentTurn.Permit.RevokeDetachingWaiters();
                         }
-                        currentTurn.Permit = nextPermit;
-                        currentTurn.YieldRequested = false;
-                        currentTurn.YieldingResponseGeneration = null;
                     }
                     ExecutionPermit.ResumeWaiters(oldPermitWaiters);
+                    if (!steeringPermitValid)
+                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
                     // PR #108 + PR #120: Deliver any sealed interrupted-drawing summary into the steering step
                     // BEFORE resetting per-subgoal VisualProgress so a rollback on this steering step preserves it!
@@ -4647,6 +4697,7 @@ public sealed partial class AgentSession : IDisposable
                 _hasAnonymousPartialBrake = false;
         }
 
+        ulong? cancelBarrierGeneration;
         lock (_turnControlGate)
         {
             // PR #120 Round-1 P1 #4: Scoped async interrupts (partial brake / fail-closed hold) MUST NOT
@@ -4662,7 +4713,10 @@ public sealed partial class AgentSession : IDisposable
             active = _activeTurn;
             wasActive = active is not null;
             if (active is not null)
+            {
+                active.HardRevoked = true;
                 active.AcceptingSteering = false;
+            }
             permitWaiters = active?.Permit.RevokeDetachingWaiters();
             stepCtsToCancel = active?.StepCts;
             _ = HandleInterruptedExternalActionsIfNeeded(active);
@@ -4675,7 +4729,8 @@ public sealed partial class AgentSession : IDisposable
                 _activeTurn = null;
             }
             _focusDriftedDuringVoiceHold = false;
-            _activeResponseGeneration = _model.ReserveResponseGeneration();
+            cancelBarrierGeneration = _model.ReserveResponseGeneration();
+            _activeResponseGeneration = cancelBarrierGeneration;
             _epochCoordinator.Advance();
         }
 
@@ -4699,7 +4754,7 @@ public sealed partial class AgentSession : IDisposable
         if (promotedToCancel is { } promId)
             await _model.CancelPromotedSpeculativeResponseAsync(promId).ConfigureAwait(false);
         else
-            _model.CancelInFlightTurn();
+            _model.CancelInFlightTurn(cancelBarrierGeneration);
 
         if (_desktop.HeldInputs.Count > 0)
             await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
@@ -4729,6 +4784,8 @@ public sealed partial class AgentSession : IDisposable
         TurnRunState? active;
         Guid? promotedToCancel;
         bool wasActive;
+        ulong? cancelBarrierGeneration;
+        List<TaskCompletionSource<bool>>? permitWaiters;
         lock (_turnControlGate)
         {
             _unactedVoiceBuffer.Clear();
@@ -4738,7 +4795,12 @@ public sealed partial class AgentSession : IDisposable
             _activeTurnStartedAtUtc = null;
             active = _activeTurn;
             wasActive = active is not null;
-            active?.Permit.Revoke();
+            if (active is not null)
+            {
+                active.HardRevoked = true;
+                active.AcceptingSteering = false;
+            }
+            permitWaiters = active?.Permit.RevokeDetachingWaiters();
             promotedToCancel = _activePromotedSpeculativeId;
             _activePromotedSpeculativeId = null;
             if (active is not null)
@@ -4747,9 +4809,11 @@ public sealed partial class AgentSession : IDisposable
                 active.InterruptReason ??= $"failed:{message}";
                 _activeTurn = null;
             }
-            _activeResponseGeneration = _model.ReserveResponseGeneration();
+            cancelBarrierGeneration = _model.ReserveResponseGeneration();
+            _activeResponseGeneration = cancelBarrierGeneration;
             _epochCoordinator.Advance();
         }
+        ExecutionPermit.ResumeWaiters(permitWaiters);
 
         if (!wasActive)
             DiscardPendingSpeculative(reason: "cancelled");
@@ -4776,7 +4840,7 @@ public sealed partial class AgentSession : IDisposable
         if (promotedToCancel is { } promId)
             await _model.CancelPromotedSpeculativeResponseAsync(promId).ConfigureAwait(false);
         else
-            _model.CancelInFlightTurn();
+            _model.CancelInFlightTurn(cancelBarrierGeneration);
 
         if (_desktop.HeldInputs.Count > 0)
             await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
@@ -4813,6 +4877,8 @@ public sealed partial class AgentSession : IDisposable
             active = _activeTurn;
             if (active is not null)
             {
+                active.HardRevoked = true;
+                active.AcceptingSteering = false;
                 active.InterruptReason ??= "session_reset";
                 _activeTurn = null;
             }
@@ -4964,9 +5030,9 @@ public sealed partial class AgentSession : IDisposable
         long totalToolExecMs,
         long turnDoneMs)
     {
-        // PR #120 Round-2 P0 #1: Revoke ONLY `turn`'s own permit and verify turn ownership under
-        // `_turnControlGate` — NEVER call global `ReleaseVoiceHolds` here so an exiting old turn A
-        // can NEVER clear or open a newer turn B's inherited voice commit barrier!
+        // PR #120 Round-2 P0 #1 + Round-3 P1: Revoke ONLY `turn`'s own permit, verify turn ownership, and
+        // record `turn`'s memory trajectory atomically inside `_turnControlGate -> _memoryGate` — NEVER call
+        // global `ReleaseVoiceHolds` and NEVER record/clear a newer replacement turn's trajectory or live HUD!
         List<TaskCompletionSource<bool>>? completedPermitWaiters;
         bool stillOwner;
         lock (_turnControlGate)
@@ -4976,6 +5042,7 @@ public sealed partial class AgentSession : IDisposable
             stillOwner = ReferenceEquals(_activeTurn, turn);
             if (stillOwner)
             {
+                RecordActiveTurnTrajectoryIfNonEmpty(interrupted: false);
                 _unactedVoiceBuffer.Clear();
                 _activeTurnRawVoicePrompt = null;
                 _activeTurnVoiceUtteranceId = null;
@@ -4987,15 +5054,16 @@ public sealed partial class AgentSession : IDisposable
             }
         }
         ExecutionPermit.ResumeWaiters(completedPermitWaiters);
-        ResetStreamingPreviewState();
-        _overlayProjector.CancelAllStreamingInkTextsSafe();
         if (stillOwner)
+        {
+            ResetStreamingPreviewState();
+            _overlayProjector.CancelAllStreamingInkTextsSafe();
             FinishTurnVisualActions(turn, interrupted: !completed);
-        ResetTurnLatencyMilestones();
-        _transcriptFeedback.Clear();
-        RecordActiveTurnTrajectoryIfNonEmpty(interrupted: false);
-        _ = _model.CompactAfterCompletedTurnAsync();
-        _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);
+            ResetTurnLatencyMilestones();
+            _transcriptFeedback.Clear();
+            _ = _model.CompactAfterCompletedTurnAsync();
+            _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);
+        }
 
         _telemetry.RecordEvent("turn.done", turn.TurnId, new Dictionary<string, object?>
         {

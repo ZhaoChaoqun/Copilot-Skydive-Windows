@@ -2070,7 +2070,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         try { cts.Dispose(); } catch { }
     }
 
-    public void CancelInFlightTurn()
+    public void CancelInFlightTurn() => CancelInFlightTurn(maxGenerationToCancel: null);
+
+    public void CancelInFlightTurn(ulong? maxGenerationToCancel)
     {
         CancellationTokenSource? toCancel;
         CancellationTokenSource? specToCancel;
@@ -2080,6 +2082,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         List<(ModelTokenUsage Usage, string? ReasoningEffort, int RetainedImages)>? abortedUsages = null;
         lock (_turnGate)
         {
+            // PR #120 Round-3 P1: If a newer turn/step has already claimed an active stream generation
+            // strictly greater than maxGenerationToCancel, DO NOT cancel or roll back the newer live stream!
+            if (maxGenerationToCancel is { } maxGen && _activeStreamGeneration > maxGen)
+                return;
+
             // PR #111: Restore any unconfirmed awaiting-adoption promoted speculative snapshot atomically
             // BEFORE standard pending-turn rollback so generic CancelInFlightTurn never leaks unconfirmed turns!
             bool restoredAwaiting = RestoreAnyAwaitingPromotedSpeculativeLocked(out rollbackCancels, out abortedUsages);
