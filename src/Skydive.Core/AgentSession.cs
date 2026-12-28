@@ -4128,7 +4128,13 @@ public sealed partial class AgentSession : IDisposable
                             }
                             finally
                             {
-                                currentTurn.ExecutingNonSleepCommand = false;
+                                // Closing the pill is not the end of a reviewed action. A takeover
+                                // before the last post must still invalidate it, not resume it.
+                                lock (_turnControlGate)
+                                {
+                                    currentTurn.Review = null;
+                                    currentTurn.ExecutingNonSleepCommand = false;
+                                }
                             }
 
                             if (dispatchYieldedToSteering)

@@ -172,8 +172,6 @@ public sealed partial class AgentSession
         {
             lock (_turnControlGate)
             {
-                if (ReferenceEquals(turn.Review, pending))
-                    turn.Review = null;
                 permit.EndReview(id, status is ActionReviewStatus.Elapsed or ActionReviewStatus.Expired
                     ? status : ActionReviewStatus.Invalidated);
             }

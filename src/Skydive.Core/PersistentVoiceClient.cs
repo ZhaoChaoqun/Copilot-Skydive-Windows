@@ -560,7 +560,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
         lock (_stateLock)
         {
             string? current = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
-            if (current is null || _activeShadow.BoundUid != current || _activeShadow.LatestItemId != item ||
+            if (current is null || HasAmbiguousDecisionCommitLocked() ||
+                _activeShadow.BoundUid != current || _activeShadow.LatestItemId != item ||
                 _activeShadow.AmbiguousIdentity || IsStaleCommittedItemIdLocked(item) ||
                 (!IsLocalVadSpeakingLocked() && !_serverVadSpeechActive))
                 return false;
@@ -568,6 +569,13 @@ public sealed partial class PersistentVoiceClient : IDisposable
             return true;
         }
     }
+
+    // A distinct, acknowledged older item can coexist with an explicitly tracked live WebSocket
+    // utterance. Without that live context (direct mode), wait for all previous commits to finish.
+    private bool HasAmbiguousDecisionCommitLocked() =>
+        _pendingCommitAck.Count != 0 ||
+        (_pendingCommitSlots.Count != 0 && (_activeDirectUtteranceId is not null ||
+            _pendingCommitSlots.Any(static slot => slot.BoundItemId is null)));
 
     private void BindLivePartialLocked(string? item)
     {
@@ -577,7 +585,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             (_activeShadow.BoundUid is { } bound && bound != uid) ||
             (_activeShadow.OnsetItemId is { } onset && onset != item) ||
             (_utteranceAliasMap.TryGetValue(item, out var alias) && alias != uid) ||
-            (_activeDirectUtteranceId is not null && (_pendingCommitAck.Count != 0 || _pendingCommitSlots.Count != 0)) ||
+            HasAmbiguousDecisionCommitLocked() ||
             (_activeDirectUtteranceId is null && (_activeStreamingUtterance is not { Cancelled: false, Finalized: false } live ||
                 live.UtteranceId != uid || (live.ItemId is not null && live.ItemId != item))))
         {

@@ -767,6 +767,9 @@ public static class FullDuplexVoiceTests
             var commit1Tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var commit2Tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var start2Tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondAppend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var latePartial = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var livePartial = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
             FakeVoiceSocket? socket = null;
             int commits = 0;
 
@@ -779,12 +782,14 @@ public static class FullDuplexVoiceTests
                         case "session.update":
                             s.EnqueueServer(SessionUpdatedJson);
                             break;
+                        case "input_audio_buffer.append" when commits == 1:
+                            secondAppend.TrySetResult();
+                            break;
                         case "input_audio_buffer.commit":
                             int c = Interlocked.Increment(ref commits);
                             if (c == 1)
                             {
-                                // Hold back completed for item-1 to simulate server latency while user barges in!
-                                s.EnqueueServer("""{"type":"input_audio_buffer.committed","item_id":"fd-1"}""");
+                                // Hold back both the ACK and Final until B is actually streaming.
                                 commit1Tcs.TrySetResult();
                             }
                             else if (c == 2)
@@ -806,6 +811,12 @@ public static class FullDuplexVoiceTests
                 if (starts.Count == 2) start2Tcs.TrySetResult(id);
             };
             client.TranscriptReceived += e => { if (e.IsFinal) finals.Enqueue(e); };
+            client.DeltaReceived += (text, item) => latePartial.TrySetResult(client.TryResolveBoundUtteranceId(item, out _));
+            client.IntermediateHypothesisWithMetricsReceived += (_, item, _) =>
+            {
+                client.TryResolveBoundUtteranceId(item, out var uid);
+                livePartial.TrySetResult(uid);
+            };
 
             var audioChannel = Channel.CreateUnbounded<byte[]>();
             Task runTask = client.RunAsync(audioChannel.Reader.ReadAllAsync(), CancellationToken.None);
@@ -819,6 +830,15 @@ public static class FullDuplexVoiceTests
             foreach (var c in Speech40msChunks(8)) audioChannel.Writer.TryWrite(c);
             string utt2Id = await start2Tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
             bool bargeInImmediate = finals.IsEmpty && !string.IsNullOrEmpty(utt2Id);
+
+            await secondAppend.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            socket!.EnqueueServer("""{"type":"conversation.item.input_audio_transcription.delta","item_id":"fd-1","delta":"late A"}""");
+            bool stoleIdentity = await latePartial.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            socket.EnqueueServer("""{"type":"input_audio_buffer.committed","item_id":"fd-1"}""");
+            socket.EnqueueServer("""{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"fd-2","intermediate":"live B"}""");
+            string? confirmedUid = await livePartial.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            check(!stoleIdentity && confirmedUid == utt2Id,
+                "Live ASR: a delayed pre-ACK partial cannot borrow B; after the ACK a distinct live item can bind to B");
 
             foreach (var c in Silence40msChunks(22)) audioChannel.Writer.TryWrite(c);
             await commit2Tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));

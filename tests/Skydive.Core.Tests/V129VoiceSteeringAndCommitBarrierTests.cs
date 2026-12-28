@@ -559,8 +559,24 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             pill.HideBarrier.TrySetResult();
             var report = await work.WaitAsync(TimeSpan.FromSeconds(3));
             check(report.Interrupted && target.ExecutedTools.Count == 0 && movement.Current is not null,
-                $"A pill response cannot erase external pointer motion before approval or while the UI closes (before={beforeApproval})");
+                $"A pill response cannot erase external pointer motion (before={beforeApproval}, reason={report.StopReason}, handoffs={target.HandoffCaptures})");
         }
+
+        var afterHide = new PhysicalInputGate(new(0, 0, 0));
+        var accepted = new ReviewHost();
+        var after = new SteeringTestDesktop
+        {
+            PhysicalInput = afterHide,
+            ReviewHost = accepted,
+            BeforePost = _ => afterHide.ObserveScroll()
+        };
+        using var closing = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\n")), after, guardrail: true);
+        var send = closing.SubmitTurnAsync("One send", false);
+        var button = await WaitForReviewAsync(closing);
+        accepted.Respond!(button.Id, true);
+        var receipt = await send.WaitAsync(TimeSpan.FromSeconds(3));
+        check(receipt.Interrupted && after.ExecutedTools.Count == 0 && after.HandoffCaptures == 0,
+            $"Physical activity after approval but before its first post must not resume as an ordinary handoff ({receipt.StopReason}, handoffs={after.HandoffCaptures})");
     }
 
     private static void TestReviewLifecycle(Action<bool, string> check)
