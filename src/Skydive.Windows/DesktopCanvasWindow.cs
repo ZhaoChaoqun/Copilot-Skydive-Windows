@@ -180,7 +180,8 @@ public sealed class DesktopCanvasWindow : Window
     /// Raised when a live streaming <c>ink text1</c> pill is dismissed by user hover-close or click (PR #50).
     /// </summary>
     public event Action<string>? StreamingInkTextDismissed;
-    internal event Action<nint, IReadOnlySet<string>>? DesktopInkRemoved;
+    internal event Action<nint?, string?, IReadOnlySet<string>>? InkTextsRemoved;
+    internal event Action<nint, IReadOnlySet<string>>? DesktopStrokesRemoved;
 
     /// <summary>
     /// Active captured display handle used to scope desktop shapes, labels, and platters per display
@@ -308,12 +309,13 @@ public sealed class DesktopCanvasWindow : Window
     }
 
     internal (string? Color, string? Background)? GetCachedInkContrast(
-        string id, string? canvasId, int? ownerPid)
+        string id, string? persistentName, string? canvasId, int? ownerPid)
     {
-        var key = FloatingLabelSemanticKey.Create(FloatingLabelSource.Ink, id, canvasId,
-            canvasId is null ? _activeDisplayHandle : null);
-        var prior = _labels.LastOrDefault(l => l.HasAutoContrast && l.SemanticKey == key &&
-            InkTextLayout.IsAttachmentVisible(l.AttachedAppPid, ownerPid));
+        nint? display = canvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null;
+        var prior = _labels.LastOrDefault(l => l.HasAutoContrast && l.AttachedAppPid == ownerPid &&
+            SameScope(l.CanvasId, l.DisplayHandle, canvasId, display) &&
+            (string.Equals(l.Id, id, StringComparison.OrdinalIgnoreCase) ||
+             (persistentName is not null && string.Equals(l.PersistentName, persistentName, StringComparison.OrdinalIgnoreCase))));
         return prior is null ? null : (prior.Color, prior.Background);
     }
 
@@ -452,6 +454,7 @@ public sealed class DesktopCanvasWindow : Window
         bool Matches(LabelSceneItem l) =>
             (!desktopOnly || string.IsNullOrWhiteSpace(l.CanvasId)) &&
             string.Equals(l.Id, trimmed, StringComparison.OrdinalIgnoreCase) &&
+            IsLabelVisibleForActiveApp(l) &&
             (source is null || l.Source == source.Value);
 
         bool explicitDisplay = exactDisplayMatch || (displayHandle is { } d && d != 0);
@@ -473,16 +476,33 @@ public sealed class DesktopCanvasWindow : Window
         if (idx < 0)
             return false;
 
-        var removed = _labels[idx];
-        _labels.RemoveAt(idx);
-        _animatedLabelKeys.Remove(removed.SemanticKey);
-        _stashedFormalLabelsByStreamingId.Remove(removed.Id);
-        StartExitForLabelsOnUi([removed]);
-        CommitSceneChangeOnUi();
-        if (removed.IsStreaming)
-            StreamingInkTextDismissed?.Invoke(removed.Id);
+        DismissLabelOnUi(_labels[idx]);
         return true;
     });
+
+    private void DiscardLabelOnUi(LabelSceneItem item, List<LabelSceneItem> discarded)
+    {
+        discarded.Add(item);
+        _animatedLabelKeys.Remove(item.SemanticKey);
+        _labelAppearTimesSec.Remove(item.SemanticKey);
+        if (!item.IsStreaming || !_stashedFormalLabelsByStreamingId.Remove(item.Id, out var stash))
+            return;
+        foreach (var prior in stash)
+        {
+            _labelAppearTimesSec.Remove(prior.SemanticKey);
+            discarded.Add(prior);
+        }
+    }
+
+    private void DismissLabelOnUi(LabelSceneItem item)
+    {
+        _labels.Remove(item);
+        StartExitForLabelsOnUi([item]);
+        var discarded = new List<LabelSceneItem>();
+        DiscardLabelOnUi(item, discarded);
+        CommitSceneChangeOnUi();
+        NotifyRemovedInkOnUi(discarded);
+    }
 
     /// <summary>
     /// Atomically removes a dismissed desktop glass platter and every desktop label on the same display whose
@@ -575,8 +595,9 @@ public sealed class DesktopCanvasWindow : Window
 
     private void NotifyRemovedInkOnUi(List<LabelSceneItem> removed)
     {
-        foreach (var group in removed.Where(l => l.IsInkText && l.CanvasId is null).GroupBy(l => l.DisplayHandle ?? 0))
-            DesktopInkRemoved?.Invoke(group.Key, group.Select(l => l.Id).ToHashSet(StringComparer.OrdinalIgnoreCase));
+        foreach (var group in removed.Where(l => l.IsInkText).GroupBy(l => (l.DisplayHandle, l.CanvasId)))
+            InkTextsRemoved?.Invoke(group.Key.DisplayHandle, group.Key.CanvasId,
+                group.Select(l => l.Id).ToHashSet(StringComparer.OrdinalIgnoreCase));
         foreach (var preview in removed.Where(l => l.IsStreaming))
             StreamingInkTextDismissed?.Invoke(preview.Id);
     }
@@ -1203,7 +1224,12 @@ public sealed class DesktopCanvasWindow : Window
         string? persistentName = null,
         bool hasAutoContrast = false) => RunOnUi(() =>
     {
-        string id = string.IsNullOrWhiteSpace(action.Id) ? $"label-{_nextLabelSeq++}" : action.Id.Trim();
+        string id = AllocateId(action.Id, "label", ref _nextLabelSeq, candidate =>
+        {
+            bool Taken(LabelSceneItem l) => string.Equals(l.Id, candidate, StringComparison.OrdinalIgnoreCase) ||
+                                           string.Equals(l.PersistentName, candidate, StringComparison.OrdinalIgnoreCase);
+            return _labels.Any(Taken) || _stashedFormalLabelsByStreamingId.Values.Any(list => list.Any(Taken));
+        });
         string? effectiveCanvasId = !string.IsNullOrWhiteSpace(action.CanvasId)
             ? action.CanvasId.Trim()
             : (action.IsInkText ? FindEnclosingCanvasId(action.X, action.Y) : null);
@@ -1286,8 +1312,7 @@ public sealed class DesktopCanvasWindow : Window
                     }
                     else
                     {
-                        discarded.Add(existing);
-                        _labelAppearTimesSec.Remove(existing.SemanticKey);
+                        DiscardLabelOnUi(existing, discarded);
                     }
                     _animatedLabelKeys.Remove(existing.SemanticKey);
                     _labels.RemoveAt(i);
@@ -1325,12 +1350,7 @@ public sealed class DesktopCanvasWindow : Window
         if (!isStreaming)
             TrimCanonicalListByActiveScope(_labels, l => !l.IsStreaming &&
                 SameScope(l.CanvasId, l.DisplayHandle, item.CanvasId, item.DisplayHandle),
-                OverlayCollectionReconciler.MaxFloatingLabels, evicted =>
-                {
-                    _animatedLabelKeys.Remove(evicted.SemanticKey);
-                    _labelAppearTimesSec.Remove(evicted.SemanticKey);
-                    discarded.Add(evicted);
-                });
+                OverlayCollectionReconciler.MaxFloatingLabels, evicted => DiscardLabelOnUi(evicted, discarded));
 
         CommitSceneChangeOnUi();
         if (discarded.Count > 0)
@@ -1459,13 +1479,7 @@ public sealed class DesktopCanvasWindow : Window
                 .Inflate(tolerance, tolerance);
             if (hitRect.Contains(picX, picY))
             {
-                _labels.RemoveAt(i);
-                _animatedLabelKeys.Remove(entry.SemanticKey);
-                _stashedFormalLabelsByStreamingId.Remove(entry.Id);
-                StartExitForLabelsOnUi([entry]);
-                CommitSceneChangeOnUi();
-                if (entry.IsStreaming)
-                    StreamingInkTextDismissed?.Invoke(entry.Id);
+                DismissLabelOnUi(entry);
                 return entry.Id;
             }
         }
@@ -1499,13 +1513,7 @@ public sealed class DesktopCanvasWindow : Window
             var layout = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22);
             if (layout.EstimatedRect.InsetBy(-tolPhys, -tolPhys).Contains(clickPt))
             {
-                _labels.Remove(entry);
-                _animatedLabelKeys.Remove(entry.SemanticKey);
-                _stashedFormalLabelsByStreamingId.Remove(entry.Id);
-                StartExitForLabelsOnUi([entry]);
-                CommitSceneChangeOnUi();
-                if (entry.IsStreaming)
-                    StreamingInkTextDismissed?.Invoke(entry.Id);
+                DismissLabelOnUi(entry);
                 return entry.Id;
             }
         }
@@ -1598,7 +1606,8 @@ public sealed class DesktopCanvasWindow : Window
         double y1 = Math.Min(action.Y1, action.Y2);
         double x2 = Math.Max(action.X1, action.X2);
         double y2 = Math.Max(action.Y1, action.Y2);
-        string id = string.IsNullOrWhiteSpace(action.Id) ? $"platter-{_nextPlatterSeq++}" : action.Id.Trim();
+        string id = AllocateId(action.Id, "platter", ref _nextPlatterSeq,
+            candidate => _platters.Any(p => string.Equals(p.Id, candidate, StringComparison.OrdinalIgnoreCase)));
         double corner = double.IsFinite(action.CornerRadius) && action.CornerRadius >= 0 ? action.CornerRadius : 16.0;
 
         string? platterCanvasId = string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim();
@@ -1615,13 +1624,21 @@ public sealed class DesktopCanvasWindow : Window
             OwnerPid: platterCanvasId is null ? ownerPid : null);
 
         bool InScope(PlatterSceneItem p) => SameScope(p.CanvasId, p.DisplayHandle, item.CanvasId, item.DisplayHandle);
+        int existingIndex = _platters.FindIndex(p => p.SemanticKey == item.SemanticKey);
+        if (existingIndex >= 0 && !item.Replaces(_platters[existingIndex]))
+        {
+            // Restyling must not run a spatial search with a temporarily unknown foreground PID.
+            _platters[existingIndex] = item with { OwnerPid = _platters[existingIndex].OwnerPid ?? item.OwnerPid };
+            CommitSceneChangeOnUi();
+            return id;
+        }
+
         var victims = _platters.FindAll(item.Replaces);
-        if (item.CanvasId is null && victims.Count == 0 && !_platters.Any(p => p.SemanticKey == item.SemanticKey) &&
+        if (item.CanvasId is null && victims.Count == 0 &&
             _platters.Count(InScope) >= OverlayCollectionReconciler.MaxGlassPlatters)
             victims.Add(_platters.First(InScope));
 
         var removed = victims.Count > 0 ? RemoveDesktopPlattersOnUi(victims, replacing: true) : null;
-        _platters.RemoveAll(p => p.SemanticKey == item.SemanticKey);
         _platters.Add(item);
         TrimCanonicalListByActiveScope(_platters, InScope, OverlayCollectionReconciler.MaxGlassPlatters);
 
@@ -1630,6 +1647,15 @@ public sealed class DesktopCanvasWindow : Window
             NotifyRemovedInkOnUi(removed);
         return id;
     });
+
+    private static string AllocateId(string? requested, string prefix, ref int sequence, Func<string, bool> inUse)
+    {
+        if (!string.IsNullOrWhiteSpace(requested))
+            return requested.Trim();
+        string id;
+        do { id = $"{prefix}-{sequence++}"; } while (inUse(id));
+        return id;
+    }
 
     private static bool SameScope(string? canvas, nint? display, string? otherCanvas, nint? otherDisplay) =>
         display == otherDisplay && string.Equals(canvas, otherCanvas, StringComparison.OrdinalIgnoreCase);
@@ -2146,10 +2172,11 @@ public sealed class DesktopCanvasWindow : Window
         return true;
     });
 
-    public int ClearOverlay(string? scope) => RunOnUi(() =>
+    public int ClearOverlay(string? scope, int? ownerPid = null) => RunOnUi(() =>
     {
         string normalized = string.IsNullOrWhiteSpace(scope) ? "all" : scope.Trim().ToLowerInvariant();
         int removed = 0;
+        var discarded = new List<LabelSceneItem>();
 
         switch (normalized)
         {
@@ -2222,20 +2249,42 @@ public sealed class DesktopCanvasWindow : Window
 
             default:
                 string target = scope!.Trim();
-                if (_shapes.Any(s => MatchesTarget(s, target) || string.Equals(s.CanvasId, target, StringComparison.OrdinalIgnoreCase)))
+                bool MatchesId(string? id) => string.Equals(id, target, StringComparison.OrdinalIgnoreCase);
+                bool OnDesktop(nint? display, string? canvas = null) => canvas is null && (display ?? 0) == _activeDisplayHandle;
+                bool MatchesShape(ShapeSceneItem s) => OnDesktop(s.DisplayHandle, s.CanvasId) && MatchesTarget(s, target);
+                bool MatchesLabel(LabelSceneItem l) => OnDesktop(l.DisplayHandle, l.CanvasId) &&
+                    (MatchesId(l.Id) || MatchesId(l.PersistentName)) &&
+                    InkTextLayout.IsAttachmentVisible(l.AttachedAppPid, ownerPid ?? _activeExternalAppPid);
+                var shapeIds = _shapes.Where(MatchesShape).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (shapeIds.Count > 0)
+                {
                     PushShapeUndoSnapshotOnUi();
+                    removed += _shapes.RemoveAll(MatchesShape);
+                    DesktopStrokesRemoved?.Invoke(_activeDisplayHandle, shapeIds);
+                }
 
-                removed += _shapes.RemoveAll(s => MatchesTarget(s, target) || string.Equals(s.CanvasId, target, StringComparison.OrdinalIgnoreCase));
-                removed += _labels.RemoveAll(l => string.Equals(l.Id, target, StringComparison.OrdinalIgnoreCase) || string.Equals(l.CanvasId, target, StringComparison.OrdinalIgnoreCase));
-                removed += _platters.RemoveAll(p => string.Equals(p.Id, target, StringComparison.OrdinalIgnoreCase) || string.Equals(p.CanvasId, target, StringComparison.OrdinalIgnoreCase));
-                removed += _canvases.RemoveAll(c => string.Equals(c.Id, target, StringComparison.OrdinalIgnoreCase));
-                removed += _highlights.RemoveAll(h => string.Equals(h.Id, target, StringComparison.OrdinalIgnoreCase));
-                removed += _cards.RemoveAll(c => string.Equals(c.Id, target, StringComparison.OrdinalIgnoreCase));
+                var platter = _platters.Find(p => OnDesktop(p.DisplayHandle, p.CanvasId) && MatchesId(p.Id) &&
+                    InkTextLayout.IsAttachmentVisible(p.OwnerPid, ownerPid ?? _activeExternalAppPid));
+                if (platter is not null)
+                {
+                    discarded.AddRange(RemoveDesktopPlattersOnUi([platter], replacing: false));
+                    removed += 1 + discarded.Count;
+                }
+                foreach (var label in _labels.FindAll(MatchesLabel))
+                {
+                    _labels.Remove(label);
+                    DiscardLabelOnUi(label, discarded);
+                    removed++;
+                }
+                removed += _highlights.RemoveAll(h => OnDesktop(h.DisplayHandle) && MatchesId(h.Id));
+                removed += _cards.RemoveAll(c => OnDesktop(c.DisplayHandle) && MatchesId(c.Id));
                 break;
         }
 
         if (removed > 0 || normalized == "all")
             CommitSceneChangeOnUi();
+        if (discarded.Count > 0)
+            NotifyRemovedInkOnUi(discarded);
         return removed;
     });
 
@@ -3738,7 +3787,7 @@ public sealed class DesktopCanvasWindow : Window
 
         var visibleLabels = _labels.Where(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)).ToList();
         if (visibleLabels.Count > 0)
-            parts.Add($"labels=[{string.Join(", ", visibleLabels.Take(10).Select(l => l.Id))}{(visibleLabels.Count > 10 ? $",+{visibleLabels.Count - 10}" : string.Empty)}]");
+            parts.Add($"labels=[{string.Join(", ", visibleLabels.Take(10).Select(l => l.PersistentName ?? l.Id))}{(visibleLabels.Count > 10 ? $",+{visibleLabels.Count - 10}" : string.Empty)}]");
 
         if (_highlights.Any(IsHighlightVisible))
             parts.Add($"highlights=[{string.Join(", ", _highlights.Where(IsHighlightVisible).Select(h => h.Id))}]");

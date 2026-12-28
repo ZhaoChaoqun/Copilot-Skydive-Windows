@@ -1255,7 +1255,8 @@ public sealed class InkLayerEngine
         }
     }
 
-    public bool RemoveTextsBySyncIds(IReadOnlySet<string> syncIds, nint? displayHandle = null, bool exactDisplayMatch = false)
+    public bool RemoveTextsBySyncIds(
+        IReadOnlySet<string> syncIds, nint? displayHandle = null, bool exactDisplayMatch = false, string? canvasId = null)
     {
         if (syncIds is null || syncIds.Count == 0)
             return false;
@@ -1275,7 +1276,8 @@ public sealed class InkLayerEngine
                 {
                     continue;
                 }
-                bool Matches(InkTextRecord t) => string.IsNullOrWhiteSpace(t.CanvasId) && syncIds.Contains(t.SyncId);
+                bool Matches(InkTextRecord t) =>
+                    string.Equals(t.CanvasId, canvasId, StringComparison.OrdinalIgnoreCase) && syncIds.Contains(t.SyncId);
                 var removedStreams = st.Texts.Where(t => t.IsStreaming && Matches(t)).Select(t => t.Id).ToArray();
                 if (st.Texts.RemoveAll(Matches) > 0)
                     any = true;

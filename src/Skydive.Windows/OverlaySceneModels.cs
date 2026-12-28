@@ -140,7 +140,7 @@ internal sealed record LabelSceneItem(
     public FloatingLabelSource Source => IsInkText ? FloatingLabelSource.Ink : FloatingLabelSource.Drawing;
 
     public FloatingLabelSemanticKey SemanticKey =>
-        FloatingLabelSemanticKey.Create(Source, Id, CanvasId, DisplayHandle);
+        FloatingLabelSemanticKey.Create(Source, Id, CanvasId, DisplayHandle, AttachedAppPid);
 
     public InkCloseLabelDescriptor ToCloseDescriptor()
     {

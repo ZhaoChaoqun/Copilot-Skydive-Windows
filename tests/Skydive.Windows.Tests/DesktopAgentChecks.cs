@@ -2376,6 +2376,13 @@ internal static class DesktopAgentChecks
             }
         }
         Switch(101, 6101);
+        await Draw("platter 100,100,400,200 id platter-1", "label 120,130 id=kept : Keep",
+            "ink text1 id=label-1 200,300:Named", "platter 700,100,900,200", "ink text1 800,300:Transient");
+        var canvas = overlay.CanvasWindowForTesting!;
+        Check(canvas.GetVisiblePlatterIds().Count == 2 && canvas.GetVisibleLabelIds().Contains("kept") &&
+              canvas.GetVisibleDesktopInkLabelTexts().Order().SequenceEqual(["Named", "Transient"]),
+            "Auto IDs cannot take over an explicitly named card or ink label at another position");
+        await Draw("clear all");
         await Draw("canvas open id=board title=\"Board\" 800 400 320 200",
             "label 810,470 canvas=board id=shared : Canvas",
             "box 20,390,80,450 red id ring",
@@ -2385,7 +2392,6 @@ internal static class DesktopAgentChecks
             "label 365,140 id=joint : Shared",
             "label 750,110 id=free : Standalone",
             "ink text1 id=badge 180,235:Named badge");
-        var canvas = overlay.CanvasWindowForTesting!;
         await Draw("platter 100,100,420,280 tint=blue r=24 id LEFT");
         Check(canvas.GetVisibleLabelIds().Count(id => id == "shared") == 2,
             "Same-ID card restyling keeps the answer and an identically named canvas label");
@@ -2401,6 +2407,13 @@ internal static class DesktopAgentChecks
         await Draw("platter 100,100,420,280 id card_a", "label 120,125 id=answer_a : App A");
         Switch(101, 7202);
         await Draw("platter 100,100,420,280 id card_b", "label 120,125 id=answer_b : App B");
+        overlay.SetActiveExternalAppPid(null);
+        await Draw("platter 100,100,420,280 id card_a tint=red");
+        Switch(101, 7202);
+        await Draw("platter 100,100,420,280 id card_b tint=blue");
+        Check(canvas.GetVisiblePlatterIds().Contains("card_a") && canvas.GetVisiblePlatterIds().Contains("card_b") &&
+              canvas.GetVisibleLabelIds().Contains("answer_a") && canvas.GetVisibleLabelIds().Contains("answer_b"),
+            "Restyling while owner lookup is unavailable never takes over a different app's card at the same position");
         Switch(101, 6101);
         await Draw("platter 100,100,430,300 id card_a");
         Check(!canvas.GetVisibleLabelIds().Contains("answer_a") &&
@@ -2498,6 +2511,42 @@ internal static class DesktopAgentChecks
         Check(transient == 2 && canvas.GetAllInkLabelTexts().Order().SequenceEqual(["Named", "Pinned"]) &&
               overlay.InkLayer.Texts is [{ Text: "Pinned" }],
             "New-turn cleanup retires anonymous replies across displays without losing direct or streamed named ink");
+        Switch(202, 7202);
+        await Draw("ink text1 id=pin 400,220:Other display");
+        Switch(101, 7202);
+        await Draw("ink text1 id=pin 400,220:Other app", "ink text1 id=tag 200,320:Other tag");
+        Switch(101, 6101);
+        await Draw("clear pin");
+        Check(canvas.GetVisibleDesktopInkLabelTexts().SequenceEqual(["Named"]) &&
+              canvas.GetAllInkLabelTexts().Count == 4 && overlay.InkLayer.Texts.Count == 0,
+            "Clear by streamed name retires the right canonical ID without affecting same-name ink in another app or display");
+
+        await Draw("clear all");
+        var oldId = Guid.NewGuid();
+        var coverId = Guid.NewGuid();
+        overlay.ProjectStreamingInkText1(oldId, preview, frame);
+        await overlay.FinalizeStreamingInkText1Async(oldId, final, frame, ct);
+        overlay.ProjectStreamingInkText1(coverId, preview with { Text = "Covering" }, frame);
+        bool clicked = overlay.TryDismissDesktopInkTextAt(155, 445, frame);
+        var closedFinal = await overlay.FinalizeStreamingInkText1Async(coverId, final, frame, ct);
+        Check(clicked && closedFinal.SummaryJson.Contains("skipped") &&
+              canvas.GetVisibleLabelIds().Count == 0 && overlay.InkLayer.Texts.Count == 0 &&
+              !overlay.CancelStreamingInkText1(coverId),
+            "Explicit preview dismissal removes the displaced answer from both stores instead of restoring hidden ink");
+        var dark = frame with { Jpeg = CreateSolidJpeg(1280, 720, 20, 24, 30) };
+        Guid onDark = Guid.NewGuid();
+        overlay.ProjectStreamingInkText1(onDark, namedPreview, dark);
+        var initial = await overlay.FinalizeStreamingInkText1Async(onDark,
+            SkydiveWireProtocol.ParseLine("ink text1 id=pin white 18 720,310:Original"), dark, ct);
+        var moved = await overlay.ApplyOverlayAsync(
+            SkydiveWireProtocol.ParseLine("ink text1 id=pin white 18 200,100:Moved"), frame, ct);
+        Guid onLight = Guid.NewGuid();
+        overlay.ProjectStreamingInkText1(onLight, namedPreview, frame);
+        var streamed = await overlay.FinalizeStreamingInkText1Async(onLight,
+            SkydiveWireProtocol.ParseLine("ink text1 id=pin white 18 720,310:Again"), frame, ct);
+        Check(new[] { initial, moved, streamed }.All(r => r.Ok && r.SummaryJson.Contains("\"bg\":\"white\"")) &&
+              canvas.GetAllInkLabelTexts().SequenceEqual(["Again"]) && overlay.InkLayer.Texts is [{ Text: "Again" }],
+            "Named ink reuses contrast across streamed and direct moves without leaking an old canonical ID");
     }
 
     private sealed class TestQARpcHost(DesktopAgentHost host, QAAudioFixtureSource source) : IQARpcHostActions

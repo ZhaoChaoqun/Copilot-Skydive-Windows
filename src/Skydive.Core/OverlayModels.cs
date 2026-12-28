@@ -621,24 +621,26 @@ public readonly record struct DrawnShapeSemanticKey(string ShapeId, string? Canv
         string.IsNullOrWhiteSpace(raw) ? null : raw.Trim().ToLowerInvariant();
 }
 
-/// Composite semantic identity for floating labels keyed by `(Source, LabelId, CanvasId, DisplayHandle)`
-/// so same-ID `.drawing` and `.ink` labels coexist without overwriting or colliding (macOS PR #109).
+/// Drawing IDs share a display namespace; desktop ink names are also local to their owning app.
 public readonly record struct FloatingLabelSemanticKey(
     FloatingLabelSource Source,
     string LabelId,
     string? CanvasId,
-    nint? DisplayHandle)
+    nint? DisplayHandle,
+    int? OwnerPid = null)
 {
     public static FloatingLabelSemanticKey Create(
         FloatingLabelSource source,
         string? labelId,
         string? canvasId,
-        nint? displayHandle) =>
+        nint? displayHandle,
+        int? ownerPid = null) =>
         new(
             source,
             string.IsNullOrWhiteSpace(labelId) ? string.Empty : labelId.Trim().ToLowerInvariant(),
             string.IsNullOrWhiteSpace(canvasId) ? null : canvasId.Trim().ToLowerInvariant(),
-            displayHandle is { } d && d != 0 ? d : null);
+            displayHandle is { } d && d != 0 ? d : null,
+            source == FloatingLabelSource.Ink && string.IsNullOrWhiteSpace(canvasId) ? ownerPid : null);
 }
 
 /// Composite semantic identity for glass platters (macOS PR #109).
