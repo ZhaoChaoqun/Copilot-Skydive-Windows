@@ -167,18 +167,26 @@ public sealed partial class PersistentVoiceClient
         string? SpeechStoppedUtteranceId,
         SpeechUtteranceMetrics? SpeechStoppedMetrics);
 
-    // Unified continuation chain ledger + CommitSequence taint isolation state (all guarded under _stateLock).
+    // Unified continuation chain ledger + ordered CommitSequence taint isolation state (all guarded under _stateLock).
     private readonly List<ContinuationUtteranceChain> _continuationChains = [];
     private readonly HashSet<string> _suppressedItemIds = new(StringComparer.Ordinal);
     private readonly Queue<string> _suppressedItemIdOrder = new();
     private ulong _nextCommitSequence;
     private (ulong Generation, ulong Sequence)? _oldestUnacknowledgedSuppressedCommit;
-    private int _pendingSuppressedUnboundAckCount;
+    // PR #125 Round-1 P1 #1: Ordered per-generation queue of quarantined unbound commit sequences so
+    // multiple non-contiguous mutes (e.g. A, B-muted, C, D-muted) merge-consume FIFO ACKs and commit errors
+    // in exact commitSequence order without ever swallowing C or binding D onto C!
+    private readonly List<(ulong Generation, ulong Sequence)> _suppressedUnboundCommitQueue = [];
     private ulong _audioBufferClearEpoch;
 
     internal bool HasActiveContinuationStateForTesting
     {
         get { lock (_stateLock) return _continuationChains.Count > 0; }
+    }
+
+    internal int PendingCommitSlotCountForTesting
+    {
+        get { lock (_stateLock) return _pendingCommitSlots.Count; }
     }
 
     internal bool IsVadTentativeCommitActiveForTesting => _hybridVad?.IsTentativeCommitActive ?? false;
@@ -355,19 +363,69 @@ public sealed partial class PersistentVoiceClient
         else
         {
             ulong gen = slot.Commit.ConnectionGeneration;
+            ulong seq = slot.CommitSequence;
             if (_oldestUnacknowledgedSuppressedCommit is { } existing && existing.Generation == gen)
             {
-                if (slot.CommitSequence < existing.Sequence)
-                    _oldestUnacknowledgedSuppressedCommit = (gen, slot.CommitSequence);
+                if (seq < existing.Sequence)
+                    _oldestUnacknowledgedSuppressedCommit = (gen, seq);
             }
             else
             {
-                _oldestUnacknowledgedSuppressedCommit = (gen, slot.CommitSequence);
-                _pendingSuppressedUnboundAckCount = 0;
+                _oldestUnacknowledgedSuppressedCommit = (gen, seq);
             }
-            if (gen == _connectionGeneration)
-                _pendingSuppressedUnboundAckCount++;
+
+            // Insert into ordered per-generation queue (ascending by CommitSequence) for exact FIFO ACK/error consumption!
+            int insertIdx = _suppressedUnboundCommitQueue.Count;
+            for (int i = 0; i < _suppressedUnboundCommitQueue.Count; i++)
+            {
+                var entry = _suppressedUnboundCommitQueue[i];
+                if (entry.Generation == gen && entry.Sequence > seq)
+                {
+                    insertIdx = i;
+                    break;
+                }
+            }
+            _suppressedUnboundCommitQueue.Insert(insertIdx, (gen, seq));
+            while (_suppressedUnboundCommitQueue.Count > MaxTrackedCommittedItemIds)
+                _suppressedUnboundCommitQueue.RemoveAt(0);
         }
+    }
+
+    /// <summary>
+    /// Checks whether the next incoming unbound server ACK or commit error on <see cref="_connectionGeneration"/>
+    /// belongs to an earlier quarantined/muted unbound commit rather than the oldest live unbound slot
+    /// (exact ordered merge between <see cref="_suppressedUnboundCommitQueue"/> and <see cref="_pendingCommitSlots"/>,
+    /// closing PR #125 Round-1 P1 #1 for arbitrary interleaved non-contiguous mutes!).
+    /// </summary>
+    private bool TryConsumeLeadingSuppressedUnboundCommitLocked()
+    {
+        int suppressedIdx = -1;
+        ulong suppressedSeq = ulong.MaxValue;
+        for (int i = 0; i < _suppressedUnboundCommitQueue.Count; i++)
+        {
+            if (_suppressedUnboundCommitQueue[i].Generation == _connectionGeneration)
+            {
+                suppressedIdx = i;
+                suppressedSeq = _suppressedUnboundCommitQueue[i].Sequence;
+                break;
+            }
+        }
+        if (suppressedIdx < 0)
+            return false;
+
+        for (int i = 0; i < _pendingCommitSlots.Count; i++)
+        {
+            var slot = _pendingCommitSlots[i];
+            if (slot.BoundItemId is null &&
+                slot.Commit.ConnectionGeneration == _connectionGeneration &&
+                slot.CommitSequence < suppressedSeq)
+            {
+                return false; // An older live unbound slot precedes this suppressed commit!
+            }
+        }
+
+        _suppressedUnboundCommitQueue.RemoveAt(suppressedIdx);
+        return true;
     }
 
     /// <summary>
@@ -415,8 +473,14 @@ public sealed partial class PersistentVoiceClient
         var newSegment = ContinuationSegment.Pending(slotToken, utteranceId, metrics);
         int segmentIndex;
         Guid chainId;
+        // PR #125 Round-1 P1 #6: Require positive root UID match when appending to an active chain so two
+        // distinct utterances can NEVER merge across concurrent calls!
         int activeIdx = FindActiveContinuationChainIndexLocked();
-        if (activeIdx >= 0)
+        bool matchesActiveRootUid = activeIdx >= 0 &&
+            (string.IsNullOrEmpty(telemetryUtteranceId) ||
+             string.IsNullOrEmpty(_continuationChains[activeIdx].TelemetryUtteranceId) ||
+             string.Equals(_continuationChains[activeIdx].TelemetryUtteranceId, telemetryUtteranceId, StringComparison.Ordinal));
+        if (matchesActiveRootUid)
         {
             var chain = _continuationChains[activeIdx];
             chain.Phase = ContinuationChainPhase.TentativeGuarded;
@@ -931,7 +995,7 @@ public sealed partial class PersistentVoiceClient
             _activeConnectionGeneration = null;
             _socketGeneration++;
             _oldestUnacknowledgedSuppressedCommit = null;
-            _pendingSuppressedUnboundAckCount = 0;
+            _suppressedUnboundCommitQueue.Clear();
             CancelDirectDormancyTimerLocked();
             CancelStallReconnectLocked(ref toCancel);
         }
@@ -1012,6 +1076,8 @@ public sealed partial class PersistentVoiceClient
 
     private async Task SendFinalSegmentCommitIntoChainAsync(
         Guid chainId,
+        Guid slotToken,
+        string utteranceId,
         ulong expectedGen,
         SpeechUtteranceMetrics? metrics,
         PartialASRShadowSnapshot? preCommitSnapshot,
@@ -1022,10 +1088,8 @@ public sealed partial class PersistentVoiceClient
         string commitReason,
         CancellationToken ct)
     {
-        Guid slotToken = Guid.NewGuid();
         double commitAt = _nowProvider();
         PartialASRShadowSnapshot snapshot = (preCommitSnapshot ?? new PartialASRShadowSnapshot()).WithCommitTimestamp(commitAt);
-        string utteranceId;
         ulong commitGen;
         List<CancellationTokenSource>? evictedCts = null;
         bool registered = false;
@@ -1034,10 +1098,9 @@ public sealed partial class PersistentVoiceClient
         {
             commitGen = _connectionGeneration;
             int idx = FindChainIndexByIdLocked(chainId, expectedGen);
-            if (idx < 0 || commitGen != expectedGen)
+            if (idx < 0 || commitGen != expectedGen || !_continuationChains[idx].ContainsSlotToken(slotToken))
                 return;
 
-            utteranceId = AllocateShadowUtteranceIdLocked(preferredItemId);
             if (!string.IsNullOrWhiteSpace(preferredItemId))
                 StoreUtteranceAliasLocked(preferredItemId, utteranceId);
 
@@ -1052,7 +1115,6 @@ public sealed partial class PersistentVoiceClient
             var chain = _continuationChains[idx];
             chain.ConnectionGeneration = commitGen;
             chain.Phase = ContinuationChainPhase.Finalized;
-            chain.Segments.Add(ContinuationSegment.Pending(slotToken, utteranceId, metrics));
             chain.StoppedUtteranceId = utteranceId;
             registered = true;
         }
@@ -1133,7 +1195,7 @@ public sealed partial class PersistentVoiceClient
     {
         var frameScratch = new byte[FrameBytes20ms];
         int frameFilled = 0;
-        bool wasMuted = Muted;
+        long lastObservedMuteEpoch = Volatile.Read(ref _muteEpoch);
 
         await foreach (byte[] chunk in audioStream.WithCancellation(ct).ConfigureAwait(false))
         {
@@ -1141,18 +1203,18 @@ public sealed partial class PersistentVoiceClient
             if (Volatile.Read(ref _stopped) != 0)
                 break;
 
-            bool isMuted = Muted;
-            if (isMuted)
+            long currentMuteEpoch = Volatile.Read(ref _muteEpoch);
+            if (currentMuteEpoch != lastObservedMuteEpoch)
             {
-                if (!wasMuted)
-                {
-                    wasMuted = true;
-                    frameFilled = 0;
-                    try { await ClearAudioBufferAsync(ct).ConfigureAwait(false); } catch { }
-                }
+                // PR #125 Round-1 P1 #4: Drop any stale partial 20ms scratch frame across mute epochs!
+                lastObservedMuteEpoch = currentMuteEpoch;
+                frameFilled = 0;
+            }
+            if (Muted)
+            {
+                frameFilled = 0;
                 continue;
             }
-            wasMuted = false;
 
             if (chunk is null || chunk.Length == 0)
                 continue;
@@ -1160,6 +1222,13 @@ public sealed partial class PersistentVoiceClient
             int offset = 0;
             while (offset < chunk.Length)
             {
+                if (Muted || Volatile.Read(ref _muteEpoch) != currentMuteEpoch)
+                {
+                    lastObservedMuteEpoch = Volatile.Read(ref _muteEpoch);
+                    frameFilled = 0;
+                    break;
+                }
+
                 int toCopy = Math.Min(FrameBytes20ms - frameFilled, chunk.Length - offset);
                 Buffer.BlockCopy(chunk, offset, frameScratch, frameFilled, toCopy);
                 frameFilled += toCopy;
@@ -1187,6 +1256,14 @@ public sealed partial class PersistentVoiceClient
                         await HandleSocketClosedAsync(dead, CurrentSocketGeneration(), isError: true).ConfigureAwait(false);
                 }
             }
+        }
+
+        // PR #125 Round-1 P1 #8: On natural finite-stream EOF (not user cancel/stop), flush any active
+        // Hybrid VAD speech/tentative utterance so its Final drains cleanly before shutdown!
+        if (!ct.IsCancellationRequested && Volatile.Read(ref _stopped) == 0 && !Muted)
+        {
+            try { await FlushTurnIfSpeakingAsync(ct).ConfigureAwait(false); }
+            catch { }
         }
     }
 }

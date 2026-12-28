@@ -35,6 +35,7 @@ internal static class V131TentativeAsrCommitTests
         await TestLiveRunAsyncWebSocketWithSmartTurnPredictorAsync(check);
         await TestEndToEndAgentSessionWithSpeculativePartialAsrAsync(check);
         await TestPaired10x50LatencyJitterGateAsync(check);
+        await TestRound1ConcurrencyAndOwnershipRegressionsAsync(check);
     }
 
     private static byte[] MakePcm(int durationMs, double amplitudeNorm)
@@ -701,6 +702,8 @@ internal static class V131TentativeAsrCommitTests
                     double lastSpeechEndAt = 0.0;
                     double? finalDispatchAt = null;
                     int finalCount = 0;
+                    int stopCount = 0;
+                    bool orderViolated = false;
                     int nextItemSeq = 0;
                     var scheduledFinals = new List<(double DueAt, string ItemId, string Text)>();
                     string? lastFinalText = null;
@@ -740,11 +743,19 @@ internal static class V131TentativeAsrCommitTests
                         nowProvider: () => now);
                     await client.ConnectDirectAsync();
                     client.HandleServerEventJson("""{"type":"session.updated"}""");
+                    client.SpeechStoppedWithContext += (_, _, _, _, _) =>
+                    {
+                        stopCount++;
+                        if (finalCount > 0)
+                            orderViolated = true;
+                    };
                     client.CompletedTranscriptReceived += (_, text, _) =>
                     {
                         finalCount++;
                         lastFinalText = text;
                         finalDispatchAt = now;
+                        if (stopCount < 1)
+                            orderViolated = true;
                     };
 
                     void DeliverDueFinals()
@@ -761,35 +772,53 @@ internal static class V131TentativeAsrCommitTests
                         }
                     }
 
-                    // Segment 1 speech (240ms)
-                    for (int f = 0; f < 6; f++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; DeliverDueFinals(); }
+                    // Segment 1 speech (240ms) — zero Stop/Final allowed during speech!
+                    for (int f = 0; f < 6; f++)
+                    {
+                        await client.AppendAudioPcm16Async(speech40);
+                        now += 0.04;
+                        DeliverDueFinals();
+                        if (stopCount > 0 || finalCount > 0) prematureDispatches++;
+                    }
                     lastSpeechEndAt = now;
 
                     if (isContinuation)
                     {
-                        int totalPauseFrames = 20 + pauseFramesBeforeResume; // 880..1080ms
+                        int totalPauseFrames = 20 + pauseFramesBeforeResume; // 880..1080ms (< 1200ms) -> ZERO Stop/Final allowed on EVERY frame!
                         for (int f = 0; f < totalPauseFrames; f++)
                         {
                             await client.AppendAudioPcm16Async(silence40);
                             now += 0.04;
                             DeliverDueFinals();
+                            if (stopCount > 0 || finalCount > 0) prematureDispatches++;
                         }
-                        if (finalCount > 0)
-                            prematureDispatches++;
 
-                        // Segment 2 speech (240ms) + 1200ms silence
-                        for (int f = 0; f < 6; f++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; DeliverDueFinals(); }
+                        // Segment 2 speech (240ms) + 1200ms silence (frames 0..28 = 40..1160ms must have ZERO Stop/Final!)
+                        for (int f = 0; f < 6; f++)
+                        {
+                            await client.AppendAudioPcm16Async(speech40);
+                            now += 0.04;
+                            DeliverDueFinals();
+                            if (stopCount > 0 || finalCount > 0) prematureDispatches++;
+                        }
                         lastSpeechEndAt = now;
-                        for (int f = 0; f < 30; f++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; DeliverDueFinals(); }
-                    }
-                    else
-                    {
-                        // Silence up to 1200ms
                         for (int f = 0; f < 30; f++)
                         {
                             await client.AppendAudioPcm16Async(silence40);
                             now += 0.04;
                             DeliverDueFinals();
+                            if (f < 29 && (stopCount > 0 || finalCount > 0)) prematureDispatches++;
+                        }
+                    }
+                    else
+                    {
+                        // Silence up to 1200ms: on max_silence profiles, ZERO Stop/Final allowed before frame 29 (1200ms)!
+                        for (int f = 0; f < 30; f++)
+                        {
+                            await client.AppendAudioPcm16Async(silence40);
+                            now += 0.04;
+                            DeliverDueFinals();
+                            if (isMaxSilence && f < 29 && (stopCount > 0 || finalCount > 0)) prematureDispatches++;
                         }
                     }
 
@@ -800,9 +829,11 @@ internal static class V131TentativeAsrCommitTests
                         DeliverDueFinals();
                     }
 
-                    if (finalCount != 1 || lastFinalText != "打开设置")
+                    if (stopCount != 1 || finalCount != 1 || orderViolated || lastFinalText != "打开设置")
                         droppedOrDuplicated++;
-                    if (client.HasActiveContinuationStateForTesting || client.IsVadTentativeCommitActiveForTesting)
+                    if (client.HasActiveContinuationStateForTesting ||
+                        client.IsVadTentativeCommitActiveForTesting ||
+                        client.PendingCommitSlotCountForTesting != 0)
                         leakedStates++;
 
                     if (isMaxSilence && finalDispatchAt is { } doneAt)
@@ -826,6 +857,268 @@ internal static class V131TentativeAsrCommitTests
               leakedStates == 0 &&
               p90ReductionMs >= 360.0,
             $"v1.31 PR#125 10x50 Paired Gate: 0 premature, 0 dropped/duplicated, 0 leaks, max_silence P90 reduced by {p90ReductionMs:F0}ms ({p90Control:F0}ms -> {p90Tentative:F0}ms)");
+    }
+
+    private static async Task TestRound1ConcurrencyAndOwnershipRegressionsAsync(Action<bool, string> check)
+    {
+        byte[] speech40 = MakePcm(40, 0.12);
+        byte[] silence40 = new byte[speech40.Length];
+
+        // 1. R1 P1 #1: Multiple non-contiguous mutes (A live, B muted, C live, D muted) + commit_empty error for B!
+        {
+            double now = 500.0;
+            var finals = new List<string>();
+            using var client = CreateDirectClient(new ConstantPredictor(0.10f), [], new CapturingSink(), () => now);
+            client.CompletedTranscriptReceived += (_, text, _) => finals.Add(text);
+
+            // A promoted (seq 1, unbound)
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 30; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            // B tentative (seq 2, unbound) -> muted/cleared!
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 20; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            await client.ClearAudioBufferAsync();
+            // C promoted (seq 3, unbound)
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 30; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            // D tentative (seq 4, unbound) -> muted/cleared!
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 20; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            await client.ClearAudioBufferAsync();
+
+            // Server sends FIFO ACKs for A, B, C, D in order: A -> A, B -> suppressed, C -> C, D -> suppressed!
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"nc_A"}""");
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"nc_B"}""");
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"nc_C"}""");
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"nc_D"}""");
+
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"nc_A","transcript":"A正确"}""");
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"nc_B","transcript":"B应丢弃"}""");
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"nc_C","transcript":"C正确"}""");
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"nc_D","transcript":"D应丢弃"}""");
+
+            // Also verify commit_empty error for muted commit does NOT pop older ACKed live slot!
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 30; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"live_E"}""");
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 20; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            await client.ClearAudioBufferAsync(); // muted F (unbound!)
+            client.HandleServerEventJson("""{"type":"error","error":{"code":"input_audio_buffer_commit_empty","message":"empty"}}""");
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"live_E","transcript":"E存活"}""");
+
+            check(finals.SequenceEqual(["A正确", "C正确", "E存活"]) &&
+                  client.PendingCommitSlotCountForTesting == 0 &&
+                  !client.HasActiveContinuationStateForTesting,
+                "v1.31 PR#125 R1 P1#1: Interleaved non-contiguous mutes (A,B-muted,C,D-muted) & muted commit_empty error preserve exact ACK/Final ownership");
+        }
+
+        // 2. R1 P1 #2: Duplicate segment-1 Final arriving while segment 2 is pending unbound MUST NOT pop segment 2's slot!
+        {
+            double now = 550.0;
+            var finals = new List<string>();
+            using var client = CreateDirectClient(new ConstantPredictor(0.10f), [], new CapturingSink(), () => now);
+            client.CompletedTranscriptReceived += (_, text, _) => finals.Add(text);
+
+            // Seg 1 commits, ACKs, completes
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 20; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"dup_seg1"}""");
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"dup_seg1","transcript":"打开"}""");
+
+            // User resumes -> Seg 2 commits & promotes (still unbound — no ACK yet!)
+            for (int i = 0; i < 2; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 30; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+
+            // Duplicate seg-1 Final arrives BEFORE seg-2 ACK! Must be deduplicated BEFORE touching seg-2's slot!
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"dup_seg1","transcript":"打开"}""");
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"dup_seg2"}""");
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"dup_seg2","transcript":"地图"}""");
+
+            check(finals.SequenceEqual(["打开地图"]) &&
+                  client.PendingCommitSlotCountForTesting == 0 &&
+                  !client.HasActiveContinuationStateForTesting,
+                "v1.31 PR#125 R1 P1#2: Duplicate segment-1 Final before segment-2 ACK is deduplicated without popping segment-2 slot");
+        }
+
+        // 3. R1 P1 #3 + #8: Cold-start (connectOnStart: false) Hybrid Live wake preserves first speech audio AND natural EOF drains late Final!
+        {
+            int appendsSent = 0;
+            var eofFinal = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var client = new PersistentVoiceClient(
+                vadConfiguration: new HybridVadConfiguration
+                {
+                    SpeechStartThreshold = 0.015,
+                    SpeechStopThreshold = 0.008,
+                    MinOnsetFrames = 1,
+                    MinSpeechMs = 120,
+                    MinUtterancePeakRms = 0.015,
+                    EarlySmartTurnMinSilenceMs = 380,
+                    SmartTurnProbeSilenceMs = 480,
+                    SmartTurnTentativeCommitMs = 800,
+                    SmartTurnMaxSilenceMs = 1200
+                },
+                turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
+                turnPredictor: new ConstantPredictor(0.10f),
+                socketFactory: () => new ColdWakeAndDelayedFinalFakeSocket(() => Interlocked.Increment(ref appendsSent)),
+                connectOnStart: false);
+            client.CompletedTranscriptReceived += (_, text, _) => eofFinal.TrySetResult(text);
+
+            var pcm = System.Threading.Channels.Channel.CreateUnbounded<byte[]>();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            Task runTask = client.RunAsync(pcm.Reader.ReadAllAsync(cts.Token), cts.Token);
+
+            // Feed 240ms speech (wakes cold socket!) + 800ms silence -> tentative commit, then CLOSE stream cleanly (EOF)!
+            // RunHybridVadLiveAudioLoopAsync must flush + DrainPendingUtterancesAsync must wait for delayed Final!
+            for (int i = 0; i < 6; i++) pcm.Writer.TryWrite(speech40);
+            for (int i = 0; i < 20; i++) pcm.Writer.TryWrite(silence40);
+            pcm.Writer.Complete();
+
+            await runTask.WaitAsync(TimeSpan.FromSeconds(4));
+            bool gotDelayedFinal = eofFinal.Task.IsCompletedSuccessfully && eofFinal.Task.Result == "冷启动首句完整";
+            check(Volatile.Read(ref appendsSent) >= 6 && gotDelayedFinal,
+                "v1.31 PR#125 R1 P1#3 + #8: Cold-start Hybrid Live wake preserves onset audio and clean EOF flushes & drains delayed Final");
+        }
+
+        // 4. R1 P1 #4: Rapid Muted = true -> false between chunks still transmits reliable server input_audio_buffer.clear!
+        {
+            double now = 600.0;
+            var sentTypes = new ConcurrentQueue<string>();
+            using var client = new PersistentVoiceClient(
+                vadConfiguration: new HybridVadConfiguration
+                {
+                    SpeechStartThreshold = 0.015,
+                    SpeechStopThreshold = 0.008,
+                    MinOnsetFrames = 1,
+                    MinSpeechMs = 120,
+                    SmartTurnProbeSilenceMs = 480,
+                    SmartTurnTentativeCommitMs = 800,
+                    SmartTurnMaxSilenceMs = 1200
+                },
+                turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
+                turnPredictor: new ConstantPredictor(0.10f),
+                outboundSenderOverride: json =>
+                {
+                    using var doc = JsonDocument.Parse(json);
+                    sentTypes.Enqueue(doc.RootElement.GetProperty("type").GetString() ?? "");
+                },
+                nowProvider: () => now);
+            await client.ConnectDirectAsync();
+            client.HandleServerEventJson("""{"type":"session.updated"}""");
+
+            for (int i = 0; i < 4; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            client.Muted = true;
+            client.Muted = false; // Instantaneous toggle before any next chunk!
+            await Task.Delay(50);
+            check(sentTypes.Contains("input_audio_buffer.clear"),
+                "v1.31 PR#125 R1 P1#4: Rapid Muted=true->false between chunks transmits reliable input_audio_buffer.clear");
+        }
+
+        // 5. R1 P1 #5: ClearAudioBufferAsync racing with FlushTurnIfSpeakingAsync promotion does NOT strand Finalized chain!
+        {
+            double now = 650.0;
+            var finals = new List<string>();
+            int stops = 0;
+            using var client = CreateDirectClient(new ConstantPredictor(0.10f), [], new CapturingSink(), () => now);
+            client.SpeechStoppedWithContext += (_, _, _, _, _) => stops++;
+            client.CompletedTranscriptReceived += (_, text, _) => finals.Add(text);
+
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 20; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"flush_A"}""");
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"flush_A","transcript":"刷新晋升"}""");
+
+            // Invoke FlushTurnIfSpeakingAsync concurrently with ClearAudioBufferAsync: promoted chain A MUST complete cleanly!
+            Task flushTask = client.FlushTurnIfSpeakingAsync();
+            Task clearTask = client.ClearAudioBufferAsync();
+            await Task.WhenAll(flushTask, clearTask);
+
+            check(stops == 1 && finals.SequenceEqual(["刷新晋升"]) && !client.HasActiveContinuationStateForTesting,
+                "v1.31 PR#125 R1 P1#5: FlushTurnIfSpeakingAsync promotion survives concurrent ClearAudioBufferAsync without stranding Finalized chain");
+        }
+
+        // 6. R1 P1 #7: Disconnect during [800ms, 1200ms) guard window resets HybridVAD and never emits an empty commit!
+        {
+            double now = 700.0;
+            var sentTypes = new List<string>();
+            using var client = CreateDirectClient(new ConstantPredictor(0.10f), sentTypes, new CapturingSink(), () => now);
+
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 20; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            int commitsBeforeDisconnect = sentTypes.Count(static t => t == "input_audio_buffer.commit");
+
+            // Simulate disconnect/reconnect resetting commit tracking mid-guard!
+            await client.ConnectDirectAsync();
+            client.HandleServerEventJson("""{"type":"session.updated"}""");
+            bool vadResetOnReconnect = !client.IsVadTentativeCommitActiveForTesting && !client.HasActiveContinuationStateForTesting;
+
+            // Continue silence to 1200ms -> MUST NOT send any orphan empty commit!
+            for (int i = 0; i < 12; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+            int commitsAfterDisconnect = sentTypes.Count(static t => t == "input_audio_buffer.commit");
+
+            check(vadResetOnReconnect && commitsBeforeDisconnect == 1 && commitsAfterDisconnect == 1,
+                "v1.31 PR#125 R1 P1#7: Disconnect/reconnect during guard window resets HybridVAD and never emits an orphan empty commit");
+        }
+    }
+
+    private sealed class ColdWakeAndDelayedFinalFakeSocket(Action onAppend) : IVoiceSocketAdapter
+    {
+        private readonly System.Threading.Channels.Channel<string?> _inbound =
+            System.Threading.Channels.Channel.CreateUnbounded<string?>();
+        private volatile WebSocketState _state = WebSocketState.None;
+        public WebSocketState State => _state;
+
+        public Task ConnectAsync(Uri uri, IReadOnlyDictionary<string, string>? headers, CancellationToken ct)
+        {
+            _state = WebSocketState.Open;
+            _inbound.Writer.TryWrite("""{"type":"session.created","session":{"id":"cold1"}}""");
+            return Task.CompletedTask;
+        }
+
+        public Task SendTextAsync(string text, CancellationToken ct)
+        {
+            if (text.Contains("\"session.update\"", StringComparison.Ordinal))
+            {
+                string modelJson = JsonSerializer.Serialize(AzureConnection.SpeechModel);
+                _inbound.Writer.TryWrite(
+                    $"{{\"type\":\"session.updated\",\"session\":{{\"type\":\"transcription\",\"audio\":{{\"input\":{{\"format\":{{\"type\":\"audio/pcm\",\"rate\":24000}},\"transcription\":{{\"model\":{modelJson}}},\"turn_detection\":null}}}}}}}}");
+            }
+            else if (text.Contains("input_audio_buffer.append", StringComparison.Ordinal))
+            {
+                onAppend();
+            }
+            else if (text.Contains("input_audio_buffer.commit", StringComparison.Ordinal))
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(80).ConfigureAwait(false);
+                    _inbound.Writer.TryWrite("""{"type":"input_audio_buffer.committed","item_id":"cold_item_1"}""");
+                    _inbound.Writer.TryWrite("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"cold_item_1","status":"completed","transcript":"冷启动首句完整"}""");
+                });
+            }
+            return Task.CompletedTask;
+        }
+
+        public async Task<string?> ReceiveTextAsync(CancellationToken ct)
+        {
+            try { return await _inbound.Reader.ReadAsync(ct).ConfigureAwait(false); }
+            catch (System.Threading.Channels.ChannelClosedException) { return null; }
+        }
+
+        public Task CloseAsync(WebSocketCloseStatus status, string? description, CancellationToken ct)
+        {
+            _state = WebSocketState.Closed;
+            _inbound.Writer.TryComplete();
+            return Task.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            _state = WebSocketState.Closed;
+            _inbound.Writer.TryComplete();
+            return ValueTask.CompletedTask;
+        }
     }
 
     private static PersistentVoiceClient CreateDirectClient(
