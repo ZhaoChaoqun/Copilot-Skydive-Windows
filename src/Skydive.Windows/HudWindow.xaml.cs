@@ -184,7 +184,6 @@ public partial class HudWindow : Window
         if (_agentHost == null) return;
 
         ComponentDispatcher.ThreadFilterMessage += ObserveOwnInput;
-        Draft.IsKeyboardFocusWithinChanged += OnComposerFocusChanged;
         _hotKeys = new GlobalHotKeyManager();
         _hotKeys.VoiceHotKeyPressed += () => Dispatcher.InvokeAsync(async () => await HandleSpeakAsync());
         _hotKeys.ComposeHotKeyPressed += () => Dispatcher.InvokeAsync(() =>
@@ -240,12 +239,6 @@ public partial class HudWindow : Window
 
     private void ObserveOwnInput(ref MSG message, ref bool handled) =>
         _agentHost?.OwnInput?.ObserveMessage(message, message.hwnd == _hwnd && Draft.IsKeyboardFocusWithin);
-
-    private void OnComposerFocusChanged(object sender, DependencyPropertyChangedEventArgs e)
-    {
-        if (_agentHost?.OwnInput is { } own)
-            own.Composer = Draft.IsKeyboardFocusWithin ? _hwnd : 0;
-    }
 
     private async Task HandleTraySignInAsync()
     {
@@ -1625,9 +1618,6 @@ public partial class HudWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         ComponentDispatcher.ThreadFilterMessage -= ObserveOwnInput;
-        Draft.IsKeyboardFocusWithinChanged -= OnComposerFocusChanged;
-        if (_agentHost?.OwnInput is { } own)
-            own.Composer = 0;
         nint existingHwnd = Volatile.Read(ref _hwnd);
         if (existingHwnd != nint.Zero && HwndSource.FromHwnd(existingHwnd) is { } hwndSource)
             hwndSource.RemoveHook(HudWndProc);

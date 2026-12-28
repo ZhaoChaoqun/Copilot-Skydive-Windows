@@ -6,18 +6,14 @@ internal sealed class OwnWindowInput
 {
     private long _lastOwnTick = -1;
     private long _lastNativeTick = -1;
-    private nint _composer;
-    private nint _composerDownWindow;
     private volatile bool _external;
 
     internal bool HasExternalInput => _external;
-    internal nint Composer { get => Volatile.Read(ref _composer); set => Volatile.Write(ref _composer, value); }
 
     internal void BeginTurn()
     {
         Volatile.Write(ref _lastOwnTick, -1);
         Volatile.Write(ref _lastNativeTick, -1);
-        _composerDownWindow = 0;
         _external = false;
     }
 
@@ -29,13 +25,8 @@ internal sealed class OwnWindowInput
             _external = true;
     }
 
-    internal void ObserveKeyboard(uint tick, nint foreground, bool keyUp)
-    {
-        // Escape can hide the editor between DOWN and UP. Only credit that same foreground HWND.
-        bool own = foreground != 0 && (foreground == Composer || (keyUp && foreground == _composerDownWindow));
-        _composerDownWindow = !keyUp && own ? foreground : 0;
-        ObserveNative(tick, own);
-    }
+    internal void ObserveKeyboard(uint tick, nint foreground) =>
+        ObserveNative(tick, ActionGate.IsInteractiveOwnWindow(foreground));
 
     internal bool TryConsume(uint tick)
     {

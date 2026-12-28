@@ -37,7 +37,7 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
         _tracker = tracker ?? throw new ArgumentNullException(nameof(tracker));
     }
 
-    public bool IsRunning { get { lock (_lifecycleGate) return _currentRun?.Running == true; } }
+    public bool IsRunning => Volatile.Read(ref _currentRun) is { Running: true, StopRequested: false };
 
     internal bool StartObservation(long turnEpoch) => StartCore(turnEpoch, null);
 
@@ -204,7 +204,7 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
             if (injected)
                 OwnInput.ObserveNative(tick, PhysicalMouseTakeoverTracker.IsSkydiveTaggedExtraInfo(unchecked((ulong)Marshal.ReadIntPtr(lParam, 16))));
             else
-                OwnInput.ObserveKeyboard(tick, ActionGate.InteractiveOwnForeground(), keyUp: wParam is 0x101 or 0x105);
+                OwnInput.ObserveKeyboard(tick, ActionGate.GetForegroundWindow());
         }
         return CallNextHookEx(0, nCode, wParam, lParam);
     }

@@ -1718,7 +1718,7 @@ public sealed partial class AgentSession : IDisposable
         VirtualCursorSessionController? cursorSession = _desktop.CursorSession;
         long pointerDismissEpoch = 0;
         bool pointerTurnStarted = false;
-        bool inputObservationStarted = false;
+        bool? inputObservationStarted = false;
         bool physicalMouseMonitorStarted = false;
         bool turnCompletedCleanly = false;
 
@@ -3661,6 +3661,12 @@ public sealed partial class AgentSession : IDisposable
                             {
                                 while (true)
                                 {
+                                    if (inputObservationStarted == false && IsInteractiveInput(cmd.Action, isVirtualMove))
+                                    {
+                                        result = ToolExecutionResult.Failure("input.monitor_unavailable",
+                                            "Input observation is unavailable; refusing interactive desktop control.");
+                                        break;
+                                    }
                                     var (allowedToDispatch, approvedRevision) = await MayDispatchCommandAsync(
                                         cmd, currentTurn, stepPermit, observedRevision, preCommandFocus, stepCt, turnCt,
                                         retryAfterBlock, isVirtualMove).ConfigureAwait(false);
@@ -4938,7 +4944,7 @@ public sealed partial class AgentSession : IDisposable
             currentTurn.Permit.Revoke();
             // PR #91: Guaranteed pointer session dismissal, WH_MOUSE_LL teardown, and conditional OS cursor restoration
             // (ONLY on clean non-takeover completion; NEVER snaps back when user moved the mouse!).
-            if (physicalMouseMonitorStarted || inputObservationStarted)
+            if (physicalMouseMonitorStarted || inputObservationStarted == true)
             {
                 try { _desktop.StopPhysicalMouseMonitor(); } catch { }
             }

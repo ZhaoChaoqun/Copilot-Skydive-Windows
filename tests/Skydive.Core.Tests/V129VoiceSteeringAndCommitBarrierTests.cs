@@ -297,6 +297,15 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
     private static async Task TestDispatchFencesAsync(Action<bool, string> check)
     {
+        var unobserved = new SteeringTestDesktop { ObserverReady = false };
+        var unobservedModel = new SteeringTestModel((_, _) => Task.FromResult("release\npress return\npress a\n"));
+        using (var session = CreateSession(unobservedModel, unobserved))
+        {
+            await session.SubmitTurnAsync("Observe before dispatch", false).WaitAsync(TimeSpan.FromSeconds(3));
+            check(unobserved.ExecutedTools.SequenceEqual(["release"]),
+                "Failed native observer installation refuses keyboard input and its tail without gating release");
+        }
+
         var desktop = new SteeringTestDesktop();
         var pending = new TaskCompletionSource<ExecutionPermit>(TaskCreationOptions.RunContinuationsAsynchronously);
         desktop.BeforePost = _ =>
@@ -1394,6 +1403,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public uint InputTick { get; set; } = 1;
         public uint OwnTick { get; set; }
         public bool HasExternalInput { get; set; }
+        public bool? ObserverReady { get; init; }
+        public bool? TryStartInputObservation(long turnEpoch) => ObserverReady;
         public string ActiveAppName => "TestApp";
         public string ActiveWindowTitle => "TestWin";
         public int ActiveExternalProcessId => CurrentFocus.ProcessId;

@@ -50,6 +50,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         Actions.OnProgrammaticWarp = target => _cursorSession.RecordProgrammaticWarp(target);
         // Abort real OS input on physical takeover OR system environment dismissal (display unplug / power suspend-resume).
         Actions.IsInputAborted = () =>
+            (ExecutionPermit.Current is not null && !_mouseHookMonitor.IsRunning) ||
             (_mouseHookMonitor.OwnInput.HasExternalInput && _cursorSession.IsTurnActive) ||
             _cursorSession.TakeoverTracker.IsTakenOver ||
             (_cursorSession.HasBorrowedOsCursor && !_cursorSession.IsTurnActive) ||
@@ -62,7 +63,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     public void RestoreUserCursorPixel(DesktopPixel target) => Actions.SendSyntheticCursorWarp(target);
 
-    public bool TryStartInputObservation(long turnEpoch) => _mouseHookMonitor.StartObservation(turnEpoch);
+    public bool? TryStartInputObservation(long turnEpoch) => _mouseHookMonitor.StartObservation(turnEpoch);
     public bool HasExternalInput => _mouseHookMonitor.OwnInput.HasExternalInput;
 
     public bool TryStartPhysicalMouseMonitor(long turnEpoch, Action onTakeover) =>

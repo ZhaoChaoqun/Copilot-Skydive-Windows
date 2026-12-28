@@ -235,16 +235,14 @@ internal static class DesktopAgentChecks
             "Neither a same-tick tagged post nor a newer HUD message can erase an intervening external event");
         ownInput.BeginTurn();
         Check(!ownInput.HasExternalInput && !ownInput.TryConsume(45), "A new turn cannot inherit input attribution");
-        ownInput.Composer = hwnd;
-        ownInput.ObserveKeyboard(46, hwnd, keyUp: false);
-        ownInput.Composer = 0;
-        ownInput.ObserveKeyboard(47, hwnd, keyUp: true);
+        ownInput.ObserveKeyboard(46, hwnd);
+        Check(ownInput.TryConsume(46), "An interactive HUD shortcut outside the composer is still own input");
+        ownInput.ObserveKeyboard(47, hwnd);
         ownInput.ObserveMessage(new MSG { hwnd = hwnd, message = 0xa1, time = 48 }, composing: false);
         Check(ownInput.TryConsume(47) && ownInput.TryConsume(48),
             "Dismissing the composer preserves the matching window's key-up and own non-client clicks");
-        ownInput.Composer = hwnd;
-        ownInput.ObserveKeyboard(49, hwnd, keyUp: false);
-        ownInput.ObserveKeyboard(50, 0, keyUp: true);
+        ownInput.ObserveKeyboard(49, hwnd);
+        ownInput.ObserveKeyboard(50, 0);
         Check(ownInput.HasExternalInput && !ownInput.TryConsume(50),
             "An external foreground release is never attributed to an earlier composer key-down");
         Check(!ScreenCaptureService.ApplyOverlayCaptureAffinity(0, true) &&

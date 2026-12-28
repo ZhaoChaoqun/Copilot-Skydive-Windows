@@ -541,7 +541,8 @@ public interface IDesktopEnvironment
     VirtualCursorSessionController? CursorSession => null;
     bool TryGetLiveCursorPixel(out DesktopPixel pixel) { pixel = default; return false; }
     void RestoreUserCursorPixel(DesktopPixel target) { }
-    bool TryStartInputObservation(long turnEpoch) => false;
+    /// <summary>Null for environments without native input. False means the required observer failed.</summary>
+    bool? TryStartInputObservation(long turnEpoch) => null;
     bool HasExternalInput => false;
     bool TryStartPhysicalMouseMonitor(long turnEpoch, Action onTakeover) => true;
     void StopPhysicalMouseMonitor() { }

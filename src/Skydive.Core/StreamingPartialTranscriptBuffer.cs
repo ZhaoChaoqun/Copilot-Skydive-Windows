@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Skydive.Core;
 
@@ -408,6 +409,8 @@ public static class PartialASRShadowEvaluator
             : PartialASRStrictDiffKind.TailAppend;
     }
 
+    private static readonly Regex QuotedSpeech = new(
+        "\"[^\"]*\"|“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’", RegexOptions.NonBacktracking);
     private static readonly string[] CorrectionClauses =
         [",", "，", "。", ".", ";", "；", "!", "！", "?", "？", "然后", "接着", " and ", " then ", " but "];
     private static readonly string[] CorrectionMarkersZh =
@@ -420,14 +423,20 @@ public static class PartialASRShadowEvaluator
 
     private static bool IsCorrectionTail(string tail)
     {
-        var segments = ActiveTurnBargeInGuard.NormalizeSegments(tail);
-        string compact = string.Concat(segments);
-        string words = $" {string.Join(' ', segments)} ";
-        // Ambiguous words like "cancel" in "search how to cancel a subscription" are not a brake.
-        return CorrectionMarkersZh.Any(marker => compact.Contains(marker, StringComparison.Ordinal)) ||
-               CorrectionMarkersEn.Any(marker => words.Contains(marker, StringComparison.Ordinal)) ||
-               tail.Split(CorrectionClauses, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                   .Any(ActiveTurnBargeInGuard.IsStandaloneBrake);
+        // A quoted example or a search object mentioning "don't open" is not a directive.
+        string instructions = QuotedSpeech.Replace(tail, " ");
+        foreach (string clause in instructions.Split(CorrectionClauses, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var segments = ActiveTurnBargeInGuard.NormalizeSegments(clause);
+            if (ActiveTurnBargeInGuard.IsStandaloneBrake(segments))
+                return true;
+            string compact = string.Concat(segments);
+            string words = $" {string.Join(' ', segments)} ";
+            if (CorrectionMarkersZh.Any(marker => compact.StartsWith(marker, StringComparison.Ordinal)) ||
+                CorrectionMarkersEn.Any(marker => words.StartsWith(marker, StringComparison.Ordinal)))
+                return true;
+        }
+        return false;
     }
 
     private static string StripWhitespace(string text)

@@ -218,12 +218,6 @@ public sealed class ActionGate
         return (style != 0 || Marshal.GetLastWin32Error() == 0) && (style & WS_EX_TRANSPARENT) == 0;
     }
 
-    internal static nint InteractiveOwnForeground()
-    {
-        nint hwnd = GetForegroundWindow();
-        return IsInteractiveOwnWindow(hwnd) ? hwnd : 0;
-    }
-
     internal static bool IsOwnPointerTarget(DesktopPixel point)
     {
         // Hit-test the actual topmost HWND. A covered window or an external drag over the HUD is not ours.
@@ -596,7 +590,7 @@ public sealed class ActionGate
     private static extern bool IsWindowEnabled(nint hwnd);
 
     [DllImport("user32.dll")]
-    private static extern nint GetForegroundWindow();
+    internal static extern nint GetForegroundWindow();
 
     [DllImport("user32.dll")]
     private static extern nint WindowFromPoint(NativePoint point);

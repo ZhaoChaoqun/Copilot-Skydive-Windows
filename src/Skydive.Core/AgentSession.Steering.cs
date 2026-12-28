@@ -709,6 +709,9 @@ public sealed partial class AgentSession
         return true;
     }
 
+    private static bool IsInteractiveInput(WireAction action, bool virtualOnly) =>
+        !virtualOnly && action is not (ReleaseAction or ListWindowsAction or ReadClipboardAction);
+
     private async Task<(bool Allowed, ulong ApprovedRevision)> MayDispatchCommandAsync(
         WireCommand cmd,
         TurnRunState currentTurn,
@@ -724,7 +727,7 @@ public sealed partial class AgentSession
         if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested)
             return (false, 0);
 
-        bool interactive = !virtualOnly && cmd.Action is not (ReleaseAction or ListWindowsAction or ReadClipboardAction);
+        bool interactive = IsInteractiveInput(cmd.Action, virtualOnly);
         bool commit = interactive && (retry?.CommitRisk == true ||
             VoiceCommitRisk.RequiresBarrier(cmd.Action, _desktop.HeldInputs, _desktop.ActiveAppName));
         bool revalidateFocus = retry is not null;

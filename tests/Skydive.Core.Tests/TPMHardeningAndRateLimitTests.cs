@@ -452,6 +452,10 @@ internal static class TPMHardeningAndRateLimitTests
               PartialASRShadowEvaluator.ClassifySpeculativeMismatch("Open Teams", "Open Teams cancel that") == PartialASRStrictDiffKind.LexicalRewrite &&
               PartialASRShadowEvaluator.ClassifySpeculativeMismatch("输入 1.5", "输入 1/5 再保存") == PartialASRStrictDiffKind.LexicalRewrite,
             "An appended brake, negation, or changed punctuation is not a benign speech continuation");
+        check(PartialASRShadowEvaluator.ClassifySpeculativeMismatch("打开 Teams", "打开 Teams，然后搜索不要打开陌生链接的原因") == PartialASRStrictDiffKind.TailAppend &&
+              PartialASRShadowEvaluator.ClassifySpeculativeMismatch("打开 Teams", "打开 Teams 然后搜索“算了，别发”") == PartialASRStrictDiffKind.TailAppend &&
+              PartialASRShadowEvaluator.ClassifySpeculativeMismatch("Open Teams", "Open Teams and search why we don't open links") == PartialASRStrictDiffKind.TailAppend,
+            "Negation inside quoted examples or a search object does not count as a directive");
 
         // Miss 2 (utterance u2): stop -> dispatch -> Final mismatch -> streak == 2 -> trips 35s cooldown!
         int beforeSecond = Volatile.Read(ref specStarts);
