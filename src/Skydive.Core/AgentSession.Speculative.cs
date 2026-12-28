@@ -1108,31 +1108,31 @@ public sealed partial class AgentSession
                 _preemptedUtteranceIds.Remove(normItem);
             }
 
-            if (_awaitingVoiceUtteranceFinal &&
+            if ((_awaitingVoiceUtteranceFinal || _voiceUtteranceActive) &&
                 !HasActiveTurn &&
                 !IsPromotingSpeculative &&
-                !_voiceUtteranceActive &&
                 MatchesForegroundUtteranceLocked(normUtt, normItem))
             {
                 matchedForeground = true;
                 watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
                 capturedGen = _speechStoppedWatchdogGeneration;
+                string? matchedActiveUid = _activeVoiceTelemetryUtteranceId;
                 string? matchedActiveId = _activeUtteranceId;
                 _awaitingVoiceUtteranceFinal = false;
+                _voiceUtteranceActive = false;
                 _activeUtteranceId = null;
                 _activeVoiceTelemetryUtteranceId = null;
                 _transcriptBuffer = string.Empty;
                 activeVoice = _voiceSessionActive;
                 muted = _voiceMuted;
 
-                // PR #114 Round-1 P1 #5: Serialize speculative discard, prewarm clear, and HUD feedback clear
-                // under _voiceStateGate (matching HandleSpeechStoppedWatchdogTimeout) and scope speculative
-                // discard strictly to the timed-out foreground utterance (covering both canonical uNNN & server item_id)!
+                // PR #114 Round-1/2 P1 #1/#5: Serialize speculative discard, prewarm clear, and HUD feedback clear
+                // under _voiceStateGate and match BOTH foreground activeUid and activeId so alias changes never miss!
                 DiscardPendingSpeculative(
                     reason: "asr_final_timeout",
-                    utteranceId: normUtt ?? normItem ?? matchedActiveId,
-                    onlyIfMatchesUtteranceId: normUtt ?? normItem,
-                    onlyIfMatchesAltUtteranceId: normItem ?? matchedActiveId);
+                    utteranceId: normUtt ?? normItem ?? matchedActiveUid ?? matchedActiveId,
+                    onlyIfMatchesUtteranceId: matchedActiveUid ?? normUtt ?? normItem,
+                    onlyIfMatchesAltUtteranceId: matchedActiveId ?? normItem);
                 ClearPrefetchedFrame();
                 lock (_latencyGate)
                     _lastSpeechStoppedAtMonotonic = null;

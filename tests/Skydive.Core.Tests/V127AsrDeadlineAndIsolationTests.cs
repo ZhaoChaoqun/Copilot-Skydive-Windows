@@ -299,6 +299,7 @@ public static class V127AsrDeadlineAndIsolationTests
         // 2. Round-1 P1 #1/#2/#3: Real RunAsync + fake IVoiceSocketAdapter stall recovery settles _pendingCommitAck/_byItemId
         // cleanly so gen-2's utterance commits & completes on its own clean context without inheriting gen-1's ACK!
         int socketOpens = 0;
+        int connectedEvents = 0;
         var timedOutFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var gen2Completed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -315,6 +316,7 @@ public static class V127AsrDeadlineAndIsolationTests
             stallRecoveryTimeoutThreshold: 1,
             stallRecoveryCooldownSeconds: 0.0);
 
+        liveClient.TranscriptionConnected += (_, _) => Interlocked.Increment(ref connectedEvents);
         liveClient.AsrCommitTimedOut += (_, _, _, _) => timedOutFirst.TrySetResult();
         liveClient.TranscriptReceived += ev =>
         {
@@ -344,10 +346,20 @@ public static class V127AsrDeadlineAndIsolationTests
         await liveClient.StopAsync();
         try { await runTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
 
+        // 3. Round-2 P1 #1/#3: Active speaking utterance B interrupted by stall recovery clears _voiceUtteranceActive & ignores late stop cleanly!
+        session.OnVoiceSpeechStarted("u_stream_b");
+        session.OnVoicePartialTranscript("正在说话", "u_stream_b");
+        session.OnVoiceAsrCommitTimedOut("u_stream_b", itemId: null, connectionGeneration: 1);
+        session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.06, 0.03, 300, 12), itemId: "u_stream_b", authoritativePartial: "正在说话");
+        bool activeStreamingCleaned = !session.IsSpeechStoppedWatchdogArmedForTesting &&
+                                      !session.HasPendingSpeculativeTurnForTesting;
+
         check(partialAliasTimeoutMatched &&
               Volatile.Read(ref socketOpens) >= 2 &&
-              gen2Text == "gen2 clean final",
-            $"v1.27 Round-1 P1: partial server-item_id timeout matches foreground and live RunAsync stall recovery delivers clean gen-2 final (sockets={socketOpens}, text='{gen2Text}')");
+              Volatile.Read(ref connectedEvents) >= 2 &&
+              gen2Text == "gen2 clean final" &&
+              activeStreamingCleaned,
+            $"v1.27 Round-1/2 P1: partial alias timeout, live RunAsync stall recovery (sockets={socketOpens}, connected={connectedEvents}, text='{gen2Text}'), and active-speaking interrupt cleanup all pass");
     }
 
     private static byte[] MakeSinePcm16(int durationMs, double targetRms)

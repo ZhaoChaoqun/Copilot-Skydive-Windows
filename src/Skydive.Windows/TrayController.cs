@@ -442,10 +442,17 @@ public sealed class TrayController : IDisposable
             _isLightTaskbar = lightTaskbar;
             _isActive = isActive;
             _isMuted = isMuted;
+            if (oldOwns && oldIcon != nint.Zero && oldIcon != _hIcon)
+                DestroyIcon(oldIcon);
         }
-
-        if (oldOwns && oldIcon != nint.Zero && oldIcon != _hIcon)
-            DestroyIcon(oldIcon);
+        else
+        {
+            // Keep prior HICON & cached state consistent so next update or TaskbarCreated retries cleanly!
+            _hIcon = oldIcon;
+            _ownsIcon = oldOwns;
+            if (nextOwns && nextIcon != nint.Zero && nextIcon != oldIcon)
+                DestroyIcon(nextIcon);
+        }
     }
 
     private void AddTrayIconOnUi()

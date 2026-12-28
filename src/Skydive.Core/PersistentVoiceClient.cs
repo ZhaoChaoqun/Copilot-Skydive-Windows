@@ -1645,9 +1645,10 @@ public sealed class PersistentVoiceClient : IDisposable
 
                     try
                     {
-                        await socket.SendTextAsync("""{"type":"input_audio_buffer.commit"}""", ct).ConfigureAwait(false);
-                        lock (_stateLock)
-                            StartPendingCommitSlotDeadlineLocked(commitToken);
+                        double sendTimeoutSec = _commitFinalTimeoutSeconds > 0.0 ? _commitFinalTimeoutSeconds : 10.0;
+                        using var commitSendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        commitSendCts.CancelAfter(TimeSpan.FromSeconds(sendTimeoutSec));
+                        await socket.SendTextAsync("""{"type":"input_audio_buffer.commit"}""", commitSendCts.Token).ConfigureAwait(false);
                         if (Volatile.Read(ref _stopped) == 0)
                         {
                             if (cmd.Metrics is { } committedMetrics)
@@ -1658,6 +1659,18 @@ public sealed class PersistentVoiceClient : IDisposable
                             SpeechStoppedWithContext?.Invoke(resolvedUttId ?? cmd.UtteranceId, stoppedPartial, cmd.EndpointLatencyMs, cmd.Metrics, cmd.SmartTurnProbe);
                             SpeechStopped?.Invoke(cmd.EndpointLatencyMs, cmd.Metrics, cmd.SmartTurnProbe);
                         }
+                        lock (_stateLock)
+                            StartPendingCommitSlotDeadlineLocked(commitToken);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested && Volatile.Read(ref _stopped) == 0)
+                    {
+                        RemovePendingCommitEntryByToken(commitToken);
+                        string? timedOutUid = resolvedUttId ?? cmd.UtteranceId;
+                        ulong genSnap;
+                        lock (_stateLock) genSnap = _connectionGeneration;
+                        await HandleSocketClosedAsync(socket, CurrentSocketGeneration(), isError: true).ConfigureAwait(false);
+                        if (!string.IsNullOrEmpty(timedOutUid) && Volatile.Read(ref _stopped) == 0)
+                            AsrCommitTimedOut?.Invoke(timedOutUid, null, genSnap, (_nowProvider() - commitAt) * 1000.0);
                     }
                     catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException)
                     {
@@ -1824,7 +1837,9 @@ public sealed class PersistentVoiceClient : IDisposable
                 }
                 else
                 {
-                    CancelStallReconnectLocked(ref staleReconnectCancels);
+                    // Only cancel an older superseded stall-reconnect CTS (never self-cancel when called BY ScheduleStallReconnect!).
+                    if (_stallReconnectCts is { } existingReconnect && existingReconnect.Token != ct)
+                        CancelStallReconnectLocked(ref staleReconnectCancels);
                     _socket = socket;
                     _socketCts = socketCts;
                     generation = ++_socketGeneration;
@@ -3127,10 +3142,12 @@ public sealed class PersistentVoiceClient : IDisposable
         }
     }
 
-    private void SettleAllLiveUtteranceContextsOnRecoveryLocked()
+    private (string UtteranceId, string? ItemId)? SettleAllLiveUtteranceContextsOnRecoveryLocked()
     {
+        (string UtteranceId, string? ItemId)? cancelledStreaming = null;
         if (_activeStreamingUtterance is { } streaming)
         {
+            cancelledStreaming = (streaming.UtteranceId, streaming.ItemId);
             streaming.Cancelled = true;
             streaming.Finalized = true;
             streaming.CompletedTcs.TrySetResult();
@@ -3152,6 +3169,7 @@ public sealed class PersistentVoiceClient : IDisposable
             ctx.CompletedTcs.TrySetResult();
         }
         _byItemId.Clear();
+        return cancelledStreaming;
     }
 
     private PendingCommitSlot? RemovePendingCommitSlotByTokenLocked(Guid token, ref List<CancellationTokenSource>? toCancel)
@@ -3519,9 +3537,10 @@ public sealed class PersistentVoiceClient : IDisposable
         _receiveTask = null;
         _socketGeneration++;
 
-        // PR #114 Round-1 P1 #1/#2: Settle all live UtteranceContexts (_activeStreamingUtterance, _pendingCommitAck, _byItemId)
-        // alongside cancelling remaining active pending slots so gen-2 never inherits stale gen-1 ACKs or half-utterances!
-        SettleAllLiveUtteranceContextsOnRecoveryLocked();
+        // PR #114 Round-1/2 P1 #1/#2: Settle all live UtteranceContexts (_activeStreamingUtterance, _pendingCommitAck, _byItemId)
+        // and notify foreground if an actively streaming utterance B was interrupted by A's stall recovery!
+        if (SettleAllLiveUtteranceContextsOnRecoveryLocked() is { } cancelledStreaming)
+            notifications.Add((cancelledStreaming.UtteranceId, cancelledStreaming.ItemId, previousGen, 0.0));
 
         for (int i = _pendingCommitSlots.Count - 1; i >= 0; i--)
         {
@@ -3946,9 +3965,10 @@ public sealed class PersistentVoiceClient : IDisposable
 
         try
         {
-            await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.commit"}""", ct).ConfigureAwait(false);
-            lock (_stateLock)
-                StartPendingCommitSlotDeadlineLocked(token);
+            double sendTimeoutSec = _commitFinalTimeoutSeconds > 0.0 ? _commitFinalTimeoutSeconds : 10.0;
+            using var commitSendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            commitSendCts.CancelAfter(TimeSpan.FromSeconds(sendTimeoutSec));
+            await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.commit"}""", commitSendCts.Token).ConfigureAwait(false);
         }
         catch
         {
@@ -3966,6 +3986,9 @@ public sealed class PersistentVoiceClient : IDisposable
             SpeechStoppedWithContext?.Invoke(utteranceId, stoppedPartial, endpointLatencyMs, metrics, smartTurnProbe);
             SpeechStopped?.Invoke(endpointLatencyMs, metrics, smartTurnProbe);
         }
+
+        lock (_stateLock)
+            StartPendingCommitSlotDeadlineLocked(token);
     }
 
     private string BuildSessionUpdateJson()
