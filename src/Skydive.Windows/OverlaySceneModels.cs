@@ -99,13 +99,15 @@ internal sealed record HighlightSceneItem(
     double X2,
     double Y2,
     string? Label,
-    string? Color);
+    string? Color,
+    nint DisplayHandle);
 
 internal sealed record CardSceneItem(
     string Id,
     string Title,
     string Body,
-    string? Badge);
+    string? Badge,
+    nint DisplayHandle);
 
 internal sealed record LabelSceneItem(
     string Id,
@@ -131,7 +133,9 @@ internal sealed record LabelSceneItem(
     double DesktopWidth = 1280,
     double DesktopHeight = 720,
     nint? DisplayHandle = null,
-    bool IsStreaming = false)
+    bool IsStreaming = false,
+    string? PersistentName = null,
+    bool HasAutoContrast = false)
 {
     public FloatingLabelSource Source => IsInkText ? FloatingLabelSource.Ink : FloatingLabelSource.Drawing;
 
@@ -177,13 +181,34 @@ internal sealed record PlatterSceneItem(
     string? Tint,
     double CornerRadius,
     string? CanvasId,
-    nint? DisplayHandle = null)
+    nint? DisplayHandle = null,
+    int? OwnerPid = null)
 {
     public GlassPlatterSemanticKey SemanticKey =>
         GlassPlatterSemanticKey.Create(Id, CanvasId, DisplayHandle);
 
     public OverlayRect ScreenBounds =>
         new OverlayRect(X1, Y1, Math.Max(0, X2 - X1), Math.Max(0, Y2 - Y1)).Standardized();
+
+    public bool Replaces(PlatterSceneItem previous)
+    {
+        if (CanvasId is not null || previous.CanvasId is not null || DisplayHandle != previous.DisplayHandle)
+            return false;
+
+        bool sameOwner = InkTextLayout.IsAttachmentVisible(previous.OwnerPid, OwnerPid);
+        var old = previous.ScreenBounds;
+        var current = ScreenBounds;
+        if (SemanticKey == previous.SemanticKey)
+            return !sameOwner || old != current;
+        if (!sameOwner || old.Intersect(current) is not { } overlap)
+            return false;
+
+        double intersection = overlap.Width * overlap.Height;
+        double oldArea = old.Width * old.Height;
+        double newArea = current.Width * current.Height;
+        return intersection >= 0.30 * (oldArea + newArea - intersection) ||
+               intersection >= 0.85 * Math.Min(oldArea, newArea);
+    }
 
     public InkClosePlatterDescriptor ToCloseDescriptor() =>
         new(Id, ScreenBounds, DisplayHandle);

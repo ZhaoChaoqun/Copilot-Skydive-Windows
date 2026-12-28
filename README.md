@@ -26,6 +26,8 @@
 
 ## 快速上手
 
+**v1.39 多屏标注与答案卡**：同一屏幕上，新答案卡与旧卡大幅重叠时，会一起替换旧底板和专属文字。更改同一张卡的颜色或圆角不会删除文字。不同应用的卡片不会仅因位置相同而互相替换。每块屏幕和每个白板独立计算标注上限。新一轮提问会清理临时回复，保留具名 `ink text1`。模型发出 `clear` 只清当前屏的桌面标注；空闲时双击 `Esc` 清除所有屏幕的桌面标注，保留白板。显式 `clear all` 连白板一起清除。
+
 **v1.38 输入与截图**：输入长文本时，Skydive 会在每个 Unicode 分块、计算器按键及同批后续提交前核对目标窗口。焦点丢失时停止后续输入，不自动重放已发出的部分。Windows 搜索必须取得查询焦点后才允许输入。模型收到的截图不再绘制红十字，旧的 `SKYDIVE_POINTER_MARKER` 配置不再生效；实际落点通过 `Last pointer` 文本提示传递，不影响本地点击特效。快速按键后只在等待期间读取 WGC 缩略图：无明显动作时至少观察 95 毫秒，出现动作后可在下一张稳定帧提前结束，快速检测上限为 120 毫秒。
 
 **v1.37 语音续说与锁屏**：连续讲话时最多合并前 4 段尚未执行的内容。超过 15 秒没有有效语音就丢弃，每段最多保留 30 秒；仅检测到声音不会延长时间。后一句已提交时，迟到的前一句不会再单独执行。锁屏或切断会话时，Skydive 停止语音和当前任务，丢弃待处理的语音和截图缓存；解锁后需手动重新打开麦克风。已在运行的任务仍保留语音打断、操作确认和物理接管保护。
@@ -45,7 +47,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.38.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.38.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.39.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.39.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -78,6 +80,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.38.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.38.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.39.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.39.0-win-x64
 ```

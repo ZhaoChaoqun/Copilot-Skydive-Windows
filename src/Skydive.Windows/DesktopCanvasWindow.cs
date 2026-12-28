@@ -180,6 +180,7 @@ public sealed class DesktopCanvasWindow : Window
     /// Raised when a live streaming <c>ink text1</c> pill is dismissed by user hover-close or click (PR #50).
     /// </summary>
     public event Action<string>? StreamingInkTextDismissed;
+    internal event Action<nint, IReadOnlySet<string>>? DesktopInkRemoved;
 
     /// <summary>
     /// Active captured display handle used to scope desktop shapes, labels, and platters per display
@@ -306,6 +307,16 @@ public sealed class DesktopCanvasWindow : Window
         return true;
     }
 
+    internal (string? Color, string? Background)? GetCachedInkContrast(
+        string id, string? canvasId, int? ownerPid)
+    {
+        var key = FloatingLabelSemanticKey.Create(FloatingLabelSource.Ink, id, canvasId,
+            canvasId is null ? _activeDisplayHandle : null);
+        var prior = _labels.LastOrDefault(l => l.HasAutoContrast && l.SemanticKey == key &&
+            InkTextLayout.IsAttachmentVisible(l.AttachedAppPid, ownerPid));
+        return prior is null ? null : (prior.Color, prior.Background);
+    }
+
     internal bool TryFindOverlappingDesktopInkContrast(
         double pictureX,
         double pictureY,
@@ -315,6 +326,7 @@ public sealed class DesktopCanvasWindow : Window
         double pictureWidth,
         nint? displayHandle,
         string? excludeId,
+        int? ownerPid,
         out (string? Color, string? Background) inherited)
     {
         (string? Color, string? Background) found = default;
@@ -327,7 +339,8 @@ public sealed class DesktopCanvasWindow : Window
                 var existing = _labels[i];
                 if (!existing.IsInkText || existing.IsStreaming || !string.IsNullOrWhiteSpace(existing.CanvasId))
                     continue;
-                if (!IsLabelVisibleForActiveApp(existing) || !IsLabelVisibleForActiveDisplay(existing))
+                if (!InkTextLayout.IsAttachmentVisible(existing.AttachedAppPid, ownerPid) ||
+                    !IsLabelVisibleForActiveApp(existing) || !IsLabelVisibleForActiveDisplay(existing))
                     continue;
                 if (!string.IsNullOrWhiteSpace(excludeId) &&
                     string.Equals(existing.Id, excludeId, StringComparison.OrdinalIgnoreCase))
@@ -488,156 +501,85 @@ public sealed class DesktopCanvasWindow : Window
         bool explicitDisplay = exactDisplayMatch || (displayHandle is { } d && d != 0);
         nint scopedDisplay = displayHandle is { } dh && dh != 0 ? dh : (exactDisplayMatch ? 0 : _activeDisplayHandle);
 
-        int matchIndex = -1;
-        for (int i = _platters.Count - 1; i >= 0; i--)
-        {
-            var p = _platters[i];
-            if (!string.IsNullOrWhiteSpace(p.CanvasId))
-                continue;
-            if (!string.Equals(p.Id, trimmed, StringComparison.OrdinalIgnoreCase))
-                continue;
-            if (exactDisplayMatch)
-            {
-                // PR #129 R2 P2 #2: Strict full semantic key match including null/0 (unbound platter never steals display-bound sibling).
-                nint pDisp = p.DisplayHandle ?? 0;
-                if (pDisp == scopedDisplay)
-                {
-                    matchIndex = i;
-                    break;
-                }
-            }
-            else if (explicitDisplay)
-            {
-                if (p.DisplayHandle == scopedDisplay)
-                {
-                    matchIndex = i;
-                    break;
-                }
-            }
-            else if (scopedDisplay == 0 || p.DisplayHandle == scopedDisplay || p.DisplayHandle is null or 0)
-            {
-                matchIndex = i;
-                break;
-            }
-        }
-
-        if (matchIndex < 0 && !explicitDisplay)
-        {
-            for (int i = _platters.Count - 1; i >= 0; i--)
-            {
-                var p = _platters[i];
-                if (string.IsNullOrWhiteSpace(p.CanvasId) &&
-                    string.Equals(p.Id, trimmed, StringComparison.OrdinalIgnoreCase))
-                {
-                    matchIndex = i;
-                    break;
-                }
-            }
-        }
-
-        if (matchIndex < 0)
+        bool Matches(PlatterSceneItem p) =>
+            p.CanvasId is null && string.Equals(p.Id, trimmed, StringComparison.OrdinalIgnoreCase);
+        var target = _platters.FindLast(p => Matches(p) && (p.DisplayHandle ?? 0) == scopedDisplay);
+        if (target is null && !explicitDisplay)
+            target = _platters.FindLast(Matches);
+        if (target is null)
             return (false, (IReadOnlyList<string>)Array.Empty<string>(), (IReadOnlyList<string>)Array.Empty<string>());
 
-        var targetPlatter = _platters[matchIndex];
-        nint effectiveDisplay = targetPlatter.DisplayHandle is { } td && td != 0 ? td : (exactDisplayMatch ? 0 : scopedDisplay);
-        OverlayRect targetRect = targetPlatter.ScreenBounds;
+        var removed = RemoveDesktopPlattersOnUi([target], replacing: false);
+        CommitSceneChangeOnUi();
+        NotifyRemovedInkOnUi(removed);
+        return (true, (IReadOnlyList<string>)removed.Select(l => l.Id).ToArray(),
+            (IReadOnlyList<string>)removed.Where(l => l.IsStreaming).Select(l => l.Id).ToArray());
+    });
 
-        bool SameDisplay(nint? itemDisplay) =>
-            exactDisplayMatch
-                ? (itemDisplay ?? 0) == effectiveDisplay
-                : (effectiveDisplay == 0
-                    ? true
-                    : (explicitDisplay
-                        ? itemDisplay == effectiveDisplay
-                        : (itemDisplay is null or 0 || itemDisplay.Value == effectiveDisplay)));
-
-        var survivingPlatterRects = new List<OverlayRect>();
-        var allPlatterRects = new List<OverlayRect>();
-        for (int i = 0; i < _platters.Count; i++)
-        {
-            var p = _platters[i];
-            if (!string.IsNullOrWhiteSpace(p.CanvasId) || !SameDisplay(p.DisplayHandle))
-                continue;
-            var r = p.ScreenBounds;
-            allPlatterRects.Add(r);
-            if (i != matchIndex)
-                survivingPlatterRects.Add(r);
-        }
-
-        double dpiScale = GetActiveMonitorDpiScaleOnUi(effectiveDisplay);
+    private List<LabelSceneItem> RemoveDesktopPlattersOnUi(List<PlatterSceneItem> victims, bool replacing)
+    {
+        // Decide membership against the old scene. Neither another victim nor the incoming card protects a label.
+        nint? display = victims[0].DisplayHandle;
+        var before = _platters.Where(p => p.CanvasId is null && p.DisplayHandle == display).ToArray();
+        var surviving = before.Except(victims).ToArray();
+        var allPlatterRects = before.Select(p => p.ScreenBounds).ToArray();
+        double dpiScale = GetActiveMonitorDpiScaleOnUi(display ?? 0);
         var displayBounds = GetActiveDisplayOverlayBoundsPhysicalOnUi();
         var workArea = GetActiveDisplayWorkAreaOverlayPhysicalOnUi();
 
         bool ShouldRemoveLabel(LabelSceneItem label)
         {
-            if (!string.IsNullOrWhiteSpace(label.CanvasId) || !SameDisplay(label.DisplayHandle))
+            if (label.CanvasId is not null || label.DisplayHandle != display ||
+                (replacing && label.PersistentName is not null))
                 return false;
 
             var desc = label.ToCloseDescriptor();
             var labelBounds = InkCloseHitTester.EstimatedLabelBounds(desc, displayBounds, dpiScale, workArea, allPlatterRects);
             var anchor = new OverlayPoint(desc.AnchorX, desc.AnchorY);
-
-            if (!InkCloseHitTester.PlatterContainsLabel(targetRect, anchor, labelBounds, dpiScale))
-                return false;
-
-            for (int s = 0; s < survivingPlatterRects.Count; s++)
-            {
-                if (InkCloseHitTester.PlatterContainsLabel(survivingPlatterRects[s], anchor, labelBounds, dpiScale))
-                    return false;
-            }
-            return true;
+            bool Contains(PlatterSceneItem card) =>
+                InkTextLayout.IsAttachmentVisible(card.OwnerPid, label.AttachedAppPid) &&
+                InkCloseHitTester.PlatterContainsLabel(card.ScreenBounds, anchor, labelBounds, dpiScale);
+            return victims.Any(old => Contains(old) && !surviving.Any(other =>
+                InkTextLayout.IsAttachmentVisible(old.OwnerPid, other.OwnerPid) && Contains(other)));
         }
 
         var removedLabels = new List<LabelSceneItem>();
-        var removedLabelIds = new List<string>();
-        var removedStreamingIds = new List<string>();
-        var removedIdSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        for (int i = _labels.Count - 1; i >= 0; i--)
+        void Prune(List<LabelSceneItem> labels)
         {
-            var label = _labels[i];
-            if (!ShouldRemoveLabel(label))
-                continue;
-
-            removedLabels.Add(label);
-            removedLabelIds.Add(label.Id);
-            removedIdSet.Add(label.Id);
-            if (label.IsStreaming)
-                removedStreamingIds.Add(label.Id);
-            _animatedLabelKeys.Remove(label.SemanticKey);
-            _labelAppearTimesSec.Remove(label.SemanticKey);
-            _labels.RemoveAt(i);
-        }
-
-        // PR #129 R2 P1 #4: Decide stashed formal label removal STRICTLY via ShouldRemoveLabel(prior)
-        // (never by bare prior.Id match, which could delete a same-ID Canvas, cross-display, or survivor-protected label!).
-        if (_stashedFormalLabelsByStreamingId.Count > 0)
-        {
-            foreach (string key in _stashedFormalLabelsByStreamingId.Keys.ToArray())
+            labels.RemoveAll(label =>
             {
-                var stashed = _stashedFormalLabelsByStreamingId[key];
-                for (int j = stashed.Count - 1; j >= 0; j--)
-                {
-                    var prior = stashed[j];
-                    if (ShouldRemoveLabel(prior))
-                    {
-                        if (removedIdSet.Add(prior.Id))
-                            removedLabelIds.Add(prior.Id);
-                        stashed.RemoveAt(j);
-                    }
-                }
-                if (stashed.Count == 0)
-                    _stashedFormalLabelsByStreamingId.Remove(key);
-            }
+                if (!ShouldRemoveLabel(label))
+                    return false;
+                removedLabels.Add(label);
+                _animatedLabelKeys.Remove(label.SemanticKey);
+                _labelAppearTimesSec.Remove(label.SemanticKey);
+                return true;
+            });
         }
 
-        _platters.RemoveAt(matchIndex);
-        if (removedLabels.Count > 0)
+        Prune(_labels);
+        if (!replacing)
             StartExitForLabelsOnUi(removedLabels);
-        CommitSceneChangeOnUi();
+        foreach (string key in _stashedFormalLabelsByStreamingId.Keys.ToArray())
+        {
+            var stashed = _stashedFormalLabelsByStreamingId[key];
+            Prune(stashed);
+            if (stashed.Count == 0)
+                _stashedFormalLabelsByStreamingId.Remove(key);
+        }
+        foreach (var preview in removedLabels.Where(l => l.IsStreaming))
+            RestoreStashedFormalLabelsOnUi(preview.Id);
+        _platters.RemoveAll(victims.Contains);
+        return removedLabels;
+    }
 
-        return (true, (IReadOnlyList<string>)removedLabelIds, (IReadOnlyList<string>)removedStreamingIds);
-    });
+    private void NotifyRemovedInkOnUi(List<LabelSceneItem> removed)
+    {
+        foreach (var group in removed.Where(l => l.IsInkText && l.CanvasId is null).GroupBy(l => l.DisplayHandle ?? 0))
+            DesktopInkRemoved?.Invoke(group.Key, group.Select(l => l.Id).ToHashSet(StringComparer.OrdinalIgnoreCase));
+        foreach (var preview in removed.Where(l => l.IsStreaming))
+            StreamingInkTextDismissed?.Invoke(preview.Id);
+    }
 
     public IReadOnlySet<string> GetOpenCanvasIds() => RunOnUi(() =>
     {
@@ -677,23 +619,23 @@ public sealed class DesktopCanvasWindow : Window
     /// desktop stashed streaming labels, click ripples) while strictly preserving open floating Canvas windows
     /// and all Canvas-owned shapes/labels/platters (macOS PR #129).
     /// </summary>
-    public (bool Changed, IReadOnlyList<string> RemovedLabelIds, IReadOnlyList<string> RemovedStreamingIds) ClearDesktopAnnotationsPreservingCanvases() => RunOnUi(() =>
+    public (bool Changed, IReadOnlyList<string> RemovedLabelIds, IReadOnlyList<string> RemovedStreamingIds) ClearDesktopAnnotationsPreservingCanvases()
     {
-        var openCanvasIds = new HashSet<string>(_canvases.Select(static c => c.Id), StringComparer.OrdinalIgnoreCase);
-        static bool IsPreserved(string? canvasId, HashSet<string> open) =>
-            !string.IsNullOrWhiteSpace(canvasId) && open.Contains(canvasId.Trim());
+        var result = ClearDesktopAnnotations(null);
+        return (result.Changed, result.RemovedLabelIds, result.RemovedStreamingIds);
+    }
 
-        bool changed = false;
-        if (_highlights.Count > 0)
-        {
-            _highlights.Clear();
-            changed = true;
-        }
-        if (_cards.Count > 0)
-        {
-            _cards.Clear();
-            changed = true;
-        }
+    internal (bool Changed, int Removed, IReadOnlyList<string> RemovedLabelIds, IReadOnlyList<string> RemovedStreamingIds)
+        ClearDesktopAnnotations(nint? displayHandle) => RunOnUi(() =>
+    {
+        var openCanvasIds = GetOpenCanvasIds();
+        bool IsTarget(nint? display) => displayHandle is null || (display ?? 0) == displayHandle;
+        bool ShouldClear(string? canvasId, nint? display) =>
+            IsTarget(display) && (canvasId is null || !openCanvasIds.Contains(canvasId));
+        bool ClearShape(ShapeSceneItem shape) => ShouldClear(shape.CanvasId, shape.DisplayHandle);
+        int removed = _highlights.RemoveAll(h => IsTarget(h.DisplayHandle)) +
+                      _cards.RemoveAll(c => IsTarget(c.DisplayHandle));
+        bool changed = removed > 0;
 
         var removedLabels = new List<LabelSceneItem>();
         var removedLabelIds = new List<string>();
@@ -701,7 +643,7 @@ public sealed class DesktopCanvasWindow : Window
         for (int i = _labels.Count - 1; i >= 0; i--)
         {
             var label = _labels[i];
-            if (!IsPreserved(label.CanvasId, openCanvasIds))
+            if (ShouldClear(label.CanvasId, label.DisplayHandle))
             {
                 removedLabels.Add(label);
                 removedLabelIds.Add(label.Id);
@@ -720,7 +662,7 @@ public sealed class DesktopCanvasWindow : Window
             {
                 var stashed = _stashedFormalLabelsByStreamingId[key];
                 int before = stashed.Count;
-                stashed.RemoveAll(l => !IsPreserved(l.CanvasId, openCanvasIds));
+                stashed.RemoveAll(l => ShouldClear(l.CanvasId, l.DisplayHandle));
                 if (stashed.Count != before)
                     changed = true;
                 if (stashed.Count == 0)
@@ -728,13 +670,12 @@ public sealed class DesktopCanvasWindow : Window
             }
         }
 
-        if (_shapes.RemoveAll(s => !IsPreserved(s.CanvasId, openCanvasIds)) > 0)
+        removed += removedLabels.Count + _shapes.RemoveAll(ClearShape) +
+                   _platters.RemoveAll(p => ShouldClear(p.CanvasId, p.DisplayHandle));
+        if (removed > 0)
             changed = true;
 
-        if (_platters.RemoveAll(p => !IsPreserved(p.CanvasId, openCanvasIds)) > 0)
-            changed = true;
-
-        if (_shapeClipboard.RemoveAll(s => !IsPreserved(s.CanvasId, openCanvasIds)) > 0)
+        if (_shapeClipboard.RemoveAll(ClearShape) > 0)
             changed = true;
 
         // PR #129 R2 P2 #4: Filter undo stack by full geometry/style/arc fingerprint and retain ALL intermediate
@@ -746,7 +687,7 @@ public sealed class DesktopCanvasWindow : Window
             static string ShapeSignature(ShapeSceneItem s)
             {
                 var sb = new System.Text.StringBuilder(80);
-                sb.Append(s.Id).Append('|').Append(s.Kind).Append('|').Append(s.CanvasId ?? string.Empty)
+                sb.Append(s.DisplayHandle ?? 0).Append('|').Append(s.Id).Append('|').Append(s.Kind).Append('|').Append(s.CanvasId ?? string.Empty)
                   .Append('|').Append(s.Color ?? string.Empty).Append('|').Append(s.Fill ?? string.Empty)
                   .Append('|').Append(s.StrokeWidth.ToString("G9", System.Globalization.CultureInfo.InvariantCulture))
                   .Append('|').Append(s.Radius?.ToString("G9", System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty)
@@ -765,7 +706,7 @@ public sealed class DesktopCanvasWindow : Window
             string? prevKey = null;
             for (int i = snapshots.Length - 1; i >= 0; i--)
             {
-                var filtered = snapshots[i].Where(s => IsPreserved(s.CanvasId, openCanvasIds)).ToList();
+                var filtered = snapshots[i].Where(s => !ClearShape(s)).ToList();
                 if (filtered.Count != snapshots[i].Count)
                     changed = true;
                 string key = SnapshotKey(filtered);
@@ -781,7 +722,7 @@ public sealed class DesktopCanvasWindow : Window
                 _shapeUndoStack.Push(snap);
         }
 
-        if (_clickEffectLayer.HasActiveRipples)
+        if (displayHandle is null && _clickEffectLayer.HasActiveRipples)
         {
             _clickEffectLayer.Clear();
             changed = true;
@@ -793,7 +734,7 @@ public sealed class DesktopCanvasWindow : Window
         if (changed)
             CommitSceneChangeOnUi();
 
-        return (changed, (IReadOnlyList<string>)removedLabelIds, (IReadOnlyList<string>)removedStreamingIds);
+        return (changed, removed, (IReadOnlyList<string>)removedLabelIds, (IReadOnlyList<string>)removedStreamingIds);
     });
 
     /// <summary>
@@ -1033,7 +974,7 @@ public sealed class DesktopCanvasWindow : Window
     private void OnInkCloseLabelDismissedWithSourceAndDisplayOnUi(string labelId, FloatingLabelSource? source, nint? displayHandle)
     {
         // PR #109 R1 P1 + PR #129 R1 P2 #3: ALWAYS route through OverlayPresenter subscriber first carrying composite
-        // `(labelId, source, displayHandle)` so InkLayerEngine + _pillContrastCache + DesktopCanvasWindow stay SSOT!
+        // `(labelId, source, displayHandle)` so the ink engine and the rendered scene stay in sync.
         if (LabelDismissedWithSourceAndDisplay is { } dispSourced)
         {
             dispSourced(labelId, source, displayHandle);
@@ -1056,19 +997,22 @@ public sealed class DesktopCanvasWindow : Window
         OverlayCollectionReconciler.Reconcile(
             _shapes.Where(IsShapeVisibleForActiveDisplay).ToArray(),
             static s => s.SemanticKey,
-            OverlayCollectionReconciler.MaxDrawnShapes);
+            OverlayCollectionReconciler.MaxDrawnShapes,
+            static key => (key.CanvasId, key.DisplayHandle));
 
     private IReadOnlyList<LabelSceneItem> GetReconciledVisibleLabelsOnUi() =>
         OverlayCollectionReconciler.Reconcile(
             _labels.Where(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)).ToArray(),
             static l => l.SemanticKey,
-            OverlayCollectionReconciler.MaxFloatingLabels);
+            OverlayCollectionReconciler.MaxFloatingLabels,
+            static key => (key.CanvasId, key.DisplayHandle));
 
     private IReadOnlyList<PlatterSceneItem> GetReconciledVisiblePlattersOnUi() =>
         OverlayCollectionReconciler.Reconcile(
             _platters.Where(IsPlatterVisibleForActiveDisplay).ToArray(),
             static p => p.SemanticKey,
-            OverlayCollectionReconciler.MaxGlassPlatters);
+            OverlayCollectionReconciler.MaxGlassPlatters,
+            static key => (key.CanvasId, key.DisplayHandle));
 
     private IReadOnlyList<InkCloseShapeDescriptor> GetVisibleDesktopShapeDescriptorsOnUi()
     {
@@ -1177,16 +1121,16 @@ public sealed class DesktopCanvasWindow : Window
         double y2 = Math.Max(action.Y1, action.Y2);
 
         string id = string.IsNullOrWhiteSpace(action.Id) ? $"hl-{_nextHighlightSeq++}" : action.Id.Trim();
-        var item = new HighlightSceneItem(id, x1, y1, x2, y2, action.Label, action.Color);
+        var item = new HighlightSceneItem(id, x1, y1, x2, y2, action.Label, action.Color, _activeDisplayHandle);
 
-        int existingIndex = _highlights.FindIndex(h => string.Equals(h.Id, id, StringComparison.OrdinalIgnoreCase));
+        int existingIndex = _highlights.FindIndex(h => h.DisplayHandle == _activeDisplayHandle &&
+            string.Equals(h.Id, id, StringComparison.OrdinalIgnoreCase));
         if (existingIndex >= 0)
             _highlights[existingIndex] = item;
         else
         {
             _highlights.Add(item);
-            while (_highlights.Count > MaxHighlights)
-                _highlights.RemoveAt(0);
+            TrimCanonicalListByActiveScope(_highlights, h => h.DisplayHandle == _activeDisplayHandle, MaxHighlights);
         }
 
         CommitSceneChangeOnUi(persistentChanged: false);
@@ -1205,16 +1149,16 @@ public sealed class DesktopCanvasWindow : Window
     public string ShowCard(ShowCardAction action) => RunOnUi(() =>
     {
         string id = string.IsNullOrWhiteSpace(action.Id) ? $"card-{_nextCardSeq++}" : action.Id.Trim();
-        var item = new CardSceneItem(id, action.Title ?? string.Empty, action.Body ?? string.Empty, action.Badge);
+        var item = new CardSceneItem(id, action.Title ?? string.Empty, action.Body ?? string.Empty, action.Badge, _activeDisplayHandle);
 
-        int existingIndex = _cards.FindIndex(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
+        int existingIndex = _cards.FindIndex(c => c.DisplayHandle == _activeDisplayHandle &&
+            string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
         if (existingIndex >= 0)
             _cards[existingIndex] = item;
         else
         {
             _cards.Add(item);
-            while (_cards.Count > MaxCards)
-                _cards.RemoveAt(0);
+            TrimCanonicalListByActiveScope(_cards, c => c.DisplayHandle == _activeDisplayHandle, MaxCards);
         }
 
         CommitSceneChangeOnUi();
@@ -1235,6 +1179,8 @@ public sealed class DesktopCanvasWindow : Window
         for (int i = _canvases.Count - 1; i >= 0; i--)
         {
             var c = _canvases[i];
+            if (!MatchesActiveDisplay(c.DisplayHandle, null))
+                continue;
             if (physX >= c.X && physX <= c.X + c.Width && physY >= c.Y && physY <= c.Y + c.Height)
                 return c.Id;
         }
@@ -1253,7 +1199,9 @@ public sealed class DesktopCanvasWindow : Window
         double desktopTop = 0,
         double desktopWidth = 1280,
         double desktopHeight = 720,
-        bool isStreaming = false) => RunOnUi(() =>
+        bool isStreaming = false,
+        string? persistentName = null,
+        bool hasAutoContrast = false) => RunOnUi(() =>
     {
         string id = string.IsNullOrWhiteSpace(action.Id) ? $"label-{_nextLabelSeq++}" : action.Id.Trim();
         string? effectiveCanvasId = !string.IsNullOrWhiteSpace(action.CanvasId)
@@ -1295,8 +1243,11 @@ public sealed class DesktopCanvasWindow : Window
             deskW,
             deskH,
             DisplayHandle: effectiveCanvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null,
-            IsStreaming: isStreaming);
+            IsStreaming: isStreaming,
+            PersistentName: persistentName,
+            HasAutoContrast: hasAutoContrast);
 
+        var discarded = new List<LabelSceneItem>();
         // PR #25 + #50: overlap replacement for `ink text1` entries using estimated picture-space pill bounds.
         // While streaming (`isStreaming == true`), stash overlapping formal committed labels rather than deleting them
         // permanently so cancelling/aborting before finalization restores prior formal labels cleanly!
@@ -1317,16 +1268,26 @@ public sealed class DesktopCanvasWindow : Window
                     continue;
                 if (existing.CanvasId is null && existing.DisplayHandle != item.DisplayHandle)
                     continue;
+                if (!InkTextLayout.IsAttachmentVisible(existing.AttachedAppPid, item.AttachedAppPid))
+                    continue;
+                if (existing.PersistentName is { } name &&
+                    (isStreaming || !string.Equals(name, item.PersistentName, StringComparison.OrdinalIgnoreCase)))
+                    continue;
 
                 var existingBounds = InkTextLayout.EstimatePictureBounds(
                     existing.PictureX, existing.PictureY, existing.Text, existing.PictureFontSize, existing.BackgroundEnabled, existing.PictureWidth);
-                if (existingBounds.Intersects(newBounds))
+                if (existing.PersistentName is not null || existingBounds.Intersects(newBounds))
                 {
                     if (isStreaming && !existing.IsStreaming)
                     {
                         stash ??= [];
                         if (!stash.Any(s => s.SemanticKey == existing.SemanticKey))
                             stash.Add(existing);
+                    }
+                    else
+                    {
+                        discarded.Add(existing);
+                        _labelAppearTimesSec.Remove(existing.SemanticKey);
                     }
                     _animatedLabelKeys.Remove(existing.SemanticKey);
                     _labels.RemoveAt(i);
@@ -1362,9 +1323,18 @@ public sealed class DesktopCanvasWindow : Window
         _labels.Add(item);
         // Codex R2 P1: Streaming previews must NEVER evict committed formal labels at the 48-label cap!
         if (!isStreaming)
-            TrimCanonicalListByActiveScope(_labels, l => !l.IsStreaming && IsLabelVisibleForActiveDisplay(l), OverlayCollectionReconciler.MaxFloatingLabels);
+            TrimCanonicalListByActiveScope(_labels, l => !l.IsStreaming &&
+                SameScope(l.CanvasId, l.DisplayHandle, item.CanvasId, item.DisplayHandle),
+                OverlayCollectionReconciler.MaxFloatingLabels, evicted =>
+                {
+                    _animatedLabelKeys.Remove(evicted.SemanticKey);
+                    _labelAppearTimesSec.Remove(evicted.SemanticKey);
+                    discarded.Add(evicted);
+                });
 
         CommitSceneChangeOnUi();
+        if (discarded.Count > 0)
+            NotifyRemovedInkOnUi(discarded);
         return id;
     });
 
@@ -1434,15 +1404,14 @@ public sealed class DesktopCanvasWindow : Window
     }
 
     /// <summary>
-    /// Clears stale desktop-scoped `ink text1` entries across all displays while preserving non-text strokes,
-    /// regular labels, and canvas-scoped `ink text1` entries (PR #25). Removed desktop pills exit via 67ms wipe.
+    /// Retires transient turn replies on every display. Named ink and canvas contents are not turn replies.
     /// </summary>
     public IReadOnlyList<string> ClearDesktopInkTexts() => RunOnUi(() =>
     {
         foreach (string key in _stashedFormalLabelsByStreamingId.Keys.ToArray())
         {
             var keptStashed = _stashedFormalLabelsByStreamingId[key]
-                .Where(static l => !l.IsInkText || !string.IsNullOrWhiteSpace(l.CanvasId))
+                .Where(static l => !l.IsInkText || l.PersistentName is not null || l.CanvasId is not null)
                 .ToList();
             if (keptStashed.Count == 0)
                 _stashedFormalLabelsByStreamingId.Remove(key);
@@ -1450,7 +1419,7 @@ public sealed class DesktopCanvasWindow : Window
                 _stashedFormalLabelsByStreamingId[key] = keptStashed;
         }
 
-        var departing = _labels.Where(static l => l.IsInkText && string.IsNullOrWhiteSpace(l.CanvasId)).ToList();
+        var departing = _labels.Where(static l => l.IsInkText && l.PersistentName is null && l.CanvasId is null).ToList();
         if (departing.Count == 0)
             return (IReadOnlyList<string>)Array.Empty<string>();
 
@@ -1480,7 +1449,7 @@ public sealed class DesktopCanvasWindow : Window
         for (int i = _labels.Count - 1; i >= 0; i--)
         {
             var entry = _labels[i];
-            if (!entry.IsInkText || !string.IsNullOrWhiteSpace(entry.CanvasId))
+            if (!entry.IsInkText || entry.CanvasId is not null || !IsLabelVisibleForActiveDisplay(entry))
                 continue;
             if (!InkTextLayout.IsAttachmentVisible(entry.AttachedAppPid, _activeExternalAppPid))
                 continue;
@@ -1546,7 +1515,7 @@ public sealed class DesktopCanvasWindow : Window
 
     internal IReadOnlyList<string> GetVisibleDesktopInkLabelTexts() => RunOnUi(() =>
         _labels
-            .Where(l => l.IsInkText && string.IsNullOrWhiteSpace(l.CanvasId) &&
+            .Where(l => l.IsInkText && l.CanvasId is null && IsLabelVisibleForActiveDisplay(l) &&
                         InkTextLayout.IsAttachmentVisible(l.AttachedAppPid, _activeExternalAppPid))
             .Select(static l => l.Text)
             .ToArray());
@@ -1615,13 +1584,15 @@ public sealed class DesktopCanvasWindow : Window
         _shapes.Add(item);
         // Codex R2 P1: Unclosed active gesture previews must NEVER evict committed shapes at the 512 cap!
         if (!isPreview)
-            TrimCanonicalListByActiveScope(_shapes, IsShapeVisibleForActiveDisplay, OverlayCollectionReconciler.MaxDrawnShapes);
+            TrimCanonicalListByActiveScope(_shapes,
+                s => SameScope(s.CanvasId, s.DisplayHandle, item.CanvasId, item.DisplayHandle),
+                OverlayCollectionReconciler.MaxDrawnShapes);
 
         CommitSceneChangeOnUi();
         return id;
     });
 
-    public string AddPlatter(PlatterAction action) => RunOnUi(() =>
+    public string AddPlatter(PlatterAction action, int? ownerPid = null) => RunOnUi(() =>
     {
         double x1 = Math.Min(action.X1, action.X2);
         double y1 = Math.Min(action.Y1, action.Y2);
@@ -1640,19 +1611,31 @@ public sealed class DesktopCanvasWindow : Window
             action.Tint,
             corner,
             platterCanvasId,
-            DisplayHandle: platterCanvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null);
+            DisplayHandle: platterCanvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null,
+            OwnerPid: platterCanvasId is null ? ownerPid : null);
 
-        int existingIndex = _platters.FindIndex(p => p.SemanticKey == item.SemanticKey);
-        if (existingIndex >= 0)
-            _platters.RemoveAt(existingIndex);
+        bool InScope(PlatterSceneItem p) => SameScope(p.CanvasId, p.DisplayHandle, item.CanvasId, item.DisplayHandle);
+        var victims = _platters.FindAll(item.Replaces);
+        if (item.CanvasId is null && victims.Count == 0 && !_platters.Any(p => p.SemanticKey == item.SemanticKey) &&
+            _platters.Count(InScope) >= OverlayCollectionReconciler.MaxGlassPlatters)
+            victims.Add(_platters.First(InScope));
+
+        var removed = victims.Count > 0 ? RemoveDesktopPlattersOnUi(victims, replacing: true) : null;
+        _platters.RemoveAll(p => p.SemanticKey == item.SemanticKey);
         _platters.Add(item);
-        TrimCanonicalListByActiveScope(_platters, IsPlatterVisibleForActiveDisplay, OverlayCollectionReconciler.MaxGlassPlatters);
+        TrimCanonicalListByActiveScope(_platters, InScope, OverlayCollectionReconciler.MaxGlassPlatters);
 
         CommitSceneChangeOnUi();
+        if (removed is not null)
+            NotifyRemovedInkOnUi(removed);
         return id;
     });
 
-    private static void TrimCanonicalListByActiveScope<T>(List<T> items, Func<T, bool> inActiveScope, int maxCount)
+    private static bool SameScope(string? canvas, nint? display, string? otherCanvas, nint? otherDisplay) =>
+        display == otherDisplay && string.Equals(canvas, otherCanvas, StringComparison.OrdinalIgnoreCase);
+
+    private static void TrimCanonicalListByActiveScope<T>(
+        List<T> items, Func<T, bool> inActiveScope, int maxCount, Action<T>? evicted = null)
     {
         int activeCount = 0;
         for (int i = 0; i < items.Count; i++)
@@ -1668,6 +1651,7 @@ public sealed class DesktopCanvasWindow : Window
         {
             if (inActiveScope(items[i]))
             {
+                evicted?.Invoke(items[i]);
                 items.RemoveAt(i);
                 overflow--;
             }
@@ -2281,15 +2265,18 @@ public sealed class DesktopCanvasWindow : Window
     private bool IsPlatterVisibleForActiveDisplay(PlatterSceneItem platter) =>
         MatchesActiveDisplay(platter.DisplayHandle, platter.CanvasId);
 
+    private bool IsCardVisible(CardSceneItem card) => MatchesActiveDisplay(card.DisplayHandle, null);
+    private bool IsHighlightVisible(HighlightSceneItem highlight) => MatchesActiveDisplay(highlight.DisplayHandle, null);
+
     private bool HasPersistentVisibleItems() =>
-        _cards.Count > 0 ||
+        _cards.Any(IsCardVisible) ||
         _labels.Any(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)) ||
         _shapes.Any(IsShapeVisibleForActiveDisplay) ||
         _platters.Any(IsPlatterVisibleForActiveDisplay) ||
         _canvases.Count > 0;
 
     private bool HasAnyVisibleItems() =>
-        HasPersistentVisibleItems() || _highlights.Count > 0 || _clickEffectLayer.HasActiveRipples;
+        HasPersistentVisibleItems() || _highlights.Any(IsHighlightVisible) || _clickEffectLayer.HasActiveRipples;
 
     private bool IsLabelVisibleForActiveApp(LabelSceneItem label) =>
         !label.IsInkText ||
@@ -2334,8 +2321,8 @@ public sealed class DesktopCanvasWindow : Window
     private void UpdateLeftClickHookOnUi()
     {
         bool needHook = !_isDisposed &&
-                        _labels.Any(l => l.IsInkText && string.IsNullOrWhiteSpace(l.CanvasId) &&
-                                         InkTextLayout.IsAttachmentVisible(l.AttachedAppPid, _activeExternalAppPid));
+                        _labels.Any(l => l.IsInkText && l.CanvasId is null &&
+                                         IsLabelVisibleForActiveDisplay(l) && IsLabelVisibleForActiveApp(l));
         if (needHook)
         {
             if (_mouseHookHandle == nint.Zero)
@@ -2478,11 +2465,11 @@ public sealed class DesktopCanvasWindow : Window
     private void RenderTransientHighlightsOnUi()
     {
         _highlightLayer.Children.Clear();
-        if (_highlights.Count == 0)
+        if (!_highlights.Any(IsHighlightVisible))
             return;
         _transientEffects.EnsureReadyAndSyncBoundsOnUi();
         var (m11, m22) = _transientEffects.GetDeviceToDipScale();
-        foreach (var hl in _highlights)
+        foreach (var hl in _highlights.Where(IsHighlightVisible))
             RenderHighlight(hl, m11, m22);
     }
 
@@ -2563,7 +2550,7 @@ public sealed class DesktopCanvasWindow : Window
 
         // 5. Info cards stack
         _cardLayer.Children.Clear();
-        if (_cards.Count > 0)
+        if (_cards.Any(IsCardVisible))
             RenderCardStack(m11, m22);
     }
 
@@ -3588,7 +3575,7 @@ public sealed class DesktopCanvasWindow : Window
             IsHitTestVisible = false
         };
 
-        foreach (var card in _cards)
+        foreach (var card in _cards.Where(IsCardVisible))
         {
             var container = new Border
             {
@@ -3753,11 +3740,11 @@ public sealed class DesktopCanvasWindow : Window
         if (visibleLabels.Count > 0)
             parts.Add($"labels=[{string.Join(", ", visibleLabels.Take(10).Select(l => l.Id))}{(visibleLabels.Count > 10 ? $",+{visibleLabels.Count - 10}" : string.Empty)}]");
 
-        if (_highlights.Count > 0)
-            parts.Add($"highlights=[{string.Join(", ", _highlights.Select(h => h.Id))}]");
+        if (_highlights.Any(IsHighlightVisible))
+            parts.Add($"highlights=[{string.Join(", ", _highlights.Where(IsHighlightVisible).Select(h => h.Id))}]");
 
-        if (_cards.Count > 0)
-            parts.Add($"cards=[{string.Join(", ", _cards.Select(c => c.Id))}]");
+        if (_cards.Any(IsCardVisible))
+            parts.Add($"cards=[{string.Join(", ", _cards.Where(IsCardVisible).Select(c => c.Id))}]");
 
         _cachedVisibleSummary = parts.Count == 0
             ? string.Empty

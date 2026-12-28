@@ -220,6 +220,23 @@ internal static class V132InkClusterPlatterClearTests
 
         check(hasBgOnly && res.Changed && afterClearEmptyDesktop && canvasStrokesPreserved && canvasTextPreserved && !secondClear.Changed,
             "v1.32 PR#129: InkLayerEngine.ClearDesktopInkAndResetTools clears desktop strokes/texts/bg/tools while preserving open Canvas ink and sealing active Canvas paths");
+
+        var first = engine.CommitFormalText1(100, 300, "Old");
+        var second = engine.CommitFormalText1(260, 300, "Shared");
+        var stream = engine.BeginOrUpdateStreamingText1(Guid.NewGuid(), 100, 300, new string('W', 48));
+        bool bothStashed = engine.Texts.All(t => t.Id != first.Id && t.Id != second.Id);
+        engine.RemoveTextsBySyncIds(new HashSet<string> { first.SyncId, stream.SyncId }, 0, exactDisplayMatch: true);
+        check(bothStashed && engine.Texts.Contains(second) && !engine.Texts.Contains(first) &&
+              !engine.CancelStreamingText1(stream.Id),
+            "Pruning a card restores only the shared label hidden behind its preview, without waiting for cancellation");
+
+        engine.ActiveDisplayHandle = 101;
+        engine.Execute(new InkCommandRequest(InkToolKind.Pen, InkGestureKind.Down, [new InkPoint(10, 20)]));
+        var active = engine.BeginOrUpdateStreamingText1(Guid.NewGuid(), 100, 300, "Active");
+        engine.ClearDesktopInkAndResetTools(preserved, displayHandle: 0);
+        check(engine.Texts.Contains(active) && engine.ActiveTool == InkToolKind.Pen &&
+              engine.GetTexts(0) is [{ CanvasId: "board1" }],
+            "Clearing the unbound desktop is not a wildcard for other displays' live previews and pen gestures");
     }
 
     private static async Task TestAgentSessionClearAndDoubleEscapeAsync(Action<bool, string> check)

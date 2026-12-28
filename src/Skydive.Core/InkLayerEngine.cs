@@ -11,7 +11,9 @@ public sealed record InkTextRecord(
     string? BackgroundColor = null,
     bool ExplicitBackground = false,
     string? CanvasId = null,
-    bool IsStreaming = false)
+    bool IsStreaming = false,
+    int? OwnerPid = null,
+    string? PersistentName = null)
 {
     public string SyncId => FormatSyncId(Id);
 
@@ -361,7 +363,9 @@ public sealed class InkLayerEngine
         double? size = null,
         IReadOnlyList<OverlayRect>? canvasFrames = null,
         string? explicitCanvasId = null,
-        string? explicitBackground = null)
+        string? explicitBackground = null,
+        int? ownerPid = null,
+        string? persistentName = null)
     {
         lock (_gate)
         {
@@ -380,7 +384,9 @@ public sealed class InkLayerEngine
                 BackgroundColor: bg.Color,
                 ExplicitBackground: bg.Explicit,
                 CanvasId: string.IsNullOrWhiteSpace(explicitCanvasId) ? null : explicitCanvasId.Trim(),
-                IsStreaming: true);
+                IsStreaming: true,
+                OwnerPid: ownerPid,
+                PersistentName: persistentName);
 
             var newBounds = entry.EstimatedPictureBounds(_pictureWidth);
             int newCanvasIndex = FindCanvasIndex(canvasFrames, anchor.X, anchor.Y);
@@ -393,7 +399,7 @@ public sealed class InkLayerEngine
             for (int i = state.Texts.Count - 1; i >= 0; i--)
             {
                 var existing = state.Texts[i];
-                if (existing.Id == id)
+                if (existing.Id == id || existing.PersistentName is not null)
                     continue;
                 if (!SameCanvasScope(existing, entry, canvasFrames, newCanvasIndex))
                     continue;
@@ -451,6 +457,7 @@ public sealed class InkLayerEngine
             var state = GetStateLocked();
             try
             {
+                var preview = state.Texts.FirstOrDefault(t => t.Id == id && t.IsStreaming);
                 var committed = CommitFormalText1Locked(
                     existingId: id,
                     x: x,
@@ -461,7 +468,9 @@ public sealed class InkLayerEngine
                     canvasFrames: canvasFrames,
                     explicitCanvasId: explicitCanvasId,
                     explicitBackground: explicitBackground,
-                    state: state);
+                    state: state,
+                    ownerPid: preview?.OwnerPid,
+                    persistentName: preview?.PersistentName);
                 if (_stashedTextsByStreamingId.TryGetValue(display, out var stashMap))
                 {
                     if (stashMap.Remove(id, out var stashedList) && stashedList is { Count: > 0 })
@@ -974,7 +983,9 @@ public sealed class InkLayerEngine
         IReadOnlyList<OverlayRect>? canvasFrames,
         string? explicitCanvasId,
         string? explicitBackground,
-        DisplayInkState state)
+        DisplayInkState state,
+        int? ownerPid = null,
+        string? persistentName = null)
     {
         string trimmed = (text ?? string.Empty).Trim();
         if (trimmed.Length == 0)
@@ -994,14 +1005,18 @@ public sealed class InkLayerEngine
             BackgroundColor: bg.Color,
             ExplicitBackground: bg.Explicit,
             CanvasId: string.IsNullOrWhiteSpace(explicitCanvasId) ? null : explicitCanvasId.Trim(),
-            IsStreaming: false);
+            IsStreaming: false,
+            OwnerPid: ownerPid,
+            PersistentName: persistentName);
 
         var newBounds = entry.EstimatedPictureBounds(_pictureWidth);
         int newCanvasIndex = FindCanvasIndex(canvasFrames, anchor.X, anchor.Y);
         state.Texts.RemoveAll(existing =>
             existing.Id != resolvedId &&
             SameCanvasScope(existing, entry, canvasFrames, newCanvasIndex) &&
-            existing.EstimatedPictureBounds(_pictureWidth).Intersects(newBounds));
+            (existing.PersistentName is { } name
+                ? string.Equals(name, persistentName, StringComparison.OrdinalIgnoreCase)
+                : existing.EstimatedPictureBounds(_pictureWidth).Intersects(newBounds)));
 
         int idx = state.Texts.FindIndex(t => t.Id == resolvedId);
         if (idx >= 0)
@@ -1027,6 +1042,12 @@ public sealed class InkLayerEngine
             if (!state.Texts.Any(t => t.Id == prior.Id))
                 state.Texts.Add(prior);
         }
+    }
+
+    public (bool Enabled, string? Color, bool Explicit) ResolveText1Background(string? color, string? explicitBackground)
+    {
+        lock (_gate)
+            return ResolveText1BackgroundLocked(color, explicitBackground, GetStateLocked());
     }
 
     private static (bool Enabled, string? Color, bool Explicit) ResolveText1BackgroundLocked(
@@ -1071,7 +1092,8 @@ public sealed class InkLayerEngine
         IReadOnlyList<OverlayRect>? canvasFrames,
         int incomingCanvasIndex)
     {
-        if (!string.Equals(existing.CanvasId, incoming.CanvasId, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(existing.CanvasId, incoming.CanvasId, StringComparison.OrdinalIgnoreCase) ||
+            !InkTextLayout.IsAttachmentVisible(existing.OwnerPid, incoming.OwnerPid))
             return false;
         if (canvasFrames is { Count: > 0 })
             return FindCanvasIndex(canvasFrames, existing.AnchorX, existing.AnchorY) == incomingCanvasIndex;
@@ -1126,10 +1148,11 @@ public sealed class InkLayerEngine
 
     /// <summary>
     /// Clears all desktop ink strokes, desktop ink texts, stashed desktop previews, selections, background tint,
-    /// and active ink tools across every display while strictly preserving open floating Canvas strokes and texts
+    /// and active ink tools on one display (or every display for user clear) while preserving open Canvas strokes and texts
     /// whose <c>CanvasId</c> is in <paramref name="preservingCanvasIds"/> (macOS PR #129).
     /// </summary>
-    public InkDesktopClearResult ClearDesktopInkAndResetTools(IReadOnlySet<string>? preservingCanvasIds = null)
+    public InkDesktopClearResult ClearDesktopInkAndResetTools(
+        IReadOnlySet<string>? preservingCanvasIds = null, nint? displayHandle = null)
     {
         lock (_gate)
         {
@@ -1140,6 +1163,9 @@ public sealed class InkLayerEngine
 
             foreach (var (display, st) in _statesByDisplay)
             {
+                if (displayHandle.HasValue && display != displayHandle.Value)
+                    continue;
+
                 if (st.ActiveTool is not null ||
                     st.ActiveStroke is not null ||
                     st.SelectionStartPoint is not null ||
@@ -1249,14 +1275,16 @@ public sealed class InkLayerEngine
                 {
                     continue;
                 }
-                if (st.Texts.RemoveAll(t => string.IsNullOrWhiteSpace(t.CanvasId) && syncIds.Contains(t.SyncId)) > 0)
+                bool Matches(InkTextRecord t) => string.IsNullOrWhiteSpace(t.CanvasId) && syncIds.Contains(t.SyncId);
+                var removedStreams = st.Texts.Where(t => t.IsStreaming && Matches(t)).Select(t => t.Id).ToArray();
+                if (st.Texts.RemoveAll(Matches) > 0)
                     any = true;
                 if (_stashedTextsByStreamingId.TryGetValue(disp, out var stashMap))
                 {
                     var emptyKeys = new List<Guid>();
                     foreach (var (k, list) in stashMap)
                     {
-                        if (list.RemoveAll(t => string.IsNullOrWhiteSpace(t.CanvasId) && syncIds.Contains(t.SyncId)) > 0)
+                        if (list.RemoveAll(Matches) > 0)
                             any = true;
                         if (list.Count == 0)
                             emptyKeys.Add(k);
@@ -1266,6 +1294,9 @@ public sealed class InkLayerEngine
                     if (stashMap.Count == 0)
                         _stashedTextsByStreamingId.Remove(disp);
                 }
+                // A removed preview may also cover a surviving card's label. Restore it only after pruning.
+                foreach (var id in removedStreams)
+                    RestoreStashedFormalTextsLocked(id, disp, st);
             }
             return any;
         }

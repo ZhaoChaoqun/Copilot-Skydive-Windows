@@ -1684,8 +1684,7 @@ public sealed partial class AgentSession : IDisposable
             lock (_turnControlGate)
                 _activeTurnTaskId = turnTaskId;
 
-            // PR #25: auto-clear stale desktop-scoped `ink text1` pills across all displays on every new turn
-            // while preserving non-text strokes and canvas-scoped `ink text1` pills.
+            // New turns retire transient replies across displays, not named ink or canvas contents.
             _overlayProjector.ClearDesktopInkTextsSafe();
 
             var startFields = new Dictionary<string, object?>
@@ -5989,7 +5988,7 @@ public sealed partial class AgentSession : IDisposable
         foreach (var cmd in commands)
         {
             if (cmd.Action is ClearOverlayAction clear &&
-                string.Equals(clear.Scope, "all", StringComparison.OrdinalIgnoreCase))
+                (clear.ActiveDesktopOnly || string.Equals(clear.Scope, "all", StringComparison.OrdinalIgnoreCase)))
             {
                 openTool = null;
                 continue;

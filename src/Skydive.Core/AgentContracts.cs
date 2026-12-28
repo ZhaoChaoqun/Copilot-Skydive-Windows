@@ -220,7 +220,7 @@ public sealed record ScaleShapesAction(double Factor, double? Dx = null, double?
 public sealed record CopyShapesAction(string? Group = null) : WireAction;
 public sealed record PasteShapesAction(double? X = null, double? Y = null) : WireAction;
 public sealed record UndoShapeAction() : WireAction;
-public sealed record ClearOverlayAction(string Scope = "all") : WireAction;
+public sealed record ClearOverlayAction(string Scope = "all", bool ActiveDesktopOnly = false) : WireAction;
 public sealed record StyleAnswerAction(string? Color = null, double? Size = null, double? Scale = null, bool? Bold = null, bool Reset = false) : WireAction;
 
 public enum CursorSpeedPreset
@@ -675,8 +675,7 @@ public interface IOverlayPresenter
         return new DesktopAnnotationsClearResult(hadTools || removedTexts > 0, Array.Empty<string>());
     }
     /// <summary>
-    /// Clears stale desktop-scoped `ink text1` entries across all displays while preserving non-text strokes
-    /// and canvas-scoped `ink text1` pills (PR #25).
+    /// Clears transient desktop replies across displays, preserving named ink, strokes and canvas contents.
     /// </summary>
     int ClearDesktopInkTexts() => 0;
     /// <summary>

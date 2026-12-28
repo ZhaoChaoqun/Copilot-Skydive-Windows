@@ -664,23 +664,33 @@ public static class OverlayCollectionReconciler
     public static IReadOnlyList<T> Reconcile<T, TKey>(
         IReadOnlyList<T> desired,
         Func<T, TKey> keySelector,
-        int maxCount)
+        int maxCount,
+        Func<TKey, (string? CanvasId, nint? DisplayHandle)>? scope = null)
         where TKey : notnull
     {
         if (desired is null || desired.Count == 0 || maxCount <= 0)
             return Array.Empty<T>();
 
         var seen = new HashSet<TKey>();
+        Dictionary<(string?, nint?), int>? counts = scope is null ? null : [];
         var dedupedReversed = new List<T>(Math.Min(desired.Count, maxCount));
         for (int i = desired.Count - 1; i >= 0; i--)
         {
             var item = desired[i];
-            if (seen.Add(keySelector(item)))
+            var key = keySelector(item);
+            if (!seen.Add(key))
+                continue;
+            if (scope is not null && counts is not null)
             {
-                dedupedReversed.Add(item);
-                if (dedupedReversed.Count >= maxCount)
-                    break;
+                var bucket = scope(key);
+                int count = counts.GetValueOrDefault(bucket);
+                if (count >= maxCount)
+                    continue;
+                counts[bucket] = count + 1;
             }
+            dedupedReversed.Add(item);
+            if (scope is null && dedupedReversed.Count >= maxCount)
+                break;
         }
 
         dedupedReversed.Reverse();

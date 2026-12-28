@@ -222,7 +222,6 @@ public static class BackdropContrastResolver
 public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 {
     private readonly Dispatcher _dispatcher;
-    private readonly ConcurrentDictionary<string, (string? Color, string? Background)> _pillContrastCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<Guid, long> _streamingClearEpochById = new();
     private readonly ClickEffectRippleStore _clickRippleStore = new(ClickEffectStyle.Aurora);
     private readonly InkLayerEngine _inkLayer = new();
@@ -236,9 +235,6 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     private nint _activeDisplayHandle;
     private PixelRect? _activeDisplayBoundsPhys;
     private ScreenshotMap? _lastCoordinateSpace;
-    private bool _inkBgOn;
-    private bool _inkBgExplicitOff;
-    private string? _inkBgColor;
     private long _desktopClearEpoch;
     private bool _disposed;
 
@@ -258,7 +254,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     internal bool? SystemDarkModeOverrideForTesting { get; set; }
     internal ScreenshotMap? CurrentCoordinateSpaceForTesting => _lastCoordinateSpace;
 
-    /// <summary>Optional provider returning the current frontmost external app PID for desktop `ink text1` scoping (PR #25).</summary>
+    /// <summary>Optional provider returning the frontmost external app for desktop answer ownership.</summary>
     public Func<int?>? ExternalAppPidProvider { get; set; }
 
     /// <summary>When true, pen/polyline/line/arrow/circle strokes draw progressively at 60fps with cursor nib tracking.</summary>
@@ -791,17 +787,23 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     public void SetActiveDisplay(nint displayHandle)
     {
-        _activeDisplayHandle = displayHandle;
-        _inkLayer.ActiveDisplayHandle = displayHandle;
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 
-        if (_canvas is { } canvas)
+        void Switch()
         {
+            _activeDisplayHandle = displayHandle;
+            _inkLayer.ActiveDisplayHandle = displayHandle;
+            if (_canvas is not { } canvas)
+                return;
             canvas.ActiveDisplayHandle = displayHandle;
             if (_activeDisplayBoundsPhys is { IsValid: true } b)
                 canvas.ActiveDisplayBoundsPhysical = b;
         }
+        if (_dispatcher.CheckAccess())
+            Switch();
+        else
+            _dispatcher.Invoke(Switch);
     }
 
     public void SyncOverlayState()
@@ -852,7 +854,6 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         string trimmed = labelId.Trim();
         if (source is null or FloatingLabelSource.Ink)
         {
-            _pillContrastCache.TryRemove(trimmed, out _);
             if (exactDisplayMatch || (displayHandle is { } d && d != 0))
                 _inkLayer.RemoveTextsBySyncIds(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { trimmed }, displayHandle, exactDisplayMatch: exactDisplayMatch);
             else
@@ -887,16 +888,17 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             bool isDesktopScoped = string.IsNullOrWhiteSpace(effectiveCanvasId);
 
             long currentClearEpoch = Volatile.Read(ref _desktopClearEpoch);
-            long frozenClearEpoch = _streamingClearEpochById.GetOrAdd(streamingId, currentClearEpoch);
-            if (isDesktopScoped && currentClearEpoch != frozenClearEpoch)
-            {
-                _streamingClearEpochById.TryRemove(streamingId, out _);
+            bool updating = _streamingClearEpochById.TryGetValue(streamingId, out long frozenClearEpoch);
+            var prior = updating ? _inkLayer.Texts.FirstOrDefault(t => t.Id == streamingId && t.IsStreaming) : null;
+            // A replacement can retire one stream without invalidating other displays' streams.
+            if (updating && (prior is null || (isDesktopScoped && currentClearEpoch != frozenClearEpoch)))
                 return false;
-            }
 
+            int? ownerPid = prior is not null ? prior.OwnerPid : isDesktopScoped ? ResolveDesktopOwnerPid() : null;
+            InkTextRecord entry;
             try
             {
-                _inkLayer.BeginOrUpdateStreamingText1(
+                entry = _inkLayer.BeginOrUpdateStreamingText1(
                     id: streamingId,
                     x: preview.X,
                     y: preview.Y,
@@ -904,12 +906,15 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     color: preview.Color,
                     size: preview.Size,
                     explicitCanvasId: effectiveCanvasId,
-                    explicitBackground: preview.Background);
+                    explicitBackground: preview.Background,
+                    ownerPid: ownerPid,
+                    persistentName: preview.Id);
             }
-            catch
+            catch (AssistantException)
             {
                 return false;
             }
+            _streamingClearEpochById[streamingId] = currentClearEpoch;
 
             string canonicalId = InkTextRecord.FormatSyncId(streamingId);
             var syntheticAction = new LabelAction(
@@ -928,7 +933,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 BackgroundEnabled: !string.Equals(preview.Background, "off", StringComparison.OrdinalIgnoreCase),
                 ExplicitBackground: !string.IsNullOrWhiteSpace(preview.Background) && !string.Equals(preview.Background, "off", StringComparison.OrdinalIgnoreCase));
 
-            ApplyLabelOnUi(syntheticAction, map, activeFrame, isStreaming: true);
+            ApplyLabelOnUi(syntheticAction, map, activeFrame, entry);
             return true;
         }
 
@@ -987,9 +992,10 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "ink_text1", id = canonicalId, skipped = "dismissed_by_user" }));
             }
 
+            InkTextRecord committed;
             try
             {
-                _inkLayer.FinalizeStreamingText1(
+                committed = _inkLayer.FinalizeStreamingText1(
                     id: streamingId,
                     x: label.X,
                     y: label.Y,
@@ -1006,7 +1012,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             }
 
             var finalizedLabel = label with { Id = canonicalId, CanvasId = effectiveCanvasId };
-            return ApplyLabelOnUi(finalizedLabel, map, activeFrame, isStreaming: false);
+            return ApplyLabelOnUi(finalizedLabel, map, activeFrame, committed);
         }, ct).ConfigureAwait(false);
     }
 
@@ -1015,15 +1021,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return false;
 
-        _streamingClearEpochById.TryRemove(streamingId, out _);
-
-        string canonicalId = InkTextRecord.FormatSyncId(streamingId);
-        bool removedLayer = _inkLayer.CancelStreamingText1(streamingId);
-        _pillContrastCache.TryRemove(canonicalId, out _);
-
-        bool Execute() => _canvas?.CancelStreamingInkText(canonicalId) ?? false;
-        bool removedCanvas = _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
-        return removedLayer || removedCanvas;
+        bool Execute()
+        {
+            _streamingClearEpochById.TryRemove(streamingId, out _);
+            bool removedLayer = _inkLayer.CancelStreamingText1(streamingId);
+            bool removedCanvas = _canvas?.CancelStreamingInkText(InkTextRecord.FormatSyncId(streamingId)) ?? false;
+            return removedLayer || removedCanvas;
+        }
+        return _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
     }
 
     public int CancelAllStreamingInkTexts()
@@ -1031,18 +1036,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return 0;
 
-        _streamingClearEpochById.Clear();
-
-        var removedLayer = _inkLayer.CancelAllStreamingTexts();
-        foreach (var entry in removedLayer)
-            _pillContrastCache.TryRemove(entry.SyncId, out _);
-
-        IReadOnlyList<string> Execute() => _canvas?.CancelAllStreamingInkTexts() ?? Array.Empty<string>();
-        var removedCanvas = _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
-        foreach (string id in removedCanvas)
-            _pillContrastCache.TryRemove(id, out _);
-
-        return Math.Max(removedLayer.Count, removedCanvas.Count);
+        int Execute()
+        {
+            _streamingClearEpochById.Clear();
+            var removedLayer = _inkLayer.CancelAllStreamingTexts();
+            var removedCanvas = _canvas?.CancelAllStreamingInkTexts();
+            return Math.Max(removedLayer.Count, removedCanvas?.Count ?? 0);
+        }
+        return _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
     }
 
     public bool HasActiveInkTool => !_disposed && _inkLayer.ActiveTool.HasValue;
@@ -1098,30 +1099,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             return false;
         }
 
-        string trimmed = platterId.Trim();
-        (bool RemovedPlatter, IReadOnlyList<string> RemovedLabelIds, IReadOnlyList<string> RemovedStreamingIds) Execute()
-        {
-            if (_canvas is not { } canvas)
-                return (false, Array.Empty<string>(), Array.Empty<string>());
-            return canvas.RemovePlatterAndContainedLabels(trimmed, displayHandle, exactDisplayMatch);
-        }
-
-        var result = _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
-        if (!result.RemovedPlatter)
-            return false;
-
-        if (result.RemovedLabelIds.Count > 0)
-        {
-            var idSet = new HashSet<string>(result.RemovedLabelIds, StringComparer.OrdinalIgnoreCase);
-            _inkLayer.RemoveTextsBySyncIds(idSet, displayHandle, exactDisplayMatch: exactDisplayMatch);
-            foreach (string id in result.RemovedLabelIds)
-                _pillContrastCache.TryRemove(id, out _);
-        }
-
-        foreach (string streamingId in result.RemovedStreamingIds)
-            StreamingInkTextDismissed?.Invoke(streamingId);
-
-        return true;
+        return _canvas?.RemovePlatterAndContainedLabels(platterId, displayHandle, exactDisplayMatch).RemovedPlatter ?? false;
     }
 
     public bool HasDesktopAnnotations
@@ -1134,8 +1112,6 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             bool Execute()
             {
                 var openCanvasIds = _canvas?.GetOpenCanvasIds();
-                if (_inkBgOn || _inkBgExplicitOff || !string.IsNullOrWhiteSpace(_inkBgColor))
-                    return true;
                 if (_inkLayer.HasDesktopInkOrActiveTools(openCanvasIds))
                     return true;
                 return _canvas?.HasDesktopAnnotations ?? false;
@@ -1150,45 +1126,30 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return new DesktopAnnotationsClearResult(false, Array.Empty<string>());
 
-        DesktopAnnotationsClearResult Execute()
-        {
+        DesktopAnnotationsClearResult Execute() => ClearDesktopOnUi(null, out _);
+        return _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
+    }
+
+    private DesktopAnnotationsClearResult ClearDesktopOnUi(nint? displayHandle, out int removed)
+    {
+        if (displayHandle is null)
             Interlocked.Increment(ref _desktopClearEpoch);
-            var openCanvasIds = _canvas?.GetOpenCanvasIds();
-
-            bool hadPresenterBg = _inkBgOn || _inkBgExplicitOff || !string.IsNullOrWhiteSpace(_inkBgColor);
-            _inkBgOn = false;
-            _inkBgExplicitOff = false;
-            _inkBgColor = null;
-
-            var inkResult = _inkLayer.ClearDesktopInkAndResetTools(openCanvasIds);
-            var canvasResult = _canvas?.ClearDesktopAnnotationsPreservingCanvases()
-                ?? (Changed: false, RemovedLabelIds: (IReadOnlyList<string>)Array.Empty<string>(), RemovedStreamingIds: (IReadOnlyList<string>)Array.Empty<string>());
-
-            foreach (string id in inkResult.RemovedTextSyncIds)
-                _pillContrastCache.TryRemove(id, out _);
-            foreach (string id in canvasResult.RemovedLabelIds)
-                _pillContrastCache.TryRemove(id, out _);
-
-            bool changed = hadPresenterBg || inkResult.Changed || canvasResult.Changed;
-            if (changed)
-            {
-                _pillContrastCache.Clear();
-                _cursor?.HideCursor();
-            }
-
-            var removedStreaming = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (string id in inkResult.RemovedStreamingIds)
-                removedStreaming.Add(id);
-            foreach (string id in canvasResult.RemovedStreamingIds)
-                removedStreaming.Add(id);
-
-            return new DesktopAnnotationsClearResult(changed, removedStreaming.ToArray());
-        }
-
-        var clearResult = _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
-        foreach (string streamingId in clearResult.RemovedStreamingIds)
+        var ink = _inkLayer.ClearDesktopInkAndResetTools(_canvas?.GetOpenCanvasIds(), displayHandle);
+        var scene = _canvas?.ClearDesktopAnnotations(displayHandle);
+        removed = scene?.Removed ?? 0;
+        bool changed = ink.Changed || scene?.Changed == true;
+        if (changed && displayHandle is null)
+            _cursor?.HideCursor();
+        var streams = ink.RemovedStreamingIds.Union(scene?.RemovedStreamingIds ?? [], StringComparer.OrdinalIgnoreCase).ToArray();
+        foreach (string streamingId in streams)
             StreamingInkTextDismissed?.Invoke(streamingId);
-        return clearResult;
+        return new DesktopAnnotationsClearResult(changed, streams);
+    }
+
+    private int? ResolveDesktopOwnerPid()
+    {
+        int? pid = ExternalAppPidProvider?.Invoke() ?? _activeExternalAppPid;
+        return pid is > 0 && pid != Environment.ProcessId ? pid : null;
     }
 
     public void SetActiveExternalAppPid(int? pid)
@@ -1209,12 +1170,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
         int Execute()
         {
-            if (_canvas is not { } canvas)
-                return 0;
-            var removedIds = canvas.ClearDesktopInkTexts();
-            foreach (string id in removedIds)
-                _pillContrastCache.TryRemove(id, out _);
-            return removedIds.Count;
+            _inkLayer.ClearTexts(t => t.CanvasId is not null || t.PersistentName is not null, allDisplays: true);
+            return _canvas?.ClearDesktopInkTexts().Count ?? 0;
         }
 
         return _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
@@ -1251,7 +1208,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             }
             if (dismissedId is not null)
             {
-                _pillContrastCache.TryRemove(dismissedId, out _);
+                _inkLayer.RemoveTextsBySyncIds(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { dismissedId },
+                    _activeDisplayHandle, exactDisplayMatch: true);
                 return true;
             }
             return false;
@@ -1260,14 +1218,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         return _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
     }
 
-    public void ResetInkBackground()
-    {
-        _inkBgOn = false;
-        _inkBgExplicitOff = false;
-        _inkBgColor = null;
-        _pillContrastCache.Clear();
-        _inkLayer.ResetAll();
-    }
+    public void ResetInkBackground() => _inkLayer.ResetAll();
 
     public void ClearAll()
     {
@@ -1386,24 +1337,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     }));
                 }
 
-                if (inkBg.Enabled)
-                {
-                    _inkBgOn = true;
-                    _inkBgExplicitOff = false;
-                    _inkBgColor = string.IsNullOrWhiteSpace(inkBg.Color) ? null : inkBg.Color.Trim();
-                }
-                else
-                {
-                    _inkBgOn = false;
-                    _inkBgExplicitOff = true;
-                    _inkBgColor = null;
-                }
+                var bg = _inkLayer.Execute(new InkCommandRequest(
+                    InkToolKind.Bg, inkBg.Enabled ? InkGestureKind.On : InkGestureKind.Off, [], Color: inkBg.Color));
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                 {
                     ok = true,
                     tool = "ink_bg",
                     enabled = inkBg.Enabled,
-                    color = _inkBgColor
+                    color = bg.BackgroundColor
                 }));
             }
 
@@ -1424,11 +1365,11 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             }
 
             case LabelAction label:
-                return ApplyLabelOnUi(label, map, activeFrame, isStreaming: false);
+                return ApplyLabelOnUi(label, map, activeFrame);
 
             case ClearLabelsAction:
             {
-                _pillContrastCache.Clear();
+                _inkLayer.ClearTexts(allDisplays: true);
                 int removed = _canvas?.ClearLabels() ?? 0;
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "clear_labels", removed }));
             }
@@ -1558,7 +1499,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 var p1 = MapPoint(platter.X1, platter.Y1, map);
                 var p2 = MapPoint(platter.X2, platter.Y2, map);
                 var translated = platter with { X1 = p1.X, Y1 = p1.Y, X2 = p2.X, Y2 = p2.Y };
-                string id = EnsureCanvasOnUi().AddPlatter(translated);
+                int? owner = string.IsNullOrWhiteSpace(platter.CanvasId) ? ResolveDesktopOwnerPid() : null;
+                string id = EnsureCanvasOnUi().AddPlatter(translated, owner);
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "platter", id }));
             }
 
@@ -1706,18 +1648,20 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
             case ClearOverlayAction clear:
             {
-                string norm = clear.Scope?.Trim().ToLowerInvariant() ?? "all";
-                if (norm is "all" or "labels" or "text")
+                int removed;
+                if (clear.ActiveDesktopOnly)
                 {
-                    _pillContrastCache.Clear();
+                    ClearDesktopOnUi(_activeDisplayHandle, out removed);
+                }
+                else
+                {
+                    string norm = clear.Scope.Trim().ToLowerInvariant();
                     if (norm == "all")
                         ResetInkBackground();
+                    else if (norm is "labels" or "text")
+                        _inkLayer.ClearTexts(allDisplays: true);
+                    removed = _canvas?.ClearOverlay(clear.Scope) ?? 0;
                 }
-                else if (!string.IsNullOrWhiteSpace(clear.Scope))
-                {
-                    _pillContrastCache.TryRemove(clear.Scope.Trim(), out _);
-                }
-                int removed = _canvas?.ClearOverlay(clear.Scope) ?? 0;
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                 {
                     ok = true,
@@ -1753,7 +1697,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     Size: say.Size,
                     Emphasized: say.Bold,
                     Background: say.Background);
-                string id = EnsureCanvasOnUi().AddLabel(label);
+                string id = EnsureCanvasOnUi().AddLabel(label, ResolveDesktopOwnerPid());
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                 {
                     ok = true,
@@ -1775,7 +1719,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         LabelAction label,
         ScreenshotMap? map,
         CapturedFrame? activeFrame,
-        bool isStreaming)
+        InkTextRecord? stream = null)
     {
         var canvas = EnsureCanvasOnUi();
         var dpi = VisualTreeHelper.GetDpi(canvas);
@@ -1792,6 +1736,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             ? label.CanvasId.Trim()
             : (label.IsInkText ? canvas.FindEnclosingCanvasId(pos.X, pos.Y) : null);
         bool targetCanvasPresent = !string.IsNullOrWhiteSpace(effectiveCanvasId);
+        int? attachedPid = targetCanvasPresent ? null : stream is null ? ResolveDesktopOwnerPid() : stream.OwnerPid;
+        bool isStreaming = stream?.IsStreaming == true;
+        string? persistentName = !label.IsInkText ? null : stream is null ? label.Id : stream.PersistentName;
 
         double? resolvedSize = label.Size;
         if (label.HasExplicitPixelSize && label.Size is { } rawPxSize && map is { ImageWidth: > 0, DesktopWidth: > 0 } m)
@@ -1813,53 +1760,29 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         string? resolvedColor = label.Color;
         string? resolvedBg = label.Background;
         bool bgEnabled = label.BackgroundEnabled;
+        bool autoContrast = false;
         if (label.IsInkText)
         {
-            bool explicitBg;
-            if (!string.IsNullOrWhiteSpace(label.Background))
-            {
-                bgEnabled = !string.Equals(label.Background, "off", StringComparison.OrdinalIgnoreCase);
-                explicitBg = bgEnabled;
-            }
-            else if (_inkBgOn)
-            {
-                bgEnabled = true;
-                resolvedBg = _inkBgColor ?? (string.Equals(label.Color, "black", StringComparison.OrdinalIgnoreCase) ? "white" : "black");
-                explicitBg = _inkBgColor != null;
-            }
-            else if (_inkBgExplicitOff)
-            {
-                bgEnabled = false;
-                resolvedBg = "off";
-                explicitBg = false;
-            }
-            else
-            {
-                bgEnabled = true;
-                resolvedBg = string.Equals(label.Color, "black", StringComparison.OrdinalIgnoreCase) ? "white" : "black";
-                explicitBg = false;
-            }
-
+            var bg = _inkLayer.ResolveText1Background(label.Color, label.Background);
+            bgEnabled = bg.Enabled;
+            resolvedBg = bg.Enabled ? bg.Color : "off";
+            autoContrast = bgEnabled && !bg.Explicit;
             string? cacheKey = string.IsNullOrWhiteSpace(label.Id) ? null : label.Id.Trim();
-            if (cacheKey != null && _pillContrastCache.TryGetValue(cacheKey, out var cached) && !explicitBg && bgEnabled)
+            if (autoContrast && cacheKey is not null &&
+                canvas.GetCachedInkContrast(cacheKey, effectiveCanvasId, attachedPid) is { } cached)
             {
                 (resolvedColor, resolvedBg) = cached;
             }
-            else if (!explicitBg && bgEnabled && !targetCanvasPresent &&
+            else if (autoContrast && !targetCanvasPresent &&
                      BackdropContrastResolver.IsMonochromeOrDefaultColor(resolvedColor) &&
-                     _canvas is { } liveCanvas &&
-                     liveCanvas.TryFindOverlappingDesktopInkContrast(
+                     canvas.TryFindOverlappingDesktopInkContrast(
                          picX, picY, label.Text, label.Size, bgEnabled,
                          picW,
                          _activeDisplayHandle != 0 ? _activeDisplayHandle : null,
-                         cacheKey,
+                         cacheKey, attachedPid,
                          out var displacedContrast))
             {
-                // PR #110 R1 fix (Claude #7 + Codex): Inherit contrast ONLY for auto-monochrome pills over
-                // visible formal desktop pills using normalized picture pixels, and cache immediately!
                 (resolvedColor, resolvedBg) = displacedContrast;
-                if (cacheKey != null)
-                    _pillContrastCache[cacheKey] = displacedContrast;
             }
             else
             {
@@ -1874,23 +1797,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     resolvedColor,
                     resolvedBg,
                     backgroundEnabled: bgEnabled,
-                    explicitBackground: explicitBg,
+                    explicitBackground: bg.Explicit,
                     targetCanvasPresent: targetCanvasPresent,
                     backdropJpeg: activeFrame?.EffectiveBackdropJpeg,
                     normalizedX: nx,
                     normalizedY: ny);
-
-                if (cacheKey != null && bgEnabled && !explicitBg)
-                    _pillContrastCache[cacheKey] = (resolvedColor, resolvedBg);
             }
-        }
-
-        int? attachedPid = null;
-        if (label.IsInkText && !targetCanvasPresent)
-        {
-            int? resolvedPid = ExternalAppPidProvider?.Invoke() ?? _activeExternalAppPid;
-            if (resolvedPid is > 0 && resolvedPid != Environment.ProcessId)
-                attachedPid = resolvedPid;
         }
 
         var translated = label with
@@ -1915,7 +1827,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             desktopTop: map?.DesktopTop ?? 0,
             desktopWidth: map?.DesktopWidth ?? picW,
             desktopHeight: map?.DesktopHeight ?? picH,
-            isStreaming: isStreaming);
+            isStreaming: isStreaming,
+            persistentName: persistentName,
+            hasAutoContrast: autoContrast);
         return ToolExecutionResult.Success(JsonSerializer.Serialize(new
         {
             ok = true,
@@ -1950,6 +1864,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             canvas.LabelDismissedWithSource += OnCanvasLabelDismissedWithSource;
             canvas.LabelDismissedWithSourceAndDisplay += OnCanvasLabelDismissedWithSourceAndDisplay;
             canvas.PlatterDismissed += OnCanvasPlatterDismissed;
+            canvas.DesktopInkRemoved += (display, ids) =>
+                _inkLayer.RemoveTextsBySyncIds(ids, display, exactDisplayMatch: true);
             canvas.StreamingInkTextDismissed += id => StreamingInkTextDismissed?.Invoke(id);
             _canvas = canvas;
         }

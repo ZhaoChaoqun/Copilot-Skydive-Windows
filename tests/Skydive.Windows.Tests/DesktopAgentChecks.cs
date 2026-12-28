@@ -2008,11 +2008,14 @@ internal static class DesktopAgentChecks
             for (int idx = 0; idx < 520; idx++)
                 v123Canvas.DrawShape(new DrawShapeAction("rect", [(10, 10), (30, 30)], Color: "blue", Id: $"cap_{idx}"), pushUndo: false);
             v123Canvas.DrawShape(new DrawShapeAction("rect", [(20, 20), (40, 40)], Color: "orange", Id: "cap_100"), pushUndo: false);
-            var visibleAfterCap = v123Canvas.GetVisibleShapeIds();
+            var visibleAfterCap = v123Canvas.GetVisibleDesktopShapeDescriptorsForTesting();
             bool postCapUpdateVisible = visibleAfterCap.Count == OverlayCollectionReconciler.MaxDrawnShapes &&
-                                        visibleAfterCap[^1] == "cap_100";
+                                        visibleAfterCap[^1].Id == "cap_100" &&
+                                        v123Canvas.GetShapeVisualElementForTesting("shared_x", "ca") is not null;
             v123Canvas.RemoveShapeGroup(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "cap_100" }, pushUndo: false);
-            bool postCapNoResurrection = v123Canvas.GetVisibleShapeIds().Count == OverlayCollectionReconciler.MaxDrawnShapes - 1;
+            bool postCapNoResurrection = v123Canvas.GetVisibleDesktopShapeDescriptorsForTesting().Count ==
+                                         OverlayCollectionReconciler.MaxDrawnShapes - 1 &&
+                                         v123Canvas.GetVisibleShapeIds().Contains("shared_x");
 
             Check(incrementalAndDotOk && taskbarClampOk && effectsContract1Ok && flushBarrierOk &&
                   crossCanvasDiscardIsolated && postCapUpdateVisible && postCapNoResurrection,
@@ -2346,6 +2349,155 @@ internal static class DesktopAgentChecks
                   u4 && s4.Count == 0,
                 "v1.32 PR#129 R2 P2#4: Canvas Undo retains intermediate empty snapshots across ClearDesktopAnnotationsPreservingCanvases (B -> empty -> A -> empty)");
         }
+
+        await RunAnswerCardChecksAsync(ct);
+    }
+
+    private static async Task RunAnswerCardChecksAsync(CancellationToken ct)
+    {
+        using var overlay = new OverlayPresenter(Dispatcher.CurrentDispatcher) { AnimateStrokes = false };
+        var frame = new CapturedFrame(
+            151, DateTimeOffset.UtcNow, CreateSyntheticJpeg(1280, 720), 1280, 720,
+            new PixelRect(0, 0, 1280, 720), 101, 0, "TestApp", "TestWin", false);
+        void Switch(nint display, int pid)
+        {
+            frame = frame with { MonitorHandle = display };
+            overlay.UpdateCoordinateSpace(frame);
+            overlay.SetActiveDisplay(display);
+            overlay.SetActiveExternalAppPid(pid);
+        }
+        async Task Draw(params string[] lines)
+        {
+            foreach (string line in lines)
+            {
+                var result = await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine(line), frame, ct);
+                if (!result.Ok)
+                    throw new InvalidOperationException($"{line}: {result.SummaryJson}");
+            }
+        }
+        Switch(101, 6101);
+        await Draw("canvas open id=board title=\"Board\" 800 400 320 200",
+            "label 810,470 canvas=board id=shared : Canvas",
+            "box 20,390,80,450 red id ring",
+            "platter 100,100,420,280 id left",
+            "platter 340,100,650,280 id right",
+            "label 120,125 id=shared : Old answer",
+            "label 365,140 id=joint : Shared",
+            "label 750,110 id=free : Standalone",
+            "ink text1 id=badge 180,235:Named badge");
+        var canvas = overlay.CanvasWindowForTesting!;
+        await Draw("platter 100,100,420,280 tint=blue r=24 id LEFT");
+        Check(canvas.GetVisibleLabelIds().Count(id => id == "shared") == 2,
+            "Same-ID card restyling keeps the answer and an identically named canvas label");
+        long revision = canvas.PersistentVisualRevisionForTesting;
+        await Draw("platter 106,98,425,284");
+        Check(canvas.PersistentVisualRevisionForTesting == revision + 1 &&
+              canvas.GetVisiblePlatterIds().Count == 2 && canvas.GetVisiblePlatterIds().Contains("right") &&
+              canvas.GetVisibleLabelIds().Order().SequenceEqual(["badge", "free", "joint", "shared"]) &&
+              canvas.GetVisibleDesktopLabelDescriptorsForTesting().All(l => l.Id != "shared") &&
+              canvas.GetVisibleShapeIds().Contains("ring"),
+            "An overlapping anonymous answer replaces only the old card and unshared answer in one revision");
+
+        await Draw("platter 100,100,420,280 id card_a", "label 120,125 id=answer_a : App A");
+        Switch(101, 7202);
+        await Draw("platter 100,100,420,280 id card_b", "label 120,125 id=answer_b : App B");
+        Switch(101, 6101);
+        await Draw("platter 100,100,430,300 id card_a");
+        Check(!canvas.GetVisibleLabelIds().Contains("answer_a") &&
+              canvas.GetVisibleLabelIds().Contains("answer_b") && canvas.GetVisiblePlatterIds().Contains("card_b"),
+            "A different app's identical card neither protects the old answer on resize nor loses its own");
+        await Draw("platter 100,100,420,280 id card_b");
+        Check(!canvas.GetVisibleLabelIds().Contains("answer_b") &&
+              !canvas.GetVisiblePlatterIds().Contains("card_a") && canvas.GetVisibleLabelIds().Contains("joint"),
+            "Explicit ID takeover and overlapping cards are pruned together without deleting shared labels");
+
+        await Draw("platter 100,390,480,590 id old");
+        var priorId = Guid.NewGuid();
+        var partialId = Guid.NewGuid();
+        var preview = new PartialInkText1Preview("white", 16, 150, 440, "Prior");
+        var final = SkydiveWireProtocol.ParseLine("ink text1 white 16 150,440:Prior");
+        var dismissed = new List<string>();
+        overlay.StreamingInkTextDismissed += dismissed.Add;
+        bool started = overlay.ProjectStreamingInkText1(priorId, preview, frame);
+        var committed = await overlay.FinalizeStreamingInkText1Async(priorId, final, frame, ct);
+        bool stashed = overlay.ProjectStreamingInkText1(partialId, preview with { Text = "Partial" }, frame);
+        await Draw("platter 100,390,490,600 id new");
+        bool latePreview = overlay.ProjectStreamingInkText1(partialId, preview, frame);
+        var late = await overlay.FinalizeStreamingInkText1Async(partialId, final, frame, ct);
+        overlay.CancelStreamingInkText1(partialId);
+        Check(started && committed.Ok && stashed && !latePreview && late.SummaryJson.Contains("skipped") &&
+              dismissed.SequenceEqual([InkTextRecord.FormatSyncId(partialId)]) &&
+              !overlay.InkLayer.Texts.Any(t => t.Id == partialId || t.Id == priorId) &&
+              !canvas.GetAllInkLabelTexts().Any(t => t is "Prior" or "Partial"),
+            "Replacing a streaming card purges its preview and stashed formal in both stores before late delta, Final or cancellation");
+
+        await Draw("ink bg on navy", "ink pen down red 3 600,360 700,370", "ink pen up");
+        var otherStream = Guid.NewGuid();
+        bool projected = overlay.ProjectStreamingInkText1(otherStream, preview, frame);
+        Switch(202, 7202);
+        await Draw("box 40,380,90,450 blue id ring", "platter 100,390,490,600 id new",
+            "label 110,420 id=joint : Display B", "ink bg off", "ink pen down cyan 3 580,350 650,360",
+            "ink pen up", "clear");
+        Check(canvas.GetVisibleDesktopShapeDescriptorsForTesting().Count == 0 &&
+              canvas.GetVisibleDesktopPlatterDescriptorsForTesting().Count == 0 &&
+              canvas.GetVisibleDesktopLabelDescriptorsForTesting().Count == 0 &&
+              overlay.InkLayer.Strokes.Count == 0 && canvas.GetOpenCanvasIds().Contains("board") &&
+              canvas.GetVisibleLabelIds().Contains("shared"),
+            "Bare model clear removes only the active display and preserves floating canvas contents");
+        Switch(101, 6101);
+        var survived = await overlay.FinalizeStreamingInkText1Async(otherStream, final, frame, ct);
+        Check(projected && survived.Ok && survived.SummaryJson.Contains("\"bg\":\"navy\"") &&
+              overlay.InkLayer.Strokes.Count == 1 && overlay.InkLayer.Texts.Any(t => t.Id == otherStream && !t.IsStreaming) &&
+              canvas.GetVisibleShapeIds().Contains("ring") && canvas.GetVisibleLabelIds().Contains("joint") &&
+              canvas.GetVisiblePlatterIds().Contains("new"),
+            "Another display's clear leaves the original drawing, ink, stream, background and card intact");
+        Switch(202, 7202);
+        await Draw("box 20,80,140,190 blue id temp");
+        overlay.ClearDesktopAnnotationsPreservingCanvases();
+        Switch(101, 6101);
+        Check(canvas.GetVisiblePlatterIds().Count == 0 && canvas.GetVisibleShapeIds().Count == 0 &&
+              canvas.GetVisibleLabelIds().SequenceEqual(["shared"]) && overlay.InkLayer.Texts.Count == 0 &&
+              overlay.InkLayer.Strokes.Count == 0 && !overlay.HasDesktopAnnotations,
+            "User clear still reaches every desktop without touching the canvas");
+        await Draw("clear all");
+        Check(canvas.GetOpenCanvasIds().Count == 0 && canvas.GetVisibleLabelIds().Count == 0,
+            "Explicit clear all remains a full reset");
+
+        await Draw("platter 10,10,140,110 id first", "platter 81,10,211,110 id light");
+        Check(canvas.GetVisiblePlatterIds().SequenceEqual(["first", "light"]),
+            "Light overlap below the replacement threshold keeps both cards");
+        await Draw("platter 80,10,210,110 id boundary");
+        Check(canvas.GetVisiblePlatterIds().SequenceEqual(["boundary"]),
+            "Exact 30 percent intersection over union replaces both old cards");
+        await Draw("platter 195,40,215,60 id outside", "platter 193,70,213,90 id inside");
+        Check(canvas.GetVisiblePlatterIds().Order().SequenceEqual(["inside", "outside"]),
+            "Containment is inclusive at 85 percent and does not remove a nearby independent card");
+
+        await Draw("clear", "canvas open id=board title=\"Board\" 800 400 320 200",
+            "platter 810,430,980,530 canvas=board id=paper", "platter 20,300,340,450 id p0");
+        for (int i = 1; i < 16; i++)
+            await Draw($"platter {10 + 70 * i},10,{70 + 70 * i},110 id p{i}");
+        await Draw("label 55,350 id=oldest : First", "platter 80,10,140,110 id updated");
+        bool keptOldest = canvas.GetVisibleLabelIds().Contains("oldest") &&
+                          canvas.GetVisiblePlatterIds().Contains("p0") && !canvas.GetVisiblePlatterIds().Contains("p1");
+        await Draw("platter 40,150,200,250 id overflow");
+        Check(keptOldest && canvas.GetVisibleDesktopPlatterDescriptorsForTesting().Count == 16 &&
+              canvas.GetVisiblePlatterIds().Contains("paper") && !canvas.GetVisiblePlatterIds().Contains("p0") &&
+              !canvas.GetVisibleLabelIds().Contains("oldest"),
+            $"Replacement precedes capacity eviction; eviction prunes the oldest answer without consuming canvas space (kept={keptOldest}, {overlay.DescribeVisibleOverlays()})");
+
+        await Draw("clear all", "ink text1 id=tag 200,320:Named", "ink text1 white 18 205,322:Temp");
+        var pinned = Guid.NewGuid();
+        var namedPreview = new PartialInkText1Preview("white", 18, 720, 310, "Pinned", Id: "pin");
+        overlay.ProjectStreamingInkText1(pinned, namedPreview, frame);
+        await overlay.FinalizeStreamingInkText1Async(pinned, SkydiveWireProtocol.ParseLine("ink text1 id=pin white 18 720,310:Pinned"), frame, ct);
+        Switch(202, 7202);
+        await Draw("ink text1 white 18 400,220:Temp B");
+        int transient = overlay.ClearDesktopInkTexts();
+        Switch(101, 6101);
+        Check(transient == 2 && canvas.GetAllInkLabelTexts().Order().SequenceEqual(["Named", "Pinned"]) &&
+              overlay.InkLayer.Texts is [{ Text: "Pinned" }],
+            "New-turn cleanup retires anonymous replies across displays without losing direct or streamed named ink");
     }
 
     private sealed class TestQARpcHost(DesktopAgentHost host, QAAudioFixtureSource source) : IQARpcHostActions

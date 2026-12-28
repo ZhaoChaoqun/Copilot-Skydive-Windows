@@ -220,7 +220,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (enabled.Contains("move_shapes") || enabled.Contains("scale_shapes") || enabled.Contains("copy_shapes") || enabled.Contains("paste_shapes") || enabled.Contains("undo_shape"))
             sb.AppendLine("- move_shapes dx dy [group] | scale_shapes factor [dx dy group] | copy_shapes [group] | paste_shapes [x y] | undo_shape");
         if (enabled.Contains("clear") || enabled.Contains("clear_annotations") || enabled.Contains("clear_shapes"))
-            sb.AppendLine("- clear [all|shapes|labels|platters|canvases|<id|group>] | clear_annotations | clear_shapes");
+            sb.AppendLine("- clear [all|shapes|labels|platters|canvases|<id|group>] | clear_annotations | clear_shapes. Bare `clear` targets only the current desktop; `clear all` also removes other displays' annotations and floating canvases.");
         if (enabled.Contains("style_answer"))
             sb.AppendLine("- style_answer [color=...] [size=N] [scale=N] [bold] [reset]");
 
@@ -244,7 +244,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         sb.AppendLine("- Show/open desktop: when the user asks to show, open, or return to the desktop (or minimize all windows), emit `hotkey show_desktop` (`Win+D`) immediately — do not ask what to draw unless the user explicitly asks to draw or sketch.");
         sb.AppendLine("- Dragging: `drag` is retired — compose `move X1,Y1`, `hold left`, `move X2,Y2`, `release`.");
         sb.AppendLine("- Workspace notes (`notes.md`, `memory.md`, `preferences.md`, `taskN/notes.md`) use `*** Begin Patch` / `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** End Patch`; when the user explicitly asks to remember a preference or durable fact, update `memory.md` or `preferences.md` via `*** Begin Patch`.");
-        sb.AppendLine("- Visual replies: avoid placing overlays inside `Composer rect`; default to `ink text1` fit-content pills for on-screen callouts and use `platter` + `label` only for structured multi-item cards; run `clear` (or reuse `label id`) before resizing/replacing text.");
+        sb.AppendLine("- Visual replies: avoid `Composer rect`; use unnamed `ink text1` for transient callouts. Use `platter` + `label` for structured cards. A substantially overlapping desktop platter replaces the old card and its labels. Reuse a label ID for in-place edits; avoid clearing unrelated marks.");
         sb.AppendLine("- Visible overlays & canvases: floating canvases, glass platters, and committed desktop drawings (including answers) are visible in screenshots. Check existing marks and text before drawing to avoid duplicates. Never click your own decorations or labels, and never click your Canvas title bar, header, or close/clear buttons — use `canvas close`, `canvas clear`, `canvas move`, or `canvas resize` instead.");
         sb.AppendLine("- Brief progress narration: put any brief natural-language progress narration on its own separate line followed by a newline (\\n) before the first command (e.g., `Checking the window.`) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; keep it to one short sentence, never multi-paragraph prose.");
         sb.AppendLine("- Direct action first: inspect the current screenshot. Use the active window or a clearly visible tab, item, button, or field directly instead of navigating again. Only if the target is not visible, use in-app search, Windows Search (hotkey search / sleep 250 / text AppName / press return / sleep 800), or the browser address bar (hotkey ctrl+l / text https://... / press return). Never emit backticks, code fences, or deprecated open_app/open_url/drag.");
@@ -520,8 +520,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             "paste_shapes" => new WireCommand(lineIndex, line, "paste_shapes", ParsePasteShapes(rest)),
             "undo_shape" => new WireCommand(lineIndex, line, "undo_shape", ParseNoArgs(line, "undo_shape", static () => new UndoShapeAction())),
             "clear" => new WireCommand(lineIndex, line, "clear", ParseClear(line)),
-            "annotations.clear" => new WireCommand(lineIndex, line, "clear", ParseNoArgs(line, "annotations.clear", static () => new ClearOverlayAction("all"))),
-            "clear_annotations" => new WireCommand(lineIndex, line, "clear_annotations", ParseNoArgs(line, "clear_annotations", static () => new ClearOverlayAction("annotations"))),
+            "annotations.clear" => new WireCommand(lineIndex, line, "clear", ParseNoArgs(line, "annotations.clear", static () => new ClearOverlayAction(ActiveDesktopOnly: true))),
+            "clear_annotations" => new WireCommand(lineIndex, line, "clear_annotations", ParseNoArgs(line, "clear_annotations", static () => new ClearOverlayAction("annotations", ActiveDesktopOnly: true))),
             "clear_shapes" => new WireCommand(lineIndex, line, "clear_shapes", ParseNoArgs(line, "clear_shapes", static () => new ClearOverlayAction("shapes"))),
             "style_answer" => new WireCommand(lineIndex, line, "style_answer", ParseStyleAnswer(rest)),
             "bg" => new WireCommand(lineIndex, line, "ink_bg", ParseInkBackground(rest)),
@@ -3003,7 +3003,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
     {
         string[] tokens = SplitWhitespace(line);
         if (tokens.Length == 1)
-            return new ClearOverlayAction("all");
+            return new ClearOverlayAction(ActiveDesktopOnly: true);
         if (tokens.Length == 2)
             return new ClearOverlayAction(RequireNonEmpty(tokens[1], "clear scope"));
 
