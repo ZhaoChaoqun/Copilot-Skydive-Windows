@@ -1269,14 +1269,18 @@ public sealed partial class AgentSession : IDisposable
         string? voiceUtteranceId = null,
         IReadOnlyList<string>? explicitUtteranceIds = null,
         IReadOnlyList<UnactedVoiceFragment>? explicitVoiceFragments = null,
-        bool allowCompoundRedirect = false)
+        bool allowCompoundRedirect = false,
+        Func<bool>? entryStillValid = null,
+        long? expectedEpochForFallback = null,
+        ulong? ownedPromotionTaskId = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         userInput ??= string.Empty;
 
-        // PR #49 + #53: cancel any background KV/HEAD prewarm tasks and unpromoted speculation cleanly on real turn submission.
+        // PR #49 + #53 + PR #129 R2 P1 #3: cancel background KV/HEAD prewarm and unrelated unpromoted speculation;
+        // when holding an owned clear-revision fallback promotion token, keep it alive until atomic _turnControlGate adoption!
         _model.CancelPrewarmTasks();
-        if (promotedSpeculative is null)
+        if (promotedSpeculative is null && ownedPromotionTaskId is null)
         {
             DiscardPendingSpeculative(reason: "cancelled");
             CancelSpeculativePromotionInFlight();
@@ -1321,16 +1325,17 @@ public sealed partial class AgentSession : IDisposable
 
         bool rejectedPromoted = false;
         bool rejectedOnlyForClearRevision = false;
+        bool rejectedNonPromoted = false;
         lock (_turnControlGate)
         {
-            // PR #111 Round-1/2 P1 #1/#2 + PR #129 R1 P1 #5: Atomically verify epoch, no concurrent turn, mute,
-            // cancellation, desktopClearRevision, and two-phase Terra adoption inside _turnControlGate.
-            // If rejected ONLY because desktop annotations were cleared after promotion, fall back cleanly to a
-            // fresh full-capture formal turn with the original Final transcript instead of dropping the request!
+            // PR #111 Round-1/2 P1 #1/#2 + PR #129 R1/R2 P1 #3/#5 + P2 #1:
+            // Atomically verify epoch, no concurrent turn, mute, cancellation, voice entry gate, desktopClearRevision,
+            // and two-phase Terra adoption inside _turnControlGate!
             if (promotedSpeculative is not null)
             {
                 bool hardRejected =
                     externalCt.IsCancellationRequested ||
+                    (entryStillValid is not null && !entryStillValid()) ||
                     _activeTurn is not null ||
                     TurnEpoch != promotedSpeculative.ExpectedEpoch ||
                     !IsSpeculativePromotionTaskCurrent(promotedSpeculative.PromotionTaskId) ||
@@ -1345,9 +1350,30 @@ public sealed partial class AgentSession : IDisposable
                     rejectedOnlyForClearRevision = clearDrifted;
                 }
             }
-
-            if (!rejectedPromoted)
+            else if (externalCt.IsCancellationRequested ||
+                     (entryStillValid is not null && !entryStillValid()) ||
+                     (expectedEpochForFallback is { } reqEpoch && TurnEpoch != reqEpoch) ||
+                     (ownedPromotionTaskId is { } ownProm && !IsSpeculativePromotionTaskCurrent(ownProm)))
             {
+                rejectedNonPromoted = true;
+            }
+
+            if (!rejectedPromoted && !rejectedNonPromoted)
+            {
+                // PR #129 R2 P2 #1: If a completed speculative response was just confirmed adopted inside _turnControlGate,
+                // atomically consume its revision-matched UserClearedAnnotationsNotice right here so an immediate
+                // interrupt before step 0 can NEVER re-deliver the notice on the next turn!
+                if (promotedSpeculative is { Snapshot.IsCompleted: true, PeekedUserClearedNoticeRevision: > 0 })
+                {
+                    lock (_visualProgressGate)
+                    {
+                        if (_pendingUserClearedNoticeRevision == promotedSpeculative.PeekedUserClearedNoticeRevision)
+                        {
+                            _pendingUserClearedNotice = null;
+                            _pendingUserClearedNoticeRevision = 0;
+                        }
+                    }
+                }
                 bool hadDeferredFragments = _hasDeferredPreemptedVoiceFragments;
             _hasDeferredPreemptedVoiceFragments = false;
             previousTurn = _activeTurn;
@@ -1541,6 +1567,22 @@ public sealed partial class AgentSession : IDisposable
         }
         ExecutionPermit.ResumeWaiters(previousPermitWaiters);
 
+        if (rejectedNonPromoted)
+        {
+            if (ownedPromotionTaskId is { } staleOwnProm)
+            {
+                lock (_speculativeGate)
+                {
+                    if (_speculativePromotionTaskId == staleOwnProm)
+                    {
+                        _isPromotingSpeculative = false;
+                        _speculativePromotionCts = null;
+                    }
+                }
+            }
+            return new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Turn cancelled before adoption.");
+        }
+
         if (rejectedPromoted && promotedSpeculative is not null)
         {
             await _model.AbortSpeculativePromotionAsync(
@@ -1554,6 +1596,24 @@ public sealed partial class AgentSession : IDisposable
                     promotedSpeculative.TelemetryUtteranceId ?? voiceUtteranceId,
                     promotedSpeculative.RequestDispatched,
                     promotedSpeculative.ExpectedEpoch);
+                if (!externalCt.IsCancellationRequested &&
+                    (entryStillValid is null || entryStillValid()) &&
+                    !IsVoiceMutedNow &&
+                    TurnEpoch == promotedSpeculative.ExpectedEpoch)
+                {
+                    // PR #129 R2 P1 #3: Keep promotion ownership continuously held across fallback submission so no
+                    // intervening stop/new-turn can slip past between releasing promotion and adopting the fallback turn!
+                    return await SubmitTurnCoreAsync(
+                        userInput,
+                        fromVoice: fromVoice,
+                        externalCt,
+                        promotedSpeculative: null,
+                        forceFreshCapture: true,
+                        voiceUtteranceId: voiceUtteranceId,
+                        entryStillValid: entryStillValid,
+                        expectedEpochForFallback: promotedSpeculative.ExpectedEpoch,
+                        ownedPromotionTaskId: promotedSpeculative.PromotionTaskId).ConfigureAwait(false);
+                }
                 if (promotedSpeculative.PromotionTaskId is { } driftedPromId)
                 {
                     lock (_speculativeGate)
@@ -1565,21 +1625,12 @@ public sealed partial class AgentSession : IDisposable
                         }
                     }
                 }
-                if (!externalCt.IsCancellationRequested && !IsVoiceMutedNow && TurnEpoch == promotedSpeculative.ExpectedEpoch)
-                {
-                    return await SubmitTurnCoreAsync(
-                        userInput,
-                        fromVoice: fromVoice,
-                        externalCt,
-                        promotedSpeculative: null,
-                        forceFreshCapture: true,
-                        voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
-                }
             }
             return new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Speculative promotion cancelled before adoption.");
         }
 
-        if (promotedSpeculative?.PromotionTaskId is { } adoptedPromId)
+        ulong? releasePromId = promotedSpeculative?.PromotionTaskId ?? ownedPromotionTaskId;
+        if (releasePromId is { } adoptedPromId)
         {
             lock (_speculativeGate)
             {
@@ -4935,6 +4986,42 @@ public sealed partial class AgentSession : IDisposable
                 _turnExecutionLock.Release();
         }
     }
+
+    /// <summary>
+    /// Synchronously freezes busy state, revokes any active turn's ExecutionPermit, cancels its CTS, cancels in-flight
+    /// speculative promotion, and advances TurnEpoch WITHOUT touching any UI Dispatcher (zero AB-BA deadlock risk; PR #129 R2 P1 #2).
+    /// </summary>
+    public (bool HadActiveWork, long RevokedEpoch) BeginEmergencyInterruptSynchronously(string reason = "user_emergency_stop")
+    {
+        TurnRunState? active;
+        List<TaskCompletionSource<bool>>? permitWaiters = null;
+        CancellationTokenSource? stepCtsToCancel = null;
+        bool hadActive;
+        long newEpoch;
+        lock (_turnControlGate)
+        {
+            hadActive = _activeTurn is not null || IsPromotingSpeculative || HasPendingSpeculativeTurnForTesting;
+            newEpoch = _epochCoordinator.Advance();
+            active = _activeTurn;
+            if (active is not null)
+            {
+                active.HardRevoked = true;
+                active.AcceptingSteering = false;
+                active.InterruptReason ??= reason;
+                permitWaiters = active.Permit.RevokeDetachingWaiters();
+                stepCtsToCancel = active.StepCts;
+            }
+        }
+        ExecutionPermit.ResumeWaiters(permitWaiters);
+        TryCancel(stepCtsToCancel);
+        if (active is not null)
+            TryCancel(active.Cts);
+        CancelSpeculativePromotionInFlight();
+        return (hadActive, newEpoch);
+    }
+
+    public Task InterruptScopedAsync(string reason, long expectedTurnEpoch) =>
+        InterruptInternalAsync(reason, discardSpeechHolds: true, expectedTurnEpoch: expectedTurnEpoch);
 
     public Task InterruptAsync(string reason = "user_stop") =>
         InterruptInternalAsync(reason, discardSpeechHolds: true);

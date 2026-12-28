@@ -1395,6 +1395,14 @@ public partial class HudWindow : Window
         // PR #57 CJK IME guard (Claude P1 + Codex R2): normalize Key.System via e.SystemKey so Alt+Enter works cleanly,
         // let active IME composition or Key.ImeProcessed pass through, and insert newline for Alt/Ctrl+Enter.
         Key effectiveKey = e.Key == Key.System ? e.SystemKey : e.Key;
+        // PR #129 R2 P2 #5: Filter Skydive-injected synthetic Esc BEFORE the composer/editor branch so synthetic
+        // Escape can never dismiss the editor or trigger Double-Escape!
+        if (effectiveKey == Key.Escape &&
+            unchecked((nuint)GetMessageExtraInfo()) == unchecked((nuint)PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag))
+        {
+            _ = _doubleEscapeDetector.RecordEscapeDown(isRepeat: e.IsRepeat, isSynthetic: true, isComposing: _isImeComposing);
+            return;
+        }
         if (Editor.Visibility == Visibility.Visible && Draft.IsKeyboardFocused)
         {
             if (effectiveKey == Key.ImeProcessed)

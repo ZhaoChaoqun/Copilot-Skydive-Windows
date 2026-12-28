@@ -824,7 +824,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             return false;
         }
 
-        _inkLayer.RemoveStrokesById(shapeIds, displayHandle);
+        _inkLayer.RemoveStrokesById(shapeIds, displayHandle, desktopOnly: desktopOnly);
         return _canvas?.RemoveShapeGroup(shapeIds, desktopOnly: desktopOnly, displayHandle: displayHandle) ?? false;
     }
 
@@ -1078,7 +1078,10 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         return _canvas?.RemovePlatter(platterId.Trim()) ?? false;
     }
 
-    public bool RemovePlatterAndContainedLabels(string platterId, nint? displayHandle = null)
+    public bool RemovePlatterAndContainedLabels(string platterId, nint? displayHandle = null) =>
+        RemovePlatterAndContainedLabels(platterId, displayHandle, exactDisplayMatch: false);
+
+    public bool RemovePlatterAndContainedLabels(string platterId, nint? displayHandle, bool exactDisplayMatch)
     {
         if (_disposed || string.IsNullOrWhiteSpace(platterId) ||
             _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
@@ -1091,7 +1094,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         {
             if (_canvas is not { } canvas)
                 return (false, Array.Empty<string>(), Array.Empty<string>());
-            return canvas.RemovePlatterAndContainedLabels(trimmed, displayHandle);
+            return canvas.RemovePlatterAndContainedLabels(trimmed, displayHandle, exactDisplayMatch);
         }
 
         var result = _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
@@ -1941,7 +1944,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     private void OnCanvasPlatterDismissed(string platterId, nint? displayHandle)
     {
-        if (RemovePlatterAndContainedLabels(platterId, displayHandle))
+        if (RemovePlatterAndContainedLabels(platterId, displayHandle, exactDisplayMatch: true))
             SyncOverlayState();
         PlatterDismissed?.Invoke(platterId, displayHandle);
     }

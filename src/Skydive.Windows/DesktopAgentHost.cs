@@ -590,13 +590,17 @@ public sealed class DesktopAgentHost : IDisposable
             {
                 try
                 {
+                    // PR #129 R2 P1 #1/#3: Gate Final admission strictly by voice generation inside _turnControlGate
+                    // via entryStillValid, WITHOUT binding voiceToken to the adopted turn's execution CTS so stopping
+                    // voice / minimizing HUD never cancels an already-adopted running turn!
                     if (!_voiceForwardingGate.IsCurrent(generation) || voiceToken.IsCancellationRequested)
                         return;
                     var report = await session.HandleVoiceFinalTranscriptAsync(
                         transcript ?? string.Empty,
                         metrics,
                         resolvedUtteranceId,
-                        voiceToken).ConfigureAwait(false);
+                        CancellationToken.None,
+                        entryStillValid: () => _voiceForwardingGate.IsCurrent(generation)).ConfigureAwait(false);
                     if (report is null)
                         return;
 
@@ -799,9 +803,11 @@ public sealed class DesktopAgentHost : IDisposable
 
     public Task EmergencyStopAsync(string reason = "user_emergency_stop")
     {
-        // PR #129 R1 P1 #1/#2: Synchronously freeze voice forwarding BEFORE returning so no late voice Final can
-        // launch a new turn during teardown, and run InterruptAsync / Dispatcher work STRICTLY OUTSIDE _sync so
-        // concurrent background stop_all + UI EmergencyStop can NEVER AB-BA deadlock!
+        // PR #129 R2 P1 #1/#2:
+        // 1) Synchronously freeze voice forwarding BEFORE returning so no late Final can pass admission;
+        // 2) Synchronously snapshot busy state, revoke active ExecutionPermit, and advance TurnEpoch WITHOUT
+        //    holding _sync or calling Dispatcher.Invoke (eliminating both AB-BA deadlock and busy->idle misclassification!);
+        // 3) Complete scoped async teardown strictly outside _sync using the frozen hadActiveTask + stopEpoch!
         _voiceForwardingGate.DisableAndAdvance();
 
         CancellationTokenSource? voiceCtsToCancel = null;
@@ -825,16 +831,23 @@ public sealed class DesktopAgentHost : IDisposable
             }
         }
 
-        try { voiceCtsToCancel?.Cancel(); } catch { }
-
         if (existingTask is not null)
+        {
+            try { voiceCtsToCancel?.Cancel(); } catch { }
             return existingTask;
+        }
+
+        (bool hadActiveTask, long stopEpoch) = _session is not null
+            ? _session.BeginEmergencyInterruptSynchronously(reason)
+            : (false, 0L);
+
+        try { voiceCtsToCancel?.Cancel(); } catch { }
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await ExecuteEmergencyStopCoreAsync(reason, hadVoice, stopCueGen).ConfigureAwait(false);
+                await ExecuteEmergencyStopCoreAsync(reason, hadVoice, hadActiveTask, stopEpoch, stopCueGen).ConfigureAwait(false);
                 stopTcs.TrySetResult();
             }
             catch (Exception ex)
@@ -854,14 +867,12 @@ public sealed class DesktopAgentHost : IDisposable
         return stopTcs.Task;
     }
 
-    private async Task ExecuteEmergencyStopCoreAsync(string reason, bool hadVoice, long stopCueGen)
+    private async Task ExecuteEmergencyStopCoreAsync(string reason, bool hadVoice, bool hadActiveTask, long stopEpoch, long stopCueGen)
     {
-        bool hadActiveTask = _session?.HasActiveWorkForStop ?? false;
-
         InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
         _prewarmCoordinator?.CancelAllPrewarmTasks();
         if (_session != null)
-            await _session.InterruptAsync(reason).ConfigureAwait(false);
+            await _session.InterruptScopedAsync(reason, stopEpoch).ConfigureAwait(false);
         // PR #129: Interrupting an active turn preserves desktop annotations so answer cards stay readable;
         // stopping an idle voice session clears desktop annotations via ClearDesktopAnnotationsByUser().
         await StopVoiceAsync(playCue: false, clearDesktopAnnotations: !hadActiveTask).ConfigureAwait(false);

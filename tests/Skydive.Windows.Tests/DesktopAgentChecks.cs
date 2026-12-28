@@ -2259,6 +2259,24 @@ internal static class DesktopAgentChecks
                                        shapesAfterCanvasUndo2.Count == 0;
             Check(canvasUndoPreserved,
                 "v1.32 PR#129 R1 P2#5: Desktop clear preserves genuine multi-step Canvas Undo & empty baseline without resurrecting cleared desktop shapes");
+
+            // 25e. R2 P2 #4: Draw A -> Delete A -> Draw B -> Delete B -> ClearDesktop preserves intermediate empty state (Undo: B -> empty -> A -> empty)
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 740,360,820,420 green id cv_a canvas board_keep"), frame129, ct);
+            canvas129.RemoveShapeGroup(new HashSet<string>(["cv_a"]), pushUndo: true, desktopOnly: false);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 840,360,920,420 blue id cv_b canvas board_keep"), frame129, ct);
+            canvas129.RemoveShapeGroup(new HashSet<string>(["cv_b"]), pushUndo: true, desktopOnly: false);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 40,40,120,100 red id desk_wipe"), frame129, ct);
+            _ = overlay129.ClearDesktopAnnotationsPreservingCanvases();
+
+            bool u1 = canvas129.UndoShape(); var s1 = canvas129.GetVisibleShapeIds();
+            bool u2 = canvas129.UndoShape(); var s2 = canvas129.GetVisibleShapeIds();
+            bool u3 = canvas129.UndoShape(); var s3 = canvas129.GetVisibleShapeIds();
+            bool u4 = canvas129.UndoShape(); var s4 = canvas129.GetVisibleShapeIds();
+            Check(u1 && s1.SequenceEqual(["cv_b"]) &&
+                  u2 && s2.Count == 0 &&
+                  u3 && s3.SequenceEqual(["cv_a"]) &&
+                  u4 && s4.Count == 0,
+                "v1.32 PR#129 R2 P2#4: Canvas Undo retains intermediate empty snapshots across ClearDesktopAnnotationsPreservingCanvases (B -> empty -> A -> empty)");
         }
     }
 

@@ -314,6 +314,31 @@ internal static class V132InkClusterPlatterClearTests
                                   session.PendingUserClearedNoticeForTesting is null;
         check(survivedFailedTurn && revRPlus1Survived && revRPlus1Delivered,
             $"v1.32 PR#129 R1 P1#6: Commit-time revisioned consumption preserves notice across failed turns and mid-step newer clears (survivedFail={survivedFailedTurn}, rPlus1Survived={revRPlus1Survived}, rPlus1Delivered={revRPlus1Delivered}, pendingAfter={session.PendingUserClearedNoticeForTesting is not null})");
+
+        // 7. R2 P1 #1/#2/#3: Synchronous BeginEmergencyInterruptSynchronously snapshots busy state & revokes active permit immediately,
+        //    and stale voice Final gated by entryStillValid=false is rejected inside _turnControlGate without preempting!
+        overlay.HasAnnotations = true;
+        model.BlockNextTurn = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        model.TurnStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var activeForSync = session.SubmitTurnAsync("Running task", fromVoice: false, CancellationToken.None);
+        await model.TurnStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var (hadWorkSync, revokedEpoch) = session.BeginEmergencyInterruptSynchronously("test_emergency");
+        await session.InterruptScopedAsync("test_emergency", revokedEpoch);
+        await activeForSync.WaitAsync(TimeSpan.FromSeconds(5));
+
+        int callsBeforeStale = model.CapturedUserTexts.Count;
+        var staleReport = await session.HandleVoiceFinalTranscriptAsync(
+            "Late stale voice transcript",
+            utteranceMetrics: null,
+            itemId: "late_1",
+            ct: CancellationToken.None,
+            entryStillValid: () => false);
+        check(hadWorkSync &&
+              overlay.HasAnnotations &&
+              staleReport is null &&
+              model.CapturedUserTexts.Count == callsBeforeStale,
+            "v1.32 PR#129 R2 P1#1-#3: BeginEmergencyInterruptSynchronously freezes busy state & revokes immediately while entryStillValid blocks late voice Finals");
     }
 
     private sealed class MockClearableOverlay : IOverlayPresenter

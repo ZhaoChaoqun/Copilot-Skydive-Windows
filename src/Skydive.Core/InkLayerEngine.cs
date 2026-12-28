@@ -1263,7 +1263,7 @@ public sealed class InkLayerEngine
         }
     }
 
-    public bool RemoveStrokesById(IReadOnlySet<string> ids, nint? displayHandle = null)
+    public bool RemoveStrokesById(IReadOnlySet<string> ids, nint? displayHandle = null, bool desktopOnly = false)
     {
         if (ids is null || ids.Count == 0)
             return false;
@@ -1275,7 +1275,7 @@ public sealed class InkLayerEngine
             {
                 if (filterDisplay && disp != displayHandle!.Value && disp != 0)
                     continue;
-                if (st.Strokes.RemoveAll(s => ids.Contains(s.Id)) > 0)
+                if (st.Strokes.RemoveAll(s => ids.Contains(s.Id) && (!desktopOnly || string.IsNullOrWhiteSpace(s.CanvasId))) > 0)
                     any = true;
             }
             return any;
