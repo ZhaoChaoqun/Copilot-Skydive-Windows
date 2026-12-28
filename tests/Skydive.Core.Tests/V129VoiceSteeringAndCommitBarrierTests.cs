@@ -845,6 +845,102 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         var genT2Report = await genT2.WaitAsync(TimeSpan.FromSeconds(3));
         check(genT2Report.Completed && genModel.IgnoredStaleCancelCount >= 1,
             "v1.29 PR#120 R3 P1#7: Generation-scoped CancelInFlightTurn ignores stale cancel when newer turn stream is active");
+
+        // 6. R4 P1 #1: Hard-revoked turn cancelled via stepCts before async InterruptInternalAsync advances epoch
+        //    exits cleanly as Interrupted (NEVER falling into AgentSessionState.Error)!
+        var r4Enter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r4Desktop = new SteeringTestDesktop();
+        var r4Model = new SteeringTestModel(async (_, ct) =>
+        {
+            r4Enter.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return "done\n";
+        });
+        using var r4Session = CreateSession(r4Model, r4Desktop);
+        r4Session.OnVoiceSessionStarted();
+        Task<AgentTurnReport> r4Turn = r4Session.SubmitTurnAsync("Run task", fromVoice: false);
+        await r4Enter.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        // Directly invoke RevokePermitAndDetachBrakingHold (cancels stepCts synchronously WITHOUT advancing epoch yet!)
+        _ = r4Session.RevokePermitAndDetachBrakingHold("uBrakeSync");
+        var r4Report = await r4Turn.WaitAsync(TimeSpan.FromSeconds(3));
+        check(r4Report.Interrupted && r4Session.Snapshot.State != AgentSessionState.Error,
+            "v1.29 PR#120 R4 P1#1: Synchronous HardRevoked stepCts cancel settles cleanly as Interrupted, never Error");
+
+        // 7. R4 P1 #2: ShortBurst during pre-roll on healthy socket NEVER closes socket, NEVER retries, and NEVER resurrects!
+        int sbSockets = 0;
+        int sbCommits = 0;
+        var sbDiscards = new List<(string? Uid, SpeechDiscardReason Reason)>();
+        using var sbClient = new PersistentVoiceClient(
+            socketFactory: () =>
+            {
+                Interlocked.Increment(ref sbSockets);
+                return new HealthySlowPreRollSocket(() => Interlocked.Increment(ref sbCommits));
+            },
+            turnOptions: new AcousticTurnOptions { OnsetWindowFrames = 4, OnsetRequiredVoicedFrames = 2, MinSpeechMs = 240, EndSilenceMs = 160 },
+            connectOnStart: true);
+        sbClient.SpeechDiscarded += (uid, reason) => sbDiscards.Add((uid, reason));
+        var sbPcm = System.Threading.Channels.Channel.CreateUnbounded<byte[]>();
+        using var sbCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Task sbRun = sbClient.RunAsync(sbPcm.Reader.ReadAllAsync(sbCts.Token), sbCts.Token);
+        await Task.Delay(80);
+        // Feed 80ms of speech (>= onset, < 240ms MinSpeechMs) + silence so SpeechStarted fires and ShortBurst cancels while pre-roll send is slow!
+        sbPcm.Writer.TryWrite(loud40);
+        sbPcm.Writer.TryWrite(loud40);
+        for (int i = 0; i < 25; i++) { sbPcm.Writer.TryWrite(silence40); await Task.Delay(5); }
+        await Task.Delay(250);
+        sbPcm.Writer.Complete();
+        await sbClient.StopAsync();
+        try { await sbRun.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+        check(sbSockets == 1 && sbCommits == 0 && sbDiscards.Any(d => d.Reason == SpeechDiscardReason.ShortBurst),
+            "v1.29 PR#120 R4 P1#2: ShortBurst during pre-roll on healthy socket never closes socket or resurrects discarded utterance");
+    }
+
+    private sealed class HealthySlowPreRollSocket(Action onCommit) : IVoiceSocketAdapter
+    {
+        private readonly System.Threading.Channels.Channel<string?> _inbound =
+            System.Threading.Channels.Channel.CreateUnbounded<string?>();
+        private volatile System.Net.WebSockets.WebSocketState _state = System.Net.WebSockets.WebSocketState.None;
+        public System.Net.WebSockets.WebSocketState State => _state;
+
+        public Task ConnectAsync(Uri uri, IReadOnlyDictionary<string, string>? headers, CancellationToken ct)
+        {
+            _state = System.Net.WebSockets.WebSocketState.Open;
+            _inbound.Writer.TryWrite("""{"type":"session.created","session":{"id":"s1"}}""");
+            return Task.CompletedTask;
+        }
+
+        public Task SendTextAsync(string text, CancellationToken ct)
+        {
+            if (text.Contains("\"session.update\"", StringComparison.Ordinal))
+            {
+                string modelJson = System.Text.Json.JsonSerializer.Serialize(AzureConnection.SpeechModel);
+                _inbound.Writer.TryWrite(
+                    $"{{\"type\":\"session.updated\",\"session\":{{\"type\":\"transcription\",\"audio\":{{\"input\":{{\"format\":{{\"type\":\"audio/pcm\",\"rate\":24000}},\"transcription\":{{\"model\":{modelJson}}},\"turn_detection\":null}}}}}}}}");
+                return Task.CompletedTask;
+            }
+            if (text.Contains("input_audio_buffer.append", StringComparison.Ordinal))
+                return Task.Delay(120, ct); // Hold pre-roll open while ShortBurst cancels the utterance!
+            if (text.Contains("input_audio_buffer.commit", StringComparison.Ordinal))
+                onCommit();
+            return Task.CompletedTask;
+        }
+
+        public async Task<string?> ReceiveTextAsync(CancellationToken ct) =>
+            await _inbound.Reader.ReadAsync(ct).ConfigureAwait(false);
+
+        public Task CloseAsync(System.Net.WebSockets.WebSocketCloseStatus status, string? description, CancellationToken ct)
+        {
+            _state = System.Net.WebSockets.WebSocketState.Closed;
+            _inbound.Writer.TryComplete();
+            return Task.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            _state = System.Net.WebSockets.WebSocketState.Closed;
+            _inbound.Writer.TryComplete();
+            return ValueTask.CompletedTask;
+        }
     }
 
     private sealed class PreRollRaceFakeSocket(int socketId, TaskCompletionSource<bool> secondSocketCommitted) : IVoiceSocketAdapter

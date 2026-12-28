@@ -204,6 +204,9 @@ public sealed class PersistentVoiceClient : IDisposable
     private readonly Queue<string> _timedOutItemIdOrder = new();
     private readonly HashSet<string> _completedItemIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _cancelledUtteranceIds = new(StringComparer.Ordinal);
+    // PR #120 Round-4 P1: Distinguish semantic local cancellations (ShortBurst/FarField/Mute/CancelUtterance)
+    // from transient half-open transport closures so pre-roll retry NEVER resurrects locally discarded speech!
+    private readonly HashSet<string> _locallyDiscardedUtteranceIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _settledDiscardUtteranceIds = new(StringComparer.Ordinal);
     private readonly Queue<string> _settledDiscardUtteranceOrder = new();
     private readonly double _commitFinalTimeoutSeconds;
@@ -1328,6 +1331,7 @@ public sealed class PersistentVoiceClient : IDisposable
                         if (toCancel != null)
                         {
                             _cancelledUtteranceIds.Add(toCancel);
+                            _locallyDiscardedUtteranceIds.Add(toCancel);
                             QueueDiscardLocked(ref muteDiscards, toCancel, SpeechDiscardReason.Cleared);
                         }
                     }
@@ -1409,6 +1413,7 @@ public sealed class PersistentVoiceClient : IDisposable
                                     if (_currentAudioUtteranceId == cancelledId)
                                         _currentAudioUtteranceId = null;
                                     _cancelledUtteranceIds.Add(cancelledId);
+                                    _locallyDiscardedUtteranceIds.Add(cancelledId);
                                     QueueDiscardLocked(ref silenceDiscards, cancelledId, silenceDiscardReason);
                                 }
                                 EmitDiscards(silenceDiscards);
@@ -1782,6 +1787,7 @@ public sealed class PersistentVoiceClient : IDisposable
                     lock (_stateLock)
                     {
                         _cancelledUtteranceIds.Add(cmd.UtteranceId);
+                        _locallyDiscardedUtteranceIds.Add(cmd.UtteranceId);
                         if (_activeStreamingUtterance?.UtteranceId == cmd.UtteranceId)
                         {
                             _activeStreamingUtterance.Cancelled = true;
@@ -1873,12 +1879,10 @@ public sealed class PersistentVoiceClient : IDisposable
                             _socketGeneration == gen &&
                             ReferenceEquals(_socket, socket) &&
                             socket.State == WebSocketState.Open;
-                        bool activeStillAlive =
-                            _activeStreamingUtterance != null &&
-                            string.Equals(_activeStreamingUtterance.UtteranceId, utteranceId, StringComparison.Ordinal) &&
-                            !_activeStreamingUtterance.Cancelled &&
-                            !_cancelledUtteranceIds.Contains(utteranceId);
-                        if (!sameOpenSocket || !activeStillAlive)
+                        bool locallyDiscarded = _locallyDiscardedUtteranceIds.Contains(utteranceId);
+                        // PR #120 Round-4 P1: Retry ONLY on confirmed connection loss (!sameOpenSocket) for an
+                        // utterance that was NOT semantically discarded by VAD/mute (ShortBurst/FarField/Cleared)!
+                        if (!sameOpenSocket && !locallyDiscarded)
                         {
                             socketDiedDuringPreRoll = true;
                             _cancelledUtteranceIds.Remove(utteranceId);
@@ -1892,7 +1896,7 @@ public sealed class PersistentVoiceClient : IDisposable
                 await HandleSocketClosedAsync(socket, gen, isError: true, excludeRetryingUid: utteranceId).ConfigureAwait(false);
                 lock (_stateLock)
                 {
-                    if (!Muted && Volatile.Read(ref _stopped) == 0)
+                    if (!Muted && Volatile.Read(ref _stopped) == 0 && !_locallyDiscardedUtteranceIds.Contains(utteranceId))
                         _cancelledUtteranceIds.Remove(utteranceId);
                 }
                 continue;
@@ -1911,7 +1915,7 @@ public sealed class PersistentVoiceClient : IDisposable
                         _retryingPreRollUid = null;
                         _retryingPreRollSocketGen = -1;
                     }
-                    if (!Muted && Volatile.Read(ref _stopped) == 0)
+                    if (!Muted && Volatile.Read(ref _stopped) == 0 && !_locallyDiscardedUtteranceIds.Contains(utteranceId))
                         _cancelledUtteranceIds.Remove(utteranceId);
                 }
             }
@@ -3051,6 +3055,7 @@ public sealed class PersistentVoiceClient : IDisposable
             {
                 toCancel = _currentAudioUtteranceId;
                 _cancelledUtteranceIds.Add(toCancel);
+                _locallyDiscardedUtteranceIds.Add(toCancel);
                 QueueDiscardLocked(ref muteDiscards, toCancel, SpeechDiscardReason.Cleared);
                 _currentAudioUtteranceId = null;
             }
@@ -3059,6 +3064,7 @@ public sealed class PersistentVoiceClient : IDisposable
             {
                 toCancel ??= active.UtteranceId;
                 _cancelledUtteranceIds.Add(active.UtteranceId);
+                _locallyDiscardedUtteranceIds.Add(active.UtteranceId);
                 QueueDiscardLocked(ref muteDiscards, active.UtteranceId, SpeechDiscardReason.Cleared);
                 active.Cancelled = true;
                 active.Finalized = true;
@@ -3069,6 +3075,7 @@ public sealed class PersistentVoiceClient : IDisposable
             if (!string.IsNullOrEmpty(_retryingPreRollUid))
             {
                 _cancelledUtteranceIds.Add(_retryingPreRollUid);
+                _locallyDiscardedUtteranceIds.Add(_retryingPreRollUid);
                 QueueDiscardLocked(ref muteDiscards, _retryingPreRollUid, SpeechDiscardReason.Cleared);
                 _retryingPreRollUid = null;
                 _retryingPreRollSocketGen = -1;

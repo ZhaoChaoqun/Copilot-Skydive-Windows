@@ -2284,7 +2284,8 @@ public sealed partial class AgentSession : IDisposable
                 bool IsSteeringYieldRequested()
                 {
                     lock (_turnControlGate)
-                        return currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending;
+                        return !currentTurn.HardRevoked && !currentTurn.Permit.IsRevoked &&
+                               (currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending);
                 }
 
                 async Task PrepareSteeringYieldContinuationAsync(IReadOnlyList<WireCommand> unexecuted, int startIdx)
@@ -4545,7 +4546,10 @@ public sealed partial class AgentSession : IDisposable
                 totalToolExecMs: totalToolExecMs,
                 turnDoneMs: turnStopwatch.ElapsedMilliseconds);
         }
-        catch (OperationCanceledException) when (currentTurn.Cts.IsCancellationRequested || currentTurn.Epoch != TurnEpoch)
+        catch (OperationCanceledException) when (
+            currentTurn.Cts.IsCancellationRequested ||
+            currentTurn.Epoch != TurnEpoch ||
+            IsTurnHardRevoked(currentTurn))
         {
             ResetStreamingPreviewState();
             _overlayProjector.CancelAllStreamingInkTextsSafe();
@@ -5147,6 +5151,12 @@ public sealed partial class AgentSession : IDisposable
 
     private bool IsCurrentTurn(long epoch, CancellationToken ct) =>
         !_disposed && !ct.IsCancellationRequested && epoch == TurnEpoch;
+
+    private bool IsTurnHardRevoked(TurnRunState turn)
+    {
+        lock (_turnControlGate)
+            return turn.HardRevoked || turn.Permit.IsRevoked;
+    }
 
     private bool CommandForcesContinuation(WireCommand cmd) =>
         _wire.RequiresPostActionObservation(cmd.ToolName) || !_wire.IsOverlayTool(cmd.ToolName);
