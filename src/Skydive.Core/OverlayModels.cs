@@ -1050,7 +1050,8 @@ public static class InkCloseHitTester
     public static bool IsSpatialClusterCandidate(InkCloseShapeDescriptor shape) =>
         shape.ScreenBounds.IsFinite &&
         string.IsNullOrWhiteSpace(shape.Group) &&
-        (shape.IsPenStroke || IsDesktopPenStrokeId(shape.Id));
+        shape.IsPenStroke &&
+        IsDesktopPenStrokeId(shape.Id);
 
     public static OverlayRect EstimatedLabelBounds(
         InkCloseLabelDescriptor label,
@@ -1259,7 +1260,7 @@ public static class InkCloseHitTester
         if (!expanded.Contains(cursorPoint))
             return false;
 
-        if (shape.Points is { Count: > 0 } pts)
+        if (shape.IsPenStroke && shape.Points is { Count: > 0 } pts)
         {
             double halfStroke = Math.Max(1.0, double.IsFinite(shape.StrokeWidth) ? shape.StrokeWidth * 0.5 : 1.0);
             double maxDist = slop + halfStroke;
@@ -1500,21 +1501,22 @@ public static class InkCloseHitTester
         if (shapes.Count == 0)
             return result;
 
-        // Spatial clusters for ungrouped desktop pen strokes
+        // Spatial clusters for ungrouped desktop pen strokes (keyed by composite (id, displayHandle) so same-ID strokes across monitors never collide)
         var clusters = ClusterInkStrokes(shapes, scale);
         if (clusters.Count > 0)
         {
-            var byId = new Dictionary<string, (int Index, InkCloseShapeDescriptor Shape)>(StringComparer.OrdinalIgnoreCase);
+            var byKey = new Dictionary<(string Id, nint Display), (int Index, InkCloseShapeDescriptor Shape)>();
             for (int i = 0; i < shapes.Count; i++)
-                byId[shapes[i].Id] = (i, shapes[i]);
+                byKey[(shapes[i].Id.ToLowerInvariant(), shapes[i].DisplayHandle ?? 0)] = (i, shapes[i]);
 
             foreach (var cluster in clusters)
             {
+                nint clusterDisp = cluster.DisplayHandle ?? 0;
                 var members = new List<InkCloseShapeDescriptor>(cluster.StrokeIds.Count);
                 int topIdx = -1;
                 foreach (string id in cluster.StrokeIds)
                 {
-                    if (byId.TryGetValue(id, out var entry))
+                    if (byKey.TryGetValue((id.ToLowerInvariant(), clusterDisp), out var entry))
                     {
                         members.Add(entry.Shape);
                         if (entry.Index > topIdx)
@@ -1640,13 +1642,13 @@ public static class InkCloseHitTester
 
         // Priority 2: Top-most floating labels; labels enclosed by a desktop platter promote to that owning platter,
         // while standalone labels (e.g. desktop `ink text1`) remain independently dismissible.
+        // Only Priority 0 checks closeRect (never phantom-hitting an unshown × button outside slop!).
         for (int i = labels.Count - 1; i >= 0; i--)
         {
             var label = labels[i];
             var bounds = EstimatedLabelBounds(label, displayBounds, scale, workAreaBounds, effectivePlatterRects);
-            var closeRect = CloseButtonHitRect(bounds, displayBounds, scale, workAreaBounds);
 
-            if (bounds.InsetBy(-slop, -slop).Contains(cursorPoint) || closeRect.Contains(cursorPoint))
+            if (bounds.InsetBy(-slop, -slop).Contains(cursorPoint))
             {
                 if (FindEnclosingPlatter(label, bounds, livePlatters, scale) is { } enclosing)
                     return MakePlatterTarget(enclosing);
@@ -1661,27 +1663,22 @@ public static class InkCloseHitTester
             }
         }
 
-        // Priority 3: Platter hover slop & close button rect (checked AFTER standalone labels so an adjacent standalone pill wins).
+        // Priority 3: Platter hover slop (checked AFTER standalone labels so an adjacent standalone pill wins).
         for (int i = livePlatters.Count - 1; i >= 0; i--)
         {
             var platter = livePlatters[i];
             if (!platter.ScreenBounds.IsFinite)
                 continue;
             var std = platter.ScreenBounds.Standardized();
-            var closeRect = CloseButtonHitRect(std, displayBounds, scale, workAreaBounds);
-            if (std.InsetBy(-slop, -slop).Contains(cursorPoint) || closeRect.Contains(cursorPoint))
+            if (std.InsetBy(-slop, -slop).Contains(cursorPoint))
                 return MakePlatterTarget(platter);
         }
 
         // Priority 4: Spatial InkClusters + explicit ShapeGroups in unified descending z-order,
-        // using exact point-to-stroke distance so empty union-box corners never cause false hits!
+        // using exact point-to-stroke distance for pen strokes so empty union-box corners never cause false hits!
         for (int i = shapeTargets.Count - 1; i >= 0; i--)
         {
             var (_, target, members) = shapeTargets[i];
-            var closeRect = CloseButtonHitRect(target.Bounds, displayBounds, scale, workAreaBounds);
-            if (closeRect.Contains(cursorPoint))
-                return target;
-
             for (int m = members.Count - 1; m >= 0; m--)
             {
                 if (PointHitsShape(cursorPoint, members[m], slop))

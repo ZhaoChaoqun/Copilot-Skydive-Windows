@@ -283,7 +283,9 @@ internal sealed class ShapeSceneItem(
     public InkCloseShapeDescriptor ToCloseDescriptor(double dpiScale = 1.0)
     {
         double scale = double.IsFinite(dpiScale) && dpiScale > 0.0 ? dpiScale : 1.0;
-        OverlayPoint[]? poly = Points.Count > 0 ? new OverlayPoint[Points.Count] : null;
+        // Only pen strokes carry polyline points for exact segment clustering & hover distance
+        // (rectangles/circles/ellipses use ScreenBounds so diagonals/centers never cause false misses).
+        OverlayPoint[]? poly = IsPenStroke && Points.Count > 0 ? new OverlayPoint[Points.Count] : null;
         if (poly is not null)
         {
             for (int i = 0; i < Points.Count; i++)

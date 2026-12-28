@@ -2189,13 +2189,15 @@ internal static class DesktopAgentChecks
 
             bool hadBeforeClear = overlay129.HasDesktopAnnotations;
             var clearRes = overlay129.ClearDesktopAnnotationsPreservingCanvases();
-            bool undoResurrected = canvas129.UndoShape();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
 
             var shapesAfterClear = canvas129.GetVisibleShapeIds();
             var labelsAfterClear = canvas129.GetVisibleLabelIds();
             var plattersAfterClear = canvas129.GetVisiblePlatterIds();
             var openCanvasesAfterClear = canvas129.GetOpenCanvasIds();
+            // P2 #5: Undo cleanly unwinds canvas_box to the preserved empty-canvas baseline WITHOUT resurrecting desk_box!
+            bool undoToBaseline = canvas129.UndoShape();
+            var shapesAfterUndoBaseline = canvas129.GetVisibleShapeIds();
             bool preserveCanvasOk = hadBeforeClear &&
                                     clearRes.Changed &&
                                     !overlay129.HasDesktopAnnotations &&
@@ -2205,9 +2207,58 @@ internal static class DesktopAgentChecks
                                     openCanvasesAfterClear.Contains("board_keep") &&
                                     shapesAfterClear.Contains("canvas_box") &&
                                     labelsAfterClear.Contains("canvas_lbl") &&
-                                    !undoResurrected;
+                                    undoToBaseline &&
+                                    shapesAfterUndoBaseline.Count == 0 &&
+                                    !shapesAfterUndoBaseline.Contains("desk_box");
             Check(preserveCanvasOk,
-                $"v1.32 PR#129: OverlayPresenter.ClearDesktopAnnotationsPreservingCanvases clears all desktop annotations/tools/undo while preserving open floating Canvas and its contents (had={hadBeforeClear}, changed={clearRes.Changed}, hasAfter={overlay129.HasDesktopAnnotations}, shapes=[{string.Join(',', shapesAfterClear)}], labels=[{string.Join(',', labelsAfterClear)}], platters=[{string.Join(',', plattersAfterClear)}], canvases=[{string.Join(',', openCanvasesAfterClear)}], undo={undoResurrected})");
+                $"v1.32 PR#129: OverlayPresenter.ClearDesktopAnnotationsPreservingCanvases clears all desktop annotations/tools while preserving open floating Canvas, contents & empty-canvas Undo baseline (had={hadBeforeClear}, changed={clearRes.Changed}, hasAfter={overlay129.HasDesktopAnnotations}, shapes=[{string.Join(',', shapesAfterClear)}], afterUndo=[{string.Join(',', shapesAfterUndoBaseline)}])");
+
+            // 25c. R1 P1 #7 & #9: Closing a platter that contains a streaming preview displacing a stashed formal label
+            //      removes BOTH and ensures neither CancelStreamingInkText1 nor a late FinalizeStreamingInkText1Async resurrects them!
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 100,400,460,580 id card_stash"), frame129, ct);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 140,450:Stashed Formal"), frame129, ct);
+            Guid streamStashId = Guid.NewGuid();
+            bool projected = overlay129.ProjectStreamingInkText1(
+                streamStashId,
+                new PartialInkText1Preview("white", 16, 140, 450, "Streaming over stashed"),
+                frame129);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            bool closedStashPlatter = overlay129.RemovePlatterAndContainedLabels("card_stash", 101);
+            // Late cancel & late finalize after platter close MUST NOT resurrect either label!
+            _ = overlay129.CancelStreamingInkText1(streamStashId);
+            await overlay129.FinalizeStreamingInkText1Async(
+                streamStashId,
+                SkydiveWireProtocol.ParseLine("ink text1 white 16 140,450:Late Final"),
+                frame129,
+                ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            bool zeroResurrection = projected &&
+                                    closedStashPlatter &&
+                                    !canvas129.GetVisiblePlatterIds().Contains("card_stash") &&
+                                    !canvas129.GetVisibleLabelIds().Any(id => id.StartsWith("ink_text_", StringComparison.OrdinalIgnoreCase)) &&
+                                    !overlay129.InkLayer.Texts.Any(t => string.IsNullOrWhiteSpace(t.CanvasId));
+            Check(zeroResurrection,
+                "v1.32 PR#129 R1 P1#7/#9: Platter close purges displaced stashed formal labels and blocks late Cancel/Finalize resurrection");
+
+            // 25d. R1 P2 #5: Canvas multi-step Undo survives desktop clear-all (retaining distinct Canvas snapshots & empty baseline)
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 740,360,920,480 green id canvas_box canvas board_keep"), frame129, ct);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 760,380,880,440 yellow id canvas_box2 canvas board_keep"), frame129, ct);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 40,40,120,100 red id desk_temp"), frame129, ct);
+            _ = overlay129.ClearDesktopAnnotationsPreservingCanvases();
+            bool undoCanvasStep1 = canvas129.UndoShape();
+            var shapesAfterCanvasUndo1 = canvas129.GetVisibleShapeIds();
+            bool undoCanvasStep2 = canvas129.UndoShape();
+            var shapesAfterCanvasUndo2 = canvas129.GetVisibleShapeIds();
+            bool canvasUndoPreserved = undoCanvasStep1 &&
+                                       shapesAfterCanvasUndo1.Contains("canvas_box") &&
+                                       !shapesAfterCanvasUndo1.Contains("canvas_box2") &&
+                                       !shapesAfterCanvasUndo1.Contains("desk_temp") &&
+                                       undoCanvasStep2 &&
+                                       shapesAfterCanvasUndo2.Count == 0;
+            Check(canvasUndoPreserved,
+                "v1.32 PR#129 R1 P2#5: Desktop clear preserves genuine multi-step Canvas Undo & empty baseline without resurrecting cleared desktop shapes");
         }
     }
 

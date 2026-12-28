@@ -568,9 +568,12 @@ public sealed class DesktopAgentHost : IDisposable
             RaiseSnapshot("正在聆听…（支持随时打断）");
         };
 
+        var cts = new CancellationTokenSource();
+        CancellationToken voiceToken = cts.Token;
+
         voice.CompletedTranscriptReceived += (itemId, transcript, metrics) =>
         {
-            if (!_voiceForwardingGate.IsCurrent(generation))
+            if (!_voiceForwardingGate.IsCurrent(generation) || voiceToken.IsCancellationRequested)
                 return;
 
             _ = _partialTranscriptTracker.OnCompleted(itemId);
@@ -587,10 +590,13 @@ public sealed class DesktopAgentHost : IDisposable
             {
                 try
                 {
+                    if (!_voiceForwardingGate.IsCurrent(generation) || voiceToken.IsCancellationRequested)
+                        return;
                     var report = await session.HandleVoiceFinalTranscriptAsync(
                         transcript ?? string.Empty,
                         metrics,
-                        resolvedUtteranceId).ConfigureAwait(false);
+                        resolvedUtteranceId,
+                        voiceToken).ConfigureAwait(false);
                     if (report is null)
                         return;
 
@@ -634,11 +640,11 @@ public sealed class DesktopAgentHost : IDisposable
 
         if (!_voiceForwardingGate.EnableIfMatching(generation))
         {
+            cts.Dispose();
             voice.Dispose();
             return;
         }
 
-        var cts = new CancellationTokenSource();
         lock (_sync)
         {
             if (!_voiceForwardingGate.IsCurrent(generation) || _disposed)
@@ -793,60 +799,89 @@ public sealed class DesktopAgentHost : IDisposable
 
     public Task EmergencyStopAsync(string reason = "user_emergency_stop")
     {
-        // Single-flight concurrent EmergencyStopAsync callers onto the same task so concurrent stops
-        // never race on cue generation or emit duplicate/dropped cues (Codex R2).
+        // PR #129 R1 P1 #1/#2: Synchronously freeze voice forwarding BEFORE returning so no late voice Final can
+        // launch a new turn during teardown, and run InterruptAsync / Dispatcher work STRICTLY OUTSIDE _sync so
+        // concurrent background stop_all + UI EmergencyStop can NEVER AB-BA deadlock!
+        _voiceForwardingGate.DisableAndAdvance();
+
+        CancellationTokenSource? voiceCtsToCancel = null;
+        Task? existingTask = null;
+        bool hadVoice = false;
+        long stopCueGen = 0;
+        var stopTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
         lock (_sync)
         {
+            voiceCtsToCancel = _voiceCts;
             if (_activeEmergencyStopTask is { IsCompleted: false } existing)
-                return existing;
-            _activeEmergencyStopTask = ExecuteEmergencyStopCoreAsync(reason);
-            return _activeEmergencyStopTask;
-        }
-    }
-
-    private async Task ExecuteEmergencyStopCoreAsync(string reason)
-    {
-        try
-        {
-            bool hadActiveTask = _session?.HasActiveWorkForStop ?? false;
-            bool hadVoice;
-            long stopCueGen;
-            lock (_sync)
+            {
+                existingTask = existing;
+            }
+            else
             {
                 hadVoice = _voiceActive || _voiceClient != null;
                 stopCueGen = ++_voiceCueGeneration;
+                _activeEmergencyStopTask = stopTcs.Task;
             }
+        }
 
-            InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
-            _prewarmCoordinator?.CancelAllPrewarmTasks();
-            if (_session != null)
-                await _session.InterruptAsync(reason).ConfigureAwait(false);
-            // PR #129: Interrupting an active turn preserves desktop annotations so answer cards stay readable;
-            // stopping an idle voice session clears desktop annotations via ClearDesktopAnnotationsByUser().
-            await StopVoiceAsync(playCue: false, clearDesktopAnnotations: !hadActiveTask).ConfigureAwait(false);
-            if (_desktop != null)
-                await _desktop.ReleaseAllHeldInputsAsync().ConfigureAwait(false);
+        try { voiceCtsToCancel?.Cancel(); } catch { }
 
-            long expectedMaxGen = hadVoice ? stopCueGen + 1 : stopCueGen;
-            lock (_sync)
+        if (existingTask is not null)
+            return existingTask;
+
+        _ = Task.Run(async () =>
+        {
+            try
             {
-                if (!_disposed && !_voiceActive && _voiceCueGeneration <= expectedMaxGen)
+                await ExecuteEmergencyStopCoreAsync(reason, hadVoice, stopCueGen).ConfigureAwait(false);
+                stopTcs.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                stopTcs.TrySetException(ex);
+            }
+            finally
+            {
+                lock (_sync)
                 {
-                    if (hadActiveTask)
-                        _voiceCuePlayer.Play(VoiceCueKind.Interrupt);
-                    else if (hadVoice)
-                        _voiceCuePlayer.Play(VoiceCueKind.StopListening);
+                    if (ReferenceEquals(_activeEmergencyStopTask, stopTcs.Task))
+                        _activeEmergencyStopTask = null;
                 }
             }
+        });
 
-            TryFlushHtmlReplay();
-            RaiseSnapshot("已紧急停止，所有按住的键位已释放");
-        }
-        finally
+        return stopTcs.Task;
+    }
+
+    private async Task ExecuteEmergencyStopCoreAsync(string reason, bool hadVoice, long stopCueGen)
+    {
+        bool hadActiveTask = _session?.HasActiveWorkForStop ?? false;
+
+        InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
+        _prewarmCoordinator?.CancelAllPrewarmTasks();
+        if (_session != null)
+            await _session.InterruptAsync(reason).ConfigureAwait(false);
+        // PR #129: Interrupting an active turn preserves desktop annotations so answer cards stay readable;
+        // stopping an idle voice session clears desktop annotations via ClearDesktopAnnotationsByUser().
+        await StopVoiceAsync(playCue: false, clearDesktopAnnotations: !hadActiveTask).ConfigureAwait(false);
+        if (_desktop != null)
+            await _desktop.ReleaseAllHeldInputsAsync().ConfigureAwait(false);
+
+        long expectedMaxGen = hadVoice ? stopCueGen + 1 : stopCueGen;
+        lock (_sync)
         {
-            lock (_sync)
-                _activeEmergencyStopTask = null;
+            if (!_disposed && !_voiceActive && _voiceCueGeneration <= expectedMaxGen)
+            {
+                if (hadActiveTask)
+                    _voiceCuePlayer.Play(VoiceCueKind.Interrupt);
+                else if (hadVoice)
+                    _voiceCuePlayer.Play(VoiceCueKind.StopListening);
+            }
         }
+
+        TryFlushHtmlReplay();
+        RaiseSnapshot("已紧急停止，所有按住的键位已释放");
     }
 
     public Task ClearOverlaysAsync()

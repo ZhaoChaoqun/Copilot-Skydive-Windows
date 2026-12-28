@@ -182,6 +182,8 @@ public sealed partial class AgentSession
             _activeStreamingInkTextId = null;
             _activeStreamingInkTextLastPreview = null;
             _dismissedStreamingText1 = false;
+            _inFlightFinalizingStreamingInkTextIds.Clear();
+            _dismissedStreamingInkTextIds.Clear();
             _streamedPartialProse = null;
         }
     }
@@ -199,6 +201,13 @@ public sealed partial class AgentSession
                 _activeStreamingInkTextId = null;
                 _activeStreamingInkTextLastPreview = null;
                 _dismissedStreamingText1 = true;
+                _dismissedStreamingInkTextIds.Add(activeId);
+            }
+
+            foreach (var inFlightId in _inFlightFinalizingStreamingInkTextIds)
+            {
+                if (string.Equals(InkTextRecord.FormatSyncId(inFlightId), normalized, StringComparison.OrdinalIgnoreCase))
+                    _dismissedStreamingInkTextIds.Add(inFlightId);
             }
         }
     }

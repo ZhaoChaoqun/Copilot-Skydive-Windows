@@ -164,6 +164,8 @@ public sealed class ScreenCaptureService : IDisposable
         return string.Join("; ", parts);
     }
 
+    internal static double GetMonitorDpiScale(nint hMonitor) => TryGetMonitorDpiScale(hMonitor);
+
     private static double TryGetMonitorDpiScale(nint hMonitor)
     {
         try

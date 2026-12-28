@@ -133,6 +133,30 @@ internal static class V132InkClusterPlatterClearTests
         check(pinnedHit is { Kind: InkCloseTargetKind.InkCluster } && pinnedHit.Key == baseHit.Key &&
               staleHit is { Kind: InkCloseTargetKind.InkCluster } && staleHit.Key != baseHit.Key,
             "v1.32 PR#129: Priority-0 activeTarget pins visible closeRect against higher z-order strokes and drops cleanly when stale");
+
+        // 4. R1 P2 #1 & #2: Unshown virtual closeRect NEVER phantom-hits when activeTarget is null,
+        //    non-pen vector shape named "ink_box" is excluded from spatial InkCluster, and box interior hits full ScreenBounds!
+        // Probe inside closeRect (radius 18pt from baseCloseCenter) yet strictly outside 16pt stroke hover slop!
+        var farInsideCloseRect = new OverlayPoint(baseCloseCenter.X + 14.0, baseCloseCenter.Y - 14.0);
+        var activeHitsOuterClose = InkCloseHitTester.HitTest(farInsideCloseRect, [baseStroke], [], display, activeTarget: baseHit);
+        var phantomClusterHit = InkCloseHitTester.HitTest(farInsideCloseRect, [baseStroke], [], display, activeTarget: null);
+        var platterCloseFar = InkCloseHitTester.CloseButtonCenter(platter.ScreenBounds, display, 1.0, workArea);
+        var farOutsidePlatterSlop = new OverlayPoint(platterCloseFar.X + 14.0, platterCloseFar.Y - 14.0);
+        var phantomPlatterHit = InkCloseHitTester.HitTest(
+            farOutsidePlatterSlop, [], [], display, 1.0, workArea, platters: [platter], activeTarget: null);
+
+        var inkNamedBox = new InkCloseShapeDescriptor(
+            "ink_box", null, new OverlayRect(100, 500, 200, 120), DisplayHandle: 1, IsPenStroke: false,
+            Points: [new OverlayPoint(100, 500), new OverlayPoint(300, 620)], StrokeWidth: 3);
+        var boxClusterCheck = InkCloseHitTester.ClusterInkStrokes([inkNamedBox], 1.0);
+        var boxOffDiagonalHit = InkCloseHitTester.HitTest(new OverlayPoint(280, 515), [inkNamedBox], [], display);
+
+        check(activeHitsOuterClose is { Kind: InkCloseTargetKind.InkCluster } &&
+              phantomClusterHit is null &&
+              phantomPlatterHit is null &&
+              boxClusterCheck.Count == 0 &&
+              boxOffDiagonalHit is { Kind: InkCloseTargetKind.ShapeGroup, Key: "id:ink_box" },
+            "v1.32 PR#129 R1: Unshown closeRect never phantom-hits without activeTarget; non-pen 'ink_box' stays ShapeGroup and hits full interior bounds");
     }
 
     private static void TestDoubleEscapeDetector(Action<bool, string> check)
@@ -267,6 +291,29 @@ internal static class V132InkClusterPlatterClearTests
         session.ResetSession();
         check(queuedBeforeReset && session.PendingUserClearedNoticeForTesting is null,
             "v1.32 PR#129: ResetSession clears pending UserClearedAnnotationsNotice");
+
+        // 6. R1 P1 #6: Failed/interrupted step BEFORE commit preserves UserClearedAnnotationsNotice,
+        //    AND a mid-turn clear (revision R+1) is NOT consumed when the earlier step (which saw rev R) commits!
+        overlay.HasAnnotations = true;
+        _ = session.ClearDesktopAnnotationsByUser();
+        model.ThrowOnce = true;
+        try { await session.SubmitTurnAsync("Will fail", fromVoice: false, CancellationToken.None); }
+        catch { }
+        bool survivedFailedTurn = session.PendingUserClearedNoticeForTesting is not null;
+
+        // Now trigger a mid-turn clear while step 0 is running so rev bumps R -> R+1 before commit!
+        model.OnBeforeComplete = () =>
+        {
+            overlay.HasAnnotations = true;
+            _ = session.ClearDesktopAnnotationsByUser();
+        };
+        await session.SubmitTurnAsync("Commits rev R while R+1 arrives mid-step", fromVoice: false, CancellationToken.None);
+        bool revRPlus1Survived = session.PendingUserClearedNoticeForTesting is not null;
+        await session.SubmitTurnAsync("Consumes rev R+1", fromVoice: false, CancellationToken.None);
+        bool revRPlus1Delivered = model.CapturedUserTexts[^1].Contains(AgentSession.UserClearedAnnotationsNotice, StringComparison.Ordinal) &&
+                                  session.PendingUserClearedNoticeForTesting is null;
+        check(survivedFailedTurn && revRPlus1Survived && revRPlus1Delivered,
+            $"v1.32 PR#129 R1 P1#6: Commit-time revisioned consumption preserves notice across failed turns and mid-step newer clears (survivedFail={survivedFailedTurn}, rPlus1Survived={revRPlus1Survived}, rPlus1Delivered={revRPlus1Delivered}, pendingAfter={session.PendingUserClearedNoticeForTesting is not null})");
     }
 
     private sealed class MockClearableOverlay : IOverlayPresenter
@@ -294,6 +341,8 @@ internal static class V132InkClusterPlatterClearTests
         public List<string> CapturedUserTexts { get; } = [];
         public TaskCompletionSource<bool>? BlockNextTurn { get; set; }
         public TaskCompletionSource<bool>? TurnStarted { get; set; }
+        public bool ThrowOnce { get; set; }
+        public Action? OnBeforeComplete { get; set; }
 
         public Task<ModelTurnOutcome> StreamTurnAsync(
             ModelTurnRequest request,
@@ -306,6 +355,11 @@ internal static class V132InkClusterPlatterClearTests
 
         private async Task<ModelTurnOutcome> ExecuteAsync(Action<string> onTextDelta, CancellationToken ct)
         {
+            if (ThrowOnce)
+            {
+                ThrowOnce = false;
+                throw new InvalidOperationException("Simulated model step failure before commit");
+            }
             var blocker = BlockNextTurn;
             if (blocker is not null)
             {
@@ -313,8 +367,14 @@ internal static class V132InkClusterPlatterClearTests
                 TurnStarted?.TrySetResult(true);
                 await blocker.Task.WaitAsync(ct).ConfigureAwait(false);
             }
-            onTextDelta("say Done\n");
-            return new ModelTurnOutcome("say Done\n", "resp_1", "completed", CompletedCleanly: true);
+            var beforeComplete = OnBeforeComplete;
+            if (beforeComplete is not null)
+            {
+                OnBeforeComplete = null;
+                beforeComplete();
+            }
+            onTextDelta("say: Done\ndone\n");
+            return new ModelTurnOutcome("say: Done\ndone\n", "resp_1", "completed", CompletedCleanly: true);
         }
 
         public void ResetConversation() { }

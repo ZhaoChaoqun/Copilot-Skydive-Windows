@@ -42,8 +42,10 @@ internal sealed class InkCloseHoverController : IDisposable
     private bool _disposed;
 
     public event Action<IReadOnlySet<string>>? ShapeGroupDismissed;
+    public event Action<IReadOnlySet<string>, nint?>? ShapeGroupDismissedWithDisplay;
     public event Action<string>? LabelDismissed;
     public event Action<string, FloatingLabelSource?>? LabelDismissedWithSource;
+    public event Action<string, FloatingLabelSource?, nint?>? LabelDismissedWithSourceAndDisplay;
     public event Action<string, nint?>? PlatterDismissed;
 
     public InkCloseHoverController(
@@ -140,7 +142,12 @@ internal sealed class InkCloseHoverController : IDisposable
                         canonicalIds.Add(id.Trim());
                 }
                 if (canonicalIds.Count > 0)
-                    ShapeGroupDismissed?.Invoke(canonicalIds);
+                {
+                    if (ShapeGroupDismissedWithDisplay is { } dispHandler)
+                        dispHandler(canonicalIds, target.DisplayHandle);
+                    else
+                        ShapeGroupDismissed?.Invoke(canonicalIds);
+                }
                 break;
             }
             case InkCloseTargetKind.Label:
@@ -148,7 +155,9 @@ internal sealed class InkCloseHoverController : IDisposable
                 string? labelId = target.CanonicalIds.FirstOrDefault(static id => !string.IsNullOrWhiteSpace(id));
                 if (!string.IsNullOrWhiteSpace(labelId))
                 {
-                    if (LabelDismissedWithSource is { } sourced)
+                    if (LabelDismissedWithSourceAndDisplay is { } dispSourced)
+                        dispSourced(labelId.Trim(), target.LabelSource, target.DisplayHandle);
+                    else if (LabelDismissedWithSource is { } sourced)
                         sourced(labelId.Trim(), target.LabelSource);
                     else
                         LabelDismissed?.Invoke(labelId.Trim());

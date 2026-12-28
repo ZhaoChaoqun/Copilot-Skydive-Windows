@@ -68,8 +68,7 @@ public sealed partial class AgentSession : IDisposable
         public volatile string? InterruptReason;
         public VisualProgressTracker VisualProgress { get; set; } = new(visualGoal);
         public string? DeliveredVisualSummary;
-        public string? DeliveredUserClearedNotice;
-        public long DeliveredUserClearedNoticeRevision;
+        public long ActiveStepUserClearedNoticeRevision;
         public long StartedDesktopClearRevision;
         public bool VisualActionsFinished;
         public SteeringInbox SteeringInbox { get; } = new();
@@ -308,32 +307,41 @@ public sealed partial class AgentSession : IDisposable
         if (!result.Changed)
             return false;
 
-        lock (_streamingPreviewGate)
+        // PR #129 R1 P1 #7/#8: NEVER wildcard an empty RemovedStreamingIds list (which would swallow a preserved
+        // floating Canvas's active streaming text!). Only latch dismissal for streaming IDs actually removed.
+        if (result.RemovedStreamingIds.Count > 0)
         {
-            if (_activeStreamingInkTextId is { } activeId)
+            var removedSet = new HashSet<string>(result.RemovedStreamingIds, StringComparer.OrdinalIgnoreCase);
+            lock (_streamingPreviewGate)
             {
-                string activeSyncId = InkTextRecord.FormatSyncId(activeId);
-                bool removedActive = result.RemovedStreamingIds.Count == 0 ||
-                    result.RemovedStreamingIds.Any(id => string.Equals(id, activeSyncId, StringComparison.OrdinalIgnoreCase));
-                if (removedActive)
+                if (_activeStreamingInkTextId is { } activeId &&
+                    removedSet.Contains(InkTextRecord.FormatSyncId(activeId)))
                 {
                     _activeStreamingInkTextId = null;
                     _activeStreamingInkTextLastPreview = null;
                     _dismissedStreamingText1 = true;
+                    _dismissedStreamingInkTextIds.Add(activeId);
                 }
-            }
-            else if (result.RemovedStreamingIds.Count > 0)
-            {
-                _dismissedStreamingText1 = true;
+
+                foreach (var inFlightId in _inFlightFinalizingStreamingInkTextIds)
+                {
+                    if (removedSet.Contains(InkTextRecord.FormatSyncId(inFlightId)))
+                        _dismissedStreamingInkTextIds.Add(inFlightId);
+                }
             }
         }
 
-        lock (_visualProgressGate)
+        // PR #129 R1 P1 #5: Linearize _desktopClearRevision publication with SubmitTurnCoreAsync's
+        // _turnControlGate adoption check (preserving canonical lock order _turnControlGate -> _visualProgressGate).
+        lock (_turnControlGate)
         {
-            long rev = ++_desktopClearRevision;
-            _pendingVisualSummary = null;
-            _pendingUserClearedNotice = UserClearedAnnotationsNotice;
-            _pendingUserClearedNoticeRevision = rev;
+            lock (_visualProgressGate)
+            {
+                long rev = ++_desktopClearRevision;
+                _pendingVisualSummary = null;
+                _pendingUserClearedNotice = UserClearedAnnotationsNotice;
+                _pendingUserClearedNoticeRevision = rev;
+            }
         }
 
         _captureCoordinator.InvalidatePrewarmedFrames();
@@ -365,11 +373,13 @@ public sealed partial class AgentSession : IDisposable
         return DoubleEscapeOutcome.NoOp;
     }
 
-    // PR #50: Active streaming ink text1 tracking across live SSE deltas + user dismissal non-resurrection
+    // PR #50 + PR #129 R1 P1 #7: Active + in-flight finalizing streaming ink text1 tracking & non-resurrection
     private readonly object _streamingPreviewGate = new();
     private Guid? _activeStreamingInkTextId;
     private PartialInkText1Preview? _activeStreamingInkTextLastPreview;
     private bool _dismissedStreamingText1;
+    private readonly HashSet<Guid> _inFlightFinalizingStreamingInkTextIds = [];
+    private readonly HashSet<Guid> _dismissedStreamingInkTextIds = [];
     private string? _streamedPartialProse;
 
     // PR #53: Deterministic monotonic responseGeneration tracking & promoted speculative handle scoping
@@ -1102,21 +1112,10 @@ public sealed partial class AgentSession : IDisposable
         }
     }
 
-    private void DeliverUserClearedNotice(TurnRunState turn, string? notice, long revision)
+    private void RecordStepUserClearedNoticeRevision(TurnRunState turn, long revision)
     {
-        if (string.IsNullOrEmpty(notice) || revision <= 0)
-            return;
         lock (_visualProgressGate)
-        {
-            if (_pendingUserClearedNoticeRevision == revision &&
-                string.Equals(_pendingUserClearedNotice, notice, StringComparison.Ordinal))
-            {
-                turn.DeliveredUserClearedNotice = notice;
-                turn.DeliveredUserClearedNoticeRevision = revision;
-                _pendingUserClearedNotice = null;
-                _pendingUserClearedNoticeRevision = 0;
-            }
-        }
+            turn.ActiveStepUserClearedNoticeRevision = revision;
     }
 
     private void CommitDeliveredVisualSummary(TurnRunState turn)
@@ -1124,8 +1123,13 @@ public sealed partial class AgentSession : IDisposable
         lock (_visualProgressGate)
         {
             turn.DeliveredVisualSummary = null;
-            turn.DeliveredUserClearedNotice = null;
-            turn.DeliveredUserClearedNoticeRevision = 0;
+            if (turn.ActiveStepUserClearedNoticeRevision > 0 &&
+                _pendingUserClearedNoticeRevision == turn.ActiveStepUserClearedNoticeRevision)
+            {
+                _pendingUserClearedNotice = null;
+                _pendingUserClearedNoticeRevision = 0;
+            }
+            turn.ActiveStepUserClearedNoticeRevision = 0;
         }
     }
 
@@ -1211,22 +1215,10 @@ public sealed partial class AgentSession : IDisposable
                     // Preserve provisional summary when the receiving turn rolled back before committing!
                     _pendingVisualSummary = turn.DeliveredVisualSummary;
                 }
-
-                // Restore an uncommitted user-cleared notice if the receiving turn rolled back before committing
-                // and no newer clear happened in the meantime.
-                if (interrupted &&
-                    turn.DeliveredUserClearedNotice is not null &&
-                    _pendingUserClearedNotice is null &&
-                    _desktopClearRevision == turn.DeliveredUserClearedNoticeRevision)
-                {
-                    _pendingUserClearedNotice = turn.DeliveredUserClearedNotice;
-                    _pendingUserClearedNoticeRevision = turn.DeliveredUserClearedNoticeRevision;
-                }
             }
 
             turn.DeliveredVisualSummary = null;
-            turn.DeliveredUserClearedNotice = null;
-            turn.DeliveredUserClearedNoticeRevision = 0;
+            turn.ActiveStepUserClearedNoticeRevision = 0;
         }
     }
 
@@ -1328,23 +1320,29 @@ public sealed partial class AgentSession : IDisposable
             resolvedVoiceUid = _telemetry.AllocateUtteranceId();
 
         bool rejectedPromoted = false;
+        bool rejectedOnlyForClearRevision = false;
         lock (_turnControlGate)
         {
-            // PR #111 Round-1/2 P1 #1/#2: Atomically verify epoch, no concurrent turn, mute, cancellation, and
-            // two-phase Terra adoption inside _turnControlGate. If rejected, AbortSpeculativePromotionAsync runs
-            // immediately outside the lock so Terra NEVER leaks AwaitingAdoption or an in-flight SSE stream!
+            // PR #111 Round-1/2 P1 #1/#2 + PR #129 R1 P1 #5: Atomically verify epoch, no concurrent turn, mute,
+            // cancellation, desktopClearRevision, and two-phase Terra adoption inside _turnControlGate.
+            // If rejected ONLY because desktop annotations were cleared after promotion, fall back cleanly to a
+            // fresh full-capture formal turn with the original Final transcript instead of dropping the request!
             if (promotedSpeculative is not null)
             {
-                if (externalCt.IsCancellationRequested ||
+                bool hardRejected =
+                    externalCt.IsCancellationRequested ||
                     _activeTurn is not null ||
                     TurnEpoch != promotedSpeculative.ExpectedEpoch ||
-                    CurrentDesktopClearRevision != promotedSpeculative.ExpectedDesktopClearRevision ||
                     !IsSpeculativePromotionTaskCurrent(promotedSpeculative.PromotionTaskId) ||
-                    IsVoiceMutedNow ||
+                    IsVoiceMutedNow;
+                bool clearDrifted = !hardRejected &&
+                    CurrentDesktopClearRevision != promotedSpeculative.ExpectedDesktopClearRevision;
+                if (hardRejected || clearDrifted ||
                     (promotedSpeculative.Snapshot.ResponseGeneration is { } confirmGen &&
                      !_model.TryConfirmPromotedSpeculativeAdoption(confirmGen)))
                 {
                     rejectedPromoted = true;
+                    rejectedOnlyForClearRevision = clearDrifted;
                 }
             }
 
@@ -1548,6 +1546,36 @@ public sealed partial class AgentSession : IDisposable
             await _model.AbortSpeculativePromotionAsync(
                 promotedSpeculative.Snapshot.Id,
                 promotedSpeculative.Snapshot.ResponseGeneration).ConfigureAwait(false);
+            if (rejectedOnlyForClearRevision)
+            {
+                ClearPrefetchedFrame();
+                RecordSpeculativeMiss(
+                    "annotations_cleared",
+                    promotedSpeculative.TelemetryUtteranceId ?? voiceUtteranceId,
+                    promotedSpeculative.RequestDispatched,
+                    promotedSpeculative.ExpectedEpoch);
+                if (promotedSpeculative.PromotionTaskId is { } driftedPromId)
+                {
+                    lock (_speculativeGate)
+                    {
+                        if (_speculativePromotionTaskId == driftedPromId)
+                        {
+                            _isPromotingSpeculative = false;
+                            _speculativePromotionCts = null;
+                        }
+                    }
+                }
+                if (!externalCt.IsCancellationRequested && !IsVoiceMutedNow && TurnEpoch == promotedSpeculative.ExpectedEpoch)
+                {
+                    return await SubmitTurnCoreAsync(
+                        userInput,
+                        fromVoice: fromVoice,
+                        externalCt,
+                        promotedSpeculative: null,
+                        forceFreshCapture: true,
+                        voiceUtteranceId: voiceUtteranceId).ConfigureAwait(false);
+                }
+            }
             return new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Speculative promotion cancelled before adoption.");
         }
 
@@ -1724,9 +1752,9 @@ public sealed partial class AgentSession : IDisposable
                 ConsumePeekedMemoryUpdateNotices(promotedSpeculative.PeekedMemoryNoticeCount);
                 ConsumePeekedInterruptedActionSummary(promotedSpeculative.PeekedInterruptedActionSummary);
                 DeliverVisualSummary(currentTurn, promotedSpeculative.PeekedVisualSummary);
-                DeliverUserClearedNotice(currentTurn, promotedSpeculative.PeekedUserClearedNotice, promotedSpeculative.PeekedUserClearedNoticeRevision);
+                RecordStepUserClearedNoticeRevision(currentTurn, promotedSpeculative.PeekedUserClearedNoticeRevision);
                 // If Terra already committed this completed speculative response into history at promotion time,
-                // mark the provisional summary committed immediately so a subsequent cancel won't redeliver it!
+                // mark the provisional summary & user-cleared notice committed immediately so a subsequent cancel won't redeliver them!
                 if (promotedSpeculative.Snapshot.IsCompleted)
                     CommitDeliveredVisualSummary(currentTurn);
             }
@@ -2009,7 +2037,11 @@ public sealed partial class AgentSession : IDisposable
                     if (peekedClearNotice is not null)
                     {
                         stepUserClearedNotice = peekedClearNotice;
-                        DeliverUserClearedNotice(currentTurn, peekedClearNotice, peekedClearRev);
+                        RecordStepUserClearedNoticeRevision(currentTurn, peekedClearRev);
+                    }
+                    else
+                    {
+                        RecordStepUserClearedNoticeRevision(currentTurn, 0);
                     }
                 }
                 IReadOnlyList<string> memoryUpdateNotices = ConsumeMemoryUpdateNotices();
@@ -2252,6 +2284,7 @@ public sealed partial class AgentSession : IDisposable
                                 matchedStreamingInkId = activeStreamId;
                                 _activeStreamingInkTextId = null;
                                 _activeStreamingInkTextLastPreview = null;
+                                _inFlightFinalizingStreamingInkTextIds.Add(activeStreamId);
                             }
                         }
 
@@ -2312,9 +2345,44 @@ public sealed partial class AgentSession : IDisposable
                                             tcs.TrySetCanceled(turnCt);
                                             return;
                                         }
-                                        var overlayRes = finalizeId is { } sid
-                                            ? await _overlayProjector.FinalizeStreamingInkText1SafeAsync(sid, overlayCmd, overlayFrame, turnCt).ConfigureAwait(false)
-                                            : await _overlayProjector.ExecuteOverlaySafeAsync(overlayCmd, overlayFrame, turnCt).ConfigureAwait(false);
+                                        ToolExecutionResult overlayRes;
+                                        if (finalizeId is { } sid)
+                                        {
+                                            bool dismissedBeforeFinalize;
+                                            lock (_streamingPreviewGate)
+                                                dismissedBeforeFinalize = _dismissedStreamingInkTextIds.Contains(sid);
+                                            if (dismissedBeforeFinalize)
+                                            {
+                                                lock (_streamingPreviewGate)
+                                                    _inFlightFinalizingStreamingInkTextIds.Remove(sid);
+                                                overlayRes = ToolExecutionResult.Success("{\"ok\":true,\"tool\":\"ink_text1\",\"skipped\":\"dismissed_by_user\"}");
+                                            }
+                                            else
+                                            {
+                                                try
+                                                {
+                                                    overlayRes = await _overlayProjector.FinalizeStreamingInkText1SafeAsync(sid, overlayCmd, overlayFrame, turnCt).ConfigureAwait(false);
+                                                }
+                                                finally
+                                                {
+                                                    bool dismissedDuringFinalize;
+                                                    lock (_streamingPreviewGate)
+                                                    {
+                                                        _inFlightFinalizingStreamingInkTextIds.Remove(sid);
+                                                        dismissedDuringFinalize = _dismissedStreamingInkTextIds.Contains(sid);
+                                                    }
+                                                    if (dismissedDuringFinalize)
+                                                    {
+                                                        string syncId = InkTextRecord.FormatSyncId(sid);
+                                                        _overlayProjector.HandleLabelDismissed(syncId);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        else
+                                        {
+                                            overlayRes = await _overlayProjector.ExecuteOverlaySafeAsync(overlayCmd, overlayFrame, turnCt).ConfigureAwait(false);
+                                        }
                                         if (overlayRes.Ok)
                                         {
                                             RecordVisualCommandAppliedIfCurrent(currentTurn, overlayCmd, overlayRes);

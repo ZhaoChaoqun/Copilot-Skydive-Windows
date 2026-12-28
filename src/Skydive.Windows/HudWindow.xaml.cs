@@ -1448,25 +1448,43 @@ public partial class HudWindow : Window
         }
 
         bool hasEscMod = (Keyboard.Modifiers & (ModifierKeys.Shift | ModifierKeys.Alt | ModifierKeys.Control | ModifierKeys.Windows)) != ModifierKeys.None;
-        bool isBusyForEsc = _agentBusy || (_agentHost?.HasActiveWorkForStop ?? false) || Assistant.StopButton.IsEnabled;
+        bool isSynthetic = unchecked((nuint)GetMessageExtraInfo()) == unchecked((nuint)PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag);
+
+        // PR #129 R1 P1 #3/#4 + P2 #6: Ignore synthetic injected Esc, key-repeat, and modified Esc without ever
+        // falling through to Collapse()/HandleStopAsync(); on bare empty-desktop idle/listening Esc stay NoOp.
+        if (isSynthetic || e.IsRepeat || hasEscMod)
+        {
+            _ = _doubleEscapeDetector.RecordEscapeDown(
+                isRepeat: e.IsRepeat,
+                hasModifiers: hasEscMod,
+                isSynthetic: isSynthetic,
+                isComposing: _isImeComposing);
+            return;
+        }
+
+        bool hostBusy = _agentBusy || (_agentHost?.HasActiveWorkForStop ?? false);
+        bool legacyAssistantBusy = Assistant.StopButton.IsEnabled;
+        bool isBusyForEsc = hostBusy || legacyAssistantBusy;
         bool hasDesktopAnnotations = _agentHost?.HasDesktopAnnotations ?? false;
 
         if (_doubleEscapeDetector.RecordEscapeDown(
-            isRepeat: e.IsRepeat,
-            hasModifiers: hasEscMod,
+            isRepeat: false,
+            hasModifiers: false,
             isSynthetic: false,
             isComposing: _isImeComposing))
         {
+            // PR #129 R1 P1 #4: Route busy legacy Assistant directly without letting an idle _agentHost hijack Double-Escape!
+            if (legacyAssistantBusy && !hostBusy)
+            {
+                Assistant.StopCurrent();
+                SyncHudMode();
+                return;
+            }
             if (_agentHost != null)
             {
                 var outcome = await _agentHost.HandleDoubleEscapeAsync(isTextComposing: false);
                 if (outcome == DoubleEscapeOutcome.InterruptedActiveTurn && Assistant.StopButton.IsEnabled)
                     Assistant.StopCurrent();
-                SyncHudMode();
-            }
-            else if (Assistant.StopButton.IsEnabled)
-            {
-                Assistant.StopCurrent();
                 SyncHudMode();
             }
             return;
@@ -1483,10 +1501,7 @@ public partial class HudWindow : Window
         {
             AgentPillStatus.Text = "再按一次 Esc 清除桌面标注";
             BlossomPillLabel.Text = "再按一次 Esc 清除桌面标注";
-            return;
         }
-
-        Collapse(sender, e);
     }
 
     private void ToggleAgentModeFromContext(object sender, RoutedEventArgs e)
@@ -1722,6 +1737,9 @@ public partial class HudWindow : Window
 
     private const int WmImeStartComposition = 0x010D;
     private const int WmImeEndComposition = 0x010E;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint GetMessageExtraInfo();
 
     private nint HudWndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
