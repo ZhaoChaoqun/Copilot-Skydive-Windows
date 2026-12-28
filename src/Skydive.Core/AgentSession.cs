@@ -2778,7 +2778,16 @@ public sealed partial class AgentSession : IDisposable
                         bool wasStreamed = streamedOverlayResults.TryGetValue(cmd.LineIndex, out var preStarted);
                         if (wasStreamed)
                         {
-                            result = await preStarted!.ConfigureAwait(false);
+                            try
+                            {
+                                result = await preStarted!.ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) when (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
+                            {
+                                yieldedToSteeringInBatch = true;
+                                steeringYieldCommandIndex = i;
+                                break;
+                            }
                         }
                         else
                         {
@@ -3275,7 +3284,7 @@ public sealed partial class AgentSession : IDisposable
                             {
                                 while (true)
                                 {
-                                    bool allowedToDispatch = await MayDispatchCommandAsync(
+                                    var (allowedToDispatch, approvedRevision) = await MayDispatchCommandAsync(
                                         cmd, currentTurn, preCommandFocus, stepCt, turnCt).ConfigureAwait(false);
                                     if (!allowedToDispatch)
                                     {
@@ -3287,7 +3296,7 @@ public sealed partial class AgentSession : IDisposable
                                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                     }
 
-                                    // PR #120 Round-1 P0/P1 #3: Re-verify permissions, physical mouse takeover, AND user
+                                    // PR #120 Round-1/2 P0/P1: Re-verify permissions, physical mouse takeover, AND user
                                     // input tick on EVERY wake/retry right before dispatching to the OS!
                                     if (!DesktopControlEnabled || (_options.RequireScreenAccessForDesktop && !ScreenAccessEnabled))
                                     {
@@ -3318,7 +3327,7 @@ public sealed partial class AgentSession : IDisposable
 
                                     try
                                     {
-                                        using var permitScope = ExecutionPermit.PushCurrent(stepPermit);
+                                        using var permitScope = ExecutionPermit.PushCurrent(stepPermit, approvedRevision);
                                         if (invalidatedVirtualAnchor && (isAnchorConsumingMouseHold || isAnchorConsumingScroll))
                                         {
                                             result = ToolExecutionResult.Failure(
@@ -3429,7 +3438,7 @@ public sealed partial class AgentSession : IDisposable
                                                 ToolExecutionResult? clearFailure = null;
                                                 foreach (WireCommand clearStep in clearSteps)
                                                 {
-                                                    bool stepAllowed = await MayDispatchCommandAsync(
+                                                    var (stepAllowed, clearApprovedRev) = await MayDispatchCommandAsync(
                                                         clearStep, currentTurn, preCommandFocus, stepCt, turnCt).ConfigureAwait(false);
                                                     if (!stepAllowed)
                                                     {
@@ -3438,6 +3447,18 @@ public sealed partial class AgentSession : IDisposable
                                                             dispatchYieldedToSteering = true;
                                                             break;
                                                         }
+                                                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                                    }
+
+                                                    // PR #120 Round-2 P1: Re-verify permissions, physical takeover, and input tick on each Search clearStep!
+                                                    if (!DesktopControlEnabled || (_options.RequireScreenAccessForDesktop && !ScreenAccessEnabled))
+                                                    {
+                                                        clearFailure = ToolExecutionResult.Failure("permission.denied", "Desktop control permission was revoked before Search clear step.");
+                                                        break;
+                                                    }
+                                                    if (cursorSession?.TakeoverTracker.IsTakenOver == true || _desktop.GetLastInputTick() != lastKnownInputTick)
+                                                    {
+                                                        currentTurn.InterruptReason = "user.interrupted";
                                                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                                     }
 
@@ -3450,6 +3471,7 @@ public sealed partial class AgentSession : IDisposable
                                                         break;
                                                     }
 
+                                                    using var clearScope = ExecutionPermit.PushCurrent(stepPermit, clearApprovedRev);
                                                     ToolExecutionResult stepRes = await _desktop.ExecuteFocusedTargetKeyAsync(
                                                         clearStep,
                                                         reuseFocus.WindowHandle,
@@ -3536,11 +3558,7 @@ public sealed partial class AgentSession : IDisposable
                                     }
                                     catch (PartiallyDispatchedOutcomeUnknownException partialEx)
                                     {
-                                        currentTurn.EffectLedger.EndExecutingExternalAction();
-                                        currentTurn.EffectLedger.RecordDispatchedOutcomeUnknown(
-                                            cmdDesc,
-                                            isExternalAction: isExternalOsAction,
-                                            isVisualAction: false);
+                                        currentTurn.EffectLedger.CompleteExecutingExternalAsUnknown(cmdDesc);
                                         dispatchUnknownOutcome = true;
                                         result = ToolExecutionResult.Failure("input.partially_dispatched_outcome_unknown", partialEx.Message);
                                         break;
@@ -3560,11 +3578,11 @@ public sealed partial class AgentSession : IDisposable
                             finally
                             {
                                 currentTurn.ExecutingNonSleepCommand = false;
-                                currentTurn.EffectLedger.EndExecutingExternalAction();
                             }
 
                             if (dispatchYieldedToSteering)
                             {
+                                currentTurn.EffectLedger.EndExecutingExternalAction();
                                 yieldedToSteeringInBatch = true;
                                 steeringYieldCommandIndex = i;
                                 break;
@@ -3581,7 +3599,11 @@ public sealed partial class AgentSession : IDisposable
 
                             if (result.Ok || executedAnyOsMutation)
                             {
-                                currentTurn.EffectLedger.RecordExecuted(cmdDesc, isExternalAction: isExternalOsAction, isVisualAction: false);
+                                if (isExternalOsAction)
+                                    currentTurn.EffectLedger.CompleteExecutingExternalAsExecuted(cmdDesc);
+                                else
+                                    currentTurn.EffectLedger.RecordExecuted(cmdDesc, isExternalAction: false, isVisualAction: false);
+
                                 if (isExternalOsAction)
                                 {
                                     // PR #50: emit turn.ttf_action strictly AFTER successful external action execution!
@@ -3595,7 +3617,10 @@ public sealed partial class AgentSession : IDisposable
                             }
                             else
                             {
-                                currentTurn.EffectLedger.RecordFailed(cmdDesc, isExternalAction: isExternalOsAction, isVisualAction: false);
+                                if (isExternalOsAction)
+                                    currentTurn.EffectLedger.CompleteExecutingExternalAsFailed(cmdDesc);
+                                else
+                                    currentTurn.EffectLedger.RecordFailed(cmdDesc, isExternalAction: false, isVisualAction: false);
                             }
 
                             // Record tick immediately after real OS actions (never on pure virtual moves so user input is never swallowed, PR #91).
@@ -4350,6 +4375,24 @@ public sealed partial class AgentSession : IDisposable
 
                 nextImages = continuationImages;
                 isContinuation = true;
+
+                // PR #120 Round-2 P1: Before exiting the step loop into budget exhaustion, atomically check
+                // under _turnControlGate whether any steering was accepted during settle/capture on the last step!
+                if (step + 1 >= maxSteps)
+                {
+                    lock (_turnControlGate)
+                    {
+                        if ((currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending) && maxSteps < int.MaxValue)
+                        {
+                            steeringContinuationPending = true;
+                            maxSteps++;
+                        }
+                        else
+                        {
+                            currentTurn.AcceptingSteering = false;
+                        }
+                    }
+                }
                 }
                 finally
                 {
@@ -4921,25 +4964,35 @@ public sealed partial class AgentSession : IDisposable
         long totalToolExecMs,
         long turnDoneMs)
     {
-        turn.Permit.Revoke();
-        ReleaseVoiceHolds(discard: false);
-        ResetStreamingPreviewState();
-        _overlayProjector.CancelAllStreamingInkTextsSafe();
-        FinishTurnVisualActions(turn, interrupted: !completed);
-        ResetTurnLatencyMilestones();
-        _transcriptFeedback.Clear();
+        // PR #120 Round-2 P0 #1: Revoke ONLY `turn`'s own permit and verify turn ownership under
+        // `_turnControlGate` — NEVER call global `ReleaseVoiceHolds` here so an exiting old turn A
+        // can NEVER clear or open a newer turn B's inherited voice commit barrier!
+        List<TaskCompletionSource<bool>>? completedPermitWaiters;
+        bool stillOwner;
         lock (_turnControlGate)
         {
-            _unactedVoiceBuffer.Clear();
-            _activeTurnRawVoicePrompt = null;
-            _activeTurnVoiceUtteranceId = null;
-            _activeTurnVoiceFragments = null;
-            _activeTurnStartedAtUtc = null;
-            _activePromotedSpeculativeId = null;
-            _focusDriftedDuringVoiceHold = false;
-            if (ReferenceEquals(_activeTurn, turn))
+            turn.AcceptingSteering = false;
+            completedPermitWaiters = turn.Permit.RevokeDetachingWaiters();
+            stillOwner = ReferenceEquals(_activeTurn, turn);
+            if (stillOwner)
+            {
+                _unactedVoiceBuffer.Clear();
+                _activeTurnRawVoicePrompt = null;
+                _activeTurnVoiceUtteranceId = null;
+                _activeTurnVoiceFragments = null;
+                _activeTurnStartedAtUtc = null;
+                _activePromotedSpeculativeId = null;
+                _focusDriftedDuringVoiceHold = false;
                 _activeTurn = null;
+            }
         }
+        ExecutionPermit.ResumeWaiters(completedPermitWaiters);
+        ResetStreamingPreviewState();
+        _overlayProjector.CancelAllStreamingInkTextsSafe();
+        if (stillOwner)
+            FinishTurnVisualActions(turn, interrupted: !completed);
+        ResetTurnLatencyMilestones();
+        _transcriptFeedback.Clear();
         RecordActiveTurnTrajectoryIfNonEmpty(interrupted: false);
         _ = _model.CompactAfterCompletedTurnAsync();
         _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);

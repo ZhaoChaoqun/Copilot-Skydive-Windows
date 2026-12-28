@@ -260,6 +260,37 @@ public sealed class EffectLedger
         }
     }
 
+    public void CompleteExecutingExternalAsExecuted(string description)
+    {
+        lock (_gate)
+        {
+            _executingExternalAction = false;
+            _executingExternalDescription = null;
+            _confirmedCount++;
+            AppendLocked(_confirmed, new EffectLedgerEntry(Sanitize(description), true, false, EffectLedgerStatus.ConfirmedExecuted));
+        }
+    }
+
+    public void CompleteExecutingExternalAsFailed(string description)
+    {
+        lock (_gate)
+        {
+            _executingExternalAction = false;
+            _executingExternalDescription = null;
+            AppendLocked(_failed, new EffectLedgerEntry(Sanitize(description), true, false, EffectLedgerStatus.Failed));
+        }
+    }
+
+    public void CompleteExecutingExternalAsUnknown(string description)
+    {
+        lock (_gate)
+        {
+            _executingExternalAction = false;
+            _executingExternalDescription = null;
+            AppendLocked(_unknownOutcome, new EffectLedgerEntry(Sanitize(description), true, false, EffectLedgerStatus.DispatchedOutcomeUnknown));
+        }
+    }
+
     public void EndExecutingExternalAction()
     {
         lock (_gate)
@@ -460,23 +491,32 @@ public sealed class ExecutionPermit
         Revoked
     }
 
-    private static readonly AsyncLocal<ExecutionPermit?> CurrentHolder = new();
+    private readonly record struct PermitScopeState(ExecutionPermit Permit, ulong? ApprovedRevision);
+
+    private static readonly AsyncLocal<PermitScopeState?> CurrentHolder = new();
 
     private readonly object _lock = new();
     private Phase _phase = Phase.Open;
     private ulong _revision;
     private readonly List<TaskCompletionSource<bool>> _waiters = [];
 
-    public static ExecutionPermit? Current => CurrentHolder.Value;
+    public static ExecutionPermit? Current => CurrentHolder.Value?.Permit;
+    public static ulong? CurrentApprovedRevision => CurrentHolder.Value?.ApprovedRevision;
 
-    public static IDisposable PushCurrent(ExecutionPermit? permit)
+    /// <summary>
+    /// Binds <paramref name="permit"/> (and optional session-approved <paramref name="approvedRevision"/>
+    /// captured right after focus/permission revalidation) into <see cref="AsyncLocal{T}"/> so EVERY
+    /// downstream commit-risk HID DOWN verifies no <c>Held -&gt; Open</c> cycle occurred during UIA/warp setup
+    /// (PR #120 Round-2 P1).
+    /// </summary>
+    public static IDisposable PushCurrent(ExecutionPermit? permit, ulong? approvedRevision = null)
     {
-        ExecutionPermit? previous = CurrentHolder.Value;
-        CurrentHolder.Value = permit;
+        PermitScopeState? previous = CurrentHolder.Value;
+        CurrentHolder.Value = permit is null ? null : new PermitScopeState(permit, approvedRevision);
         return new ScopeReset(previous);
     }
 
-    private sealed class ScopeReset(ExecutionPermit? previous) : IDisposable
+    private sealed class ScopeReset(PermitScopeState? previous) : IDisposable
     {
         private bool _disposed;
         public void Dispose()
@@ -604,14 +644,15 @@ public sealed class ExecutionPermit
     public static void Post(bool commit, Action body, ulong? expectedRevision = null)
     {
         ArgumentNullException.ThrowIfNull(body);
-        ExecutionPermit? permit = Current;
-        if (permit is null)
+        PermitScopeState? scope = CurrentHolder.Value;
+        if (scope is null)
         {
             body();
             return;
         }
 
-        permit.ExecuteLocked(commit, body, expectedRevision);
+        ulong? effectiveExpected = expectedRevision ?? scope.Value.ApprovedRevision;
+        scope.Value.Permit.ExecuteLocked(commit, body, effectiveExpected);
     }
 
     public void ExecuteLocked(bool commit, Action body, ulong? expectedRevision = null)

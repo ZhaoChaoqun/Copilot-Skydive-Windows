@@ -612,7 +612,7 @@ public sealed class DesktopActions
         {
             bool calcContainsReturn = calcVks.Contains(VoiceCommitRisk.VkReturn);
             ExecutionPermit.CheckDispatch(calcContainsReturn);
-            ulong? permitRev = ExecutionPermit.Current?.Revision;
+            ulong? permitRev = ExecutionPermit.CurrentApprovedRevision ?? ExecutionPermit.Current?.Revision;
             int sentCalcKeys = 0;
             foreach (ushort vk in calcVks)
             {
@@ -776,7 +776,7 @@ public sealed class DesktopActions
             heldMods = ExtractHeldModifierFlagsLocked();
         bool pressCommitRisk = VoiceCommitRisk.RequiresBarrierForVirtualKey(keySpec.VirtualKey, heldMods);
         ExecutionPermit.CheckDispatch(pressCommitRisk);
-        ulong? pressPermitRev = ExecutionPermit.Current?.Revision;
+        ulong? pressPermitRev = ExecutionPermit.CurrentApprovedRevision ?? ExecutionPermit.Current?.Revision;
 
         // PR #36: Deduplicated ~25ms/key pacing (10ms hold + 15ms settle) for rapid unmodified regular keys
         // without double-sleeping in AgentSession, while preserving full ~42ms pacing (18ms + 24ms) for
@@ -801,20 +801,27 @@ public sealed class DesktopActions
                     $"press {keySpec.CanonicalName} interrupted after {dispatchedTaps}/{repeat} tap(s)");
             }
 
+            bool keyUpFailed = false;
             try
             {
                 await Task.Delay(pacing.KeyDownHoldMs, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (dispatchedTaps < repeat)
             {
-                SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended);
+                try { SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended); } catch { keyUpFailed = true; }
                 throw new PartiallyDispatchedOutcomeUnknownException(
                     $"press {keySpec.CanonicalName} interrupted during tap {dispatchedTaps}/{repeat}");
             }
             finally
             {
                 // Key-up is NEVER gated by ExecutionPermit!
-                SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended);
+                try { SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended); }
+                catch { keyUpFailed = true; }
+            }
+            if (keyUpFailed)
+            {
+                throw new PartiallyDispatchedOutcomeUnknownException(
+                    $"press {keySpec.CanonicalName} key-up failed after key-down {dispatchedTaps}/{repeat}");
             }
 
             if (i + 1 < repeat)
@@ -887,9 +894,10 @@ public sealed class DesktopActions
             chordVirtualKeys[idx] = keys[idx].VirtualKey;
         bool chordCommitRisk = VoiceCommitRisk.RequiresBarrierForVirtualKeys(chordVirtualKeys, heldModsForChord);
         ExecutionPermit.CheckDispatch(chordCommitRisk);
-        ulong? chordPermitRev = ExecutionPermit.Current?.Revision;
+        ulong? chordPermitRev = ExecutionPermit.CurrentApprovedRevision ?? ExecutionPermit.Current?.Revision;
 
         var pressed = new List<KeySpec>(keys.Count);
+        bool chordReleaseFailed = false;
         try
         {
             foreach (var k in keys)
@@ -924,9 +932,14 @@ public sealed class DesktopActions
                 }
                 catch
                 {
-                    // Always finish releasing chord keys.
+                    chordReleaseFailed = true;
                 }
             }
+        }
+        if (chordReleaseFailed && pressed.Count > 0)
+        {
+            throw new PartiallyDispatchedOutcomeUnknownException(
+                $"hotkey {trimmed} key-up failed after pressing {pressed.Count}/{keys.Count} key(s)");
         }
 
         return ToolExecutionResult.Success(

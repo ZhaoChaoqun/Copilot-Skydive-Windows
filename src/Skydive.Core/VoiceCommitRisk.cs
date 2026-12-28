@@ -62,24 +62,30 @@ public static class VoiceCommitRisk
                    RequiresBarrierForVirtualKey(singleVk, activeModifiers);
         }
 
-        ModifierFlags chordMods = activeModifiers;
+        // PR #120 Round-2 P1: Evaluate BOTH cumulative press-order prefixes (e.g. `alt+s+shift` hits Alt+S
+        // before Shift is pressed!) AND final combined modifiers so no trailing modifier can mask an unsafe prefix!
+        ModifierFlags prefixMods = activeModifiers;
+        ModifierFlags allMods = activeModifiers;
         var chordVks = new List<ushort>(4);
         string[] parts = normalized.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         foreach (string part in parts)
         {
             if (TryParseModifierToken(part, out ModifierFlags mod))
             {
-                chordMods |= mod;
+                prefixMods |= mod;
+                allMods |= mod;
             }
             else if (TryParseKeyCommitVk(part, out ushort vk))
             {
+                if (RequiresBarrierForVirtualKey(vk, prefixMods))
+                    return true;
                 chordVks.Add(vk);
             }
         }
 
         foreach (ushort vk in chordVks)
         {
-            if (RequiresBarrierForVirtualKey(vk, chordMods))
+            if (RequiresBarrierForVirtualKey(vk, allMods))
                 return true;
         }
         return false;
@@ -120,9 +126,17 @@ public static class VoiceCommitRisk
 
     public static bool RequiresBarrierForVirtualKeys(IReadOnlyList<ushort> virtualKeys, ModifierFlags activeModifiers)
     {
+        // PR #120 Round-2 P1: Check cumulative press-order prefixes AND final combined modifiers!
+        ModifierFlags prefix = activeModifiers;
         ModifierFlags combined = activeModifiers;
         foreach (ushort vk in virtualKeys)
-            combined |= ModifierFlagFromVirtualKey(vk);
+        {
+            ModifierFlags mod = ModifierFlagFromVirtualKey(vk);
+            prefix |= mod;
+            combined |= mod;
+            if (mod == ModifierFlags.None && RequiresBarrierForVirtualKey(vk, prefix))
+                return true;
+        }
         foreach (ushort vk in virtualKeys)
         {
             if (RequiresBarrierForVirtualKey(vk, combined))

@@ -375,18 +375,12 @@ public sealed partial class AgentSession
         bool activeVoice = false;
         bool muted = false;
 
-        // PR #120 Round-1 P1 #4: Fail closed scoped to current turn epoch when a transcription error arrives
-        // while voice holds exist (Wait: if SpeechDiscarded already claimed the UID, FailClosedHoldAsync is a clean no-op!).
+        // PR #120 Round-2 P1: Synchronously claim UID & revoke permit on event thread (if SpeechDiscarded
+        // already claimed it, FailClosedHoldSyncAndScheduleInterrupt is an atomic no-op!).
         if (normalizedItemId is not null && HasVoiceHold(normalizedItemId))
-        {
-            long capturedEpoch = TurnEpoch;
-            _ = Task.Run(() => FailClosedHoldAsync(normalizedItemId, "transcription_error", scopedEpoch: capturedEpoch));
-        }
+            FailClosedHoldSyncAndScheduleInterrupt(normalizedItemId, "transcription_error");
         else if (normalizedItemId is null && HasAnyVoiceHolds())
-        {
-            long capturedEpoch = TurnEpoch;
-            _ = Task.Run(() => FailClosedHoldAsync(null, "uncorrelated_transcription_error", scopedEpoch: capturedEpoch));
-        }
+            FailClosedHoldSyncAndScheduleInterrupt(null, "uncorrelated_transcription_error");
 
         lock (_voiceStateGate)
         {
@@ -1183,15 +1177,14 @@ public sealed partial class AgentSession
 
         if (normUtt is not null && HasVoiceHold(normUtt))
         {
-            // PR #120 Round-1 P1 #4: Authoritative per-utterance ASR deadline expired while a commit-risk action may be
-            // held for this utterance — synchronously revoke permit & claim hold, then scope interrupt to captured epoch!
+            // PR #120 Round-2 P1: Synchronously claim timed-out UID and revoke permit on event thread
+            // so a newer turn can NEVER inherit this timed-out hold!
             _telemetry.RecordEvent("voice.commit_barrier_timeout", Snapshot.TurnId, new Dictionary<string, object?>
             {
                 ["utterance_id"] = normUtt,
                 ["reason"] = "asr_commit_timed_out"
             });
-            long capturedEpoch = TurnEpoch;
-            _ = Task.Run(() => FailClosedHoldAsync(normUtt, "asr_commit_timed_out", scopedEpoch: capturedEpoch));
+            FailClosedHoldSyncAndScheduleInterrupt(normUtt, "asr_commit_timed_out");
             return;
         }
 
@@ -1332,7 +1325,19 @@ public sealed partial class AgentSession
                     VoiceRouteDecision route = router.Route(revisedTrimmed, utteranceMetrics, unacted);
                     if (route.Kind == VoiceRouteDecisionKind.Steer)
                     {
-                        _ = EnqueueSteering(revisedTrimmed, normalizedItemId ?? _telemetry.AllocateUtteranceId());
+                        // PR #120 Round-2 P1: If the partial brake ALREADY revoked the old turn's permit while it's
+                        // still unwinding, EnqueueSteering returns false — fall back cleanly to SubmitTurnCoreAsync
+                        // so the revised compound Final is NEVER swallowed!
+                        if (EnqueueSteering(revisedTrimmed, normalizedItemId ?? _telemetry.AllocateUtteranceId()))
+                            return null;
+                        return await SubmitTurnCoreAsync(
+                            revisedTrimmed,
+                            fromVoice: true,
+                            ct,
+                            promotedSpeculative: null,
+                            forceFreshCapture: false,
+                            voiceUtteranceId: normalizedItemId,
+                            allowCompoundRedirect: true).ConfigureAwait(false);
                     }
                     else if (route.Kind == VoiceRouteDecisionKind.Merge)
                     {

@@ -620,9 +620,9 @@ public sealed class DesktopAgentHost : IDisposable
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
-            // PR #120 Round-1 P1 #10: Synchronously fail closed any active voice commit holds BEFORE
-            // disabling forwarding and tearing down voice so Faulted can NEVER release a held Enter!
-            session.OnVoiceSpeechDiscarded(null, SpeechDiscardReason.Disconnected);
+            // PR #120 Round-2 P1: Synchronously revoke the faulted turn's permit AND clear ALL pending voice holds
+            // belonging to this voice session BEFORE disabling forwarding so no orphaned timers can wedge or kill newer turns!
+            session.OnVoiceFaulted(ex.Message);
             DispatchError(ex is AssistantException ? ex.Message : $"语音连接异常：{ex.Message}");
             _ = StopVoiceAsync(playCue: false);
         };

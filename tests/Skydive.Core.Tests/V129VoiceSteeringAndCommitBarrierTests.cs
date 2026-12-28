@@ -574,25 +574,26 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         check(desktop2.ExecutedTools.Count == 0,
             "v1.29 PR#120 R1 P0#3: revoking DesktopControlEnabled during voice hold blocks Return after benign release");
 
-        // 3. P1 #7: Left/right modifier aliases (`lalt+s`, `ralt+s`, `lctrl+lshift+d`, held `ralt` + `press s`) require barrier!
+        // 3. P1 #7 + R2: Left/right modifier aliases AND unsafe press-order prefixes (`alt+s+shift`) require barrier!
         check(VoiceCommitRisk.RequiresBarrier(new HotkeyAction("lalt+s")) &&
               VoiceCommitRisk.RequiresBarrier(new HotkeyAction("ralt+s")) &&
               VoiceCommitRisk.RequiresBarrier(new HotkeyAction("lctrl+lshift+d")) &&
+              VoiceCommitRisk.RequiresBarrier(new HotkeyAction("alt+s+shift")) &&
               VoiceCommitRisk.RequiresBarrier(new PressKeysAction("s", 1), heldInputs: ["ralt"]),
-            "v1.29 PR#120 R1 P1#7: left/right modifier aliases never bypass VoiceCommitRisk barrier");
+            "v1.29 PR#120 R1/R2 P1#7: left/right modifier aliases and unsafe press-order prefixes never bypass VoiceCommitRisk barrier");
 
-        // 4. P1 #8: ExecutionPermit revision guard rejects Held->Open bump during multi-step commit-risk dispatch!
+        // 4. P1 #8 + R2: ExecutionPermit.PushCurrent(permit, approvedRevision) automatically blocks Held->Open cycle mid-operation!
         var revPermit = new ExecutionPermit();
-        using (ExecutionPermit.PushCurrent(revPermit))
+        ulong startRev = revPermit.Revision;
+        using (ExecutionPermit.PushCurrent(revPermit, approvedRevision: startRev))
         {
-            ulong startRev = revPermit.Revision;
             revPermit.Hold();
             revPermit.Release();
             bool revMismatchWithheld = false;
-            try { ExecutionPermit.Post(commit: true, static () => { }, expectedRevision: startRev); }
+            try { ExecutionPermit.Post(commit: true, static () => { }); }
             catch (WithheldBeforeDispatchException) { revMismatchWithheld = true; }
             check(revMismatchWithheld,
-                "v1.29 PR#120 R1 P1#8: ExecutionPermit expectedRevision guard blocks Held->Open cycle mid-operation");
+                "v1.29 PR#120 R1/R2 P1#8: ExecutionPermit PushCurrent(approvedRevision) automatically blocks Held->Open cycle");
         }
 
         // 5. P1 #9: EffectLedger converts in-flight executing external action to unknown outcome on hard interrupt!
@@ -603,6 +604,82 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
               ledger.InterruptedExternalSummary is { } sum &&
               sum.Contains("unknown outcome: press return", StringComparison.Ordinal),
             "v1.29 PR#120 R1 P1#9: EffectLedger preserves in-flight executing external action as unknown outcome on hard interrupt");
+
+        // 6. R2 P1: OnVoiceFaulted synchronously revokes active turn permit AND clears ALL pending holds!
+        var faultEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var faultDesktop = new SteeringTestDesktop();
+        var faultModel = new SteeringTestModel(async (_, ct) =>
+        {
+            faultEntered.TrySetResult();
+            await Task.Delay(5000, ct);
+            return "press return\n";
+        });
+        using var faultSession = CreateSession(faultModel, faultDesktop);
+        faultSession.OnVoiceSessionStarted();
+        Task<AgentTurnReport> faultTurn = faultSession.SubmitTurnAsync("Fault test", fromVoice: false);
+        await faultEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        faultSession.OnVoiceSpeechStarted("uF1");
+        faultSession.OnVoiceSpeechStarted("uF2");
+        faultSession.OnVoiceFaulted("socket_crash");
+        bool clearedAllHoldsSync = faultSession.ActiveVoiceHoldCount == 0;
+        var faultReport = await faultTurn.WaitAsync(TimeSpan.FromSeconds(3));
+        check(clearedAllHoldsSync && !faultReport.Completed && faultDesktop.ExecutedTools.Count == 0,
+            "v1.29 PR#120 R2 P1: OnVoiceFaulted synchronously revokes permit and clears ALL pending holds");
+
+        // 7. R2 P1: Partial brake immediately followed by revised compound Final BEFORE old turn unwinds NEVER swallows Final!
+        var brakeEnter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedAfterBrake = new ConcurrentQueue<string>();
+        var brakeDesktop = new SteeringTestDesktop();
+        var brakeModel = new SteeringTestModel(
+            async (req, ct) =>
+            {
+                observedAfterBrake.Enqueue(req.UserText);
+                brakeEnter.TrySetResult();
+                await Task.Delay(5000, ct);
+                return "press return\n";
+            },
+            (req, _) =>
+            {
+                observedAfterBrake.Enqueue(req.UserText);
+                return Task.FromResult("say \"Redirected\"\ndone\n");
+            });
+        using var brakeSession = CreateSession(brakeModel, brakeDesktop);
+        brakeSession.OnVoiceSessionStarted();
+        Task<AgentTurnReport> brakeTurn1 = brakeSession.SubmitTurnAsync("Old task", fromVoice: false);
+        await brakeEnter.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        brakeSession.OnVoiceSpeechStarted("uRaceBrake");
+        brakeSession.OnVoicePartialTranscript("不对", "uRaceBrake", new SpeechUtteranceMetrics(0.020, 0.012, 220, 11));
+        // Do NOT await brakeTurn1 first — fire revised compound Final IMMEDIATELY while brakeTurn1 is still unwinding!
+        var redirected = await brakeSession.HandleVoiceFinalTranscriptAsync(
+            "不对，打开 Chrome",
+            new SpeechUtteranceMetrics(0.032, 0.018, 500, 25),
+            "uRaceBrake");
+        _ = await brakeTurn1.WaitAsync(TimeSpan.FromSeconds(3));
+        check(redirected is { Completed: true } &&
+              observedAfterBrake.ToArray().Any(p => p.Contains("不对，打开 Chrome", StringComparison.Ordinal)),
+            "v1.29 PR#120 R2 P1: revised compound Final arriving immediately after partial brake falls back cleanly to replacement turn");
+
+        // 8. R2 P0 #1: Normal turn completion does NOT wipe an active pending voice hold!
+        var doneEnter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var doneRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var doneDesktop = new SteeringTestDesktop();
+        var doneModel = new SteeringTestModel(async (_, ct) =>
+        {
+            doneEnter.TrySetResult();
+            await doneRelease.Task.WaitAsync(ct);
+            return "say \"Done\"\ndone\n";
+        });
+        using var doneSession = CreateSession(doneModel, doneDesktop);
+        doneSession.OnVoiceSessionStarted();
+        Task<AgentTurnReport> doneTurn = doneSession.SubmitTurnAsync("Quick reply", fromVoice: false);
+        await doneEnter.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        doneSession.OnVoiceSpeechStarted("uSurvivingHold");
+        doneRelease.TrySetResult();
+        var doneReport = await doneTurn.WaitAsync(TimeSpan.FromSeconds(3));
+        bool holdSurvivedCompletion = doneReport.Completed && doneSession.ActiveVoiceHoldCount == 1;
+        doneSession.OnVoiceSpeechDiscarded("uSurvivingHold", SpeechDiscardReason.ShortBurst);
+        check(holdSurvivedCompletion && doneSession.ActiveVoiceHoldCount == 0,
+            "v1.29 PR#120 R2 P0#1: CompleteTurn never wipes surviving active-speech holds belonging to other turns");
     }
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop)

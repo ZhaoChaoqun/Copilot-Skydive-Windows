@@ -101,8 +101,7 @@ public sealed partial class AgentSession
                 {
                     ["utterance_id"] = cleanUid
                 });
-                MarkUtteranceResolved(cleanUid);
-                await FailClosedHoldAsync(cleanUid, "commit_barrier_timeout").ConfigureAwait(false);
+                FailClosedHoldSyncAndScheduleInterrupt(cleanUid, "commit_barrier_timeout");
             }
             catch (OperationCanceledException)
             {
@@ -137,13 +136,20 @@ public sealed partial class AgentSession
             return _voiceUtteranceLedger.Contains(uid.Trim(), VoiceUtteranceFlags.Resolved);
     }
 
-    internal async Task FailClosedHoldAsync(string? uid, string reason, long? scopedEpoch = null)
+    /// <summary>
+    /// Synchronously claims the failed utterance hold(s) and revokes the owning turn's <see cref="ExecutionPermit"/>
+    /// inside a SINGLE <c>_turnControlGate</c> critical section so a newer turn can NEVER inherit a hold
+    /// that an older async callback later silently deletes (PR #120 Round-2 P1). Only teardown runs asynchronously,
+    /// strictly scoped to the captured turn epoch.
+    /// </summary>
+    internal void FailClosedHoldSyncAndScheduleInterrupt(string? uid, string reason, bool clearAllHolds = false)
     {
         string? cleanUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
         if (cleanUid is not null)
             MarkUtteranceResolved(cleanUid);
 
-        CancellationTokenSource? timerToCancel = null;
+        List<CancellationTokenSource>? timersToCancel = null;
+        List<string>? uidsToResolve = null;
         List<TaskCompletionSource<bool>>? waitersToResume = null;
         int remainingHolds;
         bool shouldInterrupt;
@@ -151,40 +157,59 @@ public sealed partial class AgentSession
 
         lock (_turnControlGate)
         {
-            // PR #120 Round-1 P1 #4: Atomically claim `cleanUid` — if a correlated UID was ALREADY settled/removed
-            // by an earlier discard or error event, do NOT revoke a newer unrelated turn's permit!
-            if (cleanUid is not null)
+            if (clearAllHolds)
             {
-                if (!_voiceHolds.Remove(cleanUid, out timerToCancel))
+                if (_voiceHolds.Count == 0 && _activeTurn is null && !IsPromotingSpeculative)
                     return;
+                if (_voiceHolds.Count > 0)
+                {
+                    timersToCancel = new List<CancellationTokenSource>(_voiceHolds.Count);
+                    uidsToResolve = new List<string>(_voiceHolds.Count);
+                    foreach (var (heldUid, cts) in _voiceHolds)
+                    {
+                        timersToCancel.Add(cts);
+                        uidsToResolve.Add(heldUid);
+                    }
+                    _voiceHolds.Clear();
+                }
             }
-            else if (_voiceHolds.Count == 0 && scopedEpoch is null)
+            else if (cleanUid is not null)
+            {
+                if (!_voiceHolds.Remove(cleanUid, out var singleTimer))
+                    return;
+                timersToCancel = [singleTimer];
+            }
+            else if (_voiceHolds.Count == 0)
             {
                 return;
             }
 
-            if (scopedEpoch is { } expected && TurnEpoch != expected)
+            waitersToResume = _activeTurn?.Permit.RevokeDetachingWaiters();
+            capturedEpoch = _activeTurn?.Epoch;
+            remainingHolds = _voiceHolds.Count;
+            shouldInterrupt = _activeTurn is not null || IsPromotingSpeculative;
+            if (!shouldInterrupt && remainingHolds == 0)
             {
-                // Still dispose the claimed timer, but do NOT interrupt a newer replacement epoch!
-                remainingHolds = _voiceHolds.Count;
-                shouldInterrupt = false;
+                _holdFocusBaseline = null;
+                _focusDriftedDuringVoiceHold = false;
             }
-            else
+        }
+
+        if (uidsToResolve is not null)
+        {
+            lock (_speculativeGate)
             {
-                waitersToResume = _activeTurn?.Permit.RevokeDetachingWaiters();
-                capturedEpoch = _activeTurn?.Epoch;
-                remainingHolds = _voiceHolds.Count;
-                shouldInterrupt = _activeTurn is not null || IsPromotingSpeculative;
-                if (!shouldInterrupt && remainingHolds == 0)
-                {
-                    _holdFocusBaseline = null;
-                    _focusDriftedDuringVoiceHold = false;
-                }
+                foreach (string resolvedUid in uidsToResolve)
+                    _voiceUtteranceLedger.Insert(resolvedUid, VoiceUtteranceFlags.Resolved);
             }
         }
 
         ExecutionPermit.ResumeWaiters(waitersToResume);
-        TryCancel(timerToCancel);
+        if (timersToCancel is not null)
+        {
+            foreach (var cts in timersToCancel)
+                TryCancel(cts);
+        }
 
         _telemetry.RecordEvent("voice.commit_barrier_fail_closed", Snapshot.TurnId, new Dictionary<string, object?>
         {
@@ -195,13 +220,28 @@ public sealed partial class AgentSession
 
         if (shouldInterrupt)
         {
-            // PR #120 Round-1 P1 #4: Scope fail-closed interrupt to the exact captured turn epoch so an async
-            // fail-closed task can NEVER kill a newer replacement turn while keeping surviving younger holds intact!
-            await InterruptInternalAsync(
-                $"commit_barrier_{reason}",
-                discardSpeechHolds: false,
-                expectedTurnEpoch: capturedEpoch).ConfigureAwait(false);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await InterruptInternalAsync(
+                        $"commit_barrier_{reason}",
+                        discardSpeechHolds: clearAllHolds,
+                        expectedTurnEpoch: capturedEpoch).ConfigureAwait(false);
+                }
+                catch { }
+            });
         }
+    }
+
+    /// <summary>
+    /// Synchronously revokes the active turn's commit permit and clears ALL pending voice holds when the
+    /// voice transport faults (PR #120 Round-2 P1: prevents orphaned hold timers from wedging/killing newer turns).
+    /// </summary>
+    public void OnVoiceFaulted(string? reason = null)
+    {
+        ClearAllPartialBrakes(markResolved: true);
+        FailClosedHoldSyncAndScheduleInterrupt(null, string.IsNullOrWhiteSpace(reason) ? "voice_faulted" : "voice_faulted", clearAllHolds: true);
     }
 
     /// <summary>
@@ -574,7 +614,7 @@ public sealed partial class AgentSession
         return true;
     }
 
-    private async Task<bool> MayDispatchCommandAsync(
+    private async Task<(bool Allowed, ulong ApprovedRevision)> MayDispatchCommandAsync(
         WireCommand cmd,
         TurnRunState currentTurn,
         LiveFocusIdentity? preSettleFocus,
@@ -582,7 +622,7 @@ public sealed partial class AgentSession
         CancellationToken turnCt)
     {
         if (turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt))
-            return false;
+            return (false, 0);
 
         ExecutionPermit permit;
         bool yielding;
@@ -592,11 +632,11 @@ public sealed partial class AgentSession
             permit = currentTurn.Permit;
         }
         if (yielding || permit.IsRevoked)
-            return false;
+            return (false, 0);
 
         bool requiresBarrier = VoiceCommitRisk.RequiresBarrier(cmd.Action, _desktop.HeldInputs, _desktop.ActiveAppName);
         if (!requiresBarrier)
-            return true;
+            return (true, permit.Revision);
 
         if (permit.IsHeld)
         {
@@ -607,40 +647,44 @@ public sealed partial class AgentSession
 
             bool opened = await permit.WaitForCommitAsync(stepCt).ConfigureAwait(false);
             if (!opened || turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt))
-                return false;
+                return (false, 0);
 
             bool stillYielding;
             bool drifted;
+            ulong approvedRev;
             lock (_turnControlGate)
             {
                 stillYielding = currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending;
                 drifted = _focusDriftedDuringVoiceHold || (baseline is { } b && !FocusMatches(b));
                 _focusDriftedDuringVoiceHold = false;
+                approvedRev = permit.Revision;
             }
             if (stillYielding || permit.IsRevoked)
-                return false;
+                return (false, 0);
             if (drifted)
             {
                 AbortForFocusChangedDuringSpeech(currentTurn, cmd);
-                return false;
+                return (false, 0);
             }
-            return true;
+            return (true, approvedRev);
         }
 
         bool priorDrift;
+        ulong openRev;
         lock (_turnControlGate)
         {
             priorDrift = _focusDriftedDuringVoiceHold;
             if (priorDrift)
                 _focusDriftedDuringVoiceHold = false;
+            openRev = permit.Revision;
         }
         if (priorDrift)
         {
             AbortForFocusChangedDuringSpeech(currentTurn, cmd);
-            return false;
+            return (false, 0);
         }
 
-        return true;
+        return (true, openRev);
     }
 
     private void AbortForFocusChangedDuringSpeech(TurnRunState currentTurn, WireCommand cmd)
@@ -710,13 +754,11 @@ public sealed partial class AgentSession
         }
         else if (resolvedUid is not null && HasVoiceHold(resolvedUid))
         {
-            long capturedEpoch = TurnEpoch;
-            _ = Task.Run(() => FailClosedHoldAsync(resolvedUid, $"speech_discarded_{reason.ToWireReason()}", scopedEpoch: capturedEpoch));
+            FailClosedHoldSyncAndScheduleInterrupt(resolvedUid, $"speech_discarded_{reason.ToWireReason()}");
         }
         else if (resolvedUid is null && HasAnyVoiceHolds())
         {
-            long capturedEpoch = TurnEpoch;
-            _ = Task.Run(() => FailClosedHoldAsync(null, $"speech_discarded_{reason.ToWireReason()}", scopedEpoch: capturedEpoch));
+            FailClosedHoldSyncAndScheduleInterrupt(null, $"speech_discarded_{reason.ToWireReason()}");
         }
 
         if (!matchesForeground)
