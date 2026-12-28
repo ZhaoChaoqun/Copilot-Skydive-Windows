@@ -68,6 +68,9 @@ public sealed partial class AgentSession : IDisposable
         public volatile string? InterruptReason;
         public VisualProgressTracker VisualProgress { get; set; } = new(visualGoal);
         public string? DeliveredVisualSummary;
+        public string? DeliveredUserClearedNotice;
+        public long DeliveredUserClearedNoticeRevision;
+        public long StartedDesktopClearRevision;
         public bool VisualActionsFinished;
         public SteeringInbox SteeringInbox { get; } = new();
         public EffectLedger EffectLedger { get; } = new();
@@ -257,13 +260,109 @@ public sealed partial class AgentSession : IDisposable
         }
     }
 
+    public const string UserClearedAnnotationsNotice =
+        "User cleared desktop shapes, labels and ink. Tools reset. Start with absolute coordinates.";
+
     private readonly object _visualProgressGate = new();
     private readonly AsyncLocal<TurnRunState?> _visualMutationTurn = new();
     private string? _pendingVisualSummary;
+    private long _desktopClearRevision;
+    private string? _pendingUserClearedNotice;
+    private long _pendingUserClearedNoticeRevision;
 
     internal string? PendingVisualSummaryForTesting
     {
         get { lock (_visualProgressGate) return _pendingVisualSummary; }
+    }
+
+    internal string? PendingUserClearedNoticeForTesting
+    {
+        get { lock (_visualProgressGate) return _pendingUserClearedNotice; }
+    }
+
+    internal long CurrentDesktopClearRevision
+    {
+        get { lock (_visualProgressGate) return _desktopClearRevision; }
+    }
+
+    /// <summary>
+    /// True when the session has an active turn, an in-flight speculative promotion, or a pending speculative launch
+    /// (unified Stop/Double-Escape busy predicate, macOS PR #129).
+    /// </summary>
+    public bool HasActiveWorkForStop => HasActiveTurn || IsPromotingSpeculative || HasPendingSpeculativeTurnForTesting;
+
+    /// <summary>
+    /// True when any desktop overlay annotation or active ink tool/background tint is present outside open floating Canvases.
+    /// </summary>
+    public bool HasDesktopAnnotations => _overlayProjector.HasDesktopAnnotations;
+
+    /// <summary>
+    /// Canonical user-initiated clear-all for desktop annotations (HUD button, Tray menu, idle Double-Escape, idle voice stop):
+    /// clears desktop shapes/labels/platters/highlights/cards/ink &amp; resets active ink tools while preserving open floating Canvas
+    /// windows and conversation KV cache. Only emits the one-shot model notice and invalidates prewarmed/speculative state
+    /// when something was actually cleared (macOS PR #129).
+    /// </summary>
+    public bool ClearDesktopAnnotationsByUser()
+    {
+        var result = _overlayProjector.ClearDesktopAnnotationsPreservingCanvasesSafe();
+        if (!result.Changed)
+            return false;
+
+        lock (_streamingPreviewGate)
+        {
+            if (_activeStreamingInkTextId is { } activeId)
+            {
+                string activeSyncId = InkTextRecord.FormatSyncId(activeId);
+                bool removedActive = result.RemovedStreamingIds.Count == 0 ||
+                    result.RemovedStreamingIds.Any(id => string.Equals(id, activeSyncId, StringComparison.OrdinalIgnoreCase));
+                if (removedActive)
+                {
+                    _activeStreamingInkTextId = null;
+                    _activeStreamingInkTextLastPreview = null;
+                    _dismissedStreamingText1 = true;
+                }
+            }
+            else if (result.RemovedStreamingIds.Count > 0)
+            {
+                _dismissedStreamingText1 = true;
+            }
+        }
+
+        lock (_visualProgressGate)
+        {
+            long rev = ++_desktopClearRevision;
+            _pendingVisualSummary = null;
+            _pendingUserClearedNotice = UserClearedAnnotationsNotice;
+            _pendingUserClearedNoticeRevision = rev;
+        }
+
+        _captureCoordinator.InvalidatePrewarmedFrames();
+        DiscardPendingSpeculative(reason: "user_cleared_annotations");
+        return true;
+    }
+
+    /// <summary>
+    /// 3-tier Double-Escape handler (macOS PR #129):
+    /// 1) composing text → ignored;
+    /// 2) busy (active turn or speculative turn) → interrupts active turn ONLY (preserving desktop annotations);
+    /// 3) idle with desktop annotations → calls <see cref="ClearDesktopAnnotationsByUser"/> (preserving floating Canvases &amp; voice session);
+    /// 4) idle with empty desktop → no-op.
+    /// </summary>
+    public async Task<DoubleEscapeOutcome> HandleDoubleEscapeAsync(bool isTextComposing, CancellationToken ct = default)
+    {
+        if (isTextComposing)
+            return DoubleEscapeOutcome.IgnoredComposing;
+
+        if (HasActiveWorkForStop)
+        {
+            await InterruptAsync("double_escape").ConfigureAwait(false);
+            return DoubleEscapeOutcome.InterruptedActiveTurn;
+        }
+
+        if (ClearDesktopAnnotationsByUser())
+            return DoubleEscapeOutcome.ClearedDesktopAnnotations;
+
+        return DoubleEscapeOutcome.NoOp;
     }
 
     // PR #50: Active streaming ink text1 tracking across live SSE deltas + user dismissal non-resurrection
@@ -983,6 +1082,12 @@ public sealed partial class AgentSession : IDisposable
             return _pendingVisualSummary;
     }
 
+    private (string? Notice, long Revision) PeekUserClearedNotice()
+    {
+        lock (_visualProgressGate)
+            return (_pendingUserClearedNotice, _pendingUserClearedNoticeRevision);
+    }
+
     private void DeliverVisualSummary(TurnRunState turn, string? summary)
     {
         if (string.IsNullOrEmpty(summary))
@@ -997,10 +1102,31 @@ public sealed partial class AgentSession : IDisposable
         }
     }
 
+    private void DeliverUserClearedNotice(TurnRunState turn, string? notice, long revision)
+    {
+        if (string.IsNullOrEmpty(notice) || revision <= 0)
+            return;
+        lock (_visualProgressGate)
+        {
+            if (_pendingUserClearedNoticeRevision == revision &&
+                string.Equals(_pendingUserClearedNotice, notice, StringComparison.Ordinal))
+            {
+                turn.DeliveredUserClearedNotice = notice;
+                turn.DeliveredUserClearedNoticeRevision = revision;
+                _pendingUserClearedNotice = null;
+                _pendingUserClearedNoticeRevision = 0;
+            }
+        }
+    }
+
     private void CommitDeliveredVisualSummary(TurnRunState turn)
     {
         lock (_visualProgressGate)
+        {
             turn.DeliveredVisualSummary = null;
+            turn.DeliveredUserClearedNotice = null;
+            turn.DeliveredUserClearedNoticeRevision = 0;
+        }
     }
 
     private void OnOverlayPersistentVisualMutated(WireCommand cmd)
@@ -1063,34 +1189,55 @@ public sealed partial class AgentSession : IDisposable
                 return;
             }
 
-            bool paused = inkOutcome.HadActiveGesture || turn.VisualProgress.Paused;
-            if (!interrupted)
+            bool clearedDuringTurn = _desktopClearRevision != turn.StartedDesktopClearRevision;
+            if (!clearedDuringTurn)
             {
-                _pendingVisualSummary = null;
-            }
-            else if (turn.VisualProgress.Count > 0)
-            {
-                string hint = BuildDrawingPausedHint(inkOutcome.HasCommittedStrokes);
-                _pendingVisualSummary = turn.VisualProgress.BuildSummary() + (paused ? " " + hint : string.Empty);
-            }
-            else if (paused)
-            {
-                _pendingVisualSummary = BuildDrawingPausedHint(inkOutcome.HasCommittedStrokes);
-            }
-            else if (_pendingVisualSummary is null)
-            {
-                // Preserve provisional summary when the receiving turn rolled back before committing!
-                _pendingVisualSummary = turn.DeliveredVisualSummary;
+                bool paused = inkOutcome.HadActiveGesture || turn.VisualProgress.Paused;
+                if (!interrupted)
+                {
+                    _pendingVisualSummary = null;
+                }
+                else if (turn.VisualProgress.Count > 0)
+                {
+                    string hint = BuildDrawingPausedHint(inkOutcome.HasCommittedStrokes);
+                    _pendingVisualSummary = turn.VisualProgress.BuildSummary() + (paused ? " " + hint : string.Empty);
+                }
+                else if (paused)
+                {
+                    _pendingVisualSummary = BuildDrawingPausedHint(inkOutcome.HasCommittedStrokes);
+                }
+                else if (_pendingVisualSummary is null)
+                {
+                    // Preserve provisional summary when the receiving turn rolled back before committing!
+                    _pendingVisualSummary = turn.DeliveredVisualSummary;
+                }
+
+                // Restore an uncommitted user-cleared notice if the receiving turn rolled back before committing
+                // and no newer clear happened in the meantime.
+                if (interrupted &&
+                    turn.DeliveredUserClearedNotice is not null &&
+                    _pendingUserClearedNotice is null &&
+                    _desktopClearRevision == turn.DeliveredUserClearedNoticeRevision)
+                {
+                    _pendingUserClearedNotice = turn.DeliveredUserClearedNotice;
+                    _pendingUserClearedNoticeRevision = turn.DeliveredUserClearedNoticeRevision;
+                }
             }
 
             turn.DeliveredVisualSummary = null;
+            turn.DeliveredUserClearedNotice = null;
+            turn.DeliveredUserClearedNoticeRevision = 0;
         }
     }
 
     private void ClearVisualProgressState()
     {
         lock (_visualProgressGate)
+        {
             _pendingVisualSummary = null;
+            _pendingUserClearedNotice = null;
+            _pendingUserClearedNoticeRevision = 0;
+        }
     }
 
     private void SyncTransportPictureGeometryIfNeeded(CapturedFrame? frame)
@@ -1191,6 +1338,7 @@ public sealed partial class AgentSession : IDisposable
                 if (externalCt.IsCancellationRequested ||
                     _activeTurn is not null ||
                     TurnEpoch != promotedSpeculative.ExpectedEpoch ||
+                    CurrentDesktopClearRevision != promotedSpeculative.ExpectedDesktopClearRevision ||
                     !IsSpeculativePromotionTaskCurrent(promotedSpeculative.PromotionTaskId) ||
                     IsVoiceMutedNow ||
                     (promotedSpeculative.Snapshot.ResponseGeneration is { } confirmGen &&
@@ -1363,7 +1511,10 @@ public sealed partial class AgentSession : IDisposable
             long nextEpoch = _epochCoordinator.Advance();
             int nextTurnId = Interlocked.Increment(ref _turnCounter);
             var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
-            currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts, rawVisualGoal);
+            currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts, rawVisualGoal)
+            {
+                StartedDesktopClearRevision = CurrentDesktopClearRevision
+            };
             _focusDriftedDuringVoiceHold = false;
             if (_voiceHolds.Count > 0)
             {
@@ -1573,6 +1724,7 @@ public sealed partial class AgentSession : IDisposable
                 ConsumePeekedMemoryUpdateNotices(promotedSpeculative.PeekedMemoryNoticeCount);
                 ConsumePeekedInterruptedActionSummary(promotedSpeculative.PeekedInterruptedActionSummary);
                 DeliverVisualSummary(currentTurn, promotedSpeculative.PeekedVisualSummary);
+                DeliverUserClearedNotice(currentTurn, promotedSpeculative.PeekedUserClearedNotice, promotedSpeculative.PeekedUserClearedNoticeRevision);
                 // If Terra already committed this completed speculative response into history at promotion time,
                 // mark the provisional summary committed immediately so a subsequent cancel won't redeliver it!
                 if (promotedSpeculative.Snapshot.IsCompleted)
@@ -1850,6 +2002,16 @@ public sealed partial class AgentSession : IDisposable
                     (step == 0 && promotedSpeculative is null ? PeekVisualSummary() : null);
                 if (steeringInterruptedDrawing is null && stepInterruptedDrawing is not null)
                     DeliverVisualSummary(currentTurn, stepInterruptedDrawing);
+                string? stepUserClearedNotice = null;
+                if (promotedSpeculative is null || step > 0)
+                {
+                    var (peekedClearNotice, peekedClearRev) = PeekUserClearedNotice();
+                    if (peekedClearNotice is not null)
+                    {
+                        stepUserClearedNotice = peekedClearNotice;
+                        DeliverUserClearedNotice(currentTurn, peekedClearNotice, peekedClearRev);
+                    }
+                }
                 IReadOnlyList<string> memoryUpdateNotices = ConsumeMemoryUpdateNotices();
                 string turnHeader = _wire.BuildTurnHeader(
                     _clock(),
@@ -1865,7 +2027,8 @@ public sealed partial class AgentSession : IDisposable
                     multiDisplaySummary: _desktop.DescribeMultiDisplayTopology(),
                     interruptedActionsSummary: stepInterruptedSummary,
                     memoryUpdateNotices: memoryUpdateNotices,
-                    interruptedDrawingSummary: stepInterruptedDrawing);
+                    interruptedDrawingSummary: stepInterruptedDrawing,
+                    userClearedAnnotationsNotice: stepUserClearedNotice);
                 string framedUserText = string.IsNullOrWhiteSpace(turnHeader)
                     ? nextUserText
                     : $"{turnHeader}\n\n{nextUserText}";
@@ -1926,6 +2089,7 @@ public sealed partial class AgentSession : IDisposable
                         case PartialLinePreviewKind.InkText1 when preview.InkText1 is { } inkPreview:
                         {
                             Guid streamingId;
+                            bool allocatedNew = false;
                             lock (_streamingPreviewGate)
                             {
                                 if (_dismissedStreamingText1 || !CanStreamInkText1PreviewNow())
@@ -1938,23 +2102,42 @@ public sealed partial class AgentSession : IDisposable
                                 }
                                 else
                                 {
+                                    // PR #129 Codex P1 #2: Register streamingId BEFORE calling ProjectStreamingInkText1Safe
+                                    // so a dismissal or clear arriving during first projection latches _dismissedStreamingText1!
                                     streamingId = Guid.NewGuid();
+                                    _activeStreamingInkTextId = streamingId;
+                                    allocatedNew = true;
                                 }
                             }
 
                             if (_overlayProjector.ProjectStreamingInkText1Safe(streamingId, inkPreview, activeFrame))
                             {
+                                bool stillLive;
                                 lock (_streamingPreviewGate)
                                 {
-                                    if (!_dismissedStreamingText1)
-                                    {
-                                        _activeStreamingInkTextId = streamingId;
+                                    stillLive = !_dismissedStreamingText1 && _activeStreamingInkTextId == streamingId;
+                                    if (stillLive)
                                         _activeStreamingInkTextLastPreview = inkPreview;
-                                    }
+                                }
+                                if (!stillLive)
+                                {
+                                    _overlayProjector.CancelStreamingInkText1Safe(streamingId);
+                                    return;
                                 }
                                 turnHasFormalVisualAnswer = true;
                                 if (!string.IsNullOrWhiteSpace(inkPreview.Text))
                                     EmitTurnTtfMeaningfulIfNeeded(currentTurn.TurnId, kind: "ink_text1", streamed: true);
+                            }
+                            else if (allocatedNew)
+                            {
+                                lock (_streamingPreviewGate)
+                                {
+                                    if (_activeStreamingInkTextId == streamingId)
+                                    {
+                                        _activeStreamingInkTextId = null;
+                                        _activeStreamingInkTextLastPreview = null;
+                                    }
+                                }
                             }
                             break;
                         }

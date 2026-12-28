@@ -61,8 +61,8 @@ public static class MacOsParityV114Wave2Tests
         };
         var labelHit = InkCloseHitTester.HitTest(new OverlayPoint(160, 155), shapes, labels, display1);
         var edgeCloseCenter = InkCloseHitTester.CloseButtonCenter(new OverlayRect(1490, 2, 20, 20), display1);
-        bool edgeClamped = edgeCloseCenter.X <= display1.Right - 18.0 + 0.01 &&
-                           edgeCloseCenter.Y >= display1.Top + 42.0 - 0.01;
+        bool edgeClamped = edgeCloseCenter.X <= display1.Right - InkCloseHitTester.VisibleEdgeInset + 0.01 &&
+                           edgeCloseCenter.Y >= display1.Top + InkCloseHitTester.VisibleEdgeInset - 0.01;
         check(labelHit is { Kind: InkCloseTargetKind.Label } &&
               labelHit.CanonicalIds.SequenceEqual(["lbl_top"]) &&
               labelHit.Tooltip == "关闭此标签" &&

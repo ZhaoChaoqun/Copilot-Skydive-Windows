@@ -835,13 +835,13 @@ internal static class DesktopAgentChecks
                 "PR40 #34: InkCloseHitTester resolves target_box to .ShapeGroup with canonical ID");
             canvas.DismissInkCloseTargetForTesting(boxHit!);
 
-            // Dismiss first ink pen stroke via hover-close
+            // Dismiss first ink pen stroke via hover-close (PR #129: ungrouped desktop pen strokes resolve to spatial InkCluster)
             var firstPen = penDescs[0];
             var penHit = InkCloseHitTester.HitTest(
                 new OverlayPoint(firstPen.ScreenBounds.MidX, firstPen.ScreenBounds.MidY),
                 canvas.GetVisibleDesktopShapeDescriptorsForTesting(), [], OverlayRect.FromPixelRect(display1Rect));
-            Check(penHit is { Kind: InkCloseTargetKind.ShapeGroup } && penHit.CanonicalIds.Contains(firstPen.Id),
-                "PR40 #34: InkCloseHitTester resolves ink pen stroke by screen bounds");
+            Check(penHit is { Kind: InkCloseTargetKind.InkCluster } && penHit.CanonicalIds.Contains(firstPen.Id),
+                "PR40/PR129: InkCloseHitTester resolves ungrouped desktop ink pen stroke to spatial InkCluster");
             canvas.DismissInkCloseTargetForTesting(penHit!);
 
             // Disambiguate vector shape named "ink_box"
@@ -2131,6 +2131,83 @@ internal static class DesktopAgentChecks
             {
                 canvas.Close();
             }
+        }
+
+        // 25. v1.32 PR#129: Live WPF Spatial InkCluster hover-close, atomic Platter close, and ClearDesktopAnnotationsPreservingCanvases
+        {
+            using var overlay129 = new OverlayPresenter(Dispatcher.CurrentDispatcher) { AnimateStrokes = false };
+            var frame129 = new CapturedFrame(
+                129, DateTimeOffset.UtcNow, CreateSyntheticJpeg(1280, 720), 1280, 720,
+                new PixelRect(0, 0, 1280, 720), 101, 0, "TestApp", "TestWin", false);
+            overlay129.UpdateCoordinateSpace(frame129);
+            overlay129.SetActiveDisplay(101);
+
+            // 25a. Atomic platter hover-close removes platter + contained desktop label + contained ink text1,
+            //      while preserving standalone label AND label protected by a surviving overlapping platter!
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 100,100,420,280 id card_a"), frame129, ct);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 320,100,620,280 id card_b"), frame129, ct);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("label 140,140 id=lbl_a : Inside A only"), frame129, ct);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 140,210:Ink in A"), frame129, ct);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("label 350,140 id=lbl_shared : Shared A+B"), frame129, ct);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("label 700,140 id=lbl_free : Standalone"), frame129, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var canvas129 = overlay129.CanvasWindowForTesting!;
+            var platters129 = canvas129.GetVisibleDesktopPlatterDescriptorsForTesting();
+            var labels129 = canvas129.GetVisibleDesktopLabelDescriptorsForTesting();
+            var hitCardA = InkCloseHitTester.HitTest(
+                new OverlayPoint(150, 150),
+                canvas129.GetVisibleDesktopShapeDescriptorsForTesting(),
+                labels129,
+                new OverlayRect(0, 0, 1280, 720),
+                platters: platters129);
+            Check(hitCardA is { Kind: InkCloseTargetKind.Platter } && hitCardA.CanonicalIds[0] == "card_a",
+                "v1.32 PR#129: Live WPF hover over enclosed label promotes to owning desktop Platter");
+
+            canvas129.DismissInkCloseTargetForTesting(hitCardA!);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var postPlatterLabels = canvas129.GetVisibleLabelIds();
+            var postPlatterIds = canvas129.GetVisiblePlatterIds();
+            bool atomicPlatterOk = !postPlatterIds.Contains("card_a") &&
+                                   postPlatterIds.Contains("card_b") &&
+                                   !postPlatterLabels.Contains("lbl_a") &&
+                                   postPlatterLabels.Contains("lbl_shared") &&
+                                   postPlatterLabels.Contains("lbl_free") &&
+                                   !overlay129.InkLayer.Texts.Any(t => string.IsNullOrWhiteSpace(t.CanvasId));
+            Check(atomicPlatterOk,
+                "v1.32 PR#129: Atomic platter close removes card_a + contained desktop label & ink text1 while preserving surviving card_b's shared label and standalone label");
+
+            // 25b. ClearDesktopAnnotationsPreservingCanvases clears desktop shapes/labels/platters/undo/ink tools
+            //      while strictly preserving an open floating Canvas window and its Canvas-owned drawings!
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas open id=board_keep title=\"Keep\" 700 320 480 340"), frame129, ct);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 740,360,920,480 green id canvas_box canvas board_keep"), frame129, ct);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("label 750,500 id=canvas_lbl canvas=board_keep : Canvas text"), frame129, ct);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 50,400,220,520 red id desk_box"), frame129, ct);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink bg on yellow"), frame129, ct);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            bool hadBeforeClear = overlay129.HasDesktopAnnotations;
+            var clearRes = overlay129.ClearDesktopAnnotationsPreservingCanvases();
+            bool undoResurrected = canvas129.UndoShape();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var shapesAfterClear = canvas129.GetVisibleShapeIds();
+            var labelsAfterClear = canvas129.GetVisibleLabelIds();
+            var plattersAfterClear = canvas129.GetVisiblePlatterIds();
+            var openCanvasesAfterClear = canvas129.GetOpenCanvasIds();
+            bool preserveCanvasOk = hadBeforeClear &&
+                                    clearRes.Changed &&
+                                    !overlay129.HasDesktopAnnotations &&
+                                    !shapesAfterClear.Contains("desk_box") &&
+                                    !plattersAfterClear.Contains("card_b") &&
+                                    !labelsAfterClear.Contains("lbl_free") &&
+                                    openCanvasesAfterClear.Contains("board_keep") &&
+                                    shapesAfterClear.Contains("canvas_box") &&
+                                    labelsAfterClear.Contains("canvas_lbl") &&
+                                    !undoResurrected;
+            Check(preserveCanvasOk,
+                $"v1.32 PR#129: OverlayPresenter.ClearDesktopAnnotationsPreservingCanvases clears all desktop annotations/tools/undo while preserving open floating Canvas and its contents (had={hadBeforeClear}, changed={clearRes.Changed}, hasAfter={overlay129.HasDesktopAnnotations}, shapes=[{string.Join(',', shapesAfterClear)}], labels=[{string.Join(',', labelsAfterClear)}], platters=[{string.Join(',', plattersAfterClear)}], canvases=[{string.Join(',', openCanvasesAfterClear)}], undo={undoResurrected})");
         }
     }
 

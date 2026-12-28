@@ -77,11 +77,14 @@ public sealed partial class AgentSession
         public nint FrontmostWindowHandle { get; init; }
         public nint DisplayHandle { get; set; }
         public ulong MemoryRevision { get; init; }
+        public long DesktopClearRevision { get; init; }
         public double LaunchedAtMonotonic { get; init; }
         public CapturedFrame? Frame { get; set; }
         public int PeekedMemoryNoticeCount { get; set; }
         public string? PeekedInterruptedActionSummary { get; set; }
         public string? PeekedVisualSummary { get; set; }
+        public string? PeekedUserClearedNotice { get; set; }
+        public long PeekedUserClearedNoticeRevision { get; set; }
         public SpeculativeLaunchStatus LaunchStatus { get; set; } = SpeculativeLaunchStatus.Launching;
         public Guid? HandleId { get; set; }
         public string? FailureReason { get; set; }
@@ -99,7 +102,10 @@ public sealed partial class AgentSession
         double HeadStartMs = 0.0,
         bool RequestDispatched = true,
         string? TelemetryUtteranceId = null,
-        ulong? PromotionTaskId = null);
+        ulong? PromotionTaskId = null,
+        string? PeekedUserClearedNotice = null,
+        long PeekedUserClearedNoticeRevision = 0,
+        long ExpectedDesktopClearRevision = 0);
 
     private readonly object _voiceStateGate = new();
     private readonly object _speculativeGate = new();
@@ -2198,6 +2204,7 @@ public sealed partial class AgentSession
                 FrontmostWindowHandle = frontWindow,
                 DisplayHandle = initialDisplay,
                 MemoryRevision = snapshotMemoryRevision,
+                DesktopClearRevision = CurrentDesktopClearRevision,
                 LaunchedAtMonotonic = launchedAtMonotonic,
                 LaunchStatus = SpeculativeLaunchStatus.Launching,
                 LaunchCts = launchCts
@@ -2349,6 +2356,7 @@ public sealed partial class AgentSession
             var (peekedNotices, peekedNoticeCount) = PeekMemoryUpdateNotices();
             string? peekedInterrupted = PeekInterruptedActionSummary();
             string? peekedVisual = PeekVisualSummary();
+            var (peekedClearNotice, peekedClearRev) = PeekUserClearedNotice();
 
             IReadOnlyList<string> enabledTools = BuildEnabledTools(summaryOnly: false);
             string? frozenMemory = FrozenMemorySnapshot;
@@ -2375,7 +2383,8 @@ public sealed partial class AgentSession
                 multiDisplaySummary: _desktop.DescribeMultiDisplayTopology(),
                 interruptedActionsSummary: peekedInterrupted,
                 memoryUpdateNotices: peekedNotices,
-                interruptedDrawingSummary: peekedVisual);
+                interruptedDrawingSummary: peekedVisual,
+                userClearedAnnotationsNotice: peekedClearNotice);
 
             string framedUserText = string.IsNullOrWhiteSpace(turnHeader)
                 ? pending.PartialText
@@ -2395,10 +2404,15 @@ public sealed partial class AgentSession
             if (!IsStillValid())
                 return;
 
+            if (CurrentDesktopClearRevision != pending.DesktopClearRevision)
+                return;
+
             pending.Frame = resolvedFrame;
             pending.PeekedMemoryNoticeCount = peekedNoticeCount;
             pending.PeekedInterruptedActionSummary = peekedInterrupted;
             pending.PeekedVisualSummary = peekedVisual;
+            pending.PeekedUserClearedNotice = peekedClearNotice;
+            pending.PeekedUserClearedNoticeRevision = peekedClearRev;
 
             var specRequest = new ModelTurnRequest(
                 Instructions: instructions,
@@ -2483,6 +2497,8 @@ public sealed partial class AgentSession
         }
         if (MemoryRevision != pending.MemoryRevision)
             return "memory_changed";
+        if (CurrentDesktopClearRevision != pending.DesktopClearRevision)
+            return "annotations_cleared";
         return null;
     }
 
@@ -2734,7 +2750,10 @@ public sealed partial class AgentSession
                 HeadStartMs: headStartMs,
                 RequestDispatched: hitDispatched,
                 TelemetryUtteranceId: effectiveUid,
-                PromotionTaskId: promotionTaskId);
+                PromotionTaskId: promotionTaskId,
+                PeekedUserClearedNotice: resolved.PeekedUserClearedNotice,
+                PeekedUserClearedNoticeRevision: resolved.PeekedUserClearedNoticeRevision,
+                ExpectedDesktopClearRevision: resolved.DesktopClearRevision);
 
             // Ownership transfers into SubmitTurnCoreAsync (which unconditionally aborts if rejected before adoption).
             resolvedHandleIdForCleanup = null;

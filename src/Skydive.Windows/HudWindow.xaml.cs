@@ -48,7 +48,7 @@ public partial class HudWindow : Window
     private bool _isImeComposing;
     private string _voiceHotkeyLabel = "Ctrl+Alt+Space";
     private SkydiveOrbRenderCadence _currentOrbCadence = SkydiveOrbRenderCadence.Paused;
-    private DateTimeOffset _lastEscUtc = DateTimeOffset.MinValue;
+    private readonly DoubleEscapeDetector _doubleEscapeDetector = new();
     private double _center;
     private double _anchorTop;
     private ulong _layoutTransitionGeneration;
@@ -127,7 +127,7 @@ public partial class HudWindow : Window
             {
                 Assistant.StopVoice();
                 if (_agentHost is { VoiceActive: true })
-                    _ = _agentHost.StopVoiceAsync();
+                    _ = _agentHost.StopVoiceAsync(clearDesktopAnnotations: false);
             }
         };
 
@@ -1426,38 +1426,67 @@ public partial class HudWindow : Window
                         return;
                     case GrowingComposerKeyAction.DismissPreservingDraft:
                         e.Handled = true;
+                        _doubleEscapeDetector.SuppressEchoAndReset();
                         SetEditor(false);
                         return;
                 }
             }
         }
 
-        if (e.Key == Key.Escape)
+        if (e.Key != Key.Escape)
         {
-            e.Handled = true;
-            if (Editor.Visibility == Visibility.Visible)
-            {
-                SetEditor(false);
-                return;
-            }
-            if (_agentBusy || Assistant.StopButton.IsEnabled)
-            {
-                var now = DateTimeOffset.UtcNow;
-                if ((now - _lastEscUtc).TotalMilliseconds <= 600)
-                {
-                    _lastEscUtc = DateTimeOffset.MinValue;
-                    await HandleStopAsync();
-                }
-                else
-                {
-                    _lastEscUtc = now;
-                    AgentPillStatus.Text = "再按一次 Esc 中断";
-                    BlossomPillLabel.Text = "再按一次 Esc 中断";
-                }
-                return;
-            }
-            Collapse(sender, e);
+            _doubleEscapeDetector.RecordNonEscapeKeyDown();
+            return;
         }
+
+        e.Handled = true;
+        if (Editor.Visibility == Visibility.Visible)
+        {
+            _doubleEscapeDetector.SuppressEchoAndReset();
+            SetEditor(false);
+            return;
+        }
+
+        bool hasEscMod = (Keyboard.Modifiers & (ModifierKeys.Shift | ModifierKeys.Alt | ModifierKeys.Control | ModifierKeys.Windows)) != ModifierKeys.None;
+        bool isBusyForEsc = _agentBusy || (_agentHost?.HasActiveWorkForStop ?? false) || Assistant.StopButton.IsEnabled;
+        bool hasDesktopAnnotations = _agentHost?.HasDesktopAnnotations ?? false;
+
+        if (_doubleEscapeDetector.RecordEscapeDown(
+            isRepeat: e.IsRepeat,
+            hasModifiers: hasEscMod,
+            isSynthetic: false,
+            isComposing: _isImeComposing))
+        {
+            if (_agentHost != null)
+            {
+                var outcome = await _agentHost.HandleDoubleEscapeAsync(isTextComposing: false);
+                if (outcome == DoubleEscapeOutcome.InterruptedActiveTurn && Assistant.StopButton.IsEnabled)
+                    Assistant.StopCurrent();
+                SyncHudMode();
+            }
+            else if (Assistant.StopButton.IsEnabled)
+            {
+                Assistant.StopCurrent();
+                SyncHudMode();
+            }
+            return;
+        }
+
+        if (isBusyForEsc)
+        {
+            AgentPillStatus.Text = "再按一次 Esc 中断";
+            BlossomPillLabel.Text = "再按一次 Esc 中断";
+            return;
+        }
+
+        if (hasDesktopAnnotations)
+        {
+            AgentPillStatus.Text = "再按一次 Esc 清除桌面标注";
+            BlossomPillLabel.Text = "再按一次 Esc 清除桌面标注";
+            return;
+        }
+
+        Collapse(sender, e);
     }
 
     private void ToggleAgentModeFromContext(object sender, RoutedEventArgs e)

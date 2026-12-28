@@ -249,8 +249,12 @@ public sealed class DesktopAgentHost : IDisposable
         }
     }
 
+    public bool HasDesktopAnnotations => _session?.HasDesktopAnnotations ?? _overlay?.HasDesktopAnnotations ?? false;
+
+    public bool HasActiveWorkForStop => _session?.HasActiveWorkForStop ?? false;
+
     private bool IsAgentTurnActive =>
-        _session is { HasActiveTurn: true } ||
+        _session is { HasActiveWorkForStop: true } ||
         _session?.Snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
 
     public string TelemetryDirectory =>
@@ -624,7 +628,8 @@ public sealed class DesktopAgentHost : IDisposable
             // belonging to this voice session BEFORE disabling forwarding so no orphaned timers can wedge or kill newer turns!
             session.OnVoiceFaulted(ex.Message);
             DispatchError(ex is AssistantException ? ex.Message : $"语音连接异常：{ex.Message}");
-            _ = StopVoiceAsync(playCue: false);
+            // PR #129: Error-triggered voice teardown must NEVER wipe desktop annotations or fabricate a user-cleared notice.
+            _ = StopVoiceAsync(playCue: false, clearDesktopAnnotations: false);
         };
 
         if (!_voiceForwardingGate.EnableIfMatching(generation))
@@ -656,7 +661,7 @@ public sealed class DesktopAgentHost : IDisposable
         RaiseSnapshot("全双工语音监听中 · 可随时开口或打断");
     }
 
-    public Task StopVoiceAsync(bool playCue = true)
+    public Task StopVoiceAsync(bool playCue = true, bool clearDesktopAnnotations = true)
     {
         // PR #33 Issue #28: synchronously disable audio forwarding and advance generation BEFORE stopping capture/WS,
         // serialize teardown with any subsequent StartVoiceAsync, and NEVER disconnect or reset TerraResponsesClient.
@@ -665,9 +670,10 @@ public sealed class DesktopAgentHost : IDisposable
         PersistentVoiceClient? voice;
         CancellationTokenSource? cts;
         Task previousStop;
+        bool wasVoiceActive;
         lock (_sync)
         {
-            bool wasVoiceActive = _voiceActive || _voiceClient != null;
+            wasVoiceActive = _voiceActive || _voiceClient != null;
             voice = _voiceClient;
             cts = _voiceCts;
             _voiceClient = null;
@@ -708,8 +714,21 @@ public sealed class DesktopAgentHost : IDisposable
         AudioLevelChanged?.Invoke(0.0, 0.0);
         VoiceDormancyChanged?.Invoke(false);
 
-        // PR #25: clear lingering desktop `ink text1` pills when stopping voice session (preserving canvas pills & strokes).
-        try { _overlay?.ClearDesktopInkTexts(); } catch { }
+        // PR #129: User-initiated idle voice stop clears all desktop annotations (preserving floating Canvases)
+        // via canonical ClearDesktopAnnotationsByUser(); error disconnects, minimize, dispose, and busy interrupts
+        // pass clearDesktopAnnotations=false so user annotations stay readable and no bogus notice is injected.
+        if (clearDesktopAnnotations && wasVoiceActive && !_disposed && !(_session?.HasActiveWorkForStop ?? false))
+        {
+            try
+            {
+                bool cleared = _session is not null
+                    ? _session.ClearDesktopAnnotationsByUser()
+                    : (_overlay?.ClearDesktopAnnotationsPreservingCanvases().Changed ?? false);
+                if (cleared)
+                    InterruptNarration(NarrationInterruptReason.ClearCommand);
+            }
+            catch { }
+        }
 
         // PR #45 + #47: clear un-acted voice fragments and allow substantive wrap-up memory consolidation.
         try { _session?.OnVoiceSessionStopped(triggerConsolidation: !_disposed); } catch { }
@@ -724,7 +743,7 @@ public sealed class DesktopAgentHost : IDisposable
     /// </summary>
     public async Task InterruptActiveTurnOnlyAsync(string reason = "qa_interrupt")
     {
-        bool hadActiveTask = _session?.HasActiveTurn ?? false;
+        bool hadActiveTask = _session?.HasActiveWorkForStop ?? false;
         InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
         _prewarmCoordinator?.CancelAllPrewarmTasks();
         if (_session != null)
@@ -740,6 +759,36 @@ public sealed class DesktopAgentHost : IDisposable
             }
         }
         RaiseSnapshot(VoiceActive ? "正在聆听…" : "已中断当前任务");
+    }
+
+    /// <summary>
+    /// 3-tier Double-Escape handler (macOS PR #129):
+    /// composing → ignored; busy → interrupt active turn only (preserving desktop annotations &amp; voice session);
+    /// idle with desktop annotations → canonical clear-all (preserving open floating Canvases &amp; voice session);
+    /// idle empty → no-op.
+    /// </summary>
+    public async Task<DoubleEscapeOutcome> HandleDoubleEscapeAsync(bool isTextComposing)
+    {
+        if (isTextComposing || _disposed)
+            return DoubleEscapeOutcome.IgnoredComposing;
+
+        if (_session is { HasActiveWorkForStop: true })
+        {
+            await InterruptActiveTurnOnlyAsync("double_escape").ConfigureAwait(false);
+            return DoubleEscapeOutcome.InterruptedActiveTurn;
+        }
+
+        bool cleared = _session is not null
+            ? _session.ClearDesktopAnnotationsByUser()
+            : (_overlay?.ClearDesktopAnnotationsPreservingCanvases().Changed ?? false);
+        if (cleared)
+        {
+            InterruptNarration(NarrationInterruptReason.ClearCommand);
+            RaiseSnapshot(VoiceActive ? "正在聆听… · 已清除桌面标注" : "已清除全部桌面标注");
+            return DoubleEscapeOutcome.ClearedDesktopAnnotations;
+        }
+
+        return DoubleEscapeOutcome.NoOp;
     }
 
     public Task EmergencyStopAsync(string reason = "user_emergency_stop")
@@ -759,7 +808,7 @@ public sealed class DesktopAgentHost : IDisposable
     {
         try
         {
-            bool hadActiveTask = _session?.HasActiveTurn ?? false;
+            bool hadActiveTask = _session?.HasActiveWorkForStop ?? false;
             bool hadVoice;
             long stopCueGen;
             lock (_sync)
@@ -770,9 +819,11 @@ public sealed class DesktopAgentHost : IDisposable
 
             InterruptNarration(NarrationInterruptReason.EscapeInterrupt);
             _prewarmCoordinator?.CancelAllPrewarmTasks();
-            await StopVoiceAsync(playCue: false).ConfigureAwait(false);
             if (_session != null)
                 await _session.InterruptAsync(reason).ConfigureAwait(false);
+            // PR #129: Interrupting an active turn preserves desktop annotations so answer cards stay readable;
+            // stopping an idle voice session clears desktop annotations via ClearDesktopAnnotationsByUser().
+            await StopVoiceAsync(playCue: false, clearDesktopAnnotations: !hadActiveTask).ConfigureAwait(false);
             if (_desktop != null)
                 await _desktop.ReleaseAllHeldInputsAsync().ConfigureAwait(false);
 
@@ -800,9 +851,15 @@ public sealed class DesktopAgentHost : IDisposable
 
     public Task ClearOverlaysAsync()
     {
-        InterruptNarration(NarrationInterruptReason.ClearCommand);
-        if (_overlay == null) return Task.CompletedTask;
-        return _overlay.ClearAllAsync();
+        bool cleared = _session is not null
+            ? _session.ClearDesktopAnnotationsByUser()
+            : (_overlay?.ClearDesktopAnnotationsPreservingCanvases().Changed ?? false);
+        if (cleared)
+        {
+            InterruptNarration(NarrationInterruptReason.ClearCommand);
+            RaiseSnapshot(VoiceActive ? "正在聆听… · 已清除桌面标注" : "已清除全部桌面标注");
+        }
+        return Task.CompletedTask;
     }
 
     public void ResetConversation()

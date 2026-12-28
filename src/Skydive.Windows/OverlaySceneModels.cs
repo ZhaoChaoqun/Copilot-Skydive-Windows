@@ -181,6 +181,12 @@ internal sealed record PlatterSceneItem(
 {
     public GlassPlatterSemanticKey SemanticKey =>
         GlassPlatterSemanticKey.Create(Id, CanvasId, DisplayHandle);
+
+    public OverlayRect ScreenBounds =>
+        new OverlayRect(X1, Y1, Math.Max(0, X2 - X1), Math.Max(0, Y2 - Y1)).Standardized();
+
+    public InkClosePlatterDescriptor ToCloseDescriptor() =>
+        new(Id, ScreenBounds, DisplayHandle);
 }
 
 internal sealed record CanvasSceneItem(
@@ -274,8 +280,24 @@ internal sealed class ShapeSceneItem(
             Math.Max(pad * 2.0, maxY - minY + pad * 2.0));
     }
 
-    public InkCloseShapeDescriptor ToCloseDescriptor(double dpiScale = 1.0) =>
-        new(Id, Group, ComputeScreenBounds(dpiScale), DisplayHandle);
+    public InkCloseShapeDescriptor ToCloseDescriptor(double dpiScale = 1.0)
+    {
+        double scale = double.IsFinite(dpiScale) && dpiScale > 0.0 ? dpiScale : 1.0;
+        OverlayPoint[]? poly = Points.Count > 0 ? new OverlayPoint[Points.Count] : null;
+        if (poly is not null)
+        {
+            for (int i = 0; i < Points.Count; i++)
+                poly[i] = new OverlayPoint(Points[i].X, Points[i].Y);
+        }
+        return new InkCloseShapeDescriptor(
+            Id,
+            Group,
+            ComputeScreenBounds(scale),
+            DisplayHandle,
+            IsPenStroke: IsPenStroke,
+            Points: poly,
+            StrokeWidth: Math.Max(1.0, StrokeWidth * scale));
+    }
 
     public ShapeSceneItem Clone() => CloneWithId(Id);
 

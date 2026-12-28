@@ -30,6 +30,7 @@ internal sealed class InkCloseHoverController : IDisposable
     private readonly Func<OverlayRect> _getActiveDisplayBoundsPhysical;
     private readonly Func<OverlayRect?>? _getActiveDisplayWorkAreaPhysical;
     private readonly Func<IReadOnlyList<OverlayRect>>? _getVisibleDesktopPlattersPhysical;
+    private readonly Func<IReadOnlyList<InkClosePlatterDescriptor>>? _getVisibleDesktopPlatterDescriptorsPhysical;
     private readonly Func<double> _getDpiScale;
     private readonly DispatcherTimer _hoverPollTimer;
     private readonly DispatcherTimer _hideGraceTimer;
@@ -43,6 +44,7 @@ internal sealed class InkCloseHoverController : IDisposable
     public event Action<IReadOnlySet<string>>? ShapeGroupDismissed;
     public event Action<string>? LabelDismissed;
     public event Action<string, FloatingLabelSource?>? LabelDismissedWithSource;
+    public event Action<string, nint?>? PlatterDismissed;
 
     public InkCloseHoverController(
         Dispatcher dispatcher,
@@ -51,7 +53,8 @@ internal sealed class InkCloseHoverController : IDisposable
         Func<OverlayRect> getActiveDisplayBoundsPhysical,
         Func<double> getDpiScale,
         Func<OverlayRect?>? getActiveDisplayWorkAreaPhysical = null,
-        Func<IReadOnlyList<OverlayRect>>? getVisibleDesktopPlattersPhysical = null)
+        Func<IReadOnlyList<OverlayRect>>? getVisibleDesktopPlattersPhysical = null,
+        Func<IReadOnlyList<InkClosePlatterDescriptor>>? getVisibleDesktopPlatterDescriptorsPhysical = null)
     {
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
         _getShapes = getShapes ?? throw new ArgumentNullException(nameof(getShapes));
@@ -60,6 +63,7 @@ internal sealed class InkCloseHoverController : IDisposable
         _getDpiScale = getDpiScale ?? throw new ArgumentNullException(nameof(getDpiScale));
         _getActiveDisplayWorkAreaPhysical = getActiveDisplayWorkAreaPhysical;
         _getVisibleDesktopPlattersPhysical = getVisibleDesktopPlattersPhysical;
+        _getVisibleDesktopPlatterDescriptorsPhysical = getVisibleDesktopPlatterDescriptorsPhysical;
 
         _hoverPollTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
         {
@@ -127,6 +131,7 @@ internal sealed class InkCloseHoverController : IDisposable
         switch (target.Kind)
         {
             case InkCloseTargetKind.ShapeGroup:
+            case InkCloseTargetKind.InkCluster:
             {
                 var canonicalIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (string id in target.CanonicalIds)
@@ -150,6 +155,13 @@ internal sealed class InkCloseHoverController : IDisposable
                 }
                 break;
             }
+            case InkCloseTargetKind.Platter:
+            {
+                string? platterId = target.CanonicalIds.FirstOrDefault(static id => !string.IsNullOrWhiteSpace(id));
+                if (!string.IsNullOrWhiteSpace(platterId))
+                    PlatterDismissed?.Invoke(platterId.Trim(), target.DisplayHandle);
+                break;
+            }
         }
 
         HideImmediately();
@@ -165,7 +177,8 @@ internal sealed class InkCloseHoverController : IDisposable
 
         var shapes = _getShapes();
         var labels = _getLabels();
-        if (shapes.Count == 0 && labels.Count == 0)
+        var platterDescriptors = _getVisibleDesktopPlatterDescriptorsPhysical?.Invoke() ?? Array.Empty<InkClosePlatterDescriptor>();
+        if (shapes.Count == 0 && labels.Count == 0 && platterDescriptors.Count == 0)
         {
             _hoverPollTimer.Stop();
             HideImmediately();
@@ -188,6 +201,7 @@ internal sealed class InkCloseHoverController : IDisposable
         OverlayRect? workArea = _getActiveDisplayWorkAreaPhysical?.Invoke();
         IReadOnlyList<OverlayRect>? platters = _getVisibleDesktopPlattersPhysical?.Invoke();
         double dpiScale = Math.Max(1.0, _getDpiScale());
+        InkCloseTarget? activeTarget = _buttonWindow is { IsVisible: true } ? _currentTarget : null;
         var hit = InkCloseHitTester.HitTest(
             new OverlayPoint(pt.X, pt.Y),
             shapes,
@@ -195,7 +209,9 @@ internal sealed class InkCloseHoverController : IDisposable
             displayBounds,
             scaleFactor: dpiScale,
             workAreaBounds: workArea,
-            platterBounds: platters);
+            platterBounds: platters,
+            platters: platterDescriptors,
+            activeTarget: activeTarget);
 
         if (hit is not null)
         {
@@ -224,13 +240,11 @@ internal sealed class InkCloseHoverController : IDisposable
         _buttonWindow.UpdateTooltip(target.Tooltip);
 
         var centerPhys = InkCloseHitTester.CloseButtonCenter(target.Bounds, displayBoundsPhys, scaleFactor: dpiScale, workAreaBounds: workAreaPhys);
-        double halfDip = InkCloseHitTester.CloseButtonSize * 0.5;
-        double leftDip = Math.Round(centerPhys.X / dpiScale - halfDip);
-        double topDip = Math.Round(centerPhys.Y / dpiScale - halfDip);
+        int sizePx = Math.Max(16, (int)Math.Round(InkCloseHitTester.CloseButtonSize * dpiScale));
+        int leftPx = (int)Math.Round(centerPhys.X - sizePx * 0.5);
+        int topPx = (int)Math.Round(centerPhys.Y - sizePx * 0.5);
 
-        _buttonWindow.Left = leftDip;
-        _buttonWindow.Top = topDip;
-        _buttonWindow.ShowNonActivating();
+        _buttonWindow.ShowNonActivatingAtPhysical(leftPx, topPx, sizePx, dpiScale);
     }
 
     private void HandleButtonHoverChanged(bool hovering)
@@ -382,7 +396,7 @@ internal sealed class InkCloseHoverController : IDisposable
 
         public void UpdateTooltip(string tooltip) => ToolTip = tooltip;
 
-        public void ShowNonActivating()
+        public void ShowNonActivatingAtPhysical(int leftPx, int topPx, int sizePx, double dpiScale)
         {
             var hwnd = new WindowInteropHelper(this).EnsureHandle();
             Volatile.Write(ref _hwnd, hwnd);
@@ -396,11 +410,40 @@ internal sealed class InkCloseHoverController : IDisposable
                 _hwndConfigured = true;
             }
 
+            if (hwnd != nint.Zero)
+            {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    leftPx,
+                    topPx,
+                    sizePx,
+                    sizePx,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+            else
+            {
+                double safeScale = double.IsFinite(dpiScale) && dpiScale > 0.0 ? dpiScale : 1.0;
+                Left = Math.Round(leftPx / safeScale);
+                Top = Math.Round(topPx / safeScale);
+            }
+
             if (!IsVisible)
             {
                 Opacity = 0.0;
                 Show();
                 ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, _capturable);
+                if (hwnd != nint.Zero)
+                {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        leftPx,
+                        topPx,
+                        sizePx,
+                        sizePx,
+                        SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                }
                 BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, new Duration(TimeSpan.FromMilliseconds(140))));
             }
             else if (Opacity < 0.99)
@@ -441,6 +484,9 @@ internal sealed class InkCloseHoverController : IDisposable
     private const int WS_EX_NOACTIVATE = 0x08000000;
     private const int WM_MOUSEACTIVATE = 0x0021;
     private static readonly nint MA_NOACTIVATE = new(3);
+    private static readonly nint HWND_TOPMOST = new(-1);
+    private const uint SWP_NOACTIVATE = 0x0010;
+    private const uint SWP_NOOWNERZORDER = 0x0200;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint
@@ -457,4 +503,7 @@ internal sealed class InkCloseHoverController : IDisposable
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern int SetWindowLongW(nint hwnd, int index, int value);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool SetWindowPos(nint hwnd, nint hwndInsertAfter, int x, int y, int cx, int cy, uint flags);
 }

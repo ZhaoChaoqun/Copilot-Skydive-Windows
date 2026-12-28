@@ -322,7 +322,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? multiDisplaySummary = null,
         string? interruptedActionsSummary = null,
         IReadOnlyList<string>? memoryUpdateNotices = null,
-        string? interruptedDrawingSummary = null)
+        string? interruptedDrawingSummary = null,
+        string? userClearedAnnotationsNotice = null)
     {
         var local = nowUtc.ToLocalTime();
         var sb = new StringBuilder(320);
@@ -352,6 +353,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             sb.AppendLine($"Interrupted prior turn executed: {interruptedActionsSummary.Trim()}");
         if (!string.IsNullOrWhiteSpace(interruptedDrawingSummary))
             sb.AppendLine($"Interrupted drawing: {interruptedDrawingSummary.Trim()}");
+        if (!string.IsNullOrWhiteSpace(userClearedAnnotationsNotice))
+            sb.AppendLine($"Desktop annotations notice: {userClearedAnnotationsNotice.Trim()}");
         if (!string.IsNullOrWhiteSpace(activeTaskSummary))
             sb.AppendLine($"Active task: {activeTaskSummary.Trim()}");
         if (memoryUpdateNotices is { Count: > 0 })

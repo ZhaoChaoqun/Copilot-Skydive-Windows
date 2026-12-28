@@ -113,6 +113,12 @@ public sealed record InkCanvasMigrationOutcome(
     int TextsMigrated,
     IReadOnlyList<DrawnShapeSemanticKey> DiscardedStrokeKeys);
 
+public sealed record InkDesktopClearResult(
+    bool Changed,
+    IReadOnlyList<string> RemovedStreamingIds,
+    IReadOnlyList<string> RemovedTextSyncIds,
+    IReadOnlyList<string> RemovedStrokeIds);
+
 /// <summary>
 /// Pure, thread-safe ink gesture state machine aligned 1:1 with macOS PR #44 + PR #47 `InkLayer`:
 /// - Preserves ALL points and resolves relative offsets atomically across multi-point `pen`, `pen2..7`,
@@ -1072,15 +1078,203 @@ public sealed class InkLayerEngine
         return true;
     }
 
-    public bool RemoveStrokesById(IReadOnlySet<string> ids)
+    private static bool IsPreservedCanvas(string? canvasId, IReadOnlySet<string>? preservingCanvasIds) =>
+        !string.IsNullOrWhiteSpace(canvasId) &&
+        preservingCanvasIds is { Count: > 0 } &&
+        preservingCanvasIds.Contains(canvasId.Trim());
+
+    /// <summary>
+    /// Returns <c>true</c> if any display currently holds desktop ink strokes, desktop ink texts, stashed desktop
+    /// ink texts, an active ink tool/gesture/selection, or active background-tint state (macOS PR #129).
+    /// </summary>
+    public bool HasDesktopInkOrActiveTools(IReadOnlySet<string>? preservingCanvasIds = null)
+    {
+        lock (_gate)
+        {
+            foreach (var (display, st) in _statesByDisplay)
+            {
+                if (st.ActiveTool is not null ||
+                    st.ActiveStroke is not null ||
+                    st.SelectionStartPoint is not null ||
+                    st.SelectionRect is not null ||
+                    st.SelectedStrokeIds.Count > 0 ||
+                    st.BgPositionedPoint is not null ||
+                    st.BgOn ||
+                    st.BgExplicitlyOff ||
+                    !string.IsNullOrWhiteSpace(st.BgColor))
+                {
+                    return true;
+                }
+
+                if (st.Strokes.Any(s => !IsPreservedCanvas(s.CanvasId, preservingCanvasIds)))
+                    return true;
+                if (st.Texts.Any(t => !IsPreservedCanvas(t.CanvasId, preservingCanvasIds)))
+                    return true;
+
+                if (_stashedTextsByStreamingId.TryGetValue(display, out var stashMap))
+                {
+                    foreach (var list in stashMap.Values)
+                    {
+                        if (list.Any(t => !IsPreservedCanvas(t.CanvasId, preservingCanvasIds)))
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Clears all desktop ink strokes, desktop ink texts, stashed desktop previews, selections, background tint,
+    /// and active ink tools across every display while strictly preserving open floating Canvas strokes and texts
+    /// whose <c>CanvasId</c> is in <paramref name="preservingCanvasIds"/> (macOS PR #129).
+    /// </summary>
+    public InkDesktopClearResult ClearDesktopInkAndResetTools(IReadOnlySet<string>? preservingCanvasIds = null)
+    {
+        lock (_gate)
+        {
+            bool changed = false;
+            var removedStreamingIds = new List<string>();
+            var removedTextSyncIds = new List<string>();
+            var removedStrokeIds = new List<string>();
+
+            foreach (var (display, st) in _statesByDisplay)
+            {
+                if (st.ActiveTool is not null ||
+                    st.ActiveStroke is not null ||
+                    st.SelectionStartPoint is not null ||
+                    st.SelectionRect is not null ||
+                    st.SelectedStrokeIds.Count > 0 ||
+                    st.BgPositionedPoint is not null ||
+                    st.BgOn ||
+                    st.BgExplicitlyOff ||
+                    !string.IsNullOrWhiteSpace(st.BgColor))
+                {
+                    changed = true;
+                }
+
+                // Preserve an already-drawn active stroke if it belongs to a preserved floating Canvas;
+                // otherwise discard desktop/unmoved active strokes.
+                if (st.ActiveStroke is { } active)
+                {
+                    var finalized = st.ActiveStrokePoints.Count > 0
+                        ? active with { Points = st.ActiveStrokePoints.ToArray() }
+                        : active;
+                    if (IsPreservedCanvas(finalized.CanvasId, preservingCanvasIds) && finalized.HasDrawnPath)
+                    {
+                        st.Strokes.Add(finalized);
+                    }
+                    else
+                    {
+                        removedStrokeIds.Add(finalized.Id);
+                    }
+                }
+
+                st.ActiveTool = null;
+                st.ActiveStroke = null;
+                st.ActiveStrokePoints.Clear();
+                st.BgPositionedPoint = null;
+                st.SelectionStartPoint = null;
+                st.SelectionRect = null;
+                st.SelectedStrokeIds.Clear();
+                st.BgOn = false;
+                st.BgExplicitlyOff = false;
+                st.BgColor = null;
+                st.Cursor = st.Cursor with { ActiveTool = null };
+
+                for (int i = st.Strokes.Count - 1; i >= 0; i--)
+                {
+                    var stroke = st.Strokes[i];
+                    if (!IsPreservedCanvas(stroke.CanvasId, preservingCanvasIds))
+                    {
+                        removedStrokeIds.Add(stroke.Id);
+                        st.Strokes.RemoveAt(i);
+                        changed = true;
+                    }
+                }
+
+                for (int i = st.Texts.Count - 1; i >= 0; i--)
+                {
+                    var text = st.Texts[i];
+                    if (!IsPreservedCanvas(text.CanvasId, preservingCanvasIds))
+                    {
+                        removedTextSyncIds.Add(text.SyncId);
+                        if (text.IsStreaming)
+                            removedStreamingIds.Add(text.SyncId);
+                        st.Texts.RemoveAt(i);
+                        changed = true;
+                    }
+                }
+
+                if (_stashedTextsByStreamingId.TryGetValue(display, out var stashMap))
+                {
+                    var emptyKeys = new List<Guid>();
+                    foreach (var (streamKey, stashedList) in stashMap)
+                    {
+                        int before = stashedList.Count;
+                        stashedList.RemoveAll(t => !IsPreservedCanvas(t.CanvasId, preservingCanvasIds));
+                        if (stashedList.Count != before)
+                            changed = true;
+                        if (stashedList.Count == 0)
+                            emptyKeys.Add(streamKey);
+                    }
+                    foreach (var k in emptyKeys)
+                        stashMap.Remove(k);
+                    if (stashMap.Count == 0)
+                        _stashedTextsByStreamingId.Remove(display);
+                }
+            }
+
+            return new InkDesktopClearResult(changed, removedStreamingIds, removedTextSyncIds, removedStrokeIds);
+        }
+    }
+
+    public bool RemoveTextsBySyncIds(IReadOnlySet<string> syncIds, nint? displayHandle = null)
+    {
+        if (syncIds is null || syncIds.Count == 0)
+            return false;
+        lock (_gate)
+        {
+            bool any = false;
+            bool filterDisplay = displayHandle is { } d && d != 0;
+            foreach (var (disp, st) in _statesByDisplay)
+            {
+                if (filterDisplay && disp != displayHandle!.Value && disp != 0)
+                    continue;
+                if (st.Texts.RemoveAll(t => string.IsNullOrWhiteSpace(t.CanvasId) && syncIds.Contains(t.SyncId)) > 0)
+                    any = true;
+                if (_stashedTextsByStreamingId.TryGetValue(disp, out var stashMap))
+                {
+                    var emptyKeys = new List<Guid>();
+                    foreach (var (k, list) in stashMap)
+                    {
+                        if (list.RemoveAll(t => string.IsNullOrWhiteSpace(t.CanvasId) && syncIds.Contains(t.SyncId)) > 0)
+                            any = true;
+                        if (list.Count == 0)
+                            emptyKeys.Add(k);
+                    }
+                    foreach (var k in emptyKeys)
+                        stashMap.Remove(k);
+                    if (stashMap.Count == 0)
+                        _stashedTextsByStreamingId.Remove(disp);
+                }
+            }
+            return any;
+        }
+    }
+
+    public bool RemoveStrokesById(IReadOnlySet<string> ids, nint? displayHandle = null)
     {
         if (ids is null || ids.Count == 0)
             return false;
         lock (_gate)
         {
             bool any = false;
-            foreach (var st in _statesByDisplay.Values)
+            bool filterDisplay = displayHandle is { } d && d != 0;
+            foreach (var (disp, st) in _statesByDisplay)
             {
+                if (filterDisplay && disp != displayHandle!.Value && disp != 0)
+                    continue;
                 if (st.Strokes.RemoveAll(s => ids.Contains(s.Id)) > 0)
                     any = true;
             }

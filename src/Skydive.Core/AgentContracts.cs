@@ -584,6 +584,10 @@ public interface IDesktopEnvironment
     Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct);
 }
 
+public sealed record DesktopAnnotationsClearResult(
+    bool Changed,
+    IReadOnlyList<string> RemovedStreamingIds);
+
 public interface IOverlayPresenter
 {
     nint ActiveDisplayHandle => 0;
@@ -624,6 +628,28 @@ public interface IOverlayPresenter
     /// Removes a dismissed glass platter by ID from the canonical overlay store (PR #40 / #42 Contract 2).
     /// </summary>
     bool RemovePlatter(string platterId) => false;
+    /// <summary>
+    /// Atomically removes a dismissed desktop glass platter and any desktop labels / ink texts contained inside it
+    /// (excluding those also inside another surviving platter on the same display, macOS PR #129).
+    /// </summary>
+    bool RemovePlatterAndContainedLabels(string platterId, nint? displayHandle = null) => RemovePlatter(platterId);
+    /// <summary>
+    /// True when any desktop annotation (highlights, shapes, labels, platters, cards, desktop ink strokes/texts,
+    /// active ink tools, selection, or background tint) is currently present outside preserved floating Canvases (macOS PR #129).
+    /// </summary>
+    bool HasDesktopAnnotations => HasActiveInkTool || HasCommittedInkStrokes;
+    /// <summary>
+    /// Clears all desktop annotations and resets active ink tools + background tint while preserving open floating
+    /// Canvas windows and their contents (macOS PR #129).
+    /// </summary>
+    DesktopAnnotationsClearResult ClearDesktopAnnotationsPreservingCanvases()
+    {
+        bool hadTools = HasActiveInkTool || HasCommittedInkStrokes;
+        int removedTexts = ClearDesktopInkTexts();
+        CancelActiveInkTools();
+        ResetInkBackground();
+        return new DesktopAnnotationsClearResult(hadTools || removedTexts > 0, Array.Empty<string>());
+    }
     /// <summary>
     /// Clears stale desktop-scoped `ink text1` entries across all displays while preserving non-text strokes
     /// and canvas-scoped `ink text1` pills (PR #25).
@@ -937,7 +963,8 @@ public interface IWireProtocol
         string? multiDisplaySummary = null,
         string? interruptedActionsSummary = null,
         IReadOnlyList<string>? memoryUpdateNotices = null,
-        string? interruptedDrawingSummary = null) => string.Empty;
+        string? interruptedDrawingSummary = null,
+        string? userClearedAnnotationsNotice = null) => string.Empty;
     string FormatWireResults(
         IReadOnlyList<WireLineResult> results,
         bool hasScreenshot,

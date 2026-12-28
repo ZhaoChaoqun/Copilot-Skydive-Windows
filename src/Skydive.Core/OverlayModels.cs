@@ -441,12 +441,14 @@ public sealed class ClickEffectRippleStore
     }
 }
 
-// MARK: - PR #40 InkTracking Per-Group Hover Close Models & Hit-Tester (Pure & Unit-Testable)
+// MARK: - PR #40 + PR #129 InkTracking Per-Group / Spatial InkCluster / Platter Hover Close Models & Hit-Tester
 
 public enum InkCloseTargetKind
 {
     ShapeGroup,
-    Label
+    InkCluster,
+    Label,
+    Platter
 }
 
 public sealed record InkCloseTarget(
@@ -454,14 +456,35 @@ public sealed record InkCloseTarget(
     string Key,
     IReadOnlyList<string> CanonicalIds,
     OverlayRect Bounds,
-    FloatingLabelSource? LabelSource = null)
+    FloatingLabelSource? LabelSource = null,
+    nint? DisplayHandle = null)
 {
-    public string Tooltip => Kind == InkCloseTargetKind.Label ? "关闭此标签" : "擦除此图形";
+    public string Tooltip => Kind switch
+    {
+        InkCloseTargetKind.Label => "关闭此标签",
+        InkCloseTargetKind.Platter => "关闭此浮层卡片",
+        InkCloseTargetKind.InkCluster => "擦除此笔迹组",
+        _ => "擦除此图形"
+    };
 }
 
 public sealed record InkCloseShapeDescriptor(
     string Id,
     string? Group,
+    OverlayRect ScreenBounds,
+    nint? DisplayHandle = null,
+    bool IsPenStroke = false,
+    IReadOnlyList<OverlayPoint>? Points = null,
+    double StrokeWidth = 2.0);
+
+public sealed record InkClosePlatterDescriptor(
+    string Id,
+    OverlayRect ScreenBounds,
+    nint? DisplayHandle = null);
+
+public sealed record InkCluster(
+    string Id,
+    IReadOnlyList<string> StrokeIds,
     OverlayRect ScreenBounds,
     nint? DisplayHandle = null);
 
@@ -475,6 +498,101 @@ public sealed record InkCloseLabelDescriptor(
     bool AnchorTopLeft = true,
     nint? DisplayHandle = null,
     FloatingLabelSource Source = FloatingLabelSource.Drawing);
+
+public enum DoubleEscapeOutcome
+{
+    IgnoredComposing,
+    InterruptedActiveTurn,
+    ClearedDesktopAnnotations,
+    NoOp
+}
+
+/// <summary>
+/// Pure monotonic double-Escape detector (macOS PR #129): fires on two non-repeat, unmodified, non-synthetic
+/// Escape presses within <see cref="WindowSeconds"/> (650ms) and supports a 150ms cross-channel echo suppression
+/// window after text-composer Escape dismissal or local Escape handling.
+/// </summary>
+public sealed class DoubleEscapeDetector
+{
+    public const double WindowSeconds = 0.65;
+    public const double EchoSuppressWindowSeconds = 0.15;
+
+    private readonly Func<double> _monotonicSeconds;
+    private readonly object _gate = new();
+    private double? _lastEscapeTimestamp;
+    private double? _suppressUntilTimestamp;
+
+    public DoubleEscapeDetector(Func<double>? monotonicSeconds = null)
+    {
+        _monotonicSeconds = monotonicSeconds ?? (() => System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency);
+    }
+
+    public void Reset()
+    {
+        lock (_gate)
+            _lastEscapeTimestamp = null;
+    }
+
+    /// <summary>
+    /// Resets any armed first-Escape press and suppresses cross-channel Escape echoes for <see cref="EchoSuppressWindowSeconds"/>.
+    /// </summary>
+    public void SuppressEchoAndReset(double? nowOverride = null)
+    {
+        double now = nowOverride ?? _monotonicSeconds();
+        lock (_gate)
+        {
+            _lastEscapeTimestamp = null;
+            _suppressUntilTimestamp = now + EchoSuppressWindowSeconds;
+        }
+    }
+
+    /// <summary>
+    /// Records an Escape key-down event and returns <c>true</c> iff this press completes a valid double-Escape.
+    /// </summary>
+    public bool RecordEscapeDown(
+        bool isRepeat = false,
+        bool hasModifiers = false,
+        bool isSynthetic = false,
+        bool isComposing = false,
+        double? nowOverride = null)
+    {
+        double now = nowOverride ?? _monotonicSeconds();
+        lock (_gate)
+        {
+            if (isSynthetic)
+                return false;
+            if (isComposing)
+            {
+                _lastEscapeTimestamp = null;
+                _suppressUntilTimestamp = now + EchoSuppressWindowSeconds;
+                return false;
+            }
+            if (isRepeat)
+                return false;
+            if (hasModifiers)
+            {
+                _lastEscapeTimestamp = null;
+                return false;
+            }
+            if (_suppressUntilTimestamp is { } until && now <= until)
+            {
+                _lastEscapeTimestamp = null;
+                return false;
+            }
+
+            if (_lastEscapeTimestamp is { } prev && (now - prev) >= 0.0 && (now - prev) <= WindowSeconds)
+            {
+                _lastEscapeTimestamp = null;
+                return true;
+            }
+
+            _lastEscapeTimestamp = now;
+            return false;
+        }
+    }
+
+    public void RecordNonEscapeKeyDown() => Reset();
+}
 
 /// <summary>
 /// Origin layer of a floating label, distinguishing vector `label` drawings from `ink text1` overlays
@@ -904,6 +1022,9 @@ public static class InkCloseHitTester
 {
     public const double CloseButtonSize = 24.0;
     public const double HoverSlop = 16.0;
+    public const double InkClusterGap = 36.0;
+    public const double VisibleEdgeInset = 22.0;
+    public const double PlatterContainmentSlop = 4.0;
 
     public static string ClusterKey(string id, string? group)
     {
@@ -916,6 +1037,20 @@ public static class InkCloseHitTester
 
     public static string ClusterKey(InkCloseShapeDescriptor shape) =>
         ClusterKey(shape.Id, shape.Group);
+
+    public static bool IsDesktopPenStrokeId(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+            return false;
+        string trimmed = id.Trim();
+        return trimmed.StartsWith("ink_", StringComparison.OrdinalIgnoreCase) &&
+               !trimmed.StartsWith("ink_text_", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsSpatialClusterCandidate(InkCloseShapeDescriptor shape) =>
+        shape.ScreenBounds.IsFinite &&
+        string.IsNullOrWhiteSpace(shape.Group) &&
+        (shape.IsPenStroke || IsDesktopPenStrokeId(shape.Id));
 
     public static OverlayRect EstimatedLabelBounds(
         InkCloseLabelDescriptor label,
@@ -948,17 +1083,505 @@ public static class InkCloseHitTester
     {
         double scale = double.IsFinite(scaleFactor) && scaleFactor > 0.0 ? scaleFactor : 1.0;
         var safeBounds = FloatingLabelLayoutResolver.ResolveSafeRect(displayBounds, workAreaBounds, clampToDesktopInsets: true);
-        double sz = CloseButtonSize * scale;
-        double half = sz * 0.5;
+        double inset = VisibleEdgeInset * scale;
         double rawX = bounds.Right + 6.0 * scale;
         double rawY = bounds.Top - 6.0 * scale;
-        double minX = safeBounds.Left + half + 6.0 * scale;
-        double maxX = Math.Max(minX, safeBounds.Right - half - 6.0 * scale);
-        double minY = safeBounds.Top + half + 30.0 * scale;
-        double maxY = Math.Max(minY, safeBounds.Bottom - half - 6.0 * scale);
-        return new OverlayPoint(
-            Math.Clamp(rawX, minX, maxX),
-            Math.Clamp(rawY, minY, maxY));
+
+        double clampedX = safeBounds.Width <= inset * 2.0
+            ? safeBounds.Left + safeBounds.Width * 0.5
+            : Math.Clamp(rawX, safeBounds.Left + inset, safeBounds.Right - inset);
+        double clampedY = safeBounds.Height <= inset * 2.0
+            ? safeBounds.Top + safeBounds.Height * 0.5
+            : Math.Clamp(rawY, safeBounds.Top + inset, safeBounds.Bottom - inset);
+        return new OverlayPoint(clampedX, clampedY);
+    }
+
+    public static OverlayRect CloseButtonHitRect(
+        OverlayRect bounds,
+        OverlayRect displayBounds,
+        double scaleFactor = 1.0,
+        OverlayRect? workAreaBounds = null)
+    {
+        double scale = double.IsFinite(scaleFactor) && scaleFactor > 0.0 ? scaleFactor : 1.0;
+        double closeSize = CloseButtonSize * scale;
+        var center = CloseButtonCenter(bounds, displayBounds, scale, workAreaBounds);
+        return new OverlayRect(
+            center.X - closeSize * 0.75,
+            center.Y - closeSize * 0.75,
+            closeSize * 1.5,
+            closeSize * 1.5);
+    }
+
+    public static double PointToSegmentDistanceSquared(OverlayPoint p, OverlayPoint a, OverlayPoint b)
+    {
+        double dx = b.X - a.X;
+        double dy = b.Y - a.Y;
+        double lenSq = dx * dx + dy * dy;
+        if (lenSq <= 1e-9)
+        {
+            double px = p.X - a.X;
+            double py = p.Y - a.Y;
+            return px * px + py * py;
+        }
+        double t = Math.Clamp(((p.X - a.X) * dx + (p.Y - a.Y) * dy) / lenSq, 0.0, 1.0);
+        double projX = a.X + t * dx;
+        double projY = a.Y + t * dy;
+        double ex = p.X - projX;
+        double ey = p.Y - projY;
+        return ex * ex + ey * ey;
+    }
+
+    public static double SegmentToSegmentDistanceSquared(OverlayPoint a1, OverlayPoint a2, OverlayPoint b1, OverlayPoint b2)
+    {
+        if (SegmentsIntersect(a1, a2, b1, b2))
+            return 0.0;
+
+        double d1 = PointToSegmentDistanceSquared(a1, b1, b2);
+        double d2 = PointToSegmentDistanceSquared(a2, b1, b2);
+        double d3 = PointToSegmentDistanceSquared(b1, a1, a2);
+        double d4 = PointToSegmentDistanceSquared(b2, a1, a2);
+        return Math.Min(Math.Min(d1, d2), Math.Min(d3, d4));
+    }
+
+    private static bool SegmentsIntersect(OverlayPoint p1, OverlayPoint p2, OverlayPoint q1, OverlayPoint q2)
+    {
+        double o1 = Cross(p1, p2, q1);
+        double o2 = Cross(p1, p2, q2);
+        double o3 = Cross(q1, q2, p1);
+        double o4 = Cross(q1, q2, p2);
+
+        if ((o1 > 0 && o2 < 0 || o1 < 0 && o2 > 0) &&
+            (o3 > 0 && o4 < 0 || o3 < 0 && o4 > 0))
+            return true;
+
+        const double eps = 1e-9;
+        if (Math.Abs(o1) <= eps && OnSegment(p1, q1, p2)) return true;
+        if (Math.Abs(o2) <= eps && OnSegment(p1, q2, p2)) return true;
+        if (Math.Abs(o3) <= eps && OnSegment(q1, p1, q2)) return true;
+        if (Math.Abs(o4) <= eps && OnSegment(q1, p2, q2)) return true;
+        return false;
+    }
+
+    private static double Cross(OverlayPoint o, OverlayPoint a, OverlayPoint b) =>
+        (a.X - o.X) * (b.Y - o.Y) - (a.Y - o.Y) * (b.X - o.X);
+
+    private static bool OnSegment(OverlayPoint a, OverlayPoint p, OverlayPoint b) =>
+        p.X >= Math.Min(a.X, b.X) - 1e-9 && p.X <= Math.Max(a.X, b.X) + 1e-9 &&
+        p.Y >= Math.Min(a.Y, b.Y) - 1e-9 && p.Y <= Math.Max(a.Y, b.Y) + 1e-9;
+
+    public static double RectToRectDistanceSquared(OverlayRect a, OverlayRect b)
+    {
+        var ra = a.Standardized();
+        var rb = b.Standardized();
+        double dx = Math.Max(0.0, Math.Max(rb.Left - ra.Right, ra.Left - rb.Right));
+        double dy = Math.Max(0.0, Math.Max(rb.Top - ra.Bottom, ra.Top - rb.Bottom));
+        return dx * dx + dy * dy;
+    }
+
+    public static double PointToPolylineDistanceSquared(OverlayPoint point, IReadOnlyList<OverlayPoint> polyline)
+    {
+        if (polyline.Count == 0)
+            return double.PositiveInfinity;
+        if (polyline.Count == 1)
+        {
+            double dx = point.X - polyline[0].X;
+            double dy = point.Y - polyline[0].Y;
+            return dx * dx + dy * dy;
+        }
+        double best = double.PositiveInfinity;
+        for (int i = 0; i < polyline.Count - 1; i++)
+        {
+            double d = PointToSegmentDistanceSquared(point, polyline[i], polyline[i + 1]);
+            if (d < best)
+                best = d;
+            if (best <= 1e-9)
+                return 0.0;
+        }
+        return best;
+    }
+
+    public static double PolylineDistanceSquared(IReadOnlyList<OverlayPoint> a, IReadOnlyList<OverlayPoint> b)
+    {
+        if (a.Count == 0 || b.Count == 0)
+            return double.PositiveInfinity;
+        if (a.Count == 1 && b.Count == 1)
+        {
+            double dx = a[0].X - b[0].X;
+            double dy = a[0].Y - b[0].Y;
+            return dx * dx + dy * dy;
+        }
+        if (a.Count == 1)
+            return PointToPolylineDistanceSquared(a[0], b);
+        if (b.Count == 1)
+            return PointToPolylineDistanceSquared(b[0], a);
+
+        double best = double.PositiveInfinity;
+        for (int i = 0; i < a.Count - 1; i++)
+        {
+            var a1 = a[i];
+            var a2 = a[i + 1];
+            for (int j = 0; j < b.Count - 1; j++)
+            {
+                double d = SegmentToSegmentDistanceSquared(a1, a2, b[j], b[j + 1]);
+                if (d < best)
+                    best = d;
+                if (best <= 1e-9)
+                    return 0.0;
+            }
+        }
+        return best;
+    }
+
+    private static bool ArePenStrokesWithinGap(InkCloseShapeDescriptor a, InkCloseShapeDescriptor b, double gap)
+    {
+        double halfA = Math.Max(0.0, double.IsFinite(a.StrokeWidth) ? a.StrokeWidth * 0.5 : 1.0);
+        double halfB = Math.Max(0.0, double.IsFinite(b.StrokeWidth) ? b.StrokeWidth * 0.5 : 1.0);
+        double edgeThreshold = gap + halfA + halfB;
+        double edgeThresholdSq = edgeThreshold * edgeThreshold;
+
+        // Broad-phase AABB distance check first (O(1) rejection for distant strokes).
+        if (RectToRectDistanceSquared(a.ScreenBounds, b.ScreenBounds) > gap * gap)
+            return false;
+
+        // Narrow-phase exact polyline segment-to-segment distance when both carry polylines
+        // (prevents long diagonal strokes whose union AABBs overlap from merging spuriously).
+        if (a.Points is { Count: > 0 } ptsA && b.Points is { Count: > 0 } ptsB)
+            return PolylineDistanceSquared(ptsA, ptsB) <= edgeThresholdSq;
+
+        return true;
+    }
+
+    public static bool PointHitsShape(OverlayPoint cursorPoint, InkCloseShapeDescriptor shape, double slop)
+    {
+        if (!shape.ScreenBounds.IsFinite)
+            return false;
+        var expanded = shape.ScreenBounds.Standardized().InsetBy(-slop, -slop);
+        if (!expanded.Contains(cursorPoint))
+            return false;
+
+        if (shape.Points is { Count: > 0 } pts)
+        {
+            double halfStroke = Math.Max(1.0, double.IsFinite(shape.StrokeWidth) ? shape.StrokeWidth * 0.5 : 1.0);
+            double maxDist = slop + halfStroke;
+            return PointToPolylineDistanceSquared(cursorPoint, pts) <= maxDist * maxDist;
+        }
+
+        return true;
+    }
+
+    public static bool PlatterContainsLabel(
+        OverlayRect platterBounds,
+        OverlayPoint labelAnchor,
+        OverlayRect labelBounds,
+        double scaleFactor = 1.0)
+    {
+        if (!platterBounds.IsFinite)
+            return false;
+        double scale = double.IsFinite(scaleFactor) && scaleFactor > 0.0 ? scaleFactor : 1.0;
+        var expanded = platterBounds.Standardized().InsetBy(-PlatterContainmentSlop * scale, -PlatterContainmentSlop * scale);
+        var center = new OverlayPoint(
+            labelBounds.Left + labelBounds.Width * 0.5,
+            labelBounds.Top + labelBounds.Height * 0.5);
+        return expanded.Contains(labelAnchor) || expanded.Contains(center);
+    }
+
+    /// <summary>
+    /// Groups ungrouped desktop pen strokes per display into spatial clusters via Union-Find with exact
+    /// polyline segment-to-segment gap testing (<see cref="InkClusterGap"/> = 36 DIPs, scaled once; macOS PR #129).
+    /// </summary>
+    public static IReadOnlyList<InkCluster> ClusterInkStrokes(
+        IReadOnlyList<InkCloseShapeDescriptor> shapes,
+        double scaleFactor = 1.0)
+    {
+        if (shapes is null || shapes.Count == 0)
+            return Array.Empty<InkCluster>();
+
+        double scale = double.IsFinite(scaleFactor) && scaleFactor > 0.0 ? scaleFactor : 1.0;
+        double gap = InkClusterGap * scale;
+
+        var candidates = new List<(int OriginalIndex, InkCloseShapeDescriptor Shape)>(shapes.Count);
+        for (int i = 0; i < shapes.Count; i++)
+        {
+            if (IsSpatialClusterCandidate(shapes[i]))
+                candidates.Add((i, shapes[i]));
+        }
+
+        int n = candidates.Count;
+        if (n == 0)
+            return Array.Empty<InkCluster>();
+
+        int[] parent = new int[n];
+        for (int i = 0; i < n; i++)
+            parent[i] = i;
+
+        int Find(int x)
+        {
+            while (parent[x] != x)
+            {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        }
+
+        void Union(int x, int y)
+        {
+            int rx = Find(x);
+            int ry = Find(y);
+            if (rx == ry)
+                return;
+            if (rx < ry)
+                parent[ry] = rx;
+            else
+                parent[rx] = ry;
+        }
+
+        for (int i = 0; i < n; i++)
+        {
+            var si = candidates[i].Shape;
+            nint di = si.DisplayHandle ?? 0;
+            for (int j = i + 1; j < n; j++)
+            {
+                var sj = candidates[j].Shape;
+                if ((sj.DisplayHandle ?? 0) != di)
+                    continue;
+                if (Find(i) == Find(j))
+                    continue;
+                if (ArePenStrokesWithinGap(si, sj, gap))
+                    Union(i, j);
+            }
+        }
+
+        var membersByRoot = new Dictionary<int, List<(int OriginalIndex, InkCloseShapeDescriptor Shape)>>();
+        for (int i = 0; i < n; i++)
+        {
+            int root = Find(i);
+            if (!membersByRoot.TryGetValue(root, out var list))
+            {
+                list = [];
+                membersByRoot[root] = list;
+            }
+            list.Add(candidates[i]);
+        }
+
+        var ordered = new List<(int TopIndex, InkCluster Cluster)>(membersByRoot.Count);
+        foreach (var members in membersByRoot.Values)
+        {
+            int topIdx = -1;
+            var ids = new List<string>(members.Count);
+            OverlayRect unionBounds = members[0].Shape.ScreenBounds.Standardized();
+            for (int k = 0; k < members.Count; k++)
+            {
+                if (members[k].OriginalIndex > topIdx)
+                    topIdx = members[k].OriginalIndex;
+                ids.Add(members[k].Shape.Id);
+                unionBounds = unionBounds.Union(members[k].Shape.ScreenBounds.Standardized());
+            }
+
+            string clusterId = $"ink_cluster:{members[0].Shape.Id.Trim().ToLowerInvariant()}";
+            ordered.Add((topIdx, new InkCluster(clusterId, ids, unionBounds, members[0].Shape.DisplayHandle)));
+        }
+
+        ordered.Sort(static (a, b) => a.TopIndex.CompareTo(b.TopIndex));
+        var result = new InkCluster[ordered.Count];
+        for (int i = 0; i < ordered.Count; i++)
+            result[i] = ordered[i].Cluster;
+        return result;
+    }
+
+    private static bool SameDisplayScope(nint? a, nint? b) =>
+        (a ?? 0) == (b ?? 0) || (a is null or 0) || (b is null or 0);
+
+    private static InkClosePlatterDescriptor? FindEnclosingPlatter(
+        InkCloseLabelDescriptor label,
+        OverlayRect labelBounds,
+        IReadOnlyList<InkClosePlatterDescriptor> platters,
+        double scale)
+    {
+        if (platters.Count == 0)
+            return null;
+        var anchor = new OverlayPoint(label.AnchorX, label.AnchorY);
+        for (int i = platters.Count - 1; i >= 0; i--)
+        {
+            var platter = platters[i];
+            if (!SameDisplayScope(label.DisplayHandle, platter.DisplayHandle))
+                continue;
+            if (PlatterContainsLabel(platter.ScreenBounds, anchor, labelBounds, scale))
+                return platter;
+        }
+        return null;
+    }
+
+    private static InkCloseTarget MakePlatterTarget(InkClosePlatterDescriptor platter) =>
+        new(
+            InkCloseTargetKind.Platter,
+            $"platter:{platter.Id.Trim().ToLowerInvariant()}",
+            [platter.Id],
+            platter.ScreenBounds.Standardized(),
+            LabelSource: null,
+            DisplayHandle: platter.DisplayHandle);
+
+    private static InkCloseTarget? ResolveLiveActiveTarget(
+        InkCloseTarget activeTarget,
+        IReadOnlyList<InkCloseShapeDescriptor> shapes,
+        IReadOnlyList<InkCloseLabelDescriptor> labels,
+        IReadOnlyList<InkClosePlatterDescriptor> platters,
+        IReadOnlyList<OverlayRect>? layoutPlatterRects,
+        OverlayRect displayBounds,
+        double scale,
+        OverlayRect? workAreaBounds,
+        IReadOnlyList<(int TopIndex, InkCloseTarget Target, IReadOnlyList<InkCloseShapeDescriptor> Members)> shapeTargets)
+    {
+        switch (activeTarget.Kind)
+        {
+            case InkCloseTargetKind.Platter:
+            {
+                string id = activeTarget.CanonicalIds.Count > 0 ? activeTarget.CanonicalIds[0] : string.Empty;
+                for (int i = platters.Count - 1; i >= 0; i--)
+                {
+                    var p = platters[i];
+                    if (string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase) &&
+                        SameDisplayScope(activeTarget.DisplayHandle, p.DisplayHandle))
+                    {
+                        return MakePlatterTarget(p);
+                    }
+                }
+                return null;
+            }
+            case InkCloseTargetKind.Label:
+            {
+                string id = activeTarget.CanonicalIds.Count > 0 ? activeTarget.CanonicalIds[0] : string.Empty;
+                for (int i = labels.Count - 1; i >= 0; i--)
+                {
+                    var l = labels[i];
+                    if (string.Equals(l.Id, id, StringComparison.OrdinalIgnoreCase) &&
+                        (activeTarget.LabelSource is null || activeTarget.LabelSource == l.Source) &&
+                        SameDisplayScope(activeTarget.DisplayHandle, l.DisplayHandle))
+                    {
+                        var bounds = EstimatedLabelBounds(l, displayBounds, scale, workAreaBounds, layoutPlatterRects);
+                        if (FindEnclosingPlatter(l, bounds, platters, scale) is not null)
+                            return null;
+                        return new InkCloseTarget(
+                            InkCloseTargetKind.Label,
+                            $"label:{l.Source.ToString().ToLowerInvariant()}:{l.Id.Trim().ToLowerInvariant()}",
+                            [l.Id],
+                            bounds,
+                            l.Source,
+                            l.DisplayHandle);
+                    }
+                }
+                return null;
+            }
+            case InkCloseTargetKind.InkCluster:
+            case InkCloseTargetKind.ShapeGroup:
+            {
+                for (int i = shapeTargets.Count - 1; i >= 0; i--)
+                {
+                    var t = shapeTargets[i].Target;
+                    if (t.Kind == activeTarget.Kind &&
+                        string.Equals(t.Key, activeTarget.Key, StringComparison.Ordinal) &&
+                        SameDisplayScope(activeTarget.DisplayHandle, t.DisplayHandle))
+                    {
+                        return t;
+                    }
+                }
+                return null;
+            }
+            default:
+                return null;
+        }
+    }
+
+    private static List<(int TopIndex, InkCloseTarget Target, IReadOnlyList<InkCloseShapeDescriptor> Members)> BuildUnifiedShapeTargets(
+        IReadOnlyList<InkCloseShapeDescriptor> shapes,
+        double scale)
+    {
+        var result = new List<(int TopIndex, InkCloseTarget Target, IReadOnlyList<InkCloseShapeDescriptor> Members)>();
+        if (shapes.Count == 0)
+            return result;
+
+        // Spatial clusters for ungrouped desktop pen strokes
+        var clusters = ClusterInkStrokes(shapes, scale);
+        if (clusters.Count > 0)
+        {
+            var byId = new Dictionary<string, (int Index, InkCloseShapeDescriptor Shape)>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < shapes.Count; i++)
+                byId[shapes[i].Id] = (i, shapes[i]);
+
+            foreach (var cluster in clusters)
+            {
+                var members = new List<InkCloseShapeDescriptor>(cluster.StrokeIds.Count);
+                int topIdx = -1;
+                foreach (string id in cluster.StrokeIds)
+                {
+                    if (byId.TryGetValue(id, out var entry))
+                    {
+                        members.Add(entry.Shape);
+                        if (entry.Index > topIdx)
+                            topIdx = entry.Index;
+                    }
+                }
+                if (members.Count == 0)
+                    continue;
+                var target = new InkCloseTarget(
+                    InkCloseTargetKind.InkCluster,
+                    cluster.Id,
+                    cluster.StrokeIds,
+                    cluster.ScreenBounds,
+                    LabelSource: null,
+                    DisplayHandle: cluster.DisplayHandle);
+                result.Add((topIdx, target, members));
+            }
+        }
+
+        // Explicit groups and non-pen vector shapes (grouped by ClusterKey, preserving top-most z-order)
+        var groupTopIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+        var groupMembers = new Dictionary<string, List<InkCloseShapeDescriptor>>(StringComparer.Ordinal);
+        var groupBounds = new Dictionary<string, OverlayRect>(StringComparer.Ordinal);
+
+        for (int i = 0; i < shapes.Count; i++)
+        {
+            var shape = shapes[i];
+            if (!shape.ScreenBounds.IsFinite || IsSpatialClusterCandidate(shape))
+                continue;
+
+            string key = ClusterKey(shape);
+            var std = shape.ScreenBounds.Standardized();
+            if (!groupMembers.TryGetValue(key, out var list))
+            {
+                groupMembers[key] = [shape];
+                groupBounds[key] = std;
+                groupTopIndex[key] = i;
+            }
+            else
+            {
+                list.Add(shape);
+                groupBounds[key] = groupBounds[key].Union(std);
+                groupTopIndex[key] = i;
+            }
+        }
+
+        foreach (var kvp in groupMembers)
+        {
+            string key = kvp.Key;
+            var members = kvp.Value;
+            var ids = new string[members.Count];
+            for (int i = 0; i < members.Count; i++)
+                ids[i] = members[i].Id;
+
+            var target = new InkCloseTarget(
+                InkCloseTargetKind.ShapeGroup,
+                key,
+                ids,
+                groupBounds[key],
+                LabelSource: null,
+                DisplayHandle: members[^1].DisplayHandle);
+            result.Add((groupTopIndex[key], target, members));
+        }
+
+        // Sort ascending by TopIndex so iterating backwards scans strictly top-most first.
+        result.Sort(static (a, b) => a.TopIndex.CompareTo(b.TopIndex));
+        return result;
     }
 
     public static InkCloseTarget? HitTest(
@@ -968,82 +1591,101 @@ public static class InkCloseHitTester
         OverlayRect displayBounds,
         double scaleFactor = 1.0,
         OverlayRect? workAreaBounds = null,
-        IReadOnlyList<OverlayRect>? platterBounds = null)
+        IReadOnlyList<OverlayRect>? platterBounds = null,
+        IReadOnlyList<InkClosePlatterDescriptor>? platters = null,
+        InkCloseTarget? activeTarget = null)
     {
         if (!cursorPoint.IsFinite || !displayBounds.IsValid)
             return null;
 
         double scale = double.IsFinite(scaleFactor) && scaleFactor > 0.0 ? scaleFactor : 1.0;
         double slop = HoverSlop * scale;
-        double closeSize = CloseButtonSize * scale;
 
-        // 1. Prefer top-most floating labels (reverse z-order)
+        var livePlatters = platters ?? Array.Empty<InkClosePlatterDescriptor>();
+        IReadOnlyList<OverlayRect>? effectivePlatterRects = platterBounds;
+        if (effectivePlatterRects is null && livePlatters.Count > 0)
+        {
+            var rects = new OverlayRect[livePlatters.Count];
+            for (int i = 0; i < livePlatters.Count; i++)
+                rects[i] = livePlatters[i].ScreenBounds.Standardized();
+            effectivePlatterRects = rects;
+        }
+
+        var shapeTargets = BuildUnifiedShapeTargets(shapes, scale);
+
+        // Priority 0: Currently visible close button wins FIRST once verified still live,
+        // so hovering onto an already-visible × button can never be stolen by a higher z-order stroke or dot!
+        if (activeTarget is not null)
+        {
+            var liveActive = ResolveLiveActiveTarget(
+                activeTarget, shapes, labels, livePlatters, effectivePlatterRects, displayBounds, scale, workAreaBounds, shapeTargets);
+            if (liveActive is not null)
+            {
+                var activeCloseRect = CloseButtonHitRect(liveActive.Bounds, displayBounds, scale, workAreaBounds);
+                if (activeCloseRect.Contains(cursorPoint))
+                    return liveActive;
+            }
+        }
+
+        // Priority 1: Direct hit inside a desktop glass platter (top-most first).
+        for (int i = livePlatters.Count - 1; i >= 0; i--)
+        {
+            var platter = livePlatters[i];
+            if (!platter.ScreenBounds.IsFinite)
+                continue;
+            var std = platter.ScreenBounds.Standardized();
+            if (std.Contains(cursorPoint))
+                return MakePlatterTarget(platter);
+        }
+
+        // Priority 2: Top-most floating labels; labels enclosed by a desktop platter promote to that owning platter,
+        // while standalone labels (e.g. desktop `ink text1`) remain independently dismissible.
         for (int i = labels.Count - 1; i >= 0; i--)
         {
             var label = labels[i];
-            var bounds = EstimatedLabelBounds(label, displayBounds, scale, workAreaBounds, platterBounds);
-            var closeCenter = CloseButtonCenter(bounds, displayBounds, scale, workAreaBounds);
-            var closeRect = new OverlayRect(
-                closeCenter.X - closeSize * 0.75,
-                closeCenter.Y - closeSize * 0.75,
-                closeSize * 1.5,
-                closeSize * 1.5);
+            var bounds = EstimatedLabelBounds(label, displayBounds, scale, workAreaBounds, effectivePlatterRects);
+            var closeRect = CloseButtonHitRect(bounds, displayBounds, scale, workAreaBounds);
 
             if (bounds.InsetBy(-slop, -slop).Contains(cursorPoint) || closeRect.Contains(cursorPoint))
             {
+                if (FindEnclosingPlatter(label, bounds, livePlatters, scale) is { } enclosing)
+                    return MakePlatterTarget(enclosing);
+
                 return new InkCloseTarget(
                     InkCloseTargetKind.Label,
                     $"label:{label.Source.ToString().ToLowerInvariant()}:{label.Id.Trim().ToLowerInvariant()}",
                     [label.Id],
                     bounds,
-                    label.Source);
+                    label.Source,
+                    label.DisplayHandle);
             }
         }
 
-        // 2. Cluster shapes by group / shapeID (preserving z-order, most recent group wins)
-        var order = new List<string>(shapes.Count);
-        var groupedIds = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        var groupedBounds = new Dictionary<string, OverlayRect>(StringComparer.Ordinal);
-
-        foreach (var shape in shapes)
+        // Priority 3: Platter hover slop & close button rect (checked AFTER standalone labels so an adjacent standalone pill wins).
+        for (int i = livePlatters.Count - 1; i >= 0; i--)
         {
-            if (!shape.ScreenBounds.IsFinite)
+            var platter = livePlatters[i];
+            if (!platter.ScreenBounds.IsFinite)
                 continue;
-
-            string key = ClusterKey(shape);
-            var stdBounds = shape.ScreenBounds.Standardized();
-            if (!groupedIds.TryGetValue(key, out var list))
-            {
-                order.Add(key);
-                groupedIds[key] = [shape.Id];
-                groupedBounds[key] = stdBounds;
-            }
-            else
-            {
-                list.Add(shape.Id);
-                groupedBounds[key] = groupedBounds[key].Union(stdBounds);
-            }
+            var std = platter.ScreenBounds.Standardized();
+            var closeRect = CloseButtonHitRect(std, displayBounds, scale, workAreaBounds);
+            if (std.InsetBy(-slop, -slop).Contains(cursorPoint) || closeRect.Contains(cursorPoint))
+                return MakePlatterTarget(platter);
         }
 
-        for (int i = order.Count - 1; i >= 0; i--)
+        // Priority 4: Spatial InkClusters + explicit ShapeGroups in unified descending z-order,
+        // using exact point-to-stroke distance so empty union-box corners never cause false hits!
+        for (int i = shapeTargets.Count - 1; i >= 0; i--)
         {
-            string key = order[i];
-            var ids = groupedIds[key];
-            var bounds = groupedBounds[key];
-            var closeCenter = CloseButtonCenter(bounds, displayBounds, scale, workAreaBounds);
-            var closeRect = new OverlayRect(
-                closeCenter.X - closeSize * 0.75,
-                closeCenter.Y - closeSize * 0.75,
-                closeSize * 1.5,
-                closeSize * 1.5);
+            var (_, target, members) = shapeTargets[i];
+            var closeRect = CloseButtonHitRect(target.Bounds, displayBounds, scale, workAreaBounds);
+            if (closeRect.Contains(cursorPoint))
+                return target;
 
-            if (bounds.InsetBy(-slop, -slop).Contains(cursorPoint) || closeRect.Contains(cursorPoint))
+            for (int m = members.Count - 1; m >= 0; m--)
             {
-                return new InkCloseTarget(
-                    InkCloseTargetKind.ShapeGroup,
-                    key,
-                    ids.ToArray(),
-                    bounds);
+                if (PointHitsShape(cursorPoint, members[m], slop))
+                    return target;
             }
         }
 

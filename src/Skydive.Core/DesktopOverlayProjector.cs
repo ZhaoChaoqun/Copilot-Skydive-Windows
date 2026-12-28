@@ -75,6 +75,21 @@ public sealed class DesktopOverlayProjector
         }
     }
 
+    public bool HasDesktopAnnotations
+    {
+        get
+        {
+            try { return _overlay.HasDesktopAnnotations; }
+            catch { return false; }
+        }
+    }
+
+    public DesktopAnnotationsClearResult ClearDesktopAnnotationsPreservingCanvasesSafe()
+    {
+        try { return _overlay.ClearDesktopAnnotationsPreservingCanvases(); }
+        catch { return new DesktopAnnotationsClearResult(false, Array.Empty<string>()); }
+    }
+
     public void CancelActiveInkToolsSafe()
     {
         try { _overlay.CancelActiveInkTools(); }
@@ -148,14 +163,15 @@ public sealed class DesktopOverlayProjector
     }
 
     /// <summary>
-    /// Removes a dismissed glass platter from the canonical overlay store and re-projects state (PR #40 / #42).
+    /// Atomically removes a dismissed desktop glass platter and its contained desktop labels / ink texts from the
+    /// canonical overlay store and re-projects state (PR #40 / #42 / #129).
     /// </summary>
-    public bool HandlePlatterDismissed(string platterId)
+    public bool HandlePlatterDismissed(string platterId, nint? displayHandle = null)
     {
         if (string.IsNullOrWhiteSpace(platterId))
             return false;
 
-        bool removed = _overlay.RemovePlatter(platterId.Trim());
+        bool removed = _overlay.RemovePlatterAndContainedLabels(platterId.Trim(), displayHandle);
         if (removed)
             _overlay.SyncOverlayState();
         return removed;
