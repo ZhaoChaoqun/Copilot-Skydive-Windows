@@ -2096,13 +2096,18 @@ internal static class DesktopAgentChecks
                     v120.StreamingDotDiameter is > 0.0 &&
                     v120.StreamingDotDiameter.Value > v24.StreamingDotDiameter.Value * 2.5;
 
-                // v1.30 R2 P1: Late T1 401 MUST NOT overwrite T2's rejection record in AzureCliSignIn!
+                // v1.30 R2/R3 P1: Late T1 401 MUST NOT overwrite T2's rejection AND duplicate T2 rejection MUST be idempotent (zero generation bump)!
                 AzureCliSignIn.SeedIssuedTokenForTesting("T2");
                 AzureCliSignIn.HandleAuthRejected("T2");
-                AzureCliSignIn.HandleAuthRejected("T1"); // Late stale T1 rejection arrives after T2 cleared cache!
+                var afterFirstT2 = AzureCliSignIn.InspectRejectionStateForTesting();
+                AzureCliSignIn.HandleAuthRejected("T2"); // Duplicate T2 401 while refresh in-flight!
+                AzureCliSignIn.HandleAuthRejected("T1"); // Late stale T1 rejection!
                 var rejState = AzureCliSignIn.InspectRejectionStateForTesting();
                 AzureCliSignIn.ClearCachedToken();
-                bool rejectionProtected = rejState.Rejected == "T2" && rejState.ForceFresh;
+                bool rejectionProtected =
+                    rejState.Rejected == "T2" &&
+                    rejState.ForceFresh &&
+                    rejState.Generation == afterFirstT2.Generation;
 
                 // PR #127 R1 P1#1: DesktopCanvasWindow restores non-overlapping stashed formal label when streaming preview shrinks on finalize!
                 _ = canvas.AddLabel(

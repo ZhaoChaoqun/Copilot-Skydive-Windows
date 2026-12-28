@@ -2989,27 +2989,32 @@ public sealed class DesktopCanvasWindow : Window
                 {
                     double dotDiameter = Math.Max(6.0, pillGeom.DotInnerWhiteRadius * 2.0);
                     double dotGap = Math.Max(4.0, pillGeom.DotOuterRadius * 0.45);
-                    // v1.30 R2: Deduct trailing dot + gap from textBlock.MaxWidth so streaming pill never overflows safe bounds!
+                    // v1.30 R2/R3: Deduct trailing dot + gap from textBlock.MaxWidth; if remaining width is
+                    // too narrow (< 24 DIP, e.g. 48 DIP near screen edge), hide dot cleanly rather than overflowing!
                     double dotBudget = dotDiameter + dotGap;
-                    textBlock.MaxWidth = Math.Max(48.0, maxTextWidth - dotBudget);
-                    var dot = new Ellipse
+                    double remainingTextBudget = maxTextWidth - dotBudget;
+                    if (remainingTextBudget >= 24.0)
                     {
-                        Width = dotDiameter,
-                        Height = dotDiameter,
-                        Fill = new SolidColorBrush(textColor),
-                        Opacity = 0.92,
-                        VerticalAlignment = VerticalAlignment.Center,
-                        Margin = new Thickness(dotGap, 0, 0, 0),
-                        IsHitTestVisible = false
-                    };
-                    var row = new StackPanel
-                    {
-                        Orientation = Orientation.Horizontal,
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-                    row.Children.Add(textBlock);
-                    row.Children.Add(dot);
-                    pillContent = row;
+                        textBlock.MaxWidth = remainingTextBudget;
+                        var dot = new Ellipse
+                        {
+                            Width = dotDiameter,
+                            Height = dotDiameter,
+                            Fill = new SolidColorBrush(textColor),
+                            Opacity = 0.92,
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Margin = new Thickness(dotGap, 0, 0, 0),
+                            IsHitTestVisible = false
+                        };
+                        var row = new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal,
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        row.Children.Add(textBlock);
+                        row.Children.Add(dot);
+                        pillContent = row;
+                    }
                 }
             }
             else

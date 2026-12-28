@@ -52,6 +52,13 @@ internal static class AzureCliSignIn
         {
             if (!string.Equals(_lastIssuedToken, rejectedBearerToken, StringComparison.Ordinal))
                 return;
+            // v1.30 R3 P1: Idempotent on duplicate 401/403 for the same already-rejected token so
+            // concurrent failures during an in-flight refresh never bump _tokenGeneration or drop T2!
+            if (_forceFreshAuthAfterRejection &&
+                string.Equals(_rejectedBearerToken, rejectedBearerToken, StringComparison.Ordinal))
+            {
+                return;
+            }
             _cachedToken = null;
             _cliCredential = null;
             _rejectedBearerToken = rejectedBearerToken;
@@ -60,10 +67,10 @@ internal static class AzureCliSignIn
         }
     }
 
-    internal static (string? LastIssued, string? Rejected, bool ForceFresh) InspectRejectionStateForTesting()
+    internal static (string? LastIssued, string? Rejected, bool ForceFresh, ulong Generation) InspectRejectionStateForTesting()
     {
         lock (CacheSync)
-            return (_lastIssuedToken, _rejectedBearerToken, _forceFreshAuthAfterRejection);
+            return (_lastIssuedToken, _rejectedBearerToken, _forceFreshAuthAfterRejection, _tokenGeneration);
     }
 
     internal static void SeedIssuedTokenForTesting(string token)
@@ -95,122 +102,136 @@ internal static class AzureCliSignIn
             await TokenGate.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
-                string? rejectedTokenSnapshot;
-                bool forceFresh;
-                ulong genAtStart;
-                lock (CacheSync)
+                for (int fetchAttempt = 0; fetchAttempt < 2; fetchAttempt++)
                 {
-                    if (!_forceFreshAuthAfterRejection &&
-                        _cachedToken is { } hit &&
-                        hit.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
+                    string? rejectedTokenSnapshot;
+                    bool forceFresh;
+                    ulong genAtStart;
+                    lock (CacheSync)
                     {
-                        return hit.Token;
-                    }
-                    rejectedTokenSnapshot = _rejectedBearerToken;
-                    forceFresh = _forceFreshAuthAfterRejection;
-                    genAtStart = _tokenGeneration;
-                }
-
-                string? tenantId = SkydiveEnvConfig.ResolveAzureTenantId();
-                AuthenticationRecord? savedRecord = TryLoadAuthRecord(tenantId);
-
-                // 1. If the user has not explicitly switched to browser sign-in and has no saved browser record yet,
-                //    try existing local `az login` silently first so developers with Azure CLI get zero browser popups.
-                if (!_preferBrowserCredential && savedRecord is null && TryEnsureCli())
-                {
-                    try
-                    {
-                        AzureCliCredential cliCred;
-                        lock (CacheSync)
+                        if (!_forceFreshAuthAfterRejection &&
+                            _cachedToken is { } hit &&
+                            hit.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
                         {
-                            if (_cliCredential is null)
-                            {
-                                var cliOpts = new AzureCliCredentialOptions { ProcessTimeout = TimeSpan.FromSeconds(15) };
-                                if (!string.IsNullOrWhiteSpace(tenantId))
-                                    cliOpts.TenantId = tenantId;
-                                _cliCredential = new AzureCliCredential(cliOpts);
-                            }
-                            cliCred = _cliCredential;
+                            return hit.Token;
                         }
-                        var cliAccess = await cliCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
-                        // Reject replaying the exact same CLI token that just failed with 401/403!
-                        if (!forceFresh || !string.Equals(cliAccess.Token, rejectedTokenSnapshot, StringComparison.Ordinal))
+                        rejectedTokenSnapshot = _rejectedBearerToken;
+                        forceFresh = _forceFreshAuthAfterRejection;
+                        genAtStart = _tokenGeneration;
+                    }
+
+                    string? tenantId = SkydiveEnvConfig.ResolveAzureTenantId();
+                    AuthenticationRecord? savedRecord = TryLoadAuthRecord(tenantId);
+
+                    // 1. If the user has not explicitly switched to browser sign-in and has no saved browser record yet,
+                    //    try existing local `az login` silently first so developers with Azure CLI get zero browser popups.
+                    if (!_preferBrowserCredential && savedRecord is null && TryEnsureCli())
+                    {
+                        try
                         {
+                            AzureCliCredential cliCred;
                             lock (CacheSync)
                             {
-                                if (_tokenGeneration == genAtStart)
+                                if (_cliCredential is null)
                                 {
-                                    _cachedToken = cliAccess;
-                                    _lastIssuedToken = cliAccess.Token;
-                                    _rejectedBearerToken = null;
-                                    _forceFreshAuthAfterRejection = false;
-                                    _tokenGeneration++;
+                                    var cliOpts = new AzureCliCredentialOptions { ProcessTimeout = TimeSpan.FromSeconds(15) };
+                                    if (!string.IsNullOrWhiteSpace(tenantId))
+                                        cliOpts.TenantId = tenantId;
+                                    _cliCredential = new AzureCliCredential(cliOpts);
                                 }
+                                cliCred = _cliCredential;
                             }
-                            return cliAccess.Token;
+                            var cliAccess = await cliCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
+                            // Reject replaying the exact same CLI token that just failed with 401/403!
+                            if (!forceFresh || !string.Equals(cliAccess.Token, rejectedTokenSnapshot, StringComparison.Ordinal))
+                            {
+                                bool published = false;
+                                lock (CacheSync)
+                                {
+                                    if (_tokenGeneration == genAtStart)
+                                    {
+                                        _cachedToken = cliAccess;
+                                        _lastIssuedToken = cliAccess.Token;
+                                        _rejectedBearerToken = null;
+                                        _forceFreshAuthAfterRejection = false;
+                                        _tokenGeneration++;
+                                        published = true;
+                                    }
+                                }
+                                if (published)
+                                    return cliAccess.Token;
+                                continue; // Generation invalidated mid-fetch (e.g. ClearCachedToken) -> re-fetch cleanly!
+                            }
+                        }
+                        catch (AuthenticationFailedException)
+                        {
+                            // Azure CLI not signed in, unavailable, or expired — fall through cleanly to native browser Entra sign-in.
                         }
                     }
-                    catch (AuthenticationFailedException)
+
+                    // 2. Built-in Microsoft Entra ID interactive browser sign-in with Windows DPAPI persistent token cache
+                    //    (works with ZERO Azure CLI installation; reuses persisted AuthenticationRecord silently across restarts).
+                    var browserCred = GetOrCreateBrowserCredential(tenantId, savedRecord);
+                    if (savedRecord is null)
                     {
-                        // Azure CLI not signed in, unavailable, or expired — fall through cleanly to native browser Entra sign-in.
+                        AuthenticationRecord record = await browserCred.AuthenticateAsync(Scope, cancellation).ConfigureAwait(false);
+                        TrySaveAuthRecord(record);
+                        _browserCredential = CreateBrowserCredential(tenantId, record);
+                        browserCred = _browserCredential;
                     }
-                }
 
-                // 2. Built-in Microsoft Entra ID interactive browser sign-in with Windows DPAPI persistent token cache
-                //    (works with ZERO Azure CLI installation; reuses persisted AuthenticationRecord silently across restarts).
-                var browserCred = GetOrCreateBrowserCredential(tenantId, savedRecord);
-                if (savedRecord is null)
-                {
-                    AuthenticationRecord record = await browserCred.AuthenticateAsync(Scope, cancellation).ConfigureAwait(false);
-                    TrySaveAuthRecord(record);
-                    _browserCredential = CreateBrowserCredential(tenantId, record);
-                    browserCred = _browserCredential;
-                }
+                    var access = await browserCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
 
-                var access = await browserCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
+                    // v1.30 Round-1/2/3 P1 #2: If MSAL's persistent DPAPI cache returned the EXACT same unexpired JWT that
+                    // upstream just rejected with 401/403, bypass the stale cache once (with a 30s anti-popup cooldown)
+                    // by re-authenticating interactively with an uncached credential so newly granted RBAC claims take effect!
+                    if (forceFresh &&
+                        !string.IsNullOrEmpty(rejectedTokenSnapshot) &&
+                        string.Equals(access.Token, rejectedTokenSnapshot, StringComparison.Ordinal))
+                    {
+                        DateTimeOffset now = DateTimeOffset.UtcNow;
+                        bool canForceInteractive;
+                        lock (CacheSync)
+                            canForceInteractive = now - _lastForcedRefreshUtc >= TimeSpan.FromSeconds(30);
 
-                // v1.30 Round-1/2 P1 #2: If MSAL's persistent DPAPI cache returned the EXACT same unexpired JWT that
-                // upstream just rejected with 401/403, bypass the stale cache once (with a 30s anti-popup cooldown)
-                // by re-authenticating interactively with an uncached credential so newly granted RBAC claims take effect!
-                if (forceFresh &&
-                    !string.IsNullOrEmpty(rejectedTokenSnapshot) &&
-                    string.Equals(access.Token, rejectedTokenSnapshot, StringComparison.Ordinal))
-                {
-                    DateTimeOffset now = DateTimeOffset.UtcNow;
-                    bool canForceInteractive;
+                        if (!canForceInteractive)
+                        {
+                            throw new AssistantException(
+                                "当前缓存的微软账号令牌刚被 Azure 拒绝（401/403），请在托盘菜单点击“登录 / 切换微软账号”重新获取新令牌。");
+                        }
+
+                        lock (CacheSync)
+                            _lastForcedRefreshUtc = now;
+
+                        // Create a fresh credential without reusing the stale persistent access-token cache entry
+                        var freshCred = CreateBrowserCredential(tenantId, savedRecord: null, usePersistentCache: false);
+                        AuthenticationRecord refreshedRecord = await freshCred.AuthenticateAsync(Scope, cancellation).ConfigureAwait(false);
+                        access = await freshCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
+                        TrySaveAuthRecord(refreshedRecord);
+                        _browserCredential = freshCred;
+                    }
+
+                    bool committed = false;
                     lock (CacheSync)
-                        canForceInteractive = now - _lastForcedRefreshUtc >= TimeSpan.FromSeconds(30);
-
-                    if (!canForceInteractive)
                     {
-                        throw new AssistantException(
-                            "当前缓存的微软账号令牌刚被 Azure 拒绝（401/403），请在托盘菜单点击“登录 / 切换微软账号”重新获取新令牌。");
+                        if (_tokenGeneration == genAtStart)
+                        {
+                            _cachedToken = access;
+                            _lastIssuedToken = access.Token;
+                            _rejectedBearerToken = null;
+                            _forceFreshAuthAfterRejection = false;
+                            _tokenGeneration++;
+                            committed = true;
+                        }
                     }
-
-                    lock (CacheSync)
-                        _lastForcedRefreshUtc = now;
-
-                    // Create a fresh credential without reusing the stale persistent access-token cache entry
-                    var freshCred = CreateBrowserCredential(tenantId, savedRecord: null, usePersistentCache: false);
-                    AuthenticationRecord refreshedRecord = await freshCred.AuthenticateAsync(Scope, cancellation).ConfigureAwait(false);
-                    access = await freshCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
-                    TrySaveAuthRecord(refreshedRecord);
-                    _browserCredential = freshCred;
-                }
-
-                lock (CacheSync)
-                {
-                    if (_tokenGeneration == genAtStart)
+                    if (committed)
                     {
-                        _cachedToken = access;
-                        _lastIssuedToken = access.Token;
-                        _rejectedBearerToken = null;
-                        _forceFreshAuthAfterRejection = false;
-                        _tokenGeneration++;
+                        _preferBrowserCredential = true;
+                        return access.Token;
                     }
                 }
-                _preferBrowserCredential = true;
-                return access.Token;
+
+                throw new AssistantException("微软账号凭据状态在刷新期间发生变更，请重试或重新登录。");
             }
             catch (AuthenticationFailedException ex)
             {
