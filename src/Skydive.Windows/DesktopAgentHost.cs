@@ -673,9 +673,10 @@ public sealed class DesktopAgentHost : IDisposable
 
     public Task StopVoiceAsync(bool playCue = true, bool clearDesktopAnnotations = true)
     {
-        // PR #33 Issue #28: synchronously disable audio forwarding and advance generation BEFORE stopping capture/WS,
-        // serialize teardown with any subsequent StartVoiceAsync, and NEVER disconnect or reset TerraResponsesClient.
+        // PR #33 Issue #28 + PR #129 R5 P1 #4: synchronously disable audio forwarding AND advance Core voice generation
+        // BEFORE stopping capture/WS or clearing annotations so no in-flight deferred voice replay can slip through!
         _voiceForwardingGate.DisableAndAdvance();
+        _session?.InvalidateVoiceSessionGeneration();
 
         PersistentVoiceClient? voice;
         CancellationTokenSource? cts;
@@ -803,15 +804,15 @@ public sealed class DesktopAgentHost : IDisposable
 
     public Task EmergencyStopAsync(string reason = "user_emergency_stop")
     {
-        // PR #129 R4 P1 #4/#5:
-        // 1) Synchronously freeze voice forwarding AND detach the current voice client inside _sync so a rapid second
-        //    EmergencyStop press during teardown sees !hasLiveVoice && !hasNewWork and ALWAYS coalesces cleanly instead
-        //    of triggering a spurious idle desktop clear!
-        // 2) Synchronously detach active turn, record interrupted external actions & trajectory, revoke ExecutionPermit,
-        //    and advance TurnEpoch WITHOUT holding _sync or calling Dispatcher.Invoke (zero AB-BA deadlock!).
+        // PR #129 R5 P1 #4/#5:
+        // 1) Synchronously freeze voice forwarding AND invalidate Core voice session generation immediately;
+        // 2) Atomically claim BOTH the live voice client AND the active session turn inside _sync (BeginEmergencyInterruptSynchronously
+        //    is strictly pure lock / zero Dispatcher.Invoke, keeping lock order _sync -> _turnControlGate deadlock-free!) so
+        //    concurrent EmergencyStop calls NEVER split voice vs turn ownership or trigger a spurious idle desktop clear!
         // 3) Async teardown closes ONLY the detached voice instance and gates clear/input-release/session-stop strictly
-        //    on TurnEpoch == interruptToken.RevokedEpoch so a newer replacement turn/voice session is NEVER polluted!
+        //    on TurnEpoch == interruptToken.RevokedEpoch!
         _voiceForwardingGate.DisableAndAdvance();
+        _session?.InvalidateVoiceSessionGeneration();
 
         PersistentVoiceClient? detachedVoice = null;
         CancellationTokenSource? detachedVoiceCts = null;
@@ -819,12 +820,13 @@ public sealed class DesktopAgentHost : IDisposable
         Task? existingTask = null;
         bool hadVoice = false;
         long stopCueGen = 0;
-        bool hasNewWorkToInterrupt = _session?.HasActiveWorkForStop ?? false;
+        AgentSession.EmergencyInterruptToken? interruptToken = null;
         var stopTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         lock (_sync)
         {
             bool hasLiveVoice = _voiceActive || _voiceClient != null;
+            bool hasNewWorkToInterrupt = _session?.HasActiveWorkForStop ?? false;
             if (_activeEmergencyStopTask is { IsCompleted: false } existing && !hasNewWorkToInterrupt && !hasLiveVoice)
             {
                 existingTask = existing;
@@ -842,13 +844,13 @@ public sealed class DesktopAgentHost : IDisposable
                 stopCueGen = ++_voiceCueGeneration;
                 _activeEmergencyStopTask = stopTcs.Task;
                 _stopVoiceTask = stopTcs.Task;
+                interruptToken = _session?.BeginEmergencyInterruptSynchronously(reason);
             }
         }
 
         if (existingTask is not null)
             return existingTask;
 
-        AgentSession.EmergencyInterruptToken? interruptToken = _session?.BeginEmergencyInterruptSynchronously(reason);
         bool hadActiveTask = interruptToken?.HadActiveWork ?? false;
 
         try { detachedVoiceCts?.Cancel(); } catch { }

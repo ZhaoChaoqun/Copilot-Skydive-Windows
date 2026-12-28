@@ -1278,12 +1278,14 @@ public sealed partial class AgentSession : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         userInput ??= string.Empty;
 
-        // PR #129 R4 P1 #3: Check fast-reject guards BEFORE cancelling prewarm/speculation so a stale or rejected
-        // voice Final can NEVER cancel an unrelated newer session's pending speculative turn!
-        if (externalCt.IsCancellationRequested ||
-            (entryStillValid is not null && !entryStillValid()) ||
-            (expectedEpochForFallback is { } earlyEpoch && TurnEpoch != earlyEpoch) ||
-            (ownedPromotionTaskId is { } earlyProm && !IsSpeculativePromotionTaskCurrent(earlyProm)))
+        // PR #129 R4/R5 P1 #1/#3: Fast-reject ONLY non-promoted callers without owned promotion tokens BEFORE
+        // cancelling prewarm/speculation; promoted callers MUST enter _turnControlGate so any rejection runs
+        // AbortSpeculativePromotionAsync and never leaks Terra's AwaitingAdoption state!
+        if (promotedSpeculative is null &&
+            ownedPromotionTaskId is null &&
+            (externalCt.IsCancellationRequested ||
+             (entryStillValid is not null && !entryStillValid()) ||
+             (expectedEpochForFallback is { } earlyEpoch && TurnEpoch != earlyEpoch)))
         {
             return new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Turn cancelled before adoption.");
         }
@@ -5122,17 +5124,36 @@ public sealed partial class AgentSession : IDisposable
 
             await SafeHideAgentCursorAsync().ConfigureAwait(false);
 
-            _telemetry.RecordEvent("turn.interrupted", active?.TurnId ?? Snapshot.TurnId, new Dictionary<string, object?>
+            // PR #129 R5 P1 #6: Re-verify TurnEpoch atomically under _turnControlGate AFTER async cursor/input
+            // cleanup so a replacement turn launched during teardown can NEVER be overwritten with Interrupted!
+            bool stillOwnsAfterAwait;
+            AgentHudSnapshot? interruptedSnapshot = null;
+            lock (_turnControlGate)
             {
-                ["reason"] = reason
-            });
+                stillOwnsAfterAwait = TurnEpoch == token.RevokedEpoch && _activeTurn is null;
+                if (stillOwnsAfterAwait)
+                {
+                    lock (_snapshotGate)
+                    {
+                        _snapshot = _snapshot with
+                        {
+                            State = AgentSessionState.Interrupted,
+                            StatusText = $"Interrupted ({reason})",
+                            HeldInputs = _desktop.HeldInputs.ToArray()
+                        };
+                        interruptedSnapshot = _snapshot;
+                    }
+                }
+            }
 
-            UpdateSnapshot(s => s with
+            if (stillOwnsAfterAwait && interruptedSnapshot is not null)
             {
-                State = AgentSessionState.Interrupted,
-                StatusText = $"Interrupted ({reason})",
-                HeldInputs = _desktop.HeldInputs.ToArray()
-            });
+                _telemetry.RecordEvent("turn.interrupted", active?.TurnId ?? interruptedSnapshot.TurnId, new Dictionary<string, object?>
+                {
+                    ["reason"] = reason
+                });
+                SnapshotChanged?.Invoke(interruptedSnapshot);
+            }
         }
     }
 

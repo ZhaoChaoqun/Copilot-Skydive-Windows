@@ -1375,7 +1375,7 @@ public partial class HudWindow : Window
 
     private async Task HandleStopAsync()
     {
-        if (_agentHost != null && (_agentBusy || _agentHost.VoiceActive))
+        if (_agentHost != null && (_agentBusy || _agentHost.HasActiveWorkForStop || _agentHost.VoiceActive))
             await _agentHost.EmergencyStopAsync();
         if (Assistant.StopButton.IsEnabled || Assistant.VoiceActive)
             Assistant.StopCurrent();

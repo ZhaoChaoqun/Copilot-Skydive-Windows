@@ -295,6 +295,7 @@ public sealed partial class AgentSession
     /// </summary>
     public void OnVoiceFaulted(string? reason = null)
     {
+        InvalidateVoiceSessionGeneration();
         ClearAllPartialBrakes(markResolved: true);
         FailClosedHoldSyncAndScheduleInterrupt(null, string.IsNullOrWhiteSpace(reason) ? "voice_faulted" : "voice_faulted", clearAllHolds: true);
     }

@@ -113,6 +113,16 @@ public sealed partial class AgentSession
     private bool _voiceSessionActive;
     private long _voiceSessionGeneration;
     private bool _voiceMuted;
+
+    /// <summary>
+    /// Synchronously advances the voice session generation counter (called at Host StopVoice/EmergencyStop/Mute entry
+    /// so in-flight deferred voice replays and stale Finals reject immediately before async teardown completes; PR #129 R5 P1 #4).
+    /// </summary>
+    public void InvalidateVoiceSessionGeneration() => Interlocked.Increment(ref _voiceSessionGeneration);
+
+    private bool CanRevisedBrakeFinalProceedLocked(long initialRouteEpoch) =>
+        (_activeTurn is null && TurnEpoch <= initialRouteEpoch + 1) ||
+        (_activeTurn is not null && _activeTurn.Epoch <= initialRouteEpoch);
     private int _voiceMutedFlag;
     private bool IsVoiceMutedNow => Volatile.Read(ref _voiceMutedFlag) != 0;
     private bool _voiceUtteranceActive;
@@ -342,7 +352,10 @@ public sealed partial class AgentSession
             _voiceMuted = isMuted;
             Volatile.Write(ref _voiceMutedFlag, isMuted ? 1 : 0);
             if (isMuted)
+            {
+                InvalidateVoiceSessionGeneration();
                 _activeVoiceTelemetryUtteranceId = null;
+            }
         }
 
         if (isMuted)
@@ -1364,6 +1377,12 @@ public sealed partial class AgentSession
                 if (HasActiveTurn || IsPromotingSpeculative)
                 {
                     DiscardPendingSpeculative(reason: "cancelled");
+                    // PR #129 R5 P1 #2: Allow the revised compound Final to promote after its own partial-brake
+                    // interrupt (TurnEpoch == initialRouteEpoch + 1 with no active turn) while strictly blocking any
+                    // intervention against a brand-new replacement turn B (TurnEpoch > initialRouteEpoch + 1 or activeTurn.Epoch > initialRouteEpoch)!
+                    bool RevisedEntryStillValid() =>
+                        EffectiveEntryStillValid() && CanRevisedBrakeFinalProceedLocked(initialRouteEpoch);
+
                     bool unacted;
                     lock (_turnControlGate)
                         unacted = IsPromotingSpeculative || IsActiveTurnUnactedVoiceLocked(_activeTurn);
@@ -1373,7 +1392,7 @@ public sealed partial class AgentSession
                         // PR #120 Round-2 P1: If the partial brake ALREADY revoked the old turn's permit while it's
                         // still unwinding, EnqueueSteering returns false — fall back cleanly to SubmitTurnCoreAsync
                         // so the revised compound Final is NEVER swallowed!
-                        if (EnqueueSteering(revisedTrimmed, normalizedItemId ?? _telemetry.AllocateUtteranceId(), EffectiveEntryStillValid))
+                        if (EnqueueSteering(revisedTrimmed, normalizedItemId ?? _telemetry.AllocateUtteranceId(), RevisedEntryStillValid, expectedTurnEpoch: initialRouteEpoch))
                             return null;
                         return await SubmitTurnCoreAsync(
                             revisedTrimmed,
@@ -1383,7 +1402,7 @@ public sealed partial class AgentSession
                             forceFreshCapture: false,
                             voiceUtteranceId: normalizedItemId,
                             allowCompoundRedirect: true,
-                            entryStillValid: EffectiveEntryStillValid).ConfigureAwait(false);
+                            entryStillValid: RevisedEntryStillValid).ConfigureAwait(false);
                     }
                     else if (route.Kind == VoiceRouteDecisionKind.Merge)
                     {
@@ -1395,11 +1414,14 @@ public sealed partial class AgentSession
                             forceFreshCapture: false,
                             voiceUtteranceId: normalizedItemId,
                             allowCompoundRedirect: true,
-                            entryStillValid: EffectiveEntryStillValid).ConfigureAwait(false);
+                            entryStillValid: RevisedEntryStillValid).ConfigureAwait(false);
                     }
                 }
                 else
                 {
+                    bool RevisedEntryStillValid() =>
+                        EffectiveEntryStillValid() && CanRevisedBrakeFinalProceedLocked(initialRouteEpoch);
+
                     VoiceRouteDecision route = router.Route(revisedTrimmed, utteranceMetrics, unacted: false);
                     if (route.Kind is VoiceRouteDecisionKind.Steer or VoiceRouteDecisionKind.Merge)
                     {
@@ -1407,6 +1429,8 @@ public sealed partial class AgentSession
                         {
                             lock (_turnControlGate)
                             {
+                                if (!RevisedEntryStillValid())
+                                    return null;
                                 DateTimeOffset now = _clock();
                                 _unactedVoiceBuffer.Record(revisedTrimmed, now, now, normalizedItemId, allowCompoundRedirect: true);
                                 _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
@@ -1423,7 +1447,7 @@ public sealed partial class AgentSession
                                 forceFreshCapture: false,
                                 voiceUtteranceId: normalizedItemId,
                                 allowCompoundRedirect: true,
-                                entryStillValid: EffectiveEntryStillValid).ConfigureAwait(false);
+                                entryStillValid: RevisedEntryStillValid).ConfigureAwait(false);
                         }
                     }
                 }
@@ -2642,14 +2666,34 @@ public sealed partial class AgentSession
         Guid? resolvedHandleIdForCleanup = null;
         ulong? promotedGenerationForCleanup = null;
 
+        bool registeredPromotion;
         lock (_speculativeGate)
         {
-            unchecked { _speculativePromotionTaskId++; }
-            promotionTaskId = _speculativePromotionTaskId;
-            TryCancel(_speculativePromotionCts);
-            _speculativePromotionCts = promotionCts;
-            _isPromotingSpeculative = true;
-            launchTaskToAwait = pending.LaunchStatus == SpeculativeLaunchStatus.Launching ? pending.LaunchTask : null;
+            // PR #129 R5 P1 #3: Re-verify voice generation, TurnEpoch, and pending identity INSIDE _speculativeGate
+            // BEFORE cancelling any active _speculativePromotionCts so a stale Final can NEVER cancel a newer session's promotion!
+            if ((entryStillValid is not null && !entryStillValid()) ||
+                verifyEpoch != TurnEpoch ||
+                !ReferenceEquals(_pendingSpeculativeTurn, pending))
+            {
+                registeredPromotion = false;
+                promotionTaskId = 0;
+                launchTaskToAwait = null;
+            }
+            else
+            {
+                unchecked { _speculativePromotionTaskId++; }
+                promotionTaskId = _speculativePromotionTaskId;
+                TryCancel(_speculativePromotionCts);
+                _speculativePromotionCts = promotionCts;
+                _isPromotingSpeculative = true;
+                launchTaskToAwait = pending.LaunchStatus == SpeculativeLaunchStatus.Launching ? pending.LaunchTask : null;
+                registeredPromotion = true;
+            }
+        }
+        if (!registeredPromotion)
+        {
+            promotionCts.Dispose();
+            return null;
         }
 
         void ReleasePromotionState()
@@ -2679,7 +2723,11 @@ public sealed partial class AgentSession
 
             if (!IsStillEligibleToSubmit())
             {
-                DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
+                bool stillOwnsPending;
+                lock (_speculativeGate)
+                    stillOwnsPending = ReferenceEquals(_pendingSpeculativeTurn, pending);
+                if (stillOwnsPending)
+                    DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
                 return null;
             }
 
