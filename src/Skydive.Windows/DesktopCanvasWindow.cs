@@ -2989,6 +2989,9 @@ public sealed class DesktopCanvasWindow : Window
                 {
                     double dotDiameter = Math.Max(6.0, pillGeom.DotInnerWhiteRadius * 2.0);
                     double dotGap = Math.Max(4.0, pillGeom.DotOuterRadius * 0.45);
+                    // v1.30 R2: Deduct trailing dot + gap from textBlock.MaxWidth so streaming pill never overflows safe bounds!
+                    double dotBudget = dotDiameter + dotGap;
+                    textBlock.MaxWidth = Math.Max(48.0, maxTextWidth - dotBudget);
                     var dot = new Ellipse
                     {
                         Width = dotDiameter,
@@ -3035,7 +3038,7 @@ public sealed class DesktopCanvasWindow : Window
         return (visual, pos);
     }
 
-    internal (double CornerRadius, double PadH, double PadV, double? StreamingDotDiameter) InspectInkText1VisualForTesting(
+    internal (double CornerRadius, double PadH, double PadV, double? StreamingDotDiameter, double EffectiveTextMaxWidth, double TotalMaxContentWidth) InspectInkText1VisualForTesting(
         string text,
         double fontSize,
         bool isStreaming) => RunOnUi(() =>
@@ -3057,24 +3060,33 @@ public sealed class DesktopCanvasWindow : Window
             DesktopLeft: 0, DesktopTop: 0, DesktopWidth: 1920, DesktopHeight: 1080,
             DisplayHandle: null,
             IsStreaming: isStreaming);
-        var (visual, _) = BuildLabelVisual(item, precomputedLayout: null, m11: 1.0, m22: 1.0);
+        var layout = ResolveLabelLayoutPhysicalOnUi(item, 1.0, 1.0);
+        var (visual, _) = BuildLabelVisual(item, precomputedLayout: layout, m11: 1.0, m22: 1.0);
         if (visual is Border b)
         {
             double? dotDiameter = null;
+            double effectiveTextMaxW = 0.0;
+            double dotBudget = 0.0;
             if (b.Child is StackPanel sp)
             {
                 foreach (var child in sp.Children)
                 {
-                    if (child is Ellipse ell)
+                    if (child is TextBlock tb)
+                        effectiveTextMaxW = tb.MaxWidth;
+                    else if (child is Ellipse ell)
                     {
                         dotDiameter = ell.Width;
-                        break;
+                        dotBudget = ell.Width + ell.Margin.Left;
                     }
                 }
             }
-            return (b.CornerRadius.TopLeft, b.Padding.Left, b.Padding.Top, dotDiameter);
+            else if (b.Child is TextBlock tbOnly)
+            {
+                effectiveTextMaxW = tbOnly.MaxWidth;
+            }
+            return (b.CornerRadius.TopLeft, b.Padding.Left, b.Padding.Top, dotDiameter, effectiveTextMaxW, effectiveTextMaxW + dotBudget);
         }
-        return (0.0, 0.0, 0.0, (double?)null);
+        return (0.0, 0.0, 0.0, (double?)null, 0.0, 0.0);
     });
 
     private static double MonotonicNowSeconds() =>

@@ -2073,7 +2073,9 @@ internal static class DesktopAgentChecks
             try
             {
                 var v24 = canvas.InspectInkText1VisualForTesting("Hello", fontSize: 24.0, isStreaming: true);
+                var v24Settled = canvas.InspectInkText1VisualForTesting("Hello", fontSize: 24.0, isStreaming: false);
                 var v120 = canvas.InspectInkText1VisualForTesting("Hello", fontSize: 120.0, isStreaming: true);
+                var v120Settled = canvas.InspectInkText1VisualForTesting("Hello", fontSize: 120.0, isStreaming: false);
                 var expectedPad24 = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, 24.0, scale: 1.0);
                 var expectedPad120 = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, 120.0, scale: 1.0);
 
@@ -2082,12 +2084,25 @@ internal static class DesktopAgentChecks
                     Math.Abs(v24.PadV - expectedPad24.Vertical) < 0.01 &&
                     Math.Abs(v120.PadH - expectedPad120.Horizontal) < 0.01 &&
                     Math.Abs(v120.PadV - expectedPad120.Vertical) < 0.01;
+                bool streamingFitsBudget =
+                    v24.EffectiveTextMaxWidth < v24Settled.EffectiveTextMaxWidth &&
+                    v24.TotalMaxContentWidth <= v24Settled.EffectiveTextMaxWidth + 0.01 &&
+                    v120.EffectiveTextMaxWidth < v120Settled.EffectiveTextMaxWidth &&
+                    v120.TotalMaxContentWidth <= v120Settled.EffectiveTextMaxWidth + 0.01;
                 bool geomProportional =
                     v120.CornerRadius > 28.0 &&
                     v120.CornerRadius > v24.CornerRadius * 2.5 &&
                     v24.StreamingDotDiameter is > 6.0 &&
                     v120.StreamingDotDiameter is > 0.0 &&
                     v120.StreamingDotDiameter.Value > v24.StreamingDotDiameter.Value * 2.5;
+
+                // v1.30 R2 P1: Late T1 401 MUST NOT overwrite T2's rejection record in AzureCliSignIn!
+                AzureCliSignIn.SeedIssuedTokenForTesting("T2");
+                AzureCliSignIn.HandleAuthRejected("T2");
+                AzureCliSignIn.HandleAuthRejected("T1"); // Late stale T1 rejection arrives after T2 cleared cache!
+                var rejState = AzureCliSignIn.InspectRejectionStateForTesting();
+                AzureCliSignIn.ClearCachedToken();
+                bool rejectionProtected = rejState.Rejected == "T2" && rejState.ForceFresh;
 
                 // PR #127 R1 P1#1: DesktopCanvasWindow restores non-overlapping stashed formal label when streaming preview shrinks on finalize!
                 _ = canvas.AddLabel(
@@ -2104,8 +2119,8 @@ internal static class DesktopAgentChecks
                 bool restoredInCanvas = afterFinalizeDesc.Contains("nbr1", StringComparison.Ordinal) &&
                                         afterFinalizeDesc.Contains("stream1", StringComparison.Ordinal);
 
-                Check(padUnified && geomProportional && stashedInCanvas && restoredInCanvas,
-                    "v1.30 PR#127/#131 R1: DesktopCanvasWindow shares FloatingLabelLayoutResolver.PillPadding, scales corner/dot via InkTextPillGeometry, and restores non-overlapping stashed formal labels on finalize");
+                Check(padUnified && streamingFitsBudget && geomProportional && rejectionProtected && stashedInCanvas && restoredInCanvas,
+                    "v1.30 PR#127/#131 R2: DesktopCanvasWindow shares PillPadding, budgets streaming dot inside MaxWidth, scales via InkTextPillGeometry, preserves T2 rejection against stale T1, and restores stashed labels");
             }
             finally
             {

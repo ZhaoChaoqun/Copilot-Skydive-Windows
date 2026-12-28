@@ -13,6 +13,8 @@ internal static class AzureCliSignIn
 
     private static readonly object CacheSync = new();
     private static AccessToken? _cachedToken;
+    private static string? _lastIssuedToken;
+    private static ulong _tokenGeneration;
     private static string? _rejectedBearerToken;
     private static bool _forceFreshAuthAfterRejection;
     private static DateTimeOffset _lastForcedRefreshUtc = DateTimeOffset.MinValue;
@@ -33,13 +35,14 @@ internal static class AzureCliSignIn
             _cliCredential = null;
             _rejectedBearerToken = null;
             _forceFreshAuthAfterRejection = false;
+            _tokenGeneration++;
         }
     }
 
     /// <summary>
-    /// Invalidates ONLY the exact rejected Bearer token (preventing stale concurrent 401/403 responses from
-    /// clobbering a newer token) and arms forced token refresh so MSAL/CLI cannot endlessly replay the same
-    /// rejected unexpired JWT (v1.30 Round-1 P1 #2).
+    /// Invalidates ONLY when <paramref name="rejectedBearerToken"/> matches the latest issued Bearer token
+    /// (preventing late 401/403 responses from an older T1 token from overwriting T2's rejection record or
+    /// clobbering a newer token) and arms forced refresh so MSAL/CLI cannot replay the rejected JWT (v1.30 R2 P1).
     /// </summary>
     internal static void HandleAuthRejected(string? rejectedBearerToken)
     {
@@ -47,15 +50,31 @@ internal static class AzureCliSignIn
             return;
         lock (CacheSync)
         {
-            if (_cachedToken is { } cur &&
-                !string.Equals(cur.Token, rejectedBearerToken, StringComparison.Ordinal))
-            {
+            if (!string.Equals(_lastIssuedToken, rejectedBearerToken, StringComparison.Ordinal))
                 return;
-            }
             _cachedToken = null;
             _cliCredential = null;
             _rejectedBearerToken = rejectedBearerToken;
             _forceFreshAuthAfterRejection = true;
+            _tokenGeneration++;
+        }
+    }
+
+    internal static (string? LastIssued, string? Rejected, bool ForceFresh) InspectRejectionStateForTesting()
+    {
+        lock (CacheSync)
+            return (_lastIssuedToken, _rejectedBearerToken, _forceFreshAuthAfterRejection);
+    }
+
+    internal static void SeedIssuedTokenForTesting(string token)
+    {
+        lock (CacheSync)
+        {
+            _cachedToken = new AccessToken(token, DateTimeOffset.UtcNow.AddHours(1));
+            _lastIssuedToken = token;
+            _rejectedBearerToken = null;
+            _forceFreshAuthAfterRejection = false;
+            _tokenGeneration++;
         }
     }
 
@@ -78,6 +97,7 @@ internal static class AzureCliSignIn
             {
                 string? rejectedTokenSnapshot;
                 bool forceFresh;
+                ulong genAtStart;
                 lock (CacheSync)
                 {
                     if (!_forceFreshAuthAfterRejection &&
@@ -88,6 +108,7 @@ internal static class AzureCliSignIn
                     }
                     rejectedTokenSnapshot = _rejectedBearerToken;
                     forceFresh = _forceFreshAuthAfterRejection;
+                    genAtStart = _tokenGeneration;
                 }
 
                 string? tenantId = SkydiveEnvConfig.ResolveAzureTenantId();
@@ -117,9 +138,14 @@ internal static class AzureCliSignIn
                         {
                             lock (CacheSync)
                             {
-                                _cachedToken = cliAccess;
-                                _rejectedBearerToken = null;
-                                _forceFreshAuthAfterRejection = false;
+                                if (_tokenGeneration == genAtStart)
+                                {
+                                    _cachedToken = cliAccess;
+                                    _lastIssuedToken = cliAccess.Token;
+                                    _rejectedBearerToken = null;
+                                    _forceFreshAuthAfterRejection = false;
+                                    _tokenGeneration++;
+                                }
                             }
                             return cliAccess.Token;
                         }
@@ -143,7 +169,7 @@ internal static class AzureCliSignIn
 
                 var access = await browserCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
 
-                // v1.30 Round-1 P1 #2: If MSAL's persistent DPAPI cache returned the EXACT same unexpired JWT that
+                // v1.30 Round-1/2 P1 #2: If MSAL's persistent DPAPI cache returned the EXACT same unexpired JWT that
                 // upstream just rejected with 401/403, bypass the stale cache once (with a 30s anti-popup cooldown)
                 // by re-authenticating interactively with an uncached credential so newly granted RBAC claims take effect!
                 if (forceFresh &&
@@ -174,9 +200,14 @@ internal static class AzureCliSignIn
 
                 lock (CacheSync)
                 {
-                    _cachedToken = access;
-                    _rejectedBearerToken = null;
-                    _forceFreshAuthAfterRejection = false;
+                    if (_tokenGeneration == genAtStart)
+                    {
+                        _cachedToken = access;
+                        _lastIssuedToken = access.Token;
+                        _rejectedBearerToken = null;
+                        _forceFreshAuthAfterRejection = false;
+                        _tokenGeneration++;
+                    }
                 }
                 _preferBrowserCredential = true;
                 return access.Token;
@@ -216,7 +247,13 @@ internal static class AzureCliSignIn
             AccessToken access = await persistedCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
             _browserCredential = persistedCred;
             lock (CacheSync)
+            {
                 _cachedToken = access;
+                _lastIssuedToken = access.Token;
+                _rejectedBearerToken = null;
+                _forceFreshAuthAfterRejection = false;
+                _tokenGeneration++;
+            }
             _preferBrowserCredential = true;
         }
         catch (AuthenticationFailedException ex)
