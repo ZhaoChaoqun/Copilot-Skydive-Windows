@@ -3710,8 +3710,21 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         return trimmed;
     }
 
+    internal static bool IsTextAttempt(string line)
+    {
+        if (line.StartsWith('{'))
+            return true;
+        if (!line.StartsWith("text", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var rest = line.AsSpan(4);
+        return rest.IsEmpty || rest.TrimStart().StartsWith("<<", StringComparison.Ordinal) ||
+               (char.IsWhiteSpace(rest[0]) && line.StartsWith("text", StringComparison.Ordinal));
+    }
+
     private static bool LooksLikeTrailingInlineCommandPrefix(string suffix)
     {
+        if (IsTextAttempt(suffix))
+            return true;
         int sp = FindFirstWhitespace(suffix);
         string head = sp < 0 ? suffix : suffix[..sp];
         string rest = sp < 0 ? string.Empty : suffix[(sp + 1)..].TrimStart();
@@ -3755,8 +3768,13 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string rawLine,
         out string prose,
         out WireCommand command,
-        int commandLineIndex = 0)
+        int commandLineIndex = 0) =>
+        TrySplitInlineProseAndCommand(rawLine, out prose, out command, out _, commandLineIndex);
+
+    internal static bool TrySplitInlineProseAndCommand(
+        string rawLine, out string prose, out WireCommand command, out bool invalidText, int commandLineIndex = 0)
     {
+        invalidText = false;
         prose = string.Empty;
         command = null!;
         if (string.IsNullOrEmpty(rawLine) || rawLine.Contains('\n') || rawLine.Contains('\r'))
@@ -3821,6 +3839,12 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 prose = prosePrefix;
                 command = parsedCmd;
                 return true;
+            }
+            if (boundary is InlineSplitBoundary.CjkSentenceEnding or InlineSplitBoundary.AsciiSentenceTerminator &&
+                IsTextAttempt(commandSuffix))
+            {
+                invalidText = true;
+                return false;
             }
         }
 
@@ -4016,8 +4040,24 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
     public string PartialLine => _buffer.ToString();
     public bool InsidePatch => _patchBuffer is not null;
     public bool InsideCodeFence => _insideCodeFence;
-    public bool HasPendingText => _document is not null || _pendingText is not null ||
-        (!InsidePatch && IsTextAttempt(_buffer.ToString().TrimStart()));
+    public bool HasPendingText
+    {
+        get
+        {
+            lock (_buffer)
+            {
+                if (_document is not null || _pendingText is not null)
+                    return true;
+                if (InsidePatch || _buffer.Length == 0)
+                    return false;
+                string line = NormalizeResilientLine(_buffer.ToString()).TrimStart('`').TrimStart();
+                if (SkydiveWireProtocol.IsTextAttempt(line))
+                    return true;
+                bool split = SkydiveWireProtocol.TrySplitInlineProseAndCommand(line, out _, out var cmd, out bool invalidText);
+                return invalidText || (split && cmd.Action is TextAction);
+            }
+        }
+    }
 
     public PartialLinePreview GetCurrentPartialPreview((double Width, double Height)? pictureBoundsOverride = null)
     {
@@ -4027,7 +4067,7 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
             if (_rejected || _doneSeen || _document is not null || _pendingText is not null)
                 return PartialLinePreview.None;
             string partial = _buffer.ToString();
-            return IsTextAttempt(partial.TrimStart()) ? PartialLinePreview.None :
+            return SkydiveWireProtocol.IsTextAttempt(partial.TrimStart()) ? PartialLinePreview.None :
                 SkydiveWireProtocol.ClassifyPartialLine(partial, pictureBoundsOverride ?? PictureBounds,
                     insidePatch: InsidePatch, insideCodeFence: _insideCodeFence);
         }
@@ -4117,11 +4157,12 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
 
     private void FlushPendingText(List<WireCommand> emitted)
     {
-        if (_pendingText is not { } pending)
-            return;
-        emitted.Add(pending with { LineIndex = _lineIndex++ });
-        if (_pendingStatus is { } status)
-            emitted.Add(new WireCommand(_lineIndex++, status, "prose", new ProseNarrationAction(status)));
+        if (_pendingText is { } pending)
+        {
+            emitted.Add(pending with { LineIndex = _lineIndex++ });
+            if (_pendingStatus is { } status)
+                emitted.Add(new WireCommand(_lineIndex++, status, "prose", new ProseNarrationAction(status)));
+        }
         ResetText();
     }
 
@@ -4136,17 +4177,6 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
         }
         _doneSeen = command.Action is DoneAction;
         emitted.Add(command with { LineIndex = _lineIndex++ });
-    }
-
-    private static bool IsTextAttempt(string line)
-    {
-        if (line.StartsWith('{'))
-            return true;
-        if (!line.StartsWith("text", StringComparison.OrdinalIgnoreCase))
-            return false;
-        var rest = line.AsSpan(4);
-        return rest.IsEmpty || rest.TrimStart().StartsWith("<<", StringComparison.Ordinal) ||
-               (char.IsWhiteSpace(rest[0]) && line.StartsWith("text", StringComparison.Ordinal));
     }
 
     private bool LooksLikeDocument()
@@ -4174,11 +4204,8 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
         {
             if (raw.AsSpan().TrimEnd(" \t").SequenceEqual("END_TEXT"))
             {
-                string body = _document.ToString();
-                ResetText();
-                try { emitted.Add(SkydiveWireProtocol.DocumentText(body, _lineIndex)); }
-                catch (AssistantException ex) { RejectText(emitted, ex.Message); return; }
-                _lineIndex++;
+                try { Accept(emitted, SkydiveWireProtocol.DocumentText(_document.ToString(), _lineIndex)); }
+                catch (AssistantException ex) { RejectText(emitted, ex.Message); }
                 return;
             }
             if (_hasDocumentLine)
@@ -4244,7 +4271,7 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
         }
         if (trimmedRaw == SkydiveWireProtocol.TextBlockStart)
         {
-            FlushPendingText(emitted);
+            // The header alone is not a safe boundary for a preceding title.
             _document = new StringBuilder();
             return;
         }
@@ -4254,7 +4281,7 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
             Accept(emitted, command!);
             return;
         }
-        if (IsTextAttempt(cleaned) || cleaned.Contains("text <<", StringComparison.OrdinalIgnoreCase))
+        if (SkydiveWireProtocol.IsTextAttempt(cleaned))
         {
             RejectText(emitted, cleaned.StartsWith('{') ? "Invalid JSON text payload." :
                 cleaned.StartsWith("text ", StringComparison.Ordinal) ? error! : "Invalid text command or block header.");
@@ -4267,10 +4294,16 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
             throw new AssistantException(error!);
         }
 
+        bool split = SkydiveWireProtocol.TrySplitInlineProseAndCommand(cleaned, out string prose, out WireCommand inline, out bool invalidText);
+        if (invalidText)
+        {
+            RejectText(emitted, "Invalid inline text payload.");
+            return;
+        }
+        cleaned = cleaned.TrimEnd();
         int sp = SkydiveWireProtocol.FindFirstWhitespace(cleaned);
         bool titleCase = sp > 0 && SkydiveWireProtocol.IsCapitalizedEnglishWord(cleaned[..sp]);
         bool malformed = !titleCase && SkydiveWireProtocol.IsCommandLikeFailure(cleaned);
-        bool split = SkydiveWireProtocol.TrySplitInlineProseAndCommand(decorated ? cleaned : raw, out string prose, out WireCommand inline);
         if (_pendingText is not null)
         {
             if (_pendingStatus is null && !split && !malformed && !decorated &&
@@ -4317,12 +4350,9 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
                 s = s[(idx + 2)..].TrimStart();
         }
 
-        if (s.StartsWith("text ", StringComparison.Ordinal))
-            return s;
-        s = s.TrimEnd();
         // Strip matching surrounding inline backticks (`move 10,20`)
-        if (s.Length >= 2 && s[0] == '`' && s[^1] == '`')
-            s = s[1..^1].TrimStart();
+        if (s.StartsWith('`') && s.TrimEnd() is { Length: >= 2 } wrapped && wrapped.EndsWith('`'))
+            return wrapped[1..^1].TrimStart();
 
         return s;
     }

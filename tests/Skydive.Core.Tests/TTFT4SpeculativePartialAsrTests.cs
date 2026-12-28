@@ -720,6 +720,7 @@ public static class TTFT4SpeculativePartialAsrTests
             ("spilled Markdown", "text # Draft\n", "private body\nhotkey ctrl+s\npress enter\ndone\n", false),
             ("bare text", "text\n", "private body\npress enter\n", false),
             ("open block", "text <<END_TEXT\n", "private body\npress return", true),
+            ("decorated tail", "- te", "xt private body", true),
             ("pending line", "text private body\n", "press ret", true),
             ("truncated reply after submit", "text private body\n", "press return\n", true)
         })

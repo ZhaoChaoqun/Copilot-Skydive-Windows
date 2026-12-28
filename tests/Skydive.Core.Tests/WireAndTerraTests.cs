@@ -85,6 +85,8 @@ public static class WireAndTerraTests
             "text<<END_TEXT\npress enter", "text <<EOF\npress enter\nEOF", "text <<END_TEXT title",
             "text <<END_TEXT\nEND_TEXT", "text <<END_TEXT\n  \n\t\nEND_TEXT",
             "text <<END_TEXT\nDraft\n    END_TEXT", "text <<END_TEXT\nx\0y\nEND_TEXT",
+            "text # Draft\ntext <<END_TEXT\nprivate body", "text Draft\ntext <<END_TEXT\nEND_TEXT",
+            "text Draft\ntext <<END_TEXT\n" + new string('x', 4097) + "\nEND_TEXT",
             "text <<END_TEXT\n" + exact + "x\nEND_TEXT", "text " + new string('x', 4097),
             "{\"command\":\"text\",\"text\":\"broken\nline\"}", "{\"kind\":\"text", "{\"command\":\"text\"}",
             "{\"command\":\"text\",\"text\":\"\"}", "{\"command\":\"text\",\"text\":1}",
@@ -102,6 +104,19 @@ public static class WireAndTerraTests
         check(valid.Commands.Select(c => c.ToolName).SequenceEqual(["text", "prose", "press", "text", "press", "text", "hotkey"]) &&
               valid.Commands.Select(c => c.LineIndex).SequenceEqual(Enumerable.Range(0, 7)),
             "One short status, recovered command bullets and explicit heading-only saves retain FIFO order");
+
+        foreach (string attempted in new[] { "Ready. text", "- Ready. text " + new string('x', 4096) + " ", "Checking. text\tbroken" })
+        {
+            var commands = Parse(attempted + "\nhotkey ctrl+s\ndone\n", 17).Commands;
+            check(commands is [{ Action: InvalidCommandAction { RejectsText: true } }],
+                "Malformed inline text locks narration, input and trailing saves even when decorated");
+        }
+        var decorated = Parse("- Ready. text " + path + "\npress enter\n", 5);
+        check(decorated.Commands is [{ Action: ProseNarrationAction }, { Action: TextAction { Literal: path } }, { Action: PressKeysAction }],
+            "Decorated inline text validates the exact suffix including significant trailing spaces");
+        var adjacent = Parse("text Title\ntext <<END_TEXT\nParagraph\nEND_TEXT\nhotkey ctrl+s", 1);
+        check(adjacent.Commands is [{ Action: TextAction { Literal: "Title" } }, { Action: TextAction { Literal: "Paragraph" } }, { Action: HotkeyAction }],
+            "An adjacent text block releases a held title only after the complete body is valid");
     }
 
     private static void TestWireVerbs(Action<bool, string> check)

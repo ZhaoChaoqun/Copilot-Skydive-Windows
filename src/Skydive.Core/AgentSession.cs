@@ -2904,7 +2904,7 @@ public sealed partial class AgentSession : IDisposable
 
                     string plainText = stepProseLines.Count > 0
                         ? string.Join("\n", stepProseLines)
-                        : (outcome.FullText ?? string.Empty).Trim();
+                        : outcome.IsIncomplete ? string.Empty : (outcome.FullText ?? string.Empty).Trim();
                     if (!string.IsNullOrEmpty(plainText))
                     {
                         EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
