@@ -21,7 +21,7 @@ public sealed class VoiceLive : IDisposable
     public async Task<string> TranscribeAsync(AzureConnection connection, IAsyncEnumerable<byte[]> audio,
         IProgress<VoiceUpdate> progress, CancellationToken cancellation)
     {
-        var authHeaders = await connection.GetWebSocketAuthHeadersAsync(cancellation).ConfigureAwait(false);
+        var authHeaders = await connection.GetWebSocketAuthHeadersAsync(cancellation, forTranscription: true).ConfigureAwait(false);
         using var socket = new ClientWebSocket();
         foreach (var (key, value) in authHeaders)
             socket.Options.SetRequestHeader(key, value);

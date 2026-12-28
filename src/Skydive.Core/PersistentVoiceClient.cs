@@ -259,7 +259,7 @@ public sealed class PersistentVoiceClient : IDisposable
         Func<double>? nowProvider = null)
         : this(
             () => new ClientWebSocketAdapter(),
-            async ct => await connection.GetWebSocketAuthHeadersAsync(ct).ConfigureAwait(false),
+            async ct => await connection.GetWebSocketAuthHeadersAsync(ct, forTranscription: true).ConfigureAwait(false),
             AzureConnection.VoiceLive,
             turnDetector,
             turnOptions,

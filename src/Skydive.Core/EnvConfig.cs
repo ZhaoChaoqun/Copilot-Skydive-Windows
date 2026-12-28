@@ -24,6 +24,7 @@ public static class SkydiveEnvConfig
     public const string TerraMaxOutputTokensEnvVar = "SKYDIVE_TERRA_MAX_OUTPUT_TOKENS";
     public const string TranscriptionModelEnvVar = "SKYDIVE_TRANSCRIPTION_MODEL";
     public const string TranscriptionUrlEnvVar = "SKYDIVE_TRANSCRIPTION_URL";
+    public const string TranscriptionApiKeyEnvVar = "SKYDIVE_TRANSCRIPTION_API_KEY";
     public const string CaptureMaxWidthEnvVar = "SKYDIVE_CAPTURE_MAX_WIDTH";
     public const string ImageDetailEnvVar = "SKYDIVE_IMAGE_DETAIL";
     public const string VadMinUtterancePeakRmsEnvVar = "SKYDIVE_VAD_MIN_UTTERANCE_PEAK_RMS";
@@ -100,6 +101,13 @@ public static class SkydiveEnvConfig
         string baseDir = string.IsNullOrWhiteSpace(baseDirectory) ? AppContext.BaseDirectory : baseDirectory;
         if (!string.IsNullOrWhiteSpace(baseDir))
             AddUniquePath(paths, Path.Combine(baseDir, ".env"));
+
+        if (string.IsNullOrWhiteSpace(baseDirectory))
+        {
+            string? processDir = Path.GetDirectoryName(Environment.ProcessPath);
+            if (!string.IsNullOrWhiteSpace(processDir))
+                AddUniquePath(paths, Path.Combine(processDir, ".env"));
+        }
 
         string cwd = string.IsNullOrWhiteSpace(currentDirectory) ? Environment.CurrentDirectory : currentDirectory;
         if (!string.IsNullOrWhiteSpace(cwd))
@@ -379,6 +387,20 @@ public static class SkydiveEnvConfig
         envReader ??= GetValue;
         string? raw = envReader(TranscriptionUrlEnvVar);
         return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+    }
+
+    /// <summary>
+    /// Resolves an optional dedicated ASR API key (<c>SKYDIVE_TRANSCRIPTION_API_KEY</c>),
+    /// falling back to <see cref="ResolveAzureApiKey"/> when unset so single-resource and split-resource
+    /// tester bundles both authenticate without Azure CLI.
+    /// </summary>
+    public static string? ResolveTranscriptionApiKey(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? dedicated = envReader(TranscriptionApiKeyEnvVar);
+        if (!string.IsNullOrWhiteSpace(dedicated))
+            return dedicated.Trim();
+        return ResolveAzureApiKey(envReader);
     }
 
     public static int ResolveCaptureMaxWidth(Func<string, string?>? envReader = null)

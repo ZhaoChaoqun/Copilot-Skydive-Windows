@@ -116,16 +116,30 @@ public static class TTFT4SpeculativePartialAsrTests
                 defaultVoice.AbsoluteUri == "wss://your-resource.cognitiveservices.azure.com/voice-live/realtime?api-version=v1&intent=transcription" &&
                 defaultRes == "your-resource";
 
-            // 0d. Optional AZURE_OPENAI_API_KEY header fallback vs default Entra ID Bearer auth.
+            // 0d. Optional AZURE_OPENAI_API_KEY & dedicated SKYDIVE_TRANSCRIPTION_API_KEY fallback vs default Entra ID Bearer auth.
             var apiKeyConn = new AzureConnection(
                 _ => throw new InvalidOperationException("Entra token should not be requested when API key is set"),
                 k => k == SkydiveEnvConfig.AzureApiKeyEnvVar ? "sk-test-key" : null);
             var apiKeyHeaders = await apiKeyConn.GetWebSocketAuthHeadersAsync(CancellationToken.None);
+            var sttFallbackHeaders = await apiKeyConn.GetWebSocketAuthHeadersAsync(CancellationToken.None, forTranscription: true);
+            var splitKeyConn = new AzureConnection(
+                _ => throw new InvalidOperationException("Entra token should not be requested when split API keys are set"),
+                k => k switch
+                {
+                    SkydiveEnvConfig.AzureApiKeyEnvVar => "sk-llm-key",
+                    SkydiveEnvConfig.TranscriptionApiKeyEnvVar => "sk-asr-key",
+                    _ => null
+                });
+            var splitLlmHeaders = await splitKeyConn.GetWebSocketAuthHeadersAsync(CancellationToken.None, forTranscription: false);
+            var splitAsrHeaders = await splitKeyConn.GetWebSocketAuthHeadersAsync(CancellationToken.None, forTranscription: true);
             var bearerConn = new AzureConnection(
                 _ => ValueTask.FromResult("entra-jwt"),
                 _ => null);
             var bearerHeaders = await bearerConn.GetWebSocketAuthHeadersAsync(CancellationToken.None);
             bool authOk = apiKeyHeaders.TryGetValue("api-key", out string? ak) && ak == "sk-test-key" &&
+                          sttFallbackHeaders.TryGetValue("api-key", out string? sak) && sak == "sk-test-key" &&
+                          splitLlmHeaders.TryGetValue("api-key", out string? llmAk) && llmAk == "sk-llm-key" &&
+                          splitAsrHeaders.TryGetValue("api-key", out string? asrAk) && asrAk == "sk-asr-key" &&
                           bearerHeaders.TryGetValue("Authorization", out string? auth) && auth == "Bearer entra-jwt";
 
             check(parseOk && precedenceOk && pathOrderOk && normOk && authOk,

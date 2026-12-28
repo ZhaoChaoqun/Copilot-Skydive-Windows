@@ -235,12 +235,19 @@ public sealed class AzureConnection(
     }
 
     /// <summary>
-    /// Resolves WebSocket handshake auth headers: uses optional <c>AZURE_OPENAI_API_KEY</c> (<c>api-key</c>) when set,
+    /// Resolves WebSocket / HTTP handshake auth headers: uses optional <c>AZURE_OPENAI_API_KEY</c> (<c>api-key</c>) when set,
     /// otherwise acquires an Entra ID Bearer <c>Authorization</c> header.
     /// </summary>
-    internal async ValueTask<IReadOnlyDictionary<string, string>> GetWebSocketAuthHeadersAsync(CancellationToken cancellation)
+    internal async ValueTask<IReadOnlyDictionary<string, string>> GetWebSocketAuthHeadersAsync(CancellationToken cancellation) =>
+        await GetWebSocketAuthHeadersAsync(cancellation, forTranscription: false).ConfigureAwait(false);
+
+    internal async ValueTask<IReadOnlyDictionary<string, string>> GetWebSocketAuthHeadersAsync(
+        CancellationToken cancellation,
+        bool forTranscription)
     {
-        string? apiKey = SkydiveEnvConfig.ResolveAzureApiKey(envReader);
+        string? apiKey = forTranscription
+            ? SkydiveEnvConfig.ResolveTranscriptionApiKey(envReader)
+            : SkydiveEnvConfig.ResolveAzureApiKey(envReader);
         if (!string.IsNullOrWhiteSpace(apiKey))
         {
             return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
