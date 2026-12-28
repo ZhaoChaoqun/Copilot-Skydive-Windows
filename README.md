@@ -26,6 +26,8 @@
 
 ## 快速上手
 
+**v1.41 语音唤醒与重连**：默认麦克风通路最多暂存 4.8 秒待发送音频（含预卷），不是限制每句话的时长。连接恢复太慢时，按整句丢弃最早的积压内容，不会只发送剩下的半句话。静音会撤销尚未提交的音频。每句话必须在同一连接成功发送至少 100 毫秒音频才会提交；清空残余音频失败时先断开旧连接。重复回执不会占用下一句的识别结果。
+
 **v1.40 多行输入保护**：单行 `text` 保留路径和尾部空格，不解释 `\n`。多行正文使用单行 JSON `{"command":"text","text":"第一行\n第二行"}`，或用 `text <<END_TEXT` 单独起行，以顶格的 `END_TEXT` 单独收尾。上限为 4096 个 UTF-16 单元。块里的命令、代码围栏和空行都是正文。正文溢出、格式错误或文本响应被截断时，Skydive 不会把残缺文字当作旁白或继续执行后面的保存、提交指令。
 
 含换行或制表符的正文只发送到已核实的 Windows 记事本原生多行编辑区，不借用剪贴板，不模拟回车或 Tab 快捷键。找不到合适的编辑区时拒绝输入；分块输入中途切换控件或被用户接管时停止，不重放已发部分。
@@ -53,7 +55,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.40.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.40.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.41.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.41.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -86,6 +88,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.40.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.40.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.41.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.41.0-win-x64
 ```

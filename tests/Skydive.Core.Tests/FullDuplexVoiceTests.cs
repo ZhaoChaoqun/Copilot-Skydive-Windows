@@ -19,6 +19,7 @@ public static class FullDuplexVoiceTests
         RunPcmResamplerTests(check);
         RunAcousticTurnDetectorTests(check);
         await RunPersistentVoiceClientTestsAsync(check);
+        await RunWakeBufferChecksAsync(check);
     }
 
     private static void RunPcmResamplerTests(Action<bool, string> check)
@@ -912,6 +913,180 @@ public static class FullDuplexVoiceTests
         }
     }
 
+    private static async Task RunWakeBufferChecksAsync(Action<bool, string> check)
+    {
+        static byte[] Utterance(int frames, byte marker)
+        {
+            var audio = new byte[frames * PersistentVoiceClient.FrameBytes20ms];
+            Array.Fill(audio, marker);
+            audio[0] = (byte)AcousticState.SpeechStarted;
+            audio[^PersistentVoiceClient.FrameBytes20ms] = (byte)AcousticState.TurnEnded;
+            return audio;
+        }
+
+        static void Final(FakeVoiceSocket socket, string id)
+        {
+            socket.EnqueueServer($$"""{"type":"input_audio_buffer.committed","item_id":"{{id}}"}""");
+            socket.EnqueueServer($$"""{"type":"conversation.item.input_audio_transcription.completed","item_id":"{{id}}","transcript":"{{id}}"}""");
+        }
+
+        var timeout = TimeSpan.FromSeconds(5);
+        foreach (var scenario in new[] { "overflow", "mute", "long turn" })
+        {
+            bool mute = scenario == "mute";
+            bool longTurn = scenario == "long turn";
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var dormant = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var starts = new ConcurrentQueue<string>();
+            var discards = new ConcurrentQueue<(string? Id, SpeechDiscardReason Reason)>();
+            var finals = new ConcurrentQueue<VoiceTranscriptEvent>();
+            var initial = new FakeVoiceSocket((s, m) => s.EnqueueServer(SessionUpdatedJson));
+            var wake = new FakeVoiceSocket((s, m) =>
+            {
+                string? type = m.GetProperty("type").GetString();
+                if (type == "session.update")
+                    s.EnqueueServer(SessionUpdatedJson);
+                if (type == "input_audio_buffer.commit")
+                    Final(s, $"item{s.CommitCount}");
+            }, autoCreated: false);
+            int created = 0;
+            using var client = new PersistentVoiceClient(() => ++created == 1 ? initial : wake,
+                turnDetector: new MarkedTurnDetector(), connectOnStart: true);
+            client.ConnectionStateChanged += state =>
+            {
+                if (state == VoiceConnectionState.Ready) ready.TrySetResult();
+                if (state == VoiceConnectionState.Hibernating) dormant.TrySetResult();
+            };
+            client.SpeechStarted += starts.Enqueue;
+            client.SpeechDiscarded += (id, reason) => discards.Enqueue((id, reason));
+            client.TranscriptReceived += e => { if (e.IsFinal) finals.Enqueue(e); };
+            var b = Utterance(100, 22);
+            var c = Utterance(140, 33);
+            async IAsyncEnumerable<byte[]> Audio()
+            {
+                await ready.Task.WaitAsync(timeout);
+                initial.SimulateServerIdleClose();
+                await dormant.Task.WaitAsync(timeout);
+                yield return Utterance(longTurn ? 640 : 60, 11);
+                if (mute)
+                {
+                    client.Muted = true;
+                    client.Muted = false;
+                }
+                yield return b;
+                if (!mute)
+                    yield return c;
+                drained.TrySetResult();
+            }
+            Task run = client.RunAsync(Audio(), CancellationToken.None);
+            await drained.Task.WaitAsync(timeout);
+            wake.EnqueueServer("""{"type":"session.created"}""");
+            await run.WaitAsync(timeout);
+            var expected = mute ? b : b.Concat(c).ToArray();
+            check(created == 2 && wake.GetAllAppendedAudio().SequenceEqual(expected) &&
+                  wake.CommitCount == starts.Count - 1 && finals.Select(f => f.UtteranceId).SequenceEqual(starts.Skip(1)) &&
+                  discards.Count == 1 && discards.Single() == (starts.First(), mute ? SpeechDiscardReason.Cleared : SpeechDiscardReason.Disconnected),
+                $"A held wake handshake ({scenario}) retains only complete later UIDs without blocking capture or replaying a dropped suffix");
+        }
+
+        var appendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeAppend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocked = new FakeVoiceSocket((s, m) =>
+        {
+            switch (m.GetProperty("type").GetString())
+            {
+                case "session.update": s.EnqueueServer(SessionUpdatedJson); break;
+                case "input_audio_buffer.append": appendStarted.TrySetResult(); break;
+                case "input_audio_buffer.commit": Final(s, "after_mute"); break;
+            }
+        }) { AppendGate = resumeAppend.Task };
+        using (var client = new PersistentVoiceClient(() => blocked, turnDetector: new MarkedTurnDetector()))
+        {
+            var afterMute = Utterance(8, 88);
+            async IAsyncEnumerable<byte[]> DuringAppend()
+            {
+                yield return Utterance(6, 99);
+                await appendStarted.Task.WaitAsync(timeout);
+                client.Muted = true;
+                client.Muted = false;
+                yield return afterMute;
+                resumeAppend.TrySetResult();
+            }
+
+            await client.RunAsync(DuringAppend(), CancellationToken.None).WaitAsync(timeout);
+            var messages = blocked.SentSnapshot;
+            check(messages.Count(m => m.GetProperty("type").GetString() == "input_audio_buffer.clear") == 1 &&
+                  messages[2].GetProperty("type").GetString() == "input_audio_buffer.clear" && blocked.CommitCount == 1 &&
+                  messages.Skip(3).Where(m => m.TryGetProperty("audio", out _))
+                      .SelectMany(m => m.GetProperty("audio").GetBytesFromBase64()).SequenceEqual(afterMute),
+                "Mute during a blocked pre-roll sends a non-droppable clear before the next UID, even at EOF");
+        }
+
+        foreach (bool failClear in new[] { false, true })
+        {
+            var sockets = new List<FakeVoiceSocket>();
+            var discards = new ConcurrentQueue<SpeechDiscardReason>();
+            var shortTurn = Utterance(4, 44);
+            var validTurn = Utterance(5, 55);
+            using var client = new PersistentVoiceClient(() =>
+            {
+                var socket = new FakeVoiceSocket((s, m) =>
+                {
+                    switch (m.GetProperty("type").GetString())
+                    {
+                        case "session.update": s.EnqueueServer(SessionUpdatedJson); break;
+                        case "input_audio_buffer.clear" when failClear: throw new WebSocketException("Simulated clear failure");
+                        case "input_audio_buffer.commit": Final(s, $"valid{s.CommitCount}"); break;
+                    }
+                });
+                sockets.Add(socket);
+                return socket;
+            }, turnDetector: new MarkedTurnDetector());
+            client.SpeechDiscarded += (_, reason) => discards.Enqueue(reason);
+            await client.RunAsync(FiniteChunks([shortTurn, validTurn]), CancellationToken.None).WaitAsync(timeout);
+            var sent = sockets[0].SentSnapshot.Select(m => m.GetProperty("type").GetString()).ToList();
+            int clear = sent.IndexOf("input_audio_buffer.clear");
+            check(clear > 0 && !sent.Take(clear).Contains("input_audio_buffer.commit") &&
+                  sockets.Count == (failClear ? 2 : 1) && sockets.Sum(s => s.CommitCount) == 1 &&
+                  (!failClear || (clear == sent.Count - 1 && sockets[1].GetAllAppendedAudio().SequenceEqual(validTurn))) &&
+                  discards.SequenceEqual([SpeechDiscardReason.CommitFailed]),
+                $"A 3840-byte turn cannot commit; {(failClear ? "a failed clear forces a fresh socket" : "the residual buffer clears")} before the 4800-byte boundary turn");
+        }
+
+        var events = new ConcurrentQueue<VoiceTranscriptEvent>();
+        var ids = new ConcurrentQueue<string>();
+        var delayed = new FakeVoiceSocket((s, m) =>
+        {
+            if (m.GetProperty("type").GetString() == "session.update")
+                s.EnqueueServer(SessionUpdatedJson);
+            if (m.GetProperty("type").GetString() == "input_audio_buffer.commit" && s.CommitCount == 2)
+            {
+                s.EnqueueServer("""{"type":"input_audio_buffer.committed","item_id":"a"}""");
+                Final(s, "a"); // duplicate ACK before Final A, with B still waiting
+                Final(s, "b");
+            }
+        });
+        using var paired = new PersistentVoiceClient(() => delayed, turnDetector: new MarkedTurnDetector());
+        paired.SpeechStarted += ids.Enqueue;
+        paired.TranscriptReceived += e => { if (e.IsFinal) events.Enqueue(e); };
+        await paired.RunAsync(FiniteChunks([Utterance(6, 66), Utterance(6, 77)]), CancellationToken.None).WaitAsync(timeout);
+        check(events.Select(e => e.Text).SequenceEqual(["a", "b"]) && events.Select(e => e.UtteranceId).SequenceEqual(ids),
+            "Duplicate live ACK A never consumes a second UID while both completions are delayed");
+    }
+
+    private sealed class MarkedTurnDetector : IAcousticTurnDetector
+    {
+        public void Reset() { }
+        public AcousticFrameDecision ProcessFrame(ReadOnlySpan<byte> frame) =>
+            new(frame[0] switch
+            {
+                (byte)AcousticState.SpeechStarted => AcousticState.SpeechStarted,
+                (byte)AcousticState.TurnEnded => AcousticState.TurnEnded,
+                _ => AcousticState.Speaking
+            }, 0.1, true);
+    }
+
     // --- Synthetic PCM helpers ---
 
     private static byte[] MakeMultiChannelFloat(
@@ -1078,6 +1253,7 @@ public static class FullDuplexVoiceTests
         }
 
         public bool CloseCalled => Volatile.Read(ref _closed) != 0;
+        public Task? AppendGate { get; init; }
 
         public IReadOnlyList<JsonElement> SentSnapshot
         {
@@ -1128,6 +1304,8 @@ public static class FullDuplexVoiceTests
             }
 
             _onSend?.Invoke(this, clone);
+            if (AppendGate is not null && clone.GetProperty("type").GetString() == "input_audio_buffer.append")
+                return AppendGate.WaitAsync(ct);
             return Task.CompletedTask;
         }
 

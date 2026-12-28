@@ -3,7 +3,6 @@ using System.Net;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
-using System.Threading.Channels;
 
 namespace Skydive.Core;
 
@@ -212,9 +211,6 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private readonly Queue<string> _timedOutItemIdOrder = new();
     private readonly HashSet<string> _completedItemIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _cancelledUtteranceIds = new(StringComparer.Ordinal);
-    // PR #120 Round-4 P1: Distinguish semantic local cancellations (ShortBurst/FarField/Mute/CancelUtterance)
-    // from transient half-open transport closures so pre-roll retry NEVER resurrects locally discarded speech!
-    private readonly HashSet<string> _locallyDiscardedUtteranceIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _settledDiscardUtteranceIds = new(StringComparer.Ordinal);
     private readonly Queue<string> _settledDiscardUtteranceOrder = new();
     private readonly double _commitFinalTimeoutSeconds;
@@ -254,7 +250,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
     private CancellationTokenSource? _activeRunCts;
     private Task? _backgroundRunTask;
-    private Channel<OutboundCommand>? _activeOutboundChannel;
+    private VoiceOutbox? _activeOutbox;
 
     private int _connectionState = (int)VoiceConnectionState.Disconnected;
     private int _muted;
@@ -1462,7 +1458,14 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             unchecked { _audioBufferClearEpoch++; }
             _hybridVad?.Reset();
-            _turnDetector.Reset();
+            if (_activeOutbox is { } outbox)
+            {
+                Interlocked.Increment(ref _muteEpoch);
+                ClearPreRollLocked();
+                DiscardUnsentLocked(outbox, SpeechDiscardReason.Cleared, ref discards);
+            }
+            else
+                _turnDetector.Reset();
             _activeShadow.Reset();
 
             var cancelledChainUids = CancelAllActiveContinuationChainsLocked(SpeechDiscardReason.Cleared, ref toCancel, ref discards);
@@ -1477,7 +1480,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             _localAudioLoopSpeaking = false;
             _localAudioLoopTrailingSilenceMs = 0.0;
             _localAudioLoopUtteranceMetrics = null;
-            if (ConnectionState == VoiceConnectionState.Ready)
+            if (_activeOutbox is null && ConnectionState == VoiceConnectionState.Ready)
                 sendSlot = ReserveDirectSendSlotLocked();
         }
         CancelAllCts(toCancel);
@@ -1804,17 +1807,12 @@ public sealed partial class PersistentVoiceClient : IDisposable
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var runToken = runCts.Token;
 
-        var outbound = Channel.CreateBounded<OutboundCommand>(new BoundedChannelOptions(256)
-        {
-            SingleReader = true,
-            SingleWriter = false,
-            FullMode = BoundedChannelFullMode.Wait
-        });
+        var outbound = new VoiceOutbox(_stateLock);
 
         lock (_stateLock)
         {
             _activeRunCts = runCts;
-            _activeOutboundChannel = outbound;
+            _activeOutbox = IsHybridPredictorLiveMode ? null : outbound;
             ClearPreRollLocked();
             _currentAudioUtteranceId = null;
         }
@@ -1822,19 +1820,18 @@ public sealed partial class PersistentVoiceClient : IDisposable
         _turnDetector.Reset();
         TouchActivity();
 
-        Task outboundTask = OutboundLoopAsync(outbound.Reader, runToken);
+        Task outboundTask = OutboundLoopAsync(outbound, runToken);
         Task dormancyTask = IdleDormancyMonitorAsync(runToken);
         bool runFaulted = false;
         try
         {
-            Task audioTask = AudioLoopAsync(audioStream, outbound.Writer, runToken);
+            Task audioTask = AudioLoopAsync(audioStream, outbound, runToken);
             Task finished = await Task.WhenAny(audioTask, outboundTask).ConfigureAwait(false);
             if (ReferenceEquals(finished, outboundTask))
             {
-                // OutboundLoopAsync exited unexpectedly (e.g. fatal connect error): cancel runCts immediately
-                // so AudioLoopAsync can NEVER deadlock writing into a full 256-item BoundedChannel (Gemini P0 #2).
+                // Stop capture immediately if the only sender exits.
                 try { runCts.Cancel(); } catch { /* ignore */ }
-                outbound.Writer.TryComplete();
+                outbound.Complete();
                 await outboundTask.ConfigureAwait(false);
                 try { await audioTask.ConfigureAwait(false); }
                 catch (OperationCanceledException) { /* expected */ }
@@ -1842,7 +1839,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             else
             {
                 await audioTask.ConfigureAwait(false);
-                outbound.Writer.TryComplete();
+                outbound.Complete();
 
                 // Natural completion of finite audio stream (without stop/cancel): drain outbound & pending finals.
                 await outboundTask.ConfigureAwait(false);
@@ -1866,7 +1863,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 ? SpeechDiscardReason.Disconnected
                 : SpeechDiscardReason.Cleared;
             Interlocked.Exchange(ref _stopped, 1);
-            outbound.Writer.TryComplete();
+            outbound.Complete();
             try { runCts.Cancel(); } catch { /* ignore */ }
 
             CancelAllUtterancesAndClearPreRoll(shutdownDiscardReason);
@@ -1882,8 +1879,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
             {
                 if (ReferenceEquals(_activeRunCts, runCts))
                     _activeRunCts = null;
-                if (ReferenceEquals(_activeOutboundChannel, outbound))
-                    _activeOutboundChannel = null;
+                if (ReferenceEquals(_activeOutbox, outbound))
+                    _activeOutbox = null;
                 _currentAudioUtteranceId = null;
             }
 
@@ -1965,7 +1962,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
     private async Task AudioLoopAsync(
         IAsyncEnumerable<byte[]> audioStream,
-        ChannelWriter<OutboundCommand> outbound,
+        VoiceOutbox outbound,
         CancellationToken ct)
     {
         if (IsHybridPredictorLiveMode)
@@ -2006,35 +2003,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
             {
                 frameFilled = 0;
                 uploadFilled = 0;
-                if (inUtterance)
-                {
-                    string? toCancel = activeUtteranceId;
-                    inUtterance = false;
-                    activeUtteranceId = null;
-                    _turnDetector.Reset();
-                    List<(string Uid, SpeechDiscardReason Reason)>? muteDiscards = null;
-                    lock (_stateLock)
-                    {
-                        ClearPreRollLocked();
-                        _currentAudioUtteranceId = null;
-                        _localAudioLoopSpeaking = false;
-                        _localAudioLoopUtteranceMetrics = null;
-                        if (toCancel != null)
-                        {
-                            _cancelledUtteranceIds.Add(toCancel);
-                            _locallyDiscardedUtteranceIds.Add(toCancel);
-                            QueueDiscardLocked(ref muteDiscards, toCancel, SpeechDiscardReason.Cleared);
-                        }
-                    }
-                    EmitDiscards(muteDiscards);
-                    if (toCancel != null)
-                        outbound.TryWrite(new OutboundCommand(OutboundCommandKind.CancelUtterance, toCancel, null));
-                }
-                else
-                {
-                    lock (_stateLock) ClearPreRollLocked();
-                    _turnDetector.Reset();
-                }
+                inUtterance = false;
+                activeUtteranceId = null;
+                lock (_stateLock) ClearPreRollLocked();
+                _turnDetector.Reset();
                 continue;
             }
 
@@ -2071,6 +2043,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     Buffer.BlockCopy(frameScratch, 0, frameCopy, 0, FrameBytes20ms);
                     lock (_stateLock)
                     {
+                        if (Muted || seenMuteEpoch != _muteEpoch)
+                            break;
                         if (_preRoll.Count >= PreRollFrameCount)
                             _preRoll.Dequeue();
                         _preRoll.Enqueue(frameCopy);
@@ -2097,20 +2071,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
                                 List<(string Uid, SpeechDiscardReason Reason)>? silenceDiscards = null;
                                 lock (_stateLock)
                                 {
-                                    _localAudioLoopSpeaking = false;
-                                    _localAudioLoopTrailingSilenceMs = 0.0;
-                                    _localAudioLoopUtteranceMetrics = null;
-                                    _activeShadow.Reset();
-                                    if (_currentAudioUtteranceId == cancelledId)
-                                        _currentAudioUtteranceId = null;
-                                    _cancelledUtteranceIds.Add(cancelledId);
-                                    _locallyDiscardedUtteranceIds.Add(cancelledId);
-                                    QueueDiscardLocked(ref silenceDiscards, cancelledId, silenceDiscardReason);
+                                    outbound.RemoveUtterance(cancelledId);
+                                    RetireUploadLocked(outbound, cancelledId, silenceDiscardReason, ref silenceDiscards);
                                 }
                                 EmitDiscards(silenceDiscards);
-                                await outbound.WriteAsync(
-                                    new OutboundCommand(OutboundCommandKind.CancelUtterance, cancelledId, null),
-                                    ct).ConfigureAwait(false);
                             }
                             if (Volatile.Read(ref _stopped) == 0 && !ct.IsCancellationRequested)
                             {
@@ -2130,6 +2094,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         byte[] preRollPayload;
                         lock (_stateLock)
                         {
+                            if (Muted || seenMuteEpoch != _muteEpoch || Volatile.Read(ref _stopped) != 0)
+                                break;
                             preRollPayload = DrainPreRollLocked();
                             _currentAudioUtteranceId = utteranceId;
                             _localAudioLoopSpeaking = true;
@@ -2156,9 +2122,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                                 Kind: VoiceTranscriptEventKind.SpeechStarted));
                         }
 
-                        await outbound.WriteAsync(
-                            new OutboundCommand(OutboundCommandKind.StartUtterance, utteranceId, preRollPayload),
-                            ct).ConfigureAwait(false);
+                        EnqueueAudio(outbound, new OutboundCommand(OutboundCommandKind.StartUtterance,
+                            utteranceId, preRollPayload), seenMuteEpoch);
                         break;
                     }
 
@@ -2170,6 +2135,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         (string Text, string? ItemId, SpeechUtteranceMetrics? Metrics)? stableToEmit = null;
                         lock (_stateLock)
                         {
+                            // Let VAD reach silence but never upload the suffix of an evicted turn.
+                            if (_currentAudioUtteranceId != activeUtteranceId)
+                                break;
                             _localAudioLoopSpeaking = true;
                             _localAudioLoopTrailingSilenceMs = decision.TrailingSilenceMs;
                             _localAudioLoopUtteranceMetrics = decision.UtteranceMetrics;
@@ -2212,9 +2180,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             var chunkCopy = new byte[ChunkBytes40ms];
                             Buffer.BlockCopy(uploadBatch, 0, chunkCopy, 0, ChunkBytes40ms);
                             uploadFilled = 0;
-                            await outbound.WriteAsync(
-                                new OutboundCommand(OutboundCommandKind.AppendAudio, activeUtteranceId, chunkCopy),
-                                ct).ConfigureAwait(false);
+                            EnqueueAudio(outbound, new OutboundCommand(OutboundCommandKind.AppendAudio,
+                                activeUtteranceId, chunkCopy), seenMuteEpoch);
                         }
                         break;
                     }
@@ -2237,9 +2204,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             var tail = new byte[uploadFilled];
                             Buffer.BlockCopy(uploadBatch, 0, tail, 0, uploadFilled);
                             uploadFilled = 0;
-                            await outbound.WriteAsync(
-                                new OutboundCommand(OutboundCommandKind.AppendAudio, activeUtteranceId, tail),
-                                ct).ConfigureAwait(false);
+                            EnqueueAudio(outbound, new OutboundCommand(OutboundCommandKind.AppendAudio,
+                                activeUtteranceId, tail), seenMuteEpoch);
                         }
 
                         string finishedId = activeUtteranceId;
@@ -2248,6 +2214,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         PartialASRShadowSnapshot preCommitSnapshot;
                         lock (_stateLock)
                         {
+                            if (_currentAudioUtteranceId != finishedId)
+                                break;
                             double trailingMs = decision.SmartTurnProbe?.TrailingSilenceMs
                                 ?? decision.EndpointLatencyMs
                                 ?? decision.TrailingSilenceMs;
@@ -2255,11 +2223,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
                             _localAudioLoopSpeaking = false;
                             _localAudioLoopTrailingSilenceMs = 0.0;
-                            if (_currentAudioUtteranceId == finishedId)
-                                _currentAudioUtteranceId = null;
                         }
 
-                        await outbound.WriteAsync(
+                        EnqueueAudio(outbound,
                             new OutboundCommand(
                                 OutboundCommandKind.CommitUtterance,
                                 finishedId,
@@ -2268,7 +2234,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                                 preCommitSnapshot,
                                 decision.SmartTurnProbe,
                                 decision.EndpointLatencyMs),
-                            ct).ConfigureAwait(false);
+                            seenMuteEpoch);
                         TouchActivity();
                         break;
                     }
@@ -2277,7 +2243,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
     }
 
-    private async Task OutboundLoopAsync(ChannelReader<OutboundCommand> reader, CancellationToken ct)
+    private async Task OutboundLoopAsync(VoiceOutbox reader, CancellationToken ct)
     {
         if (_connectOnStart && !ct.IsCancellationRequested && Volatile.Read(ref _stopped) == 0)
         {
@@ -2316,7 +2282,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
                     try
                     {
-                        await SendPreRollWithReconnectRetryAsync(cmd.UtteranceId, cmd.Payload ?? [], ct).ConfigureAwait(false);
+                        await SendPreRollWithReconnectRetryAsync(reader, cmd.UtteranceId, cmd.Payload ?? [], ct).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
                     {
@@ -2332,12 +2298,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         List<(string Uid, SpeechDiscardReason Reason)>? recDiscards = null;
                         lock (_stateLock)
                         {
-                            _cancelledUtteranceIds.Add(cmd.UtteranceId);
-                            QueueDiscardLocked(ref recDiscards, cmd.UtteranceId, SpeechDiscardReason.Disconnected);
+                            reader.RemoveUtterance(cmd.UtteranceId);
+                            RetireUploadLocked(reader, cmd.UtteranceId, SpeechDiscardReason.Disconnected, ref recDiscards);
                         }
                         EmitDiscards(recDiscards);
                         TranscriptionErrorReceived?.Invoke("voice_reconnect_failed", ex.Message, cmd.UtteranceId);
-                        SetConnectionState(VoiceConnectionState.Hibernating);
                     }
                     break;
                 }
@@ -2347,19 +2312,32 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     if (IsUtteranceCancelled(cmd.UtteranceId) || cmd.Payload is not { Length: > 0 })
                         continue;
 
-                    IVoiceSocketAdapter? socket = GetOpenSocket();
-                    if (socket == null)
-                        continue;
-
+                    IVoiceSocketAdapter? socket;
+                    long generation;
+                    lock (_stateLock)
+                    {
+                        socket = GetOpenSocketLocked();
+                        generation = _socketGeneration;
+                    }
                     try
                     {
-                        await SendAudioAppendAsync(socket, cmd.Payload, ct).ConfigureAwait(false);
+                        if (socket is null || !await AppendOwnedAudioAsync(socket, generation, cmd.UtteranceId, cmd.Payload, ct).ConfigureAwait(false))
+                        {
+                            List<(string Uid, SpeechDiscardReason Reason)>? lost = null;
+                            lock (_stateLock)
+                            {
+                                reader.RemoveUtterance(cmd.UtteranceId);
+                                RetireUploadLocked(reader, cmd.UtteranceId, SpeechDiscardReason.Disconnected, ref lost);
+                            }
+                            EmitDiscards(lost);
+                        }
                     }
                     catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException)
                     {
                         if (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
                             return;
-                        await HandleSocketClosedAsync(socket, CurrentSocketGeneration(), isError: true).ConfigureAwait(false);
+                        if (socket is not null)
+                            await HandleSocketClosedAsync(socket, generation, isError: true).ConfigureAwait(false);
                     }
                     break;
                 }
@@ -2369,17 +2347,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     if (IsUtteranceCancelled(cmd.UtteranceId))
                         continue;
 
-                    IVoiceSocketAdapter? socket = GetOpenSocket();
-                    if (socket == null)
-                    {
-                        List<(string Uid, SpeechDiscardReason Reason)>? noSockDiscards = null;
-                        lock (_stateLock)
-                            QueueDiscardLocked(ref noSockDiscards, cmd.UtteranceId, SpeechDiscardReason.CommitFailed);
-                        EmitDiscards(noSockDiscards);
-                        continue;
-                    }
-
+                    IVoiceSocketAdapter? socket;
+                    long generation;
                     UtteranceContext? committing;
+                    List<(string Uid, SpeechDiscardReason Reason)>? dropped = null;
+                    int? shortBytes = null;
                     Guid commitToken = Guid.NewGuid();
                     double commitAt = _nowProvider();
                     PartialASRShadowSnapshot snapshot = (cmd.ShadowSnapshot ?? new PartialASRShadowSnapshot()).WithCommitTimestamp(commitAt);
@@ -2388,8 +2360,12 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     List<CancellationTokenSource>? evictedCts = null;
                     lock (_stateLock)
                     {
+                        socket = GetOpenSocketLocked();
+                        generation = _socketGeneration;
                         committing = _activeStreamingUtterance;
-                        if (committing != null && committing.UtteranceId == cmd.UtteranceId && !committing.Cancelled)
+                        if (committing is not null && committing.UtteranceId == cmd.UtteranceId && !committing.Cancelled &&
+                            socket is not null && committing.SocketGeneration == generation && !Muted &&
+                            committing.AppendedBytes >= MinimumCommitBytes)
                         {
                             committing.Metrics = cmd.Metrics;
                             resolvedUttId = !string.IsNullOrWhiteSpace(cmd.UtteranceId)
@@ -2413,12 +2389,24 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         }
                         else
                         {
+                            if (committing?.UtteranceId == cmd.UtteranceId && committing.AppendedBytes < MinimumCommitBytes)
+                                shortBytes = committing.AppendedBytes;
+                            RetireUploadLocked(reader, cmd.UtteranceId,
+                                Muted ? SpeechDiscardReason.Cleared : SpeechDiscardReason.CommitFailed, ref dropped);
                             committing = null;
                         }
                     }
                     CancelAllCts(evictedCts);
-
-                    if (committing == null)
+                    EmitDiscards(dropped);
+                    if (shortBytes is { } bytes)
+                    {
+                        _telemetry.RecordEvent("voice.asr_pending_commit_dropped_empty", 0, new Dictionary<string, object?>
+                        {
+                            ["utterance_id"] = cmd.UtteranceId, ["buffered_bytes"] = bytes,
+                            ["min_commit_bytes"] = MinimumCommitBytes
+                        });
+                    }
+                    if (committing is null || socket is null)
                         continue;
 
                     try
@@ -2446,7 +2434,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         string? timedOutUid = resolvedUttId ?? cmd.UtteranceId;
                         ulong genSnap;
                         lock (_stateLock) genSnap = _connectionGeneration;
-                        await HandleSocketClosedAsync(socket, CurrentSocketGeneration(), isError: true).ConfigureAwait(false);
+                        await HandleSocketClosedAsync(socket, generation, isError: true).ConfigureAwait(false);
                         if (!string.IsNullOrEmpty(timedOutUid) && Volatile.Read(ref _stopped) == 0)
                             AsrCommitTimedOut?.Invoke(timedOutUid, null, genSnap, (_nowProvider() - commitAt) * 1000.0);
                     }
@@ -2459,7 +2447,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         EmitDiscards(failDiscards);
                         if (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
                             return;
-                        await HandleSocketClosedAsync(socket, CurrentSocketGeneration(), isError: true).ConfigureAwait(false);
+                        await HandleSocketClosedAsync(socket, generation, isError: true).ConfigureAwait(false);
                     }
                     catch
                     {
@@ -2473,56 +2461,35 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     break;
                 }
 
-                case OutboundCommandKind.CancelUtterance:
-                {
-                    lock (_stateLock)
-                    {
-                        _cancelledUtteranceIds.Add(cmd.UtteranceId);
-                        _locallyDiscardedUtteranceIds.Add(cmd.UtteranceId);
-                        if (_activeStreamingUtterance?.UtteranceId == cmd.UtteranceId)
-                        {
-                            _activeStreamingUtterance.Cancelled = true;
-                            _activeStreamingUtterance.Finalized = true;
-                            _activeStreamingUtterance.CompletedTcs.TrySetResult();
-                            _activeStreamingUtterance = null;
-                        }
-                    }
-
-                    IVoiceSocketAdapter? socket = GetOpenSocket();
-                    if (socket != null)
-                    {
-                        try
-                        {
-                            await socket.SendTextAsync("""{"type":"input_audio_buffer.clear"}""", ct).ConfigureAwait(false);
-                        }
-                        catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException)
-                        {
-                            if (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
-                                return;
-                            await HandleSocketClosedAsync(socket, CurrentSocketGeneration(), isError: true).ConfigureAwait(false);
-                        }
-                    }
+                case OutboundCommandKind.ClearBuffer:
+                    await ClearResidualAudioAsync(cmd.ClearGeneration, ct).ConfigureAwait(false);
                     break;
-                }
             }
         }
     }
 
-    private async Task SendPreRollWithReconnectRetryAsync(string utteranceId, byte[] preRoll, CancellationToken ct)
+    private async Task SendPreRollWithReconnectRetryAsync(VoiceOutbox outbox, string utteranceId, byte[] preRoll, CancellationToken ct)
     {
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            if (IsUtteranceCancelled(utteranceId))
-                return;
+            lock (_stateLock)
+                if (!outbox.OwnsStart(utteranceId) || _cancelledUtteranceIds.Contains(utteranceId) || Muted)
+                    return;
 
             IVoiceSocketAdapter socket = await EnsureConnectedAsync(ct).ConfigureAwait(false);
-            long gen = CurrentSocketGeneration();
-
+            long gen;
             lock (_stateLock)
             {
-                if (_cancelledUtteranceIds.Contains(utteranceId))
+                if (!outbox.OwnsStart(utteranceId) || _cancelledUtteranceIds.Contains(utteranceId) || Muted)
                     return;
-                _activeStreamingUtterance = new UtteranceContext(utteranceId);
+                if (!ReferenceEquals(socket, GetOpenSocketLocked()))
+                {
+                    if (attempt == 0)
+                        continue;
+                    throw new WebSocketException("Speech connection closed before pre-roll.");
+                }
+                gen = _socketGeneration;
+                _activeStreamingUtterance = new UtteranceContext(utteranceId, gen);
                 // PR #120 Round-2 P1: Register retrying UID on socket generation BEFORE send so BOTH
                 // ReceiveLoop and SendLoop HandleSocketClosedAsync exempt it during attempt==0 half-open recovery!
                 if (attempt == 0)
@@ -2546,7 +2513,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     byte[] slice = offset == 0 && length == preRoll.Length
                         ? preRoll
                         : preRoll.AsSpan(offset, length).ToArray();
-                    await SendAudioAppendAsync(socket, slice, ct).ConfigureAwait(false);
+                    if (!await AppendOwnedAudioAsync(socket, gen, utteranceId, slice, ct).ConfigureAwait(false))
+                        break;
                 }
                 // PR #120 Round-3 P1: Verify socket generation and active utterance context inside the SAME
                 // `_stateLock` BEFORE clearing `_retryingPreRollUid`! If ReceiveLoop closed the socket right
@@ -2570,7 +2538,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             _socketGeneration == gen &&
                             ReferenceEquals(_socket, socket) &&
                             socket.State == WebSocketState.Open;
-                        bool locallyDiscarded = _locallyDiscardedUtteranceIds.Contains(utteranceId);
+                        bool locallyDiscarded = !outbox.OwnsStart(utteranceId);
                         // PR #120 Round-4 P1: Retry ONLY on confirmed connection loss (!sameOpenSocket) for an
                         // utterance that was NOT semantically discarded by VAD/mute (ShortBurst/FarField/Cleared)!
                         if (!sameOpenSocket && !locallyDiscarded)
@@ -2587,7 +2555,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 await HandleSocketClosedAsync(socket, gen, isError: true, excludeRetryingUid: utteranceId).ConfigureAwait(false);
                 lock (_stateLock)
                 {
-                    if (!Muted && Volatile.Read(ref _stopped) == 0 && !_locallyDiscardedUtteranceIds.Contains(utteranceId))
+                    if (!Muted && Volatile.Read(ref _stopped) == 0 && outbox.OwnsStart(utteranceId))
                         _cancelledUtteranceIds.Remove(utteranceId);
                 }
                 continue;
@@ -2606,7 +2574,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         _retryingPreRollUid = null;
                         _retryingPreRollSocketGen = -1;
                     }
-                    if (!Muted && Volatile.Read(ref _stopped) == 0 && !_locallyDiscardedUtteranceIds.Contains(utteranceId))
+                    if (!Muted && Volatile.Read(ref _stopped) == 0 && outbox.OwnsStart(utteranceId))
                         _cancelledUtteranceIds.Remove(utteranceId);
                 }
             }
@@ -2620,6 +2588,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         _retryingPreRollSocketGen = -1;
                     }
                 }
+                await HandleSocketClosedAsync(socket, gen, isError: true).ConfigureAwait(false);
                 throw;
             }
         }
@@ -2640,6 +2609,17 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
             if (Volatile.Read(ref _stopped) != 0)
                 throw new OperationCanceledException(ct);
+
+            // The sender can see CloseReceived before the receive loop retires the old ACK ledger.
+            IVoiceSocketAdapter? stale;
+            long staleGeneration;
+            lock (_stateLock)
+            {
+                stale = _socket;
+                staleGeneration = _socketGeneration;
+            }
+            if (stale is not null)
+                await HandleSocketClosedAsync(stale, staleGeneration, isError: true).ConfigureAwait(false);
 
             SetConnectionState(VoiceConnectionState.Connecting);
 
@@ -3055,27 +3035,23 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
                 if (Volatile.Read(ref _running) != 0 && _outboundSenderOverride is null && !IsHybridPredictorLiveMode)
                 {
-                    if (_pendingCommitAck.TryDequeue(out var ctx))
+                    // Duplicate or quarantined ACKs must not advance the parallel live-audio FIFO.
+                    if (boundContext is not null && _pendingCommitAck.TryPeek(out var ctx) &&
+                        ctx.UtteranceId == boundContext.UtteranceId)
                     {
+                        _pendingCommitAck.Dequeue();
                         if (!string.IsNullOrWhiteSpace(ctx.ItemId) && ctx.ItemId != itemId)
                             _byItemId.Remove(ctx.ItemId);
                         ctx.ItemId = itemId;
                         ctx.ServerCommitted = true;
-                        ctx.Metrics ??= boundContext?.Metrics;
+                        ctx.Metrics ??= boundContext.Metrics;
                         if (!ctx.Cancelled && !ctx.Finalized)
                             _byItemId[itemId] = ctx;
                         else
                             _completedItemIds.Add(itemId);
                     }
-                    else if (_byItemId.TryGetValue(itemId, out var existing))
-                    {
-                        existing.ServerCommitted = true;
-                        existing.Metrics ??= boundContext?.Metrics;
-                    }
-                    else
-                    {
+                    else if (boundContext is null && !_byItemId.ContainsKey(itemId))
                         _completedItemIds.Add(itemId);
-                    }
                 }
             }
             CancelAllCts(evictedCts);
@@ -3772,6 +3748,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             try { await deadSocket.DisposeAsync().ConfigureAwait(false); } catch { /* ignore */ }
 
+            lock (_stateLock)
+                if (_socketGeneration != generation + 1 || _socket is not null || ConnectionState == VoiceConnectionState.Connecting)
+                    return;
             if (Volatile.Read(ref _stopped) != 0 || Volatile.Read(ref _running) == 0)
             {
                 SetConnectionState(VoiceConnectionState.Disconnected);
@@ -3929,8 +3908,6 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private void HandleMuteActivated()
     {
         Interlocked.Increment(ref _muteEpoch);
-        Channel<OutboundCommand>? outbound;
-        string? toCancel = null;
         List<(string Uid, SpeechDiscardReason Reason)>? muteDiscards = null;
         List<CancellationTokenSource>? muteDeadlineCancels = null;
         (Task Previous, TaskCompletionSource Gate)? muteClearSendSlot = null;
@@ -3945,7 +3922,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
             _localAudioLoopSpeaking = false;
             _localAudioLoopTrailingSilenceMs = 0.0;
             _localAudioLoopUtteranceMetrics = null;
-            outbound = _activeOutboundChannel;
+            if (_activeOutbox is { } outbox)
+                DiscardUnsentLocked(outbox, SpeechDiscardReason.Cleared, ref muteDiscards);
 
             var cancelledChainUids = CancelAllActiveContinuationChainsLocked(
                 SpeechDiscardReason.Cleared,
@@ -3960,7 +3938,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
             // PR #125 R1/R2/R3 P1 #4: Reserve an ordered `input_audio_buffer.clear` on `_directSendTail`
             // STRICTLY when this client sends audio via `_directSendTail` (Direct mode or HybridPredictorLiveMode),
-            // never racing against legacy non-predictor `outbound` Channel writes!
+            // never racing against the native voice outbox.
             bool usesDirectSendTail = _outboundSenderOverride is not null || IsHybridPredictorLiveMode || Volatile.Read(ref _running) == 0;
             if (usesDirectSendTail && _hybridVad is not null && ConnectionState == VoiceConnectionState.Ready)
             {
@@ -3968,32 +3946,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 muteClearSendSlot = ReserveDirectSendSlotLocked();
             }
 
-            if (_currentAudioUtteranceId != null)
-            {
-                toCancel = _currentAudioUtteranceId;
-                _cancelledUtteranceIds.Add(toCancel);
-                _locallyDiscardedUtteranceIds.Add(toCancel);
-                if (!cancelledChainUids.Contains(toCancel))
-                    QueueDiscardLocked(ref muteDiscards, toCancel, SpeechDiscardReason.Cleared);
-                _currentAudioUtteranceId = null;
-            }
-
-            if (_activeStreamingUtterance is { } active)
-            {
-                toCancel ??= active.UtteranceId;
-                _cancelledUtteranceIds.Add(active.UtteranceId);
-                _locallyDiscardedUtteranceIds.Add(active.UtteranceId);
-                QueueDiscardLocked(ref muteDiscards, active.UtteranceId, SpeechDiscardReason.Cleared);
-                active.Cancelled = true;
-                active.Finalized = true;
-                active.CompletedTcs.TrySetResult();
-                _activeStreamingUtterance = null;
-            }
-
             if (!string.IsNullOrEmpty(_retryingPreRollUid))
             {
-                _cancelledUtteranceIds.Add(_retryingPreRollUid);
-                _locallyDiscardedUtteranceIds.Add(_retryingPreRollUid);
                 QueueDiscardLocked(ref muteDiscards, _retryingPreRollUid, SpeechDiscardReason.Cleared);
                 _retryingPreRollUid = null;
                 _retryingPreRollSocketGen = -1;
@@ -4027,9 +3981,6 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 }
             });
         }
-
-        if (toCancel != null && outbound != null)
-            outbound.Writer.TryWrite(new OutboundCommand(OutboundCommandKind.CancelUtterance, toCancel, null));
     }
 
     private void CancelAllUtterancesAndClearPreRoll(SpeechDiscardReason? explicitReason = null)
@@ -4042,6 +3993,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
         lock (_stateLock)
         {
             ClearPreRollLocked();
+            if (_activeOutbox is { } outbox)
+                DiscardUnsentLocked(outbox, reason, ref discards);
             QueueDiscardLocked(ref discards, _currentAudioUtteranceId, reason);
             _currentAudioUtteranceId = null;
             if (!string.IsNullOrEmpty(_retryingPreRollUid))
@@ -5727,6 +5680,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 lock (_stateLock)
                 {
                     isIdle = _socket != null &&
+                             _activeOutbox?.HasWork != true &&
                              _activeStreamingUtterance == null &&
                              _currentAudioUtteranceId == null &&
                              !_serverVadSpeechActive &&
@@ -5782,7 +5736,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         StartUtterance,
         AppendAudio,
         CommitUtterance,
-        CancelUtterance
+        ClearBuffer
     }
 
     private readonly record struct OutboundCommand(
@@ -5792,7 +5746,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
         SpeechUtteranceMetrics? Metrics = null,
         PartialASRShadowSnapshot? ShadowSnapshot = null,
         SmartTurnProbeResult? SmartTurnProbe = null,
-        double? EndpointLatencyMs = null);
+        double? EndpointLatencyMs = null,
+        long ClearGeneration = 0);
 
     private sealed record CommittedTurnContext(
         string UtteranceId,
@@ -5961,9 +5916,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
     }
 
-    private sealed class UtteranceContext(string utteranceId)
+    private sealed class UtteranceContext(string utteranceId, long socketGeneration)
     {
         public string UtteranceId { get; } = utteranceId;
+        public long SocketGeneration { get; } = socketGeneration;
+        public int AppendedBytes { get; set; }
         public string? ItemId { get; set; }
         public SpeechUtteranceMetrics? Metrics { get; set; }
         public StreamingPartialTranscriptBuffer PartialBuffer;
