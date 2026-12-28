@@ -1023,8 +1023,9 @@ public static class FullDuplexVoiceTests
                 "Mute during a blocked pre-roll sends a non-droppable clear before the next UID, even at EOF");
         }
 
-        foreach (bool failClear in new[] { false, true })
+        foreach (var failure in new[] { "none", "write", "disconnect" })
         {
+            bool failClear = failure != "none";
             var sockets = new List<FakeVoiceSocket>();
             var discards = new ConcurrentQueue<SpeechDiscardReason>();
             var shortTurn = Utterance(4, 44);
@@ -1036,10 +1037,11 @@ public static class FullDuplexVoiceTests
                     switch (m.GetProperty("type").GetString())
                     {
                         case "session.update": s.EnqueueServer(SessionUpdatedJson); break;
-                        case "input_audio_buffer.clear" when failClear: throw new WebSocketException("Simulated clear failure");
+                        case "input_audio_buffer.clear" when failure == "write": throw new WebSocketException("Simulated clear failure");
+                        case "input_audio_buffer.clear" when failure == "disconnect": s.SimulateServerIdleClose(); break;
                         case "input_audio_buffer.commit": Final(s, $"valid{s.CommitCount}"); break;
                     }
-                });
+                }) { AutoClearAck = !failClear };
                 sockets.Add(socket);
                 return socket;
             }, turnDetector: new MarkedTurnDetector());
@@ -1051,7 +1053,7 @@ public static class FullDuplexVoiceTests
                   sockets.Count == (failClear ? 2 : 1) && sockets.Sum(s => s.CommitCount) == 1 &&
                   (!failClear || (clear == sent.Count - 1 && sockets[1].GetAllAppendedAudio().SequenceEqual(validTurn))) &&
                   discards.SequenceEqual([SpeechDiscardReason.CommitFailed]),
-                $"A 3840-byte turn cannot commit; {(failClear ? "a failed clear forces a fresh socket" : "the residual buffer clears")} before the 4800-byte boundary turn");
+                $"A 3840-byte turn cannot commit; clear failure={failure} keeps residual audio out of the 4800-byte boundary turn");
         }
 
         var events = new ConcurrentQueue<VoiceTranscriptEvent>();
@@ -1073,6 +1075,75 @@ public static class FullDuplexVoiceTests
         await paired.RunAsync(FiniteChunks([Utterance(6, 66), Utterance(6, 77)]), CancellationToken.None).WaitAsync(timeout);
         check(events.Select(e => e.Text).SequenceEqual(["a", "b"]) && events.Select(e => e.UtteranceId).SequenceEqual(ids),
             "Duplicate live ACK A never consumes a second UID while both completions are delayed");
+
+        var failedFirst = new FakeVoiceSocket((s, m) =>
+        {
+            if (m.GetProperty("type").GetString() == "session.update")
+                s.EnqueueServer(SessionUpdatedJson);
+            if (m.GetProperty("type").GetString() == "input_audio_buffer.commit" && s.CommitCount == 2)
+            {
+                s.EnqueueServer("""{"type":"conversation.item.input_audio_transcription.failed","item_id":"failed_a"}""");
+                Final(s, "survivor_b");
+            }
+        });
+        using var afterFailure = new PersistentVoiceClient(() => failedFirst, turnDetector: new MarkedTurnDetector());
+        var failedIds = new ConcurrentQueue<string>();
+        var received = new ConcurrentQueue<VoiceTranscriptEvent>();
+        afterFailure.SpeechStarted += failedIds.Enqueue;
+        afterFailure.TranscriptReceived += e => { if (e.IsFinal) received.Enqueue(e); };
+        await afterFailure.RunAsync(FiniteChunks([Utterance(6, 22), Utterance(6, 33)]), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(8));
+        check(received.Count == 1 && received.Single().UtteranceId == failedIds.Last() && received.Single().Text == "survivor_b",
+            "Pre-ACK failure A retires its live context without stranding the ACK or Final for B");
+
+        var clearSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fenced = new FakeVoiceSocket((s, m) =>
+        {
+            switch (m.GetProperty("type").GetString())
+            {
+                case "session.update": s.EnqueueServer(SessionUpdatedJson); break;
+                case "input_audio_buffer.clear": clearSent.TrySetResult(); break;
+                case "input_audio_buffer.commit": Final(s, "clean_b"); break;
+            }
+        }) { AutoClearAck = false };
+        using var guarded = new PersistentVoiceClient(() => fenced, turnDetector: new MarkedTurnDetector());
+        var live = new ConcurrentQueue<VoiceTranscriptEvent>();
+        guarded.TranscriptReceived += live.Enqueue;
+        var fencedRun = guarded.RunAsync(FiniteChunks([Utterance(4, 22), Utterance(6, 33)]), CancellationToken.None);
+        await clearSent.Task.WaitAsync(timeout);
+        ulong gen = guarded.CurrentConnectionGeneration;
+        const string cleared = """{"type":"input_audio_buffer.cleared"}""";
+        guarded.HandleServerEventJson(cleared, gen - 1);
+        guarded.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.delta","item_id":"late_a","delta":"old"}""", gen);
+        await Task.Delay(40);
+        bool waitedForAck = fenced.SentSnapshot.Last().GetProperty("type").GetString() == "input_audio_buffer.clear";
+        guarded.HandleServerEventJson(cleared, gen);
+        await fencedRun.WaitAsync(timeout);
+        check(waitedForAck && live.All(e => e.Text != "old") && live.Single(e => e.IsFinal).Text == "clean_b",
+            "A stale clear ACK and a late partial cannot cross the same-generation clear fence into B");
+
+        var commitStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var commitSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var posted = new FakeVoiceSocket((s, m) =>
+        {
+            if (m.GetProperty("type").GetString() == "session.update")
+                s.EnqueueServer(SessionUpdatedJson);
+            if (m.GetProperty("type").GetString() == "input_audio_buffer.commit")
+                commitStarted.TrySetResult();
+        }) { CommitGate = commitSent.Task };
+        using var postedClient = new PersistentVoiceClient(() => posted, turnDetector: new MarkedTurnDetector());
+        var committedFinals = new ConcurrentQueue<VoiceTranscriptEvent>();
+        postedClient.TranscriptReceived += e => { if (e.IsFinal) committedFinals.Enqueue(e); };
+        var postedRun = postedClient.RunAsync(FiniteChunks([Utterance(6, 44)]), CancellationToken.None);
+        await commitStarted.Task.WaitAsync(timeout);
+        postedClient.Muted = true;
+        postedClient.Muted = false;
+        commitSent.TrySetResult();
+        Final(posted, "posted");
+        await postedRun.WaitAsync(timeout);
+        check(posted.CommitCount == 1 && committedFinals.Single().Text == "posted" &&
+              posted.SentSnapshot.All(m => m.GetProperty("type").GetString() != "input_audio_buffer.clear"),
+            "A mute after the commit has reached the socket does not clear or steal its pending Final");
     }
 
     private sealed class MarkedTurnDetector : IAcousticTurnDetector
@@ -1254,6 +1325,8 @@ public static class FullDuplexVoiceTests
 
         public bool CloseCalled => Volatile.Read(ref _closed) != 0;
         public Task? AppendGate { get; init; }
+        public Task? CommitGate { get; init; }
+        public bool AutoClearAck { get; init; } = true;
 
         public IReadOnlyList<JsonElement> SentSnapshot
         {
@@ -1304,8 +1377,12 @@ public static class FullDuplexVoiceTests
             }
 
             _onSend?.Invoke(this, clone);
+            if (AutoClearAck && clone.GetProperty("type").GetString() == "input_audio_buffer.clear")
+                EnqueueServer("""{"type":"input_audio_buffer.cleared"}""");
             if (AppendGate is not null && clone.GetProperty("type").GetString() == "input_audio_buffer.append")
                 return AppendGate.WaitAsync(ct);
+            if (CommitGate is not null && clone.GetProperty("type").GetString() == "input_audio_buffer.commit")
+                return CommitGate.WaitAsync(ct);
             return Task.CompletedTask;
         }
 

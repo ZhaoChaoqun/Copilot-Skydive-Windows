@@ -9,6 +9,14 @@ public sealed partial class PersistentVoiceClient
     private const int PendingAudioLimit = 120 * ChunkBytes40ms;
     private const int MinimumCommitBytes = SampleRate * sizeof(short) / 10;
 
+    private sealed class ResidualClear(long generation)
+    {
+        public long Generation { get; } = generation;
+        public bool Sent { get; set; }
+        public TaskCompletionSource Acknowledged { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
     // One reader, one capture producer. Only the wake-up is coalescible, never audio or control records.
     // All queue mutations share _stateLock with mute, connection ownership and the commit ledger.
     private sealed class VoiceOutbox(object stateLock)
@@ -20,9 +28,9 @@ public sealed partial class PersistentVoiceClient
         });
         private readonly LinkedList<OutboundCommand> _pending = new();
         private int _bytes;
-        private long? _clearGeneration;
+        public ResidualClear? PendingClear { get; private set; }
 
-        public bool HasWork => _pending.Count != 0 || _clearGeneration.HasValue;
+        public bool HasWork => _pending.Count != 0 || PendingClear is not null;
         public bool OwnsStart(string uid) =>
             _pending.First?.Value is { Kind: OutboundCommandKind.StartUtterance } first && first.UtteranceId == uid;
 
@@ -30,8 +38,14 @@ public sealed partial class PersistentVoiceClient
 
         public void RequireClear(long generation)
         {
-            _clearGeneration = generation;
+            PendingClear ??= new ResidualClear(generation);
             _wake.Writer.TryWrite(0);
+        }
+
+        public void FinishClear()
+        {
+            PendingClear?.Finished.TrySetResult();
+            PendingClear = null;
         }
 
         public string? OldestOverBudget => _bytes > PendingAudioLimit
@@ -87,10 +101,9 @@ public sealed partial class PersistentVoiceClient
                     LinkedListNode<OutboundCommand>? sending = null;
                     lock (stateLock)
                     {
-                        if (_clearGeneration is { } generation)
+                        if (PendingClear is { } clear)
                         {
-                            _clearGeneration = null;
-                            command = new OutboundCommand(OutboundCommandKind.ClearBuffer, string.Empty, null, ClearGeneration: generation);
+                            command = new OutboundCommand(OutboundCommandKind.ClearBuffer, string.Empty, null, Clear: clear);
                         }
                         else if (_pending.First is { } first)
                         {
@@ -187,14 +200,16 @@ public sealed partial class PersistentVoiceClient
         string uid, byte[] payload, CancellationToken ct)
     {
         UtteranceContext? owner;
+        Task write;
         lock (_stateLock)
         {
             owner = _activeStreamingUtterance;
             if (owner is null || owner.UtteranceId != uid || owner.SocketGeneration != generation ||
                 generation != _socketGeneration || !ReferenceEquals(socket, _socket) || Muted)
                 return false;
+            write = SendAudioAppendAsync(socket, payload, ct);
         }
-        await SendAudioAppendAsync(socket, payload, ct).ConfigureAwait(false);
+        await write.ConfigureAwait(false);
         lock (_stateLock)
         {
             if (_activeStreamingUtterance != owner || generation != _socketGeneration || !ReferenceEquals(socket, _socket))
@@ -204,28 +219,44 @@ public sealed partial class PersistentVoiceClient
         }
     }
 
-    private async Task ClearResidualAudioAsync(long generation, CancellationToken ct)
+    // Surface even a synchronous adapter failure through the same rollback path after leaving _stateLock.
+    private static async Task WriteLiveCommitAsync(IVoiceSocketAdapter socket, CancellationToken ct) =>
+        await socket.SendTextAsync("""{"type":"input_audio_buffer.commit"}""", ct).ConfigureAwait(false);
+
+    private async Task ClearResidualAudioAsync(VoiceOutbox outbox, ResidualClear clear, CancellationToken ct)
     {
-        IVoiceSocketAdapter? socket;
-        lock (_stateLock)
-            socket = generation == _socketGeneration ? GetOpenSocketLocked() : null;
-        if (socket is null)
-            return;
+        IVoiceSocketAdapter? socket = null;
         try
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            deadline.CancelAfter(HandshakeTimeout);
-            await socket.SendTextAsync("""{"type":"input_audio_buffer.clear"}""", deadline.Token).ConfigureAwait(false);
+            deadline.CancelAfter(TimeSpan.FromSeconds(3));
+            Task write;
+            lock (_stateLock)
+            {
+                socket = clear.Generation == _socketGeneration ? GetOpenSocketLocked() : null;
+                if (socket is null || outbox.PendingClear != clear)
+                    return;
+                clear.Sent = true;
+                write = socket.SendTextAsync("""{"type":"input_audio_buffer.clear"}""", deadline.Token);
+            }
+            await write.ConfigureAwait(false);
+            await clear.Acknowledged.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException or OperationCanceledException)
+        catch (Exception ex) when (ex is WebSocketException or IOException or InvalidOperationException or OperationCanceledException)
         {
-            if (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
+            if (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0 || socket is null)
                 return;
             _telemetry.RecordEvent("voice.asr_residual_clear_failed", 0, new Dictionary<string, object?>
             {
-                ["socket_generation"] = generation, ["error"] = ex.GetType().Name
+                ["socket_generation"] = clear.Generation, ["error"] = ex.GetType().Name
             });
-            await HandleSocketClosedAsync(socket, generation, isError: true).ConfigureAwait(false);
+            await HandleSocketClosedAsync(socket, clear.Generation, isError: true).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_stateLock)
+                if (outbox.PendingClear == clear)
+                    outbox.FinishClear();
         }
     }
 }
