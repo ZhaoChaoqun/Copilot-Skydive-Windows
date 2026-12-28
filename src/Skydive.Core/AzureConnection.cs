@@ -21,7 +21,7 @@ public sealed class AzureConnection(
     public static Uri Responses => ResolveResponsesUri();
     public static Uri VoiceLive => ResolveVoiceLiveUri();
 
-    internal const string AccessDenied = "当前 Azure CLI 账号无法访问此服务，请用有资源权限的工作账号重新登录。";
+    internal const string AccessDenied = "当前微软账号无法访问此 Azure AI 服务。请用有资源权限的工作账号重新登录，或联系管理员授予 Cognitive Services OpenAI User 与 Cognitive Services User 权限。";
 
     /// <summary>
     /// Extracts the Azure resource host prefix from <c>AZURE_OPENAI_ENDPOINT</c>

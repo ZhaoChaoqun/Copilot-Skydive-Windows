@@ -29,6 +29,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package-tester-bundle.ps1 -Allo
 param(
     [string]$EnvFile = '',
     [string]$Endpoint = '',
+    [string]$TenantId = '',
     [string]$ApiKey = '',
     [string]$TranscriptionUrl = '',
     [string]$TranscriptionApiKey = '',
@@ -37,7 +38,8 @@ param(
     [string[]]$Runtimes = @('win-arm64', 'win-x64'),
     [string]$DotnetPath = '',
     [switch]$ReusePublished,
-    [switch]$AllowEntraOnly
+    [Alias('AllowEntraOnly')]
+    [switch]$EntraSso
 )
 
 Set-StrictMode -Version Latest
@@ -131,10 +133,12 @@ $config = Parse-DotEnvFile $sourceEnvFile
 
 # Apply optional env-var / parameter overrides (never echoing secrets)
 if (-not [string]::IsNullOrWhiteSpace($env:SKYDIVE_BUNDLE_ENDPOINT)) { $config['AZURE_OPENAI_ENDPOINT'] = $env:SKYDIVE_BUNDLE_ENDPOINT.Trim() }
+if (-not [string]::IsNullOrWhiteSpace($env:SKYDIVE_BUNDLE_TENANT_ID)) { $config['SKYDIVE_AZURE_TENANT_ID'] = $env:SKYDIVE_BUNDLE_TENANT_ID.Trim() }
 if (-not [string]::IsNullOrWhiteSpace($env:SKYDIVE_BUNDLE_API_KEY)) { $config['AZURE_OPENAI_API_KEY'] = $env:SKYDIVE_BUNDLE_API_KEY.Trim() }
 if (-not [string]::IsNullOrWhiteSpace($env:SKYDIVE_BUNDLE_TRANSCRIPTION_URL)) { $config['SKYDIVE_TRANSCRIPTION_URL'] = $env:SKYDIVE_BUNDLE_TRANSCRIPTION_URL.Trim() }
 if (-not [string]::IsNullOrWhiteSpace($env:SKYDIVE_BUNDLE_TRANSCRIPTION_API_KEY)) { $config['SKYDIVE_TRANSCRIPTION_API_KEY'] = $env:SKYDIVE_BUNDLE_TRANSCRIPTION_API_KEY.Trim() }
 if (-not [string]::IsNullOrWhiteSpace($Endpoint)) { $config['AZURE_OPENAI_ENDPOINT'] = $Endpoint.Trim() }
+if (-not [string]::IsNullOrWhiteSpace($TenantId)) { $config['SKYDIVE_AZURE_TENANT_ID'] = $TenantId.Trim() }
 if (-not [string]::IsNullOrWhiteSpace($ApiKey)) { $config['AZURE_OPENAI_API_KEY'] = $ApiKey.Trim() }
 if (-not [string]::IsNullOrWhiteSpace($TranscriptionUrl)) { $config['SKYDIVE_TRANSCRIPTION_URL'] = $TranscriptionUrl.Trim() }
 if (-not [string]::IsNullOrWhiteSpace($TranscriptionApiKey)) { $config['SKYDIVE_TRANSCRIPTION_API_KEY'] = $TranscriptionApiKey.Trim() }
@@ -149,14 +153,13 @@ if (-not $hasEndpoint) {
     throw "Missing AZURE_OPENAI_ENDPOINT. Supply -EnvFile <path> or -Endpoint <https://your-resource.cognitiveservices.azure.com>."
 }
 
-if (-not $hasApiKey -and -not $AllowEntraOnly) {
+if (-not $hasApiKey -and -not $EntraSso) {
     throw @"
-Missing AZURE_OPENAI_API_KEY for zero-login tester bundle!
-To package a zero-login bundle without putting secrets in git:
-  1) Copy `.env.example` to a local file OUTSIDE git (e.g. C:\temp\skydive-tester.env) and fill AZURE_OPENAI_ENDPOINT + a dedicated revocable AZURE_OPENAI_API_KEY, then run:
-     powershell -ExecutionPolicy Bypass -File scripts\package-tester-bundle.ps1 -EnvFile C:\temp\skydive-tester.env
-  2) Or set `$env:SKYDIVE_BUNDLE_API_KEY = "<revocable-test-key>"` and re-run this script.
-  3) Or pass `-AllowEntraOnly` to build an Entra-ID-only bundle (requires testers to run `az login`).
+Missing AZURE_OPENAI_API_KEY for key-bundled tester package!
+  - For Microsoft Entra ID browser SSO (recommended, zero API keys, no Azure CLI needed):
+    powershell -ExecutionPolicy Bypass -File scripts\package-tester-bundle.ps1 -EntraSso -TenantId <tenant-guid>
+  - For zero-login key-bundled package (dedicated revocable test key only):
+    `$env:SKYDIVE_BUNDLE_API_KEY = "<revocable-test-key>"; powershell -ExecutionPolicy Bypass -File scripts\package-tester-bundle.ps1
 "@
 }
 
@@ -182,7 +185,7 @@ $dotEnvContent = ($envLines -join "`r`n") + "`r`n"
 $authModeNote = if ($hasApiKey) {
     "本体验包已内置专用测试配置（同目录 .env），无需安装 .NET、无需安装 Azure CLI、无需登录或填写任何 Endpoint/Key。"
 } else {
-    "本体验包已预置 Endpoint（不含 API Key），需先安装 Azure CLI 并执行 az login（使用有该资源权限的工作账号）后使用。"
+    "本体验包已预置 Endpoint（零密钥分发），无需安装 .NET、无需安装 Azure CLI、无需手填任何 Endpoint/Key。首次语音/文本对话（或右键系统托盘图标点击「登录 / 切换微软账号」）会自动在浏览器弹出微软工作账号登录，登录一次后即自动加密缓存免重复登录。"
 }
 
 $readmeContent = @"
@@ -205,11 +208,11 @@ Copilot Skydive for Windows v$version — 体验与测试指南
    - 物理晃动鼠标或点击 : 随时抢回鼠标控制权并中断 Agent
 
 4. 常见问题
-   - 首次启动如弹出 Windows SmartScreen 提示，点击“更多信息” -> “仍要运行”。
-   - 如需反馈问题，可右键系统托盘 Skydive 图标 -> “打开日志与回放”，把最新的 replay-*.html 和 events-*.jsonl 发给开发同学即可。
+   - 首次启动如弹出 Windows SmartScreen 提示，点击「更多信息」 -> 「仍要运行」。
+   - 如需反馈问题，可右键系统托盘 Skydive 图标 -> 「打开日志与回放目录」，把最新的 replay-*.html 和 events-*.jsonl 发给开发同学即可。
 "@
 
-$modeLabel = if ($hasApiKey) { 'key-bundled' } else { 'entra-only' }
+$modeLabel = if ($hasApiKey) { 'key-bundled' } else { 'entra-browser-sso' }
 Write-Output "Packaging Copilot Skydive v$version ($modeLabel) from env source: $(if ($sourceEnvFile) { $sourceEnvFile } else { '<overrides>' })"
 Write-Output "Configured keys: [$($config.Keys -join ', ')] (Endpoint=$hasEndpoint, ApiKey=$hasApiKey, DedicatedSttKey=$hasSttKey)"
 

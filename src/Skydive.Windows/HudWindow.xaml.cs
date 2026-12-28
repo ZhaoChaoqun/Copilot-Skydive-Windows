@@ -231,8 +231,28 @@ public partial class HudWindow : Window
         _tray.ClearOverlaysRequested += () => Dispatcher.InvokeAsync(() => _ = _agentHost.ClearOverlaysAsync());
         _tray.OpenMemoryNotesRequested += () => Dispatcher.InvokeAsync(() => _agentHost.OpenMemoryNotesWindow());
         _tray.OpenLogsRequested += () => Dispatcher.InvokeAsync(() => _agentHost.OpenLogsAndReplayFolder());
+        _tray.SignInRequested += () => Dispatcher.InvokeAsync(async () => await HandleTraySignInAsync());
         _tray.OpenFullPanelRequested += () => Dispatcher.InvokeAsync(() => OpenPanel());
         _tray.ExitRequested += () => Dispatcher.InvokeAsync(Close);
+    }
+
+    private async Task HandleTraySignInAsync()
+    {
+        try
+        {
+            ShowAgentMessage("请在弹出的浏览器中登录微软工作账号…", isError: true);
+            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            await AzureCliSignIn.LoginAsync(cts.Token);
+            ShowAgentMessage("微软账号已登录，可以开始语音或文本对话。", isError: true);
+        }
+        catch (OperationCanceledException)
+        {
+            ShowAgentMessage("登录已超时或取消。", isError: true);
+        }
+        catch (Exception ex)
+        {
+            ShowAgentMessage($"登录失败：{ex.Message}", isError: true);
+        }
     }
 
     public void ApplyCaptureAffinity(bool capturable)

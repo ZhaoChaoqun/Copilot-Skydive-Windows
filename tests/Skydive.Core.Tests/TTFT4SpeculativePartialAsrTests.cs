@@ -136,7 +136,10 @@ public static class TTFT4SpeculativePartialAsrTests
                 _ => ValueTask.FromResult("entra-jwt"),
                 _ => null);
             var bearerHeaders = await bearerConn.GetWebSocketAuthHeadersAsync(CancellationToken.None);
-            bool authOk = apiKeyHeaders.TryGetValue("api-key", out string? ak) && ak == "sk-test-key" &&
+            bool tenantOk = SkydiveEnvConfig.ResolveAzureTenantId(_ => null) is null &&
+                            SkydiveEnvConfig.ResolveAzureTenantId(k => k == SkydiveEnvConfig.AzureTenantIdEnvVar ? " 11111111-2222-3333-4444-555555555555 " : null) == "11111111-2222-3333-4444-555555555555";
+            bool authOk = tenantOk &&
+                          apiKeyHeaders.TryGetValue("api-key", out string? ak) && ak == "sk-test-key" &&
                           sttFallbackHeaders.TryGetValue("api-key", out string? sak) && sak == "sk-test-key" &&
                           splitLlmHeaders.TryGetValue("api-key", out string? llmAk) && llmAk == "sk-llm-key" &&
                           splitAsrHeaders.TryGetValue("api-key", out string? asrAk) && asrAk == "sk-asr-key" &&

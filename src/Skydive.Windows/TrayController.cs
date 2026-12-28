@@ -75,6 +75,7 @@ public sealed class TrayController : IDisposable
     public event Action? ClearOverlaysRequested;
     public event Action? OpenMemoryNotesRequested;
     public event Action? OpenLogsRequested;
+    public event Action? SignInRequested;
     public event Action? OpenFullPanelRequested;
     public event Action? ExitRequested;
 
@@ -183,6 +184,9 @@ public sealed class TrayController : IDisposable
         var openLogsItem = new MenuItem { Header = "打开日志与回放目录" };
         openLogsItem.Click += (_, _) => OpenLogsRequested?.Invoke();
 
+        var signInItem = new MenuItem { Header = "登录 / 切换微软账号" };
+        signInItem.Click += (_, _) => SignInRequested?.Invoke();
+
         var openPanelItem = new MenuItem { Header = "打开完整面板" };
         openPanelItem.Click += (_, _) => OpenFullPanelRequested?.Invoke();
 
@@ -207,6 +211,7 @@ public sealed class TrayController : IDisposable
         _contextMenu.Items.Add(new Separator());
         _contextMenu.Items.Add(openMemoryNotesItem);
         _contextMenu.Items.Add(openLogsItem);
+        _contextMenu.Items.Add(signInItem);
         _contextMenu.Items.Add(openPanelItem);
         _contextMenu.Items.Add(new Separator());
         _contextMenu.Items.Add(exitItem);

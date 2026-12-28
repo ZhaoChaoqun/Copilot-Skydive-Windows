@@ -1,5 +1,3 @@
-using System.ComponentModel;
-using System.Diagnostics;
 using System.IO;
 using Azure.Core;
 using Azure.Identity;
@@ -9,9 +7,19 @@ namespace Skydive.Windows;
 
 internal static class AzureCliSignIn
 {
+    private const string TokenCacheName = "CopilotSkydiveEntraTokenCache";
     private static readonly TokenRequestContext Scope = new(["https://ai.azure.com/.default"]);
     private static readonly SemaphoreSlim TokenGate = new(1, 1);
+
     private static AccessToken? _cachedToken;
+    private static InteractiveBrowserCredential? _browserCredential;
+    private static AzureCliCredential? _cliCredential;
+    private static bool _preferBrowserCredential;
+
+    private static string AuthRecordPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "CopilotSkydive",
+        "entra-auth-record.json");
 
     public static void ClearCachedToken()
     {
@@ -20,7 +28,6 @@ internal static class AzureCliSignIn
 
     public static AzureConnection Connect()
     {
-        AzureCliCredential? credential = null;
         return new AzureConnection(async cancellation =>
         {
             if (_cachedToken is { } fast && fast.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
@@ -32,17 +39,50 @@ internal static class AzureCliSignIn
                 if (_cachedToken is { } hit && hit.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
                     return hit.Token;
 
-                EnsureCli();
-                credential ??= new AzureCliCredential(new AzureCliCredentialOptions { ProcessTimeout = TimeSpan.FromSeconds(30) });
-                var access = await credential.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
+                string? tenantId = SkydiveEnvConfig.ResolveAzureTenantId();
+                AuthenticationRecord? savedRecord = TryLoadAuthRecord(tenantId);
+
+                // 1. If the user has not explicitly switched to browser sign-in and has no saved browser record yet,
+                //    try existing local `az login` silently first so developers with Azure CLI get zero browser popups.
+                if (!_preferBrowserCredential && savedRecord is null && TryEnsureCli())
+                {
+                    try
+                    {
+                        var cliOpts = new AzureCliCredentialOptions { ProcessTimeout = TimeSpan.FromSeconds(15) };
+                        if (!string.IsNullOrWhiteSpace(tenantId))
+                            cliOpts.TenantId = tenantId;
+                        _cliCredential ??= new AzureCliCredential(cliOpts);
+                        var cliAccess = await _cliCredential.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
+                        _cachedToken = cliAccess;
+                        return cliAccess.Token;
+                    }
+                    catch (AuthenticationFailedException)
+                    {
+                        // Azure CLI not signed in, unavailable, or expired — fall through cleanly to native browser Entra sign-in.
+                    }
+                }
+
+                // 2. Built-in Microsoft Entra ID interactive browser sign-in with Windows DPAPI persistent token cache
+                //    (works with ZERO Azure CLI installation; reuses persisted AuthenticationRecord silently across restarts).
+                var browserCred = GetOrCreateBrowserCredential(tenantId, savedRecord);
+                if (savedRecord is null)
+                {
+                    AuthenticationRecord record = await browserCred.AuthenticateAsync(Scope, cancellation).ConfigureAwait(false);
+                    TrySaveAuthRecord(record);
+                    _browserCredential = CreateBrowserCredential(tenantId, record);
+                    browserCred = _browserCredential;
+                }
+
+                var access = await browserCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
                 _cachedToken = access;
+                _preferBrowserCredential = true;
                 return access.Token;
             }
-            catch (AuthenticationFailedException)
+            catch (AuthenticationFailedException ex)
             {
                 _cachedToken = null;
                 cancellation.ThrowIfCancellationRequested();
-                throw new AssistantException("Azure CLI 未能取得登录凭据。请在完整面板点“重新登录”，登录后重试。");
+                throw new AssistantException($"微软 Entra ID 登录失败：{ex.Message} 请在托盘菜单或完整面板点“重新登录”重试。");
             }
             finally
             {
@@ -51,48 +91,143 @@ internal static class AzureCliSignIn
         });
     }
 
+    /// <summary>
+    /// Explicitly opens the user's default browser for Microsoft Entra ID sign-in (no Azure CLI required),
+    /// persists the refreshed <see cref="AuthenticationRecord"/> and DPAPI MSAL token cache, and verifies access.
+    /// </summary>
     public static async Task LoginAsync(CancellationToken cancellation)
     {
-        ClearCachedToken();
-        EnsureCli();
-        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-            "/d /c az login --only-show-errors --output none")
-        {
-            WorkingDirectory = Environment.SystemDirectory,
-            UseShellExecute = false,
-            Environment = { ["AZURE_CORE_LOGIN_EXPERIENCE_V2"] = "off" }
-        };
+        await TokenGate.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
-            using var login = Process.Start(start) ?? throw new AssistantException("无法启动 Azure CLI。");
-            try
-            {
-                await login.WaitForExitAsync(cancellation);
-            }
-            catch (OperationCanceledException)
-            {
-                if (!login.HasExited) login.Kill(entireProcessTree: true);
-                throw;
-            }
-            if (login.ExitCode != 0)
-                throw new AssistantException("Azure CLI 登录未完成。请重试或在终端运行 az login。");
+            _cachedToken = null;
+            _browserCredential = null;
+            TryDeleteAuthRecord();
+
+            string? tenantId = SkydiveEnvConfig.ResolveAzureTenantId();
+            var freshCred = CreateBrowserCredential(tenantId, savedRecord: null);
+            AuthenticationRecord record = await freshCred.AuthenticateAsync(Scope, cancellation).ConfigureAwait(false);
+            TrySaveAuthRecord(record);
+
+            var persistedCred = CreateBrowserCredential(tenantId, record);
+            AccessToken access = await persistedCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
+            _browserCredential = persistedCred;
+            _cachedToken = access;
+            _preferBrowserCredential = true;
         }
-        catch (Win32Exception)
+        catch (AuthenticationFailedException ex)
         {
-            throw new AssistantException("无法控制 Azure CLI 登录窗口，请在终端运行 az login。");
+            _cachedToken = null;
+            cancellation.ThrowIfCancellationRequested();
+            throw new AssistantException($"微软账号登录未完成：{ex.Message}");
+        }
+        finally
+        {
+            TokenGate.Release();
         }
     }
 
-    private static void EnsureCli()
+    private static InteractiveBrowserCredential GetOrCreateBrowserCredential(
+        string? tenantId,
+        AuthenticationRecord? savedRecord)
+    {
+        if (_browserCredential is not null)
+            return _browserCredential;
+
+        _browserCredential = CreateBrowserCredential(tenantId, savedRecord);
+        return _browserCredential;
+    }
+
+    private static InteractiveBrowserCredential CreateBrowserCredential(
+        string? tenantId,
+        AuthenticationRecord? savedRecord)
+    {
+        var options = new InteractiveBrowserCredentialOptions
+        {
+            TokenCachePersistenceOptions = new TokenCachePersistenceOptions
+            {
+                Name = TokenCacheName
+            },
+            AuthenticationRecord = savedRecord,
+            DisableAutomaticAuthentication = false
+        };
+        if (!string.IsNullOrWhiteSpace(tenantId))
+            options.TenantId = tenantId;
+
+        return new InteractiveBrowserCredential(options);
+    }
+
+    private static AuthenticationRecord? TryLoadAuthRecord(string? expectedTenantId)
+    {
+        try
+        {
+            string path = AuthRecordPath;
+            if (!File.Exists(path))
+                return null;
+            using var stream = File.OpenRead(path);
+            AuthenticationRecord record = AuthenticationRecord.Deserialize(stream);
+            if (!string.IsNullOrWhiteSpace(expectedTenantId) &&
+                !string.Equals(record.TenantId, expectedTenantId, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            return record;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void TrySaveAuthRecord(AuthenticationRecord record)
+    {
+        try
+        {
+            string path = AuthRecordPath;
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+            string tmp = path + ".tmp";
+            using (var stream = File.Create(tmp))
+                record.Serialize(stream);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            // Non-fatal: MSAL token cache still works for the current session.
+        }
+    }
+
+    private static void TryDeleteAuthRecord()
+    {
+        try
+        {
+            string path = AuthRecordPath;
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch
+        {
+            // Ignore cleanup failures.
+        }
+    }
+
+    private static bool TryEnsureCli()
     {
         // Explorer may still have the PATH from before the user's CLI installation.
         var path = Environment.GetEnvironmentVariable("PATH") ?? "";
         static bool HasCli(string directory) => Path.IsPathFullyQualified(directory) &&
             (File.Exists(Path.Combine(directory, "az.cmd")) || File.Exists(Path.Combine(directory, "az.exe")));
-        if (path.Split(Path.PathSeparator).Any(HasCli)) return;
-        var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        if (path.Split(Path.PathSeparator).Any(HasCli))
+            return true;
+
+        var local = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Programs", "AzureCLI", "bin");
-        if (!HasCli(local)) throw new AssistantException("未找到 Azure CLI。请安装后重新打开助手。");
+        if (!HasCli(local))
+            return false;
+
         Environment.SetEnvironmentVariable("PATH", path + Path.PathSeparator + local);
+        return true;
     }
 }

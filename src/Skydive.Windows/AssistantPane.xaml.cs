@@ -66,11 +66,11 @@ public partial class AssistantPane : UserControl, IDisposable
     {
         ResetConversation();
         _connection = null;
-        using var run = Begin("请在 Azure CLI 登录窗口选择工作账号…");
+        using var run = Begin("请在浏览器窗口选择微软工作账号登录…");
         try
         {
             await AzureCliSignIn.LoginAsync(run.Token);
-            if (_operation == run) Status.Text = "Azure CLI 已登录，可以打字或开启语音对话。";
+            if (_operation == run) Status.Text = "微软账号已登录，可以打字或开启语音对话。";
         }
         catch (OperationCanceledException) when (run.IsCancellationRequested) { }
         catch (AssistantException error)

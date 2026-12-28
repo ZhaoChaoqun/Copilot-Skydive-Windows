@@ -20,6 +20,7 @@ public static class SkydiveEnvConfig
 {
     public const string AzureEndpointEnvVar = "AZURE_OPENAI_ENDPOINT";
     public const string AzureApiKeyEnvVar = "AZURE_OPENAI_API_KEY";
+    public const string AzureTenantIdEnvVar = "SKYDIVE_AZURE_TENANT_ID";
     public const string TerraModelEnvVar = "SKYDIVE_TERRA_MODEL";
     public const string TerraMaxOutputTokensEnvVar = "SKYDIVE_TERRA_MAX_OUTPUT_TOKENS";
     public const string TranscriptionModelEnvVar = "SKYDIVE_TRANSCRIPTION_MODEL";
@@ -348,6 +349,13 @@ public static class SkydiveEnvConfig
     {
         envReader ??= GetValue;
         string? raw = envReader(AzureApiKeyEnvVar);
+        return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+    }
+
+    public static string? ResolveAzureTenantId(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(AzureTenantIdEnvVar);
         return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
     }
 

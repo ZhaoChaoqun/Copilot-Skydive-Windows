@@ -20,7 +20,7 @@
             </StackPanel>
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                 <Button x:Name="LoginButton" Content="重新登录" Click="Login" Margin="0,0,8,0"
-                        ToolTip="清空本地会话并运行 az login。已有登录时无需点击。" />
+                        ToolTip="在浏览器中重新登录微软 Entra ID 工作账号（无需安装 Azure CLI）。" />
                 <Button x:Name="ResetButton" Content="新对话" Click="Reset" />
             </StackPanel>
         </Grid>
