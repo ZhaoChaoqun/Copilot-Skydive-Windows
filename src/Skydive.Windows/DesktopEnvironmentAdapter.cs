@@ -240,6 +240,9 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     public StreamThumbnailSample? GetLatestStreamThumbnail() =>
         CaptureService.GetLatestStreamThumbnailSample(CaptureService.TargetMonitorHandle);
 
+    public ValueTask<StreamThumbnailSample?> SampleMotionThumbnailAsync(CancellationToken ct) =>
+        CaptureService.SampleMotionThumbnailAsync(ct);
+
     public uint GetLastInputTick() => Actions.GetLastInputTick();
     internal OwnWindowInput OwnInput => _mouseHookMonitor.OwnInput;
     public bool TryConsumeOwnUiInputTick(uint tick) => _mouseHookMonitor.IsRunning && OwnInput.TryConsume(tick);

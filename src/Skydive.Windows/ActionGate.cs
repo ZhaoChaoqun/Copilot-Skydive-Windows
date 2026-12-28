@@ -529,7 +529,7 @@ public sealed class ActionGate
         }
     }
 
-    private static bool IsWin32PasswordFocus(uint threadId)
+    internal static bool IsWin32PasswordFocus(uint threadId)
     {
         var info = new GUITHREADINFO { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
         if (!GetGUIThreadInfo(threadId, ref info) || info.hwndFocus == 0)

@@ -9,7 +9,6 @@ public static class AgentLoopAndStorageTests
 {
     private static readonly byte[] CleanJpegA = [0xFF, 0xD8, 0xAA, 0x01, 0xFF, 0xD9];
     private static readonly byte[] CleanJpegB = [0xFF, 0xD8, 0xBB, 0x02, 0xFF, 0xD9];
-    private static readonly byte[] CrosshairJpegMarker = [0xFF, 0xD8, 0xCC, 0x99, 0xFF, 0xD9];
 
     public static async Task RunAsync(Action<bool, string> check)
     {
@@ -38,21 +37,13 @@ public static class AgentLoopAndStorageTests
         var memory = new VFSMemoryStore(Path.Combine(tempDir.Path, "memory"));
         using var telemetry = new TelemetryLogger(Path.Combine(tempDir.Path, "telemetry"), saveFrames: true, sessionId: "loop1");
 
-        var crosshairCalls = new List<(double X, double Y, int W, int H)>();
-        byte[] Annotate(byte[] jpeg, int w, int h, double x, double y)
-        {
-            crosshairCalls.Add((x, y, w, h));
-            return CrosshairJpegMarker.ToArray();
-        }
-
         var model = new FakeModelClient(
             (_, _) => Task.FromResult("move 100,200\nclick left\n"),
             (_, _) => Task.FromResult("say \"Clicked the submit button.\"\ndone\n"));
 
         using var session = new AgentSession(
             model, wire, desktop, overlay, telemetry, archive, memory,
-            new AgentSessionOptions { MaxStepsPerTurn = 8, PointerMarkerEnabled = true },
-            crosshairAnnotator: Annotate,
+            new AgentSessionOptions { MaxStepsPerTurn = 8 },
             clock: clock.Now);
 
         var sayEvents = new List<string>();
@@ -74,16 +65,11 @@ public static class AgentLoopAndStorageTests
               model.Requests[1].UserText.Contains("[WIRE_RESULTS]", StringComparison.Ordinal),
             "continuation turn passes [WIRE_RESULTS] and IsContinuation=true");
 
-        check(crosshairCalls.Count == 1 && crosshairCalls[0] == (100, 200, 1280, 720),
-            "crosshair annotator invoked at landed click image point");
-
-        check(model.Requests[1].Images.Count == 1 &&
-              model.Requests[1].Images[0].Jpeg.SequenceEqual(CrosshairJpegMarker),
-            "continuation image contains crosshair-annotated JPEG");
-
         var archivedPost = archive.RecallFrames(new RecallScreenAction("frames", FrameNumbers: [2]));
-        check(archivedPost.Count == 1 && !archivedPost[0].Jpeg.SequenceEqual(CrosshairJpegMarker),
-            "clean archived post-action frame is not mutated by crosshair annotator");
+        check(archivedPost.Count == 1 && model.Requests[1].Images.Count == 1 &&
+              model.Requests[1].Images[0].Jpeg.SequenceEqual(CleanJpegB) &&
+              archivedPost[0].Jpeg.SequenceEqual(model.Requests[1].Images[0].Jpeg),
+            "The model and archive receive the exact same original post-action JPEG");
 
         check(overlay.CursorCalls.Count == 2 &&
               overlay.CursorCalls[0].ClickPulse == false &&

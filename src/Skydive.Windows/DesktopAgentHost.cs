@@ -1219,7 +1219,6 @@ public sealed class DesktopAgentHost : IDisposable
                     AllowDesktopControl = _desktopControlEnabled,
                     EnableAutoCaptureOnTurnStart = true
                 },
-                crosshairAnnotator: ScreenCaptureService.DrawCrosshairOnJpeg,
                 memoryConsolidator: _memoryConsolidator,
                 cloudDecision: _qaConfig is null && _telemetryEnabled
                     ? CloudDecisionSidecar.FromEnvironment(AzureCliSignIn.Connect(cachedOnly: true), sink, _desktop.TryGetDecisionApp)

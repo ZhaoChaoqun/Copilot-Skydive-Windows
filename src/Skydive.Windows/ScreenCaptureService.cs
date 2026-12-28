@@ -7,18 +7,6 @@ using Windows.Graphics.Capture;
 using Windows.Graphics.DirectX;
 using Windows.Graphics.DirectX.Direct3D11;
 using WinRT;
-using WpfBrush = System.Windows.Media.SolidColorBrush;
-using WpfColor = System.Windows.Media.Color;
-using WpfDrawingVisual = System.Windows.Media.DrawingVisual;
-using WpfPen = System.Windows.Media.Pen;
-using WpfPixelFormats = System.Windows.Media.PixelFormats;
-using WpfPoint = System.Windows.Point;
-using WpfRect = System.Windows.Rect;
-using WpfBitmapCacheOption = System.Windows.Media.Imaging.BitmapCacheOption;
-using WpfBitmapFrame = System.Windows.Media.Imaging.BitmapFrame;
-using WpfBitmapImage = System.Windows.Media.Imaging.BitmapImage;
-using WpfJpegBitmapEncoder = System.Windows.Media.Imaging.JpegBitmapEncoder;
-using WpfRenderTargetBitmap = System.Windows.Media.Imaging.RenderTargetBitmap;
 using WinRtAlphaMode = global::Windows.Graphics.Imaging.BitmapAlphaMode;
 using WinRtBitmapEncoder = global::Windows.Graphics.Imaging.BitmapEncoder;
 using WinRtBitmapInterpolationMode = global::Windows.Graphics.Imaging.BitmapInterpolationMode;
@@ -86,6 +74,62 @@ public sealed class ScreenCaptureService : IDisposable
 
     public StreamThumbnailSample? GetLatestStreamThumbnailSample(nint? targetMonitorHandle = null, double maxAgeSeconds = 2.0) =>
         _thumbnailBuffer.GetLatestSample(targetMonitorHandle, maxAgeSeconds: maxAgeSeconds);
+
+    // A frame-arrival callback only signals the pool. Drain it on demand while a rapid-key
+    // settle is active; never start a capture session, wait for a frame or encode a JPEG here.
+    internal async ValueTask<StreamThumbnailSample?> SampleMotionThumbnailAsync(CancellationToken ct)
+    {
+        if (!_captureLock.Wait(0, ct))
+            return null;
+        Direct3D11CaptureFrame? frame = null;
+        try
+        {
+            long revision = Volatile.Read(ref _desktopRevision);
+            if (_framePool is not { } pool || _sessionClosed || _poolRevision != revision || !ActionGate.HasInteractiveDesktop())
+                return null;
+            var target = ResolveCaptureTarget();
+            if (target.IsMonitor != _activeTargetIsMonitor || target.TargetHandle != _activeTargetHandle ||
+                target.MonitorHandle != _thumbnailBuffer.DisplayHandle)
+                return null;
+
+            DrainAvailableFrames(pool, ref frame);
+            lock (_signalLock)
+            {
+                VerifyDesktopRevision(revision, ct);
+                if (_cachedPixels is not { } last)
+                    return null;
+                if (frame is null || frame.SystemRelativeTime.TotalSeconds <= last.CapturedAt)
+                {
+                    _thumbnailBuffer.RecordIdleHeartbeat();
+                    return _thumbnailBuffer.GetLatestSample(target.MonitorHandle);
+                }
+                // The probe just consumed newer damage. If copying it times out, a
+                // subsequent normal capture must not return the pre-action bitmap.
+                _cachedPixels = null;
+            }
+
+            var pixels = await CopyWgcFrameLockedAsync(pool, frame, ct).ConfigureAwait(false);
+            if (!ActionGate.HasInteractiveDesktop())
+                return null;
+            byte[] luma = ComputeLumaThumbnail(pixels.Bgra, pixels.Width, pixels.Height);
+            lock (_signalLock)
+            {
+                VerifyDesktopRevision(revision, ct);
+                _cachedPixels = pixels;
+                return _thumbnailBuffer.RecordFrame(luma, pixels.CapturedAt);
+            }
+        }
+        catch (COMException)
+        {
+            DisposeSessionLocked();
+            return null; // The normal capture path can rebuild WGC or fall back to GDI.
+        }
+        finally
+        {
+            frame?.Dispose();
+            _captureLock.Release();
+        }
+    }
 
     internal void InvalidateDesktopFrames()
     {
@@ -741,41 +785,6 @@ public sealed class ScreenCaptureService : IDisposable
         return combined;
     }
 
-    public static byte[] DrawCrosshairOnJpeg(byte[] jpeg, int width, int height, double imgX, double imgY)
-    {
-        if (jpeg is null || jpeg.Length == 0)
-            throw new ArgumentException("JPEG buffer cannot be empty.", nameof(jpeg));
-
-        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
-            return RenderCrosshairCore(jpeg, width, height, imgX, imgY);
-
-        byte[]? result = null;
-        Exception? failure = null;
-        var thread = new Thread(() =>
-        {
-            try
-            {
-                result = RenderCrosshairCore(jpeg, width, height, imgX, imgY);
-            }
-            catch (Exception ex)
-            {
-                failure = ex;
-            }
-        })
-        {
-            IsBackground = true,
-            Name = "Skydive.CrosshairRenderer"
-        };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        thread.Join();
-
-        if (failure is not null)
-            throw new InvalidOperationException("Failed to draw crosshair on JPEG.", failure);
-
-        return result ?? jpeg;
-    }
-
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -899,11 +908,13 @@ public sealed class ScreenCaptureService : IDisposable
             lock (_signalLock)
             {
                 VerifyDesktopRevision(revision, ct);
+                bool reused = _cachedPixels is { } last && ReferenceEquals(last.Bgra, pixels.Value.Bgra);
                 if (_session is not null)
                     _cachedPixels = pixels;
                 if (!_thumbnailBuffer.IsRunning || _thumbnailBuffer.DisplayHandle != target.MonitorHandle)
                     _thumbnailBuffer.Start(target.MonitorHandle, excludedSelf: true);
-                _thumbnailBuffer.RecordFrame(luma);
+                if (!reused)
+                    _thumbnailBuffer.RecordFrame(luma, pixels.Value.CapturedAt);
             }
 
             return new RawCaptureResult(
@@ -992,6 +1003,34 @@ public sealed class ScreenCaptureService : IDisposable
         return cached ?? throw new InvalidOperationException("WGC capture pool did not produce an initial frame.");
     }
 
+    private static int DrainAvailableFrames(Direct3D11CaptureFramePool pool, ref Direct3D11CaptureFrame? latest)
+    {
+        int count = 0;
+        while (pool.TryGetNextFrame() is { } frame)
+        {
+            latest?.Dispose();
+            latest = frame;
+            count++;
+        }
+        return count;
+    }
+
+    private async Task<TimedPixels> CopyWgcFrameLockedAsync(
+        Direct3D11CaptureFramePool pool, Direct3D11CaptureFrame frame, CancellationToken ct)
+    {
+        var contentSize = frame.ContentSize;
+        if (contentSize.Width <= 0 || contentSize.Height <= 0)
+            throw new InvalidOperationException("WGC produced an empty frame.");
+
+        var copied = await CopySurfaceToBgraAsync(frame.Surface, ct).ConfigureAwait(false);
+        if (contentSize.Width != _poolSize.Width || contentSize.Height != _poolSize.Height)
+        {
+            _poolSize = contentSize;
+            pool.Recreate(_d3dDevice!, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, contentSize);
+        }
+        return new TimedPixels(copied.Bgra, copied.Width, copied.Height, frame.SystemRelativeTime.TotalSeconds);
+    }
+
     private async Task<TimedPixels?> CaptureViaWgcPoolLockedAsync(
         CaptureTargetInfo target,
         bool fastPoll,
@@ -1014,29 +1053,16 @@ public sealed class ScreenCaptureService : IDisposable
 
         var pool = _framePool!;
         Direct3D11CaptureFrame? newestFrame = null;
-        int drained = 0;
-
         try
         {
             long seqBeforeDrain = Volatile.Read(ref _arrivedSeq);
-            // Drain any buffered frames from the 2-frame pool to get the most recent frame.
-            while (pool.TryGetNextFrame() is { } candidate)
-            {
-                newestFrame?.Dispose();
-                newestFrame = candidate;
-                drained++;
-            }
+            int drained = DrainAvailableFrames(pool, ref newestFrame);
 
             if (needsReset && newestFrame is null)
             {
                 // Cold start: wait for the initial frame delivered by WGC.
                 await WaitForFrameSignalAsync(seqBeforeDrain, TimeSpan.FromMilliseconds(1500), ct).ConfigureAwait(false);
-                while (pool.TryGetNextFrame() is { } candidate)
-                {
-                    newestFrame?.Dispose();
-                    newestFrame = candidate;
-                    drained++;
-                }
+                DrainAvailableFrames(pool, ref newestFrame);
             }
             else if (requireFreshFrame)
             {
@@ -1051,13 +1077,7 @@ public sealed class ScreenCaptureService : IDisposable
                     newestFrame = null;
                     long seqAfterDrain = Volatile.Read(ref _arrivedSeq);
                     if (await WaitForFrameSignalAsync(seqAfterDrain, TimeSpan.FromMilliseconds(80), ct).ConfigureAwait(false))
-                    {
-                        while (pool.TryGetNextFrame() is { } candidate)
-                        {
-                            newestFrame?.Dispose();
-                            newestFrame = candidate;
-                        }
-                    }
+                        DrainAvailableFrames(pool, ref newestFrame);
                 }
             }
             else if (drained >= 2)
@@ -1065,26 +1085,14 @@ public sealed class ScreenCaptureService : IDisposable
                 // Pool was saturated while idle; freeing both slots lets WGC push the live compositor surface.
                 long seqAfterDrain = Volatile.Read(ref _arrivedSeq);
                 if (await WaitForFrameSignalAsync(seqAfterDrain, TimeSpan.FromMilliseconds(50), ct).ConfigureAwait(false))
-                {
-                    while (pool.TryGetNextFrame() is { } candidate)
-                    {
-                        newestFrame?.Dispose();
-                        newestFrame = candidate;
-                    }
-                }
+                    DrainAvailableFrames(pool, ref newestFrame);
             }
             else if (newestFrame is null)
             {
                 // Hot pool with static screen: wait briefly for any in-flight frame, else reuse cached bitmap.
                 int briefWaitMs = fastPoll ? 16 : 30;
                 if (await WaitForFrameSignalAsync(seqBeforeDrain, TimeSpan.FromMilliseconds(briefWaitMs), ct).ConfigureAwait(false))
-                {
-                    while (pool.TryGetNextFrame() is { } candidate)
-                    {
-                        newestFrame?.Dispose();
-                        newestFrame = candidate;
-                    }
-                }
+                    DrainAvailableFrames(pool, ref newestFrame);
             }
 
             if (newestFrame is null)
@@ -1098,18 +1106,7 @@ public sealed class ScreenCaptureService : IDisposable
                 }
             }
 
-            var contentSize = newestFrame.ContentSize;
-            if (contentSize.Width <= 0 || contentSize.Height <= 0)
-                throw new InvalidOperationException("WGC produced an empty frame.");
-
-            var copied = await CopySurfaceToBgraAsync(newestFrame.Surface, ct).ConfigureAwait(false);
-            if (contentSize.Width != _poolSize.Width || contentSize.Height != _poolSize.Height)
-            {
-                _poolSize = contentSize;
-                pool.Recreate(_d3dDevice!, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, contentSize);
-            }
-
-            return new TimedPixels(copied.Bgra, copied.Width, copied.Height, newestFrame.SystemRelativeTime.TotalSeconds);
+            return await CopyWgcFrameLockedAsync(pool, newestFrame, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -1491,74 +1488,6 @@ public sealed class ScreenCaptureService : IDisposable
         var jpeg = new byte[(int)stream.Size];
         await readStream.ReadExactlyAsync(jpeg, ct).ConfigureAwait(false);
         return jpeg;
-    }
-
-    private static byte[] RenderCrosshairCore(byte[] jpeg, int width, int height, double imgX, double imgY)
-    {
-        var bmp = new WpfBitmapImage();
-        using (var input = new MemoryStream(jpeg, writable: false))
-        {
-            bmp.BeginInit();
-            bmp.CacheOption = WpfBitmapCacheOption.OnLoad;
-            bmp.StreamSource = input;
-            bmp.EndInit();
-        }
-        bmp.Freeze();
-
-        int outW = width > 0 ? width : bmp.PixelWidth;
-        int outH = height > 0 ? height : bmp.PixelHeight;
-        double cx = Math.Clamp(imgX, 0, outW);
-        double cy = Math.Clamp(imgY, 0, outH);
-
-        var haloBrush = new WpfBrush(WpfColor.FromArgb(220, 255, 255, 255));
-        haloBrush.Freeze();
-        var redBrush = new WpfBrush(WpfColor.FromArgb(255, 255, 36, 36));
-        redBrush.Freeze();
-
-        var haloPen = new WpfPen(haloBrush, 4.0);
-        haloPen.Freeze();
-        var redPen = new WpfPen(redBrush, 2.2);
-        redPen.Freeze();
-        var dotOutlinePen = new WpfPen(haloBrush, 1.2);
-        dotOutlinePen.Freeze();
-
-        var center = new WpfPoint(cx, cy);
-        const double radius = 18.0;
-        const double innerGap = 6.0;
-        const double outerArm = 26.0;
-
-        var visual = new WpfDrawingVisual();
-        using (var dc = visual.RenderOpen())
-        {
-            dc.DrawImage(bmp, new WpfRect(0, 0, outW, outH));
-
-            // Luminous white halo backing for legibility over dark or busy UI regions.
-            dc.DrawEllipse(null, haloPen, center, radius, radius);
-            dc.DrawLine(haloPen, new WpfPoint(cx - outerArm, cy), new WpfPoint(cx - innerGap, cy));
-            dc.DrawLine(haloPen, new WpfPoint(cx + innerGap, cy), new WpfPoint(cx + outerArm, cy));
-            dc.DrawLine(haloPen, new WpfPoint(cx, cy - outerArm), new WpfPoint(cx, cy - innerGap));
-            dc.DrawLine(haloPen, new WpfPoint(cx, cy + innerGap), new WpfPoint(cx, cy + outerArm));
-
-            // Crisp luminous red crosshair + circle.
-            dc.DrawEllipse(null, redPen, center, radius, radius);
-            dc.DrawLine(redPen, new WpfPoint(cx - outerArm, cy), new WpfPoint(cx - innerGap, cy));
-            dc.DrawLine(redPen, new WpfPoint(cx + innerGap, cy), new WpfPoint(cx + outerArm, cy));
-            dc.DrawLine(redPen, new WpfPoint(cx, cy - outerArm), new WpfPoint(cx, cy - innerGap));
-            dc.DrawLine(redPen, new WpfPoint(cx, cy + innerGap), new WpfPoint(cx, cy + outerArm));
-
-            // Exact center point marker.
-            dc.DrawEllipse(redBrush, dotOutlinePen, center, 2.6, 2.6);
-        }
-
-        var rtb = new WpfRenderTargetBitmap(outW, outH, 96, 96, WpfPixelFormats.Pbgra32);
-        rtb.Render(visual);
-        rtb.Freeze();
-
-        var encoder = new WpfJpegBitmapEncoder { QualityLevel = 85 };
-        encoder.Frames.Add(WpfBitmapFrame.Create(rtb));
-        using var output = new MemoryStream();
-        encoder.Save(output);
-        return output.ToArray();
     }
 
     private static PixelRect GetMonitorBounds(nint hMonitor)

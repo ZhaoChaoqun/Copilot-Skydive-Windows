@@ -10,7 +10,7 @@
 
 | 模块 | 实现能力 |
 |---|---|
-| **多步 Agent 闭环 (`skydive_31`)** (`AgentSession` + `SessionCaptureCoordinator` + `AdaptiveWaitController` + `DesktopOverlayProjector`) | 流式解析完整 `Skydive-Wire v1` (`skydive_31`) 正交指令集（支持 `sleep [MS] [hard]`、未执行语音片段合并与全套手势笔迹 `ink pen..pen7`/`eraser`/`bg`/`selection`/`text1`，已退役 `wait`/`open_app`/`open_url`/`drag`）→ 串行 FIFO 执行 → 动作后自动 WGC 截屏与序列感知 32×20 运动趋稳捕获 → 红十字落点校准（`SKYDIVE_POINTER_MARKER` 默认 `0`，按需开启 `1`）→ `[WIRE_RESULTS]` 自动续答（默认最多 150 步 `SKYDIVE_MAX_CONTINUATION_TURNS`、`0` 不限 / 单批 100 步安全上限），内置防提前 `say`/`done`、被中断外部动作摘要回注与 Windows 搜索焦点双快照校验（`Win+S`） |
+| **多步 Agent 闭环 (`skydive_31`)** (`AgentSession` + `SessionCaptureCoordinator` + `AdaptiveWaitController` + `DesktopOverlayProjector`) | 流式解析完整 `Skydive-Wire v1` (`skydive_31`) 正交指令集（支持 `sleep [MS] [hard]`、未执行语音片段合并与全套手势笔迹 `ink pen..pen7`/`eraser`/`bg`/`selection`/`text1`，已退役 `wait`/`open_app`/`open_url`/`drag`）→ 串行 FIFO 执行 → 动作后自动 WGC 截屏与序列感知 32×20 运动趋稳捕获 → 原始截图与落点坐标提示 → `[WIRE_RESULTS]` 自动续答（默认最多 150 步 `SKYDIVE_MAX_CONTINUATION_TURNS`、`0` 不限 / 单批 100 步安全上限），内置防提前 `say`/`done`、被中断外部动作摘要回注与 Windows 搜索焦点双快照校验（`Win+S`） |
 | **TTFT-1..4 全链路低延迟引擎** (`HybridVoiceActivityDetector` + `ModelPrewarmCoordinator` + `TerraResponsesClient` + `AgentSession`) | **TTFT-1** 220ms 阶梯式高置信 Smart-Turn 提前截停与零成本 Partial Shadow 遥测；**TTFT-2** 隔离式 1-token Tier-1 KV Prompt Cache 预热与结果门控 HTTP/2 池预热（`SKYDIVE_KV_WARMUP`）；**TTFT-3** 冒号起流式 `ink text1` 胶囊（严格 FIFO 屏障、重叠正式标签暂存/恢复、早期 `<265ms` 取消淡出、用户关闭不复活）、前置流式自然语言旁白与 `<200ms` 独立点击穿透伴随反馈条（`TranscriptFeedbackWindow`，零快照扇出）+ 单调 `turn.ttf_acknowledge`/`meaningful`/`action` 里程碑；**TTFT-4** 160ms 稳定 Partial 隔离式投机推理与上下文优先 Final 严格验证门控（`SKYDIVE_SPECULATIVE_PARTIAL_ASR`、确定性 `ResponseGeneration`、`item_id` 取消隔离与 `response.incomplete` 截断缓冲丢弃） |
 | **跨会话长期记忆闭环** (`VFSMemoryStore` + `ApplyPatchProcessor` + `MemoryConsolidator` + `MemoryNotesWindow`) | Turn 1 注入只读 `<user_memory>` 长期事实/偏好，会话中经由 `*** Begin Patch` 与后台 `MemoryConsolidator` 异步整理并通过 Tier-2 `[Memory updated]` 追加通知保持 Tier-1 Prompt Cache 0 失效；支持独立记忆/历史管理窗口与 Clear-All 防复活取消 |
 | **高速连续控制引擎** (`RapidPressBurstWatchdog` + `MotionStabilizationDetector` + `DesktopActions`) | 连续无修饰常规按键去重节拍 ~25ms/键（10ms 按下 + 15ms 回稳），保留边界键（`return`/`tab`/`escape`）与组合热键安全节拍；3 步以上连续按键微批次双层看门狗（前台 PID 切换 1 步即停 + 4×4 局部最大块亮度差连续 2 次无变化即停） |
@@ -25,6 +25,8 @@
 ---
 
 ## 快速上手
+
+**v1.38 输入与截图**：输入长文本时，Skydive 会在每个 Unicode 分块、计算器按键及同批后续提交前核对目标窗口。焦点丢失时停止后续输入，不自动重放已发出的部分。Windows 搜索必须取得查询焦点后才允许输入。模型收到的截图不再绘制红十字，旧的 `SKYDIVE_POINTER_MARKER` 配置不再生效；实际落点通过 `Last pointer` 文本提示传递，不影响本地点击特效。快速按键后只在等待期间读取 WGC 缩略图：无明显动作时至少观察 95 毫秒，出现动作后可在下一张稳定帧提前结束，快速检测上限为 120 毫秒。
 
 **v1.37 语音续说与锁屏**：连续讲话时最多合并前 4 段尚未执行的内容。超过 15 秒没有有效语音就丢弃，每段最多保留 30 秒；仅检测到声音不会延长时间。后一句已提交时，迟到的前一句不会再单独执行。锁屏或切断会话时，Skydive 停止语音和当前任务，丢弃待处理的语音和截图缓存；解锁后需手动重新打开麦克风。已在运行的任务仍保留语音打断、操作确认和物理接管保护。
 
@@ -43,7 +45,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.37.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.37.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.38.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.38.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -76,6 +78,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.37.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.37.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.38.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.38.0-win-x64
 ```

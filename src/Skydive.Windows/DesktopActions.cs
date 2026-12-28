@@ -61,6 +61,8 @@ public sealed class DesktopActions
     private string? _pendingReleaseMouseButton;
     internal readonly record struct SyntheticInputProbe(bool IsKeyboard, ushort VirtualKey, bool IsKeyUp, uint MouseFlags, nuint ExtraInfo);
     internal Func<IReadOnlyList<SyntheticInputProbe>, uint>? SendInputInvokerForTesting { get; set; }
+    internal Func<LiveFocusIdentity?>? KeyboardFocusForTesting { get; set; }
+    internal bool CalculatorForTesting { get; set; }
 
     private readonly record struct HeldKeyEntry(string CanonicalName, ushort VirtualKey, bool IsExtended);
     private readonly record struct KeySpec(string CanonicalName, ushort VirtualKey, bool IsExtended);
@@ -739,6 +741,12 @@ public sealed class DesktopActions
             }
         }
 
+        // Bind before the asynchronous UIA policy probe. Direct callers without an
+        // ambient command permit must also keep the same target for every chunk.
+        var textTarget = ExecutionPermit.CurrentGuardedFocus ?? ReadKeyboardFocus();
+        if (textTarget is not { IsValid: true })
+            return ToolExecutionResult.Failure("input.keyboard_target_changed", "No verified foreground text target.");
+
         var gate = _actionGate.VerifyTextInputAllowed();
         if (!gate.Allowed)
             return ToolExecutionResult.Failure(gate.Code, gate.Message);
@@ -760,7 +768,8 @@ public sealed class DesktopActions
                 {
                     ct.ThrowIfCancellationRequested();
                     bool vkCommit = vk == VoiceCommitRisk.VkReturn;
-                    SendKeyTap(vk, isExtended: false, gateWithPermit: true, commitRisk: vkCommit, expectedRevision: vkCommit ? permitRev : null);
+                    SendKeyTap(vk, isExtended: false, gateWithPermit: true, commitRisk: vkCommit,
+                        expectedRevision: vkCommit ? permitRev : null, keyboardTarget: textTarget);
                     sentCalcKeys++;
                     if (sentCalcKeys < calcVks.Count)
                         await Task.Delay(15, ct).ConfigureAwait(false);
@@ -814,7 +823,7 @@ public sealed class DesktopActions
             try
             {
                 ct.ThrowIfCancellationRequested();
-                SendInputs(batch.ToArray(), gateWithPermit: true, commitRisk: false);
+                SendInputs(batch.ToArray(), gateWithPermit: true, commitRisk: false, keyboardTarget: textTarget);
                 sentChars += (iPos - chunkStart);
                 if (iPos < literal.Length)
                     await Task.Delay(5, ct).ConfigureAwait(false);
@@ -836,8 +845,25 @@ public sealed class DesktopActions
             mutatesDesktop: true);
     }
 
+    private LiveFocusIdentity? ReadKeyboardFocus()
+    {
+        if (SendInputInvokerForTesting is not null && KeyboardFocusForTesting is { } probe)
+            return probe();
+
+        nint hwnd = GetForegroundWindow();
+        if (hwnd == 0 || !ActionGate.HasInteractiveDesktop())
+            return null;
+        uint threadId = GetWindowThreadProcessId(hwnd, out int pid);
+        if (threadId == 0 || pid <= 0 || pid == Environment.ProcessId || ActionGate.IsWin32PasswordFocus(threadId))
+            return null;
+        nint monitor = ScreenCaptureService.GetActiveMonitorHandle(foregroundHwnd: hwnd);
+        return GetForegroundWindow() == hwnd ? new LiveFocusIdentity(pid, hwnd, monitor) : null;
+    }
+
     private bool IsCalculatorForeground()
     {
+        if (SendInputInvokerForTesting is not null)
+            return CalculatorForTesting;
         var fg = _appTracker.GetCurrentForegroundInfo();
         return string.Equals(fg.App, "CalculatorApp", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(fg.App, "Calculator", StringComparison.OrdinalIgnoreCase);
@@ -886,7 +912,7 @@ public sealed class DesktopActions
             ToolExecutionResult? last = null;
             for (int r = 0; r < repeat; r++)
             {
-                last = await HotkeyAsync(trimmed, ct).ConfigureAwait(false);
+                last = await HotkeyAsync(trimmed, ct, expectedForegroundHwnd).ConfigureAwait(false);
                 if (!last.Ok) return last;
                 if (r + 1 < repeat)
                     await Task.Delay(25, ct).ConfigureAwait(false);
@@ -1706,7 +1732,8 @@ public sealed class DesktopActions
         SendInputs([input], gateWithPermit: !keyUp && gateWithPermit, commitRisk: !keyUp && commitRisk, expectedRevision: !keyUp ? expectedRevision : null);
     }
 
-    private void SendKeyTap(ushort vk, bool isExtended, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null)
+    private void SendKeyTap(ushort vk, bool isExtended, bool gateWithPermit = false, bool commitRisk = false,
+        ulong? expectedRevision = null, LiveFocusIdentity? keyboardTarget = null)
     {
         uint ext = isExtended ? KEYEVENTF_EXTENDEDKEY : 0;
         ushort scanCode = (ushort)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
@@ -1737,7 +1764,7 @@ public sealed class DesktopActions
                 }
             }
         };
-        SendInputs(inputs, gateWithPermit, commitRisk, expectedRevision);
+        SendInputs(inputs, gateWithPermit, commitRisk, expectedRevision, keyboardTarget: keyboardTarget);
     }
 
     private static void AddUnicodeChar(List<INPUT> batch, char ch)
@@ -1805,7 +1832,8 @@ public sealed class DesktopActions
         return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
     }
 
-    private void SendInputs(INPUT[] inputs, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null, DesktopPixel? warp = null)
+    private void SendInputs(INPUT[] inputs, bool gateWithPermit = false, bool commitRisk = false,
+        ulong? expectedRevision = null, DesktopPixel? warp = null, LiveFocusIdentity? keyboardTarget = null)
     {
         if (inputs.Length == 0) return;
 
@@ -1825,10 +1853,15 @@ public sealed class DesktopActions
         {
             if (gateWithPermit && IsInputAborted?.Invoke() == true)
                 throw new VoiceSupersededInputException("Physical takeover interrupted input dispatch.");
-            if (gateWithPermit && ExecutionPermit.CurrentGuardedFocus is { } focus &&
-                (GetForegroundWindow() != focus.WindowHandle ||
-                 GetWindowThreadProcessId(focus.WindowHandle, out int pid) == 0 || pid != focus.ProcessId))
-                throw new VoiceSupersededInputException("The reviewed foreground window changed.");
+            if (gateWithPermit && (keyboardTarget ?? ExecutionPermit.CurrentGuardedFocus) is { } focus)
+            {
+                bool matches = inputs[0].Type == INPUT_KEYBOARD
+                    ? ReadKeyboardFocus() is { IsValid: true } live && focus.Matches(live)
+                    : GetForegroundWindow() == focus.WindowHandle &&
+                      GetWindowThreadProcessId(focus.WindowHandle, out int pid) != 0 && pid == focus.ProcessId;
+                if (!matches)
+                    throw new VoiceSupersededInputException("The foreground input target changed.");
+            }
             if (gateWithPermit && ExecutionPermit.CurrentApprovedTarget is not null &&
                 !ExecutionPermit.HasPostedInput && ReviewControls.HasHeldShortcut())
                 throw new VoiceSupersededInputException("A physical modifier or review shortcut is still pressed.");

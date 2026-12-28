@@ -92,6 +92,27 @@ internal static class V120SearchTransitionAndShadowTests
                 "v1.20 PR80: idempotent hotkey search reuses focused Windows Search via ctrl+a + backspace and binds expectedTargetHwnd across ctrl+a, backspace, text, and press return");
         }
 
+        int snapshots = 0;
+        var freshSearch = new V120FakeDesktop
+        {
+            SnapshotProvider = () => (true, ++snapshots switch
+            {
+                1 => SearchLauncherWindowSnapshot.Empty,
+                2 => focusedSnap,
+                _ => focusedSnap with { QueryFocus = new SearchLauncherQueryFocus(9002) }
+            })
+        };
+        var freshModel = new V120ScriptedModel(
+            (_, _) => Task.FromResult("hotkey search\ntext Chrome\npress enter\n"),
+            (_, _) => Task.FromResult("say \"Focus changed\"\ndone\n"));
+        using (var session = CreateSession(freshModel, freshSearch, NullTelemetrySink.Instance))
+        {
+            await session.SubmitTurnAsync("Search for Chrome", false);
+            check(freshSearch.ExecutedRawLines.SequenceEqual(["hotkey search", "text Chrome"]) &&
+                  freshSearch.FocusedTargetHwnds.SequenceEqual([9001]),
+                "Fresh Search pins the first verified query HWND and rejects a replacement query before Enter");
+        }
+
         // 2. Policy guard: CheckHotkeyPolicy blocking `search` must block reuse before emitting Ctrl+A!
         var blockedDesktop = new V120FakeDesktop
         {

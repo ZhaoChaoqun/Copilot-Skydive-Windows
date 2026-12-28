@@ -40,6 +40,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await TestG4PartialBrakeAndCompoundFinalPromotionAsync(check);
         await TestG5ScopedSurvivingHoldsAndMuteFocusDriftAsync(check);
         await TestG6FocusDriftDuringVoiceHoldAbortsCommitAsync(check);
+        await TestTypedTargetContinuityAsync(check);
         await TestRound1P0P1HardeningRegressionsAsync(check);
         await TestRound3HardeningRegressionsAsync(check);
     }
@@ -1259,6 +1260,62 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             $"v1.29 PR#120 G5: older ASR timeout preserves surviving younger hold uB, and mute during active turn preserves focus-drift block");
     }
 
+    private static async Task TestTypedTargetContinuityAsync(Action<bool, string> check)
+    {
+        var switched = new SteeringTestDesktop { ObserverReady = true, CurrentFocus = new(101, 2002, 1) };
+        var switchedModel = new SteeringTestModel((_, _) => Task.FromResult("text Original document\npress return\n"),
+            (_, _) => Task.FromResult("done\n"));
+        using (var session = CreateSession(switchedModel, switched, captureOnStart: true))
+        {
+            await session.SubmitTurnAsync("Fill the visible document", false);
+            check(switched.Captures >= 1 && switched.ExecutedTools.Count == 0,
+                "A window switch after the screenshot blocks the first text chunk and Return");
+        }
+
+        foreach (bool drift in new[] { true, false })
+        {
+            var desktop = new SteeringTestDesktop();
+            var original = desktop.CurrentFocus;
+            var targets = new List<LiveFocusIdentity?>();
+            desktop.OnExecute = cmd =>
+            {
+                targets.Add(ExecutionPermit.CurrentGuardedFocus);
+                if (drift && cmd.Action is TextAction)
+                    desktop.CurrentFocus = original with { WindowHandle = 2002 };
+            };
+            ModelTurnRequest? continuation = null;
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("text Report\npress return\n"),
+                (request, _) => { continuation = request; return Task.FromResult("done\n"); });
+            using var session = CreateSession(model, desktop);
+            await session.SubmitTurnAsync("Type and submit", false);
+            check(targets.Count == (drift ? 1 : 2) && targets.All(t => t == original) &&
+                  (!drift || (desktop.ExecutedTools.SequenceEqual(["text"]) && continuation is { Images.Count: 1 } &&
+                              continuation.UserText.Contains("input.keyboard_target_changed", StringComparison.Ordinal))),
+                $"The text destination stays pinned through Return; a same-process window change requires a new observation (drift={drift})");
+        }
+
+        int prefixPosts = 0;
+        var interrupted = new SteeringTestDesktop
+        {
+            BeforePost = command =>
+            {
+                if (command.Action is not TextAction) return;
+                ExecutionPermit.PostInput(false, () => { prefixPosts++; return 1; });
+                throw new PartiallyDispatchedOutcomeUnknownException("Text target changed after first chunk.");
+            }
+        };
+        ModelTurnRequest? retry = null;
+        var script = new SteeringTestModel(
+            (_, _) => Task.FromResult("text Long input\npress return\n"),
+            (request, _) => { retry = request; return Task.FromResult("done\n"); });
+        using var task = CreateSession(script, interrupted);
+        await task.SubmitTurnAsync("Type this once", false);
+        check(prefixPosts == 1 && interrupted.ExecutedTools.Count == 0 && retry is { Images.Count: 1 } &&
+              retry.UserText.Contains("input.partially_dispatched_outcome_unknown", StringComparison.Ordinal),
+            "A partial text receipt cancels coupled Return and re-observes without replaying the prefix");
+    }
+
     private static async Task TestG6FocusDriftDuringVoiceHoldAbortsCommitAsync(Action<bool, string> check)
     {
         var enterReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1833,7 +1890,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
     }
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, bool guardrail = false,
-        Func<double>? clock = null)
+        Func<double>? clock = null, bool captureOnStart = false)
     {
         var session = new AgentSession(
             model,
@@ -1846,7 +1903,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             new AgentSessionOptions
             {
                 EnableInterCommandPacing = false,
-                EnableAutoCaptureOnTurnStart = desktop.ReviewHost is not null,
+                EnableAutoCaptureOnTurnStart = captureOnStart || desktop.ReviewHost is not null,
                 EnterpriseGuardrailEnabled = guardrail,
                 MaxStepsPerTurn = 6
             }, monotonicNowProvider: clock);

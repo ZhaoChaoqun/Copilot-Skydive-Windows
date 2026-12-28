@@ -31,7 +31,6 @@ public static class SkydiveEnvConfig
     public const string ImageDetailEnvVar = "SKYDIVE_IMAGE_DETAIL";
     public const string VadMinUtterancePeakRmsEnvVar = "SKYDIVE_VAD_MIN_UTTERANCE_PEAK_RMS";
     public const string VadActiveTurnMinPeakRmsEnvVar = "SKYDIVE_VAD_ACTIVE_TURN_MIN_PEAK_RMS";
-    public const string PointerMarkerEnvVar = "SKYDIVE_POINTER_MARKER";
     public const string EnterpriseGuardrailEnvVar = "SKYDIVE_ENTERPRISE_GUARDRAIL";
     public const string OverlayCapturableEnvVar = "SKYDIVE_OVERLAY_CAPTURABLE";
     public const string ClickEffectStyleEnvVar = "SKYDIVE_CLICK_EFFECT_STYLE";
@@ -507,16 +506,6 @@ public static class SkydiveEnvConfig
 
     public static bool ResolveEnterpriseGuardrail(Func<string, string?>? envReader = null) =>
         ParseBoolDefaultFalse((envReader ?? GetValue)(EnterpriseGuardrailEnvVar));
-
-    /// <summary>
-    /// Enables opt-in red crosshair annotation on continuation screenshots sent to the model
-    /// (<c>SKYDIVE_POINTER_MARKER</c>, default <c>false</c>; <c>"1"</c>/<c>"true"</c>/<c>"yes"</c>/<c>"on"</c> opts in, PR #122).
-    /// </summary>
-    public static bool ResolvePointerMarkerEnabled(Func<string, string?>? envReader = null)
-    {
-        envReader ??= GetValue;
-        return ParseBoolDefaultFalse(envReader(PointerMarkerEnvVar));
-    }
 
     public static bool ResolveOverlayCapturable(Func<string, string?>? envReader = null)
     {

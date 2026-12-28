@@ -14,33 +14,29 @@ public static class ArchitectureContractTests
 
     public static async Task RunAsync(Action<bool, string> check)
     {
-        RunContract1OverlayCaptureAndPointerMarkerPolicy(check);
+        RunContract1OverlayCaptureAndClickEffects(check);
         RunContract2MultiDisplayZeroResurrection(check);
         RunContract3SystemPromptSemanticInvariants(check);
         RunContract4PtScaleAndRealisticMicFloorVad(check);
         await RunContract5AtomicDisplaySyncProtocolDispatchAndAudioMeterSilenceAsync(check);
     }
 
-    // MARK: - Contract 1: Overlay Capture & Pointer Marker Policy
+    // MARK: - Contract 1: Overlay Capture & Click Effects
 
-    private static void RunContract1OverlayCaptureAndPointerMarkerPolicy(Action<bool, string> check)
+    private static void RunContract1OverlayCaptureAndClickEffects(Action<bool, string> check)
     {
         bool overlayDefaultOn = SkydiveEnvConfig.ResolveOverlayCapturable(_ => null);
         bool overlayExplicitOff = !SkydiveEnvConfig.ResolveOverlayCapturable(k => k == SkydiveEnvConfig.OverlayCapturableEnvVar ? "0" : null) &&
                                   !SkydiveEnvConfig.ResolveOverlayCapturable(k => k == SkydiveEnvConfig.OverlayCapturableEnvVar ? "false" : null);
         bool overlayExplicitOn = SkydiveEnvConfig.ResolveOverlayCapturable(k => k == SkydiveEnvConfig.OverlayCapturableEnvVar ? "1" : null);
 
-        bool pointerDefaultOff = !SkydiveEnvConfig.ResolvePointerMarkerEnabled(_ => null);
-        bool pointerOptIn = SkydiveEnvConfig.ResolvePointerMarkerEnabled(k => k == SkydiveEnvConfig.PointerMarkerEnvVar ? "1" : null);
-        bool pointerOff = !SkydiveEnvConfig.ResolvePointerMarkerEnabled(k => k == SkydiveEnvConfig.PointerMarkerEnvVar ? "0" : null);
-
         bool clickEffectEnvUnset = SkydiveEnvConfig.ResolveClickEffectStyle(_ => null) is null;
         bool clickEffectEnvSpark = SkydiveEnvConfig.ResolveClickEffectStyle(k => k == SkydiveEnvConfig.ClickEffectStyleEnvVar ? "spark" : null) == ClickEffectStyle.Spark;
         bool clickEffectEnvOff = SkydiveEnvConfig.ResolveClickEffectStyle(k => k == SkydiveEnvConfig.ClickEffectStyleEnvVar ? "off" : null) == ClickEffectStyle.Off;
 
-        check(overlayDefaultOn && overlayExplicitOff && overlayExplicitOn && pointerDefaultOff && pointerOptIn && pointerOff &&
+        check(overlayDefaultOn && overlayExplicitOff && overlayExplicitOn &&
               clickEffectEnvUnset && clickEffectEnvSpark && clickEffectEnvOff,
-            "Contract 1: SKYDIVE_OVERLAY_CAPTURABLE, SKYDIVE_POINTER_MARKER (default false, opt-in 1), and SKYDIVE_CLICK_EFFECT_STYLE honor defaults and explicit overrides");
+            "Contract 1: SKYDIVE_OVERLAY_CAPTURABLE and SKYDIVE_CLICK_EFFECT_STYLE honor defaults and explicit overrides");
     }
 
     // MARK: - Contract 2: Multi-Display Display 1 -> Display 2 -> Display 1 Zero-Resurrection
@@ -54,7 +50,6 @@ public static class ArchitectureContractTests
             overlay,
             NullTelemetrySink.Instance,
             new AgentSessionOptions(),
-            null,
             () => DateTimeOffset.UtcNow);
 
         var frameD1 = new CapturedFrame(1, DateTimeOffset.UtcNow, FakeJpeg, 1056, 594, new PixelRect(0, 0, 1920, 1080), 101, 1, "App", "D1");

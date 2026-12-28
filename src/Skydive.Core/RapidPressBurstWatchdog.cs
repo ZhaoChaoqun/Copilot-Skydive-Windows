@@ -332,10 +332,8 @@ public enum MotionStabilizationStepResult
 }
 
 /// <summary>
-/// Sequence-aware pure state machine for 32x20 motion-stabilized early capture (aligned 1:1 with macOS PR #36).
-/// When frame <c>sequence</c> is provided, repeated polls of the exact same sequence do NOT falsely stabilize early;
-/// stabilization requires either <c>RequiredStableFrames</c> distinct sequences below <c>SettleThreshold</c>,
-/// or a full <c>NoDamageQuietMs</c> (default 95ms) no-damage window after <c>SawMotion || elapsedMs &gt;= MinFloorMs</c>.
+/// A new quiet frame can finish observed motion. Before any motion, wait a full
+/// quiet window so a low-diff frame preceding the actual repaint cannot end the wait.
 /// </summary>
 public struct MotionStabilizationDetector
 {
@@ -345,12 +343,12 @@ public struct MotionStabilizationDetector
     public const double DefaultNoDamageQuietMs = 95.0;
     public const double DefaultMotionThreshold = 4.0;
     public const double DefaultSettleThreshold = 3.0;
-    public const int DefaultRequiredStableFrames = 2;
+    public const int DefaultRequiredStableFrames = 1;
 
     private readonly byte[] _baselineThumb;
     private byte[] _previousThumb;
     private long? _lastSequence;
-    private double _lastSequenceChangeElapsedMs;
+    private double _lastNonQuietMs;
 
     public double MinFloorMs { get; }
     public double MaxWaitMs { get; }
@@ -375,7 +373,7 @@ public struct MotionStabilizationDetector
         _baselineThumb = baselineThumb ?? throw new ArgumentNullException(nameof(baselineThumb));
         _previousThumb = baselineThumb;
         _lastSequence = initialSequence;
-        _lastSequenceChangeElapsedMs = 0.0;
+        _lastNonQuietMs = 0.0;
         MinFloorMs = Math.Max(0.0, minFloorMs);
         MaxWaitMs = Math.Max(1.0, maxWaitMs);
         NoDamageQuietMs = Math.Max(0.0, noDamageQuietMs);
@@ -395,15 +393,15 @@ public struct MotionStabilizationDetector
             SawMotion = true;
         _previousThumb = currentThumb;
         _lastSequence = sequence;
-        _lastSequenceChangeElapsedMs = 0.0;
+        _lastNonQuietMs = 0.0;
     }
 
     public MotionStabilizationStepResult Observe(double elapsedMs, byte[] currentThumb, long? sequence = null)
     {
-        if (sequence.HasValue && _lastSequence.HasValue && sequence.Value == _lastSequence.Value)
+        double quietFloor = Math.Max(MinFloorMs, NoDamageQuietMs);
+        if (sequence.HasValue && sequence == _lastSequence)
         {
-            if ((SawMotion || elapsedMs >= MinFloorMs) &&
-                (elapsedMs - _lastSequenceChangeElapsedMs) >= NoDamageQuietMs)
+            if (elapsedMs - _lastNonQuietMs >= (SawMotion ? NoDamageQuietMs : quietFloor))
             {
                 LastMaxBlockMad = 0.0;
                 return MotionStabilizationStepResult.StabilizedEarly;
@@ -422,16 +420,16 @@ public struct MotionStabilizationDetector
         if (stepDiff < SettleThreshold)
             ConsecutiveStableFrames++;
         else
+        {
             ConsecutiveStableFrames = 0;
+            _lastNonQuietMs = elapsedMs;
+        }
 
         _previousThumb = currentThumb;
         if (sequence.HasValue)
-        {
             _lastSequence = sequence;
-            _lastSequenceChangeElapsedMs = elapsedMs;
-        }
 
-        if (ConsecutiveStableFrames >= RequiredStableFrames && (SawMotion || elapsedMs >= MinFloorMs))
+        if (ConsecutiveStableFrames >= RequiredStableFrames && (SawMotion || elapsedMs - _lastNonQuietMs >= quietFloor))
             return MotionStabilizationStepResult.StabilizedEarly;
 
         return elapsedMs >= MaxWaitMs
@@ -440,7 +438,7 @@ public struct MotionStabilizationDetector
     }
 
     public static async Task<MotionStabilizationOutcome> WaitAsync(
-        Func<(byte[] Thumbnail, long? Sequence)?> sampleFrame,
+        Func<ValueTask<StreamThumbnailSample?>> sampleFrame,
         Func<int, Task<bool>> sleepMs,
         byte[]? baselineThumb = null,
         double pollIntervalMs = DefaultPollIntervalMs,
@@ -460,15 +458,18 @@ public struct MotionStabilizationDetector
         if (isCancelled())
             return new MotionStabilizationOutcome(MotionStabilizationReason.Cancelled, 0, 0, false, null);
 
-        var initial = sampleFrame();
+        double? startMonotonicMs = nowMs?.Invoke();
+        var initial = await sampleFrame().ConfigureAwait(false);
+        if (isCancelled())
+            return new MotionStabilizationOutcome(MotionStabilizationReason.Cancelled, 0, 0, false, null);
         if (initial is null)
             return new MotionStabilizationOutcome(MotionStabilizationReason.Unavailable, 0, 0, false, null);
 
         double effectivePollMs = Math.Max(1.0, pollIntervalMs);
         double effectiveMaxWaitMs = Math.Max(effectivePollMs, maxWaitMs);
         var detector = new MotionStabilizationDetector(
-            baselineThumb ?? initial.Value.Thumbnail,
-            initialSequence: initial.Value.Sequence,
+            baselineThumb ?? initial.Thumbnail,
+            initialSequence: initial.Sequence,
             minFloorMs: minFloorMs,
             maxWaitMs: effectiveMaxWaitMs,
             noDamageQuietMs: noDamageQuietMs,
@@ -477,9 +478,8 @@ public struct MotionStabilizationDetector
             requiredStableFrames: requiredStableFrames);
 
         if (baselineThumb is not null)
-            detector.SeedInitialObservation(initial.Value.Thumbnail, initial.Value.Sequence);
+            detector.SeedInitialObservation(initial.Thumbnail, initial.Sequence);
 
-        double? startMonotonicMs = nowMs?.Invoke();
         double accumulatedMs = 0.0;
         int polls = 0;
 
@@ -514,12 +514,14 @@ public struct MotionStabilizationDetector
 
             accumulatedMs += stepMs;
             polls++;
+            var current = await sampleFrame().ConfigureAwait(false);
             double observedElapsedMs = startMonotonicMs.HasValue && nowMs is not null
                 ? Math.Max(accumulatedMs, Math.Max(0.0, nowMs() - startMonotonicMs.Value))
                 : accumulatedMs;
 
-            var current = sampleFrame();
-            if (current is null)
+            if (isCancelled())
+                return new MotionStabilizationOutcome(MotionStabilizationReason.Cancelled, observedElapsedMs, polls, detector.SawMotion, detector.LastMaxBlockMad);
+            if (current is null || current.DisplayHandle != initial.DisplayHandle)
             {
                 return new MotionStabilizationOutcome(
                     MotionStabilizationReason.Unavailable,
@@ -529,7 +531,9 @@ public struct MotionStabilizationDetector
                     detector.LastMaxBlockMad);
             }
 
-            switch (detector.Observe(observedElapsedMs, current.Value.Thumbnail, current.Value.Sequence))
+            if (observedElapsedMs >= effectiveMaxWaitMs)
+                return new MotionStabilizationOutcome(MotionStabilizationReason.Capped, effectiveMaxWaitMs, polls, detector.SawMotion, detector.LastMaxBlockMad);
+            switch (detector.Observe(observedElapsedMs, current.Thumbnail, current.Sequence))
             {
                 case MotionStabilizationStepResult.StabilizedEarly:
                     return new MotionStabilizationOutcome(

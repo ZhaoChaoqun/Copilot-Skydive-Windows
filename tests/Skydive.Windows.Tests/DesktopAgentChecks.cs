@@ -119,7 +119,7 @@ internal static class DesktopAgentChecks
             Check(true, "TrayController tooltip truncation and hotkey label update succeeded");
         }
 
-        // 4. ScreenCaptureService overlay capture policy + luma diff + masked settle MAD + crosshair non-mutation
+        // 4. ScreenCaptureService overlay capture policy + luma diff + masked settle MAD
         string? savedOverlayEnv = Environment.GetEnvironmentVariable("SKYDIVE_OVERLAY_CAPTURABLE");
         try
         {
@@ -210,13 +210,6 @@ internal static class DesktopAgentChecks
               maskedOutsideDiff >= ScreenCaptureService.SettleChangeThreshold &&
               maskedBothOverlayDiff == 0.0,
             $"Masked luma MAD ignores HUD/narration churn (unmasked={unmaskedHudDiff:F2}, maskedHud={maskedHudDiff:F2}, maskedBoth={maskedBothOverlayDiff:F2}) while detecting outside changes ({maskedOutsideDiff:F2})");
-
-        byte[] cleanJpeg = CreateSyntheticJpeg(320, 180);
-        byte[] cleanCopy = cleanJpeg.ToArray();
-        byte[] annotated = ScreenCaptureService.DrawCrosshairOnJpeg(cleanJpeg, 320, 180, 160, 90);
-        Check(cleanJpeg.SequenceEqual(cleanCopy), "DrawCrosshairOnJpeg does not mutate source JPEG");
-        Check(annotated.Length > 100 && !annotated.SequenceEqual(cleanJpeg),
-            "DrawCrosshairOnJpeg produces distinct valid JPEG with red crosshair");
 
         var probeWindow = new Window
         {
@@ -765,6 +758,8 @@ internal static class DesktopAgentChecks
             "PR33 #31: ScreenCaptureService.StandardMaxWidth defaults to 1056px benchmark sweet spot");
         using (var capSvc = new ScreenCaptureService())
         {
+            Check(await capSvc.SampleMotionThumbnailAsync(ct) is null && capSvc.JpegEncodeCount == 0,
+                "Rapid-key motion sampling never starts a cold capture session or encodes a JPEG");
             byte[] syntheticBgra = new byte[1920 * 1080 * 4];
             var cached = new ScreenCaptureService.TimedPixels(syntheticBgra, 1920, 1080, 40);
             Check(ScreenCaptureService.OnWgcTimeout(cached, requireFreshFrame: true) is null &&
@@ -2433,7 +2428,13 @@ internal static class DesktopAgentChecks
             "A nearby untagged injected pointer cannot masquerade as a tagged scoped warp");
 
         var events = new List<DesktopActions.SyntheticInputProbe>();
-        var actions = new DesktopActions(new ActionGate { AllowAllForUnitTests = true }) { SpeedPreset = CursorSpeedPreset.Fast };
+        var originalFocus = new LiveFocusIdentity(42, 1001, 1);
+        LiveFocusIdentity? currentFocus = originalFocus;
+        var actions = new DesktopActions(new ActionGate { AllowAllForUnitTests = true })
+        {
+            SpeedPreset = CursorSpeedPreset.Fast,
+            KeyboardFocusForTesting = () => currentFocus
+        };
         Action? afterPost = null;
         int warps = 0;
         actions.OnProgrammaticWarp = _ => warps++;
@@ -2462,6 +2463,37 @@ internal static class DesktopAgentChecks
                 "Voice correction allows navigation and non-submit Unicode chunks");
         }
         permit.Release();
+        foreach (bool calculator in new[] { false, true })
+        {
+            actions.CalculatorForTesting = calculator;
+            currentFocus = originalFocus;
+            int before = events.Count;
+            afterPost = () => currentFocus = originalFocus with { WindowHandle = 1002 };
+            using var scope = ExecutionPermit.PushCurrent(permit, permit.Revision, originalFocus);
+            bool unknown = false;
+            try
+            {
+                await actions.TypeTextAsync(calculator ? "1+2=" : new string('a', 31) + "\U0001F680" + new string('b', 35), ct);
+            }
+            catch (PartiallyDispatchedOutcomeUnknownException) { unknown = true; }
+            Check(unknown && ExecutionPermit.HasPostedInput && events.Count - before == (calculator ? 2 : 62) &&
+                  events[^1].IsKeyUp && !events.Skip(before).Any(e => e.VirtualKey == VoiceCommitRisk.VkReturn),
+                $"A same-process window switch stops after one complete {(calculator ? "Calculator tap" : "Unicode chunk without splitting a surrogate pair")}");
+        }
+        actions.CalculatorForTesting = false;
+        afterPost = null;
+        foreach (var lost in new LiveFocusIdentity?[] { null, originalFocus with { ProcessId = 43 }, originalFocus with { DisplayHandle = 2 } })
+        {
+            currentFocus = lost;
+            int before = events.Count;
+            using var scope = ExecutionPermit.PushCurrent(permit, permit.Revision, originalFocus);
+            bool blocked = false;
+            try { await actions.PressKeyAsync("return", 1, ct); }
+            catch (VoiceSupersededInputException) { blocked = true; }
+            Check(blocked && !ExecutionPermit.HasPostedInput && events.Count == before,
+                $"The final permit check refuses Return on a missing, replaced or relocated target ({lost})");
+        }
+        currentFocus = originalFocus;
         using (ExecutionPermit.PushCurrent(permit, permit.Revision))
         {
             afterPost = () => permit.AddBlocker(ExecutionBlocker.PendingApproval);

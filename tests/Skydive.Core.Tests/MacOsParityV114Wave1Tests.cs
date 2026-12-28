@@ -481,7 +481,7 @@ public static class MacOsParityV114Wave1Tests
             "PR36: StreamThumbnailBuffer idle heartbeats preserve static thumbnails across 2-3s TTFT while scoping by display");
 
         // 4. Sequence-aware MotionStabilizationDetector: repeated identical sequence never falsely stabilizes early
-        var seqDet = new MotionStabilizationDetector(baseThumb, initialSequence: 10);
+        var seqDet = new MotionStabilizationDetector(baseThumb, initialSequence: 10, requiredStableFrames: 2);
         var p1 = seqDet.Observe(elapsedMs: 16, currentThumb: baseThumb, sequence: 10);
         var p2 = seqDet.Observe(elapsedMs: 32, currentThumb: baseThumb, sequence: 10);
         var p3 = seqDet.Observe(elapsedMs: 48, currentThumb: baseThumb, sequence: 10);
@@ -503,6 +503,37 @@ public static class MacOsParityV114Wave1Tests
         var qQuiet = quietDet.Observe(elapsedMs: 96, currentThumb: baseThumb, sequence: 20);
         check(qEarly == MotionStabilizationStepResult.KeepWaiting && qQuiet == MotionStabilizationStepResult.StabilizedEarly,
             "PR36: MotionStabilizationDetector stabilizes static screen cleanly after 95ms no-damage quiet window");
+
+        async Task<MotionStabilizationOutcome> SimulateAsync(Func<int, (byte[] Thumbnail, long Sequence)> sample)
+        {
+            int ms = 0;
+            return await MotionStabilizationDetector.WaitAsync(
+                () =>
+                {
+                    var (thumb, sequence) = sample(ms);
+                    return ValueTask.FromResult<StreamThumbnailSample?>(new(sequence, 101, ms / 1000.0, thumb));
+                },
+                delay => { ms += delay; return Task.FromResult(true); },
+                baselineThumb: baseThumb, nowMs: () => ms);
+        }
+
+        var slowFrame = await SimulateAsync(ms => ms < 32 ? (baseThumb, 1L) : (localMoved, ms < 99 ? 2L : 3L));
+        var inMotion = await SimulateAsync(ms => ms < 67 ? (localMoved, 1L) : (baseThumb, 2L));
+        var staticFrames = await SimulateAsync(ms => (baseThumb, ms / 16));
+        var seeded = await SimulateAsync(ms => (localMoved, ms < 67 ? 1L : 2L));
+        check(slowFrame is { Reason: MotionStabilizationReason.StabilizedEarly, SawMotion: true, ElapsedMs: 112 } &&
+              seeded is { Reason: MotionStabilizationReason.StabilizedEarly, SawMotion: true, ElapsedMs: 80 } &&
+              inMotion is { Reason: MotionStabilizationReason.Capped, SawMotion: true, ElapsedMs: 120 } &&
+              staticFrames is { Reason: MotionStabilizationReason.StabilizedEarly, SawMotion: false, ElapsedMs: 96 },
+            $"15fps settle: delayed frame {slowFrame.ElapsedMs}, seeded {seeded.ElapsedMs}, animation {inMotion.ElapsedMs}, quiet {staticFrames.ElapsedMs} ms");
+
+        var intermediate = MakeSolidThumb(43);
+        var repaint = new MotionStabilizationDetector(baseThumb, initialSequence: 1);
+        check(repaint.Observe(32, intermediate, 2) == MotionStabilizationStepResult.KeepWaiting &&
+              repaint.Observe(64, intermediate, 3) == MotionStabilizationStepResult.KeepWaiting &&
+              repaint.Observe(96, intermediate, 4) == MotionStabilizationStepResult.KeepWaiting &&
+              repaint.Observe(120, intermediate, 4) == MotionStabilizationStepResult.Capped && !repaint.SawMotion,
+            "Intermediate repaint below the motion threshold restarts static quiet time; stale sequence cannot settle it");
 
         // 5. RapidPressBurstWatchdog: Tier 1 PID change (1-step), Tier 2 2-consecutive-no-ops, and lagging pre-step frame sync
         var wdPid = new RapidPressBurstWatchdog();
@@ -714,7 +745,7 @@ public static class MacOsParityV114Wave1Tests
         var orderLog = new List<string>();
         var overlay = new OrderTrackingOverlay(orderLog);
         var desktop = new ConfigurableFakeDesktop();
-        var coord = new SessionCaptureCoordinator(desktop, overlay, NullTelemetrySink.Instance, new AgentSessionOptions(), null, () => DateTimeOffset.UtcNow);
+        var coord = new SessionCaptureCoordinator(desktop, overlay, NullTelemetrySink.Instance, new AgentSessionOptions(), () => DateTimeOffset.UtcNow);
         coord.ActiveDisplayChanged += h =>
         {
             orderLog.Add($"display_published:{h}|overlay_display={overlay.ActiveDisplayHandle}|frame_display={coord.LatestCapturedFrame?.MonitorHandle}");

@@ -58,7 +58,6 @@ public sealed class SessionCaptureCoordinator
     private readonly IOverlayPresenter _overlay;
     private readonly ITelemetrySink _telemetry;
     private readonly AgentSessionOptions _options;
-    private readonly Func<byte[], int, int, double, double, byte[]>? _crosshairAnnotator;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _prefetchGate = new();
     private readonly object _stateGate = new();
@@ -78,14 +77,12 @@ public sealed class SessionCaptureCoordinator
         IOverlayPresenter overlay,
         ITelemetrySink telemetry,
         AgentSessionOptions options,
-        Func<byte[], int, int, double, double, byte[]>? crosshairAnnotator,
         Func<DateTimeOffset> clock)
     {
         _desktop = desktop ?? throw new ArgumentNullException(nameof(desktop));
         _overlay = overlay ?? throw new ArgumentNullException(nameof(overlay));
         _telemetry = telemetry ?? throw new ArgumentNullException(nameof(telemetry));
         _options = options ?? throw new ArgumentNullException(nameof(options));
-        _crosshairAnnotator = crosshairAnnotator;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
@@ -560,15 +557,16 @@ public sealed class SessionCaptureCoordinator
     /// <summary>
     /// Deterministic polling verification that Windows Search overlay (`Win+S` / `hotkey search`) visibly opened
     /// (or retained reused query focus per PR #80) before trailing keyboard/text commands run in the same batch.
-    /// Returns <c>null</c> when verification is not active (e.g. minimal headless desktop mocks),
-    /// <c>true</c> when the launcher overlay became visible / remained focused, or <c>false</c> when timed out or cancelled.
+    /// Carry the actual query owner out of the successful probe. A new visible window alone
+    /// is not permission to type into whichever window happens to be in front.
     /// </summary>
-    public async Task<bool?> VerifySearchLauncherVisibleAsync(
+    public async Task<(bool? Visible, SearchLauncherQueryFocus? Focus)> VerifySearchLauncherVisibleAsync(
         AdaptiveWaitController waitController,
         long epoch,
         CancellationToken ct,
         bool usePreHotkeySnapshot = false,
-        SearchLauncherWindowSnapshot? preHotkeySnapshot = null)
+        SearchLauncherWindowSnapshot? preHotkeySnapshot = null,
+        bool requireQueryFocus = false)
     {
         int pollMs = Math.Max(1, _options.SearchLauncherVerificationPollIntervalMs);
         int timeoutMs = Math.Max(pollMs, _options.SearchLauncherVerificationTimeoutMs);
@@ -581,11 +579,11 @@ public sealed class SessionCaptureCoordinator
                 // PR #80: No toggle occurred when reusing focused Search. A different/new window is not evidence
                 // of continued focus — verify immediately that the exact focused query still owns keyboard focus.
                 if (ct.IsCancellationRequested || waitController.EpochCoordinator.CurrentEpoch != epoch)
-                    return false;
+                    return (false, null);
                 var (reuseActive, reuseCurrent) = _desktop.CaptureSearchLauncherSnapshot();
                 if (!reuseActive)
-                    return null;
-                return reuseCurrent?.QueryFocus == reusedFocus;
+                    return (false, null);
+                return reuseCurrent?.QueryFocus == reusedFocus ? (true, reusedFocus) : (false, null);
             }
 
             var remainingPreOverlay = preHotkeySnapshot is not null
@@ -595,11 +593,11 @@ public sealed class SessionCaptureCoordinator
             for (int attempt = 0; attempt <= maxIntervals; attempt++)
             {
                 if (ct.IsCancellationRequested || waitController.EpochCoordinator.CurrentEpoch != epoch)
-                    return false;
+                    return (false, null);
 
                 var (active, current) = _desktop.CaptureSearchLauncherSnapshot();
                 if (!active)
-                    return null;
+                    return (false, null);
 
                 if (current is not null)
                 {
@@ -611,57 +609,46 @@ public sealed class SessionCaptureCoordinator
                     SearchLauncherWindowSnapshot? effectivePre = preHotkeySnapshot is not null
                         ? new SearchLauncherWindowSnapshot(preHotkeySnapshot.ClassicWindowHandles, remainingPreOverlay!)
                         : null;
-                    if (IsSearchLauncherVisibleAfterHotkey(effectivePre, current))
-                        return true;
+                    if ((!requireQueryFocus || current.QueryFocus is { WindowHandle: not 0 }) &&
+                        IsSearchLauncherVisibleAfterHotkey(effectivePre, current))
+                        return (true, current.QueryFocus);
                 }
 
                 if (attempt < maxIntervals)
                 {
                     bool completed = await waitController.SleepCheckingEpochAsync(pollMs, epoch, ct).ConfigureAwait(false);
                     if (!completed)
-                        return false;
+                        return (false, null);
                 }
             }
 
-            return false;
+            return (false, null);
         }
 
         bool? initial = _desktop.CheckSearchLauncherVisible();
         if (initial is null)
-            return null;
+            return (null, null);
         if (initial.Value)
-            return true;
+            return (true, null);
 
         for (int attempt = 1; attempt <= maxIntervals; attempt++)
         {
             if (ct.IsCancellationRequested || waitController.EpochCoordinator.CurrentEpoch != epoch)
-                return false;
+                return (false, null);
 
             bool completed = await waitController.SleepCheckingEpochAsync(pollMs, epoch, ct).ConfigureAwait(false);
             if (!completed)
-                return false;
+                return (false, null);
 
             bool? probe = _desktop.CheckSearchLauncherVisible();
             if (probe is true)
-                return true;
+                return (true, null);
             if (probe is null)
-                return null;
+                return (null, null);
         }
 
-        return false;
+        return (false, null);
     }
-
-    /// <summary>
-    /// Returns <see langword="true"/> strictly for real desktop pointer commands (<c>move</c>, <c>click</c>,
-    /// and mouse-button <c>hold</c> matching <see cref="VirtualCursorSessionController.IsMouseHoldTarget"/>),
-    /// excluding keyboard holds and non-pointer actions (PR #122).
-    /// </summary>
-    public static bool IsPointerMarkerCommand(WireAction? action) => action switch
-    {
-        MoveAction or ClickAction => true,
-        HoldAction hold => VirtualCursorSessionController.IsMouseHoldTarget(hold.Target),
-        _ => false
-    };
 
     /// <summary>Returns <see langword="true"/> iff <paramref name="point"/> lies strictly within <paramref name="desktopBounds"/> (PR #122).</summary>
     public static bool IsPointWithinDisplayBounds(DesktopPixel point, PixelRect desktopBounds) =>
@@ -759,42 +746,6 @@ public sealed class SessionCaptureCoordinator
         }
 
         return $"{actionName.Trim()} at ({x},{y}) in picture px";
-    }
-
-    public (byte[] Jpeg, bool HasCrosshair) AnnotateCrosshairIfNeeded(
-        CapturedFrame frame,
-        (double X, double Y)? clickPoint,
-        bool pointerMarkerEnabled = false,
-        DesktopPixel? pointerScreenPoint = null)
-    {
-        if (!pointerMarkerEnabled || _crosshairAnnotator is null || frame.ImageWidth <= 0 || frame.ImageHeight <= 0)
-            return (frame.Jpeg, false);
-
-        double imgX;
-        double imgY;
-        if (pointerScreenPoint is { } sp)
-        {
-            // PR #122: Guard against out-of-display cached pointer points so cross-display Peek never clamps onto edge.
-            if (!TryMapScreenPointToClampedPicturePx(sp, frame, out int clampedX, out int clampedY))
-                return (frame.Jpeg, false);
-            imgX = clampedX;
-            imgY = clampedY;
-        }
-        else if (clickPoint is { } pt &&
-                 double.IsFinite(pt.X) && double.IsFinite(pt.Y) &&
-                 pt.X >= 0.0 && pt.X < frame.ImageWidth &&
-                 pt.Y >= 0.0 && pt.Y < frame.ImageHeight)
-        {
-            imgX = pt.X;
-            imgY = pt.Y;
-        }
-        else
-        {
-            return (frame.Jpeg, false);
-        }
-
-        byte[] annotated = _crosshairAnnotator(frame.Jpeg, frame.ImageWidth, frame.ImageHeight, imgX, imgY);
-        return annotated is { Length: > 0 } ? (annotated, true) : (frame.Jpeg, false);
     }
 
     public static List<FrameAttachment> SelectContinuationScreenshots(

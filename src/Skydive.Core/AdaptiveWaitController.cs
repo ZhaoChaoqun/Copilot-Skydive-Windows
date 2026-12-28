@@ -448,31 +448,36 @@ public sealed class AdaptiveWaitController
 
     /// <summary>
     /// Runs sequence-aware 32x20 motion-stabilized early capture wait before grabbing the post-action screenshot
-    /// on rapid unmodified keyboard batches (PR #36). Returns <c>true</c> when motion stabilization handled settle
-    /// (stabilized early or capped cleanly), or <c>false</c> when stream thumbnails are unavailable (caller falls back).
+    /// on rapid unmodified keyboard batches. Null requests the normal capture fallback.
     /// </summary>
-    public async Task<bool> TryMotionStabilizedSettleAsync(
+    public async Task<MotionStabilizationOutcome?> TryMotionStabilizedSettleAsync(
         byte[]? baselineThumb,
         long expectedEpoch,
         int turnId,
         CancellationToken ct)
     {
-        var outcome = await MotionStabilizationDetector.WaitAsync(
-            sampleFrame: () =>
-            {
-                var sample = _desktop.GetLatestStreamThumbnail();
-                return sample is null ? null : (sample.Thumbnail, (long?)sample.Sequence);
-            },
-            sleepMs: ms => SleepCheckingEpochAsync(ms, expectedEpoch, ct),
-            baselineThumb: baselineThumb,
-            nowMs: () => Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency,
-            isCancelled: () => ct.IsCancellationRequested || _epochCoordinator.CurrentEpoch != expectedEpoch)
-            .ConfigureAwait(false);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromMilliseconds(MotionStabilizationDetector.DefaultMaxWaitMs));
+        MotionStabilizationOutcome outcome;
+        try
+        {
+            outcome = await MotionStabilizationDetector.WaitAsync(
+                sampleFrame: () => _desktop.SampleMotionThumbnailAsync(deadline.Token),
+                sleepMs: ms => SleepCheckingEpochAsync(ms, expectedEpoch, ct),
+                baselineThumb: baselineThumb,
+                nowMs: () => Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency,
+                isCancelled: () => ct.IsCancellationRequested || _epochCoordinator.CurrentEpoch != expectedEpoch)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            outcome = new(MotionStabilizationReason.Capped, MotionStabilizationDetector.DefaultMaxWaitMs, 0, false, null);
+        }
 
         if (outcome.Reason == MotionStabilizationReason.Unavailable)
-            return false;
+            return null;
 
-        if (outcome.Reason == MotionStabilizationReason.Cancelled)
+        if (outcome.Reason == MotionStabilizationReason.Cancelled || ct.IsCancellationRequested || _epochCoordinator.CurrentEpoch != expectedEpoch)
             throw new OperationCanceledException(ct);
 
         _telemetry.RecordEvent("capture.motion_stabilized_settle", turnId, new Dictionary<string, object?>
@@ -482,7 +487,7 @@ public sealed class AdaptiveWaitController
             ["polls"] = outcome.Polls,
             ["saw_motion"] = outcome.SawMotion
         });
-        return true;
+        return outcome;
     }
 
     /// <summary>

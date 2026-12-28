@@ -25,8 +25,6 @@ public sealed class AgentSessionOptions
     public int SearchLauncherVerificationTimeoutMs { get; set; } = 350;
     /// <summary>Windows Search overlay focus verification poll interval (PR #32 Issue #29).</summary>
     public int SearchLauncherVerificationPollIntervalMs { get; set; } = 25;
-    /// <summary>Whether post-click screenshots annotate a red crosshair marker (default true, `SKYDIVE_POINTER_MARKER`).</summary>
-    public bool PointerMarkerEnabled { get; set; } = SkydiveEnvConfig.ResolvePointerMarkerEnabled();
     /// <summary>Enables isolated Partial ASR speculative inference with Final verification gate (default true, `SKYDIVE_SPECULATIVE_PARTIAL_ASR`, PR #53).</summary>
     public bool SpeculativePartialAsrEnabled { get; set; } = SkydiveEnvConfig.ResolveSpeculativePartialAsrEnabled();
     /// <summary>Whether telemetry events may include short raw text previews (false redacts `discarded_preview` as `&lt;redacted:N&gt;`, PR #53).</summary>
@@ -401,7 +399,6 @@ public sealed partial class AgentSession : IDisposable
         IScreenArchive archive,
         IMemoryStore memory,
         AgentSessionOptions? options = null,
-        Func<byte[], int, int, double, double, byte[]>? crosshairAnnotator = null,
         Func<DateTimeOffset>? clock = null,
         MemoryConsolidator? memoryConsolidator = null,
         string? userCustomInstructions = null,
@@ -426,7 +423,7 @@ public sealed partial class AgentSession : IDisposable
         _voiceClock = clock ?? (() => voiceOrigin + Stopwatch.GetElapsedTime(timestamp));
         _unactedVoiceBuffer.Evicted += OnVoiceFragmentsEvicted;
         _waitController = new AdaptiveWaitController(_epochCoordinator, _desktop, _telemetry, _options);
-        _captureCoordinator = new SessionCaptureCoordinator(_desktop, _overlay, _telemetry, _options, crosshairAnnotator, _clock);
+        _captureCoordinator = new SessionCaptureCoordinator(_desktop, _overlay, _telemetry, _options, _clock);
         _overlayProjector = new DesktopOverlayProjector(_overlay);
         _overlayProjector.StreamingInkTextDismissed += HandleStreamingInkTextDismissed;
 
@@ -889,7 +886,7 @@ public sealed partial class AgentSession : IDisposable
 
     public CapturedFrame? LatestCapturedFrame => _captureCoordinator.LatestCapturedFrame;
 
-    /// <summary>Uncomposed primary display JPEG preserved across crosshair/multi-display composition (Issue #27).</summary>
+    /// <summary>Uncomposed primary display JPEG preserved across multi-display composition (Issue #27).</summary>
     public byte[]? LatestBackdropJpeg => _captureCoordinator.LatestBackdropJpeg;
 
     /// <summary>Active captured display handle published strictly after coordinate &amp; overlay sync (Issue #35).</summary>
@@ -2944,6 +2941,7 @@ public sealed partial class AgentSession : IDisposable
                 bool invalidatedVirtualAnchor = false;
                 var rapidBurstState = new AdaptiveWaitController.RapidPressBurstBatchState();
                 int batchCommandsRun = 0;
+                LiveFocusIdentity? typedTarget = null;
                 (string ActionName, DesktopPixel? ScreenPixel, (double X, double Y)? ImagePoint)? lastPointerAction = null;
                 CapturedFrame? lastAttachedSourceFrame = null;
                 SessionCaptureCoordinator.SleepScreenSnapshot? lastAttachedSleepSnapshot = null;
@@ -3046,14 +3044,14 @@ public sealed partial class AgentSession : IDisposable
                         !SessionCaptureCoordinator.IsEscapeKeyPress(cmd.Action) &&
                         SessionCaptureCoordinator.IsLauncherGuardedFollowUp(cmd.Action))
                     {
-                        nint expectedFocusHwnd = preHotkeyLauncherSnapshot?.QueryFocus?.WindowHandle ?? 0;
-                        bool? launcherVisible = await _captureCoordinator
+                        var (launcherVisible, queryFocus) = await _captureCoordinator
                             .VerifySearchLauncherVisibleAsync(
                                 _waitController,
                                 currentTurn.Epoch,
                                 turnCt,
                                 usePreHotkeySnapshot: launcherVerificationUsesSnapshot,
-                                preHotkeySnapshot: preHotkeyLauncherSnapshot)
+                                preHotkeySnapshot: preHotkeyLauncherSnapshot,
+                                requireQueryFocus: inputObservationStarted == true)
                             .ConfigureAwait(false);
                         if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
@@ -3064,13 +3062,18 @@ public sealed partial class AgentSession : IDisposable
                             launcherVerificationUsesSnapshot = false;
                             preHotkeyLauncherSnapshot = null;
                         }
-                        if (launcherVisible == true && expectedFocusHwnd != 0)
-                            verifiedSearchTargetHwnd = expectedFocusHwnd;
+                        else if (queryFocus is not null)
+                        {
+                            preHotkeyLauncherSnapshot = (preHotkeyLauncherSnapshot ?? SearchLauncherWindowSnapshot.Empty)
+                                with { QueryFocus = queryFocus };
+                        }
+                        verifiedSearchTargetHwnd = queryFocus?.WindowHandle ?? 0;
                         if (launcherVisible == false)
                         {
                             int skippedCount = parsedCommands.Count - i;
                             anyFailed = true;
                             batchTruncated = true;
+                            needsPostActionSettle = ScreenAccessEnabled;
                             _telemetry.RecordEvent("search_launcher.focus_verification_failed", currentTurn.TurnId, new Dictionary<string, object?>
                             {
                                 ["step"] = step + 1,
@@ -3689,6 +3692,13 @@ public sealed partial class AgentSession : IDisposable
                             bool isExternalOsAction = !isVirtualMove && SessionCaptureCoordinator.IsExternalOsAction(cmd.Action);
                             string cmdDesc = SessionCaptureCoordinator.FormatCompactExternalActionDescription(cmd.Action);
                             LiveFocusIdentity? preCommandFocus = TryCaptureLiveFocusSnapshot();
+                            bool keyboard = cmd.Action is TextAction or PressKeysAction or HotkeyAction ||
+                                cmd.Action is HoldAction held && !VirtualCursorSessionController.IsMouseHoldTarget(held.Target);
+                            LiveFocusIdentity? coupledTarget = keyboard ? typedTarget : null;
+                            bool pinKeyboard = cmd.Action is TextAction || coupledTarget.HasValue || verifiedSearchTargetHwnd != 0;
+                            bool checkFrameOwner = cmd.Action is TextAction && inputObservationStarted == true &&
+                                verifiedSearchTargetHwnd == 0 && frameForAction.WindowHandle != 0 &&
+                                !executedCommands.Any(c => c.Action is FocusWindowAction || SessionCaptureCoordinator.IsExternalOsAction(c.Action));
 
                             bool executedAnyOsMutation = false;
                             bool dispatchYieldedToSteering = false;
@@ -3712,6 +3722,15 @@ public sealed partial class AgentSession : IDisposable
                                     if (TryYieldToPhysicalInput(currentTurn, commandScope))
                                     {
                                         dispatchYieldedToSteering = true;
+                                        break;
+                                    }
+                                    if ((pinKeyboard && inputObservationStarted == true && preCommandFocus is not { IsValid: true }) ||
+                                        (checkFrameOwner && preCommandFocus?.WindowHandle != frameForAction.WindowHandle) ||
+                                        (coupledTarget is { } original && (preCommandFocus is not { IsValid: true } live || !original.Matches(live))))
+                                    {
+                                        needsPostActionSettle = true;
+                                        result = ToolExecutionResult.Failure("input.keyboard_target_changed",
+                                            "Keyboard focus changed. The remaining commands were not sent. Inspect the fresh screen before continuing.");
                                         break;
                                     }
                                     var (allowedToDispatch, approvedRevision) = await MayDispatchCommandAsync(
@@ -3799,7 +3818,7 @@ public sealed partial class AgentSession : IDisposable
                                     try
                                     {
                                         using var permitScope = ExecutionPermit.PushCurrent(stepPermit, approvedRevision,
-                                            guarded ? preCommandFocus : null, approvedTarget, currentTurn.PhysicalInput, commandScope);
+                                            guarded || pinKeyboard ? preCommandFocus : null, approvedTarget, currentTurn.PhysicalInput, commandScope);
                                         if (invalidatedVirtualAnchor && (isAnchorConsumingMouseHold || isAnchorConsumingScroll))
                                         {
                                             result = ToolExecutionResult.Failure(
@@ -3949,7 +3968,7 @@ public sealed partial class AgentSession : IDisposable
                                                     }
 
                                                     using var clearScope = ExecutionPermit.PushCurrent(stepPermit, clearApprovedRev,
-                                                        physicalInput: currentTurn.PhysicalInput, inputScope: CommandInputScope.Keyboard);
+                                                        guardedFocus: preCommandFocus, physicalInput: currentTurn.PhysicalInput, inputScope: CommandInputScope.Keyboard);
                                                     ToolExecutionResult stepRes = await _desktop.ExecuteFocusedTargetKeyAsync(
                                                         clearStep,
                                                         reuseFocus.WindowHandle,
@@ -4066,6 +4085,8 @@ public sealed partial class AgentSession : IDisposable
 
                             if (dispatchUnknownOutcome)
                             {
+                                if (isExternalOsAction)
+                                    _captureCoordinator.RecordExternalOsActionExecuted();
                                 anyFailed = true;
                                 batchTruncated = true;
                                 needsPostActionSettle = true;
@@ -4116,6 +4137,12 @@ public sealed partial class AgentSession : IDisposable
 
                             if (result.Ok)
                             {
+                                if (cmd.Action is TextAction)
+                                    typedTarget = preCommandFocus is { IsValid: true } targetFocus ? targetFocus : null;
+                                else if (cmd.Action is ClickAction or FocusWindowAction || isLauncherHotkey ||
+                                         SessionCaptureCoordinator.IsSubmitKeyPress(cmd.Action))
+                                    typedTarget = null;
+
                                 if (isLauncherHotkey)
                                 {
                                     awaitingLauncherVerification = true;
@@ -4132,9 +4159,7 @@ public sealed partial class AgentSession : IDisposable
                                         anchorApp = preActionApp;
                                         anchorWindowTitle = preActionTitle;
                                         // Pure virtual moves never warp the real OS cursor; record only actual OS pointer moves.
-                                        if (!isVirtualMove &&
-                                            SessionCaptureCoordinator.IsPointerMarkerCommand(cmd.Action) &&
-                                            result.ExplicitFrame is null)
+                                        if (!isVirtualMove && result.ExplicitFrame is null)
                                         {
                                             lastPointerAction = ("move", movedPx, anchoredImagePoint);
                                         }
@@ -4147,8 +4172,7 @@ public sealed partial class AgentSession : IDisposable
                                     (double X, double Y)? clickImg = result.LandedImagePoint ?? anchoredImagePoint;
                                     if (clickPx is { } px)
                                         await SafeShowAgentCursorAsync(currentTurn, pointerDismissEpoch, px, clickPulse: true, activeFrame, turnCt).ConfigureAwait(false);
-                                    if (SessionCaptureCoordinator.IsPointerMarkerCommand(cmd.Action) && result.ExplicitFrame is null &&
-                                        (clickPx.HasValue || clickImg.HasValue))
+                                    if (result.ExplicitFrame is null && (clickPx.HasValue || clickImg.HasValue))
                                     {
                                         lastPointerAction = ("click", clickPx, clickImg);
                                     }
@@ -4161,7 +4185,7 @@ public sealed partial class AgentSession : IDisposable
                                         anchorWindowTitle = _desktop.ActiveWindowTitle;
                                     }
                                 }
-                                else if (cmd.Action is HoldAction)
+                                else if (cmd.Action is HoldAction hold && VirtualCursorSessionController.IsMouseHoldTarget(hold.Target))
                                 {
                                     DesktopPixel? holdPx = result.LandedPixel ?? anchoredPixel;
                                     if (holdPx is { } px)
@@ -4170,7 +4194,7 @@ public sealed partial class AgentSession : IDisposable
                                         anchoredImagePoint = result.LandedImagePoint ?? anchoredImagePoint;
                                         anchorApp = _desktop.ActiveAppName;
                                         anchorWindowTitle = _desktop.ActiveWindowTitle;
-                                        if (SessionCaptureCoordinator.IsPointerMarkerCommand(cmd.Action) && result.ExplicitFrame is null)
+                                        if (result.ExplicitFrame is null)
                                             lastPointerAction = ("hold", px, anchoredImagePoint);
                                         await SafeShowAgentCursorAsync(currentTurn, pointerDismissEpoch, px, clickPulse: true, activeFrame, turnCt).ConfigureAwait(false);
                                     }
@@ -4525,23 +4549,23 @@ public sealed partial class AgentSession : IDisposable
 
                     bool isRapidKeyboardBatch = AdaptiveWaitController.IsRapidKeyboardContinuation(
                         executedCommands, _wire, _desktop.HeldInputs);
-                    bool usedMotionStabilization = false;
+                    MotionStabilizationOutcome? motion = null;
                     if (isRapidKeyboardBatch)
                     {
-                        usedMotionStabilization = await _waitController.TryMotionStabilizedSettleAsync(
-                            rapidBurstState.BatchBaselineThumb,
+                        motion = await _waitController.TryMotionStabilizedSettleAsync(
+                            rapidBurstState.BatchBaselineThumb ?? activeFrame?.LumaThumbnail,
                             currentTurn.Epoch,
                             currentTurn.TurnId,
                             turnCt).ConfigureAwait(false);
                     }
 
-                    if (reviewBoundary || usedMotionStabilization)
+                    if (reviewBoundary || motion is not null)
                     {
                         settledFrame = await _desktop
                             .CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt)
                             .ConfigureAwait(false);
                         changed = true;
-                        settled = true;
+                        settled = motion?.Reason != MotionStabilizationReason.Capped;
                     }
                     else if (activeFrame is not null)
                     {
@@ -4587,17 +4611,7 @@ public sealed partial class AgentSession : IDisposable
                         "post_action",
                         changed ? "changed" : "settled");
 
-                    // Export continuation JPEG with optional red crosshair without mutating activeFrame.Jpeg or BackdropJpeg.
-                    (double X, double Y)? markerImagePt = lastPointerAction?.ImagePoint;
-                    DesktopPixel? markerScreenPt = lastPointerAction?.ScreenPixel;
-                    var (continuationJpeg, hasCrosshair) = _captureCoordinator.AnnotateCrosshairIfNeeded(
-                        activeFrame, markerImagePt, _options.PointerMarkerEnabled, markerScreenPt);
-
-                    _telemetry.SaveFrame(
-                        currentTurn.TurnId,
-                        step + 1,
-                        hasCrosshair ? "post_action_crosshair" : "post_action",
-                        continuationJpeg);
+                    _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "post_action", activeFrame.Jpeg);
 
                     _telemetry.RecordEvent("capture.settle", currentTurn.TurnId, new Dictionary<string, object?>
                     {
@@ -4606,8 +4620,7 @@ public sealed partial class AgentSession : IDisposable
                         ["changed"] = changed,
                         ["settled"] = settled,
                         ["frame_seq"] = seq,
-                        ["has_crosshair"] = hasCrosshair,
-                        ["motion_stabilized"] = usedMotionStabilization
+                        ["motion_stabilized"] = motion?.Reason == MotionStabilizationReason.StabilizedEarly
                     });
 
                     (double X, double Y)? captionClickPt = null;
@@ -4625,7 +4638,7 @@ public sealed partial class AgentSession : IDisposable
                     }
 
                     settledAttachment = new FrameAttachment(
-                        continuationJpeg,
+                        activeFrame.Jpeg,
                         activeFrame.ImageWidth,
                         activeFrame.ImageHeight,
                         BuildFrameCaption(activeFrame, seq, changed, settled, captionClickPt));
@@ -4634,15 +4647,6 @@ public sealed partial class AgentSession : IDisposable
                 }
                 else if (explicitAttachments.Count > 0 && activeFrame is not null)
                 {
-                    if (lastPointerAction is { } pendingPointer && _options.PointerMarkerEnabled)
-                    {
-                        FrameAttachment last = explicitAttachments[^1];
-                        var synthetic = activeFrame with { Jpeg = last.Jpeg, ImageWidth = last.Width, ImageHeight = last.Height };
-                        var (annotated, hasCrosshair) = _captureCoordinator.AnnotateCrosshairIfNeeded(
-                            synthetic, pendingPointer.ImagePoint, _options.PointerMarkerEnabled, pendingPointer.ScreenPixel);
-                        if (hasCrosshair)
-                            explicitAttachments[^1] = last with { Jpeg = annotated };
-                    }
                     lastAttachedSourceFrame = activeFrame;
                     lastAttachedSleepSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
                 }
@@ -4721,7 +4725,7 @@ public sealed partial class AgentSession : IDisposable
                 }
 
                 // PR #62 + PR #122: Base sleep-dedup snapshot strictly on the ACTUAL final selected screenshot
-                // (`settledAttachment` or last `explicitAttachments`, decoupled from outbound crosshair JPEG bytes;
+                // (`settledAttachment` or last `explicitAttachments`;
                 // `null` when only recalled archive frames were attached or when the final frame is zoomed).
                 bool lastSelectedIsLiveFrame =
                     continuationImages.Count > 0 &&

@@ -27,7 +27,7 @@ public sealed record CapturedFrame(
 
     /// <summary>
     /// Returns the uncomposed primary display JPEG for dark/light backdrop contrast sampling
-    /// (Issue #27 / PR #32: preserves clean primary backdrop across crosshair/multi-display composition).
+    /// (Issue #27 / PR #32: preserves the primary backdrop across multi-display composition).
     /// </summary>
     public byte[] EffectiveBackdropJpeg => BackdropJpeg is { Length: > 0 } ? BackdropJpeg : Jpeg;
 
@@ -582,6 +582,9 @@ public interface IDesktopEnvironment
     /// or <c>null</c> when stream thumbnails are unavailable.
     /// </summary>
     StreamThumbnailSample? GetLatestStreamThumbnail() => null;
+    /// <summary>Sample pending frame damage during a rapid-key settle only, without encoding a JPEG.</summary>
+    ValueTask<StreamThumbnailSample?> SampleMotionThumbnailAsync(CancellationToken ct) =>
+        ValueTask.FromResult(GetLatestStreamThumbnail());
     uint GetLastInputTick();
     bool TryConsumeOwnUiInputTick(uint tick) => false;
     Task<bool> RestoreExternalFocusAsync(CancellationToken ct);
