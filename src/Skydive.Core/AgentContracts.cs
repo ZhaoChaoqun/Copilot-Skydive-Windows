@@ -910,7 +910,8 @@ public interface IWireProtocol
         string? screenshotCaption = null,
         int screenshotCount = 1,
         bool recalledOnly = false,
-        IReadOnlyList<string>? heldInputs = null);
+        IReadOnlyList<string>? heldInputs = null,
+        string? lastPointerHint = null);
     bool RequiresPostActionObservation(string toolName);
     bool IsOverlayTool(string toolName);
     bool IsTerminalDoneAllowedInBatch(IReadOnlyList<WireCommand> executedCommands, bool anyFailed, bool batchTruncated);

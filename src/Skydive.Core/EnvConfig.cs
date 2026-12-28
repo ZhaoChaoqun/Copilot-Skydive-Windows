@@ -447,10 +447,14 @@ public static class SkydiveEnvConfig
         return Math.Clamp(defaultValue, 0.0, MaxVadPeakRmsThreshold);
     }
 
+    /// <summary>
+    /// Enables opt-in red crosshair annotation on continuation screenshots sent to the model
+    /// (<c>SKYDIVE_POINTER_MARKER</c>, default <c>false</c>; <c>"1"</c>/<c>"true"</c>/<c>"yes"</c>/<c>"on"</c> opts in, PR #122).
+    /// </summary>
     public static bool ResolvePointerMarkerEnabled(Func<string, string?>? envReader = null)
     {
         envReader ??= GetValue;
-        return ParseBoolDefaultTrue(envReader(PointerMarkerEnvVar));
+        return ParseBoolDefaultFalse(envReader(PointerMarkerEnvVar));
     }
 
     public static bool ResolveOverlayCapturable(Func<string, string?>? envReader = null)
@@ -647,5 +651,12 @@ public static class SkydiveEnvConfig
         if (string.IsNullOrWhiteSpace(raw))
             return true;
         return raw.Trim().ToLowerInvariant() is not ("0" or "false" or "no" or "off");
+    }
+
+    private static bool ParseBoolDefaultFalse(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+        return raw.Trim().ToLowerInvariant() is ("1" or "true" or "yes" or "on" or "enabled");
     }
 }

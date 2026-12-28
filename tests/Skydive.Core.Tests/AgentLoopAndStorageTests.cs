@@ -51,7 +51,7 @@ public static class AgentLoopAndStorageTests
 
         using var session = new AgentSession(
             model, wire, desktop, overlay, telemetry, archive, memory,
-            new AgentSessionOptions { MaxStepsPerTurn = 8 },
+            new AgentSessionOptions { MaxStepsPerTurn = 8, PointerMarkerEnabled = true },
             crosshairAnnotator: Annotate,
             clock: clock.Now);
 
@@ -1243,7 +1243,8 @@ public static class AgentLoopAndStorageTests
             string? screenshotCaption = null,
             int screenshotCount = 1,
             bool recalledOnly = false,
-            IReadOnlyList<string>? heldInputs = null)
+            IReadOnlyList<string>? heldInputs = null,
+            string? lastPointerHint = null)
         {
             FormatCalls.Add(new FormatCallRecord(
                 results.ToArray(),
@@ -1257,6 +1258,8 @@ public static class AgentLoopAndStorageTests
             sb.AppendLine("[WIRE_RESULTS]");
             foreach (WireLineResult r in results)
                 sb.AppendLine($"{(r.Ok ? "[OK]" : "[ERR]")} {r.RawLine} => {r.SummaryJson}");
+            if (!string.IsNullOrWhiteSpace(lastPointerHint))
+                sb.AppendLine($"Last pointer: {lastPointerHint.Trim()}");
             if (heldInputs is { Count: > 0 })
                 sb.AppendLine($"[HELD_INPUTS] {string.Join(',', heldInputs)}");
             return sb.ToString();

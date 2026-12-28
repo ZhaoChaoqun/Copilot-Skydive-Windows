@@ -644,15 +644,131 @@ public sealed class SessionCaptureCoordinator
         return false;
     }
 
+    /// <summary>
+    /// Returns <see langword="true"/> strictly for real desktop pointer commands (<c>move</c>, <c>click</c>,
+    /// and mouse-button <c>hold</c>), excluding keyboard holds and non-pointer actions (PR #122).
+    /// </summary>
+    public static bool IsPointerMarkerCommand(WireAction? action) => action switch
+    {
+        MoveAction or ClickAction => true,
+        HoldAction hold => IsMouseButtonTarget(hold.Target),
+        _ => false
+    };
+
+    private static bool IsMouseButtonTarget(string? target)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+            return false;
+        return target.Trim().ToLowerInvariant() switch
+        {
+            "left" or "right" or "middle" or "mouse" or "mouse_left" or "mouse_right" or "mouse_middle" or "lmb" or "rmb" or "mmb" => true,
+            _ => false
+        };
+    }
+
+    /// <summary>Returns <see langword="true"/> iff <paramref name="point"/> lies strictly within <paramref name="desktopBounds"/> (PR #122).</summary>
+    public static bool IsPointWithinDisplayBounds(DesktopPixel point, PixelRect desktopBounds) =>
+        desktopBounds.IsValid &&
+        point.X >= desktopBounds.Left && point.X < desktopBounds.Right &&
+        point.Y >= desktopBounds.Top && point.Y < desktopBounds.Bottom;
+
+    /// <summary>
+    /// Projects a desktop physical pixel onto clamped <c>0..(ImageWidth-1)</c>, <c>0..(ImageHeight-1)</c> picture coordinates
+    /// strictly when the point lies inside <paramref name="frame"/>'s display bounds (PR #122).
+    /// </summary>
+    public static bool TryMapScreenPointToClampedPicturePx(
+        DesktopPixel screenPoint,
+        CapturedFrame frame,
+        out int imageX,
+        out int imageY)
+    {
+        imageX = 0;
+        imageY = 0;
+        if (frame is null || frame.ImageWidth <= 0 || frame.ImageHeight <= 0 ||
+            !IsPointWithinDisplayBounds(screenPoint, frame.DesktopBounds))
+        {
+            return false;
+        }
+
+        double rawX = (screenPoint.X - frame.DesktopBounds.Left) * (double)frame.ImageWidth / frame.DesktopBounds.Width;
+        double rawY = (screenPoint.Y - frame.DesktopBounds.Top) * (double)frame.ImageHeight / frame.DesktopBounds.Height;
+        if (!double.IsFinite(rawX) || !double.IsFinite(rawY))
+            return false;
+
+        imageX = Math.Clamp((int)Math.Round(rawX, MidpointRounding.AwayFromZero), 0, frame.ImageWidth - 1);
+        imageY = Math.Clamp((int)Math.Round(rawY, MidpointRounding.AwayFromZero), 0, frame.ImageHeight - 1);
+        return true;
+    }
+
+    /// <summary>
+    /// Formats a concise picture-pixel continuation hint (<c>"&lt;action&gt; at (X,Y) in picture px"</c>)
+    /// guarded against out-of-display cached pointer points and clamped to <c>0..(W-1)</c>, <c>0..(H-1)</c> (PR #122).
+    /// </summary>
+    public static string? FormatLastPointerHint(
+        string actionName,
+        DesktopPixel? screenPoint,
+        (double X, double Y)? fallbackImagePoint,
+        CapturedFrame? frame)
+    {
+        if (string.IsNullOrWhiteSpace(actionName) || frame is null || frame.ImageWidth <= 0 || frame.ImageHeight <= 0)
+            return null;
+
+        int x;
+        int y;
+        if (screenPoint is { } sp)
+        {
+            if (!TryMapScreenPointToClampedPicturePx(sp, frame, out x, out y))
+                return null;
+        }
+        else if (fallbackImagePoint is { } fp &&
+                 double.IsFinite(fp.X) && double.IsFinite(fp.Y) &&
+                 fp.X >= 0.0 && fp.X < frame.ImageWidth &&
+                 fp.Y >= 0.0 && fp.Y < frame.ImageHeight)
+        {
+            x = Math.Clamp((int)Math.Round(fp.X, MidpointRounding.AwayFromZero), 0, frame.ImageWidth - 1);
+            y = Math.Clamp((int)Math.Round(fp.Y, MidpointRounding.AwayFromZero), 0, frame.ImageHeight - 1);
+        }
+        else
+        {
+            return null;
+        }
+
+        return $"{actionName.Trim()} at ({x},{y}) in picture px";
+    }
+
     public (byte[] Jpeg, bool HasCrosshair) AnnotateCrosshairIfNeeded(
         CapturedFrame frame,
         (double X, double Y)? clickPoint,
-        bool pointerMarkerEnabled = true)
+        bool pointerMarkerEnabled = false,
+        DesktopPixel? pointerScreenPoint = null)
     {
-        if (!pointerMarkerEnabled || clickPoint is not { } pt || _crosshairAnnotator is null)
+        if (!pointerMarkerEnabled || _crosshairAnnotator is null || frame.ImageWidth <= 0 || frame.ImageHeight <= 0)
             return (frame.Jpeg, false);
 
-        byte[] annotated = _crosshairAnnotator(frame.Jpeg, frame.ImageWidth, frame.ImageHeight, pt.X, pt.Y);
+        double imgX;
+        double imgY;
+        if (pointerScreenPoint is { } sp)
+        {
+            // PR #122: Guard against out-of-display cached pointer points so cross-display Peek never clamps onto edge.
+            if (!TryMapScreenPointToClampedPicturePx(sp, frame, out int clampedX, out int clampedY))
+                return (frame.Jpeg, false);
+            imgX = clampedX;
+            imgY = clampedY;
+        }
+        else if (clickPoint is { } pt &&
+                 double.IsFinite(pt.X) && double.IsFinite(pt.Y) &&
+                 pt.X >= 0.0 && pt.X < frame.ImageWidth &&
+                 pt.Y >= 0.0 && pt.Y < frame.ImageHeight)
+        {
+            imgX = pt.X;
+            imgY = pt.Y;
+        }
+        else
+        {
+            return (frame.Jpeg, false);
+        }
+
+        byte[] annotated = _crosshairAnnotator(frame.Jpeg, frame.ImageWidth, frame.ImageHeight, imgX, imgY);
         return annotated is { Length: > 0 } ? (annotated, true) : (frame.Jpeg, false);
     }
 

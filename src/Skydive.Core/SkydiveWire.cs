@@ -377,7 +377,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? screenshotCaption = null,
         int screenshotCount = 1,
         bool recalledOnly = false,
-        IReadOnlyList<string>? heldInputs = null)
+        IReadOnlyList<string>? heldInputs = null,
+        string? lastPointerHint = null)
     {
         var sb = new StringBuilder(512);
         sb.AppendLine("[WIRE_RESULTS]");
@@ -386,6 +387,9 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             string status = result.Ok ? "OK" : "ERR";
             sb.Append(status).Append(' ').Append(result.RawLine).Append(" => ").AppendLine(result.SummaryJson);
         }
+
+        if (!string.IsNullOrWhiteSpace(lastPointerHint))
+            sb.Append("Last pointer: ").AppendLine(lastPointerHint.Trim());
 
         if (heldInputs is { Count: > 0 })
         {

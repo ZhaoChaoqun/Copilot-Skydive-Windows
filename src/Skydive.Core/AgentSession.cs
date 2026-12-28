@@ -2312,6 +2312,9 @@ public sealed partial class AgentSession : IDisposable
                 var rapidBurstState = new AdaptiveWaitController.RapidPressBurstBatchState();
                 int batchCommandsRun = 0;
                 (double X, double Y)? lastClickImagePoint = null;
+                (string ActionName, DesktopPixel? ScreenPixel, (double X, double Y)? ImagePoint)? lastPointerAction = null;
+                CapturedFrame? lastAttachedSourceFrame = null;
+                SessionCaptureCoordinator.SleepScreenSnapshot? lastAttachedSleepSnapshot = null;
 
                 for (int i = 0; i < parsedCommands.Count; i++)
                 {
@@ -2590,6 +2593,8 @@ public sealed partial class AgentSession : IDisposable
                             InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                             needsPostActionSettle = false;
                             lastClickImagePoint = null;
+                            if (lastPointerAction is { } prevSeePointer)
+                                lastPointerAction = prevSeePointer.ScreenPixel.HasValue ? prevSeePointer with { ImagePoint = null } : null;
 
                             int seq = _archive.RecordFrame(
                                 activeFrame.Jpeg,
@@ -2650,6 +2655,8 @@ public sealed partial class AgentSession : IDisposable
                                 InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
                                 needsPostActionSettle = false;
                                 lastClickImagePoint = null;
+                                if (lastPointerAction is { } prevZoomPointer)
+                                    lastPointerAction = prevZoomPointer.ScreenPixel.HasValue ? prevZoomPointer with { ImagePoint = null } : null;
 
                                 int seq = _archive.RecordFrame(
                                     activeFrame.Jpeg,
@@ -3229,6 +3236,8 @@ public sealed partial class AgentSession : IDisposable
                                         anchoredImagePoint = result.LandedImagePoint ?? anchoredImagePoint;
                                         anchorApp = preActionApp;
                                         anchorWindowTitle = preActionTitle;
+                                        if (SessionCaptureCoordinator.IsPointerMarkerCommand(cmd.Action) && result.ExplicitFrame is null)
+                                            lastPointerAction = ("move", movedPx, anchoredImagePoint);
                                         await SafeShowAgentCursorAsync(movedPx, clickPulse: false, activeFrame, turnCt).ConfigureAwait(false);
                                     }
                                 }
@@ -3240,6 +3249,11 @@ public sealed partial class AgentSession : IDisposable
                                         await SafeShowAgentCursorAsync(px, clickPulse: true, activeFrame, turnCt).ConfigureAwait(false);
                                     if (clickImg is { } pt)
                                         lastClickImagePoint = pt;
+                                    if (SessionCaptureCoordinator.IsPointerMarkerCommand(cmd.Action) && result.ExplicitFrame is null &&
+                                        (clickPx.HasValue || clickImg.HasValue))
+                                    {
+                                        lastPointerAction = ("click", clickPx, clickImg);
+                                    }
 
                                     if (result.LandedPixel is { } updatedPx)
                                     {
@@ -3258,6 +3272,8 @@ public sealed partial class AgentSession : IDisposable
                                         anchoredImagePoint = result.LandedImagePoint ?? anchoredImagePoint;
                                         anchorApp = _desktop.ActiveAppName;
                                         anchorWindowTitle = _desktop.ActiveWindowTitle;
+                                        if (SessionCaptureCoordinator.IsPointerMarkerCommand(cmd.Action))
+                                            lastPointerAction = ("hold", px, anchoredImagePoint);
                                         await SafeShowAgentCursorAsync(px, clickPulse: true, activeFrame, turnCt).ConfigureAwait(false);
                                     }
                                 }
@@ -3625,8 +3641,10 @@ public sealed partial class AgentSession : IDisposable
                         changed ? "changed" : "settled");
 
                     // Export continuation JPEG with optional red crosshair without mutating activeFrame.Jpeg or BackdropJpeg.
+                    (double X, double Y)? markerImagePt = lastClickImagePoint ?? lastPointerAction?.ImagePoint;
+                    DesktopPixel? markerScreenPt = lastPointerAction?.ScreenPixel;
                     var (continuationJpeg, hasCrosshair) = _captureCoordinator.AnnotateCrosshairIfNeeded(
-                        activeFrame, lastClickImagePoint, _options.PointerMarkerEnabled);
+                        activeFrame, markerImagePt, _options.PointerMarkerEnabled, markerScreenPt);
 
                     _telemetry.SaveFrame(
                         currentTurn.TurnId,
@@ -3650,19 +3668,35 @@ public sealed partial class AgentSession : IDisposable
                         activeFrame.ImageWidth,
                         activeFrame.ImageHeight,
                         BuildFrameCaption(activeFrame, seq, changed, settled, lastClickImagePoint));
+                    lastAttachedSourceFrame = activeFrame;
+                    lastAttachedSleepSnapshot = !activeFrame.IsZoomed
+                        ? SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame)
+                        : null;
                     lastClickImagePoint = null;
                 }
-                else if (lastClickImagePoint is { } pendingClick &&
+                else if ((lastClickImagePoint ?? lastPointerAction?.ImagePoint) is { } pendingClick &&
                          explicitAttachments.Count > 0 &&
                          _options.PointerMarkerEnabled &&
                          activeFrame is not null)
                 {
                     FrameAttachment last = explicitAttachments[^1];
                     var synthetic = activeFrame with { Jpeg = last.Jpeg, ImageWidth = last.Width, ImageHeight = last.Height };
-                    var (annotated, hasCrosshair) = _captureCoordinator.AnnotateCrosshairIfNeeded(synthetic, pendingClick, _options.PointerMarkerEnabled);
+                    var (annotated, hasCrosshair) = _captureCoordinator.AnnotateCrosshairIfNeeded(
+                        synthetic, pendingClick, _options.PointerMarkerEnabled, lastPointerAction?.ScreenPixel);
                     if (hasCrosshair)
                         explicitAttachments[^1] = last with { Jpeg = annotated };
+                    lastAttachedSourceFrame = activeFrame;
+                    lastAttachedSleepSnapshot = !activeFrame.IsZoomed
+                        ? SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame)
+                        : null;
                     lastClickImagePoint = null;
+                }
+                else if (explicitAttachments.Count > 0 && activeFrame is not null)
+                {
+                    lastAttachedSourceFrame = activeFrame;
+                    lastAttachedSleepSnapshot = !activeFrame.IsZoomed
+                        ? SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame)
+                        : null;
                 }
 
                 List<FrameAttachment> continuationImages;
@@ -3725,6 +3759,8 @@ public sealed partial class AgentSession : IDisposable
                             activeFrame.ImageWidth,
                             activeFrame.ImageHeight,
                             BuildFrameCaption(activeFrame, recheckSeq, changed: true, settled: true, clickPoint: null)));
+                        lastAttachedSourceFrame = activeFrame;
+                        lastAttachedSleepSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
                     }
                 }
                 else
@@ -3736,16 +3772,15 @@ public sealed partial class AgentSession : IDisposable
                         Math.Max(1, _options.MaxContinuationScreenshots));
                 }
 
-                // PR #62 (Codex P1 #2 + Claude P1 #1): When an entire batch consists solely of clean `sleep`
-                // commands (single or consecutive) and EVERY post-sleep screenshot matches the previously sent
-                // screen (max_block_mad < 2.0), omit the duplicate sleep screenshot attachments and annotate
-                // `[Screen unchanged after sleep]`. Always overwrite `lastSentScreenSnapshot` (including clearing
-                // it to null after zoom / recall_screen / imageless turns) so stale fullscreen frames never match.
+                // PR #62 + PR #122: Decouple SleepScreenSnapshot from raw outbound JPEG byte equality by tracking
+                // lastAttachedSleepSnapshot directly so opt-in crosshair re-encoding (SKYDIVE_POINTER_MARKER=1)
+                // never breaks subsequent sleep screenshot deduplication!
                 SessionCaptureCoordinator.SleepScreenSnapshot? currentScreenSnapshot =
-                    continuationImages.Count > 0 && activeFrame is not null && !activeFrame.IsZoomed &&
-                    recalledAttachments.Count == 0 &&
-                    (ReferenceEquals(continuationImages[^1].Jpeg, activeFrame.Jpeg) || settledAttachment is not null)
-                        ? SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame)
+                    continuationImages.Count > 0 && recalledAttachments.Count == 0
+                        ? (lastAttachedSleepSnapshot ??
+                           (activeFrame is not null && !activeFrame.IsZoomed
+                               ? SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame)
+                               : null))
                         : null;
 
                 bool canOmitUnchangedSleepScreenshot =
@@ -3808,13 +3843,22 @@ public sealed partial class AgentSession : IDisposable
                                     settledAttachment is null;
                 string? screenshotCaption = hasScreenshot ? continuationImages[^1].Caption : null;
 
+                string? lastPointerHint = hasScreenshot && !recalledOnly && lastPointerAction is { } lp
+                    ? SessionCaptureCoordinator.FormatLastPointerHint(
+                        lp.ActionName,
+                        lp.ScreenPixel,
+                        lp.ImagePoint,
+                        lastAttachedSourceFrame ?? activeFrame)
+                    : null;
+
                 nextUserText = _wire.FormatWireResults(
                     lineResults,
                     hasScreenshot: hasScreenshot,
                     screenshotCaption: screenshotCaption,
                     screenshotCount: continuationImages.Count,
                     recalledOnly: recalledOnly,
-                    heldInputs: _desktop.HeldInputs);
+                    heldInputs: _desktop.HeldInputs,
+                    lastPointerHint: lastPointerHint);
                 if (omittedUnchangedSleepScreenshot)
                     nextUserText += "\n[Screen unchanged after sleep]";
                 if (transitionRecheck is { } recheckKind)

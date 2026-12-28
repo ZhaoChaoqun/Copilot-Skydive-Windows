@@ -30,16 +30,17 @@ public static class ArchitectureContractTests
                                   !SkydiveEnvConfig.ResolveOverlayCapturable(k => k == SkydiveEnvConfig.OverlayCapturableEnvVar ? "false" : null);
         bool overlayExplicitOn = SkydiveEnvConfig.ResolveOverlayCapturable(k => k == SkydiveEnvConfig.OverlayCapturableEnvVar ? "1" : null);
 
-        bool pointerDefaultOn = SkydiveEnvConfig.ResolvePointerMarkerEnabled(_ => null);
+        bool pointerDefaultOff = !SkydiveEnvConfig.ResolvePointerMarkerEnabled(_ => null);
+        bool pointerOptIn = SkydiveEnvConfig.ResolvePointerMarkerEnabled(k => k == SkydiveEnvConfig.PointerMarkerEnvVar ? "1" : null);
         bool pointerOff = !SkydiveEnvConfig.ResolvePointerMarkerEnabled(k => k == SkydiveEnvConfig.PointerMarkerEnvVar ? "0" : null);
 
         bool clickEffectEnvUnset = SkydiveEnvConfig.ResolveClickEffectStyle(_ => null) is null;
         bool clickEffectEnvSpark = SkydiveEnvConfig.ResolveClickEffectStyle(k => k == SkydiveEnvConfig.ClickEffectStyleEnvVar ? "spark" : null) == ClickEffectStyle.Spark;
         bool clickEffectEnvOff = SkydiveEnvConfig.ResolveClickEffectStyle(k => k == SkydiveEnvConfig.ClickEffectStyleEnvVar ? "off" : null) == ClickEffectStyle.Off;
 
-        check(overlayDefaultOn && overlayExplicitOff && overlayExplicitOn && pointerDefaultOn && pointerOff &&
+        check(overlayDefaultOn && overlayExplicitOff && overlayExplicitOn && pointerDefaultOff && pointerOptIn && pointerOff &&
               clickEffectEnvUnset && clickEffectEnvSpark && clickEffectEnvOff,
-            "Contract 1: SKYDIVE_OVERLAY_CAPTURABLE, SKYDIVE_POINTER_MARKER, and SKYDIVE_CLICK_EFFECT_STYLE honor defaults and explicit overrides");
+            "Contract 1: SKYDIVE_OVERLAY_CAPTURABLE, SKYDIVE_POINTER_MARKER (default false, opt-in 1), and SKYDIVE_CLICK_EFFECT_STYLE honor defaults and explicit overrides");
     }
 
     // MARK: - Contract 2: Multi-Display Display 1 -> Display 2 -> Display 1 Zero-Resurrection
