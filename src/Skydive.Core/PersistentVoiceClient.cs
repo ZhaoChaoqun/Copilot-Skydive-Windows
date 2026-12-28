@@ -3869,10 +3869,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 _activeDirectUtteranceId = null;
             }
 
-            // PR #125 R1/R2 P1 #4: Reserve a reliable ordered `input_audio_buffer.clear` on `_directSendTail`
-            // synchronously inside _stateLock for ALL Ready Hybrid sessions (even if VAD just ended on the final
-            // frame and released _activeDirectUtteranceId while its append was still in flight!).
-            if (_hybridVad is not null && ConnectionState == VoiceConnectionState.Ready)
+            // PR #125 R1/R2/R3 P1 #4: Reserve an ordered `input_audio_buffer.clear` on `_directSendTail`
+            // STRICTLY when this client sends audio via `_directSendTail` (Direct mode or HybridPredictorLiveMode),
+            // never racing against legacy non-predictor `outbound` Channel writes!
+            bool usesDirectSendTail = _outboundSenderOverride is not null || IsHybridPredictorLiveMode || Volatile.Read(ref _running) == 0;
+            if (usesDirectSendTail && _hybridVad is not null && ConnectionState == VoiceConnectionState.Ready)
             {
                 muteClearGen = _connectionGeneration;
                 muteClearSendSlot = ReserveDirectSendSlotLocked();
