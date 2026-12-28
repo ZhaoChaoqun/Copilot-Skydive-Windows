@@ -415,6 +415,7 @@ public sealed class DesktopAgentHost : IDisposable
                 return;
             if (state == VoiceConnectionState.Disconnected)
             {
+                session.InvalidateVoiceSessionGeneration();
                 _partialTranscriptTracker.Reset(clearSpeechActive: true);
                 session.OnVoiceDisconnected("voice_disconnected");
             }

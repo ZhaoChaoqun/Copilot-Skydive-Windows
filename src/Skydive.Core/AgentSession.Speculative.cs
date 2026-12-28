@@ -374,6 +374,7 @@ public sealed partial class AgentSession
     public void OnVoiceDisconnected(string reason)
     {
         _ = reason;
+        InvalidateVoiceSessionGeneration();
         ClearAllPartialBrakes(markResolved: true);
         ReleaseVoiceHolds(discard: true);
         CancelSpeechStoppedWatchdog();
@@ -505,13 +506,15 @@ public sealed partial class AgentSession
         });
         if (activeVoice && !muted)
         {
+            long capturedVoiceGen = Volatile.Read(ref _voiceSessionGeneration);
             _ = Task.Run(async () =>
             {
                 try
                 {
                     await FlushDeferredVoiceFragmentsIfNeededAsync(
                         "newer_utterance_rejected",
-                        expectedWatchdogGeneration: capturedGen).ConfigureAwait(false);
+                        expectedWatchdogGeneration: capturedGen,
+                        expectedVoiceSessionGeneration: capturedVoiceGen).ConfigureAwait(false);
                 }
                 catch { }
             });
@@ -671,14 +674,19 @@ public sealed partial class AgentSession
         string reason,
         ulong? expectedWatchdogGeneration = null,
         CancellationToken ct = default,
-        Func<bool>? entryStillValid = null)
+        Func<bool>? entryStillValid = null,
+        long? expectedVoiceSessionGeneration = null)
     {
         if (entryStillValid is not null && !entryStillValid())
             return null;
-        long capturedVoiceGen = Volatile.Read(ref _voiceSessionGeneration);
+        // PR #129 R6 P1 #4: Use the caller's enqueue-time voice generation whenever supplied so a queued background
+        // worker can NEVER adopt a post-stop/post-disconnect generation after StopVoiceAsync!
+        long capturedVoiceGen = expectedVoiceSessionGeneration ?? Volatile.Read(ref _voiceSessionGeneration);
         bool VoiceStillCurrent() =>
             Volatile.Read(ref _voiceSessionGeneration) == capturedVoiceGen &&
             (entryStillValid is null || entryStillValid());
+        if (!VoiceStillCurrent())
+            return null;
 
         lock (_voiceStateGate)
         {
@@ -1133,40 +1141,46 @@ public sealed partial class AgentSession
             _transcriptFeedback.Clear();
         }
 
-        UpdateSnapshot(s =>
+        bool stillValidAfterTimeout;
+        long capturedVoiceGen;
+        lock (_voiceStateGate)
         {
-            lock (_voiceStateGate)
-            {
-                if (_disposed || _speechStoppedWatchdogGeneration != expectedGeneration)
-                    return s;
-                activeVoice = _voiceSessionActive;
-                muted = _voiceMuted;
-            }
-            return s with
+            stillValidAfterTimeout = !_disposed && _speechStoppedWatchdogGeneration == expectedGeneration;
+            activeVoice = _voiceSessionActive;
+            muted = _voiceMuted;
+            capturedVoiceGen = Volatile.Read(ref _voiceSessionGeneration);
+        }
+        if (stillValidAfterTimeout)
+        {
+            UpdateSnapshot(s => s with
             {
                 State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
                 StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
                 LiveTranscript = string.Empty,
                 VoiceActive = activeVoice
-            };
-        });
+            });
+        }
         _telemetry.RecordEvent("voice.speech_stopped_timeout", Snapshot.TurnId, new Dictionary<string, object?>
         {
             ["timeout_seconds"] = timeoutSeconds
         });
-        _ = Task.Run(async () =>
+        if (stillValidAfterTimeout && activeVoice && !muted)
         {
-            try
+            _ = Task.Run(async () =>
             {
-                await FlushDeferredVoiceFragmentsIfNeededAsync(
-                    "newer_speech_stopped_timeout",
-                    expectedWatchdogGeneration: expectedGeneration).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Never allow unobserved task exceptions from background watchdog flush.
-            }
-        });
+                try
+                {
+                    await FlushDeferredVoiceFragmentsIfNeededAsync(
+                        "newer_speech_stopped_timeout",
+                        expectedWatchdogGeneration: expectedGeneration,
+                        expectedVoiceSessionGeneration: capturedVoiceGen).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Never allow unobserved task exceptions from background watchdog flush.
+                }
+            });
+        }
     }
 
     private bool MatchesForegroundUtteranceLocked(string? utteranceId, string? itemId)
@@ -1285,25 +1299,27 @@ public sealed partial class AgentSession
 
         TryCancel(watchdogToCancel);
 
-        UpdateSnapshot(s =>
+        bool stillValidFinalTimeout;
+        long capturedVoiceGenFinalTimeout;
+        lock (_voiceStateGate)
         {
-            lock (_voiceStateGate)
-            {
-                if (_disposed || _speechStoppedWatchdogGeneration != capturedGen)
-                    return s;
-                activeVoice = _voiceSessionActive;
-                muted = _voiceMuted;
-            }
-            return s with
+            stillValidFinalTimeout = !_disposed && _speechStoppedWatchdogGeneration == capturedGen;
+            activeVoice = _voiceSessionActive;
+            muted = _voiceMuted;
+            capturedVoiceGenFinalTimeout = Volatile.Read(ref _voiceSessionGeneration);
+        }
+        if (stillValidFinalTimeout)
+        {
+            UpdateSnapshot(s => s with
             {
                 State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
                 StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
                 LiveTranscript = string.Empty,
                 VoiceActive = activeVoice
-            };
-        });
+            });
+        }
 
-        if (activeVoice && !muted)
+        if (stillValidFinalTimeout && activeVoice && !muted)
         {
             _ = Task.Run(async () =>
             {
@@ -1311,7 +1327,8 @@ public sealed partial class AgentSession
                 {
                     await FlushDeferredVoiceFragmentsIfNeededAsync(
                         "asr_final_timeout",
-                        expectedWatchdogGeneration: capturedGen).ConfigureAwait(false);
+                        expectedWatchdogGeneration: capturedGen,
+                        expectedVoiceSessionGeneration: capturedVoiceGenFinalTimeout).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -1346,10 +1363,10 @@ public sealed partial class AgentSession
         string text = rawText ?? string.Empty;
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
 
-        // 0. PR #120: Partial-brake revised-Final promotion (must run BEFORE cancelled/superseded filtering!).
-        // A stop prefix ("不要" / "不对") may have triggered an instant local partial brake and then grown into
-        // a compound redirect ("不要太快" / "不对，打开 Chrome"). Never revive the old plan; route cleanly!
-        if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: true))
+        // 0. PR #120 + PR #129 R6 P1 #2: Partial-brake revised-Final promotion (must run BEFORE cancelled/superseded filtering!).
+        // Bind the exact brakedTurnEpoch stored on PendingPartialBrake when turn A was braked (never re-sampling a
+        // replacement turn B's epoch!) so a late revised Final can NEVER steer or preempt turn B!
+        if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: true, out long brakedTurnEpoch))
         {
             if (normalizedItemId is not null)
             {
@@ -1377,11 +1394,10 @@ public sealed partial class AgentSession
                 if (HasActiveTurn || IsPromotingSpeculative)
                 {
                     DiscardPendingSpeculative(reason: "cancelled");
-                    // PR #129 R5 P1 #2: Allow the revised compound Final to promote after its own partial-brake
-                    // interrupt (TurnEpoch == initialRouteEpoch + 1 with no active turn) while strictly blocking any
-                    // intervention against a brand-new replacement turn B (TurnEpoch > initialRouteEpoch + 1 or activeTurn.Epoch > initialRouteEpoch)!
+                    // PR #129 R5/R6 P1 #2: Anchor revised compound Final strictly to the original brakedTurnEpoch
+                    // stored on PendingPartialBrake (not a later replacement turn B's epoch!).
                     bool RevisedEntryStillValid() =>
-                        EffectiveEntryStillValid() && CanRevisedBrakeFinalProceedLocked(initialRouteEpoch);
+                        EffectiveEntryStillValid() && CanRevisedBrakeFinalProceedLocked(brakedTurnEpoch);
 
                     bool unacted;
                     lock (_turnControlGate)
@@ -1392,7 +1408,7 @@ public sealed partial class AgentSession
                         // PR #120 Round-2 P1: If the partial brake ALREADY revoked the old turn's permit while it's
                         // still unwinding, EnqueueSteering returns false — fall back cleanly to SubmitTurnCoreAsync
                         // so the revised compound Final is NEVER swallowed!
-                        if (EnqueueSteering(revisedTrimmed, normalizedItemId ?? _telemetry.AllocateUtteranceId(), RevisedEntryStillValid, expectedTurnEpoch: initialRouteEpoch))
+                        if (EnqueueSteering(revisedTrimmed, normalizedItemId ?? _telemetry.AllocateUtteranceId(), RevisedEntryStillValid, expectedTurnEpoch: brakedTurnEpoch))
                             return null;
                         return await SubmitTurnCoreAsync(
                             revisedTrimmed,
@@ -1420,7 +1436,7 @@ public sealed partial class AgentSession
                 else
                 {
                     bool RevisedEntryStillValid() =>
-                        EffectiveEntryStillValid() && CanRevisedBrakeFinalProceedLocked(initialRouteEpoch);
+                        EffectiveEntryStillValid() && CanRevisedBrakeFinalProceedLocked(brakedTurnEpoch);
 
                     VoiceRouteDecision route = router.Route(revisedTrimmed, utteranceMetrics, unacted: false);
                     if (route.Kind is VoiceRouteDecisionKind.Steer or VoiceRouteDecisionKind.Merge)
@@ -1670,12 +1686,16 @@ public sealed partial class AgentSession
                 int bufferedCount;
                 lock (_turnControlGate)
                 {
+                    // PR #129 R6: Re-verify voice generation & TurnEpoch before buffering preempted fragments so a
+                    // stale Final from an ended session can NEVER pollute a newer session's unacted voice buffer!
+                    if (!EffectiveEntryStillValid() || TurnEpoch != initialRouteEpoch)
+                        return null;
                     DateTimeOffset now = _clock();
                     _unactedVoiceBuffer.Record(finalPrompt, now, now, immutableTelemetryUid);
                     bufferedCount = _unactedVoiceBuffer.Count;
                     _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
                 }
-                DiscardPendingSpeculative(reason: "cancelled");
+                DiscardPendingSpeculative(reason: "cancelled", utteranceId: immutableTelemetryUid, onlyIfMatchesUtteranceId: immutableTelemetryUid);
                 _telemetry.RecordEvent("voice.fragment_deferred_while_speaking", Snapshot.TurnId, new Dictionary<string, object?>
                 {
                     ["buffered_count"] = bufferedCount,
@@ -2105,7 +2125,8 @@ public sealed partial class AgentSession
         string? reason,
         string? utteranceId = null,
         string? onlyIfMatchesUtteranceId = null,
-        string? onlyIfMatchesAltUtteranceId = null)
+        string? onlyIfMatchesAltUtteranceId = null,
+        PendingSpeculativeTurn? onlyIfSameInstance = null)
     {
         PendingSpeculativeTurn? pending;
         SpeculativeLaunchStatus status;
@@ -2113,6 +2134,8 @@ public sealed partial class AgentSession
         lock (_speculativeGate)
         {
             pending = _pendingSpeculativeTurn;
+            if (onlyIfSameInstance is not null && !ReferenceEquals(pending, onlyIfSameInstance))
+                return;
             if (pending is not null &&
                 (onlyIfMatchesUtteranceId is not null || onlyIfMatchesAltUtteranceId is not null))
             {
@@ -2600,6 +2623,16 @@ public sealed partial class AgentSession
         if (pending is null)
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: expectedRouteEpoch).ConfigureAwait(false);
 
+        // PR #129 R6 P1 #3: Verify pending belongs to THIS Final's original route epoch and utterance identity BEFORE
+        // touching or borrowing pending.TurnEpoch so a stale Final can NEVER discard or borrow a newer session's pending!
+        if ((expectedRouteEpoch is { } reqRouteEpoch && pending.TurnEpoch != reqRouteEpoch) ||
+            (!string.IsNullOrWhiteSpace(voiceUtteranceId) &&
+             !string.IsNullOrWhiteSpace(pending.UtteranceId) &&
+             !string.Equals(voiceUtteranceId, pending.UtteranceId, StringComparison.Ordinal)))
+        {
+            return null;
+        }
+
         string? effectiveUid = pending.UtteranceId ?? voiceUtteranceId;
 
         bool muted;
@@ -2608,15 +2641,14 @@ public sealed partial class AgentSession
 
         if (muted)
         {
-            DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
+            DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid, onlyIfSameInstance: pending);
             return null;
         }
 
         if (TurnEpoch != pending.TurnEpoch)
         {
-            // PR #129 R3 P1 #3: An intervening turn/stop already advanced TurnEpoch — discard stale Final cleanly
-            // instead of re-submitting and preempting the replacement turn!
-            DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
+            // PR #129 R3/R6 P1 #3: An intervening turn/stop already advanced TurnEpoch — discard ONLY this pending cleanly!
+            DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid, onlyIfSameInstance: pending);
             return null;
         }
 
@@ -2635,20 +2667,20 @@ public sealed partial class AgentSession
         // and forces a fresh post-switch screenshot!
         if (VerifySpeculativeContextInvariants(pending) is { } contextMiss)
         {
-            DiscardPendingSpeculative(reason: contextMiss, utteranceId: effectiveUid);
+            DiscardPendingSpeculative(reason: contextMiss, utteranceId: effectiveUid, onlyIfSameInstance: pending);
             ClearPrefetchedFrame();
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
         }
 
         if (!PartialASRShadowEvaluator.MatchesForSpeculativePromotion(pending.PartialText, finalPrompt))
         {
-            DiscardPendingSpeculative(reason: "text_mismatch", utteranceId: effectiveUid);
+            DiscardPendingSpeculative(reason: "text_mismatch", utteranceId: effectiveUid, onlyIfSameInstance: pending);
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
         }
 
         if (initialStatus == SpeculativeLaunchStatus.Failed)
         {
-            DiscardPendingSpeculative(reason: initialFailureReason ?? "speculative_failed", utteranceId: effectiveUid);
+            DiscardPendingSpeculative(reason: initialFailureReason ?? "speculative_failed", utteranceId: effectiveUid, onlyIfSameInstance: pending);
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
         }
 
@@ -2657,7 +2689,7 @@ public sealed partial class AgentSession
         long verifyEpoch = pending.TurnEpoch;
         if (verifyEpoch != TurnEpoch)
         {
-            DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
+            DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid, onlyIfSameInstance: pending);
             return null;
         }
         var promotionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -2667,17 +2699,22 @@ public sealed partial class AgentSession
         ulong? promotedGenerationForCleanup = null;
 
         bool registeredPromotion;
+        bool clearedBeforePromotionRegistration = false;
         lock (_speculativeGate)
         {
-            // PR #129 R5 P1 #3: Re-verify voice generation, TurnEpoch, and pending identity INSIDE _speculativeGate
-            // BEFORE cancelling any active _speculativePromotionCts so a stale Final can NEVER cancel a newer session's promotion!
-            if ((entryStillValid is not null && !entryStillValid()) ||
-                verifyEpoch != TurnEpoch ||
-                !ReferenceEquals(_pendingSpeculativeTurn, pending))
+            // PR #129 R5/R6 P1 #3 + clear regression: Re-verify voice generation, TurnEpoch, and pending identity INSIDE
+            // _speculativeGate BEFORE cancelling _speculativePromotionCts; if pending vanished ONLY because the user
+            // cleared desktop annotations (same voice session + same TurnEpoch + no active turn), fall back to a fresh
+            // full-capture formal turn instead of dropping the valid Final!
+            bool stillValidVoice = (entryStillValid is null || entryStillValid()) && verifyEpoch == TurnEpoch && !HasActiveTurn && !IsVoiceMutedNow;
+            if (!stillValidVoice || !ReferenceEquals(_pendingSpeculativeTurn, pending))
             {
                 registeredPromotion = false;
                 promotionTaskId = 0;
                 launchTaskToAwait = null;
+                clearedBeforePromotionRegistration = stillValidVoice &&
+                    _pendingSpeculativeTurn is null &&
+                    CurrentDesktopClearRevision != pending.DesktopClearRevision;
             }
             else
             {
@@ -2693,6 +2730,19 @@ public sealed partial class AgentSession
         if (!registeredPromotion)
         {
             promotionCts.Dispose();
+            if (clearedBeforePromotionRegistration)
+            {
+                ClearPrefetchedFrame();
+                return await SubmitTurnCoreAsync(
+                    finalPrompt,
+                    fromVoice: true,
+                    ct,
+                    promotedSpeculative: null,
+                    forceFreshCapture: true,
+                    voiceUtteranceId: voiceUtteranceId,
+                    entryStillValid: entryStillValid,
+                    expectedEpochForFallback: verifyEpoch).ConfigureAwait(false);
+            }
             return null;
         }
 
@@ -2723,11 +2773,7 @@ public sealed partial class AgentSession
 
             if (!IsStillEligibleToSubmit())
             {
-                bool stillOwnsPending;
-                lock (_speculativeGate)
-                    stillOwnsPending = ReferenceEquals(_pendingSpeculativeTurn, pending);
-                if (stillOwnsPending)
-                    DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
+                DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid, onlyIfSameInstance: pending);
                 return null;
             }
 
@@ -2764,7 +2810,7 @@ public sealed partial class AgentSession
 
             if (VerifySpeculativeContextInvariants(resolved) is { } postAwaitContextMiss)
             {
-                DiscardPendingSpeculative(reason: postAwaitContextMiss, utteranceId: effectiveUid);
+                DiscardPendingSpeculative(reason: postAwaitContextMiss, utteranceId: effectiveUid, onlyIfSameInstance: pending);
                 ClearPrefetchedFrame();
                 if (!IsStillEligibleToSubmit())
                     return null;
@@ -2864,7 +2910,7 @@ public sealed partial class AgentSession
         }
         catch (OperationCanceledException) when (promotionCts.IsCancellationRequested)
         {
-            DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid);
+            DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid, onlyIfSameInstance: pending);
             if (resolvedHandleIdForCleanup is { } leakedId)
                 _ = _model.AbortSpeculativePromotionAsync(leakedId, promotedGenerationForCleanup);
             return null;

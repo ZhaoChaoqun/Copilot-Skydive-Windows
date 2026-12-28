@@ -276,11 +276,22 @@ public partial class HudWindow : Window
             Dispatcher.Invoke(ApplyOnUi);
     }
 
+    private long _lastAppliedSnapshotSequence;
+
     private void OnAgentSnapshotChanged(AgentHudSnapshot snapshot) =>
         Dispatcher.InvokeAsync(() => ApplyAgentSnapshot(snapshot));
 
     internal void ApplyAgentSnapshot(AgentHudSnapshot snapshot)
     {
+        // PR #129 R6 P1 #6: Reject stale out-of-order snapshots so an older Interrupted notification can never
+        // overwrite a newer Thinking/Executing HUD state or hide the Stop button!
+        if (snapshot.SnapshotSequence > 0)
+        {
+            if (snapshot.SnapshotSequence < _lastAppliedSnapshotSequence)
+                return;
+            _lastAppliedSnapshotSequence = snapshot.SnapshotSequence;
+        }
+
         bool wasBusy = _agentBusy;
         _agentBusy = snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
         _agentVoiceActive = snapshot.VoiceActive;

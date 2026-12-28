@@ -5124,29 +5124,25 @@ public sealed partial class AgentSession : IDisposable
 
             await SafeHideAgentCursorAsync().ConfigureAwait(false);
 
-            // PR #129 R5 P1 #6: Re-verify TurnEpoch atomically under _turnControlGate AFTER async cursor/input
-            // cleanup so a replacement turn launched during teardown can NEVER be overwritten with Interrupted!
-            bool stillOwnsAfterAwait;
+            // PR #129 R6 P1 #1/#6: Verify TurnEpoch lock-free (NEVER acquiring _turnControlGate inside _snapshotGate!)
+            // and stamp monotonic SnapshotSequence inside _snapshotGate so out-of-order HUD delivery is rejected!
             AgentHudSnapshot? interruptedSnapshot = null;
-            lock (_turnControlGate)
+            lock (_snapshotGate)
             {
-                stillOwnsAfterAwait = TurnEpoch == token.RevokedEpoch && _activeTurn is null;
-                if (stillOwnsAfterAwait)
+                if (TurnEpoch == token.RevokedEpoch)
                 {
-                    lock (_snapshotGate)
+                    _snapshot = _snapshot with
                     {
-                        _snapshot = _snapshot with
-                        {
-                            State = AgentSessionState.Interrupted,
-                            StatusText = $"Interrupted ({reason})",
-                            HeldInputs = _desktop.HeldInputs.ToArray()
-                        };
-                        interruptedSnapshot = _snapshot;
-                    }
+                        State = AgentSessionState.Interrupted,
+                        StatusText = $"Interrupted ({reason})",
+                        HeldInputs = _desktop.HeldInputs.ToArray(),
+                        SnapshotSequence = Interlocked.Increment(ref _snapshotSequence)
+                    };
+                    interruptedSnapshot = _snapshot;
                 }
             }
 
-            if (stillOwnsAfterAwait && interruptedSnapshot is not null)
+            if (interruptedSnapshot is not null)
             {
                 _telemetry.RecordEvent("turn.interrupted", active?.TurnId ?? interruptedSnapshot.TurnId, new Dictionary<string, object?>
                 {
@@ -6112,12 +6108,14 @@ public sealed partial class AgentSession : IDisposable
     private void EmitNarration(ProseNarrationEvent narration) =>
         NarrationUpdated?.Invoke(narration);
 
+    private long _snapshotSequence;
+
     private void UpdateSnapshot(Func<AgentHudSnapshot, AgentHudSnapshot> transform)
     {
         AgentHudSnapshot next;
         lock (_snapshotGate)
         {
-            next = transform(_snapshot);
+            next = transform(_snapshot) with { SnapshotSequence = Interlocked.Increment(ref _snapshotSequence) };
             _snapshot = next;
         }
 

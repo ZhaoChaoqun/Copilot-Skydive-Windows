@@ -4,7 +4,7 @@ public sealed partial class AgentSession
 {
     private const int MaxPendingPartialBrakes = 8;
 
-    private readonly record struct PendingPartialBrake(string? Uid, string? ItemId);
+    private readonly record struct PendingPartialBrake(string? Uid, string? ItemId, long BrakingEpoch);
 
     // Scoped voice commit-barrier holds & focus baseline (guarded under _turnControlGate).
     private readonly Dictionary<string, CancellationTokenSource> _voiceHolds = new(StringComparer.Ordinal);
@@ -14,6 +14,7 @@ public sealed partial class AgentSession
     // Partial-brake correlation state (guarded under _voiceStateGate).
     private readonly List<PendingPartialBrake> _pendingPartialBrakes = [];
     private bool _hasAnonymousPartialBrake;
+    private long _anonymousPartialBrakeEpoch;
 
     internal VoiceRouter CreateVoiceRouter() =>
         new(new ActiveTurnBargeInGuard(_options.VadMinUtterancePeakRms, _options.VadActiveTurnMinPeakRms));
@@ -465,7 +466,7 @@ public sealed partial class AgentSession
         }
     }
 
-    private void RecordPartialBrake(string? uid, string? itemId)
+    private void RecordPartialBrake(string? uid, string? itemId, long brakingEpoch)
     {
         string? normUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
         string? normItem = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
@@ -477,31 +478,37 @@ public sealed partial class AgentSession
                 _pendingPartialBrakes.RemoveAll(existing =>
                     (normUid is not null && string.Equals(existing.Uid, normUid, StringComparison.Ordinal)) ||
                     (normItem is not null && string.Equals(existing.ItemId, normItem, StringComparison.Ordinal)));
-                _pendingPartialBrakes.Add(new PendingPartialBrake(normUid, normItem));
+                _pendingPartialBrakes.Add(new PendingPartialBrake(normUid, normItem, brakingEpoch));
                 if (_pendingPartialBrakes.Count > MaxPendingPartialBrakes)
                     _pendingPartialBrakes.RemoveRange(0, _pendingPartialBrakes.Count - MaxPendingPartialBrakes);
             }
             else
             {
                 _hasAnonymousPartialBrake = true;
+                _anonymousPartialBrakeEpoch = brakingEpoch;
             }
         }
     }
 
-    private bool MatchPartialBrake(string? uid, string? itemId, bool consume)
+    private bool MatchPartialBrake(string? uid, string? itemId, bool consume) =>
+        MatchPartialBrake(uid, itemId, consume, out _);
+
+    private bool MatchPartialBrake(string? uid, string? itemId, bool consume, out long brakingEpoch)
     {
         string? normUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
         string? normItem = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        brakingEpoch = 0;
 
         lock (_voiceStateGate)
         {
-            // PR #120: Require positive ID correlation whenever an ID is present; never allow an anonymous
-            // (null, null) partial brake to match an identified utterance or stick across utterances!
+            // PR #120 + PR #129 R6 P1 #2: Require positive ID correlation whenever an ID is present and return the
+            // exact BrakingEpoch recorded when turn A was braked (never re-sampling a replacement turn B's epoch!).
             if (normUid is not null)
             {
                 int idx = _pendingPartialBrakes.FindIndex(b => string.Equals(b.Uid, normUid, StringComparison.Ordinal));
                 if (idx < 0)
                     return false;
+                brakingEpoch = _pendingPartialBrakes[idx].BrakingEpoch;
                 if (consume)
                     _pendingPartialBrakes.RemoveAt(idx);
                 return true;
@@ -512,6 +519,7 @@ public sealed partial class AgentSession
                 int idx = _pendingPartialBrakes.FindIndex(b => string.Equals(b.ItemId, normItem, StringComparison.Ordinal));
                 if (idx < 0)
                     return false;
+                brakingEpoch = _pendingPartialBrakes[idx].BrakingEpoch;
                 if (consume)
                     _pendingPartialBrakes.RemoveAt(idx);
                 return true;
@@ -519,6 +527,7 @@ public sealed partial class AgentSession
 
             if (!_hasAnonymousPartialBrake)
                 return false;
+            brakingEpoch = _anonymousPartialBrakeEpoch;
             if (consume)
                 _hasAnonymousPartialBrake = false;
             return true;
@@ -539,12 +548,11 @@ public sealed partial class AgentSession
         string? normUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
         string? normItem = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
 
-        RecordPartialBrake(normUid, normItem);
-
-        // PR #120 Round-1 P0 #1 + P1 #4: Synchronously revoke permit AND detach ONLY this braking UID
-        // under _turnControlGate (NEVER calling ReleaseVoiceHold before Revoke!), and scope async interrupt
-        // to the exact captured turn epoch so a replacement turn can never be killed!
+        // PR #120 Round-1 P0 #1 + P1 #4 + PR #129 R6 P1 #2: Synchronously revoke permit FIRST to capture the exact
+        // brakingEpoch of turn A, then bind brakingEpoch onto PendingPartialBrake so a late revised Final can NEVER
+        // steer or preempt a replacement turn B that started afterward!
         long? brakingEpoch = RevokePermitAndDetachBrakingHold(normUid);
+        RecordPartialBrake(normUid, normItem, brakingEpoch ?? TurnEpoch);
 
         _telemetry.RecordEvent("voice.partial_brake", Snapshot.TurnId, new Dictionary<string, object?>
         {
@@ -890,13 +898,15 @@ public sealed partial class AgentSession
 
         if (activeVoice && !muted)
         {
+            long capturedVoiceGen = Volatile.Read(ref _voiceSessionGeneration);
             _ = Task.Run(async () =>
             {
                 try
                 {
                     await FlushDeferredVoiceFragmentsIfNeededAsync(
                         "newer_speech_discarded",
-                        expectedWatchdogGeneration: capturedGen).ConfigureAwait(false);
+                        expectedWatchdogGeneration: capturedGen,
+                        expectedVoiceSessionGeneration: capturedVoiceGen).ConfigureAwait(false);
                 }
                 catch { }
             });

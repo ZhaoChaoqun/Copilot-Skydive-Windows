@@ -471,7 +471,8 @@ public sealed record AgentHudSnapshot(
     IReadOnlyList<string> HeldInputs,
     bool VoiceActive,
     bool DesktopControlEnabled,
-    bool ScreenAccessEnabled);
+    bool ScreenAccessEnabled,
+    long SnapshotSequence = 0);
 
 public readonly record struct LiveFocusIdentity(
     int ProcessId,
