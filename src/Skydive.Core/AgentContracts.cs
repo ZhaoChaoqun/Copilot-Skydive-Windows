@@ -19,7 +19,8 @@ public sealed record CapturedFrame(
     int FullImageHeight = 0,
     byte[]? LumaThumbnail = null,
     byte[]? BackdropJpeg = null,
-    PixelRect? WindowBounds = null)
+    PixelRect? WindowBounds = null,
+    double? CapturedAtMonotonic = null)
 {
     public int EffectiveFullWidth => FullImageWidth > 0 ? FullImageWidth : ImageWidth;
     public int EffectiveFullHeight => FullImageHeight > 0 ? FullImageHeight : ImageHeight;
@@ -546,6 +547,10 @@ public interface IDesktopEnvironment
     void RestoreUserCursorPixel(DesktopPixel target) { }
     /// <summary>Null for environments without native input. False means the required observer failed.</summary>
     bool? TryStartInputObservation(long turnEpoch) => null;
+    PhysicalInputGate? PhysicalInput => null;
+    void ReconcilePhysicalHolds() { }
+    Task<CapturedFrame> CaptureAfterInputAsync(CancellationToken ct) =>
+        CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct);
     bool HasExternalInput => false;
     bool TryStartPhysicalMouseMonitor(long turnEpoch, Action onTakeover) => true;
     void StopPhysicalMouseMonitor() { }
@@ -603,6 +608,8 @@ public interface IOverlayPresenter
     Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct);
     Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CapturedFrame? activeFrame, CancellationToken ct) =>
         ShowAgentCursorAsync(pixel, clickPulse, ct);
+    Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CapturedFrame? activeFrame, long dismissEpoch, CancellationToken ct) =>
+        ShowAgentCursorAsync(pixel, clickPulse, activeFrame, ct);
     Task HideAgentCursorAsync(CancellationToken ct);
     /// <summary>Pins the stationary click-through user cursor anchor at <paramref name="pixel"/> (PR #91).</summary>
     Task ShowUserCursorAnchorAsync(DesktopPixel pixel, long dismissEpoch, CancellationToken ct) => Task.CompletedTask;

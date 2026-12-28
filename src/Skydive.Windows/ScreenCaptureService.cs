@@ -73,6 +73,7 @@ public sealed class ScreenCaptureService : IDisposable
     private TaskCompletionSource? _frameReadyTcs;
 
     private byte[]? _cachedBgra;
+    private double _cachedCaptureTime;
     private int _cachedWidth;
     private int _cachedHeight;
     private readonly StreamThumbnailBuffer _thumbnailBuffer = new(capacity: 8);
@@ -331,6 +332,12 @@ public sealed class ScreenCaptureService : IDisposable
         return await BuildCapturedFrameAsync(raw, highDetail, roiOnFullImage, encodeJpeg: true, ct).ConfigureAwait(false);
     }
 
+    internal async Task<CapturedFrame> CaptureAfterInputAsync(CancellationToken ct)
+    {
+        var raw = await CaptureRawFrameAsync(fastPoll: false, ct, forceFresh: true).ConfigureAwait(false);
+        return await BuildCapturedFrameAsync(raw, highDetail: false, null, encodeJpeg: true, ct).ConfigureAwait(false);
+    }
+
     internal async Task<CapturedFrame> BuildFrameFromRawBgraAsync(
         byte[] bgra,
         int width,
@@ -344,7 +351,7 @@ public sealed class ScreenCaptureService : IDisposable
     {
         byte[] luma = ComputeLumaThumbnail(bgra, width, height);
         var target = new CaptureTargetInfo(true, monitorHandle, monitorHandle, 0, desktopBounds, "Synthetic", "Frame");
-        var raw = new RawCaptureResult(bgra, width, height, luma, target, DateTimeOffset.UtcNow);
+        var raw = new RawCaptureResult(bgra, width, height, luma, target, DateTimeOffset.UtcNow, StreamThumbnailBuffer.MonotonicNowSeconds());
         return await BuildCapturedFrameAsync(raw, highDetail, roiOnFullImage, encodeJpeg, ct).ConfigureAwait(false);
     }
 
@@ -792,17 +799,19 @@ public sealed class ScreenCaptureService : IDisposable
         int Height,
         byte[] LumaThumbnail,
         CaptureTargetInfo Target,
-        DateTimeOffset CapturedAtUtc);
+        DateTimeOffset CapturedAtUtc,
+        double CapturedAtMonotonic);
 
-    private async Task<RawCaptureResult> CaptureRawFrameAsync(bool fastPoll, CancellationToken ct)
+    private async Task<RawCaptureResult> CaptureRawFrameAsync(bool fastPoll, CancellationToken ct, bool forceFresh = false)
     {
+        double started = StreamThumbnailBuffer.MonotonicNowSeconds();
         long seqAfterRender = Volatile.Read(ref _arrivedSeq);
-        bool requireFreshFrame = false;
+        bool requireFreshFrame = forceFresh;
         if (!fastPoll && EnsureOverlayPublishedForCaptureAsync is { } publishHook)
         {
             try
             {
-                requireFreshFrame = await publishHook(
+                requireFreshFrame |= await publishHook(
                     ct,
                     () => Volatile.Write(ref seqAfterRender, Volatile.Read(ref _arrivedSeq))).ConfigureAwait(false);
             }
@@ -816,7 +825,7 @@ public sealed class ScreenCaptureService : IDisposable
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
             var target = ResolveCaptureTarget();
-            (byte[] bgra, int width, int height)? pixels = null;
+            (byte[] bgra, int width, int height, double capturedAt)? pixels = null;
 
             if (GraphicsCaptureSession.IsSupported())
             {
@@ -837,7 +846,22 @@ public sealed class ScreenCaptureService : IDisposable
                 }
             }
 
-            pixels ??= CaptureViaGdiFallback(target);
+            // WGC SystemRelativeTime and Stopwatch both use QPC. Never re-stamp old pooled
+            // pixels at encode time or accept a frame already in flight before the handoff.
+            if (forceFresh)
+            {
+                ct.ThrowIfCancellationRequested();
+                var liveTarget = ResolveCaptureTarget();
+                if (liveTarget.TargetHandle != target.TargetHandle || liveTarget.IsMonitor != target.IsMonitor ||
+                    liveTarget.DesktopBounds != target.DesktopBounds)
+                    throw new InvalidOperationException("The capture target changed during user handoff.");
+                target = liveTarget;
+            }
+            if (pixels is null || (forceFresh && pixels.Value.capturedAt < started))
+            {
+                var live = CaptureViaGdiFallback(target, forceFresh);
+                pixels = (live.Bgra, live.Width, live.Height, started);
+            }
 
             byte[] luma = ComputeLumaThumbnail(pixels.Value.bgra, pixels.Value.width, pixels.Value.height);
             if (!_thumbnailBuffer.IsRunning || _thumbnailBuffer.DisplayHandle != target.MonitorHandle)
@@ -850,7 +874,8 @@ public sealed class ScreenCaptureService : IDisposable
                 pixels.Value.height,
                 luma,
                 target,
-                DateTimeOffset.UtcNow);
+                DateTimeOffset.UtcNow,
+                Math.Min(started, pixels.Value.capturedAt));
         }
         finally
         {
@@ -919,7 +944,7 @@ public sealed class ScreenCaptureService : IDisposable
             ActiveWindowTitle: fgInfo.Title);
     }
 
-    private async Task<(byte[] Bgra, int Width, int Height)> CaptureViaWgcPoolLockedAsync(
+    private async Task<(byte[] Bgra, int Width, int Height, double CapturedAt)> CaptureViaWgcPoolLockedAsync(
         CaptureTargetInfo target,
         bool fastPoll,
         bool requireFreshFrame,
@@ -1021,7 +1046,7 @@ public sealed class ScreenCaptureService : IDisposable
                 if (_cachedBgra is not null && _cachedWidth > 0 && _cachedHeight > 0 && !needsReset)
                 {
                     _thumbnailBuffer.RecordIdleHeartbeat();
-                    return (_cachedBgra, _cachedWidth, _cachedHeight);
+                    return (_cachedBgra, _cachedWidth, _cachedHeight, _cachedCaptureTime);
                 }
 
                 throw new InvalidOperationException("WGC capture pool did not produce an initial frame.");
@@ -1039,9 +1064,10 @@ public sealed class ScreenCaptureService : IDisposable
             }
 
             _cachedBgra = copied.Bgra;
+            _cachedCaptureTime = newestFrame.SystemRelativeTime.TotalSeconds;
             _cachedWidth = copied.Width;
             _cachedHeight = copied.Height;
-            return copied;
+            return (copied.Bgra, copied.Width, copied.Height, _cachedCaptureTime);
         }
         finally
         {
@@ -1206,7 +1232,7 @@ public sealed class ScreenCaptureService : IDisposable
         }
     }
 
-    private static (byte[] Bgra, int Width, int Height) CaptureViaGdiFallback(CaptureTargetInfo target)
+    private static (byte[] Bgra, int Width, int Height) CaptureViaGdiFallback(CaptureTargetInfo target, bool forceFresh)
     {
         var bounds = target.DesktopBounds;
         int width = bounds.Width;
@@ -1237,6 +1263,8 @@ public sealed class ScreenCaptureService : IDisposable
             if (!target.IsMonitor && target.WindowHandle != 0)
             {
                 captured = PrintWindow(target.WindowHandle, memDc, PW_RENDERFULLCONTENT);
+                if (!captured && forceFresh)
+                    throw new InvalidOperationException("Unable to refresh the restricted capture window.");
             }
 
             if (!captured)
@@ -1344,7 +1372,8 @@ public sealed class ScreenCaptureService : IDisposable
             FullImageHeight: raw.Height,
             LumaThumbnail: raw.LumaThumbnail,
             BackdropJpeg: jpeg.Length > 0 ? jpeg : null,
-            WindowBounds: windowBounds);
+            WindowBounds: windowBounds,
+            CapturedAtMonotonic: raw.CapturedAtMonotonic);
     }
 
     private async Task<byte[]> EncodeBgraToJpegTrackedAsync(

@@ -15,7 +15,8 @@ public enum CursorDismissReason
 public readonly record struct MouseObservationResult(
     bool IsPhysical,
     bool TriggeredTakeover,
-    double CumulativeTravelPixels);
+    double CumulativeTravelPixels,
+    double DeltaPixels = 0);
 
 /// <summary>
 /// Thread-safe, O(1) physical mouse takeover tracker distinguishing Skydive's tagged <c>SendInput</c> warps
@@ -93,6 +94,12 @@ public sealed class PhysicalMouseTakeoverTracker
         }
     }
 
+    public void SeedPosition(DesktopPixel position)
+    {
+        lock (_gate)
+            _lastObservedPhysicalPixel ??= position;
+    }
+
     public void ObserveOwnWindowInput(DesktopPixel position)
     {
         lock (_gate)
@@ -107,7 +114,8 @@ public sealed class PhysicalMouseTakeoverTracker
         DesktopPixel position,
         bool isInjected,
         ulong extraInfo,
-        double nowMs)
+        double nowMs,
+        bool scoped = false)
     {
         lock (_gate)
         {
@@ -130,23 +138,24 @@ public sealed class PhysicalMouseTakeoverTracker
 
             // Genuine external / physical mouse movement!
             _hasPhysicalMovement = true;
+            double delta = 0;
             if (_lastObservedPhysicalPixel is { } prev)
             {
-                double delta = double.Hypot(position.X - prev.X, position.Y - prev.Y);
+                delta = double.Hypot((double)position.X - prev.X, (double)position.Y - prev.Y);
                 if (double.IsFinite(delta) && delta > 0.0)
                     _cumulativePhysicalTravelPx += delta;
             }
             _lastObservedPhysicalPixel = position;
 
             bool newlyTakenOver = false;
-            if (!_isTakenOver && _cumulativePhysicalTravelPx >= _takeoverTravelPixels)
+            if (!scoped && !_isTakenOver && _cumulativePhysicalTravelPx >= _takeoverTravelPixels)
             {
                 _isTakenOver = true;
                 _takeoverSequence++;
                 newlyTakenOver = true;
             }
 
-            return new MouseObservationResult(true, newlyTakenOver, _cumulativePhysicalTravelPx);
+            return new MouseObservationResult(true, newlyTakenOver, _cumulativePhysicalTravelPx, delta);
         }
     }
 
@@ -185,6 +194,7 @@ public sealed class VirtualCursorSessionController
     private long _cursorDismissEpoch;
     private bool _turnActive;
     private bool _hasBorrowedOsCursor;
+    private bool _agentCursorVisible;
     private bool _restoreEligible;
     private DesktopPixel? _savedUserCursorPixel;
     private DesktopPixel? _lastProgrammaticPixel;
@@ -249,6 +259,7 @@ public sealed class VirtualCursorSessionController
             _activeTurnEpoch = turnEpoch;
             _turnActive = true;
             _hasBorrowedOsCursor = false;
+            _agentCursorVisible = false;
             _restoreEligible = false;
             _savedUserCursorPixel = null;
             _lastProgrammaticPixel = null;
@@ -265,6 +276,32 @@ public sealed class VirtualCursorSessionController
                    _activeTurnEpoch == expectedTurnEpoch &&
                    _cursorDismissEpoch == expectedDismissEpoch &&
                    !TakeoverTracker.IsTakenOver;
+        }
+    }
+
+    internal bool TryShowCursor(long expectedTurnEpoch, long expectedDismissEpoch)
+    {
+        lock (_gate)
+        {
+            if (!_turnActive || _activeTurnEpoch != expectedTurnEpoch || _cursorDismissEpoch != expectedDismissEpoch)
+                return false;
+            _agentCursorVisible = true;
+            return true;
+        }
+    }
+
+    internal long? SuspendForUserInput(long expectedTurnEpoch)
+    {
+        lock (_gate)
+        {
+            if (!_turnActive || _activeTurnEpoch != expectedTurnEpoch || (!_agentCursorVisible && !_hasBorrowedOsCursor))
+                return null;
+            _agentCursorVisible = false;
+            _hasBorrowedOsCursor = false;
+            _restoreEligible = false;
+            _savedUserCursorPixel = null;
+            _lastProgrammaticPixel = null;
+            return ++_cursorDismissEpoch;
         }
     }
 
@@ -332,6 +369,7 @@ public sealed class VirtualCursorSessionController
         {
             _cursorDismissEpoch++;
             _turnActive = false;
+            _agentCursorVisible = false;
 
             bool allowRestore =
                 reason == CursorDismissReason.TurnCompleted &&

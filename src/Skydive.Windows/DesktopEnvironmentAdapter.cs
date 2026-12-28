@@ -67,6 +67,9 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     public void RestoreUserCursorPixel(DesktopPixel target) => Actions.SendSyntheticCursorWarp(target);
 
     public bool? TryStartInputObservation(long turnEpoch) => _mouseHookMonitor.StartObservation(turnEpoch);
+    public PhysicalInputGate? PhysicalInput => _mouseHookMonitor.Input;
+    public void ReconcilePhysicalHolds() => _mouseHookMonitor.ReconcilePhysicalHolds();
+    public Task<CapturedFrame> CaptureAfterInputAsync(CancellationToken ct) => CaptureService.CaptureAfterInputAsync(ct);
     public bool HasExternalInput => _mouseHookMonitor.OwnInput.HasExternalInput;
 
     public bool TryStartPhysicalMouseMonitor(long turnEpoch, Action onTakeover) =>

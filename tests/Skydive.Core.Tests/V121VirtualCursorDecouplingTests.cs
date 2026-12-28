@@ -110,6 +110,18 @@ internal static class V121VirtualCursorDecouplingTests
         check(
             semanticsOk && failClosed && borrowed && cleanRestoredOnce && takeoverNoSnapback && driftNoSnapback,
             "v1.21 PR91: VirtualCursorSessionController enforces move semantics, fail-closed cursor reads, monotonic dismiss epochs, clean once-restore, and zero snap-back on takeover/drift");
+
+        long old = ctrl.BeginPointerTurn(13);
+        ctrl.TryAcquireOsBorrow(13, old, () => userStart, out _);
+        ctrl.RecordProgrammaticWarp(targetPx);
+        var motion = ctrl.TakeoverTracker.ObserveMouseMove(new(830, 600), false, 0, 100, scoped: true);
+        long? suspended = ctrl.SuspendForUserInput(13);
+        bool staleRejected = !ctrl.TryShowCursor(13, old) && !ctrl.TryAcquireOsBorrow(13, old, () => targetPx, out _);
+        bool resumed = suspended is { } current && ctrl.IsTurnActive && ctrl.TryShowCursor(13, current) &&
+            ctrl.TryAcquireOsBorrow(13, current, () => targetPx, out var live) && live == targetPx;
+        ctrl.Dismiss(CursorDismissReason.TurnCompleted, out var afterHandoff);
+        check(motion is { DeltaPixels: 30, TriggeredTakeover: false } && staleRejected && resumed && afterHandoff is null,
+            "A scoped takeover dismisses stale UI and re-borrows only at the live pointer without restoring either anchor");
     }
 
     private static async Task TestEndToEndAgentSessionVirtualCursorLifecycleAsync(Action<bool, string> check)

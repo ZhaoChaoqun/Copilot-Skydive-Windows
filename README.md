@@ -15,7 +15,7 @@
 | **跨会话长期记忆闭环** (`VFSMemoryStore` + `ApplyPatchProcessor` + `MemoryConsolidator` + `MemoryNotesWindow`) | Turn 1 注入只读 `<user_memory>` 长期事实/偏好，会话中经由 `*** Begin Patch` 与后台 `MemoryConsolidator` 异步整理并通过 Tier-2 `[Memory updated]` 追加通知保持 Tier-1 Prompt Cache 0 失效；支持独立记忆/历史管理窗口与 Clear-All 防复活取消 |
 | **高速连续控制引擎** (`RapidPressBurstWatchdog` + `MotionStabilizationDetector` + `DesktopActions`) | 连续无修饰常规按键去重节拍 ~25ms/键（10ms 按下 + 15ms 回稳），保留边界键（`return`/`tab`/`escape`）与组合热键安全节拍；3 步以上连续按键微批次双层看门狗（前台 PID 切换 1 步即停 + 4×4 局部最大块亮度差连续 2 次无变化即停） |
 | **高速看屏捕获** (`ScreenCaptureService`) | 常驻 WGC + D3D11 热帧池（支持整屏、单窗与多显示器切换原子同步），默认标准图宽 `1056px`（`SKYDIVE_CAPTURE_MAX_WIDTH` 640–1600 可调）与单次 JPEG 编码瘦身、未合成主屏底图保留（暗/亮背景自适应对比度），支持 `1600px` 详图与 ROI 局部放大，覆盖多显示器负坐标与混合 DPI |
-| **实机桌面控制** (`DesktopActions` + `ActionGate`) | 虚拟桌面归一化鼠标 `move`/`click`/`hold`/`release` + 8 段插值拖拽、严格持键表与队列外强制释放；Unicode `text` 直输（保护 Windows 路径反斜杠、双空格、中英文与 emoji，不碰剪贴板）；`press`/`hotkey`（含 `show_desktop`/`task_view`/`desktop_left`/`desktop_right`/`search`）；滚轮 `scroll`、`list_windows`/`focus_window`、STA 剪贴板读写。<br>**定向安全护栏**：允许日常应用，自动拦截密码框（`ES_PASSWORD` + UIA `IsPassword`）、密码管理器（1Password/Bitwarden/KeePass 等）、UAC/锁屏/提权窗与自身进程；检测用户键鼠接管即刻中止并释放全部按键 |
+| **实机桌面控制** (`DesktopActions` + `ActionGate`) | 虚拟桌面归一化鼠标 `move`/`click`/`hold`/`release` + 8 段插值拖拽、严格持键表与队列外强制释放；Unicode `text` 直输（保护 Windows 路径反斜杠、双空格、中英文与 emoji，不碰剪贴板）；`press`/`hotkey`（含 `show_desktop`/`task_view`/`desktop_left`/`desktop_right`/`search`）；滚轮 `scroll`、`list_windows`/`focus_window`、STA 剪贴板读写。<br>**定向安全护栏**：允许日常应用，自动拦截密码框（`ES_PASSWORD` + UIA `IsPassword`）、密码管理器（1Password/Bitwarden/KeePass 等）、UAC/锁屏/提权窗与自身进程；用户接管时停止冲突操作，释放代理按住的键和鼠标按钮 |
 | **全双工级联语音与双缓冲流式转写** (`AudioCaptureEngine` + `StreamingPartialTranscriptBuffer` + `ActiveTurnBargeInGuard` + `PersistentVoiceClient`) | 任意设备原生格式 WASAPI 采集 → 多声道安全下混 + 重采样至 24kHz 单声道 PCM16；Voice Live v1 `delta`/`intermediate` 双缓冲模型（防跨轮次覆写）；0.004 线性 RMS 预门控 + 远场人声峰值 RMS 过滤（`SKYDIVE_VAD_MIN_UTTERANCE_PEAK_RMS=0.015`）+ 活跃轮次中英文打断守卫（`SKYDIVE_VAD_ACTIVE_TURN_MIN_PEAK_RMS=0.024`）；停止语音即刻关闭转写 WebSocket；60s 空闲静默休眠与 500ms 预卷防截首音 |
 | **多轮上下文与水位裁剪** (`TerraResponsesClient`) | `store: true` + `previous_response_id` 增量续链（失效自动 1 次重放回退）；24→8 批量图片水位裁剪与 160→80 条目水位裁剪 + `SKYDIVE_IMAGE_DETAIL`（`auto|low|high`）；中断轮次孤儿帧回滚且保持 Prompt Cache 链不失效 |
 | **穿透桌面画布、旁白胶囊、伴随反馈与极光点击特效** (`DesktopCanvasWindow` + `NarrationCapsuleWindow` + `TranscriptFeedbackWindow` + `AuroraClickEffectCanvas` + `AgentCursorWindow`) | 全虚拟桌面点击穿透、不抢焦点、可配置捕获可见性（`SKYDIVE_OVERLAY_CAPTURABLE` 默认 `1`，托盘可实时切换）的 WPF 浮层：按显示器隔离与零复活投影、按组悬停关闭（`×`）、极光/星火/简约点击波纹、高亮 `highlight`、流式 `ink text1` 自动对比度胶囊、自由画笔 `pen`/`pen2..7`、毛玻璃底板 `platter`、连续圆角白板 `canvas`、底部流式旁白胶囊、`<200ms` 伴随转写反馈胶囊与发光代理光标 |
@@ -30,16 +30,18 @@
 
 **高风险审批默认关闭**。在 `.env` 中设置 `SKYDIVE_ENTERPRISE_GUARDRAIL=1` 并重启，可对 Outlook 发送、Teams/Slack 组合发送键、资源管理器删除快捷键及 UI Automation 识别出的发送、提交、删除和支付按钮启用本地审批。它是针对已识别操作的额外保护，并不覆盖所有应用或自绘控件。点击「确认执行」或按 `Ctrl+Enter` 仅批准当前目标的一次操作；`Esc` 取消，普通回车不能批准。语音仅接受在确认框出现后开始、动作匹配的近场最终语句（例如「确认发送」「确认删除」），笼统的「确认」不批准高风险操作，付款和购买不能语音批准。15 秒超时、目标改变或权限撤销时不执行。
 
-**输入保护**：操作穿透浮层下的其他应用仍会中止任务。在 Skydive 输入框打字或点击可交互窗口不直接视为接管。若拖动、滚动或组合按键已部分发出就被拦截，Skydive 会释放按键、停止本批后续动作，不自动重放。桌面控制回合内使用 Win32 事件时间、注入标记和窗口归属判断接管；仅在确认框显示期间识别特定确认快捷键，不保存按键历史，回合结束后卸载监听。
+**v1.35 用户接管**：鼠标在 300 毫秒内累计移动 16 DIP 会暂停代理的点击和拖拽，不打断纯键盘操作。你在其他应用中打字时，代理也会暂停键盘输入；点击、拖拽或滚轮则暂停所有交互输入。暂停时顶部显示 `You're in control`，仍可语音纠正或急停。Skydive 释放自己按住的键和鼠标按钮，丢弃本批剩余指令，不重放已部分执行的操作。审批期间的冲突会使审批失效。
+
+松开按键后，代理要等到操作结束后的新截图随下一轮请求发给模型，才会重新判断是否继续。移动、键盘和点击的额外等待时间分别由 `SKYDIVE_POINTER_QUIET_MS`（300）、`SKYDIVE_KEYBOARD_QUIET_MS`（500）和 `SKYDIVE_CLICK_QUIET_MS`（600）配置，单位为毫秒。设为 `0` 仍需新截图。在 Skydive 输入框打字或操作其可交互窗口不算接管，操作穿透浮层下的应用仍算。仅桌面控制回合内监听，不保存按键历史。
 
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.34.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.34.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.35.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.35.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
-   - 按 **`Ctrl+Alt+Escape`** 或 `Esc` 立即紧急停止并释放所有按键。
+   - 按 **`Ctrl+Alt+Escape`** 紧急停止，或在桌面控制回合中连按两次 `Esc` 中断任务。确认框中单按 `Esc` 取消审批。
    - 右键系统托盘图标或点击 HUD 上的 **`…`**：切换「桌面 Agent 模式（看屏+控制）」、一键清除桌面标注、**打开日志与 HTML 回放报告**、或打开完整面板（含只读本地 UIA/OCR 定位与离线输入演练）。
 
 ---
@@ -68,6 +70,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.34.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.34.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.35.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.35.0-win-x64
 ```

@@ -76,6 +76,10 @@ public sealed partial class AgentSession : IDisposable
         public EffectLedger EffectLedger { get; } = new();
         public ExecutionPermit Permit { get; set; } = new(epoch, monotonicNow);
         public PendingActionReview? Review { get; set; }
+        public PhysicalInputGate? PhysicalInput { get; set; }
+        public volatile PhysicalYieldFence? PhysicalYield;
+        public volatile CommandInputScope InputDemand;
+        public Task PhysicalRelease { get; set; } = Task.CompletedTask;
         public CancellationTokenSource? StepCts { get; set; }
         public bool YieldRequested { get; set; }
         public ulong? YieldingResponseGeneration { get; set; }
@@ -1722,7 +1726,7 @@ public sealed partial class AgentSession : IDisposable
         long firstTtfbMs = -1;
         long totalToolExecMs = 0;
         VirtualCursorSessionController? cursorSession = _desktop.CursorSession;
-        long pointerDismissEpoch = 0;
+        Action? inputChanged = null;
         bool pointerTurnStarted = false;
         bool? inputObservationStarted = false;
         bool physicalMouseMonitorStarted = false;
@@ -1734,7 +1738,7 @@ public sealed partial class AgentSession : IDisposable
             lockAcquired = true;
             if (cursorSession is not null)
             {
-                pointerDismissEpoch = cursorSession.BeginPointerTurn(currentTurn.Epoch);
+                cursorSession.BeginPointerTurn(currentTurn.Epoch);
                 pointerTurnStarted = true;
             }
 
@@ -1794,9 +1798,23 @@ public sealed partial class AgentSession : IDisposable
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
             }
 
+            // Start before capture: a gesture during encoding or inference belongs to this turn too.
+            if (DesktopControlEnabled && (!_options.RequireScreenAccessForDesktop || ScreenAccessEnabled))
+                inputObservationStarted = _desktop.TryStartInputObservation(currentTurn.Epoch);
+            if (inputObservationStarted == true && _desktop.PhysicalInput is { } physical)
+            {
+                currentTurn.PhysicalInput = physical;
+                inputChanged = () => OnPhysicalInput(currentTurn, physical);
+                physical.Changed += inputChanged;
+                if (physical.StopRequested)
+                    inputChanged();
+            }
+            uint lastKnownInputTick = _desktop.GetLastInputTick();
+
             // Capture initial frame (or commit confirmed speculative frame / reuse fresh non-stale prefetched voice frame).
             CapturedFrame? activeFrame = null;
             List<FrameAttachment> nextImages = [];
+            double? nextLivePictureTime = null;
             if (promotedSpeculative is not null)
             {
                 // PR #53: apply speculative frame & consume peeked notices ONLY upon confirmed promotion!
@@ -1899,12 +1917,6 @@ public sealed partial class AgentSession : IDisposable
                 ClearPrefetchedFrame();
             }
 
-            // Start passive attribution before inference. Do not arm immediate pointer cancellation
-            // until borrowing the OS cursor: read-only responses should tolerate user activity.
-            if (DesktopControlEnabled && (!_options.RequireScreenAccessForDesktop || ScreenAccessEnabled))
-                inputObservationStarted = _desktop.TryStartInputObservation(currentTurn.Epoch);
-            uint lastKnownInputTick = _desktop.GetLastInputTick();
-
             // Anchor state scoped to the active frame and active window.
             DesktopPixel? anchoredPixel = null;
             (double X, double Y)? anchoredImagePoint = null;
@@ -1969,9 +1981,12 @@ public sealed partial class AgentSession : IDisposable
 
                 bool isSteeringStep = steeringContinuationPending;
                 string? steeringInterruptedDrawing = null;
+                PhysicalYieldFence? handoff = null;
                 if (isSteeringStep)
                 {
                     steeringContinuationPending = false;
+                    nextLivePictureTime = null;
+                    await currentTurn.PhysicalRelease.ConfigureAwait(false);
 
                     // PR #120 Round-1 P1 #5: Centralize pre-steering cleanup so even late steering arriving
                     // during WaitForSettleAsync ALWAYS releases held inputs, seals open ink, and refreshes frame!
@@ -1982,6 +1997,26 @@ public sealed partial class AgentSession : IDisposable
                     }
                     FinishTurnVisualActions(currentTurn, interrupted: true);
                     _captureCoordinator.InvalidatePrewarmedFrames();
+
+                    if (currentTurn.PhysicalInput is { Current: not null } gate)
+                    {
+                        var observation = await CaptureForHandoffAsync(currentTurn, gate, turnCt).ConfigureAwait(false);
+                        handoff = observation.Fence;
+                        activeFrame = _captureCoordinator.FinalizeCapturedFrame(observation.Frame);
+                        SyncTransportPictureGeometryIfNeeded(activeFrame);
+                        InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
+                        awaitingLauncherVerification = false;
+                        launcherVerificationUsesSnapshot = false;
+                        preHotkeyLauncherSnapshot = null;
+                        int seq = _archive.RecordFrame(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight,
+                            activeFrame.ActiveApp, activeFrame.ActiveWindowTitle, "physical_yield", "fresh");
+                        _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "physical_yield", activeFrame.Jpeg);
+                        nextImages = [new FrameAttachment(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight,
+                            BuildFrameCaption(activeFrame, seq, changed: true, settled: true, clickPoint: null))];
+                        lastSentScreenSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
+                        lastKnownInputTick = _desktop.GetLastInputTick();
+                        isContinuation = true;
+                    }
 
                     // PR #120 Round-3 P0 #1: Re-verify turn ownership, HardRevoked == false, and Yielding
                     // (non-Revoked) permit atomically under `_turnControlGate` BEFORE minting a fresh Open permit!
@@ -2012,6 +2047,8 @@ public sealed partial class AgentSession : IDisposable
                                 _holdFocusBaseline = null;
                             }
                             currentTurn.Permit = nextPermit;
+                            currentTurn.PhysicalYield = null;
+                            currentTurn.InputDemand = CommandInputScope.Passive;
                             currentTurn.YieldRequested = false;
                             currentTurn.YieldingResponseGeneration = null;
                         }
@@ -2030,6 +2067,12 @@ public sealed partial class AgentSession : IDisposable
                     if (steeringInterruptedDrawing is not null)
                         DeliverVisualSummary(currentTurn, steeringInterruptedDrawing);
 
+                    if (handoff is not null)
+                    {
+                        nextUserText = HandoffNotice(currentTurn, handoff, activeFrame?.CapturedAtMonotonic, deliveredSteeringItems.Count > 0);
+                        lock (_visualProgressGate)
+                            currentTurn.VisualActionsFinished = false;
+                    }
                     if (deliveredSteeringItems.Count > 0)
                     {
                         string steeringRequest = string.Join("\n", deliveredSteeringItems.Select(static s => s.Text));
@@ -2386,6 +2429,13 @@ public sealed partial class AgentSession : IDisposable
 
                         parsedCommands.Add(cmd);
 
+                        if (currentTurn.PhysicalInput is { } observing)
+                        {
+                            currentTurn.InputDemand |= PhysicalInputGate.Classify(cmd.Action);
+                            if (observing.Current?.Conflicts(currentTurn.InputDemand) == true)
+                                observing.Notify();
+                        }
+
                         if (cmd.Action is DoneAction or ConfirmAction or CancelReviewAction)
                         {
                             terminationQueued = true;
@@ -2626,6 +2676,7 @@ public sealed partial class AgentSession : IDisposable
 
                 async Task PrepareSteeringYieldContinuationAsync(IReadOnlyList<WireCommand> unexecuted, int startIdx)
                 {
+                    currentTurn.InputDemand = CommandInputScope.Passive;
                     // PR #120 Round-1 P1 #11: Abort queued streamed overlays FIRST, await in-flight prefix,
                     // then record ONLY genuinely unexecuted commands as CancelledUnexecuted while crediting
                     // already-executed streamed overlays as ConfirmedExecuted!
@@ -2661,6 +2712,7 @@ public sealed partial class AgentSession : IDisposable
                     }
 
                     FinishTurnVisualActions(currentTurn, interrupted: true);
+                    await currentTurn.PhysicalRelease.ConfigureAwait(false);
                     if (_desktop.HeldInputs.Count > 0)
                     {
                         await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
@@ -2668,7 +2720,7 @@ public sealed partial class AgentSession : IDisposable
                     }
                     _captureCoordinator.InvalidatePrewarmedFrames();
                     var steerImages = new List<FrameAttachment>(1);
-                    if (ScreenAccessEnabled && IsCurrentTurn(currentTurn.Epoch, turnCt))
+                    if (currentTurn.PhysicalInput?.Current is null && ScreenAccessEnabled && IsCurrentTurn(currentTurn.Epoch, turnCt))
                     {
                         try
                         {
@@ -2751,6 +2803,22 @@ public sealed partial class AgentSession : IDisposable
                     }
                     else
                     {
+                        if (!PresentInputPicture(currentTurn, request, stepGeneration, handoff, activeFrame, nextLivePictureTime, turnCt))
+                        {
+                            if (!IsSteeringYieldRequested() && !TryYieldToPhysicalInput(currentTurn, CommandInputScope.MouseButton))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                            await PrepareSteeringYieldContinuationAsync([], 0).ConfigureAwait(false);
+                            continue;
+                        }
+                        if (handoff is not null)
+                        {
+                            _telemetry.RecordEvent("continuation.input", currentTurn.TurnId, new Dictionary<string, object?>
+                            {
+                                ["round"] = round, ["call_id"] = callId, ["trigger"] = "physical_yield_nack",
+                                ["revision"] = handoff.Revision, ["screenshot_count"] = request.Images.Count,
+                                ["picture_w"] = activeFrame?.ImageWidth, ["picture_h"] = activeFrame?.ImageHeight
+                            });
+                        }
                         outcome = await _model.StreamTurnAsync(
                             request,
                             HandleIncomingModelDelta,
@@ -2767,7 +2835,8 @@ public sealed partial class AgentSession : IDisposable
                 modelSw.Stop();
                 lastModelRttSeconds = modelSw.Elapsed.TotalSeconds;
 
-                if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                if (!IsCurrentTurn(currentTurn.Epoch, turnCt) ||
+                    (handoff is not null && outcome.ResponseGeneration != stepGeneration))
                 {
                     _overlayProjector.CancelAllStreamingInkTextsSafe();
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
@@ -2941,12 +3010,20 @@ public sealed partial class AgentSession : IDisposable
                 bool yieldedToSteeringInBatch = false;
                 int steeringYieldCommandIndex = parsedCommands.Count;
                 bool reviewBoundary = false;
+                var queuedScopes = currentTurn.PhysicalInput is null ? null : PhysicalInputGate.QueuedScopes(parsedCommands);
 
                 for (int i = 0; i < parsedCommands.Count; i++)
                 {
                     if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
+                    if (queuedScopes is not null)
+                    {
+                        currentTurn.InputDemand = queuedScopes[i];
+                        if (parsedCommands[i].Action is SleepAction)
+                            currentTurn.InputDemand |= CommandInputScope.Sleep;
+                        TryYieldToPhysicalInput(currentTurn);
+                    }
                     if (IsSteeringYieldRequested())
                     {
                         yieldedToSteeringInBatch = true;
@@ -3644,6 +3721,11 @@ public sealed partial class AgentSession : IDisposable
                                 !isVirtualMove &&
                                 (cmd.Action is MoveAction or ClickAction or ScrollAction ||
                                  VirtualCursorSessionController.IsMouseHoldAction(cmd.Action));
+                            CommandInputScope commandScope = PhysicalInputGate.Classify(cmd.Action, isMouseButtonHeld);
+                            if (commandScope != CommandInputScope.Passive && currentTurn.PhysicalInput is not null)
+                                commandScope |= PhysicalInputGate.HeldScope(_desktop.HeldInputs);
+                            currentTurn.InputDemand |= commandScope;
+                            long pointerDismissEpoch = cursorSession?.CursorDismissEpoch ?? 0;
 
                             // PR #25: plain left-click dismisses hit desktop `ink text1` pill before/alongside click.
                             if (cmd.Action is ClickAction clickAct &&
@@ -3680,10 +3762,16 @@ public sealed partial class AgentSession : IDisposable
                             {
                                 while (true)
                                 {
-                                    if (inputObservationStarted == false && IsInteractiveInput(cmd.Action, isVirtualMove))
+                                    if ((inputObservationStarted == false || !ReferenceEquals(currentTurn.PhysicalInput, _desktop.PhysicalInput)) &&
+                                        IsInteractiveInput(cmd.Action, isVirtualMove))
                                     {
                                         result = ToolExecutionResult.Failure("input.monitor_unavailable",
                                             "Input observation is unavailable; refusing interactive desktop control.");
+                                        break;
+                                    }
+                                    if (TryYieldToPhysicalInput(currentTurn, commandScope))
+                                    {
+                                        dispatchYieldedToSteering = true;
                                         break;
                                     }
                                     var (allowedToDispatch, approvedRevision) = await MayDispatchCommandAsync(
@@ -3771,7 +3859,7 @@ public sealed partial class AgentSession : IDisposable
                                     try
                                     {
                                         using var permitScope = ExecutionPermit.PushCurrent(stepPermit, approvedRevision,
-                                            guarded ? preCommandFocus : null, approvedTarget);
+                                            guarded ? preCommandFocus : null, approvedTarget, currentTurn.PhysicalInput, commandScope);
                                         if (invalidatedVirtualAnchor && (isAnchorConsumingMouseHold || isAnchorConsumingScroll))
                                         {
                                             result = ToolExecutionResult.Failure(
@@ -3794,7 +3882,7 @@ public sealed partial class AgentSession : IDisposable
                                         }
                                         else if (borrowsRealOsPointer && cursorSession is not null)
                                         {
-                                            bool monitorReady = physicalMouseMonitorStarted;
+                                            bool monitorReady = currentTurn.PhysicalInput is not null || physicalMouseMonitorStarted;
                                             if (!monitorReady)
                                             {
                                                 monitorReady = _desktop.TryStartPhysicalMouseMonitor(currentTurn.Epoch, () =>
@@ -3920,7 +4008,8 @@ public sealed partial class AgentSession : IDisposable
                                                         break;
                                                     }
 
-                                                    using var clearScope = ExecutionPermit.PushCurrent(stepPermit, clearApprovedRev);
+                                                    using var clearScope = ExecutionPermit.PushCurrent(stepPermit, clearApprovedRev,
+                                                        physicalInput: currentTurn.PhysicalInput, inputScope: CommandInputScope.Keyboard);
                                                     ToolExecutionResult stepRes = await _desktop.ExecuteFocusedTargetKeyAsync(
                                                         clearStep,
                                                         reuseFocus.WindowHandle,
@@ -3974,6 +4063,11 @@ public sealed partial class AgentSession : IDisposable
                                     catch (WithheldBeforeDispatchException withheld) when (!executedAnyOsMutation)
                                     {
                                         currentTurn.EffectLedger.EndExecutingExternalAction();
+                                        if (TryYieldToPhysicalInput(currentTurn, commandScope))
+                                        {
+                                            dispatchYieldedToSteering = true;
+                                            break;
+                                        }
                                         if (approvedTarget is not null)
                                         {
                                             currentTurn.InterruptReason ??= "review.approval_superseded";
@@ -3994,6 +4088,7 @@ public sealed partial class AgentSession : IDisposable
                                         (executedAnyOsMutation && partialEx is WithheldBeforeDispatchException or VoiceSupersededInputException))
                                     {
                                         currentTurn.EffectLedger.ConvertExecutingExternalToUnknownIfActive();
+                                        TryYieldToPhysicalInput(currentTurn, commandScope);
                                         dispatchUnknownOutcome = true;
                                         result = ToolExecutionResult.Failure("input.partially_dispatched_outcome_unknown", partialEx.Message);
                                         break;
@@ -4028,6 +4123,7 @@ public sealed partial class AgentSession : IDisposable
                                 anyFailed = true;
                                 batchTruncated = true;
                                 needsPostActionSettle = true;
+                                await currentTurn.PhysicalRelease.ConfigureAwait(false);
                                 if (_desktop.HeldInputs.Count > 0)
                                     await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
                                 RecordCancelledCommands(currentTurn.EffectLedger, parsedCommands, i + 1);
@@ -4096,7 +4192,7 @@ public sealed partial class AgentSession : IDisposable
                                         {
                                             lastPointerAction = ("move", movedPx, anchoredImagePoint);
                                         }
-                                        await SafeShowAgentCursorAsync(movedPx, clickPulse: false, activeFrame, turnCt).ConfigureAwait(false);
+                                        await SafeShowAgentCursorAsync(currentTurn, pointerDismissEpoch, movedPx, clickPulse: false, activeFrame, turnCt).ConfigureAwait(false);
                                     }
                                 }
                                 else if (cmd.Action is ClickAction)
@@ -4104,7 +4200,7 @@ public sealed partial class AgentSession : IDisposable
                                     DesktopPixel? clickPx = result.LandedPixel ?? anchoredPixel;
                                     (double X, double Y)? clickImg = result.LandedImagePoint ?? anchoredImagePoint;
                                     if (clickPx is { } px)
-                                        await SafeShowAgentCursorAsync(px, clickPulse: true, activeFrame, turnCt).ConfigureAwait(false);
+                                        await SafeShowAgentCursorAsync(currentTurn, pointerDismissEpoch, px, clickPulse: true, activeFrame, turnCt).ConfigureAwait(false);
                                     if (SessionCaptureCoordinator.IsPointerMarkerCommand(cmd.Action) && result.ExplicitFrame is null &&
                                         (clickPx.HasValue || clickImg.HasValue))
                                     {
@@ -4130,7 +4226,7 @@ public sealed partial class AgentSession : IDisposable
                                         anchorWindowTitle = _desktop.ActiveWindowTitle;
                                         if (SessionCaptureCoordinator.IsPointerMarkerCommand(cmd.Action) && result.ExplicitFrame is null)
                                             lastPointerAction = ("hold", px, anchoredImagePoint);
-                                        await SafeShowAgentCursorAsync(px, clickPulse: true, activeFrame, turnCt).ConfigureAwait(false);
+                                        await SafeShowAgentCursorAsync(currentTurn, pointerDismissEpoch, px, clickPulse: true, activeFrame, turnCt).ConfigureAwait(false);
                                     }
                                 }
                                 else if (cmd.Action is OpenAppAction or OpenUrlAction or FocusWindowAction)
@@ -4165,6 +4261,7 @@ public sealed partial class AgentSession : IDisposable
                         result = ToolExecutionResult.Failure("tool.unsupported", $"Unsupported tool '{cmd.ToolName}'.");
                     }
 
+                    currentTurn.InputDemand = queuedScopes?[i + 1] ?? CommandInputScope.Passive;
                     toolSw.Stop();
                     totalToolExecMs += toolSw.ElapsedMilliseconds;
 
@@ -4367,6 +4464,8 @@ public sealed partial class AgentSession : IDisposable
                 bool terminalAllowed = !shouldContinue;
 
                 bool shouldYieldBeforeTerminal = yieldedToSteeringInBatch;
+                currentTurn.InputDemand = CommandInputScope.Passive;
+                TryYieldToPhysicalInput(currentTurn);
                 if (!shouldYieldBeforeTerminal && terminalAllowed)
                 {
                     lock (_turnControlGate)
@@ -4834,6 +4933,8 @@ public sealed partial class AgentSession : IDisposable
                 }
 
                 nextImages = continuationImages;
+                nextLivePictureTime = lastSelectedIsLiveFrame && hasScreenshot && continuationImages[^1].Jpeg.Length != 0
+                    ? lastAttachedSourceFrame?.CapturedAtMonotonic : null;
                 isContinuation = true;
 
                 // PR #120 Round-2 P1: Before exiting the step loop into budget exhaustion, atomically check
@@ -5017,7 +5118,12 @@ public sealed partial class AgentSession : IDisposable
         }
         finally
         {
+            lock (_turnControlGate)
+                currentTurn.AcceptingSteering = false;
             currentTurn.Permit.Revoke();
+            if (inputChanged is not null && currentTurn.PhysicalInput is { } input)
+                input.Changed -= inputChanged;
+            await currentTurn.PhysicalRelease.ConfigureAwait(false);
             // PR #91: Guaranteed pointer session dismissal, WH_MOUSE_LL teardown, and conditional OS cursor restoration
             // (ONLY on clean non-takeover completion; NEVER snaps back when user moved the mouse!).
             if (physicalMouseMonitorStarted || inputObservationStarted == true)
@@ -5730,7 +5836,7 @@ public sealed partial class AgentSession : IDisposable
             return true;
         if (current == previous)
             return false;
-        if (!_desktop.TryConsumeOwnUiInputTick(current))
+        if (_desktop.PhysicalInput?.IsClassified(current) != true && !_desktop.TryConsumeOwnUiInputTick(current))
             return true;
         previous = current;
         return false;
@@ -6267,11 +6373,15 @@ public sealed partial class AgentSession : IDisposable
         }
     }
 
-    private async Task SafeShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CapturedFrame? activeFrame, CancellationToken ct)
+    private async Task SafeShowAgentCursorAsync(TurnRunState turn, long dismissEpoch, DesktopPixel pixel,
+        bool clickPulse, CapturedFrame? activeFrame, CancellationToken ct)
     {
         try
         {
-            await _overlay.ShowAgentCursorAsync(pixel, clickPulse, activeFrame, ct).ConfigureAwait(false);
+            if (turn.PhysicalYield is not null || turn.PhysicalInput?.Current?.Scope is PhysicalInputScope.Pointer or PhysicalInputScope.Click ||
+                _desktop.CursorSession?.TryShowCursor(turn.Epoch, dismissEpoch) == false)
+                return;
+            await _overlay.ShowAgentCursorAsync(pixel, clickPulse, activeFrame, dismissEpoch, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

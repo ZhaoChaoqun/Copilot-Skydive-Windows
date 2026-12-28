@@ -4,8 +4,8 @@ using Skydive.Core;
 namespace Skydive.Windows;
 
 /// <summary>
-/// Turn-scoped input attribution. Passive observation starts at the desktop turn's input baseline,
-/// and immediate pointer takeover is armed only when borrowing the real cursor. No idle monitoring.
+/// Turn-scoped input attribution. The hook classifies physical events without dispatching UI work,
+/// cancelling tasks or entering the input permit. No idle monitoring.
 /// </summary>
 public sealed class PhysicalMouseHookMonitor : IDisposable
 {
@@ -15,6 +15,10 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
     private sealed class HookRunState(long epoch)
     {
         public long Epoch { get; } = epoch;
+        public PhysicalInputGate? Input { get; init; }
+        public DoubleEscapeDetector Escape { get; } = new();
+        public bool EscapeHeld;
+        public int OwnButtons;
         public Thread? Worker;
         public uint ThreadId;
         public nint HookHandle;
@@ -51,6 +55,15 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
     }
 
     public bool IsRunning => Volatile.Read(ref _currentRun) is { Running: true, StopRequested: false };
+    internal PhysicalInputGate? Input =>
+        Volatile.Read(ref _currentRun) is { Running: true, StopRequested: false } run ? run.Input : null;
+    internal void ReconcilePhysicalHolds() => Input?.ReconcileHolds(Down);
+
+    private static bool Down(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
+
+    private bool IsAppShortcut(int key) =>
+        OwnInput.OwnsCtrlAltShortcut(key) && Down(0x11) && Down(0x12) &&
+        !Down(0x10) && !Down(0x5b) && !Down(0x5c);
 
     internal bool StartObservation(long turnEpoch) => StartCore(turnEpoch, null);
 
@@ -77,7 +90,7 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
 
             OwnInput.BeginTurn();
             Volatile.Write(ref _activeBinding, binding);
-            var run = new HookRunState(turnEpoch);
+            var run = new HookRunState(turnEpoch) { Input = onTakeover is null ? new PhysicalInputGate() : null };
             var readyTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             LowLevelInputProc localCallback = (nCode, wParam, lParam) => HookCallback(run, nCode, wParam, lParam);
             LowLevelInputProc activityCallback = (nCode, wParam, lParam) => KeyboardActivity(run, nCode, wParam, lParam);
@@ -113,6 +126,15 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                     return;
                 }
 
+                if (run.Input is { } input)
+                {
+                    if (GetCursorPos(out var cursor))
+                        _tracker.SeedPosition(new DesktopPixel(cursor.X, cursor.Y));
+                    foreach (int mouse in new[] { 1, 2, 4, 5, 6 })
+                        if (Down(mouse)) input.ObserveButton(mouse, down: true);
+                    foreach (int modifier in new[] { 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c })
+                        if (Down(modifier)) input.ObserveKey(modifier, down: true, modifier: true);
+                }
                 run.ThreadId = tid;
                 run.HookHandle = hook;
                 run.Running = true;
@@ -212,7 +234,7 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
     {
         if (nCode >= 0 && lParam != 0 && !run.StopRequested)
         {
-            // Outside a live review only event metadata is inspected. No keystroke history or text.
+            // Only active holds and reserved shortcuts are classified; no text, key history or key telemetry.
             bool injected = (Marshal.ReadInt32(lParam, 8) & LLKHF_INJECTED) != 0;
             uint tick = unchecked((uint)Marshal.ReadInt32(lParam, 12));
             if (injected)
@@ -221,12 +243,39 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
             {
                 nint foreground = ActionGate.GetForegroundWindow();
                 var review = Volatile.Read(ref _review);
+                int key = Marshal.ReadInt32(lParam);
+                bool up = wParam is 0x101 or 0x105;
+                if (!up && key != GlobalHotKeyManager.VkEscape)
+                    run.Escape.RecordNonEscapeKeyDown();
                 if (review is not null && review.Window == foreground && !OwnInput.HasExternalInput &&
-                    review.HandleKey(Marshal.ReadInt32(lParam), wParam is 0x101 or 0x105, ReviewControls.HasOtherModifier(), out bool swallow))
+                    review.HandleKey(key, up, ReviewControls.HasOtherModifier(), out bool swallow))
                 {
+                    run.Escape.SuppressEchoAndReset();
                     OwnInput.ObserveNative(tick, own: true);
                     if (swallow)
                         return 1;
+                }
+                else if (run.Input is { } input)
+                {
+                    bool own = ActionGate.IsInteractiveOwnWindow(foreground);
+                    if (key == GlobalHotKeyManager.VkEscape)
+                    {
+                        // The HUD handles its own double-Escape; never convert the first tap to a soft yield.
+                        if (!up)
+                        {
+                            bool modified = Down(0x11) || ReviewControls.HasOtherModifier();
+                            if (run.Escape.RecordEscapeDown(isRepeat: run.EscapeHeld, isComposing: own, hasModifiers: modified))
+                                input.RequestStop();
+                            if (modified && !own && !IsAppShortcut(key))
+                                input.ObserveKey(key, true, modifier: false);
+                        }
+                        else
+                            input.ObserveKey(key, false, modifier: false);
+                        run.EscapeHeld = !up;
+                    }
+                    else if (up || !(own || IsAppShortcut(key)))
+                        input.ObserveKey(key, !up, VoiceCommitRisk.ModifierFlagFromVirtualKey((ushort)key) != 0);
+                    input.MarkClassified(tick);
                 }
                 else
                     OwnInput.ObserveKeyboard(tick, foreground);
@@ -245,14 +294,31 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
             ulong extra = info.dwExtraInfo.ToUInt64();
             bool triggered = false;
             var point = new DesktopPixel(info.pt.X, info.pt.Y);
+            int button = msg switch
+            {
+                WM_LBUTTONDOWN or WM_LBUTTONUP => 1,
+                WM_RBUTTONDOWN or WM_RBUTTONUP => 2,
+                WM_MBUTTONDOWN or WM_MBUTTONUP => 4,
+                WM_XBUTTONDOWN or WM_XBUTTONUP => (info.mouseData >> 16) == 1 ? 5 : 6,
+                _ => 0
+            };
+            bool up = msg is WM_LBUTTONUP or WM_RBUTTONUP or WM_MBUTTONUP or WM_XBUTTONUP;
 
             var review = Volatile.Read(ref _review);
-            // The user must be able to travel to the non-activating pill. Only motion is exempt;
-            // a button press or wheel outside our UI still latches takeover.
-            if (!isInjected && ((review is not null && msg == WM_MOUSEMOVE) || ActionGate.IsOwnPointerTarget(point)))
+            // A drag started in our UI belongs to it through UP, even outside its bounds.
+            // Travel to the non-activating review pill must not invalidate the review.
+            bool ownDrag = msg == WM_MOUSEMOVE && (review is not null || run.OwnButtons != 0);
+            bool ownRelease = up && (run.OwnButtons & (1 << button)) != 0;
+            if (!isInjected && (ownDrag || ownRelease || ActionGate.IsOwnPointerTarget(point)))
             {
+                if (button != 0)
+                {
+                    if (up) run.OwnButtons &= ~(1 << button);
+                    else run.OwnButtons |= 1 << button;
+                }
                 OwnInput.ObserveNative(info.time, own: true);
                 _tracker.ObserveOwnWindowInput(point);
+                if (up) run.Input?.ObserveButton(button, down: false);
                 if (msg is WM_LBUTTONDOWN or WM_LBUTTONUP)
                     review?.ObserveButton(info.time, msg == WM_LBUTTONUP);
             }
@@ -262,9 +328,24 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                     point,
                     isInjected,
                     extra,
-                    PhysicalMouseTakeoverTracker.CurrentMonotonicMs());
-                OwnInput.ObserveNative(info.time, own: !obs.IsPhysical);
+                    PhysicalMouseTakeoverTracker.CurrentMonotonicMs(), scoped: run.Input is not null);
+                if (run.Input is { } input && !isInjected)
+                {
+                    input.ObserveMovement(obs.DeltaPixels / ScreenCaptureService.GetMonitorDpiScaleForPoint(point));
+                    input.MarkClassified(info.time);
+                }
+                else
+                    OwnInput.ObserveNative(info.time, own: !obs.IsPhysical);
                 triggered = obs.TriggeredTakeover;
+            }
+            else if (!isInjected && run.Input is { } input && (button != 0 || msg is WM_MOUSEWHEEL or WM_MOUSEHWHEEL))
+            {
+                _tracker.ObserveOwnWindowInput(point);
+                if (button != 0)
+                    input.ObserveButton(button, !up);
+                else
+                    input.ObserveScroll();
+                input.MarkClassified(info.time);
             }
             else
             {
@@ -302,7 +383,11 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
     private const int WM_LBUTTONDOWN = 0x0201;
     private const int WM_LBUTTONUP = 0x0202;
     private const int WM_RBUTTONDOWN = 0x0204;
+    private const int WM_RBUTTONUP = 0x0205;
     private const int WM_MBUTTONDOWN = 0x0207;
+    private const int WM_MBUTTONUP = 0x0208;
+    private const int WM_XBUTTONDOWN = 0x020b;
+    private const int WM_XBUTTONUP = 0x020c;
     private const int WM_MOUSEWHEEL = 0x020A;
     private const int WM_MOUSEHWHEEL = 0x020E;
 
@@ -334,6 +419,12 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern nint SetWindowsHookExW(int idHook, LowLevelInputProc lpfn, nint hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern short GetAsyncKeyState(int key);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool GetCursorPos(out POINT point);
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern bool UnhookWindowsHookEx(nint hhk);

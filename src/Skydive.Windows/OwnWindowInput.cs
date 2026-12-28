@@ -9,6 +9,16 @@ internal sealed class OwnWindowInput
     private volatile bool _external;
 
     internal bool HasExternalInput => _external;
+    internal HotKeyRegistrationReport? HotKeys { get; set; }
+
+    internal bool OwnsCtrlAltShortcut(int key) => HotKeys is { } active && key switch
+    {
+        (int)GlobalHotKeyManager.VkSpace => active.VoiceToggle.Registered,
+        (int)GlobalHotKeyManager.VkK => active.TextCompose.Registered,
+        (int)GlobalHotKeyManager.VkEscape => active.EmergencyStop is { Registered: true, UsedFallback: false },
+        (int)GlobalHotKeyManager.VkBack => active.EmergencyStop is { Registered: true, UsedFallback: true },
+        _ => false
+    };
 
     internal void BeginTurn()
     {

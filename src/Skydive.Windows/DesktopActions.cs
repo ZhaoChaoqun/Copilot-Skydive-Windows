@@ -568,6 +568,26 @@ public sealed class DesktopActions
 
         int released = 0;
 
+        void ReleaseKeys(bool modifiers)
+        {
+            for (int i = keys.Count - 1; i >= 0; i--)
+            {
+                if ((VoiceCommitRisk.ModifierFlagFromVirtualKey(keys[i].VirtualKey) != 0) != modifiers)
+                    continue;
+                try
+                {
+                    SendKeyEvent(keys[i].VirtualKey, keyUp: true, keys[i].IsExtended);
+                    released++;
+                }
+                catch
+                {
+                    // Keep failed UPs in the existing fail-closed retry queue.
+                    RecordPendingReleaseKey(keys[i]);
+                }
+            }
+        }
+
+        ReleaseKeys(modifiers: false);
         string? buttonToRelease = mouseButton ?? pendingMouseButton;
         if (buttonToRelease is not null)
         {
@@ -599,19 +619,7 @@ public sealed class DesktopActions
             }
         }
 
-        for (int i = keys.Count - 1; i >= 0; i--)
-        {
-            try
-            {
-                SendKeyEvent(keys[i].VirtualKey, keyUp: true, keys[i].IsExtended);
-                released++;
-            }
-            catch
-            {
-                // PR #120 Round-3 P1: Retain unreleased VK so future modifier risk checks and retries observe it!
-                RecordPendingReleaseKey(keys[i]);
-            }
-        }
+        ReleaseKeys(modifiers: true);
 
         return Task.FromResult(released);
     }

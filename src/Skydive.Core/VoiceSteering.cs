@@ -500,7 +500,8 @@ public sealed partial class ExecutionPermit
 
     private const ExecutionBlocker InteractiveBlockers = ExecutionBlocker.PhysicalYield | ExecutionBlocker.PendingApproval;
     private sealed record PermitScopeState(ExecutionPermit Permit, ulong? ApprovedRevision,
-        LiveFocusIdentity? GuardedFocus, ActionReviewTarget? ApprovedTarget)
+        LiveFocusIdentity? GuardedFocus, ActionReviewTarget? ApprovedTarget,
+        PhysicalInputGate? PhysicalInput, CommandInputScope InputScope)
     {
         public bool HasPostedInput { get; set; }
     }
@@ -526,10 +527,12 @@ public sealed partial class ExecutionPermit
     /// downstream HID post verifies that no relevant pause/resume cycle occurred during setup.
     /// </summary>
     public static IDisposable PushCurrent(ExecutionPermit? permit, ulong? approvedRevision = null,
-        LiveFocusIdentity? guardedFocus = null, ActionReviewTarget? approvedTarget = null)
+        LiveFocusIdentity? guardedFocus = null, ActionReviewTarget? approvedTarget = null,
+        PhysicalInputGate? physicalInput = null, CommandInputScope inputScope = CommandInputScope.Passive)
     {
         PermitScopeState? previous = CurrentHolder.Value;
-        CurrentHolder.Value = permit is null ? null : new PermitScopeState(permit, approvedRevision, guardedFocus, approvedTarget);
+        CurrentHolder.Value = permit is null ? null : new PermitScopeState(permit, approvedRevision, guardedFocus,
+            approvedTarget, physicalInput, inputScope);
         return new ScopeReset(previous);
     }
 
@@ -745,6 +748,13 @@ public sealed partial class ExecutionPermit
         {
             if (_lifecycle == Lifecycle.Revoked)
                 throw new VoiceSupersededInputException();
+            if (CurrentHolder.Value is { PhysicalInput: { } input } scope)
+            {
+                if (input.StopRequested)
+                    throw new VoiceSupersededInputException("User stopped input.");
+                if (input.Conflict(scope.InputScope) is not null)
+                    throw new WithheldBeforeDispatchException("Physical input conflicts with this action.", commit);
+            }
             if (CurrentApprovedTarget is { } approved &&
                 (_lastReviewOutcome is not { Status: ActionReviewStatus.Approved, Mode: ActionReviewMode.HardApproval } claim ||
                  approved.Focus != claim.Focus || approved.Point != claim.Point || expectedRevision != _lastReviewChange ||

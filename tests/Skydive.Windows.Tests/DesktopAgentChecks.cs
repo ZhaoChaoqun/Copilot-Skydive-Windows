@@ -2082,6 +2082,10 @@ internal static class DesktopAgentChecks
                 hud.ApplyAgentSnapshot(new AgentHudSnapshot(
                     AgentSessionState.Executing, "Running press...", "", "", 1, 1, [], false, true, true));
                 bool setPressing = hud.StatusPillModelForTesting.TaskTitle == "Pressing key";
+                hud.ApplyAgentSnapshot(new AgentHudSnapshot(
+                    AgentSessionState.Executing, "Paused · Waiting for you", "", "", 1, 1, [], true, true, true));
+                Check(hud.StatusPillModelForTesting.TaskTitle == "You're in control",
+                    "Physical handoff replaces the running action with a non-modal user control label");
 
                 hud.ApplyAgentSnapshot(new AgentHudSnapshot(
                     AgentSessionState.Thinking, "Continuing...", "", "", 1, 2, [], false, true, true));
@@ -2432,9 +2436,23 @@ internal static class DesktopAgentChecks
                 "An approval between scroll axes prevents the second wheel post and forbids replay");
         }
         permit.RemoveBlocker(ExecutionBlocker.PendingApproval);
+        var physical = new PhysicalInputGate(new(0, 0, 0));
+        using (ExecutionPermit.PushCurrent(permit, permit.Revision, physicalInput: physical, inputScope: CommandInputScope.Keyboard))
+        {
+            int before = events.Count;
+            physical.ObserveMovement(20);
+            afterPost = () => physical.ObserveKey(65, down: true, modifier: false);
+            bool unknown = false;
+            try { await actions.TypeTextAsync(new string('x', 65), ct); }
+            catch (PartiallyDispatchedOutcomeUnknownException) { unknown = true; }
+            afterPost = null;
+            Check(unknown && events.Count == before + 64,
+                "Pointer motion permits typing; physical typing stops Unicode at the first posted chunk, before any asynchronous notification");
+        }
         using (ExecutionPermit.PushCurrent(permit, permit.Revision))
         {
-            Check((await actions.HoldAsync("left", null, ct)).Ok && (await actions.HoldAsync("shift", null, ct)).Ok,
+            Check((await actions.HoldAsync("left", null, ct)).Ok && (await actions.HoldAsync("a", null, ct)).Ok &&
+                  (await actions.HoldAsync("shift", null, ct)).Ok,
                 "Synthetic mouse and key holds established for release testing");
         }
         using (ExecutionPermit.PushCurrent(permit, permit.Revision))
@@ -2450,8 +2468,10 @@ internal static class DesktopAgentChecks
             permit.Revoke();
             actions.IsInputAborted = () => true;
             await actions.ReleaseAllHeldInputsAsync();
-            Check(actions.HeldInputs.Count == 0 && events.Any(p => p.MouseFlags == 4) && events.Any(p => p.IsKeyUp && p.VirtualKey != 0),
-                "Mouse-up and key-up remain available after physical takeover and revocation");
+            Check(actions.HeldInputs.Count == 0 && events[^3] is { IsKeyUp: true, VirtualKey: 0x41 } &&
+                  events[^2].MouseFlags == 4 && events[^1].IsKeyUp &&
+                  VoiceCommitRisk.ModifierFlagFromVirtualKey(events[^1].VirtualKey) == VoiceCommitRisk.ModifierFlags.Shift,
+                "Revocation never blocks key, mouse and modifier UPs, released in that order");
         }
         Check(events.All(p => p.ExtraInfo == PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag),
             "Pointer, scroll, keyboard, Unicode and cleanup events all carry the Win32 Skydive tag");

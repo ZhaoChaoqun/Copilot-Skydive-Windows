@@ -196,6 +196,7 @@ public partial class HudWindow : Window
         });
         _hotKeys.EmergencyStopPressed += () => Dispatcher.InvokeAsync(async () => await HandleStopAsync());
         var report = _hotKeys.Register(this);
+        _agentHost.SetRegisteredHotKeys(report);
 
         _tray = new TrayController(
             this,
@@ -346,6 +347,8 @@ public partial class HudWindow : Window
         if (string.IsNullOrWhiteSpace(statusText))
             return "Working";
         string trimmed = statusText.Trim();
+        if (trimmed == "Paused · Waiting for you")
+            return "You're in control";
         if (trimmed.StartsWith("Running ", StringComparison.OrdinalIgnoreCase))
         {
             string tool = trimmed["Running ".Length..].TrimEnd('.', '…', ' ');

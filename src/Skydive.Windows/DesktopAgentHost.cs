@@ -103,6 +103,14 @@ public sealed class DesktopAgentHost : IDisposable
     public string VisibleOverlaySummary => _overlay?.DescribeVisibleOverlays() ?? string.Empty;
     public AgentSessionState CurrentAgentState => _session?.Snapshot.State ?? AgentSessionState.Idle;
     internal OwnWindowInput? OwnInput => _desktop?.OwnInput;
+    private HotKeyRegistrationReport? _registeredHotKeys;
+
+    internal void SetRegisteredHotKeys(HotKeyRegistrationReport report)
+    {
+        _registeredHotKeys = report;
+        if (OwnInput is { } input)
+            input.HotKeys = report;
+    }
 
     public bool DesktopAgentMode
     {
@@ -1091,6 +1099,7 @@ public sealed class DesktopAgentHost : IDisposable
                 enabled: _qaConfig is null && MemoryConsolidator.ResolveEnabledFromEnvironment(),
                 rateLimitGate: _model.RateLimitGate);
             _desktop ??= new DesktopEnvironmentAdapter(_dispatcher);
+            _desktop.OwnInput.HotKeys = _registeredHotKeys;
             if (_qaSandboxPolicy is not null)
             {
                 _desktop.ActionGate.QaSandboxPolicy = _qaSandboxPolicy;

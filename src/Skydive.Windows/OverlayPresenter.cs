@@ -574,10 +574,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     public Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct) =>
         ShowAgentCursorAsync(pixel, clickPulse, activeFrame: null, ct);
 
-    public async Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CapturedFrame? activeFrame, CancellationToken ct)
+    public Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CapturedFrame? activeFrame, CancellationToken ct) =>
+        ShowAgentCursorAsync(pixel, clickPulse, activeFrame, Volatile.Read(ref _cursorDismissEpoch), ct);
+
+    public async Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CapturedFrame? activeFrame, long dismissEpoch, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished ||
+            Volatile.Read(ref _cursorDismissEpoch) != dismissEpoch)
             return;
 
         ClickRipple? ripple = null;
@@ -602,13 +606,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             ? f.DesktopBounds
             : null;
 
-        long capturedEpoch = Volatile.Read(ref _cursorDismissEpoch);
         await InvokeOnUiAsync(() =>
         {
-            if (_disposed || Volatile.Read(ref _cursorDismissEpoch) != capturedEpoch)
+            if (_disposed || Volatile.Read(ref _cursorDismissEpoch) != dismissEpoch)
                 return;
             var cursor = EnsureCursorOnUi();
-            cursor.MoveToPixel(pixel, clickPulse, capturedEpoch);
+            cursor.MoveToPixel(pixel, clickPulse, dismissEpoch);
             if (ripple is not null)
                 EnsureCanvasOnUi().TriggerClickRipple(ripple, owningDisplayBounds);
         }, ct).ConfigureAwait(false);

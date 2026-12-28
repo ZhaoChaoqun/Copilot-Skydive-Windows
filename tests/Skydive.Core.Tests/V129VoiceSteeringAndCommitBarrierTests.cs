@@ -23,6 +23,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         TestSteeringInboxAndEffectLedger(check);
         await TestExecutionPermitAsync(check);
         await TestIndependentInputBlockersAsync(check);
+        TestPhysicalInputScopes(check);
+        await TestPhysicalHandoffAsync(check);
+        await TestPhysicalHandoffWhileHoldingAsync(check);
+        await TestPhysicalHandoffStopsAsync(check);
         TestReviewLifecycle(check);
         await TestDispatchFencesAsync(check);
         await TestReviewAndOwnInputAsync(check);
@@ -242,6 +246,256 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         permit.RemoveBlocker(ExecutionBlocker.PhysicalYield);
         check(!await cancelled && !await yielding && permit.IsYielding && !permit.IsOpen,
             "Cancellation and steering close blocked waits without resurrecting the old plan");
+    }
+
+    private static void TestPhysicalInputScopes(Action<bool, string> check)
+    {
+        double now = 10;
+        var periods = PhysicalQuietPeriods.FromEnvironment(key => key switch
+        {
+            "SKYDIVE_POINTER_QUIET_MS" => "0",
+            "SKYDIVE_CLICK_QUIET_MS" => "-1",
+            _ => null
+        });
+        var input = new PhysicalInputGate(periods, () => now);
+        input.ObserveMovement(12);
+        now = 11;
+        input.ObserveMovement(15);
+        bool ignored = input.Current is null;
+        now = 11.3;
+        input.ObserveMovement(1);
+        var pointer = input.Current!;
+        var move = new MoveAction(5, 10, false, false, false);
+        check(ignored && pointer is { Scope: PhysicalInputScope.Pointer } &&
+              input.Conflict(PhysicalInputGate.Classify(new HoldAction("lmb"))) is not null &&
+              input.Conflict(PhysicalInputGate.Classify(move, dragging: true)) is not null &&
+              input.Conflict(PhysicalInputGate.Classify(move) | CommandInputScope.Scroll | CommandInputScope.Keyboard) is null,
+            "Only 16 DIPs within the sliding 300 ms window block mouse down/drag, not keyboard, hover or scroll");
+        now += 0.001;
+        check(input.WaitMilliseconds() == 0 && !input.TryPresentPicture(pointer.Revision, null) &&
+              !input.TryPresentPicture(pointer.Revision, double.NaN) &&
+              !input.TryPresentPicture(pointer.Revision, pointer.PictureRequiredAfter) &&
+              !input.TryPresentPicture(pointer.Revision, now + 10) &&
+              input.IsFreshPicture(pointer.Revision, now) && input.Current == pointer &&
+              input.TryPresentPicture(pointer.Revision, now) && input.Current is null,
+            "Zero quiet time still requires a strictly newer monotonic picture, and sampling alone never clears the fence");
+
+        input.ObserveKey(0xa2, true, modifier: true);
+        input.ObserveKey(0xa2, false, modifier: true);
+        bool bareShortcut = input.Current is null;
+        input.ObserveKey(0xa2, true, modifier: true);
+        var modifier = input.Conflict(CommandInputScope.Keyboard)!;
+        now += 1;
+        bool blocked = !input.TryPresentPicture(modifier.Revision, now);
+        input.ObserveKey(0xa2, false, modifier: true);
+        var keyboard = input.Current!;
+        check(bareShortcut && blocked && keyboard.Conflicts(CommandInputScope.MouseButton) &&
+              !keyboard.Conflicts(CommandInputScope.Pointer | CommandInputScope.Scroll) &&
+              keyboard.Revision > modifier.Revision && keyboard.ResumeAfter == now + 0.5,
+            "A bare hotkey prefix leaves no fence, but a competing physical modifier holds execution through its UP");
+
+        input.ObserveButton(1, down: true);
+        now += 1;
+        input.ObserveMovement(0.1);
+        input.ObserveKey(65, true, modifier: false);
+        input.ObserveKey(65, false, modifier: false);
+        input.ObserveMovement(17);
+        var drag = input.Current!;
+        now += 2;
+        bool paused = input.WaitMilliseconds() > 0 && !input.TryPresentPicture(drag.Revision, now);
+        input.ReconcileHolds(_ => false);
+        var released = input.Current!;
+        double atRelease = now;
+        now += 0.61;
+        check(paused && released.Scope == PhysicalInputScope.Click && released.Conflicts(CommandInputScope.Scroll) &&
+              released.Conflicts(CommandInputScope.Keyboard) && !released.Conflicts(PhysicalInputGate.Classify(new ReleaseAction())) &&
+              !released.Conflicts(PhysicalInputGate.Classify(new InspectAction())) &&
+              released.ResumeAfter == atRelease + 0.6 && !input.TryPresentPicture(drag.Revision, now) &&
+              !input.TryPresentPicture(released.Revision, atRelease) && input.TryPresentPicture(released.Revision, now),
+            "A paused pre-held drag outlives quiet time; lost UP reconciliation advances the widest fence, never gating release or inspection");
+    }
+
+    private static async Task TestPhysicalHandoffAsync(Action<bool, string> check)
+    {
+        double now = 1;
+        var pointer = new PhysicalInputGate(new(0, 0, 0), () => now);
+        var keys = new SteeringTestDesktop { PhysicalInput = pointer };
+        keys.BeforePost = _ =>
+        {
+            pointer.ObserveMovement(18);
+            pointer.MarkClassified(++keys.InputTick);
+        };
+        using (var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("press a\npress b\n")), keys))
+        {
+            var report = await session.SubmitTurnAsync("Two keys", false).WaitAsync(TimeSpan.FromSeconds(3));
+            check(report.Completed && keys.ExecutedTools.Count == 2 && keys.HandoffCaptures == 0,
+                "Classified pointer travel during a pure key stream neither stops the turn nor causes a NACK");
+        }
+
+        var input = new PhysicalInputGate(new(0, 0, 0), () => now);
+        int attempts = 0;
+        var desktop = new SteeringTestDesktop
+        {
+            PhysicalInput = input,
+            BeforePost = command =>
+            {
+                attempts++;
+                if (command.Action is not TextAction) return;
+                ExecutionPermit.PostInput(false, () => 1);
+                input.ObserveKey(65, true, modifier: false);
+                input.ObserveKey(65, false, modifier: false);
+            },
+            HandoffTime = n =>
+            {
+                if (n == 1) return now; // cached/equal
+                double start = ++now;
+                if (n == 2) input.ObserveScroll(); // overtaken while encoding
+                return start;
+            }
+        };
+        desktop.OnInspect = () =>
+        {
+            if (desktop.HandoffCaptures == 3)
+                input.ObserveScroll(); // accepted locally but superseded before the new model call
+        };
+        ModelTurnRequest? handoff = null;
+        var model = new SteeringTestModel(
+            (_, _) => Task.FromResult("press a\ntext HELLO\npress return\nclick\n"),
+            (request, _) => { handoff = request; return Task.FromResult("done\n"); });
+        using (var session = CreateSession(model, desktop))
+        {
+            var report = await session.SubmitTurnAsync("Test partial dispatch", false).WaitAsync(TimeSpan.FromSeconds(4));
+            check(report.Completed && attempts == 2 && desktop.ExecutedTools.Count == 1 && desktop.HandoffCaptures == 4 &&
+                  handoff is { IsContinuation: true, Images.Count: 1 } && handoff.Images[0].Jpeg[2] == 4 &&
+                  handoff.UserText.Contains("NACK user-input scope=click") &&
+                  handoff.UserText.Contains("Test partial dispatch") && handoff.UserText.Contains("Confirmed executed (1)") &&
+                  handoff.UserText.Contains("Dispatched outcome unknown (inspect fresh screen before acting): text HELLO") &&
+                  handoff.UserText.Contains("Cancelled/unexecuted: 2") && input.Current is null,
+                $"Only the last fresh image goes to a new generation with the confirmed prefix, uncertain text and cancelled tail ({report.StopReason}, captures={desktop.HandoffCaptures})");
+        }
+
+        foreach (bool fresh in new[] { false, true })
+        {
+            double clock = 1;
+            var gate = new PhysicalInputGate(new(0, 0, 0), () => clock);
+            var target = new SteeringTestDesktop
+            {
+                PhysicalInput = gate,
+                OnExecute = cmd => { if (cmd.Action is PressKeysAction) gate.ObserveMovement(20); },
+                LiveFrameTime = () => fresh ? ++clock : clock,
+                HandoffTime = _ => ++clock
+            };
+            var script = new SteeringTestModel(
+                (_, _) => Task.FromResult("press a\n"),
+                (_, _) => Task.FromResult("click\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(script, target);
+            var report = await session.SubmitTurnAsync("Continue on the next picture", false).WaitAsync(TimeSpan.FromSeconds(3));
+            check(report.Completed && target.ExecutedTools.Contains("click") == fresh && target.HandoffCaptures == (fresh ? 0 : 1),
+                $"A regular continuation only retires pointer activity if its selected live image is after that activity (fresh={fresh})");
+        }
+    }
+
+    private static async Task TestPhysicalHandoffWhileHoldingAsync(Action<bool, string> check)
+    {
+        var input = new PhysicalInputGate(new(0, 0, 0));
+        var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var desktop = new SteeringTestDesktop { PhysicalInput = input };
+        desktop.OnExecute = command =>
+        {
+            if (command.Action is HoldAction)
+                desktop.Held = ["left"];
+        };
+        ModelTurnRequest? next = null;
+        var model = new SteeringTestModel(
+            (_, _) => Task.FromResult("hold left\n"),
+            async (_, ct) =>
+            {
+                idle.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                return "click\n";
+            },
+            async (request, ct) =>
+            {
+                next = request;
+                resumed.TrySetResult();
+                await finish.Task.WaitAsync(ct);
+                return "done\n";
+            });
+        using var session = CreateSession(model, desktop);
+        session.OnVoiceSessionStarted();
+        session.SnapshotChanged += snapshot =>
+        {
+            if (snapshot.StatusText == "Paused · Waiting for you" && snapshot.VoiceActive)
+                paused.TrySetResult();
+        };
+        var work = session.SubmitTurnAsync("Hold and wait", true);
+        await idle.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        long epoch = session.TurnEpoch;
+        var oldPermit = session.ActiveExecutionPermitForTesting!;
+        input.ObserveButton(1, true);
+        await paused.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        bool released = desktop.HeldInputs.Count == 0 && desktop.HandoffCaptures == 0 && oldPermit.BlocksDispatch(false);
+        bool accepted = session.EnqueueSteering("Now inspect only", "s1");
+        session.HoldVoiceCommit("brake", 10);
+        input.ObserveButton(1, false);
+        await resumed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        bool stillBraking = session.ActiveExecutionPermitForTesting?.ActiveBlockers == ExecutionBlocker.VoiceCorrection;
+        session.ReleaseVoiceHold("brake");
+        finish.TrySetResult();
+        var report = await work.WaitAsync(TimeSpan.FromSeconds(3));
+        check(released && accepted && stillBraking && report.Completed && epoch == session.TurnEpoch && oldPermit.IsRevoked &&
+              desktop.ExecutedTools.SequenceEqual(["hold"]) && next is { Images.Count: 1 } &&
+              next.UserText.Contains("NACK user-input") && next.UserText.Contains("[Voice steering]") &&
+              next.UserText.Contains("Now inspect only") && next.UserText.Split("[EffectLedger]").Length == 2,
+            "Input during an idle stream releases a held mouse immediately, preserves voice and goal, and merges steering into one fresh handoff");
+    }
+
+    private static async Task TestPhysicalHandoffStopsAsync(Action<bool, string> check)
+    {
+        var input = new PhysicalInputGate(new(0, 0, 0));
+        var desktop = new SteeringTestDesktop { PhysicalInput = input, HandoffTime = _ => null };
+        input.ObserveScroll();
+        using (var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("press return\n")), desktop))
+        {
+            var report = await session.SubmitTurnAsync("No fresh image", false).WaitAsync(TimeSpan.FromSeconds(4));
+            check(!report.Completed && desktop.ExecutedTools.Count == 0 && desktop.HandoffCaptures == 24 && input.Current is not null,
+                "An unavailable capture timestamp fails closed without submitting, retrying the action or clearing the fence");
+        }
+
+        var stop = new PhysicalInputGate(new(0, 0, 0));
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopped = new SteeringTestDesktop { PhysicalInput = stop };
+        stop.ObserveButton(1, true);
+        using (var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("press return\n")), stopped))
+        {
+            session.SnapshotChanged += snapshot =>
+            {
+                if (snapshot.StatusText == "Paused · Waiting for you")
+                    waiting.TrySetResult();
+            };
+            var work = session.SubmitTurnAsync("Wait for release", false);
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            stop.RequestStop();
+            var result = await work.WaitAsync(TimeSpan.FromSeconds(3));
+            check(result.Interrupted && stopped.HandoffCaptures == 0 && stopped.ExecutedTools.Count == 0,
+                "Double-Escape overrides a pending physical handoff without waiting for the held button");
+        }
+
+        var reviewInput = new PhysicalInputGate(new(0, 0, 0));
+        var host = new ReviewHost();
+        var reviewed = new SteeringTestDesktop { PhysicalInput = reviewInput, ReviewHost = host };
+        using var pending = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\npress return\n")), reviewed, guardrail: true);
+        var task = pending.SubmitTurnAsync("Review the send", false);
+        var prompt = await WaitForReviewAsync(pending);
+        reviewInput.ObserveScroll();
+        var interrupted = await task.WaitAsync(TimeSpan.FromSeconds(3));
+        host.Respond!(prompt.Id, true);
+        check(interrupted.Interrupted && reviewed.ExecutedTools.Count == 0 && reviewed.HandoffCaptures == 0 && host.Hides == 1,
+            "External activity cancels live approval; neither an old HUD callback nor a new picture can authorize the original send");
     }
 
     private static void TestReviewLifecycle(Action<bool, string> check)
@@ -1570,13 +1824,19 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public uint OwnTick { get; set; }
         public bool HasExternalInput { get; set; }
         public bool? ObserverReady { get; init; }
-        public bool? TryStartInputObservation(long turnEpoch) => ObserverReady;
+        public PhysicalInputGate? PhysicalInput { get; init; }
+        public int HandoffCaptures { get; private set; }
+        public Func<double?>? LiveFrameTime { get; init; }
+        public Func<int, double?> HandoffTime { get; init; } = _ => StreamThumbnailBuffer.MonotonicNowSeconds();
+        public Action? OnInspect { get; set; }
+        public bool? TryStartInputObservation(long turnEpoch) => PhysicalInput is not null ? true : ObserverReady;
         public string ActiveAppName => "TestApp";
         public string ActiveWindowTitle => "TestWin";
         public int ActiveExternalProcessId => CurrentFocus.ProcessId;
         public nint ActiveExternalWindowHandle => CurrentFocus.WindowHandle;
         public nint ActiveDisplayHandle => CurrentFocus.DisplayHandle;
-        public IReadOnlyList<string> HeldInputs { get; } = [];
+        public volatile string[] Held = [];
+        public IReadOnlyList<string> HeldInputs => Held;
         public bool TryCaptureLiveFocus(out LiveFocusIdentity focus) { focus = CurrentFocus; return focus.IsValid; }
         public uint GetLastInputTick() => InputTick;
         public bool TryConsumeOwnUiInputTick(uint tick)
@@ -1596,7 +1856,19 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct)
         {
             Captures++;
-            return Task.FromResult(MakeFrame());
+            return Task.FromResult(MakeFrame() with { CapturedAtMonotonic = LiveFrameTime?.Invoke() });
+        }
+
+        public Task<CapturedFrame> CaptureAfterInputAsync(CancellationToken ct)
+        {
+            int n = ++HandoffCaptures;
+            return Task.FromResult(MakeFrame() with { CapturedAtMonotonic = HandoffTime(n), Jpeg = [0xff, 0xd8, (byte)n, 0xff, 0xd9] });
+        }
+
+        public Task<string> InspectFocusedUiAsync(CancellationToken ct)
+        {
+            OnInspect?.Invoke();
+            return Task.FromResult(string.Empty);
         }
 
         public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct) =>
@@ -1616,7 +1888,12 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             return Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}", visualChange: true, mutatesDesktop: true));
         }
 
-        public Task<int> ReleaseAllHeldInputsAsync() => Task.FromResult(0);
+        public Task<int> ReleaseAllHeldInputsAsync()
+        {
+            int count = Held.Length;
+            Held = [];
+            return Task.FromResult(count);
+        }
         public Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<WindowDescriptor>>([]);
     }
