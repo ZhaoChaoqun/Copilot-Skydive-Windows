@@ -58,8 +58,6 @@ public sealed class PhysicalInputGate
     private volatile bool _stopRequested;
     private PhysicalYieldFence? _fence;
     private (ulong Generation, PhysicalYieldFence Fence)? _presenting;
-    private Guid? _review;
-    private bool _reviewTravel;
     private long _lastEventTick = -1;
     private long _previousEventTick = -1;
 
@@ -119,33 +117,7 @@ public sealed class PhysicalInputGate
         return scopes;
     }
 
-    public void BeginReviewTravel(Guid review)
-    {
-        lock (_gate)
-        {
-            _review = review;
-            _reviewTravel = false;
-        }
-    }
-
-    public void EndReviewTravel(Guid review, bool clickedPill)
-    {
-        lock (_gate)
-        {
-            if (_review != review)
-                return;
-            _review = null;
-            if (clickedPill)
-            {
-                _motion.Clear();
-                _travel = 0;
-            }
-            else if (_reviewTravel)
-                AdvanceLocked(PhysicalInputScope.Pointer, _now());
-        }
-    }
-
-    public void ObserveMovement(double distanceDip, Guid? review = null)
+    public void ObserveMovement(double distanceDip)
     {
         if (!double.IsFinite(distanceDip) || distanceDip <= 0)
             return;
@@ -163,13 +135,7 @@ public sealed class PhysicalInputGate
                 _travel = 0;
             _motion.Enqueue((now, distanceDip));
             _travel += distanceDip;
-            if (_travel < 16)
-                return;
-            // We cannot know whether a gesture will end on the non-activating approval button
-            // until its physical UP. A keyboard or voice response does not exempt that travel.
-            if (review is not null && _review == review)
-                _reviewTravel = true;
-            else
+            if (_travel >= 16)
                 AdvanceLocked(PhysicalInputScope.Pointer, now);
         }
     }

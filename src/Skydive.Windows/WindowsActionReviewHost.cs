@@ -130,7 +130,14 @@ internal sealed class WindowsActionReviewHost(
             var controls = new ReviewControls(prompt, respond);
             var hud = new ActionReviewHud(prompt, controls);
             _hud = hud;
-            return hud.Show() && monitor.ArmReview(prompt.TurnEpoch, controls);
+            DesktopPixel? pointer = null;
+            if (prompt.Target.ControlIdentity is not null)
+            {
+                if (!actions.TryGetCurrentCursorPixel(out var live))
+                    return false;
+                pointer = live;
+            }
+            return hud.Show(pointer) && monitor.ArmReview(prompt.TurnEpoch, controls);
         }, DispatcherPriority.Send, ct).Task;
 
     public Task HideAsync(Guid id) => dispatcher.InvokeAsync(() =>

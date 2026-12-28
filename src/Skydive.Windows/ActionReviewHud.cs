@@ -91,7 +91,7 @@ internal sealed class ActionReviewHud : IDisposable
         button.PreviewMouseLeftButtonUp += (_, e) =>
         {
             if (armed && button.IsMouseOver && Controls.ConsumeButton(e.Timestamp, up: true))
-                Controls.Resolve(approve, clickedPill: true);
+                Controls.Resolve(approve);
             armed = false;
         };
         return button;
@@ -104,20 +104,32 @@ internal sealed class ActionReviewHud : IDisposable
         Topmost = true, ShowInTaskbar = false, Focusable = false, IsHitTestVisible = interactive, Content = content
     };
 
-    internal bool Show()
+    internal bool Show(DesktopPixel? userPointer = null)
     {
         var point = _prompt.Target.Point;
-        var work = ScreenCaptureService.GetMonitorWorkAreaForPoint(point);
-        double scale = ScreenCaptureService.GetMonitorDpiScaleForPoint(point);
-        int ringSize = (int)Math.Round(Ring.Width * scale);
+        int ringSize = (int)Math.Round(Ring.Width * ScreenCaptureService.GetMonitorDpiScaleForPoint(point));
+        // A click review should be reachable without travelling across the desktop or placing
+        // a live approval button under the pointer. The ring always marks the actual target.
+        var anchor = userPointer ?? point;
+        var work = ScreenCaptureService.GetMonitorWorkAreaForPoint(anchor);
+        double scale = ScreenCaptureService.GetMonitorDpiScaleForPoint(anchor);
         int width = Math.Min(work.Width, (int)Math.Round(Pill.Width * scale));
         int height = (int)Math.Round(Pill.Height * scale);
         if (!work.IsValid || height > work.Height || width < 260 * scale)
             return false;
-        int left = Math.Clamp(point.X - width / 2, work.Left, (int)(work.Right - width));
-        int gap = ringSize / 2 + (int)Math.Round(8 * scale);
-        int top = point.Y + gap + height <= work.Bottom ? point.Y + gap : point.Y - gap - height;
+        int left = Math.Clamp(anchor.X - width / 2, work.Left, (int)(work.Right - width));
+        int gap = userPointer.HasValue ? (int)Math.Ceiling(4 * scale) : ringSize / 2 + (int)Math.Round(8 * scale);
+        int below = anchor.Y + gap;
+        int above = anchor.Y - gap - height;
+        bool coversTarget = ClickEffectWindowFilter.ContainsPixel(new(left, below, width, height), point);
+        int top = below + height > work.Bottom || (coversTarget && above >= work.Top) ? above : below;
         top = Math.Clamp(top, work.Top, (int)(work.Bottom - height));
+        if (userPointer is { } cursor)
+        {
+            var pill = new PixelRect(left, top, width, height);
+            if (ClickEffectWindowFilter.ContainsPixel(pill, cursor) || ClickEffectWindowFilter.ContainsPixel(pill, point))
+                return false;
+        }
         if (!Place(Ring, point.X - ringSize / 2, point.Y - ringSize / 2, ringSize, ringSize, true) ||
             !Place(Pill, left, top, width, height, false))
             return false;

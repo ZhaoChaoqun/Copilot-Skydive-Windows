@@ -43,18 +43,11 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
         {
             if (!IsRunning || _currentRun?.Epoch != epoch || OwnInput.HasExternalInput || ReviewControls.HasHeldShortcut())
                 return false;
-            if (Interlocked.CompareExchange(ref _review, controls, null) is not null)
-                return false;
-            Input?.BeginReviewTravel(controls.Id);
-            return true;
+            return Interlocked.CompareExchange(ref _review, controls, null) is null;
         }
     }
 
-    internal void DisarmReview(ReviewControls controls)
-    {
-        if (ReferenceEquals(Interlocked.CompareExchange(ref _review, null, controls), controls))
-            Input?.EndReviewTravel(controls.Id, controls.ClickedPill);
-    }
+    internal void DisarmReview(ReviewControls controls) => Interlocked.CompareExchange(ref _review, null, controls);
 
     public PhysicalMouseHookMonitor(PhysicalMouseTakeoverTracker tracker)
     {
@@ -313,6 +306,12 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
 
             var review = Volatile.Read(ref _review);
             // A drag started in our UI belongs to it through UP, even outside its bounds.
+            if (!isInjected && msg == WM_MOUSEMOVE && run.OwnButtons != 0)
+            {
+                for (int vk = 1; vk <= 6; vk++)
+                    if ((run.OwnButtons & (1 << vk)) != 0 && !Down(vk))
+                        run.OwnButtons &= ~(1 << vk);
+            }
             bool ownDrag = msg == WM_MOUSEMOVE && run.OwnButtons != 0;
             bool ownRelease = up && (run.OwnButtons & (1 << button)) != 0;
             if (!isInjected && (ownDrag || ownRelease || ActionGate.IsOwnPointerTarget(point)))
@@ -337,7 +336,7 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                     PhysicalMouseTakeoverTracker.CurrentMonotonicMs(), scoped: run.Input is not null);
                 if (run.Input is { } input && !isInjected)
                 {
-                    input.ObserveMovement(obs.DeltaPixels / ScreenCaptureService.GetMonitorDpiScaleForPoint(point), review?.PendingId);
+                    input.ObserveMovement(obs.DeltaPixels / ScreenCaptureService.GetMonitorDpiScaleForPoint(point));
                     input.MarkClassified(info.time);
                 }
                 else

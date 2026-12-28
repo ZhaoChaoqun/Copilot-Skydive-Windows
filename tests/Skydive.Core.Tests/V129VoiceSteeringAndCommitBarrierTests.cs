@@ -326,20 +326,6 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         input.FinishPicture(2, committed: false);
         check(newMotion && input.Current?.Scope == PhysicalInputScope.Click && input.Current.PictureRequiredAfter == now,
             "A 1 kHz pointer keeps the whole 300 ms travel window; rollback restores the wider scope and preserves newer activity");
-
-        var review = Guid.NewGuid();
-        var travel = new PhysicalInputGate(periods, () => now);
-        travel.BeginReviewTravel(review);
-        travel.ObserveMovement(20, review);
-        travel.EndReviewTravel(review, clickedPill: true);
-        bool clickExempt = travel.Current is null;
-        var other = Guid.NewGuid();
-        travel.BeginReviewTravel(other);
-        travel.ObserveMovement(21, other);
-        travel.EndReviewTravel(review, clickedPill: true);
-        travel.EndReviewTravel(other, clickedPill: false);
-        check(clickExempt && travel.Conflict(CommandInputScope.MouseButton) is not null,
-            "Only physical travel to the matching review button is exempt; external movement followed by voice/keyboard approval still gates a click");
     }
 
     private static async Task TestPhysicalHandoffAsync(Action<bool, string> check)
@@ -555,6 +541,26 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         host.Respond!(prompt.Id, true);
         check(interrupted.Interrupted && reviewed.ExecutedTools.Count == 0 && reviewed.HandoffCaptures == 0 && host.Hides == 1,
             "External activity cancels live approval; neither an old HUD callback nor a new picture can authorize the original send");
+
+        foreach (bool beforeApproval in new[] { true, false })
+        {
+            var movement = new PhysicalInputGate(new(0, 0, 0));
+            var pill = new ReviewHost { HideBarrier = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+            var target = new SteeringTestDesktop { PhysicalInput = movement, ReviewHost = pill };
+            using var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("click\n")), target, guardrail: true);
+            var work = session.SubmitTurnAsync("One reviewed click", false);
+            var approval = await WaitForReviewAsync(session);
+            if (beforeApproval)
+                movement.ObserveMovement(20);
+            pill.Respond!(approval.Id, true);
+            await pill.Closing.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            if (!beforeApproval)
+                movement.ObserveMovement(20);
+            pill.HideBarrier.TrySetResult();
+            var report = await work.WaitAsync(TimeSpan.FromSeconds(3));
+            check(report.Interrupted && target.ExecutedTools.Count == 0 && movement.Current is not null,
+                $"A pill response cannot erase external pointer motion before approval or while the UI closes (before={beforeApproval})");
+        }
     }
 
     private static void TestReviewLifecycle(Action<bool, string> check)

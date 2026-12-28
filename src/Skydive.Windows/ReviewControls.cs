@@ -12,9 +12,6 @@ internal sealed class ReviewControls(ActionReviewPrompt prompt, Action<Guid, boo
     private long _buttonDown = -1, _buttonUp = -1;
     private int _resolved;
 
-    internal Guid Id => prompt.Id;
-    internal Guid? PendingId => Volatile.Read(ref _resolved) == 0 ? Id : null;
-    internal bool ClickedPill => Volatile.Read(ref _resolved) == 2;
     internal nint Window => prompt.Target.Focus.WindowHandle;
     internal static bool HasOtherModifier() => Down(0x12) || Down(0x10) || Down(0x5b) || Down(0x5c);
     internal static bool HasHeldShortcut() => HasOtherModifier() || Down(0x11) || Down(Return) || Down(Tab) || Down(Escape);
@@ -73,9 +70,9 @@ internal sealed class ReviewControls(ActionReviewPrompt prompt, Action<Guid, boo
         return tick != 0 && Interlocked.CompareExchange(ref field, -1, tick) == tick;
     }
 
-    internal void Resolve(bool approve, bool clickedPill = false)
+    internal void Resolve(bool approve)
     {
-        if (Interlocked.CompareExchange(ref _resolved, clickedPill ? 2 : 1, 0) == 0)
+        if (Interlocked.Exchange(ref _resolved, 1) == 0)
             respond(prompt.Id, approve);
     }
 }

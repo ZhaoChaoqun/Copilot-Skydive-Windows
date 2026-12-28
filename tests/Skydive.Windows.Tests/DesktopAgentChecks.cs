@@ -2534,7 +2534,7 @@ internal static class DesktopAgentChecks
         bool waiting = signals.Count == 0;
         controls.HandleKey(0xa2, true, false, out _);
         controls.Resolve(true);
-        Check(!swallowedCtrl && swallowed && swallowedRepeat && swallowedUp && waiting && !controls.ClickedPill &&
+        Check(!swallowedCtrl && swallowed && swallowedRepeat && swallowedUp && waiting &&
               signals.SequenceEqual([(prompt.Id, true)]), "Ctrl+Enter approves exactly once after release, never on autorepeat");
 
         signals.Clear();
@@ -2569,6 +2569,16 @@ internal static class DesktopAgentChecks
             "Review surfaces are excluded from model screenshots and the pill fits inside the monitor work area");
         hud.Dispose();
         Check(!hud.IsTicking && !hud.Pill.IsVisible && !hud.Ring.IsVisible, "Dismissal leaves no review window or idle timer");
+
+        var pointer = new DesktopPixel(work.Left + work.Width / 2, work.Top + work.Height / 2);
+        using var clickHud = new ActionReviewHud(prompt, new ReviewControls(prompt, (_, _) => { }));
+        bool shown = clickHud.Show(pointer);
+        var bounds = ExternalAppTracker.GetWindowBounds(new WindowInteropHelper(clickHud.Pill).Handle);
+        var ringBounds = ExternalAppTracker.GetWindowBounds(new WindowInteropHelper(clickHud.Ring).Handle);
+        Check(shown && work.Contains(bounds) && bounds.Left < pointer.X && bounds.Right > pointer.X &&
+              bounds.Top > pointer.Y && bounds.Top - pointer.Y < 16 * ScreenCaptureService.GetMonitorDpiScaleForPoint(pointer) &&
+              ringBounds.Left <= point.X && ringBounds.Right > point.X && ringBounds.Top <= point.Y && ringBounds.Bottom > point.Y,
+            "Reviewed clicks put the pill within reach, not under the pointer, and keep the target ring at the actual action");
     }
 
     private static void Check(bool condition, string name)
