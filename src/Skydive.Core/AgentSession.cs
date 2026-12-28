@@ -66,9 +66,16 @@ public sealed partial class AgentSession : IDisposable
         public int TurnId { get; } = turnId;
         public CancellationTokenSource Cts { get; } = cts;
         public volatile string? InterruptReason;
-        public VisualProgressTracker VisualProgress { get; } = new(visualGoal);
+        public VisualProgressTracker VisualProgress { get; set; } = new(visualGoal);
         public string? DeliveredVisualSummary;
         public bool VisualActionsFinished;
+        public SteeringInbox SteeringInbox { get; } = new();
+        public EffectLedger EffectLedger { get; } = new();
+        public ExecutionPermit Permit { get; set; } = new();
+        public CancellationTokenSource? StepCts { get; set; }
+        public bool YieldRequested { get; set; }
+        public ulong? YieldingResponseGeneration { get; set; }
+        public bool ExecutingNonSleepCommand { get; set; }
     }
 
     private readonly IAgentModelClient _model;
@@ -101,7 +108,6 @@ public sealed partial class AgentSession : IDisposable
 
     private readonly object _turnControlGate = new();
     private readonly object _snapshotGate = new();
-    private readonly object _externalActionGate = new();
     private readonly object _memoryGate = new();
     private readonly SemaphoreSlim _turnExecutionLock = new(1, 1);
 
@@ -111,8 +117,6 @@ public sealed partial class AgentSession : IDisposable
     private bool _screenAccessEnabled = true;
     private bool _desktopControlEnabled;
     private bool _disposed;
-    private bool _activeTurnExecutedExternalAction;
-    private readonly List<string> _activeTurnExternalActionDescriptions = [];
     private string? _lastInterruptedActionSummary;
     private int _lastSyncedPictureWidth;
     private int _lastSyncedPictureHeight;
@@ -774,7 +778,7 @@ public sealed partial class AgentSession : IDisposable
     public nint ActiveCapturedDisplayHandle => _captureCoordinator.ActiveCapturedDisplayHandle;
 
     /// <summary>Single-use summary of external OS actions executed by an interrupted prior turn (Issue #29).</summary>
-    internal string? LastInterruptedActionSummary { get { lock (_externalActionGate) return _lastInterruptedActionSummary; } }
+    internal string? LastInterruptedActionSummary { get { lock (_turnControlGate) return _lastInterruptedActionSummary; } }
 
     public bool ScreenAccessEnabled
     {
@@ -882,7 +886,7 @@ public sealed partial class AgentSession : IDisposable
 
     private string? PeekInterruptedActionSummary()
     {
-        lock (_externalActionGate)
+        lock (_turnControlGate)
             return _lastInterruptedActionSummary;
     }
 
@@ -890,37 +894,29 @@ public sealed partial class AgentSession : IDisposable
     {
         if (expected is null)
             return;
-        lock (_externalActionGate)
+        lock (_turnControlGate)
         {
             if (string.Equals(_lastInterruptedActionSummary, expected, StringComparison.Ordinal))
                 _lastInterruptedActionSummary = null;
         }
     }
 
-    private bool HandleInterruptedExternalActionsIfNeeded()
+    private bool HandleInterruptedExternalActionsIfNeeded(TurnRunState? turn)
     {
-        lock (_externalActionGate)
-        {
-            if (!_activeTurnExecutedExternalAction)
-            {
-                _activeTurnExternalActionDescriptions.Clear();
-                return false;
-            }
+        if (turn is null || !turn.EffectLedger.HasExternalSideEffect)
+            return false;
 
-            _captureCoordinator.InvalidatePrewarmedFrames();
-            int start = Math.Max(0, _activeTurnExternalActionDescriptions.Count - 5);
-            if (start < _activeTurnExternalActionDescriptions.Count)
-                _lastInterruptedActionSummary = string.Join(", ", _activeTurnExternalActionDescriptions.Skip(start));
-
-            _activeTurnExecutedExternalAction = false;
-            _activeTurnExternalActionDescriptions.Clear();
-            return true;
-        }
+        _captureCoordinator.InvalidatePrewarmedFrames();
+        string? summary = turn.EffectLedger.InterruptedExternalSummary;
+        turn.EffectLedger.ExecutingExternalAction = false;
+        if (!string.IsNullOrWhiteSpace(summary))
+            _lastInterruptedActionSummary = summary;
+        return true;
     }
 
     private string? ConsumeInterruptedActionSummary()
     {
-        lock (_externalActionGate)
+        lock (_turnControlGate)
         {
             string? summary = _lastInterruptedActionSummary;
             _lastInterruptedActionSummary = null;
@@ -1084,15 +1080,6 @@ public sealed partial class AgentSession : IDisposable
             _pendingVisualSummary = null;
     }
 
-    private void ClearActiveTurnExternalActionState()
-    {
-        lock (_externalActionGate)
-        {
-            _activeTurnExecutedExternalAction = false;
-            _activeTurnExternalActionDescriptions.Clear();
-        }
-    }
-
     private void SyncTransportPictureGeometryIfNeeded(CapturedFrame? frame)
     {
         if (frame is null || frame.ImageWidth <= 0 || frame.ImageHeight <= 0 || !frame.DesktopBounds.IsValid)
@@ -1129,7 +1116,8 @@ public sealed partial class AgentSession : IDisposable
         bool forceFreshCapture,
         string? voiceUtteranceId = null,
         IReadOnlyList<string>? explicitUtteranceIds = null,
-        IReadOnlyList<UnactedVoiceFragment>? explicitVoiceFragments = null)
+        IReadOnlyList<UnactedVoiceFragment>? explicitVoiceFragments = null,
+        bool allowCompoundRedirect = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         userInput ??= string.Empty;
@@ -1214,9 +1202,8 @@ public sealed partial class AgentSession : IDisposable
 
             if (previousTurn is not null)
             {
-                bool hasExternalAction;
-                lock (_externalActionGate)
-                    hasExternalAction = _activeTurnExecutedExternalAction;
+                previousTurn.Permit.Revoke();
+                bool hasExternalAction = previousTurn.EffectLedger.HasExternalSideEffect || previousTurn.EffectLedger.ConfirmedCount > 0;
 
                 bool hasVfsMutation;
                 lock (_memoryGate)
@@ -1235,10 +1222,11 @@ public sealed partial class AgentSession : IDisposable
                     string.Equals(_activeTurnInputSource, "voice", StringComparison.Ordinal) &&
                     !hasExternalAction &&
                     !hasVisualProgress &&
-                    !hasVfsMutation;
+                    !hasVfsMutation &&
+                    !previousTurn.SteeringInbox.HasSteered;
 
                 previousTurn.InterruptReason ??= "new_turn";
-                invalidatedPrewarmedFrame = HandleInterruptedExternalActionsIfNeeded();
+                invalidatedPrewarmedFrame = HandleInterruptedExternalActionsIfNeeded(previousTurn);
 
                 if (previousWasUnactedVoiceTurn)
                 {
@@ -1257,7 +1245,10 @@ public sealed partial class AgentSession : IDisposable
 
             if (fromVoice)
             {
-                if (ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmedInput))
+                bool isCancelInput = allowCompoundRedirect
+                    ? ActiveTurnBargeInGuard.IsStandaloneBrake(trimmedInput)
+                    : ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmedInput);
+                if (isCancelInput)
                 {
                     int discardedBuffered = _unactedVoiceBuffer.ClearAndCount();
                     int totalDiscarded = discardedBuffered + (previousWasUnactedVoiceTurn ? 1 : 0);
@@ -1283,11 +1274,11 @@ public sealed partial class AgentSession : IDisposable
                         {
                             _unactedVoiceBuffer.Clear();
                             foreach (var prevFrag in previousVoiceFragments)
-                                _unactedVoiceBuffer.Record(prevFrag.Text, prevFrag.CapturedAtUtc, nowUtc, prevFrag.UtteranceId);
+                                _unactedVoiceBuffer.Record(prevFrag.Text, prevFrag.CapturedAtUtc, nowUtc, prevFrag.UtteranceId, allowCompoundRedirect: true);
                         }
                         else if (!string.IsNullOrWhiteSpace(previousRawVoicePrompt))
                         {
-                            _unactedVoiceBuffer.Record(previousRawVoicePrompt, previousStartedAtUtc ?? nowUtc, nowUtc, previousVoiceUid);
+                            _unactedVoiceBuffer.Record(previousRawVoicePrompt, previousStartedAtUtc ?? nowUtc, nowUtc, previousVoiceUid, allowCompoundRedirect: true);
                         }
                     }
                     else if (!hadDeferredFragments)
@@ -1312,7 +1303,7 @@ public sealed partial class AgentSession : IDisposable
                         _activeTurnVoiceFragments = turnFragments;
                     }
 
-                    var composed = _unactedVoiceBuffer.ComposePromptWithLineage(trimmedInput, resolvedVoiceUid, nowUtc);
+                    var composed = _unactedVoiceBuffer.ComposePromptWithLineage(trimmedInput, resolvedVoiceUid, nowUtc, allowCompoundRedirect);
                     effectivePrompt = composed.Prompt;
                     turnUtteranceIds = explicitUtteranceIds is { Count: > 0 }
                         ? explicitUtteranceIds
@@ -1353,6 +1344,16 @@ public sealed partial class AgentSession : IDisposable
             int nextTurnId = Interlocked.Increment(ref _turnCounter);
             var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
             currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts, rawVisualGoal);
+            _focusDriftedDuringVoiceHold = false;
+            if (_voiceHolds.Count > 0)
+            {
+                _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
+                currentTurn.Permit.Hold();
+            }
+            else
+            {
+                _holdFocusBaseline = null;
+            }
             _activeTurn = currentTurn;
             }
         }
@@ -1647,12 +1648,110 @@ public sealed partial class AgentSession : IDisposable
             // PR #62: Track last outbound screenshot snapshot to deduplicate unchanged pure-sleep continuation frames.
             SessionCaptureCoordinator.SleepScreenSnapshot? lastSentScreenSnapshot =
                 SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
+            // PR #120: Cooperative voice steering state across steps within the same turn/epoch.
+            bool steeringContinuationPending = false;
 
             for (int step = 0; step < maxSteps; step++)
             {
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
+                using var stepCts = CancellationTokenSource.CreateLinkedTokenSource(turnCt);
+                CancellationToken stepCt = stepCts.Token;
+                ulong? stepGeneration = null;
+                IReadOnlyList<SteeringInboxItem> deliveredSteeringItems = [];
+
+                lock (_turnControlGate)
+                {
+                    currentTurn.StepCts = stepCts;
+                    if (!steeringContinuationPending && (currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending))
+                        steeringContinuationPending = true;
+                }
+
+                if (!(step == 0 && promotedSpeculative is not null))
+                {
+                    stepGeneration = _model.ReserveResponseGeneration();
+                    lock (_turnControlGate)
+                        _activeResponseGeneration = stepGeneration;
+                }
+
+                bool isSteeringStep = steeringContinuationPending;
+                string? steeringInterruptedDrawing = null;
+                if (isSteeringStep)
+                {
+                    steeringContinuationPending = false;
+                    ExecutionPermit? oldPermitToRevoke;
+                    lock (_turnControlGate)
+                    {
+                        deliveredSteeringItems = currentTurn.SteeringInbox.Deliver(forGeneration: stepGeneration);
+                        oldPermitToRevoke = currentTurn.Permit;
+                        var nextPermit = new ExecutionPermit();
+                        _focusDriftedDuringVoiceHold = false;
+                        if (_voiceHolds.Count > 0)
+                        {
+                            _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
+                            nextPermit.Hold();
+                        }
+                        else
+                        {
+                            _holdFocusBaseline = null;
+                        }
+                        currentTurn.Permit = nextPermit;
+                        currentTurn.YieldRequested = false;
+                        currentTurn.YieldingResponseGeneration = null;
+                    }
+                    oldPermitToRevoke?.Revoke();
+
+                    // PR #108 + PR #120: Deliver any sealed interrupted-drawing summary into the steering step
+                    // BEFORE resetting per-subgoal VisualProgress so a rollback on this steering step preserves it!
+                    steeringInterruptedDrawing = PeekVisualSummary();
+                    if (steeringInterruptedDrawing is not null)
+                        DeliverVisualSummary(currentTurn, steeringInterruptedDrawing);
+
+                    if (deliveredSteeringItems.Count > 0)
+                    {
+                        string steeringRequest = string.Join("\n", deliveredSteeringItems.Select(static s => s.Text));
+                        lock (_visualProgressGate)
+                        {
+                            currentTurn.VisualProgress = new VisualProgressTracker(steeringRequest);
+                            currentTurn.VisualActionsFinished = false;
+                        }
+
+                        string priorGoal;
+                        lock (_memoryGate)
+                            priorGoal = _activeTurnUserPrompt ?? string.Empty;
+
+                        var sbSteer = new StringBuilder(nextUserText.Length + steeringRequest.Length + 512);
+                        if (!string.IsNullOrWhiteSpace(nextUserText))
+                            sbSteer.AppendLine(nextUserText);
+                        sbSteer.AppendLine(currentTurn.EffectLedger.BuildSummary());
+                        sbSteer.AppendLine("[Voice steering] Continue compatible work or redirect according to the latest user input. Ignore any unexecuted tail of the previous plan. Check the fresh screen; never blindly repeat a send or submission.");
+                        if (steeringInterruptedDrawing is null && !string.IsNullOrWhiteSpace(priorGoal))
+                        {
+                            string clippedPrior = priorGoal.Length <= 320 ? priorGoal : priorGoal[..320];
+                            sbSteer.Append("Prior goal (context only): ").AppendLine(clippedPrior);
+                        }
+                        sbSteer.AppendLine("User request:");
+                        sbSteer.Append(steeringRequest);
+                        nextUserText = sbSteer.ToString();
+
+                        lock (_turnControlGate)
+                        {
+                            _activeTurnRawVoicePrompt = steeringRequest;
+                            _activeTurnVoiceUtteranceId = deliveredSteeringItems[^1].Id;
+                            _activeTurnInputSource = "voice";
+                        }
+                        _transcriptFeedback.ShowAcknowledged(steeringRequest, "voice");
+                        _telemetry.RecordEvent("voice.steering_delivered", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["step"] = step + 1,
+                            ["utterance_ids"] = deliveredSteeringItems.Select(static s => s.Id).ToArray()
+                        });
+                    }
+                }
+
+                try
+                {
                 int round = step + 1;
                 string callId = TelemetryLogger.FormatCallId(currentTurn.TurnId, round);
                 stepsExecuted = round;
@@ -1685,8 +1784,9 @@ public sealed partial class AgentSession : IDisposable
                 PixelRect? composerPictureRect = ComputeComposerPictureRect(_desktop.GetComposerExclusionRect(), activeFrame);
                 string? stepInterruptedSummary = step == 0 ? pendingInterruptedSummary : null;
                 pendingInterruptedSummary = null;
-                string? stepInterruptedDrawing = step == 0 && promotedSpeculative is null ? PeekVisualSummary() : null;
-                if (stepInterruptedDrawing is not null)
+                string? stepInterruptedDrawing = steeringInterruptedDrawing ??
+                    (step == 0 && promotedSpeculative is null ? PeekVisualSummary() : null);
+                if (steeringInterruptedDrawing is null && stepInterruptedDrawing is not null)
                     DeliverVisualSummary(currentTurn, stepInterruptedDrawing);
                 IReadOnlyList<string> memoryUpdateNotices = ConsumeMemoryUpdateNotices();
                 string turnHeader = _wire.BuildTurnHeader(
@@ -2053,7 +2153,6 @@ public sealed partial class AgentSession : IDisposable
                 }
 
                 var stepRawWire = new StringBuilder();
-                ulong? stepGeneration;
                 if (step == 0 && promotedSpeculative is not null)
                 {
                     stepGeneration = promotedSpeculative.Snapshot.ResponseGeneration;
@@ -2065,7 +2164,7 @@ public sealed partial class AgentSession : IDisposable
                             : promotedSpeculative.Snapshot.Id;
                     }
                 }
-                else
+                else if (stepGeneration is null)
                 {
                     stepGeneration = _model.ReserveResponseGeneration();
                     lock (_turnControlGate)
@@ -2120,55 +2219,116 @@ public sealed partial class AgentSession : IDisposable
                     }
                 }
 
-                ModelTurnOutcome outcome;
-                if (step == 0 && promotedSpeculative is not null)
+                bool IsSteeringYieldRequested()
                 {
-                    var snap = promotedSpeculative.Snapshot;
-                    foreach (string bufferedDelta in snap.BufferedDeltas)
-                    {
-                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
-                            break;
-                        HandleIncomingModelDelta(bufferedDelta);
-                    }
-                    if (snap.BufferedDeltas.Count == 0 &&
-                        !string.IsNullOrEmpty(snap.FullAssistantTextIfNoDeltas) &&
-                        IsCurrentTurn(currentTurn.Epoch, turnCt))
-                    {
-                        HandleIncomingModelDelta(snap.FullAssistantTextIfNoDeltas);
-                    }
+                    lock (_turnControlGate)
+                        return currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending;
+                }
 
-                    if (snap.IsCompleted)
+                async Task PrepareSteeringYieldContinuationAsync(IReadOnlyList<WireCommand> unexecuted, int startIdx)
+                {
+                    RecordCancelledCommands(currentTurn.EffectLedger, unexecuted, startIdx);
+                    CancelActiveStreamingInkPreviewIfAny();
+                    _overlayProjector.CancelAllStreamingInkTextsSafe();
+                    try { await liveOverlayChain.ConfigureAwait(false); } catch { }
+                    FinishTurnVisualActions(currentTurn, interrupted: true);
+                    if (_desktop.HeldInputs.Count > 0)
                     {
-                        string replayedText = stepRawWire.ToString();
-                        outcome = new ModelTurnOutcome(
-                            FullText: replayedText,
-                            ResponseId: snap.ResponseId,
-                            Status: snap.IsIncomplete ? "incomplete" : "completed",
-                            CompletedCleanly: !snap.IsIncomplete,
-                            Usage: snap.Usage,
-                            ResponseGeneration: snap.ResponseGeneration);
+                        await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                        lastKnownInputTick = _desktop.GetLastInputTick();
+                    }
+                    _captureCoordinator.InvalidatePrewarmedFrames();
+                    var steerImages = new List<FrameAttachment>(1);
+                    if (ScreenAccessEnabled && IsCurrentTurn(currentTurn.Epoch, turnCt))
+                    {
+                        try
+                        {
+                            CapturedFrame freshSteer = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
+                            activeFrame = _captureCoordinator.FinalizeCapturedFrame(freshSteer);
+                            SyncTransportPictureGeometryIfNeeded(activeFrame);
+                            InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
+                            int sSeq = _archive.RecordFrame(
+                                activeFrame.Jpeg,
+                                activeFrame.ImageWidth,
+                                activeFrame.ImageHeight,
+                                activeFrame.ActiveApp,
+                                activeFrame.ActiveWindowTitle,
+                                "voice_steering",
+                                "fresh");
+                            _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "voice_steering", activeFrame.Jpeg);
+                            steerImages.Add(new FrameAttachment(
+                                activeFrame.Jpeg,
+                                activeFrame.ImageWidth,
+                                activeFrame.ImageHeight,
+                                BuildFrameCaption(activeFrame, sSeq, changed: true, settled: true, clickPoint: null)));
+                            lastSentScreenSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
+                        }
+                        catch (OperationCanceledException) when (!turnCt.IsCancellationRequested) { }
+                    }
+                    nextImages = steerImages;
+                    nextUserText = string.Empty;
+                    isContinuation = true;
+                    steeringContinuationPending = true;
+                }
+
+                ModelTurnOutcome outcome;
+                try
+                {
+                    if (step == 0 && promotedSpeculative is not null)
+                    {
+                        var snap = promotedSpeculative.Snapshot;
+                        foreach (string bufferedDelta in snap.BufferedDeltas)
+                        {
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || IsSteeringYieldRequested())
+                                break;
+                            HandleIncomingModelDelta(bufferedDelta);
+                        }
+                        if (snap.BufferedDeltas.Count == 0 &&
+                            !string.IsNullOrEmpty(snap.FullAssistantTextIfNoDeltas) &&
+                            IsCurrentTurn(currentTurn.Epoch, turnCt) &&
+                            !IsSteeringYieldRequested())
+                        {
+                            HandleIncomingModelDelta(snap.FullAssistantTextIfNoDeltas);
+                        }
+
+                        if (snap.IsCompleted)
+                        {
+                            string replayedText = stepRawWire.ToString();
+                            outcome = new ModelTurnOutcome(
+                                FullText: replayedText,
+                                ResponseId: snap.ResponseId,
+                                Status: snap.IsIncomplete ? "incomplete" : "completed",
+                                CompletedCleanly: !snap.IsIncomplete,
+                                Usage: snap.Usage,
+                                ResponseGeneration: snap.ResponseGeneration);
+                        }
+                        else
+                        {
+                            outcome = await _model.AwaitPromotedSpeculativeResponseAsync(
+                                snap.Id,
+                                HandleIncomingModelDelta,
+                                stepGeneration,
+                                stepCt).ConfigureAwait(false);
+                            lock (_turnControlGate)
+                            {
+                                if (_activePromotedSpeculativeId == snap.Id)
+                                    _activePromotedSpeculativeId = null;
+                            }
+                        }
                     }
                     else
                     {
-                        outcome = await _model.AwaitPromotedSpeculativeResponseAsync(
-                            snap.Id,
+                        outcome = await _model.StreamTurnAsync(
+                            request,
                             HandleIncomingModelDelta,
                             stepGeneration,
-                            turnCt).ConfigureAwait(false);
-                        lock (_turnControlGate)
-                        {
-                            if (_activePromotedSpeculativeId == snap.Id)
-                                _activePromotedSpeculativeId = null;
-                        }
+                            stepCt).ConfigureAwait(false);
                     }
                 }
-                else
+                catch (OperationCanceledException) when (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
                 {
-                    outcome = await _model.StreamTurnAsync(
-                        request,
-                        HandleIncomingModelDelta,
-                        stepGeneration,
-                        turnCt).ConfigureAwait(false);
+                    await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
+                    continue;
                 }
 
                 modelSw.Stop();
@@ -2178,6 +2338,21 @@ public sealed partial class AgentSession : IDisposable
                 {
                     _overlayProjector.CancelAllStreamingInkTextsSafe();
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                }
+
+                // PR #120 Playbook A invariant: Acknowledge committed model history (steering + visual summary)
+                // STRICTLY BEFORE yielding to steering so an already-committed generation is NEVER redelivered!
+                if (outcome.CompletedCleanly || outcome.IsIncomplete)
+                {
+                    ulong? committedGen = outcome.ResponseGeneration ?? stepGeneration;
+                    AcknowledgeSteering(currentTurn, committedGen);
+                    CommitDeliveredVisualSummary(currentTurn);
+                }
+
+                if (IsSteeringYieldRequested())
+                {
+                    await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
+                    continue;
                 }
 
                 if (!outcome.CompletedCleanly && !outcome.IsIncomplete)
@@ -2231,10 +2406,11 @@ public sealed partial class AgentSession : IDisposable
                         ProcessStreamedCommands(trailing);
                 }
 
-                // PR #108: Once the model response reaches a committed terminal state (completed or incomplete),
-                // the delivered visual handoff is permanently in conversation history — clear provisional copy!
-                if (outcome.CompletedCleanly || outcome.IsIncomplete)
-                    CommitDeliveredVisualSummary(currentTurn);
+                if (IsSteeringYieldRequested())
+                {
+                    await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
+                    continue;
+                }
 
                 string rawWireFull = stepRawWire.ToString();
                 bool rawWireTruncated = rawWireFull.Length > 4000;
@@ -2259,6 +2435,11 @@ public sealed partial class AgentSession : IDisposable
                 bool hasNonProseCommands = parsedCommands.Any(static c => c.Action is not ProseNarrationAction);
                 if (!hasNonProseCommands)
                 {
+                    if (IsSteeringYieldRequested())
+                    {
+                        await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
+                        continue;
+                    }
                     if (_desktop.HeldInputs.Count > 0)
                         await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
 
@@ -2314,11 +2495,20 @@ public sealed partial class AgentSession : IDisposable
                 (string ActionName, DesktopPixel? ScreenPixel, (double X, double Y)? ImagePoint)? lastPointerAction = null;
                 CapturedFrame? lastAttachedSourceFrame = null;
                 SessionCaptureCoordinator.SleepScreenSnapshot? lastAttachedSleepSnapshot = null;
+                bool yieldedToSteeringInBatch = false;
+                int steeringYieldCommandIndex = parsedCommands.Count;
 
                 for (int i = 0; i < parsedCommands.Count; i++)
                 {
                     if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+
+                    if (IsSteeringYieldRequested())
+                    {
+                        yieldedToSteeringInBatch = true;
+                        steeringYieldCommandIndex = i;
+                        break;
+                    }
 
                     WireCommand cmd = parsedCommands[i];
 
@@ -2543,6 +2733,10 @@ public sealed partial class AgentSession : IDisposable
                         if (!wasStreamed && result.Ok)
                         {
                             RecordVisualCommandAppliedIfCurrent(currentTurn, cmd, result);
+                            currentTurn.EffectLedger.RecordExecuted(
+                                SessionCaptureCoordinator.FormatCompactExternalActionDescription(cmd.Action),
+                                isExternalAction: false,
+                                isVisualAction: true);
                             if (cmd.Action is LabelAction lbl && !string.IsNullOrWhiteSpace(lbl.Text))
                             {
                                 EmitTurnTtfMeaningfulIfNeeded(
@@ -2550,6 +2744,13 @@ public sealed partial class AgentSession : IDisposable
                                     kind: lbl.IsInkText ? "ink_text1" : "label",
                                     streamed: false);
                             }
+                        }
+                        else if (wasStreamed && result.Ok)
+                        {
+                            currentTurn.EffectLedger.RecordExecuted(
+                                SessionCaptureCoordinator.FormatCompactExternalActionDescription(cmd.Action),
+                                isExternalAction: false,
+                                isVisualAction: true);
                         }
                     }
                     else if (cmd.Action is ApplyPatchAction applyPatch)
@@ -2699,10 +2900,16 @@ public sealed partial class AgentSession : IDisposable
                             });
 
                             sleepOutcome = await _waitController
-                                .PerformAdaptiveSleepAsync(sleepMs, hard: true, currentTurn.Epoch, turnCt)
+                                .PerformAdaptiveSleepAsync(sleepMs, hard: true, currentTurn.Epoch, stepCt)
                                 .ConfigureAwait(false);
                             _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
 
+                            if (sleepOutcome.ExitReason == SleepExitReason.Cancelled && !turnCt.IsCancellationRequested && IsSteeringYieldRequested())
+                            {
+                                yieldedToSteeringInBatch = true;
+                                steeringYieldCommandIndex = i + 1;
+                                break;
+                            }
                             if (sleepOutcome.ExitReason == SleepExitReason.Cancelled || !IsCurrentTurn(currentTurn.Epoch, turnCt))
                                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
@@ -2758,10 +2965,16 @@ public sealed partial class AgentSession : IDisposable
                             }
 
                             sleepOutcome = await _waitController
-                                .PerformAdaptiveSleepAsync(sleepMs, hard: false, currentTurn.Epoch, turnCt)
+                                .PerformAdaptiveSleepAsync(sleepMs, hard: false, currentTurn.Epoch, stepCt)
                                 .ConfigureAwait(false);
                             _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
 
+                            if (sleepOutcome.ExitReason == SleepExitReason.Cancelled && !turnCt.IsCancellationRequested && IsSteeringYieldRequested())
+                            {
+                                yieldedToSteeringInBatch = true;
+                                steeringYieldCommandIndex = i + 1;
+                                break;
+                            }
                             if (sleepOutcome.ExitReason == SleepExitReason.Cancelled || !IsCurrentTurn(currentTurn.Epoch, turnCt))
                                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
@@ -2815,7 +3028,19 @@ public sealed partial class AgentSession : IDisposable
                             });
 
                             var waitSw = Stopwatch.StartNew();
-                            var (settledFrame, changed, settled) = await _desktop.WaitForEarlyExitAsync(activeFrame, sleepMs, turnCt).ConfigureAwait(false);
+                            CapturedFrame settledFrame;
+                            bool changed;
+                            bool settled;
+                            try
+                            {
+                                (settledFrame, changed, settled) = await _desktop.WaitForEarlyExitAsync(activeFrame, sleepMs, stepCt).ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) when (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
+                            {
+                                yieldedToSteeringInBatch = true;
+                                steeringYieldCommandIndex = i + 1;
+                                break;
+                            }
                             waitSw.Stop();
                             totalCaptureMs += waitSw.ElapsedMilliseconds;
 
@@ -2975,222 +3200,307 @@ public sealed partial class AgentSession : IDisposable
                                 (capturedSnapshotActive, capturedPreHotkeySnapshot) = _desktop.CaptureSearchLauncherSnapshot();
                             }
 
-                            // PR #32 Issue #29: track executed external OS actions (excluding pure virtual moves!) & invalidate prewarmed frames.
+                            // PR #32 Issue #29 + PR #120: track executed external OS actions via per-turn EffectLedger
+                            // and enforce ExecutionPermit commit barrier + live focus drift revalidation before SendInput!
                             bool isExternalOsAction = !isVirtualMove && SessionCaptureCoordinator.IsExternalOsAction(cmd.Action);
-                            int? recordedExternalIdx = null;
-                            if (isExternalOsAction)
-                            {
-                                lock (_externalActionGate)
-                                {
-                                    _activeTurnExecutedExternalAction = true;
-                                    _activeTurnExternalActionDescriptions.Add(
-                                        SessionCaptureCoordinator.FormatCompactExternalActionDescription(cmd.Action));
-                                    recordedExternalIdx = _activeTurnExternalActionDescriptions.Count - 1;
-                                }
-                                _captureCoordinator.RecordExternalOsActionExecuted();
-                            }
+                            string cmdDesc = SessionCaptureCoordinator.FormatCompactExternalActionDescription(cmd.Action);
+                            LiveFocusIdentity? preCommandFocus = TryCaptureLiveFocusSnapshot();
 
                             bool executedAnyOsMutation = false;
+                            bool dispatchYieldedToSteering = false;
+                            bool dispatchUnknownOutcome = false;
+                            ExecutionPermit stepPermit;
+                            lock (_turnControlGate)
+                                stepPermit = currentTurn.Permit;
+
+                            currentTurn.ExecutingNonSleepCommand = true;
+                            result = ToolExecutionResult.Failure("action.aborted", "Action did not run.");
                             try
                             {
-                                if (invalidatedVirtualAnchor && (isAnchorConsumingMouseHold || isAnchorConsumingScroll))
+                                while (true)
                                 {
-                                    // Round-1 P1: Do NOT fall back to user's real OS cursor after a virtual move's
-                                    // logical anchor was invalidated by a window/title change!
-                                    result = ToolExecutionResult.Failure(
-                                        "anchor.invalidated_after_virtual_move",
-                                        "Logical pointer anchor from preceding virtual move was invalidated by window change; refusing to act at user cursor position.");
-                                }
-                                else if (isVirtualMove)
-                                {
-                                    result = await _desktop.ExecuteVirtualMoveAsync(
-                                        cmd,
-                                        frameForAction,
-                                        anchoredPixel,
-                                        anchoredImagePoint,
-                                        turnCt).ConfigureAwait(false);
-                                    if (result.Ok)
+                                    bool allowedToDispatch = await MayDispatchCommandAsync(
+                                        cmd, currentTurn, preCommandFocus, stepCt, turnCt).ConfigureAwait(false);
+                                    if (!allowedToDispatch)
                                     {
-                                        anchorIsVirtualOnly = true;
-                                        invalidatedVirtualAnchor = false;
-                                    }
-                                }
-                                else if (borrowsRealOsPointer && cursorSession is not null)
-                                {
-                                    bool monitorReady = physicalMouseMonitorStarted;
-                                    if (!monitorReady)
-                                    {
-                                        monitorReady = _desktop.TryStartPhysicalMouseMonitor(currentTurn.Epoch, () =>
+                                        if (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
                                         {
-                                            currentTurn.InterruptReason = "user.interrupted";
-                                            long takeoverEpoch = cursorSession.Dismiss(CursorDismissReason.PhysicalTakeover, out _);
-                                            _overlay.DismissCursorsForEpoch(takeoverEpoch);
-                                            try { currentTurn.Cts.Cancel(); } catch { }
-                                        });
-                                        if (monitorReady)
-                                            physicalMouseMonitorStarted = true;
+                                            dispatchYieldedToSteering = true;
+                                            break;
+                                        }
+                                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                     }
 
-                                    if (!monitorReady)
+                                    if (isExternalOsAction)
+                                        currentTurn.EffectLedger.ExecutingExternalAction = true;
+
+                                    try
                                     {
-                                        result = ToolExecutionResult.Failure(
-                                            "input.monitor_unavailable",
-                                            "Unable to install physical mouse takeover monitor; refusing to borrow OS cursor.");
-                                    }
-                                    else
-                                    {
-                                        bool borrowOk = cursorSession.TryAcquireOsBorrow(
-                                            currentTurn.Epoch,
-                                            pointerDismissEpoch,
-                                            () => _desktop.TryGetLiveCursorPixel(out var px) ? px : null,
-                                            out DesktopPixel? newlyPinnedAnchor);
-                                        if (!borrowOk)
+                                        using var permitScope = ExecutionPermit.PushCurrent(stepPermit);
+                                        if (invalidatedVirtualAnchor && (isAnchorConsumingMouseHold || isAnchorConsumingScroll))
                                         {
                                             result = ToolExecutionResult.Failure(
-                                                "input.cursor_unavailable",
-                                                "Pointer action aborted because user took over input or cursor position could not be read.");
+                                                "anchor.invalidated_after_virtual_move",
+                                                "Logical pointer anchor from preceding virtual move was invalidated by window change; refusing to act at user cursor position.");
                                         }
-                                        else
+                                        else if (isVirtualMove)
                                         {
-                                            if (newlyPinnedAnchor is { } anchorPx)
-                                                await _overlay.ShowUserCursorAnchorAsync(anchorPx, pointerDismissEpoch, turnCt).ConfigureAwait(false);
+                                            result = await _desktop.ExecuteVirtualMoveAsync(
+                                                cmd,
+                                                frameForAction,
+                                                anchoredPixel,
+                                                anchoredImagePoint,
+                                                turnCt).ConfigureAwait(false);
+                                            if (result.Ok)
+                                            {
+                                                anchorIsVirtualOnly = true;
+                                                invalidatedVirtualAnchor = false;
+                                            }
+                                        }
+                                        else if (borrowsRealOsPointer && cursorSession is not null)
+                                        {
+                                            bool monitorReady = physicalMouseMonitorStarted;
+                                            if (!monitorReady)
+                                            {
+                                                monitorReady = _desktop.TryStartPhysicalMouseMonitor(currentTurn.Epoch, () =>
+                                                {
+                                                    currentTurn.InterruptReason = "user.interrupted";
+                                                    long takeoverEpoch = cursorSession.Dismiss(CursorDismissReason.PhysicalTakeover, out _);
+                                                    _overlay.DismissCursorsForEpoch(takeoverEpoch);
+                                                    try { currentTurn.Cts.Cancel(); } catch { }
+                                                });
+                                                if (monitorReady)
+                                                    physicalMouseMonitorStarted = true;
+                                            }
 
-                                            if (!cursorSession.IsAuthorized(currentTurn.Epoch, pointerDismissEpoch) || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                            if (!monitorReady)
                                             {
                                                 result = ToolExecutionResult.Failure(
-                                                    "input.user_takeover",
-                                                    "Pointer action aborted due to physical user takeover.");
+                                                    "input.monitor_unavailable",
+                                                    "Unable to install physical mouse takeover monitor; refusing to borrow OS cursor.");
                                             }
                                             else
                                             {
-                                                result = await _desktop.ExecuteDesktopActionAsync(
+                                                bool borrowOk = cursorSession.TryAcquireOsBorrow(
+                                                    currentTurn.Epoch,
+                                                    pointerDismissEpoch,
+                                                    () => _desktop.TryGetLiveCursorPixel(out var px) ? px : null,
+                                                    out DesktopPixel? newlyPinnedAnchor);
+                                                if (!borrowOk)
+                                                {
+                                                    result = ToolExecutionResult.Failure(
+                                                        "input.cursor_unavailable",
+                                                        "Pointer action aborted because user took over input or cursor position could not be read.");
+                                                }
+                                                else
+                                                {
+                                                    if (newlyPinnedAnchor is { } anchorPx)
+                                                        await _overlay.ShowUserCursorAnchorAsync(anchorPx, pointerDismissEpoch, turnCt).ConfigureAwait(false);
+
+                                                    if (!cursorSession.IsAuthorized(currentTurn.Epoch, pointerDismissEpoch) || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                                    {
+                                                        result = ToolExecutionResult.Failure(
+                                                            "input.user_takeover",
+                                                            "Pointer action aborted due to physical user takeover.");
+                                                    }
+                                                    else
+                                                    {
+                                                        result = await _desktop.ExecuteDesktopActionAsync(
+                                                            cmd,
+                                                            frameForAction,
+                                                            anchoredPixel,
+                                                            anchoredImagePoint,
+                                                            turnCt).ConfigureAwait(false);
+                                                        if (result.Ok)
+                                                        {
+                                                            executedAnyOsMutation = true;
+                                                            anchorIsVirtualOnly = false;
+                                                            invalidatedVirtualAnchor = false;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        else if (isLauncherHotkey &&
+                                            capturedSnapshotActive &&
+                                            capturedPreHotkeySnapshot?.QueryFocus is { } reuseFocus &&
+                                            cmd.Action is HotkeyAction launcherHk)
+                                        {
+                                            ToolExecutionResult? policyBlock = _desktop.CheckHotkeyPolicy(launcherHk.Chord);
+                                            if (policyBlock is not null)
+                                            {
+                                                result = policyBlock;
+                                            }
+                                            else if (_desktop.HeldInputs.Count > 0)
+                                            {
+                                                result = ToolExecutionResult.Failure(
+                                                    "input.held_inputs_active",
+                                                    "Cannot reuse Windows Search while held inputs are active; call release first.");
+                                            }
+                                            else
+                                            {
+                                                WireCommand[] clearSteps =
+                                                [
+                                                    new WireCommand(cmd.LineIndex, "hotkey ctrl+a", "hotkey", new HotkeyAction("ctrl+a")),
+                                                    new WireCommand(cmd.LineIndex, "press backspace", "press", new PressKeysAction("backspace", 1))
+                                                ];
+                                                ToolExecutionResult? clearFailure = null;
+                                                foreach (WireCommand clearStep in clearSteps)
+                                                {
+                                                    bool stepAllowed = await MayDispatchCommandAsync(
+                                                        clearStep, currentTurn, preCommandFocus, stepCt, turnCt).ConfigureAwait(false);
+                                                    if (!stepAllowed)
+                                                    {
+                                                        if (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
+                                                        {
+                                                            dispatchYieldedToSteering = true;
+                                                            break;
+                                                        }
+                                                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                                    }
+
+                                                    var (_, liveSnap) = _desktop.CaptureSearchLauncherSnapshot();
+                                                    if (liveSnap?.QueryFocus != reuseFocus)
+                                                    {
+                                                        clearFailure = ToolExecutionResult.Failure(
+                                                            "launcher.focus_lost",
+                                                            "Windows Search lost query focus; stopped before modifying text.");
+                                                        break;
+                                                    }
+
+                                                    ToolExecutionResult stepRes = await _desktop.ExecuteFocusedTargetKeyAsync(
+                                                        clearStep,
+                                                        reuseFocus.WindowHandle,
+                                                        frameForAction,
+                                                        anchoredPixel,
+                                                        anchoredImagePoint,
+                                                        turnCt).ConfigureAwait(false);
+                                                    if (!stepRes.Ok)
+                                                    {
+                                                        clearFailure = stepRes;
+                                                        break;
+                                                    }
+                                                    executedAnyOsMutation = true;
+                                                    lastKnownInputTick = _desktop.GetLastInputTick();
+                                                }
+
+                                                if (dispatchYieldedToSteering)
+                                                    break;
+
+                                                result = clearFailure ?? ToolExecutionResult.Success(
+                                                    "{\"ok\":true,\"reused_focused_search\":true,\"message\":\"Reused focused Windows Search and cleared its query.\"}",
+                                                    visualChange: true,
+                                                    mutatesDesktop: true);
+                                            }
+                                        }
+                                        else
+                                        {
+                                            result = verifiedSearchTargetHwnd != 0
+                                                ? await _desktop.ExecuteFocusedTargetKeyAsync(
+                                                    cmd,
+                                                    verifiedSearchTargetHwnd,
+                                                    frameForAction,
+                                                    anchoredPixel,
+                                                    anchoredImagePoint,
+                                                    turnCt).ConfigureAwait(false)
+                                                : await _desktop.ExecuteDesktopActionAsync(
                                                     cmd,
                                                     frameForAction,
                                                     anchoredPixel,
                                                     anchoredImagePoint,
                                                     turnCt).ConfigureAwait(false);
-                                                if (result.Ok)
-                                                {
-                                                    executedAnyOsMutation = true;
-                                                    anchorIsVirtualOnly = false;
-                                                    invalidatedVirtualAnchor = false;
-                                                }
-                                            }
+                                            if (result.Ok)
+                                                executedAnyOsMutation = true;
                                         }
+
+                                        break; // Dispatch attempt finished cleanly
                                     }
-                                }
-                                else if (isLauncherHotkey &&
-                                    capturedSnapshotActive &&
-                                    capturedPreHotkeySnapshot?.QueryFocus is { } reuseFocus &&
-                                    cmd.Action is HotkeyAction launcherHk)
-                                {
-                                    // PR #80: Win+S is a toggle. Keep an already-focused Windows Search box open and clear its query,
-                                    // preserving ActionGate/QA sandbox policy, held-input checks, and pre-SendInput focus revalidation.
-                                    ToolExecutionResult? policyBlock = _desktop.CheckHotkeyPolicy(launcherHk.Chord);
-                                    if (policyBlock is not null)
+                                    catch (WithheldBeforeDispatchException)
                                     {
-                                        result = policyBlock;
-                                    }
-                                    else if (_desktop.HeldInputs.Count > 0)
-                                    {
-                                        result = ToolExecutionResult.Failure(
-                                            "input.held_inputs_active",
-                                            "Cannot reuse Windows Search while held inputs are active; call release first.");
-                                    }
-                                    else
-                                    {
-                                        WireCommand[] clearSteps =
-                                        [
-                                            new WireCommand(cmd.LineIndex, "hotkey ctrl+a", "hotkey", new HotkeyAction("ctrl+a")),
-                                            new WireCommand(cmd.LineIndex, "press backspace", "press", new PressKeysAction("backspace", 1))
-                                        ];
-                                        ToolExecutionResult? clearFailure = null;
-                                        foreach (WireCommand clearStep in clearSteps)
+                                        currentTurn.EffectLedger.ExecutingExternalAction = false;
+                                        if (turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepPermit.IsRevoked)
+                                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                        if (IsSteeringYieldRequested())
                                         {
-                                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
-                                            {
-                                                if (!executedAnyOsMutation && recordedExternalIdx is { } cancelIdx)
-                                                {
-                                                    lock (_externalActionGate)
-                                                    {
-                                                        if (cancelIdx < _activeTurnExternalActionDescriptions.Count)
-                                                            _activeTurnExternalActionDescriptions.RemoveAt(cancelIdx);
-                                                        if (_activeTurnExternalActionDescriptions.Count == 0)
-                                                            _activeTurnExecutedExternalAction = false;
-                                                    }
-                                                }
-                                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                                            }
-
-                                            var (_, liveSnap) = _desktop.CaptureSearchLauncherSnapshot();
-                                            if (liveSnap?.QueryFocus != reuseFocus)
-                                            {
-                                                clearFailure = ToolExecutionResult.Failure(
-                                                    "launcher.focus_lost",
-                                                    "Windows Search lost query focus; stopped before modifying text.");
-                                                break;
-                                            }
-
-                                            ToolExecutionResult stepRes = await _desktop.ExecuteFocusedTargetKeyAsync(
-                                                clearStep,
-                                                reuseFocus.WindowHandle,
-                                                frameForAction,
-                                                anchoredPixel,
-                                                anchoredImagePoint,
-                                                turnCt).ConfigureAwait(false);
-                                            if (!stepRes.Ok)
-                                            {
-                                                clearFailure = stepRes;
-                                                break;
-                                            }
-                                            executedAnyOsMutation = true;
-                                            lastKnownInputTick = _desktop.GetLastInputTick();
+                                            dispatchYieldedToSteering = true;
+                                            break;
                                         }
 
-                                        result = clearFailure ?? ToolExecutionResult.Success(
-                                            "{\"ok\":true,\"reused_focused_search\":true,\"message\":\"Reused focused Windows Search and cleared its query.\"}",
-                                            visualChange: true,
-                                            mutatesDesktop: true);
+                                        LiveFocusIdentity? retryBaseline;
+                                        lock (_turnControlGate)
+                                            retryBaseline = _holdFocusBaseline ?? preCommandFocus;
+                                        bool reopened = await stepPermit.WaitForCommitAsync(stepCt).ConfigureAwait(false);
+                                        if (!reopened || turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepPermit.IsRevoked)
+                                        {
+                                            if (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
+                                            {
+                                                dispatchYieldedToSteering = true;
+                                                break;
+                                            }
+                                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                        }
+                                        bool drifted;
+                                        lock (_turnControlGate)
+                                        {
+                                            drifted = _focusDriftedDuringVoiceHold || (retryBaseline is { } rb && !FocusMatches(rb));
+                                            _focusDriftedDuringVoiceHold = false;
+                                        }
+                                        if (drifted)
+                                        {
+                                            AbortForFocusChangedDuringSpeech(currentTurn, cmd);
+                                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                        }
+                                        continue;
                                     }
-                                }
-                                else
-                                {
-                                    result = verifiedSearchTargetHwnd != 0
-                                        ? await _desktop.ExecuteFocusedTargetKeyAsync(
-                                            cmd,
-                                            verifiedSearchTargetHwnd,
-                                            frameForAction,
-                                            anchoredPixel,
-                                            anchoredImagePoint,
-                                            turnCt).ConfigureAwait(false)
-                                        : await _desktop.ExecuteDesktopActionAsync(
-                                            cmd,
-                                            frameForAction,
-                                            anchoredPixel,
-                                            anchoredImagePoint,
-                                            turnCt).ConfigureAwait(false);
-                                    if (result.Ok)
-                                        executedAnyOsMutation = true;
+                                    catch (PartiallyDispatchedOutcomeUnknownException partialEx)
+                                    {
+                                        currentTurn.EffectLedger.ExecutingExternalAction = false;
+                                        currentTurn.EffectLedger.RecordDispatchedOutcomeUnknown(
+                                            cmdDesc,
+                                            isExternalAction: isExternalOsAction,
+                                            isVisualAction: false);
+                                        dispatchUnknownOutcome = true;
+                                        result = ToolExecutionResult.Failure("input.partially_dispatched_outcome_unknown", partialEx.Message);
+                                        break;
+                                    }
+                                    catch (VoiceSupersededInputException)
+                                    {
+                                        currentTurn.EffectLedger.ExecutingExternalAction = false;
+                                        if (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
+                                        {
+                                            dispatchYieldedToSteering = true;
+                                            break;
+                                        }
+                                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                    }
                                 }
                             }
-                            catch
+                            finally
                             {
-                                if (!executedAnyOsMutation && recordedExternalIdx is { } failedIdx)
-                                {
-                                    lock (_externalActionGate)
-                                    {
-                                        if (failedIdx < _activeTurnExternalActionDescriptions.Count)
-                                            _activeTurnExternalActionDescriptions.RemoveAt(failedIdx);
-                                        if (_activeTurnExternalActionDescriptions.Count == 0)
-                                            _activeTurnExecutedExternalAction = false;
-                                    }
-                                }
-                                throw;
+                                currentTurn.ExecutingNonSleepCommand = false;
+                                currentTurn.EffectLedger.ExecutingExternalAction = false;
                             }
 
-                            if (isExternalOsAction)
+                            if (dispatchYieldedToSteering)
                             {
-                                if (result.Ok || executedAnyOsMutation)
+                                yieldedToSteeringInBatch = true;
+                                steeringYieldCommandIndex = i;
+                                break;
+                            }
+
+                            if (dispatchUnknownOutcome)
+                            {
+                                anyFailed = true;
+                                batchTruncated = true;
+                                RecordCancelledCommands(currentTurn.EffectLedger, parsedCommands, i + 1);
+                                lineResults.Add(new WireLineResult(cmd.RawLine, cmd.ToolName, false, result.SummaryJson));
+                                break;
+                            }
+
+                            if (result.Ok || executedAnyOsMutation)
+                            {
+                                currentTurn.EffectLedger.RecordExecuted(cmdDesc, isExternalAction: isExternalOsAction, isVisualAction: false);
+                                if (isExternalOsAction)
                                 {
                                     // PR #50: emit turn.ttf_action strictly AFTER successful external action execution!
                                     EmitTurnTtfActionIfNeeded(currentTurn.TurnId, cmd.ToolName);
@@ -3200,16 +3510,10 @@ public sealed partial class AgentSession : IDisposable
                                     lock (_turnControlGate)
                                         _unactedVoiceBuffer.Clear();
                                 }
-                                else if (recordedExternalIdx is { } errIdx)
-                                {
-                                    lock (_externalActionGate)
-                                    {
-                                        if (errIdx < _activeTurnExternalActionDescriptions.Count)
-                                            _activeTurnExternalActionDescriptions.RemoveAt(errIdx);
-                                        if (_activeTurnExternalActionDescriptions.Count == 0)
-                                            _activeTurnExecutedExternalAction = false;
-                                    }
-                                }
+                            }
+                            else
+                            {
+                                currentTurn.EffectLedger.RecordFailed(cmdDesc, isExternalAction: isExternalOsAction, isVisualAction: false);
                             }
 
                             // Record tick immediately after real OS actions (never on pure virtual moves so user input is never swallowed, PR #91).
@@ -3503,6 +3807,12 @@ public sealed partial class AgentSession : IDisposable
                 if (batchContainedStopWithError && stopErrorSelfHealUsedInTurn && !batchSucceededRealObservingCommand)
                     shouldContinue = false;
                 bool terminalAllowed = !shouldContinue;
+
+                if (yieldedToSteeringInBatch || IsSteeringYieldRequested())
+                {
+                    await PrepareSteeringYieldContinuationAsync(parsedCommands, steeringYieldCommandIndex).ConfigureAwait(false);
+                    continue;
+                }
 
                 if (terminalAllowed)
                 {
@@ -3935,6 +4245,15 @@ public sealed partial class AgentSession : IDisposable
 
                 nextImages = continuationImages;
                 isContinuation = true;
+                }
+                finally
+                {
+                    lock (_turnControlGate)
+                    {
+                        if (ReferenceEquals(currentTurn.StepCts, stepCts))
+                            currentTurn.StepCts = null;
+                    }
+                }
             }
 
             // Budget exhaustion (51883f5): ONE final summary-only turn with 0 tools enabled (["say", "done"]).
@@ -4038,7 +4357,7 @@ public sealed partial class AgentSession : IDisposable
             _transcriptFeedback.Clear();
             ResetTurnLatencyMilestones();
             RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
-            ClearActiveTurnExternalActionState();
+            currentTurn.Permit.Revoke();
             lock (_turnControlGate)
             {
                 _unactedVoiceBuffer.Clear();
@@ -4046,6 +4365,7 @@ public sealed partial class AgentSession : IDisposable
                 _activeTurnVoiceUtteranceId = null;
                 _activeTurnVoiceFragments = null;
                 _activeTurnStartedAtUtc = null;
+                _focusDriftedDuringVoiceHold = false;
                 // Do NOT null _activePromotedSpeculativeId here if it belongs to this turn's unconsumed
                 // promotedSpeculative; finally inspects & cancels it before clearing.
                 if (promotedSpeculative is null || _activePromotedSpeculativeId != promotedSpeculative.Snapshot.Id)
@@ -4150,11 +4470,27 @@ public sealed partial class AgentSession : IDisposable
         }
     }
 
-    public async Task InterruptAsync(string reason = "user_stop")
+    public Task InterruptAsync(string reason = "user_stop") =>
+        InterruptInternalAsync(reason, discardSpeechHolds: true);
+
+    internal async Task InterruptInternalAsync(string reason, bool discardSpeechHolds)
     {
         TurnRunState? active;
         Guid? promotedToCancel;
         bool wasActive;
+        ExecutionPermit? permitToRevoke;
+        CancellationTokenSource? stepCtsToCancel;
+
+        if (discardSpeechHolds)
+        {
+            ClearAllPartialBrakes(markResolved: true);
+        }
+        else
+        {
+            lock (_voiceStateGate)
+                _hasAnonymousPartialBrake = false;
+        }
+
         lock (_turnControlGate)
         {
             _unactedVoiceBuffer.Clear();
@@ -4162,9 +4498,11 @@ public sealed partial class AgentSession : IDisposable
             _activeTurnVoiceUtteranceId = null;
             _activeTurnVoiceFragments = null;
             _activeTurnStartedAtUtc = null;
-            _ = HandleInterruptedExternalActionsIfNeeded();
             active = _activeTurn;
             wasActive = active is not null;
+            permitToRevoke = active?.Permit;
+            stepCtsToCancel = active?.StepCts;
+            _ = HandleInterruptedExternalActionsIfNeeded(active);
             promotedToCancel = _activePromotedSpeculativeId;
             _activePromotedSpeculativeId = null;
             if (active is not null)
@@ -4173,20 +4511,27 @@ public sealed partial class AgentSession : IDisposable
                 active.InterruptReason ??= reason;
                 _activeTurn = null;
             }
+            _focusDriftedDuringVoiceHold = false;
             _activeResponseGeneration = _model.ReserveResponseGeneration();
             _epochCoordinator.Advance();
         }
 
+        permitToRevoke?.Revoke();
+        // PR #120: Keep surviving younger voiceHolds and their timers intact when discardSpeechHolds == false!
+        if (discardSpeechHolds)
+            ReleaseVoiceHolds(discard: true);
+
         DiscardPendingSpeculative(reason: "cancelled");
         CancelSpeculativePromotionInFlight();
         CancelSpeechStoppedWatchdog();
+        TryCancel(stepCtsToCancel);
         if (active is not null)
             TryCancel(active.Cts);
         ResetStreamingPreviewState();
         _overlayProjector.CancelAllStreamingInkTextsSafe();
         FinishTurnVisualActions(active, interrupted: true);
         ResetTurnLatencyMilestones();
-        ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: !wasActive);
+        ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: discardSpeechHolds && !wasActive);
 
         if (promotedToCancel is { } promId)
             await _model.CancelPromotedSpeculativeResponseAsync(promId).ConfigureAwait(false);
@@ -4228,9 +4573,9 @@ public sealed partial class AgentSession : IDisposable
             _activeTurnVoiceUtteranceId = null;
             _activeTurnVoiceFragments = null;
             _activeTurnStartedAtUtc = null;
-            ClearActiveTurnExternalActionState();
             active = _activeTurn;
             wasActive = active is not null;
+            active?.Permit.Revoke();
             promotedToCancel = _activePromotedSpeculativeId;
             _activePromotedSpeculativeId = null;
             if (active is not null)
@@ -4328,13 +4673,18 @@ public sealed partial class AgentSession : IDisposable
         _transcriptFeedback.Clear();
 
         if (active is not null)
-            TryCancel(active.Cts);
-
-        lock (_externalActionGate)
         {
-            _activeTurnExecutedExternalAction = false;
-            _activeTurnExternalActionDescriptions.Clear();
+            active.Permit.Revoke();
+            TryCancel(active.Cts);
+        }
+        ClearAllPartialBrakes(markResolved: false);
+        ReleaseVoiceHolds(discard: true);
+
+        lock (_turnControlGate)
+        {
             _lastInterruptedActionSummary = null;
+            _holdFocusBaseline = null;
+            _focusDriftedDuringVoiceHold = false;
         }
         lock (_memoryGate)
         {
@@ -4403,7 +4753,12 @@ public sealed partial class AgentSession : IDisposable
         }
 
         if (active is not null)
+        {
+            active.Permit.Revoke();
             TryCancel(active.Cts);
+        }
+        ClearAllPartialBrakes(markResolved: false);
+        ReleaseVoiceHolds(discard: true);
         CancelSpeechStoppedWatchdog();
         DiscardPendingSpeculative(reason: null);
         CancelSpeculativePromotionInFlight();
@@ -4446,7 +4801,8 @@ public sealed partial class AgentSession : IDisposable
         long totalToolExecMs,
         long turnDoneMs)
     {
-        ClearActiveTurnExternalActionState();
+        turn.Permit.Revoke();
+        ReleaseVoiceHolds(discard: false);
         ResetStreamingPreviewState();
         _overlayProjector.CancelAllStreamingInkTextsSafe();
         FinishTurnVisualActions(turn, interrupted: !completed);
@@ -4460,6 +4816,7 @@ public sealed partial class AgentSession : IDisposable
             _activeTurnVoiceFragments = null;
             _activeTurnStartedAtUtc = null;
             _activePromotedSpeculativeId = null;
+            _focusDriftedDuringVoiceHold = false;
             if (ReferenceEquals(_activeTurn, turn))
                 _activeTurn = null;
         }

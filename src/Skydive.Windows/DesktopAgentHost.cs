@@ -471,22 +471,30 @@ public sealed class DesktopAgentHost : IDisposable
             session.OnVoiceSpeechStopped(metrics, stoppedItemId, authoritativePartial);
         };
 
-        voice.IntermediateHypothesisReceived += (text, itemId) =>
+        voice.SpeechDiscarded += (utteranceId, reason) =>
+        {
+            if (!_voiceForwardingGate.IsCurrent(generation))
+                return;
+            _partialTranscriptTracker.Reset(clearSpeechActive: false);
+            session.OnVoiceSpeechDiscarded(utteranceId, reason);
+        };
+
+        voice.IntermediateHypothesisWithMetricsReceived += (text, itemId, metrics) =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             string combined = _partialTranscriptTracker.OnIntermediate(text, itemId);
             string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
-            session.OnVoicePartialTranscript(combined, resolvedId);
+            session.OnVoicePartialTranscript(combined, resolvedId, metrics);
         };
 
-        voice.DeltaReceived += (text, itemId) =>
+        voice.DeltaWithMetricsReceived += (text, itemId, metrics) =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
                 return;
             string combined = _partialTranscriptTracker.OnDelta(text, itemId);
             string? resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
-            session.OnVoicePartialTranscript(combined, resolvedId);
+            session.OnVoicePartialTranscript(combined, resolvedId, metrics);
         };
 
         voice.StablePartialReceived += (text, itemId, metrics) =>

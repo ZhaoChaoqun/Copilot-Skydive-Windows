@@ -275,6 +275,8 @@ public sealed class DesktopActions
                 for (int step = 1; step <= steps; step++)
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (ExecutionPermit.Current?.IsRevoked == true)
+                        throw new VoiceSupersededInputException();
                     if (IsInputAborted?.Invoke() == true)
                         return ToolExecutionResult.Failure("input.user_takeover", "Aborted pointer movement due to physical user takeover.");
                     double t = step / (double)steps;
@@ -307,6 +309,8 @@ public sealed class DesktopActions
                 for (int step = 1; step <= steps; step++)
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (ExecutionPermit.Current?.IsRevoked == true)
+                        throw new VoiceSupersededInputException();
                     if (IsInputAborted?.Invoke() == true)
                         return ToolExecutionResult.Failure("input.user_takeover", "Aborted pointer movement due to physical user takeover.");
                     double t = step / (double)steps;
@@ -358,6 +362,9 @@ public sealed class DesktopActions
         if (!gate.Allowed)
             return ToolExecutionResult.Failure(gate.Code, gate.Message);
 
+        bool commitRisk = VoiceCommitRisk.RequiresBarrierForMouseButton(normalizedButton);
+        ExecutionPermit.CheckDispatch(commitRisk);
+
         if (IsInputAborted?.Invoke() == true)
             return ToolExecutionResult.Failure("input.user_takeover", "Aborted click due to physical user takeover.");
 
@@ -382,7 +389,7 @@ public sealed class DesktopActions
             return ToolExecutionResult.Failure("input.user_takeover", "Aborted click right before dispatch due to physical user takeover or environment change.");
 
         var (downFlag, upFlag) = GetMouseButtonFlags(normalizedButton);
-        SendMouseButtons(downFlag, upFlag);
+        SendMouseButtons(downFlag, upFlag, gateWithPermit: true, commitRisk: commitRisk);
 
         _appTracker.RememberCurrentForeground();
         return ToolExecutionResult.Success(
@@ -420,6 +427,9 @@ public sealed class DesktopActions
                 }
             }
 
+            bool mouseCommitRisk = VoiceCommitRisk.RequiresBarrierForMouseButton(normalizedButton);
+            ExecutionPermit.CheckDispatch(mouseCommitRisk);
+
             if (at.HasValue)
             {
                 SendTrackedAbsoluteMouseMove(pixel.X, pixel.Y);
@@ -442,11 +452,24 @@ public sealed class DesktopActions
             }
 
             var (downFlag, _) = GetMouseButtonFlags(normalizedButton);
-            SendMouseFlag(downFlag);
-
+            // PR #120: Strict lock order `_heldLock -> ExecutionPermit._lock` so ReleaseAllHeldInputsAsync
+            // on interruption always observes every posted DOWN event atomically!
             lock (_heldLock)
             {
+                if (_heldMouseButton is not null)
+                {
+                    return ToolExecutionResult.Failure(
+                        "input.mouse_already_held",
+                        $"Mouse button '{_heldMouseButton}' is already held. Cannot hold '{normalizedButton}' simultaneously.");
+                }
+                SendMouseFlag(downFlag, gateWithPermit: true, commitRisk: mouseCommitRisk);
                 _heldMouseButton = normalizedButton;
+            }
+
+            if (ExecutionPermit.Current?.IsRevoked == true)
+            {
+                _ = await ReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                throw new VoiceSupersededInputException();
             }
 
             return ToolExecutionResult.Success(
@@ -471,13 +494,17 @@ public sealed class DesktopActions
                     "input.already_held",
                     $"Key '{keySpec.CanonicalName}' is already held.");
             }
+
+            VoiceCommitRisk.ModifierFlags heldMods = ExtractHeldModifierFlagsLocked();
+            bool keyCommitRisk = VoiceCommitRisk.RequiresBarrierForVirtualKey(keySpec.VirtualKey, heldMods);
+            SendKeyEvent(keySpec.VirtualKey, keyUp: false, keySpec.IsExtended, gateWithPermit: true, commitRisk: keyCommitRisk);
+            _heldKeys.Add(new HeldKeyEntry(keySpec.CanonicalName, keySpec.VirtualKey, keySpec.IsExtended));
         }
 
-        SendKeyEvent(keySpec.VirtualKey, keyUp: false, keySpec.IsExtended);
-
-        lock (_heldLock)
+        if (ExecutionPermit.Current?.IsRevoked == true)
         {
-            _heldKeys.Add(new HeldKeyEntry(keySpec.CanonicalName, keySpec.VirtualKey, keySpec.IsExtended));
+            _ = await ReleaseAllHeldInputsAsync().ConfigureAwait(false);
+            throw new VoiceSupersededInputException();
         }
 
         return ToolExecutionResult.Success(
@@ -583,11 +610,25 @@ public sealed class DesktopActions
         // Dispatch calculator expressions via numpad/digit VKs (immune to Chinese IME) when Calculator is foreground.
         if (IsCalculatorForeground() && TryTypeCalculatorKeys(literal, out var calcVks))
         {
+            bool calcContainsReturn = calcVks.Contains(VoiceCommitRisk.VkReturn);
+            ExecutionPermit.CheckDispatch(calcContainsReturn);
+            int sentCalcKeys = 0;
             foreach (ushort vk in calcVks)
             {
-                ct.ThrowIfCancellationRequested();
-                SendKeyTap(vk, isExtended: false);
-                await Task.Delay(15, ct).ConfigureAwait(false);
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    bool vkCommit = vk == VoiceCommitRisk.VkReturn;
+                    SendKeyTap(vk, isExtended: false, gateWithPermit: true, commitRisk: vkCommit);
+                    sentCalcKeys++;
+                    if (sentCalcKeys < calcVks.Count)
+                        await Task.Delay(15, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (sentCalcKeys > 0 && ex is WithheldBeforeDispatchException or VoiceSupersededInputException or OperationCanceledException)
+                {
+                    throw new PartiallyDispatchedOutcomeUnknownException(
+                        $"calculator text interrupted after {sentCalcKeys}/{calcVks.Count} key(s)");
+                }
             }
             return ToolExecutionResult.Success(
                 JsonSerializer.Serialize(new { ok = true, length = literal.Length, mode = "calculator_vk" }),
@@ -596,13 +637,15 @@ public sealed class DesktopActions
         }
 
         // Send UTF-16 code units via SendInput(KEYEVENTF_UNICODE) with zero clipboard usage.
+        ExecutionPermit.CheckDispatch(commit: false);
         const int maxUnitsPerChunk = 32;
         var batch = new List<INPUT>(maxUnitsPerChunk * 2);
         int iPos = 0;
+        int sentChars = 0;
         while (iPos < literal.Length)
         {
-            ct.ThrowIfCancellationRequested();
             batch.Clear();
+            int chunkStart = iPos;
 
             while (iPos < literal.Length && batch.Count < maxUnitsPerChunk * 2)
             {
@@ -623,10 +666,19 @@ public sealed class DesktopActions
                 }
             }
 
-            SendInputs(batch.ToArray());
-
-            if (iPos < literal.Length)
-                await Task.Delay(5, ct).ConfigureAwait(false);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                SendInputs(batch.ToArray(), gateWithPermit: true, commitRisk: false);
+                sentChars += (iPos - chunkStart);
+                if (iPos < literal.Length)
+                    await Task.Delay(5, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (sentChars > 0 && ex is WithheldBeforeDispatchException or VoiceSupersededInputException or OperationCanceledException)
+            {
+                throw new PartiallyDispatchedOutcomeUnknownException(
+                    $"text interrupted after {sentChars}/{literal.Length} char(s)");
+            }
         }
 
         return ToolExecutionResult.Success(
@@ -710,23 +762,66 @@ public sealed class DesktopActions
         if (expectedForegroundHwnd != 0 && !IsExpectedForegroundTargetActive(expectedForegroundHwnd))
             return ToolExecutionResult.Failure("launcher.focus_lost", "Target window lost foreground focus before key dispatch.");
 
+        VoiceCommitRisk.ModifierFlags heldMods;
+        lock (_heldLock)
+            heldMods = ExtractHeldModifierFlagsLocked();
+        bool pressCommitRisk = VoiceCommitRisk.RequiresBarrierForVirtualKey(keySpec.VirtualKey, heldMods);
+        ExecutionPermit.CheckDispatch(pressCommitRisk);
+
         // PR #36: Deduplicated ~25ms/key pacing (10ms hold + 15ms settle) for rapid unmodified regular keys
         // without double-sleeping in AgentSession, while preserving full ~42ms pacing (18ms + 24ms) for
         // UI-boundary keys (return/enter, tab, escape) and modified chords.
         PressPacingProfile pacing = PressPacingProfile.Resolve(keySpec.CanonicalName, HeldInputs);
+        int dispatchedTaps = 0;
         for (int i = 0; i < repeat; i++)
         {
-            ct.ThrowIfCancellationRequested();
-            SendKeyEvent(keySpec.VirtualKey, keyUp: false, keySpec.IsExtended);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                SendKeyEvent(keySpec.VirtualKey, keyUp: false, keySpec.IsExtended, gateWithPermit: true, commitRisk: pressCommitRisk);
+                dispatchedTaps++;
+            }
+            catch (Exception ex) when (dispatchedTaps > 0 && ex is WithheldBeforeDispatchException or VoiceSupersededInputException or OperationCanceledException)
+            {
+                throw new PartiallyDispatchedOutcomeUnknownException(
+                    $"press {keySpec.CanonicalName} interrupted after {dispatchedTaps}/{repeat} tap(s)");
+            }
+
             try
             {
                 await Task.Delay(pacing.KeyDownHoldMs, ct).ConfigureAwait(false);
             }
-            finally
+            catch (OperationCanceledException) when (dispatchedTaps < repeat)
             {
                 SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended);
+                throw new PartiallyDispatchedOutcomeUnknownException(
+                    $"press {keySpec.CanonicalName} interrupted during tap {dispatchedTaps}/{repeat}");
             }
-            await Task.Delay(pacing.PostKeyUpSettleMs, ct).ConfigureAwait(false);
+            finally
+            {
+                // Key-up is NEVER gated by ExecutionPermit!
+                SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended);
+            }
+
+            if (i + 1 < repeat)
+            {
+                try
+                {
+                    await Task.Delay(pacing.PostKeyUpSettleMs, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw new PartiallyDispatchedOutcomeUnknownException(
+                        $"press {keySpec.CanonicalName} interrupted after {dispatchedTaps}/{repeat} tap(s)");
+                }
+            }
+            else if (pacing.PostKeyUpSettleMs > 0)
+            {
+                // All requested taps have already been delivered; ignore post-final-tap settle cancel
+                // so a completed single/final press is NEVER misclassified as unexecuted!
+                try { await Task.Delay(pacing.PostKeyUpSettleMs, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { }
+            }
         }
 
         return ToolExecutionResult.Success(
@@ -768,17 +863,32 @@ public sealed class DesktopActions
         if (expectedForegroundHwnd != 0 && !IsExpectedForegroundTargetActive(expectedForegroundHwnd))
             return ToolExecutionResult.Failure("launcher.focus_lost", "Target window lost foreground focus before hotkey dispatch.");
 
+        VoiceCommitRisk.ModifierFlags heldModsForChord;
+        lock (_heldLock)
+            heldModsForChord = ExtractHeldModifierFlagsLocked();
+        bool chordCommitRisk = VoiceCommitRisk.RequiresBarrierForKeyToken(resolvedChord, heldModsForChord);
+        ExecutionPermit.CheckDispatch(chordCommitRisk);
+
         var pressed = new List<KeySpec>(keys.Count);
         try
         {
             foreach (var k in keys)
             {
-                ct.ThrowIfCancellationRequested();
-                SendKeyEvent(k.VirtualKey, keyUp: false, k.IsExtended);
-                pressed.Add(k);
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    SendKeyEvent(k.VirtualKey, keyUp: false, k.IsExtended, gateWithPermit: true, commitRisk: chordCommitRisk);
+                    pressed.Add(k);
+                }
+                catch (Exception ex) when (pressed.Count > 0 && ex is WithheldBeforeDispatchException or VoiceSupersededInputException or OperationCanceledException)
+                {
+                    throw new PartiallyDispatchedOutcomeUnknownException(
+                        $"hotkey {trimmed} interrupted after {pressed.Count}/{keys.Count} key(s)");
+                }
             }
 
-            await Task.Delay(15, ct).ConfigureAwait(false);
+            try { await Task.Delay(15, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { /* All chord keys pressed; finish ungated release in finally. */ }
         }
         finally
         {
@@ -834,15 +944,17 @@ public sealed class DesktopActions
                 return ToolExecutionResult.Failure("input.user_takeover", "Aborted scroll right before dispatch due to physical user takeover or environment change.");
         }
 
+        ExecutionPermit.CheckDispatch(commit: false);
+
         // macOS Wire convention: positive dy scrolls DOWN; Win32 MOUSEEVENTF_WHEEL negative delta scrolls DOWN.
         int wheelDeltaY = -ScaleWheelDelta(dy);
         int wheelDeltaX = ScaleWheelDelta(dx);
 
         if (wheelDeltaY != 0)
-            SendMouseWheel(MOUSEEVENTF_WHEEL, wheelDeltaY);
+            SendMouseWheel(MOUSEEVENTF_WHEEL, wheelDeltaY, gateWithPermit: true);
 
         if (wheelDeltaX != 0)
-            SendMouseWheel(MOUSEEVENTF_HWHEEL, wheelDeltaX);
+            SendMouseWheel(MOUSEEVENTF_HWHEEL, wheelDeltaX, gateWithPermit: true);
 
         return ToolExecutionResult.Success(
             JsonSerializer.Serialize(new { ok = true, dy, dx, wheelDeltaY, wheelDeltaX, x = target.X, y = target.Y }),
@@ -1313,7 +1425,7 @@ public sealed class DesktopActions
         SendInputs([input]);
     }
 
-    private static void SendMouseFlag(uint flag)
+    private static void SendMouseFlag(uint flag, bool gateWithPermit = false, bool commitRisk = false)
     {
         var input = new INPUT
         {
@@ -1323,10 +1435,10 @@ public sealed class DesktopActions
                 Mouse = new MOUSEINPUT { Flags = flag }
             }
         };
-        SendInputs([input]);
+        SendInputs([input], gateWithPermit, commitRisk);
     }
 
-    private static void SendMouseButtons(uint downFlag, uint upFlag)
+    private static void SendMouseButtons(uint downFlag, uint upFlag, bool gateWithPermit = false, bool commitRisk = false)
     {
         var inputs = new INPUT[2];
         inputs[0] = new INPUT
@@ -1339,10 +1451,10 @@ public sealed class DesktopActions
             Type = INPUT_MOUSE,
             Union = new InputUnion { Mouse = new MOUSEINPUT { Flags = upFlag } }
         };
-        SendInputs(inputs);
+        SendInputs(inputs, gateWithPermit, commitRisk);
     }
 
-    private static void SendMouseWheel(uint wheelFlag, int delta)
+    private static void SendMouseWheel(uint wheelFlag, int delta, bool gateWithPermit = false)
     {
         var input = new INPUT
         {
@@ -1356,10 +1468,10 @@ public sealed class DesktopActions
                 }
             }
         };
-        SendInputs([input]);
+        SendInputs([input], gateWithPermit, commitRisk: false);
     }
 
-    private static void SendKeyEvent(ushort vk, bool keyUp, bool isExtended)
+    private static void SendKeyEvent(ushort vk, bool keyUp, bool isExtended, bool gateWithPermit = false, bool commitRisk = false)
     {
         uint flags = 0;
         if (isExtended) flags |= KEYEVENTF_EXTENDEDKEY;
@@ -1379,10 +1491,11 @@ public sealed class DesktopActions
                 }
             }
         };
-        SendInputs([input]);
+        // Key-up events are NEVER gated by ExecutionPermit!
+        SendInputs([input], gateWithPermit: !keyUp && gateWithPermit, commitRisk: !keyUp && commitRisk);
     }
 
-    private static void SendKeyTap(ushort vk, bool isExtended)
+    private static void SendKeyTap(ushort vk, bool isExtended, bool gateWithPermit = false, bool commitRisk = false)
     {
         uint ext = isExtended ? KEYEVENTF_EXTENDEDKEY : 0;
         ushort scanCode = (ushort)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
@@ -1413,7 +1526,7 @@ public sealed class DesktopActions
                 }
             }
         };
-        SendInputs(inputs);
+        SendInputs(inputs, gateWithPermit, commitRisk);
     }
 
     private static void AddUnicodeChar(List<INPUT> batch, char ch)
@@ -1446,11 +1559,27 @@ public sealed class DesktopActions
         });
     }
 
-    private static void SendInputs(INPUT[] inputs)
+    private VoiceCommitRisk.ModifierFlags ExtractHeldModifierFlagsLocked()
+    {
+        VoiceCommitRisk.ModifierFlags flags = VoiceCommitRisk.ModifierFlags.None;
+        foreach (var k in _heldKeys)
+        {
+            switch (k.CanonicalName.ToLowerInvariant())
+            {
+                case "ctrl" or "control": flags |= VoiceCommitRisk.ModifierFlags.Control; break;
+                case "shift": flags |= VoiceCommitRisk.ModifierFlags.Shift; break;
+                case "alt" or "option" or "menu": flags |= VoiceCommitRisk.ModifierFlags.Alt; break;
+                case "win" or "windows" or "cmd" or "command" or "super" or "meta": flags |= VoiceCommitRisk.ModifierFlags.Win; break;
+            }
+        }
+        return flags;
+    }
+
+    private static void SendInputs(INPUT[] inputs, bool gateWithPermit = false, bool commitRisk = false)
     {
         if (inputs.Length == 0) return;
 
-        // PR #91: Stamp Skydive's 64-bit magic tag onto every injected OS input so WH_MOUSE_LL cleanly
+        // PR #91: Stamp Skydive's 32-bit magic tag onto every injected OS input so WH_MOUSE_LL cleanly
         // distinguishes Skydive warps/clicks/restores from genuine physical user input.
         nuint tag = unchecked((nuint)PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag);
         for (int i = 0; i < inputs.Length; i++)
@@ -1461,10 +1590,26 @@ public sealed class DesktopActions
                 inputs[i].Union.Keyboard.ExtraInfo = tag;
         }
 
-        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+        uint sent = 0;
+        int err = 0;
+        if (gateWithPermit)
+        {
+            ExecutionPermit.Post(commitRisk, () =>
+            {
+                sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+                if (sent != (uint)inputs.Length)
+                    err = Marshal.GetLastWin32Error();
+            });
+        }
+        else
+        {
+            sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+            if (sent != (uint)inputs.Length)
+                err = Marshal.GetLastWin32Error();
+        }
+
         if (sent != (uint)inputs.Length)
         {
-            int err = Marshal.GetLastWin32Error();
             // Round-1 P1: Compensate any unpaired mouse/keyboard DOWN injected in the partial prefix before throwing!
             if (sent > 0)
                 TryCompensatePartialPrefixDownInputs(inputs, (int)Math.Min(sent, (uint)inputs.Length), tag);

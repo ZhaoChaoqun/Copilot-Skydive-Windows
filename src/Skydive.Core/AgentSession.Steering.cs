@@ -1,0 +1,723 @@
+namespace Skydive.Core;
+
+public sealed partial class AgentSession
+{
+    private const int MaxPendingPartialBrakes = 8;
+
+    private readonly record struct PendingPartialBrake(string? Uid, string? ItemId);
+
+    // Scoped voice commit-barrier holds & focus baseline (guarded under _turnControlGate).
+    private readonly Dictionary<string, CancellationTokenSource> _voiceHolds = new(StringComparer.Ordinal);
+    private LiveFocusIdentity? _holdFocusBaseline;
+    private bool _focusDriftedDuringVoiceHold;
+
+    // Partial-brake correlation state (guarded under _voiceStateGate).
+    private readonly List<PendingPartialBrake> _pendingPartialBrakes = [];
+    private bool _hasAnonymousPartialBrake;
+
+    internal VoiceRouter CreateVoiceRouter() =>
+        new(new ActiveTurnBargeInGuard(_options.VadMinUtterancePeakRms, _options.VadActiveTurnMinPeakRms));
+
+    internal int ActiveVoiceHoldCount { get { lock (_turnControlGate) return _voiceHolds.Count; } }
+    internal bool FocusDriftedDuringVoiceHoldForTesting { get { lock (_turnControlGate) return _focusDriftedDuringVoiceHold; } }
+    internal EffectLedger? ActiveEffectLedgerForTesting { get { lock (_turnControlGate) return _activeTurn?.EffectLedger; } }
+    internal SteeringInbox? ActiveSteeringInboxForTesting { get { lock (_turnControlGate) return _activeTurn?.SteeringInbox; } }
+    internal ExecutionPermit? ActiveExecutionPermitForTesting { get { lock (_turnControlGate) return _activeTurn?.Permit; } }
+
+    private LiveFocusIdentity? TryCaptureLiveFocusSnapshot() =>
+        _desktop.TryCaptureLiveFocus(out var live) ? live : null;
+
+    private bool FocusMatches(LiveFocusIdentity baseline)
+    {
+        if (!_desktop.TryCaptureLiveFocus(out var current))
+            return false;
+        return current.Matches(baseline);
+    }
+
+    private bool HasVoiceHoldLocked(string? uid) =>
+        !string.IsNullOrEmpty(uid) && _voiceHolds.ContainsKey(uid);
+
+    private bool HasVoiceHold(string? uid)
+    {
+        if (string.IsNullOrEmpty(uid))
+            return false;
+        lock (_turnControlGate)
+            return _voiceHolds.ContainsKey(uid);
+    }
+
+    private bool HasAnyVoiceHolds()
+    {
+        lock (_turnControlGate)
+            return _voiceHolds.Count > 0;
+    }
+
+    internal void HoldVoiceCommit(string uid, double timeoutSeconds)
+    {
+        if (string.IsNullOrWhiteSpace(uid))
+            return;
+        string cleanUid = uid.Trim();
+        double effectiveTimeout = double.IsFinite(timeoutSeconds) && timeoutSeconds > 0.0
+            ? Math.Max(0.01, timeoutSeconds)
+            : 35.0;
+
+        CancellationTokenSource? previousTimer = null;
+        CancellationTokenSource timerCts = new();
+        CancellationToken timerToken = timerCts.Token;
+        ExecutionPermit? permitToHold = null;
+
+        lock (_turnControlGate)
+        {
+            if (_disposed)
+            {
+                timerCts.Dispose();
+                return;
+            }
+            _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
+            permitToHold = _activeTurn?.Permit;
+            if (_voiceHolds.TryGetValue(cleanUid, out var existing))
+                previousTimer = existing;
+            _voiceHolds[cleanUid] = timerCts;
+        }
+
+        permitToHold?.Hold();
+        TryCancel(previousTimer);
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(effectiveTimeout), timerToken).ConfigureAwait(false);
+                if (timerToken.IsCancellationRequested || _disposed)
+                    return;
+
+                bool stillHeld;
+                lock (_turnControlGate)
+                    stillHeld = _voiceHolds.TryGetValue(cleanUid, out var current) && ReferenceEquals(current, timerCts);
+                if (!stillHeld)
+                    return;
+
+                _telemetry.RecordEvent("voice.commit_barrier_timeout", Snapshot.TurnId, new Dictionary<string, object?>
+                {
+                    ["utterance_id"] = cleanUid
+                });
+                MarkUtteranceResolved(cleanUid);
+                await FailClosedHoldAsync(cleanUid, "commit_barrier_timeout").ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected when Final, benign discard, or newer timer supersedes this hold.
+            }
+            finally
+            {
+                lock (_turnControlGate)
+                {
+                    if (_voiceHolds.TryGetValue(cleanUid, out var cur) && ReferenceEquals(cur, timerCts))
+                        _voiceHolds.Remove(cleanUid);
+                }
+                timerCts.Dispose();
+            }
+        }, CancellationToken.None);
+    }
+
+    private void MarkUtteranceResolved(string? uid)
+    {
+        if (string.IsNullOrWhiteSpace(uid))
+            return;
+        string clean = uid.Trim();
+        lock (_speculativeGate)
+            _voiceUtteranceLedger.Insert(clean, VoiceUtteranceFlags.Resolved);
+    }
+
+    private bool IsUtteranceResolved(string? uid)
+    {
+        if (string.IsNullOrWhiteSpace(uid))
+            return false;
+        lock (_speculativeGate)
+            return _voiceUtteranceLedger.Contains(uid.Trim(), VoiceUtteranceFlags.Resolved);
+    }
+
+    internal async Task FailClosedHoldAsync(string? uid, string reason)
+    {
+        string? cleanUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
+        if (cleanUid is not null)
+            MarkUtteranceResolved(cleanUid);
+
+        CancellationTokenSource? timerToCancel = null;
+        ExecutionPermit? permitToRevoke = null;
+        int remainingHolds;
+        bool shouldInterrupt;
+
+        lock (_turnControlGate)
+        {
+            if (cleanUid is not null && _voiceHolds.Remove(cleanUid, out var removed))
+                timerToCancel = removed;
+            permitToRevoke = _activeTurn?.Permit;
+            remainingHolds = _voiceHolds.Count;
+            shouldInterrupt = _activeTurn is not null || IsPromotingSpeculative;
+            if (!shouldInterrupt && remainingHolds == 0)
+            {
+                _holdFocusBaseline = null;
+                _focusDriftedDuringVoiceHold = false;
+            }
+        }
+
+        permitToRevoke?.Revoke();
+        TryCancel(timerToCancel);
+
+        _telemetry.RecordEvent("voice.commit_barrier_fail_closed", Snapshot.TurnId, new Dictionary<string, object?>
+        {
+            ["reason"] = reason,
+            ["utterance_id"] = cleanUid ?? string.Empty,
+            ["remaining_holds"] = remainingHolds
+        });
+
+        if (shouldInterrupt)
+        {
+            // PR #120: Fail closed WITHOUT marking unrelated younger surviving holds `.Resolved`
+            // and keep their hold timers intact so a replacement turn inherits them cleanly!
+            await InterruptInternalAsync($"commit_barrier_{reason}", discardSpeechHolds: false).ConfigureAwait(false);
+        }
+    }
+
+    internal void ReleaseVoiceHold(string? uid)
+    {
+        if (string.IsNullOrWhiteSpace(uid))
+            return;
+        string cleanUid = uid.Trim();
+
+        CancellationTokenSource? timerToCancel = null;
+        ExecutionPermit? permitToRelease = null;
+
+        lock (_turnControlGate)
+        {
+            if (!_voiceHolds.Remove(cleanUid, out timerToCancel))
+                return;
+
+            if (_voiceHolds.Count == 0)
+            {
+                if (_holdFocusBaseline is { } baseline)
+                {
+                    if (!FocusMatches(baseline))
+                        _focusDriftedDuringVoiceHold = true;
+                    _holdFocusBaseline = null;
+                }
+                permitToRelease = _activeTurn?.Permit;
+            }
+        }
+
+        TryCancel(timerToCancel);
+        permitToRelease?.Release();
+    }
+
+    internal void ReleaseVoiceHolds(bool discard)
+    {
+        List<CancellationTokenSource>? timersToCancel = null;
+        List<string>? uidsToResolve = null;
+        ExecutionPermit? permitToRelease = null;
+
+        lock (_turnControlGate)
+        {
+            bool hasActive = _activeTurn is not null;
+            if (hasActive && _holdFocusBaseline is { } baseline && !FocusMatches(baseline))
+                _focusDriftedDuringVoiceHold = true;
+
+            if (_voiceHolds.Count > 0)
+            {
+                timersToCancel = new List<CancellationTokenSource>(_voiceHolds.Count);
+                if (discard)
+                    uidsToResolve = new List<string>(_voiceHolds.Count);
+                foreach (var (uid, cts) in _voiceHolds)
+                {
+                    timersToCancel.Add(cts);
+                    uidsToResolve?.Add(uid);
+                }
+                _voiceHolds.Clear();
+            }
+
+            _holdFocusBaseline = null;
+            // PR #120 Round-2: Preserve _focusDriftedDuringVoiceHold while a turn is active
+            // (e.g. mute toggled after focus drift during sleep/hold) so queued Enter cannot fire into wrong window!
+            if (!hasActive)
+                _focusDriftedDuringVoiceHold = false;
+
+            permitToRelease = _activeTurn?.Permit;
+        }
+
+        if (uidsToResolve is not null)
+        {
+            lock (_speculativeGate)
+            {
+                foreach (string uid in uidsToResolve)
+                    _voiceUtteranceLedger.Insert(uid, VoiceUtteranceFlags.Resolved);
+            }
+        }
+
+        if (timersToCancel is not null)
+        {
+            foreach (var cts in timersToCancel)
+                TryCancel(cts);
+        }
+
+        permitToRelease?.Release();
+    }
+
+    private void ClearAllPartialBrakes(bool markResolved)
+    {
+        List<PendingPartialBrake>? existing = null;
+        lock (_voiceStateGate)
+        {
+            if (_pendingPartialBrakes.Count > 0)
+            {
+                existing = new List<PendingPartialBrake>(_pendingPartialBrakes);
+                _pendingPartialBrakes.Clear();
+            }
+            _hasAnonymousPartialBrake = false;
+            if (markResolved && existing is not null)
+            {
+                foreach (var brake in existing)
+                {
+                    if (!string.IsNullOrEmpty(brake.ItemId))
+                        RecordStoppedOrSupersededUtteranceIdLocked(brake.ItemId);
+                }
+            }
+        }
+
+        if (markResolved && existing is not null)
+        {
+            lock (_speculativeGate)
+            {
+                foreach (var brake in existing)
+                {
+                    if (!string.IsNullOrEmpty(brake.Uid))
+                        _voiceUtteranceLedger.Insert(brake.Uid, VoiceUtteranceFlags.Resolved);
+                }
+            }
+        }
+    }
+
+    private void RecordPartialBrake(string? uid, string? itemId)
+    {
+        string? normUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
+        string? normItem = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+
+        lock (_voiceStateGate)
+        {
+            if (normUid is not null || normItem is not null)
+            {
+                _pendingPartialBrakes.RemoveAll(existing =>
+                    (normUid is not null && string.Equals(existing.Uid, normUid, StringComparison.Ordinal)) ||
+                    (normItem is not null && string.Equals(existing.ItemId, normItem, StringComparison.Ordinal)));
+                _pendingPartialBrakes.Add(new PendingPartialBrake(normUid, normItem));
+                if (_pendingPartialBrakes.Count > MaxPendingPartialBrakes)
+                    _pendingPartialBrakes.RemoveRange(0, _pendingPartialBrakes.Count - MaxPendingPartialBrakes);
+            }
+            else
+            {
+                _hasAnonymousPartialBrake = true;
+            }
+        }
+    }
+
+    private bool MatchPartialBrake(string? uid, string? itemId, bool consume)
+    {
+        string? normUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
+        string? normItem = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+
+        lock (_voiceStateGate)
+        {
+            // PR #120: Require positive ID correlation whenever an ID is present; never allow an anonymous
+            // (null, null) partial brake to match an identified utterance or stick across utterances!
+            if (normUid is not null)
+            {
+                int idx = _pendingPartialBrakes.FindIndex(b => string.Equals(b.Uid, normUid, StringComparison.Ordinal));
+                if (idx < 0)
+                    return false;
+                if (consume)
+                    _pendingPartialBrakes.RemoveAt(idx);
+                return true;
+            }
+
+            if (normItem is not null)
+            {
+                int idx = _pendingPartialBrakes.FindIndex(b => string.Equals(b.ItemId, normItem, StringComparison.Ordinal));
+                if (idx < 0)
+                    return false;
+                if (consume)
+                    _pendingPartialBrakes.RemoveAt(idx);
+                return true;
+            }
+
+            if (!_hasAnonymousPartialBrake)
+                return false;
+            if (consume)
+                _hasAnonymousPartialBrake = false;
+            return true;
+        }
+    }
+
+    private void CheckPartialBrake(string? text, SpeechUtteranceMetrics? metrics, string? uid, string? itemId)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return;
+        if (!HasActiveTurn && !IsPromotingSpeculative)
+            return;
+
+        var router = CreateVoiceRouter();
+        if (!router.ShouldBrakePartial(text, metrics))
+            return;
+
+        string? normUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
+        string? normItem = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+
+        RecordPartialBrake(normUid, normItem);
+
+        // Remove ONLY this braking utterance's hold (never wiping younger holds) before interrupting!
+        if (normUid is not null)
+            ReleaseVoiceHold(normUid);
+
+        _telemetry.RecordEvent("voice.partial_brake", Snapshot.TurnId, new Dictionary<string, object?>
+        {
+            ["utterance_id"] = normUid ?? string.Empty,
+            ["item_id"] = normItem ?? string.Empty,
+            ["text_preview"] = text.Length > 60 ? text[..60] : text
+        });
+
+        // Fire-and-forget local fast brake: revokes ExecutionPermit synchronously before returning!
+        ExecutionPermit? permitToRevoke;
+        lock (_turnControlGate)
+            permitToRevoke = _activeTurn?.Permit;
+        permitToRevoke?.Revoke();
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await InterruptInternalAsync("voice_partial_brake", discardSpeechHolds: false).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Never allow unobserved task exceptions from async fast-brake cleanup.
+            }
+        });
+    }
+
+    /// <summary>
+    /// Enqueues cooperative voice steering onto the active turn, yielding ONLY the current step's
+    /// model stream / sleep / unexecuted command tail while keeping the turn, epoch, and EffectLedger alive (PR #120).
+    /// Returns <see langword="true"/> if accepted onto an active turn.
+    /// </summary>
+    internal bool EnqueueSteering(string text, string uid)
+    {
+        string trimmed = (text ?? string.Empty).Trim();
+        string cleanUid = string.IsNullOrWhiteSpace(uid) ? _telemetry.AllocateUtteranceId() : uid.Trim();
+        if (trimmed.Length == 0)
+            return false;
+
+        ExecutionPermit? permitToYield = null;
+        CancellationTokenSource? stepCtsToCancel = null;
+        Guid? promotedToCancel = null;
+        int queueDepth = 0;
+        bool alreadyYielding = false;
+        bool clearDesktopInk = false;
+
+        lock (_turnControlGate)
+        {
+            TurnRunState? active = _activeTurn;
+            if (active is null)
+                return false;
+
+            alreadyYielding = active.YieldRequested;
+            if (!active.SteeringInbox.Enqueue(new SteeringInboxItem(cleanUid, trimmed)))
+                return true; // Duplicate UID already enqueued
+
+            queueDepth = active.SteeringInbox.Pending.Count;
+            if (!alreadyYielding)
+            {
+                active.YieldRequested = true;
+                active.YieldingResponseGeneration ??= _activeResponseGeneration;
+                _activeResponseGeneration = null;
+                permitToYield = active.Permit;
+                stepCtsToCancel = active.StepCts;
+                promotedToCancel = _activePromotedSpeculativeId;
+                _activePromotedSpeculativeId = null;
+                clearDesktopInk = active.EffectLedger.ConfirmedCount == 0 && active.VisualProgress.Count == 0;
+            }
+        }
+
+        _telemetry.RecordEvent("voice.steering_enqueued", Snapshot.TurnId, new Dictionary<string, object?>
+        {
+            ["utterance_id"] = cleanUid,
+            ["queue_depth"] = queueDepth
+        });
+
+        if (!alreadyYielding)
+        {
+            if (clearDesktopInk)
+                _overlayProjector.ClearDesktopInkTextsSafe();
+            permitToYield?.YieldPlan();
+            TryCancel(stepCtsToCancel);
+            if (promotedToCancel is { } promId)
+                _ = _model.CancelPromotedSpeculativeResponseAsync(promId);
+        }
+
+        return true;
+    }
+
+    private void AcknowledgeSteering(TurnRunState turn, ulong? responseGeneration)
+    {
+        string? delivered;
+        lock (_turnControlGate)
+        {
+            // PR #120 Round-2: Require positive generation match whenever yieldingResponseGeneration
+            // or SteeringInbox.InFlightGeneration is versioned (never let untagged null ack versioned steering!).
+            if (responseGeneration is { } gen)
+            {
+                if (turn.YieldingResponseGeneration == gen)
+                    turn.YieldingResponseGeneration = null;
+                delivered = turn.SteeringInbox.Acknowledge(forGeneration: gen);
+            }
+            else if (turn.YieldingResponseGeneration is null && turn.SteeringInbox.InFlightGeneration is null)
+            {
+                delivered = turn.SteeringInbox.Acknowledge(forGeneration: null);
+            }
+            else
+            {
+                delivered = null;
+            }
+        }
+
+        if (!string.IsNullOrEmpty(delivered))
+        {
+            lock (_memoryGate)
+                _activeTurnUserPrompt = delivered;
+        }
+    }
+
+    private bool IsActiveTurnUnactedVoiceLocked(TurnRunState? active)
+    {
+        if (active is null)
+            return false;
+        if (!string.Equals(_activeTurnInputSource, "voice", StringComparison.Ordinal))
+            return false;
+        if (active.EffectLedger.HasExternalSideEffect || active.EffectLedger.ConfirmedCount > 0)
+            return false;
+        if (active.ExecutingNonSleepCommand)
+            return false;
+        if (active.SteeringInbox.HasSteered)
+            return false;
+
+        lock (_visualProgressGate)
+        {
+            if (active.VisualProgress.Count > 0)
+                return false;
+        }
+        lock (_memoryGate)
+        {
+            if (_activeTurnPatchSummariesCount > 0 ||
+                _activeTurnAppliedLongTermMemoryPatch ||
+                _activeTurnAppliedAnyVfsPatch)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private async Task<bool> MayDispatchCommandAsync(
+        WireCommand cmd,
+        TurnRunState currentTurn,
+        LiveFocusIdentity? preSettleFocus,
+        CancellationToken stepCt,
+        CancellationToken turnCt)
+    {
+        if (turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+            return false;
+
+        ExecutionPermit permit;
+        bool yielding;
+        lock (_turnControlGate)
+        {
+            yielding = currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending;
+            permit = currentTurn.Permit;
+        }
+        if (yielding || permit.IsRevoked)
+            return false;
+
+        bool requiresBarrier = VoiceCommitRisk.RequiresBarrier(cmd.Action, _desktop.HeldInputs, _desktop.ActiveAppName);
+        if (!requiresBarrier)
+            return true;
+
+        if (permit.IsHeld)
+        {
+            LiveFocusIdentity? baseline;
+            lock (_turnControlGate)
+                baseline = _holdFocusBaseline ?? preSettleFocus;
+            baseline ??= TryCaptureLiveFocusSnapshot();
+
+            bool opened = await permit.WaitForCommitAsync(stepCt).ConfigureAwait(false);
+            if (!opened || turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+                return false;
+
+            bool stillYielding;
+            bool drifted;
+            lock (_turnControlGate)
+            {
+                stillYielding = currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending;
+                drifted = _focusDriftedDuringVoiceHold || (baseline is { } b && !FocusMatches(b));
+                _focusDriftedDuringVoiceHold = false;
+            }
+            if (stillYielding || permit.IsRevoked)
+                return false;
+            if (drifted)
+            {
+                AbortForFocusChangedDuringSpeech(currentTurn, cmd);
+                return false;
+            }
+            return true;
+        }
+
+        bool priorDrift;
+        lock (_turnControlGate)
+        {
+            priorDrift = _focusDriftedDuringVoiceHold;
+            if (priorDrift)
+                _focusDriftedDuringVoiceHold = false;
+        }
+        if (priorDrift)
+        {
+            AbortForFocusChangedDuringSpeech(currentTurn, cmd);
+            return false;
+        }
+
+        return true;
+    }
+
+    private void AbortForFocusChangedDuringSpeech(TurnRunState currentTurn, WireCommand cmd)
+    {
+        currentTurn.InterruptReason ??= "focus_changed_during_voice_hold";
+        _telemetry.RecordEvent("voice.commit_barrier_focus_drifted", currentTurn.TurnId, new Dictionary<string, object?>
+        {
+            ["tool"] = cmd.ToolName,
+            ["raw_line"] = cmd.RawLine
+        });
+        currentTurn.Permit.Revoke();
+        TryCancel(currentTurn.Cts);
+    }
+
+    private static void RecordCancelledCommands(EffectLedger ledger, IReadOnlyList<WireCommand> commands, int startIndex)
+    {
+        for (int idx = startIndex; idx < commands.Count; idx++)
+        {
+            WireCommand skipped = commands[idx];
+            if (skipped.Action is ProseNarrationAction or SayAction or DoneAction)
+                continue;
+            bool isExt = SessionCaptureCoordinator.IsExternalOsAction(skipped.Action);
+            bool isVis = IsVisualOverlayCommand(skipped.Action);
+            ledger.RecordCancelled(
+                SessionCaptureCoordinator.FormatCompactExternalActionDescription(skipped.Action),
+                isExternalAction: isExt,
+                isVisualAction: isVis);
+        }
+    }
+
+    private static bool IsVisualOverlayCommand(WireAction action) => action is
+        HighlightAction or ShowCardAction or LabelAction or DrawShapeAction or
+        PlatterAction or CanvasAction or MoveShapesAction or ScaleShapesAction or
+        PasteShapesAction or EraserAction or ClearOverlayAction or ClearCardsAction or ClearHighlightsAction;
+
+    /// <summary>
+    /// Handles terminal <c>.speechDiscarded(reason)</c> from <see cref="PersistentVoiceClient.SpeechDiscarded"/> (PR #120):
+    /// releases a held commit barrier ONLY on confirmed benign local discards (<c>ShortBurst</c>, <c>FarField</c>, <c>Cleared</c>)
+    /// and fails closed on ASR/transport failures (<c>CommitFailed</c>, <c>ServerError</c>, <c>Disconnected</c>).
+    /// </summary>
+    public void OnVoiceSpeechDiscarded(string? utteranceId, SpeechDiscardReason reason)
+    {
+        string? incomingUid = string.IsNullOrWhiteSpace(utteranceId) ? null : utteranceId.Trim();
+        string? resolvedUid;
+        bool matchesForeground;
+        bool activeVoice;
+        bool muted;
+        ulong capturedGen = 0;
+        CancellationTokenSource? watchdogToCancel = null;
+
+        lock (_voiceStateGate)
+        {
+            resolvedUid = incomingUid ?? _activeVoiceTelemetryUtteranceId;
+            matchesForeground = resolvedUid is not null &&
+                                string.Equals(resolvedUid, _activeVoiceTelemetryUtteranceId, StringComparison.Ordinal);
+            activeVoice = _voiceSessionActive;
+            muted = _voiceMuted;
+        }
+
+        _ = MatchPartialBrake(incomingUid, itemId: null, consume: true);
+        if (resolvedUid is not null)
+            MarkUtteranceResolved(resolvedUid);
+
+        if (reason.AllowsCommitRelease())
+        {
+            ReleaseVoiceHold(resolvedUid);
+        }
+        else if (resolvedUid is not null && HasVoiceHold(resolvedUid))
+        {
+            _ = Task.Run(() => FailClosedHoldAsync(resolvedUid, $"speech_discarded_{reason.ToWireReason()}"));
+        }
+        else if (resolvedUid is null && HasAnyVoiceHolds())
+        {
+            _ = Task.Run(() => FailClosedHoldAsync(null, $"speech_discarded_{reason.ToWireReason()}"));
+        }
+
+        if (!matchesForeground)
+            return;
+
+        bool wasIdle;
+        lock (_voiceStateGate)
+        {
+            if (!string.Equals(_activeVoiceTelemetryUtteranceId, resolvedUid, StringComparison.Ordinal))
+                return;
+            _activeVoiceTelemetryUtteranceId = null;
+            _voiceUtteranceActive = false;
+            wasIdle = !HasActiveTurn && !IsPromotingSpeculative;
+            if (wasIdle)
+            {
+                watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
+                capturedGen = _speechStoppedWatchdogGeneration;
+                _awaitingVoiceUtteranceFinal = false;
+                _activeUtteranceId = null;
+                _transcriptBuffer = string.Empty;
+            }
+            activeVoice = _voiceSessionActive;
+            muted = _voiceMuted;
+        }
+
+        if (!wasIdle)
+            return;
+
+        TryCancel(watchdogToCancel);
+        DiscardPendingSpeculative(reason: "cancelled");
+        ClearPrefetchedFrame();
+        lock (_latencyGate)
+            _lastSpeechStoppedAtMonotonic = null;
+        _transcriptFeedback.Clear();
+        UpdateSnapshot(s => s with
+        {
+            State = activeVoice ? AgentSessionState.Listening : AgentSessionState.Idle,
+            StatusText = activeVoice ? (muted ? "已静音" : "正在聆听…") : "Ready",
+            LiveTranscript = string.Empty,
+            VoiceActive = activeVoice
+        });
+
+        if (activeVoice && !muted)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await FlushDeferredVoiceFragmentsIfNeededAsync(
+                        "newer_speech_discarded",
+                        expectedWatchdogGeneration: capturedGen).ConfigureAwait(false);
+                }
+                catch { }
+            });
+        }
+    }
+}

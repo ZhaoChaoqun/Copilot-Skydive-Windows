@@ -37,7 +37,7 @@ public sealed class ActiveTurnBargeInGuard
         "停", "停停", "停停停", "停下", "停一下", "停住", "停止", "别动", "不要动",
         "别发", "别发了", "别点", "别点了", "不要", "不要了", "不要发", "不要发了",
         "不要点", "不要点了", "不要做", "不要执行", "取消", "取消吧", "算了", "算了吧",
-        "暂停", "撤回", "撤销", "不用", "不用了",
+        "暂停", "撤回", "撤销", "不用", "不用了", "别删", "不要删", "别提交", "不要提交", "别按", "不要按",
         // English explicit stop / cancel / abort utterances
         "stop", "cancel", "abort", "nevermind", "dont", "donot", "pause", "undo", "forgetit"
     };
@@ -46,8 +46,23 @@ public sealed class ActiveTurnBargeInGuard
     [
         "停止", "停下", "停一", "停停", "停住", "停别", "停不要",
         "别动", "不要动", "别发", "别点", "不要发", "不要点", "不要继续",
+        "别删", "不要删", "别提交", "不要提交", "别按", "不要按", "别发送", "不要发送",
         "取消", "算了", "暂停", "不用了"
     ];
+
+    private static readonly HashSet<string> StandaloneBrakeExtras = new(StringComparer.Ordinal)
+    {
+        "不对", "错了", "不是", "别", "等一下", "等等", "等会", "等会儿", "不要继续",
+        "别发送", "不要发送", "别发送了", "不要发送了", "别发出去", "不要发出去", "别点那个", "不要点那个",
+        "别删了", "不要删了", "别提交了", "不要提交了",
+        "停别发", "停别发了", "停不要发", "停不要发了", "停一下吧",
+        "no", "nope", "wrong", "wait", "holdon", "stopnow", "stopit", "stopplease", "cancelthat"
+    };
+
+    private static readonly HashSet<string> StandaloneNegatedTrailingEn = new(StringComparer.Ordinal)
+    {
+        "it", "that", "this", "yet", "please"
+    };
 
     private static readonly HashSet<string> ShortCancelFirstWordsEn = new(StringComparer.Ordinal)
     {
@@ -95,7 +110,7 @@ public sealed class ActiveTurnBargeInGuard
     private static readonly HashSet<string> FillerTokensEn = new(StringComparer.Ordinal)
     {
         "um", "umm", "uh", "uhh", "er", "erm", "ah", "oh",
-        "hm", "hmm", "hmmm", "mm", "mhm",
+        "hm", "hmm", "hmmm", "mm", "mhm", "uhhuh",
         "yeah", "yep", "yup", "yes", "ok", "okay", "alright", "right", "sure",
         "so", "well", "like", "just", "and", "but", "then", "because"
     };
@@ -136,44 +151,92 @@ public sealed class ActiveTurnBargeInGuard
         return MatchesAfterStrippingInterjections(segments, MatchesCancelCore);
     }
 
-    public ActiveTurnBargeInDecision Evaluate(
-        string? transcript,
-        SpeechUtteranceMetrics? utteranceMetrics = null,
-        double? overrideActiveTurnMinPeakRms = null,
-        double? overrideMinUtterancePeakRms = null)
+    /// <summary>
+    /// Local cancellation consumes the utterance strictly when it is a standalone brake;
+    /// compound stop+redirect utterances (e.g. <c>"别发，改给玉林"</c>, <c>"不对，打开 Chrome"</c>,
+    /// <c>"cancel my meeting"</c>, <c>"停止播放音乐"</c>) are left intact for the model (PR #120).
+    /// </summary>
+    public static bool IsStandaloneBrake(List<string> segments)
     {
-        double effectiveMinPeakRms = Math.Max(0.0, overrideMinUtterancePeakRms ?? MinUtterancePeakRms);
-        double effectiveActiveMinPeakRms = Math.Max(0.0, overrideActiveTurnMinPeakRms ?? ActiveTurnMinPeakRms);
+        if (segments is null || segments.Count == 0)
+            return false;
 
-        List<string> segments = NormalizeSegments(transcript);
+        return MatchesAfterStrippingInterjections(segments, static (compact, _, words) =>
+        {
+            if (ExactCancelCommands.Contains(compact) || StandaloneBrakeExtras.Contains(compact))
+                return true;
+
+            int verbIndex;
+            if (words.Count > 0 && words[0] == "dont")
+                verbIndex = 1;
+            else if (words.Count > 1 && words[0] == "do" && words[1] == "not")
+                verbIndex = 2;
+            else
+                return false;
+
+            if (verbIndex >= words.Count || !CancelNegatedActionVerbsEn.Contains(words[verbIndex]))
+                return false;
+
+            return words.Count == verbIndex + 1 ||
+                   (words.Count == verbIndex + 2 && StandaloneNegatedTrailingEn.Contains(words[verbIndex + 1]));
+        });
+    }
+
+    public static bool IsStandaloneBrake(string? transcript) =>
+        IsStandaloneBrake(NormalizeSegments(transcript));
+
+    /// <summary>Server-side VAD can omit acoustic metrics; when present, peak RMS must be finite and >= base floor.</summary>
+    public bool AllowsBasePeak(double? peakRms)
+    {
+        if (peakRms is not { } rms)
+            return true;
+        return double.IsFinite(rms) && rms >= MinUtterancePeakRms;
+    }
+
+    /// <summary>
+    /// Shared single-pass evaluation used by both <see cref="Evaluate(string?, SpeechUtteranceMetrics?, double?, double?)"/>
+    /// and <see cref="VoiceRouter"/> (PR #120).
+    /// </summary>
+    public ActiveTurnBargeInDecision Evaluate(List<string> segments, double? peakRms, bool isBrake = false)
+    {
         if (segments.Count == 0)
             return ActiveTurnBargeInDecision.Ignore("empty_after_normalization");
 
-        string compact = string.Concat(segments);
-        string spaceJoined = string.Join(' ', segments);
-
-        bool isExplicitControl = IsExplicitControlCommand(compact, spaceJoined, segments);
-        bool isDirectional = DirectionalCommands.Contains(compact);
-
-        // Even explicit control / directional commands must stay above the base near-field floor
-        // when acoustic metrics are available so far-field ghost fragments cannot interrupt.
-        if (utteranceMetrics is not null && effectiveMinPeakRms > 0.0 && utteranceMetrics.PeakRms < effectiveMinPeakRms)
+        if (!AllowsBasePeak(peakRms))
             return ActiveTurnBargeInDecision.Ignore("far_field_ghost");
 
-        if (isExplicitControl)
+        string compact = string.Concat(segments);
+        string spaceJoined = string.Join(' ', segments);
+        if (isBrake || IsExplicitControlCommand(compact, spaceJoined, segments))
             return ActiveTurnBargeInDecision.Allow("explicit_control_command");
 
-        if (isDirectional)
+        if (DirectionalCommands.Contains(compact))
             return ActiveTurnBargeInDecision.Allow("directional_command");
 
-        // Non-command utterances during an active turn must satisfy the stricter active-turn near-field RMS floor.
-        if (utteranceMetrics is not null && effectiveActiveMinPeakRms > 0.0 && utteranceMetrics.PeakRms < effectiveActiveMinPeakRms)
+        if (peakRms is { } rms && ActiveTurnMinPeakRms > 0.0 && rms < ActiveTurnMinPeakRms)
             return ActiveTurnBargeInDecision.Ignore("low_energy_during_active_turn");
 
         if (IsFillerOnly(compact, segments))
             return ActiveTurnBargeInDecision.Ignore("filler_fragment");
 
         return ActiveTurnBargeInDecision.Allow("substantive_near_field");
+    }
+
+    public ActiveTurnBargeInDecision Evaluate(
+        string? transcript,
+        SpeechUtteranceMetrics? utteranceMetrics = null,
+        double? overrideActiveTurnMinPeakRms = null,
+        double? overrideMinUtterancePeakRms = null)
+    {
+        if (overrideActiveTurnMinPeakRms.HasValue || overrideMinUtterancePeakRms.HasValue)
+        {
+            return new ActiveTurnBargeInGuard(
+                overrideMinUtterancePeakRms ?? MinUtterancePeakRms,
+                overrideActiveTurnMinPeakRms ?? ActiveTurnMinPeakRms)
+                .Evaluate(NormalizeSegments(transcript), utteranceMetrics?.PeakRms);
+        }
+
+        return Evaluate(NormalizeSegments(transcript), utteranceMetrics?.PeakRms);
     }
 
     public static ActiveTurnBargeInDecision Evaluate(
@@ -184,7 +247,7 @@ public sealed class ActiveTurnBargeInGuard
         new ActiveTurnBargeInGuard(minUtterancePeakRms, activeTurnMinPeakRms)
             .Evaluate(transcript, utteranceMetrics);
 
-    private static List<string> NormalizeSegments(string? raw)
+    public static List<string> NormalizeSegments(string? raw)
     {
         var segments = new List<string>();
         if (string.IsNullOrWhiteSpace(raw))
@@ -433,14 +496,26 @@ public sealed class UnactedVoiceFragmentBuffer
         _entries.RemoveAll(e => (nowUtc - e.CapturedAtUtc).TotalSeconds > MaxWindowSeconds);
     }
 
-    public void Record(string rawText, DateTimeOffset capturedAtUtc, DateTimeOffset nowUtc, string? utteranceId = null)
+    public void Record(
+        string rawText,
+        DateTimeOffset capturedAtUtc,
+        DateTimeOffset nowUtc,
+        string? utteranceId = null,
+        bool allowCompoundRedirect = false)
     {
         PruneExpired(nowUtc);
         string trimmed = (rawText ?? string.Empty).Trim();
         if (trimmed.Length == 0)
             return;
-        if (ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmed))
+        if (allowCompoundRedirect)
+        {
+            if (ActiveTurnBargeInGuard.IsStandaloneBrake(trimmed))
+                return;
+        }
+        else if (ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmed))
+        {
             return;
+        }
         if ((nowUtc - capturedAtUtc).TotalSeconds > MaxWindowSeconds)
             return;
 
@@ -461,13 +536,17 @@ public sealed class UnactedVoiceFragmentBuffer
     public (string Prompt, int CoalescedCount, int DiscardedCount, IReadOnlyList<string> UtteranceIds) ComposePromptWithLineage(
         string rawLatestVoice,
         string? latestUtteranceId,
-        DateTimeOffset nowUtc)
+        DateTimeOffset nowUtc,
+        bool allowCompoundRedirect = false)
     {
         PruneExpired(nowUtc);
         string latest = (rawLatestVoice ?? string.Empty).Trim();
         string? cleanLatestUid = string.IsNullOrWhiteSpace(latestUtteranceId) ? null : latestUtteranceId.Trim();
 
-        if (ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(latest))
+        bool isCancel = allowCompoundRedirect
+            ? ActiveTurnBargeInGuard.IsStandaloneBrake(latest)
+            : ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(latest);
+        if (isCancel)
         {
             int discarded = _entries.Count;
             _entries.Clear();

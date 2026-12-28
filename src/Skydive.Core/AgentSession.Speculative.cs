@@ -7,28 +7,29 @@ public sealed partial class AgentSession
     private const string SpeculativeTriggerSourceTag = "speech_stopped";
 
     [Flags]
-    private enum SpeculativeUtteranceFlags
+    private enum VoiceUtteranceFlags
     {
         None = 0,
         Stopped = 1 << 0,
         Speculated = 1 << 1,
-        MismatchCounted = 1 << 2
+        MismatchCounted = 1 << 2,
+        Resolved = 1 << 3
     }
 
-    private sealed class SpeculativeUtteranceLedger
+    private sealed class VoiceUtteranceLedger
     {
         private const int MaxEntries = 64;
-        private readonly Dictionary<string, SpeculativeUtteranceFlags> _flags = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, VoiceUtteranceFlags> _flags = new(StringComparer.Ordinal);
         private readonly Queue<string> _order = new();
 
-        public bool Contains(string? id, SpeculativeUtteranceFlags flag)
+        public bool Contains(string? id, VoiceUtteranceFlags flag)
         {
             if (string.IsNullOrEmpty(id))
                 return false;
             return _flags.TryGetValue(id, out var existing) && (existing & flag) != 0;
         }
 
-        public bool Insert(string? id, SpeculativeUtteranceFlags flag)
+        public bool Insert(string? id, VoiceUtteranceFlags flag)
         {
             if (string.IsNullOrEmpty(id))
                 return false;
@@ -142,7 +143,7 @@ public sealed partial class AgentSession
     private ulong _speechStoppedWatchdogGeneration;
 
     private PendingSpeculativeTurn? _pendingSpeculativeTurn;
-    private readonly SpeculativeUtteranceLedger _speculativeUtteranceLedger = new();
+    private readonly VoiceUtteranceLedger _voiceUtteranceLedger = new();
     private int _speculativeMismatchStreak;
     private double? _speculativeMismatchCooldownUntil;
     private CancellationTokenSource? _speculativePromotionCts;
@@ -294,6 +295,8 @@ public sealed partial class AgentSession
 
     public void OnVoiceSessionStarted()
     {
+        ClearAllPartialBrakes(markResolved: false);
+        ReleaseVoiceHolds(discard: true);
         CancelSpeechStoppedWatchdog();
         DiscardPendingSpeculative(reason: "cancelled");
         ResetSpeculativeMismatchBackoff();
@@ -327,6 +330,8 @@ public sealed partial class AgentSession
 
         if (isMuted)
         {
+            ClearAllPartialBrakes(markResolved: true);
+            ReleaseVoiceHolds(discard: true);
             CancelSpeechStoppedWatchdog();
             DiscardPendingSpeculative(reason: "cancelled");
             CancelSpeculativePromotionInFlight();
@@ -339,6 +344,8 @@ public sealed partial class AgentSession
     public void OnVoiceDisconnected(string reason)
     {
         _ = reason;
+        ClearAllPartialBrakes(markResolved: true);
+        ReleaseVoiceHolds(discard: true);
         CancelSpeechStoppedWatchdog();
         DiscardPendingSpeculative(reason: "cancelled");
         ResetSpeculativeMismatchBackoff();
@@ -367,6 +374,17 @@ public sealed partial class AgentSession
         bool belongsToActive = false;
         bool activeVoice = false;
         bool muted = false;
+
+        // PR #120: Fail closed when a transcription error arrives while any voice hold exists
+        // (scoped to correlated UID if known, or fail closed without guessing UID if uncorrelated!).
+        if (normalizedItemId is not null && HasVoiceHold(normalizedItemId))
+        {
+            _ = Task.Run(() => FailClosedHoldAsync(normalizedItemId, "transcription_error"));
+        }
+        else if (normalizedItemId is null && HasAnyVoiceHolds())
+        {
+            _ = Task.Run(() => FailClosedHoldAsync(null, "uncorrelated_transcription_error"));
+        }
 
         lock (_voiceStateGate)
         {
@@ -479,16 +497,25 @@ public sealed partial class AgentSession
         CancellationTokenSource? watchdogToCancel;
         bool shouldClearHud = false;
         string? assignedTelemetryUid = null;
+        bool shouldHoldCommit = false;
+
+        string? incomingCleanUid = string.IsNullOrWhiteSpace(utteranceId) ? null : utteranceId.Trim();
+        // PR #120: Clear one-shot anonymous partial brake immediately on a new onset while preserving
+        // UID/itemId-keyed pending partial-brake revisions across newer speech onsets.
+        lock (_voiceStateGate)
+            _hasAnonymousPartialBrake = false;
+        if (incomingCleanUid is not null && IsUtteranceResolved(incomingCleanUid))
+            return;
 
         lock (_voiceStateGate)
         {
             if (!_voiceSessionActive || _voiceMuted)
                 return;
             watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
-            assignedTelemetryUid = !string.IsNullOrWhiteSpace(utteranceId)
-                ? utteranceId.Trim()
-                : _telemetry.AllocateUtteranceId();
-            if (!HasActiveTurn && !IsPromotingSpeculative)
+            assignedTelemetryUid = incomingCleanUid ?? _telemetry.AllocateUtteranceId();
+            bool turnBusy = HasActiveTurn || IsPromotingSpeculative;
+            shouldHoldCommit = turnBusy;
+            if (!turnBusy)
             {
                 bool preemptedAwaitingFinal = _awaitingVoiceUtteranceFinal;
                 bool preemptedPriorUtterance = preemptedAwaitingFinal || _voiceUtteranceActive;
@@ -518,11 +545,15 @@ public sealed partial class AgentSession
             }
         }
 
+        if (shouldHoldCommit && !string.IsNullOrEmpty(assignedTelemetryUid))
+            HoldVoiceCommit(assignedTelemetryUid, timeoutSeconds: 90.0);
+
         if (!string.IsNullOrEmpty(assignedTelemetryUid))
         {
             _telemetry.RecordEvent("voice.speech_started", Snapshot.TurnId, new Dictionary<string, object?>
             {
-                ["utterance_id"] = assignedTelemetryUid
+                ["utterance_id"] = assignedTelemetryUid,
+                ["has_active_turn"] = shouldHoldCommit
             });
         }
 
@@ -705,12 +736,28 @@ public sealed partial class AgentSession
             explicitVoiceFragments: claimedFragments).ConfigureAwait(false);
     }
 
-    public void OnVoicePartialTranscript(string text, string? itemId = null)
+    public void OnVoicePartialTranscript(
+        string text,
+        string? itemId = null,
+        SpeechUtteranceMetrics? utteranceMetrics = null)
     {
-        if (HasActiveTurn || IsPromotingSpeculative)
-            return;
-
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false) ||
+            (normalizedItemId is not null && IsUtteranceResolved(normalizedItemId)))
+        {
+            return;
+        }
+
+        if (HasActiveTurn || IsPromotingSpeculative)
+        {
+            bool activeAndUnmuted;
+            lock (_voiceStateGate)
+                activeAndUnmuted = _voiceSessionActive && !_voiceMuted;
+            if (activeAndUnmuted)
+                CheckPartialBrake(text, utteranceMetrics, uid: normalizedItemId, itemId: normalizedItemId);
+            return;
+        }
+
         lock (_voiceStateGate)
         {
             if (!_voiceSessionActive || _voiceMuted)
@@ -749,11 +796,23 @@ public sealed partial class AgentSession
         SpeechUtteranceMetrics? utteranceMetrics = null,
         string? itemId = null)
     {
-        _ = utteranceMetrics;
-        if (HasActiveTurn || IsPromotingSpeculative)
-            return;
-
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false) ||
+            (normalizedItemId is not null && IsUtteranceResolved(normalizedItemId)))
+        {
+            return;
+        }
+
+        if (HasActiveTurn || IsPromotingSpeculative)
+        {
+            bool activeAndUnmuted;
+            lock (_voiceStateGate)
+                activeAndUnmuted = _voiceSessionActive && !_voiceMuted;
+            if (activeAndUnmuted)
+                CheckPartialBrake(text, utteranceMetrics, uid: normalizedItemId, itemId: normalizedItemId);
+            return;
+        }
+
         lock (_voiceStateGate)
         {
             if (!_voiceSessionActive || _voiceMuted)
@@ -792,6 +851,12 @@ public sealed partial class AgentSession
     {
         string currentPartial;
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false) ||
+            (normalizedItemId is not null && IsUtteranceResolved(normalizedItemId)))
+        {
+            return;
+        }
+
         string? stoppedTelemetryUid = null;
         bool shouldTransition;
         bool isDuplicateUtterance = false;
@@ -813,7 +878,11 @@ public sealed partial class AgentSession
             if (!string.IsNullOrEmpty(duplicateCandidateUid))
             {
                 lock (_speculativeGate)
-                    isDuplicateUtterance = _speculativeUtteranceLedger.Contains(duplicateCandidateUid, SpeculativeUtteranceFlags.Stopped);
+                {
+                    if (_voiceUtteranceLedger.Contains(duplicateCandidateUid, VoiceUtteranceFlags.Resolved))
+                        return;
+                    isDuplicateUtterance = _voiceUtteranceLedger.Contains(duplicateCandidateUid, VoiceUtteranceFlags.Stopped);
+                }
                 if (isDuplicateUtterance)
                 {
                     duplicateUid = duplicateCandidateUid;
@@ -860,7 +929,7 @@ public sealed partial class AgentSession
                     if (!string.IsNullOrEmpty(stoppedTelemetryUid))
                     {
                         lock (_speculativeGate)
-                            _speculativeUtteranceLedger.Insert(stoppedTelemetryUid, SpeculativeUtteranceFlags.Stopped);
+                            _voiceUtteranceLedger.Insert(stoppedTelemetryUid, VoiceUtteranceFlags.Stopped);
                     }
                     currentPartial = _transcriptBuffer;
                 }
@@ -878,12 +947,23 @@ public sealed partial class AgentSession
         {
             _telemetry.RecordEvent("voice.speech_stopped", Snapshot.TurnId, new Dictionary<string, object?>
             {
-                ["utterance_id"] = stoppedTelemetryUid
+                ["utterance_id"] = stoppedTelemetryUid,
+                ["has_active_turn"] = !shouldTransition
             });
         }
 
         if (!shouldTransition)
+        {
+            // PR #120: Refresh commit barrier deadline on active-turn speech_stopped using configured final timeout (fallback 35s).
+            if (!string.IsNullOrEmpty(stoppedTelemetryUid) && (HasActiveTurn || IsPromotingSpeculative))
+            {
+                double holdTimeout = double.IsFinite(SpeechStoppedFinalTimeoutSeconds) && SpeechStoppedFinalTimeoutSeconds > 0.0
+                    ? SpeechStoppedFinalTimeoutSeconds
+                    : 35.0;
+                HoldVoiceCommit(stoppedTelemetryUid, holdTimeout);
+            }
             return;
+        }
 
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = _monotonicNowProvider();
@@ -1095,6 +1175,23 @@ public sealed partial class AgentSession
         bool muted = false;
         ulong capturedGen = 0;
 
+        if (normUtt is not null)
+            MarkUtteranceResolved(normUtt);
+        _ = MatchPartialBrake(normUtt, normItem, consume: true);
+
+        if (normUtt is not null && HasVoiceHold(normUtt))
+        {
+            // PR #120: Authoritative per-utterance ASR deadline expired while a commit-risk action may be
+            // held for this utterance — fail closed WITHOUT marking unrelated younger holds `.Resolved`!
+            _telemetry.RecordEvent("voice.commit_barrier_timeout", Snapshot.TurnId, new Dictionary<string, object?>
+            {
+                ["utterance_id"] = normUtt,
+                ["reason"] = "asr_commit_timed_out"
+            });
+            _ = Task.Run(() => FailClosedHoldAsync(normUtt, "asr_commit_timed_out"));
+            return;
+        }
+
         lock (_voiceStateGate)
         {
             if (normUtt is not null)
@@ -1195,6 +1292,95 @@ public sealed partial class AgentSession
         string text = rawText ?? string.Empty;
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
 
+        // 0. PR #120: Partial-brake revised-Final promotion (must run BEFORE cancelled/superseded filtering!).
+        // A stop prefix ("不要" / "不对") may have triggered an instant local partial brake and then grown into
+        // a compound redirect ("不要太快" / "不对，打开 Chrome"). Never revive the old plan; route cleanly!
+        if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: true))
+        {
+            if (normalizedItemId is not null)
+            {
+                MarkUtteranceResolved(normalizedItemId);
+                lock (_voiceStateGate)
+                    RecordStoppedOrSupersededUtteranceIdLocked(normalizedItemId);
+                ReleaseVoiceHold(normalizedItemId);
+            }
+
+            string revisedTrimmed = text.Trim();
+            bool mutedNow;
+            bool newerSpeechActive;
+            lock (_voiceStateGate)
+            {
+                mutedNow = _voiceMuted;
+                newerSpeechActive = (_voiceUtteranceActive || _awaitingVoiceUtteranceFinal) &&
+                                    normalizedItemId is not null &&
+                                    !string.IsNullOrEmpty(_activeVoiceTelemetryUtteranceId) &&
+                                    !string.Equals(normalizedItemId, _activeVoiceTelemetryUtteranceId, StringComparison.Ordinal);
+            }
+
+            if (revisedTrimmed.Length > 0 && !mutedNow)
+            {
+                var router = CreateVoiceRouter();
+                if (HasActiveTurn || IsPromotingSpeculative)
+                {
+                    DiscardPendingSpeculative(reason: "cancelled");
+                    bool unacted;
+                    lock (_turnControlGate)
+                        unacted = IsPromotingSpeculative || IsActiveTurnUnactedVoiceLocked(_activeTurn);
+                    VoiceRouteDecision route = router.Route(revisedTrimmed, utteranceMetrics, unacted);
+                    if (route.Kind == VoiceRouteDecisionKind.Steer)
+                    {
+                        _ = EnqueueSteering(revisedTrimmed, normalizedItemId ?? _telemetry.AllocateUtteranceId());
+                    }
+                    else if (route.Kind == VoiceRouteDecisionKind.Merge)
+                    {
+                        return await SubmitTurnCoreAsync(
+                            revisedTrimmed,
+                            fromVoice: true,
+                            ct,
+                            promotedSpeculative: null,
+                            forceFreshCapture: false,
+                            voiceUtteranceId: normalizedItemId,
+                            allowCompoundRedirect: true).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    VoiceRouteDecision route = router.Route(revisedTrimmed, utteranceMetrics, unacted: false);
+                    if (route.Kind is VoiceRouteDecisionKind.Steer or VoiceRouteDecisionKind.Merge)
+                    {
+                        if (newerSpeechActive)
+                        {
+                            lock (_turnControlGate)
+                            {
+                                DateTimeOffset now = _clock();
+                                _unactedVoiceBuffer.Record(revisedTrimmed, now, now, normalizedItemId, allowCompoundRedirect: true);
+                                _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
+                            }
+                            DiscardPendingSpeculative(reason: "cancelled");
+                        }
+                        else
+                        {
+                            return await SubmitTurnCoreAsync(
+                                revisedTrimmed,
+                                fromVoice: true,
+                                ct,
+                                promotedSpeculative: null,
+                                forceFreshCapture: false,
+                                voiceUtteranceId: normalizedItemId,
+                                allowCompoundRedirect: true).ConfigureAwait(false);
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        if (normalizedItemId is not null && IsUtteranceResolved(normalizedItemId))
+        {
+            ReleaseVoiceHold(normalizedItemId);
+            return null;
+        }
+
         // 1. Check item_id-scoped or anonymous cancelled-utterance drop FIRST.
         bool wasCancelledUtterance = false;
         bool wasAlreadySuperseded = false;
@@ -1274,6 +1460,11 @@ public sealed partial class AgentSession
         // 2. Empty / whitespace final completion (PR #53 Hygiene Fix #2 + PR #86 preempted empty guard & deferred flush).
         if (finalPrompt.Length == 0)
         {
+            if (normalizedItemId is not null)
+            {
+                MarkUtteranceResolved(normalizedItemId);
+                ReleaseVoiceHold(normalizedItemId);
+            }
             bool belongsToActiveUtterance;
             bool activeVoice;
             bool muted;
@@ -1436,36 +1627,84 @@ public sealed partial class AgentSession
         }
         TryCancel(matchedWatchdog);
 
-        // 4. Active-turn barge-in guard (PR #39).
-        if (HasActiveTurn)
+        // 4. Active-turn cooperative voice router: Ignore / Brake / Merge / Steer (PR #39 + PR #120).
+        if (HasActiveTurn || IsPromotingSpeculative)
         {
+            if (normalizedItemId is not null)
+                MarkUtteranceResolved(normalizedItemId);
             DiscardPendingSpeculative(reason: "cancelled");
-            var bargeInGuard = new ActiveTurnBargeInGuard(_options.VadMinUtterancePeakRms, _options.VadActiveTurnMinPeakRms);
-            var decision = bargeInGuard.Evaluate(finalPrompt, utteranceMetrics);
-            if (!decision.ShouldAllow)
+            bool unacted;
+            lock (_turnControlGate)
+                unacted = IsPromotingSpeculative || IsActiveTurnUnactedVoiceLocked(_activeTurn);
+
+            var router = CreateVoiceRouter();
+            VoiceRouteDecision route = router.Route(finalPrompt, utteranceMetrics, unacted);
+            switch (route.Kind)
             {
-                ClearPrefetchedFrame();
-                var ignoreFields = new Dictionary<string, object?>
+                case VoiceRouteDecisionKind.Ignore:
                 {
-                    ["reason"] = decision.Reason,
-                    ["text_preview"] = finalPrompt.Length > 80 ? finalPrompt[..80] : finalPrompt
-                };
-                if (utteranceMetrics is { } m)
-                {
-                    ignoreFields["peak_rms"] = Math.Round(m.PeakRms, 4);
-                    ignoreFields["mean_rms"] = Math.Round(m.MeanRms, 4);
-                    ignoreFields["duration_ms"] = Math.Round(m.SpeechDurationMs, 1);
+                    ClearPrefetchedFrame();
+                    var ignoreFields = new Dictionary<string, object?>
+                    {
+                        ["reason"] = route.IgnoreReason ?? "ignored",
+                        ["text_preview"] = finalPrompt.Length > 80 ? finalPrompt[..80] : finalPrompt
+                    };
+                    if (utteranceMetrics is { } m)
+                    {
+                        ignoreFields["peak_rms"] = Math.Round(m.PeakRms, 4);
+                        ignoreFields["mean_rms"] = Math.Round(m.MeanRms, 4);
+                        ignoreFields["duration_ms"] = Math.Round(m.SpeechDurationMs, 1);
+                    }
+                    _telemetry.RecordEvent("voice.barge_in_ignored", Snapshot.TurnId, ignoreFields);
+                    ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
+                    return null;
                 }
-                _telemetry.RecordEvent("voice.barge_in_ignored", Snapshot.TurnId, ignoreFields);
-                return null;
+
+                case VoiceRouteDecisionKind.Brake:
+                {
+                    ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
+                    await InterruptInternalAsync("voice_brake", discardSpeechHolds: false).ConfigureAwait(false);
+                    return null;
+                }
+
+                case VoiceRouteDecisionKind.Steer:
+                {
+                    // Yield the active plan FIRST so releasing the hold can never race a queued commit-risk action!
+                    bool steered = EnqueueSteering(finalPrompt, immutableTelemetryUid);
+                    ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
+                    if (steered)
+                        return null;
+                    // Active turn finished just before EnqueueSteering — fall through cleanly to submit as new turn!
+                    return await SubmitTurnCoreAsync(
+                        finalPrompt,
+                        fromVoice: true,
+                        ct,
+                        promotedSpeculative: null,
+                        forceFreshCapture: false,
+                        voiceUtteranceId: immutableTelemetryUid,
+                        allowCompoundRedirect: true).ConfigureAwait(false);
+                }
+
+                case VoiceRouteDecisionKind.Merge:
+                default:
+                {
+                    ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
+                    return await SubmitTurnCoreAsync(
+                        finalPrompt,
+                        fromVoice: true,
+                        ct,
+                        promotedSpeculative: null,
+                        forceFreshCapture: false,
+                        voiceUtteranceId: immutableTelemetryUid,
+                        allowCompoundRedirect: true).ConfigureAwait(false);
+                }
             }
-            return await SubmitTurnCoreAsync(
-                finalPrompt,
-                fromVoice: true,
-                ct,
-                promotedSpeculative: null,
-                forceFreshCapture: false,
-                voiceUtteranceId: immutableTelemetryUid).ConfigureAwait(false);
+        }
+
+        if (normalizedItemId is not null)
+        {
+            MarkUtteranceResolved(normalizedItemId);
+            ReleaseVoiceHold(normalizedItemId);
         }
 
         // 5. Idle noise-final drop (punctuation-only etc.) — clear noise B's telemetry UID before flushing
@@ -1585,7 +1824,7 @@ public sealed partial class AgentSession
             _pendingAnonymousPreemptedFinalCount = 0;
         }
         lock (_speculativeGate)
-            _speculativeUtteranceLedger.Clear();
+            _voiceUtteranceLedger.Clear();
         lock (_turnControlGate)
             _hasDeferredPreemptedVoiceFragments = false;
     }
@@ -1700,7 +1939,7 @@ public sealed partial class AgentSession
                 {
                     if (requestDispatched &&
                         (string.IsNullOrEmpty(resolvedUid) ||
-                         _speculativeUtteranceLedger.Insert(resolvedUid, SpeculativeUtteranceFlags.MismatchCounted)))
+                         _voiceUtteranceLedger.Insert(resolvedUid, VoiceUtteranceFlags.MismatchCounted)))
                     {
                         _speculativeMismatchStreak++;
                         if (_speculativeMismatchStreak >= 2)
@@ -1828,7 +2067,7 @@ public sealed partial class AgentSession
         {
             bool alreadySpeculated;
             lock (_speculativeGate)
-                alreadySpeculated = _speculativeUtteranceLedger.Contains(resolvedUid, SpeculativeUtteranceFlags.Speculated);
+                alreadySpeculated = _voiceUtteranceLedger.Contains(resolvedUid, VoiceUtteranceFlags.Speculated);
             if (alreadySpeculated)
             {
                 RecordSpeculativeSkipped("duplicate_utterance", resolvedUid);
@@ -1939,7 +2178,7 @@ public sealed partial class AgentSession
             lock (_speculativeGate)
             {
                 if (!string.IsNullOrEmpty(resolvedUid) &&
-                    !_speculativeUtteranceLedger.Insert(resolvedUid, SpeculativeUtteranceFlags.Speculated))
+                    !_voiceUtteranceLedger.Insert(resolvedUid, VoiceUtteranceFlags.Speculated))
                 {
                     launchCts.Dispose();
                     return;

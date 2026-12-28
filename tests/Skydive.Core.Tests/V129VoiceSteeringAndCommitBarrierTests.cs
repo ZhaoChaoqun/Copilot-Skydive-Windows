@@ -1,0 +1,668 @@
+using System.Collections.Concurrent;
+
+namespace Skydive.Core.Tests;
+
+/// <summary>
+/// Comprehensive verification suite for v1.29.0 (macOS PR #120):
+/// - VoiceCommitRisk (Windows VK/modifier/click/mouse-hold/multiline/Calculator '=' classification; release NEVER gated)
+/// - VoiceRouter &amp; ActiveTurnBargeInGuard.IsStandaloneBrake (soft-brake 0.015 vs active 0.024, compound stop+redirect preserved)
+/// - SteeringInbox (provisional InFlight across consecutive rollbacks, strict versioned generation ACK)
+/// - EffectLedger (4 isolated bounded buckets: cancelled tails never evict confirmedExecuted or dispatchedOutcomeUnknown)
+/// - ExecutionPermit (atomic Hold/Release/YieldPlan/Revoke, WithheldBeforeDispatchException, async WaitForCommitAsync)
+/// - PersistentVoiceClient typed SpeechDiscardReason (benign vs failure classification, partial RMS propagation)
+/// - End-to-end AgentSession G1-G6 + negative-control tests (hold/benign release, fail-closed ASR error, cooperative
+///   steering yield with [EffectLedger], partial brake + compound Final promotion + one-shot anonymous brake,
+///   scoped surviving younger holds on older timeout, mute focus-drift preservation, and live focus drift abort).
+/// </summary>
+internal static class V129VoiceSteeringAndCommitBarrierTests
+{
+    public static async Task RunAsync(Action<bool, string> check)
+    {
+        TestVoiceCommitRisk(check);
+        TestVoiceRouterAndStandaloneBrake(check);
+        TestSteeringInboxAndEffectLedger(check);
+        await TestExecutionPermitAsync(check);
+        await TestPersistentVoiceClientTypedDiscardAndPartialMetricsAsync(check);
+        await TestG1HoldAndBenignShortBurstReleaseAsync(check);
+        await TestG2FailClosedOnServerErrorAndCommitFailedAsync(check);
+        await TestG3CooperativeSteeringYieldAndEffectLedgerAsync(check);
+        await TestG4PartialBrakeAndCompoundFinalPromotionAsync(check);
+        await TestG5ScopedSurvivingHoldsAndMuteFocusDriftAsync(check);
+        await TestG6FocusDriftDuringVoiceHoldAbortsCommitAsync(check);
+    }
+
+    private static void TestVoiceCommitRisk(Action<bool, string> check)
+    {
+        check(VoiceCommitRisk.RequiresBarrier(new ClickAction("left")),
+            "v1.29 PR#120: primary left click requires commit barrier");
+        check(!VoiceCommitRisk.RequiresBarrier(new ClickAction("right")),
+            "v1.29 PR#120: right click does NOT require commit barrier");
+        check(VoiceCommitRisk.RequiresBarrier(new HoldAction("left")),
+            "v1.29 PR#120: primary mouse hold requires commit barrier");
+        check(VoiceCommitRisk.RequiresBarrier(new HoldAction("primary")),
+            "v1.29 PR#120: primary mouse alias hold requires commit barrier");
+        check(!VoiceCommitRisk.RequiresBarrier(new ReleaseAction()),
+            "v1.29 PR#120: ReleaseAction is NEVER gated");
+        check(VoiceCommitRisk.RequiresBarrier(new PressKeysAction("return", 1)) &&
+              VoiceCommitRisk.RequiresBarrier(new PressKeysAction("enter", 1)) &&
+              VoiceCommitRisk.RequiresBarrier(new PressKeysAction("backspace", 1)) &&
+              VoiceCommitRisk.RequiresBarrier(new PressKeysAction("delete", 1)),
+            "v1.29 PR#120: Return/Enter/Backspace/Delete require commit barrier");
+        check(VoiceCommitRisk.RequiresBarrier(new HotkeyAction("alt+s")) &&
+              VoiceCommitRisk.RequiresBarrier(new HotkeyAction("ctrl+shift+d")) &&
+              VoiceCommitRisk.RequiresBarrier(new HotkeyAction("ctrl+enter")),
+            "v1.29 PR#120: Alt+S, Ctrl+Shift+D, and Ctrl+Enter require commit barrier");
+        check(VoiceCommitRisk.RequiresBarrier(new PressKeysAction("s", 1), heldInputs: ["alt"]) &&
+              VoiceCommitRisk.RequiresBarrier(new PressKeysAction("d", 1), heldInputs: ["ctrl", "shift"]),
+            "v1.29 PR#120: held modifier + s/d combines into commit-risk chord");
+        check(!VoiceCommitRisk.RequiresBarrier(new PressKeysAction("a", 1)) &&
+              !VoiceCommitRisk.RequiresBarrier(new HotkeyAction("ctrl+c")) &&
+              !VoiceCommitRisk.RequiresBarrier(new MoveAction(100, 100, false, false, false)),
+            "v1.29 PR#120: non-destructive keys/copy/move do NOT require commit barrier");
+        check(VoiceCommitRisk.RequiresBarrier(new TextAction("line1\nline2")) &&
+              VoiceCommitRisk.RequiresBarrier(new TextAction("12+34="), activeAppName: "CalculatorApp") &&
+              !VoiceCommitRisk.RequiresBarrier(new TextAction("12+34="), activeAppName: "Notepad"),
+            "v1.29 PR#120: multiline text and Calculator '=' require commit barrier while Notepad '=' does not");
+    }
+
+    private static void TestVoiceRouterAndStandaloneBrake(Action<bool, string> check)
+    {
+        var guard = new ActiveTurnBargeInGuard(minUtterancePeakRms: 0.015, activeTurnMinPeakRms: 0.024);
+        var router = new VoiceRouter(guard);
+
+        var softMetrics = new SpeechUtteranceMetrics(PeakRms: 0.018, MeanRms: 0.010, SpeechDurationMs: 300, FrameCount: 15);
+        var strongMetrics = new SpeechUtteranceMetrics(PeakRms: 0.032, MeanRms: 0.018, SpeechDurationMs: 500, FrameCount: 25);
+        var farFieldMetrics = new SpeechUtteranceMetrics(PeakRms: 0.008, MeanRms: 0.004, SpeechDurationMs: 300, FrameCount: 15);
+
+        // Standalone brakes pass at soft-brake 0.015 floor; ordinary steering requires active 0.024 floor.
+        check(router.Route("别发", softMetrics, unacted: false) == VoiceRouteDecision.Brake &&
+              router.Route("停", softMetrics, unacted: false) == VoiceRouteDecision.Brake &&
+              router.Route("don't send it", softMetrics, unacted: false) == VoiceRouteDecision.Brake &&
+              router.Route("别发", farFieldMetrics, unacted: false).Kind == VoiceRouteDecisionKind.Ignore,
+            "v1.29 PR#120: standalone brake uses 0.015 soft floor and rejects far-field ghosts");
+
+        check(router.Route("打开设置", softMetrics, unacted: false).Kind == VoiceRouteDecisionKind.Ignore &&
+              router.Route("打开设置", strongMetrics, unacted: false) == VoiceRouteDecision.Steer &&
+              router.Route("打开设置", strongMetrics, unacted: true) == VoiceRouteDecision.Merge,
+            "v1.29 PR#120: non-brake speech enforces 0.024 active floor and splits Steer vs Merge by unacted flag");
+
+        // Compound stop+redirect MUST NEVER be swallowed as a standalone brake!
+        check(router.Route("别发，改给玉林", strongMetrics, unacted: false) == VoiceRouteDecision.Steer &&
+              router.Route("不对，打开 Chrome", strongMetrics, unacted: false) == VoiceRouteDecision.Steer &&
+              router.Route("cancel my meeting", strongMetrics, unacted: false) == VoiceRouteDecision.Steer &&
+              router.Route("停止播放音乐", strongMetrics, unacted: false) == VoiceRouteDecision.Steer &&
+              router.Route("不要太快", strongMetrics, unacted: false) == VoiceRouteDecision.Steer,
+            "v1.29 PR#120: compound stop+redirect and pacing utterances route to Steer, never standalone Brake");
+
+        check(router.ShouldBrakePartial("别发", softMetrics) &&
+              !router.ShouldBrakePartial("别发", farFieldMetrics) &&
+              !router.ShouldBrakePartial("别发，改给玉林", strongMetrics) &&
+              !router.ShouldBrakePartial("打开 Chrome", strongMetrics),
+            "v1.29 PR#120: ShouldBrakePartial admits ONLY standalone brakes above base RMS floor");
+    }
+
+    private static void TestSteeringInboxAndEffectLedger(Action<bool, string> check)
+    {
+        // SteeringInbox: provisional InFlight survives consecutive rollbacks and requires exact generation ACK!
+        var inbox = new SteeringInbox();
+        check(inbox.Enqueue(new SteeringInboxItem("u1", "改成发给玉林")) &&
+              !inbox.Enqueue(new SteeringInboxItem("u1", "duplicate ignored")),
+            "v1.29 PR#120: SteeringInbox deduplicates by utterance ID");
+
+        var gen1 = inbox.Deliver(forGeneration: 10);
+        check(gen1.Count == 1 && inbox.InFlightGeneration == 10 && !inbox.HasPending,
+            "v1.29 PR#120: Deliver moves pending to InFlight bound to generation 10");
+
+        // Untagged null or mismatched generation MUST NOT ack versioned InFlight!
+        check(inbox.Acknowledge(forGeneration: null) is null &&
+              inbox.Acknowledge(forGeneration: 9) is null &&
+              inbox.InFlight.Count == 1,
+            "v1.29 PR#120: untagged/mismatched generation cannot acknowledge versioned InFlight steering");
+
+        // Rollback + second steering arrives -> both combine on generation 11!
+        inbox.Enqueue(new SteeringInboxItem("u2", "再加一句晚上见"));
+        var gen2 = inbox.Deliver(forGeneration: 11);
+        check(gen2.Count == 2 && inbox.InFlightGeneration == 11,
+            "v1.29 PR#120: rollback preserves unacknowledged u1 and merges u2 on generation 11");
+
+        string? acked = inbox.Acknowledge(forGeneration: 11);
+        check(acked == "改成发给玉林\n再加一句晚上见" && inbox.IsEmpty && inbox.HasSteered,
+            "v1.29 PR#120: exact generation 11 ACK clears InFlight and preserves HasSteered");
+
+        // EffectLedger: 4 isolated bounded buckets so 50 cancelled commands NEVER evict confirmed or unknown receipts!
+        var ledger = new EffectLedger(maxEntriesPerBucket: 4);
+        ledger.RecordExecuted("click(100,200)", isExternalAction: true, isVisualAction: false);
+        ledger.RecordDispatchedOutcomeUnknown("press return", isExternalAction: true, isVisualAction: false);
+        ledger.RecordFailed("hotkey alt+s", isExternalAction: true, isVisualAction: false);
+        for (int i = 0; i < 12; i++)
+            ledger.RecordCancelled($"move({i},0)", isExternalAction: false, isVisualAction: false);
+
+        string summary = ledger.BuildSummary();
+        check(ledger.ConfirmedCount == 1 &&
+              ledger.ConfirmedEntries.Count == 1 &&
+              ledger.UnknownOutcomeEntries.Count == 1 &&
+              ledger.CancelledCount == 12 &&
+              ledger.CancelledEntries.Count == 4 &&
+              ledger.HasExternalSideEffect &&
+              summary.Contains("Confirmed executed (1): click(100,200)", StringComparison.Ordinal) &&
+              summary.Contains("Dispatched outcome unknown", StringComparison.Ordinal) &&
+              summary.Contains("Cancelled/unexecuted: 12", StringComparison.Ordinal),
+            "v1.29 PR#120: EffectLedger isolates 4 bounded buckets so cancelled tails never evict confirmed/unknown receipts");
+    }
+
+    private static async Task TestExecutionPermitAsync(Action<bool, string> check)
+    {
+        var permit = new ExecutionPermit();
+        using var scope = ExecutionPermit.PushCurrent(permit);
+
+        // Open allows both commit and non-commit
+        int ran = 0;
+        ExecutionPermit.Post(commit: true, () => ran++);
+        permit.Hold();
+
+        // Held blocks commit-risk with WithheldBeforeDispatchException, allows non-commit!
+        bool withheldThrown = false;
+        try { ExecutionPermit.Post(commit: true, () => ran++); }
+        catch (WithheldBeforeDispatchException) { withheldThrown = true; }
+        ExecutionPermit.Post(commit: false, () => ran++);
+
+        // Async WaitForCommitAsync suspends while Held and wakes true upon Release()
+        Task<bool> waitTask = permit.WaitForCommitAsync();
+        await Task.Delay(20);
+        bool suspendedWhileHeld = !waitTask.IsCompleted;
+        permit.Release();
+        bool resumedOpen = await waitTask.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Revoked throws VoiceSupersededInputException even for non-commit and WaitForCommitAsync returns false
+        permit.Revoke();
+        bool supersededThrown = false;
+        try { ExecutionPermit.Post(commit: false, () => ran++); }
+        catch (VoiceSupersededInputException) { supersededThrown = true; }
+        bool waitAfterRevoke = await permit.WaitForCommitAsync();
+
+        check(ran == 2 && withheldThrown && suspendedWhileHeld && resumedOpen && supersededThrown && !waitAfterRevoke,
+            "v1.29 PR#120: ExecutionPermit enforces atomic Hold/Release/Revoke with async non-blocking WaitForCommitAsync");
+    }
+
+    private static async Task TestPersistentVoiceClientTypedDiscardAndPartialMetricsAsync(Action<bool, string> check)
+    {
+        var discards = new List<(string? Uid, SpeechDiscardReason Reason)>();
+        SpeechUtteranceMetrics? deltaMetricsObserved = null;
+        double now = 10.0;
+
+        // 1. Direct mode: short burst -> ShortBurst (AllowsCommitRelease == true), far-field -> FarField (true),
+        //    ClearAudioBuffer -> Cleared (true), server transcription.failed -> ServerError (false)
+        using var client = new PersistentVoiceClient(
+            vadConfiguration: new HybridVadConfiguration
+            {
+                SpeechStartThreshold = 0.015,
+                MinOnsetFrames = 1,
+                MinSpeechMs = 240,
+                MinUtterancePeakRms = 0.030,
+                SilenceDurationMs = 120,
+                EarlySmartTurnMinSilenceMs = 0
+            },
+            turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
+            outboundSenderOverride: _ => { },
+            nowProvider: () => now);
+        await client.ConnectDirectAsync();
+        client.HandleServerEventJson("""{"type":"session.updated"}""");
+        client.SpeechDiscarded += (uid, reason) => discards.Add((uid, reason));
+        client.DeltaWithMetricsReceived += (_, _, metrics) => deltaMetricsObserved = metrics;
+
+        // Feed 1 loud frame (20ms < 240ms minSpeechMs) then 200ms silence -> ShortBurst
+        byte[] loudFrame = BuildPcm16Sine(amplitude: 3000, durationMs: 20);
+        byte[] quietFrame = new byte[960]; // 20ms silence at 24kHz PCM16
+        await client.AppendAudioPcm16Async(loudFrame);
+        now += 0.02;
+        for (int i = 0; i < 8; i++)
+        {
+            await client.AppendAudioPcm16Async(quietFrame);
+            now += 0.02;
+        }
+
+        // Feed 15 moderate frames (300ms >= 240ms, RMS ~0.022 >= 0.015 start threshold & < 0.030 far-field floor) then silence -> FarField
+        byte[] farFrame = BuildPcm16Sine(amplitude: 1020, durationMs: 20);
+        for (int i = 0; i < 15; i++)
+        {
+            await client.AppendAudioPcm16Async(farFrame);
+            now += 0.02;
+        }
+        for (int i = 0; i < 8; i++)
+        {
+            await client.AppendAudioPcm16Async(quietFrame);
+            now += 0.02;
+        }
+
+        // Feed speaking utterance, receive delta (verifying live RMS metrics attached!), then ClearAudioBuffer -> Cleared
+        for (int i = 0; i < 5; i++)
+        {
+            await client.AppendAudioPcm16Async(loudFrame);
+            now += 0.02;
+        }
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_live","delta":"停"}""");
+        await client.ClearAudioBufferAsync();
+
+        // Feed valid speech -> commit -> server transcription.failed -> ServerError (AllowsCommitRelease == false!)
+        for (int i = 0; i < 15; i++)
+        {
+            await client.AppendAudioPcm16Async(loudFrame);
+            now += 0.02;
+        }
+        for (int i = 0; i < 8; i++)
+        {
+            await client.AppendAudioPcm16Async(quietFrame);
+            now += 0.02;
+        }
+        client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"item_err"}""");
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.failed","item_id":"item_err","error":{"code":"asr_error","message":"boom"}}""");
+
+        bool reasonsMatch =
+            discards.Count == 4 &&
+            discards[0].Reason == SpeechDiscardReason.ShortBurst && discards[0].Reason.AllowsCommitRelease() &&
+            discards[1].Reason == SpeechDiscardReason.FarField && discards[1].Reason.AllowsCommitRelease() &&
+            discards[2].Reason == SpeechDiscardReason.Cleared && discards[2].Reason.AllowsCommitRelease() &&
+            discards[3].Reason == SpeechDiscardReason.ServerError && !discards[3].Reason.AllowsCommitRelease();
+        bool deltaHadMetrics = deltaMetricsObserved is { PeakRms: > 0.04 };
+
+        check(reasonsMatch && deltaHadMetrics,
+            $"v1.29 PR#120: PersistentVoiceClient emits typed SpeechDiscardReason (ShortBurst/FarField/Cleared vs ServerError) and propagates live partial RMS metrics (discards={string.Join(',', discards.Select(d => d.Reason))}, deltaPeak={deltaMetricsObserved?.PeakRms:0.000})");
+    }
+
+    private static async Task TestG1HoldAndBenignShortBurstReleaseAsync(Action<bool, string> check)
+    {
+        var enterReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var modelRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var desktop = new SteeringTestDesktop();
+        var model = new SteeringTestModel(
+            async (_, ct) =>
+            {
+                enterReady.TrySetResult();
+                await modelRelease.Task.WaitAsync(ct);
+                return "press return\n";
+            },
+            (_, _) => Task.FromResult("say \"Sent\"\ndone\n"));
+
+        using var session = CreateSession(model, desktop);
+        session.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> turnTask = session.SubmitTurnAsync("Submit form", fromVoice: false);
+        await enterReady.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Speech onset while active turn is running holds the commit barrier!
+        session.OnVoiceSpeechStarted("u101");
+        modelRelease.TrySetResult();
+        await Task.Delay(60);
+        bool heldBeforeDiscard = desktop.ExecutedTools.Count == 0 && session.ActiveVoiceHoldCount == 1;
+
+        // Benign ShortBurst discard releases hold -> press return executes cleanly!
+        session.OnVoiceSpeechDiscarded("u101", SpeechDiscardReason.ShortBurst);
+        var report = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
+        check(heldBeforeDiscard && report.Completed && desktop.ExecutedTools.Contains("press"),
+            $"v1.29 PR#120 G1: SpeechStarted holds commit-risk Return and benign ShortBurst discard releases it cleanly (held={heldBeforeDiscard}, tools={string.Join(',', desktop.ExecutedTools)})");
+    }
+
+    private static async Task TestG2FailClosedOnServerErrorAndCommitFailedAsync(Action<bool, string> check)
+    {
+        var enterReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var modelRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var desktop = new SteeringTestDesktop();
+        var model = new SteeringTestModel(
+            async (_, ct) =>
+            {
+                enterReady.TrySetResult();
+                await modelRelease.Task.WaitAsync(ct);
+                return "press return\n";
+            });
+
+        using var session = CreateSession(model, desktop);
+        session.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> turnTask = session.SubmitTurnAsync("Submit form", fromVoice: false);
+        await enterReady.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        session.OnVoiceSpeechStarted("u201");
+        modelRelease.TrySetResult();
+        await Task.Delay(60);
+        bool heldBeforeError = desktop.ExecutedTools.Count == 0;
+
+        // ASR failure discard MUST fail closed and NEVER release queued press return!
+        session.OnVoiceSpeechDiscarded("u201", SpeechDiscardReason.ServerError);
+        var report = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
+        check(heldBeforeError && !report.Completed && desktop.ExecutedTools.Count == 0,
+            $"v1.29 PR#120 G2: SpeechDiscardReason.ServerError fails closed without executing held Return (tools={desktop.ExecutedTools.Count})");
+    }
+
+    private static async Task TestG3CooperativeSteeringYieldAndEffectLedgerAsync(Action<bool, string> check)
+    {
+        var firstActed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var step2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedPrompts = new ConcurrentQueue<string>();
+        var desktop = new SteeringTestDesktop
+        {
+            OnExecute = cmd =>
+            {
+                if (cmd.Action is MoveAction)
+                    firstActed.TrySetResult();
+            }
+        };
+        var model = new SteeringTestModel(
+            (_, _) => Task.FromResult("move 100,100\nclick\n"),
+            async (req, ct) =>
+            {
+                observedPrompts.Enqueue(req.UserText);
+                step2Entered.TrySetResult();
+                await Task.Delay(5000, ct); // Suspended in step 2; steering cancels ONLY stepCts!
+                return "press return\n";
+            },
+            (req, _) =>
+            {
+                observedPrompts.Enqueue(req.UserText);
+                return Task.FromResult("say \"Redirected to Yulin\"\ndone\n");
+            });
+
+        using var session = CreateSession(model, desktop);
+        session.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> turnTask = session.SubmitTurnAsync("Send email to Bob", fromVoice: false);
+        await step2Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        long epochBeforeSteer = session.TurnEpoch;
+
+        // Spoken steering arrives while step 2 is in flight -> yields step 2, preserves epoch & EffectLedger!
+        session.OnVoiceSpeechStarted("u301");
+        session.OnVoiceSpeechStopped(itemId: "u301");
+        var steerMetrics = new SpeechUtteranceMetrics(0.035, 0.020, 500, 25);
+        var steerRes = await session.HandleVoiceFinalTranscriptAsync("别发给Bob，改成发给玉林", steerMetrics, "u301");
+        var report = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
+
+        var prompts = observedPrompts.ToArray();
+        string steeringPrompt = prompts.Length >= 2 ? prompts[1] : string.Empty;
+        check(steerRes is null &&
+              report.Completed &&
+              session.TurnEpoch == epochBeforeSteer &&
+              steeringPrompt.Contains("[EffectLedger]", StringComparison.Ordinal) &&
+              steeringPrompt.Contains("[Voice steering]", StringComparison.Ordinal) &&
+              steeringPrompt.Contains("别发给Bob，改成发给玉林", StringComparison.Ordinal) &&
+              !desktop.ExecutedTools.Contains("press"),
+            $"v1.29 PR#120 G3: cooperative steering yields stepCts inside same turn/epoch, injects [EffectLedger]+[Voice steering], and skips old plan tail");
+    }
+
+    private static async Task TestG4PartialBrakeAndCompoundFinalPromotionAsync(Action<bool, string> check)
+    {
+        var turnEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedPrompts = new ConcurrentQueue<string>();
+        var desktop = new SteeringTestDesktop();
+        var model = new SteeringTestModel(
+            async (req, ct) =>
+            {
+                observedPrompts.Enqueue(req.UserText);
+                turnEntered.TrySetResult();
+                await Task.Delay(5000, ct);
+                return "press return\n";
+            },
+            (req, _) =>
+            {
+                observedPrompts.Enqueue(req.UserText);
+                return Task.FromResult("say \"Opening Chrome\"\ndone\n");
+            });
+
+        using var session = CreateSession(model, desktop);
+        session.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> turn1 = session.SubmitTurnAsync("Send message", fromVoice: false);
+        await turnEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Partial brake "不对" revokes immediately at soft floor (0.018), then revised Final grows into compound redirect!
+        var softMetrics = new SpeechUtteranceMetrics(0.018, 0.010, 220, 11);
+        var strongMetrics = new SpeechUtteranceMetrics(0.032, 0.018, 600, 30);
+        session.OnVoiceSpeechStarted("u401");
+        session.OnVoicePartialTranscript("不对", itemId: "u401", utteranceMetrics: softMetrics);
+        var t1Report = await turn1.WaitAsync(TimeSpan.FromSeconds(3));
+
+        // Revised Final promotes cleanly into a replacement turn without reviving old plan!
+        var promotedReport = await session.HandleVoiceFinalTranscriptAsync("不对，打开 Chrome", strongMetrics, "u401");
+        var prompts = observedPrompts.ToArray();
+        check(!t1Report.Completed &&
+              desktop.ExecutedTools.Count == 0 &&
+              promotedReport is { Completed: true } &&
+              prompts.Length == 2 &&
+              prompts[1].Contains("不对，打开 Chrome", StringComparison.Ordinal),
+            "v1.29 PR#120 G4: partial brake revokes active turn immediately and revised compound Final promotes cleanly");
+    }
+
+    private static async Task TestG5ScopedSurvivingHoldsAndMuteFocusDriftAsync(Action<bool, string> check)
+    {
+        // Part A: Older utterance uA times out while younger utterance uB is still speaking ->
+        // uA fails closed via InterruptInternal(discardSpeechHolds: false), keeping uB's hold alive for replacement turn!
+        var turnEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var desktop = new SteeringTestDesktop();
+        var model = new SteeringTestModel(
+            async (_, ct) =>
+            {
+                turnEntered.TrySetResult();
+                await Task.Delay(5000, ct);
+                return "done\n";
+            },
+            (_, _) => Task.FromResult("done\n"));
+
+        using var session = CreateSession(model, desktop);
+        session.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> turn1 = session.SubmitTurnAsync("Working task", fromVoice: false);
+        await turnEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        session.OnVoiceSpeechStarted("uA");
+        session.OnVoiceSpeechStarted("uB");
+        bool twoHolds = session.ActiveVoiceHoldCount == 2;
+
+        // Timeout uA -> interrupts turn1 while preserving uB's hold intact!
+        session.OnVoiceAsrCommitTimedOut("uA");
+        var t1Report = await turn1.WaitAsync(TimeSpan.FromSeconds(3));
+        await Task.Delay(30);
+        bool uBSurvived = session.ActiveVoiceHoldCount == 1;
+
+        // Clean up uB hold, then verify Part B: mute after focus drift during active turn preserves _focusDriftedDuringVoiceHold!
+        session.OnVoiceSpeechDiscarded("uB", SpeechDiscardReason.ShortBurst);
+        bool zeroAfterRelease = session.ActiveVoiceHoldCount == 0;
+
+        var turn2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var turn2Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var model2 = new SteeringTestModel(
+            async (_, ct) =>
+            {
+                turn2Entered.TrySetResult();
+                await turn2Release.Task.WaitAsync(ct);
+                return "press return\n";
+            });
+        var desktop2 = new SteeringTestDesktop { CurrentFocus = new LiveFocusIdentity(100, 1001, 1) };
+        using var session2 = CreateSession(model2, desktop2);
+        session2.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> turn2 = session2.SubmitTurnAsync("Send after hold", fromVoice: false);
+        await turn2Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        session2.OnVoiceSpeechStarted("uC");
+        // Focus drifts to another window BEFORE user clicks mute!
+        desktop2.CurrentFocus = new LiveFocusIdentity(200, 2002, 1);
+        session2.OnVoiceMutedChanged(true);
+        bool driftPreservedOnMute = session2.FocusDriftedDuringVoiceHoldForTesting;
+
+        // Now release model -> queued Return MUST abort because focus drifted during hold even though mute released the hold!
+        turn2Release.TrySetResult();
+        var t2Report = await turn2.WaitAsync(TimeSpan.FromSeconds(3));
+        check(twoHolds && !t1Report.Completed && uBSurvived && zeroAfterRelease &&
+              driftPreservedOnMute && !t2Report.Completed && desktop2.ExecutedTools.Count == 0,
+            $"v1.29 PR#120 G5: older ASR timeout preserves surviving younger hold uB, and mute during active turn preserves focus-drift block");
+    }
+
+    private static async Task TestG6FocusDriftDuringVoiceHoldAbortsCommitAsync(Action<bool, string> check)
+    {
+        var enterReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var modelRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var desktop = new SteeringTestDesktop { CurrentFocus = new LiveFocusIdentity(500, 5001, 1) };
+        var model = new SteeringTestModel(
+            async (_, ct) =>
+            {
+                enterReady.TrySetResult();
+                await modelRelease.Task.WaitAsync(ct);
+                return "press return\n";
+            });
+
+        using var session = CreateSession(model, desktop);
+        session.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> turnTask = session.SubmitTurnAsync("Confirm send", fromVoice: false);
+        await enterReady.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        session.OnVoiceSpeechStarted("u601");
+        modelRelease.TrySetResult();
+        await Task.Delay(50);
+
+        // Foreground window changes to a different app while held, then benign ShortBurst releases hold!
+        desktop.CurrentFocus = new LiveFocusIdentity(999, 9001, 1);
+        session.OnVoiceSpeechDiscarded("u601", SpeechDiscardReason.ShortBurst);
+
+        var report = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
+        check(!report.Completed && desktop.ExecutedTools.Count == 0,
+            "v1.29 PR#120 G6: focus drift during voice hold aborts commit-risk Return even after benign ShortBurst release");
+    }
+
+    private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop)
+    {
+        var session = new AgentSession(
+            model,
+            SkydiveWireProtocol.Default,
+            desktop,
+            new SteeringTestOverlay(),
+            new SteeringTestTelemetry(),
+            new SteeringTestArchive(),
+            new SteeringTestMemory(),
+            new AgentSessionOptions
+            {
+                EnableInterCommandPacing = false,
+                EnableAutoCaptureOnTurnStart = false,
+                MaxStepsPerTurn = 6
+            });
+        session.ScreenAccessEnabled = true;
+        session.DesktopControlEnabled = true;
+        return session;
+    }
+
+    private static byte[] BuildPcm16Sine(short amplitude, int durationMs)
+    {
+        int samples = 24 * durationMs;
+        byte[] bytes = new byte[samples * 2];
+        for (int i = 0; i < samples; i++)
+        {
+            short s = (short)(amplitude * Math.Sin(2.0 * Math.PI * 440.0 * i / 24000.0));
+            bytes[i * 2] = (byte)(s & 0xFF);
+            bytes[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+        }
+        return bytes;
+    }
+
+    private sealed class SteeringTestModel : IAgentModelClient
+    {
+        private readonly Queue<Func<ModelTurnRequest, CancellationToken, Task<string>>> _handlers;
+        private ulong _gen;
+
+        public SteeringTestModel(params Func<ModelTurnRequest, CancellationToken, Task<string>>[] handlers) =>
+            _handlers = new Queue<Func<ModelTurnRequest, CancellationToken, Task<string>>>(handlers);
+
+        public ulong ReserveResponseGeneration() => Interlocked.Increment(ref _gen);
+
+        public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct) =>
+            StreamTurnAsync(request, onTextDelta, null, ct);
+
+        public async Task<ModelTurnOutcome> StreamTurnAsync(
+            ModelTurnRequest request,
+            Action<string> onTextDelta,
+            ulong? responseGeneration,
+            CancellationToken ct)
+        {
+            var handler = _handlers.Count > 0
+                ? _handlers.Dequeue()
+                : static (_, _) => Task.FromResult("done\n");
+            string text = await handler(request, ct).ConfigureAwait(false);
+            onTextDelta(text);
+            return new ModelTurnOutcome(text, $"resp-{responseGeneration ?? 0}", "completed", CompletedCleanly: true, ResponseGeneration: responseGeneration);
+        }
+
+        public void ResetConversation() { }
+    }
+
+    private sealed class SteeringTestDesktop : IDesktopEnvironment
+    {
+        public LiveFocusIdentity CurrentFocus { get; set; } = new(101, 1001, 1);
+        public List<string> ExecutedTools { get; } = [];
+        public Action<WireCommand>? OnExecute { get; set; }
+        public string ActiveAppName => "TestApp";
+        public string ActiveWindowTitle => "TestWin";
+        public int ActiveExternalProcessId => CurrentFocus.ProcessId;
+        public nint ActiveExternalWindowHandle => CurrentFocus.WindowHandle;
+        public nint ActiveDisplayHandle => CurrentFocus.DisplayHandle;
+        public IReadOnlyList<string> HeldInputs { get; } = [];
+        public bool TryCaptureLiveFocus(out LiveFocusIdentity focus) { focus = CurrentFocus; return focus.IsValid; }
+        public uint GetLastInputTick() => 1;
+        public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
+
+        private static CapturedFrame MakeFrame() => new(
+            1, DateTimeOffset.UtcNow, [0xFF, 0xD8, 0xFF, 0xD9], 1000, 500,
+            new PixelRect(0, 0, 1000, 500), 1, 1001, "TestApp", "TestWin");
+
+        public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct) =>
+            Task.FromResult(MakeFrame());
+
+        public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct) =>
+            Task.FromResult((MakeFrame(), true, true));
+
+        public Task<ToolExecutionResult> ExecuteDesktopActionAsync(
+            WireCommand command, CapturedFrame activeFrame, DesktopPixel? anchoredPixel, (double X, double Y)? anchoredImagePoint, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            bool commit = VoiceCommitRisk.RequiresBarrier(command.Action, HeldInputs, ActiveAppName);
+            ExecutionPermit.Post(commit, () =>
+            {
+                ExecutedTools.Add(command.ToolName);
+                OnExecute?.Invoke(command);
+            });
+            return Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}", visualChange: true, mutatesDesktop: true));
+        }
+
+        public Task<int> ReleaseAllHeldInputsAsync() => Task.FromResult(0);
+        public Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<WindowDescriptor>>([]);
+    }
+
+    private sealed class SteeringTestOverlay : IOverlayPresenter
+    {
+        public Task<ToolExecutionResult> ApplyOverlayAsync(WireCommand command, CapturedFrame? activeFrame, CancellationToken ct) =>
+            Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}"));
+        public Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct) => Task.CompletedTask;
+        public Task HideAgentCursorAsync(CancellationToken ct) => Task.CompletedTask;
+        public string DescribeVisibleOverlays() => "none";
+    }
+
+    private sealed class SteeringTestTelemetry : ITelemetrySink
+    {
+        private int _u;
+        public string? TelemetryDirectory => null;
+        public void RecordEvent(string eventType, int turn, IReadOnlyDictionary<string, object?>? fields = null) { }
+        public string? SaveFrame(int turn, int step, string tag, byte[] jpeg) => null;
+        public string? GenerateHtmlReport() => null;
+        public string AllocateUtteranceId() => $"u{Interlocked.Increment(ref _u):000}";
+    }
+
+    private sealed class SteeringTestArchive : IScreenArchive
+    {
+        private int _seq;
+        public int RecordFrame(byte[] jpeg, int width, int height, string app, string windowTitle, string action, string hint) => Interlocked.Increment(ref _seq);
+        public IReadOnlyList<ArchivedFrameInfo> QueryList(string? filter = null) => [];
+        public IReadOnlyList<FrameAttachment> RecallFrames(RecallScreenAction query) => [];
+    }
+
+    private sealed class SteeringTestMemory : IMemoryStore
+    {
+        public string ReadMemory(string? fileName = null) => string.Empty;
+        public string PatchMemory(string fileName, string content, string mode) => string.Empty;
+    }
+}

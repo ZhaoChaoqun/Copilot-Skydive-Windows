@@ -473,6 +473,20 @@ public sealed record AgentHudSnapshot(
     bool DesktopControlEnabled,
     bool ScreenAccessEnabled);
 
+public readonly record struct LiveFocusIdentity(
+    int ProcessId,
+    nint WindowHandle,
+    nint DisplayHandle,
+    bool IsSelf = false)
+{
+    public bool IsValid => !IsSelf && ProcessId > 0 && WindowHandle != nint.Zero;
+
+    public bool Matches(LiveFocusIdentity other) =>
+        ProcessId == other.ProcessId &&
+        WindowHandle == other.WindowHandle &&
+        DisplayHandle == other.DisplayHandle;
+}
+
 public interface IDesktopEnvironment
 {
     string ActiveAppName { get; }
@@ -485,6 +499,16 @@ public interface IDesktopEnvironment
     /// <summary>True when a multi-display transition/peek is currently in progress so speculative launches skip safely (PR #53).</summary>
     bool IsInUnstableDisplayTransition => false;
     bool IsForegroundSelf => false;
+    /// <summary>
+    /// Atomically captures the live frontmost <c>(pid, hwnd, displayHandle)</c> focus snapshot for commit-barrier
+    /// focus-drift revalidation (PR #120). Implementations on Windows query ONE live <c>GetForegroundWindow()</c>
+    /// instead of falling back to cached external-window history.
+    /// </summary>
+    bool TryCaptureLiveFocus(out LiveFocusIdentity focus)
+    {
+        focus = new LiveFocusIdentity(ActiveExternalProcessId, ActiveExternalWindowHandle, ActiveDisplayHandle, IsForegroundSelf);
+        return !focus.IsSelf && (focus.ProcessId > 0 || focus.WindowHandle != nint.Zero || focus.DisplayHandle != nint.Zero);
+    }
     IReadOnlyList<string> HeldInputs { get; }
     CursorSpeedPreset CursorSpeed { get => CursorSpeedPreset.Balanced; set { } }
     nint? TargetMonitorHandle { get => null; set { } }

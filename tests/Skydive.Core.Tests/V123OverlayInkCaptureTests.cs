@@ -200,13 +200,14 @@ internal static class V123OverlayInkCaptureTests
             Task<AgentTurnReport?> t1 = session.HandleVoiceFinalTranscriptAsync("Draw a flower", itemId: "u001");
             await turn1Drew.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
-            // Voice barge-in while Turn 1 already drew -> MUST NOT coalesce/replay "Draw a flower", MUST deliver one-shot "Interrupted drawing:"!
+            // Voice barge-in while Turn 1 already drew -> PR #120 cooperative voice steering keeps Turn 1 alive,
+            // MUST NOT coalesce/replay "Draw a flower", delivers one-shot "Interrupted drawing:", and on transport drop
+            // rolls back while preserving provisional visual summary into Turn 3!
             session.OnVoiceSpeechStarted("u002");
             session.OnVoiceSpeechStopped(itemId: "u002");
-            // Turn 2 fails with transport drop BEFORE committing -> provisional summary MUST survive into Turn 3!
             var t2 = await session.HandleVoiceFinalTranscriptAsync("Make it bigger", itemId: "u002");
             releaseTurn1.TrySetResult();
-            await t1;
+            var t1Report = await t1;
 
             bool survivedRollback = !string.IsNullOrEmpty(session.PendingVisualSummaryForTesting);
 
@@ -233,7 +234,7 @@ internal static class V123OverlayInkCaptureTests
                 turn3Prompt.Contains("Interrupted drawing:", StringComparison.Ordinal);
             bool absentInT4 = !turn4Prompt.Contains("Interrupted drawing:", StringComparison.Ordinal);
 
-            check(t2 is not null && !t2.Completed && survivedRollback &&
+            check(t2 is null && t1Report is not null && !t1Report.Completed && survivedRollback &&
                   t3 is { Completed: true } && clearedAfterNormalDone &&
                   t4 is { Completed: true } && noVoiceReplay && deliveredToT2AndSurvivedToT3 && absentInT4,
                 "v1.23 PR108: VisualProgress prevents voice replay after drawing, preserves provisional handoff across rollback, and clears on normal completion");

@@ -231,7 +231,13 @@ public sealed class AcousticTurnDetector : IAcousticTurnDetector
                 _utteranceVoicedMetricCount = onsetMetricsCount;
                 _trailingSilenceFrames = 0;
                 _resumeVoicedStreak = 0;
-                return new AcousticFrameDecision(AcousticState.SpeechStarted, rms, isVoiced);
+                int onsetFrameMs = Math.Max(1, _options.FrameMs);
+                var onsetMetrics = new SpeechUtteranceMetrics(
+                    PeakRms: onsetPeak,
+                    MeanRms: onsetMetricsCount > 0 ? onsetSum / onsetMetricsCount : 0.0,
+                    SpeechDurationMs: _requiredOnsetFrames * onsetFrameMs,
+                    FrameCount: onsetMetricsCount);
+                return new AcousticFrameDecision(AcousticState.SpeechStarted, rms, isVoiced, UtteranceMetrics: onsetMetrics);
             }
 
             return new AcousticFrameDecision(AcousticState.Silence, rms, isVoiced);

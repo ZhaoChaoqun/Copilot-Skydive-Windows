@@ -119,6 +119,26 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     public bool IsForegroundSelf => AppTracker.IsSelfForeground();
 
+    /// <summary>
+    /// Atomically captures live Win32 foreground <c>(pid, hwnd, monitor)</c> from ONE <c>GetForegroundWindow()</c>
+    /// snapshot without falling back to cached external-window history (PR #120 Playbook A).
+    /// </summary>
+    public bool TryCaptureLiveFocus(out LiveFocusIdentity focus)
+    {
+        nint fgHwnd = GetForegroundWindow();
+        if (fgHwnd == nint.Zero)
+        {
+            focus = default;
+            return false;
+        }
+
+        _ = GetWindowThreadProcessId(fgHwnd, out int pid);
+        bool isSelf = pid == Environment.ProcessId;
+        nint monitor = ScreenCaptureService.GetActiveMonitorHandle(CaptureService.TargetMonitorHandle, fgHwnd);
+        focus = new LiveFocusIdentity(pid, fgHwnd, monitor, isSelf);
+        return !isSelf && pid > 0 && fgHwnd != nint.Zero;
+    }
+
     public IReadOnlyList<string> HeldInputs => Actions.HeldInputs;
 
     /// <summary>Optional deterministic override for Windows Search launcher visibility tests (PR #32 Issue #29).</summary>
@@ -571,6 +591,18 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
             }
         }
         catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (WithheldBeforeDispatchException)
+        {
+            throw;
+        }
+        catch (PartiallyDispatchedOutcomeUnknownException)
+        {
+            throw;
+        }
+        catch (VoiceSupersededInputException)
         {
             throw;
         }
