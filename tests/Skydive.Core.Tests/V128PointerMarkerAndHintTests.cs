@@ -17,8 +17,12 @@ internal static class V128PointerMarkerAndHintTests
     {
         TestEnvDefaultsAndOptIn(check);
         TestPointerCommandFilteringAndCoordinateClamping(check);
+        TestZoomedFrameProjectionAndCrosshairGuard(check);
         TestCrosshairOutOfDisplayGuard(check);
         await TestSleepDedupPreservedWithOptInCrosshairAndLastPointerHintAsync(check);
+        await TestExplicitSleepAttachmentCrosshairPreservesSleepDedupAsync(check);
+        await TestClickThenSeeScreenAnnotatesCrosshairAndEmitsHintAsync(check);
+        await TestVirtualMoveWithRejectedClickDoesNotEmitFalsePointerHintAsync(check);
         await TestKeyboardHoldDoesNotEmitPointerHintOrCrosshairAsync(check);
     }
 
@@ -46,6 +50,10 @@ internal static class V128PointerMarkerAndHintTests
             "v1.28 PR#122: mouse HoldAction('left') qualifies as pointer marker command");
         check(SessionCaptureCoordinator.IsPointerMarkerCommand(new HoldAction("right")),
             "v1.28 PR#122: mouse HoldAction('right') qualifies as pointer marker command");
+        check(SessionCaptureCoordinator.IsPointerMarkerCommand(new HoldAction("primary")),
+            "v1.28 PR#122: mouse HoldAction('primary') qualifies as pointer marker command");
+        check(SessionCaptureCoordinator.IsPointerMarkerCommand(new HoldAction("secondary")),
+            "v1.28 PR#122: mouse HoldAction('secondary') qualifies as pointer marker command");
         check(!SessionCaptureCoordinator.IsPointerMarkerCommand(new HoldAction("shift")),
             "v1.28 PR#122: keyboard HoldAction('shift') does NOT qualify as pointer marker command");
         check(!SessionCaptureCoordinator.IsPointerMarkerCommand(new HoldAction("ctrl")),
@@ -91,6 +99,67 @@ internal static class V128PointerMarkerAndHintTests
             frame);
         check(outOfDisplayHint is null,
             $"v1.28 PR#122: out-of-display cached pointer point returns null hint (got '{outOfDisplayHint}')");
+    }
+
+    private static void TestZoomedFrameProjectionAndCrosshairGuard(Action<bool, string> check)
+    {
+        // Monitor 2000x1000, full picture 1000x500, zoomed ROI in full image = (500,200, 400x200), output zoomed picture = 400x200.
+        var zoomedFrame = new CapturedFrame(
+            FrameId: 9,
+            CapturedAtUtc: DateTimeOffset.UtcNow,
+            Jpeg: [0x10, 0x20, 0x30],
+            ImageWidth: 400,
+            ImageHeight: 200,
+            DesktopBounds: new PixelRect(0, 0, 2000, 1000),
+            MonitorHandle: 1,
+            WindowHandle: 10,
+            ActiveApp: "TestApp",
+            ActiveWindowTitle: "ZoomedWin",
+            IsZoomed: true,
+            ZoomRegionInFullImage: new PixelRect(500, 200, 400, 200),
+            FullImageWidth: 1000,
+            FullImageHeight: 500);
+
+        // Screen pixel (1200, 600) -> full image (600, 300) -> inside ROI (500..900, 200..400) -> zoomed picture (100, 100)!
+        string? insideHint = SessionCaptureCoordinator.FormatLastPointerHint(
+            "click",
+            new DesktopPixel(1200, 600),
+            null,
+            zoomedFrame);
+        check(insideHint == "click at (100,100) in picture px",
+            $"v1.28 PR#122 R1: zoomed frame maps inside-ROI screen pixel to (100,100) (got '{insideHint}')");
+
+        // Screen pixel (200, 200) -> full image (100, 100) -> OUTSIDE ROI -> MUST return null!
+        string? outsideHint = SessionCaptureCoordinator.FormatLastPointerHint(
+            "click",
+            new DesktopPixel(200, 200),
+            null,
+            zoomedFrame);
+        check(outsideHint is null,
+            $"v1.28 PR#122 R1: zoomed frame rejects outside-ROI screen pixel (got '{outsideHint}')");
+
+        // Zoomed frame missing ZoomRegionInFullImage fails closed.
+        var malformedZoom = zoomedFrame with { ZoomRegionInFullImage = null };
+        check(SessionCaptureCoordinator.FormatLastPointerHint("click", new DesktopPixel(1200, 600), null, malformedZoom) is null,
+            "v1.28 PR#122 R1: zoomed frame missing ZoomRegionInFullImage fails closed");
+
+        bool called = false;
+        double crossX = -1, crossY = -1;
+        var coordinator = new SessionCaptureCoordinator(
+            new StubDesktop(),
+            new StubOverlay(),
+            new SessionTelemetryNull(),
+            new AgentSessionOptions(),
+            crosshairAnnotator: (jpeg, _, _, x, y) => { called = true; crossX = x; crossY = y; return [0xCC, .. jpeg]; },
+            clock: () => DateTimeOffset.UtcNow);
+
+        var (_, outCross) = coordinator.AnnotateCrosshairIfNeeded(zoomedFrame, null, pointerMarkerEnabled: true, pointerScreenPoint: new DesktopPixel(200, 200));
+        check(!called && !outCross,
+            "v1.28 PR#122 R1: AnnotateCrosshairIfNeeded skips crosshair when screen pixel is outside zoomed ROI");
+
+        var (_, inCross) = coordinator.AnnotateCrosshairIfNeeded(zoomedFrame, null, pointerMarkerEnabled: true, pointerScreenPoint: new DesktopPixel(1200, 600));
+        check(called && inCross && crossX == 100 && crossY == 100,
+            $"v1.28 PR#122 R1: AnnotateCrosshairIfNeeded maps zoomed inside-ROI pixel to (100,100) (got {crossX},{crossY})");
     }
 
     private static void TestCrosshairOutOfDisplayGuard(Action<bool, string> check)
@@ -215,6 +284,157 @@ internal static class V128PointerMarkerAndHintTests
         }
     }
 
+    private static async Task TestExplicitSleepAttachmentCrosshairPreservesSleepDedupAsync(Action<bool, string> check)
+    {
+        byte[] rawJpeg = [0xAA, 0xBB, 0xCC, 0xDD];
+        byte[] luma = Enumerable.Repeat((byte)110, 32 * 20).ToArray();
+        int annotatorCalls = 0;
+
+        var desktop = new StubDesktop
+        {
+            FixedJpeg = rawJpeg,
+            FixedLuma = luma,
+            ClickLandedPixel = new DesktopPixel(600, 400),
+            ClickLandedImagePoint = (300, 200)
+        };
+        var model = new ScriptedModelClient(
+            // Step 1: move -> click -> sleep 50 produces an explicit attachment (needsPostActionSettle=false),
+            // which gets re-encoded with opt-in crosshair in the explicitAttachments path!
+            "move 300 200\nclick\nsleep 50",
+            // Step 2: pure sleep 50 with identical unannotated luma MUST still deduplicate!
+            "sleep 50",
+            "say \"done\"\ndone");
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"skydive-v128-exp-dedup-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using var telemetry = new TelemetryLogger(tempDir);
+            var archive = new ScreenHistoryArchive(Path.Combine(tempDir, "arch"));
+            var memory = new VFSMemoryStore(Path.Combine(tempDir, "mem"));
+            using var session = new AgentSession(
+                model,
+                SkydiveWireProtocol.Default,
+                desktop,
+                new StubOverlay(),
+                telemetry,
+                archive,
+                memory,
+                new AgentSessionOptions { MaxStepsPerTurn = 6, PointerMarkerEnabled = true },
+                crosshairAnnotator: (jpeg, _, _, _, _) => { annotatorCalls++; return [0xEE, 0xFF, .. jpeg]; });
+
+            var report = await session.SubmitTurnAsync("click sleep then sleep", fromVoice: false);
+            check(report.Completed && model.Requests.Count == 3 && annotatorCalls == 1,
+                $"v1.28 PR#122 R1: move+click+sleep explicit attachment annotated once (calls={annotatorCalls}, reqs={model.Requests.Count})");
+            check(model.Requests[1].Images.Count == 1 && model.Requests[1].Images[0].Jpeg[0] == 0xEE &&
+                  model.Requests[1].UserText.Contains("Last pointer: click at (300,200) in picture px", StringComparison.Ordinal),
+                "v1.28 PR#122 R1: explicit sleep attachment carries opt-in crosshair AND Last pointer hint");
+            check(model.Requests[2].Images.Count == 0 &&
+                  model.Requests[2].UserText.Contains("[Screen unchanged after sleep]", StringComparison.Ordinal),
+                "v1.28 PR#122 R1: pure sleep after explicit crosshair-reencoded attachment still deduplicates");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private static async Task TestClickThenSeeScreenAnnotatesCrosshairAndEmitsHintAsync(Action<bool, string> check)
+    {
+        byte[] rawJpeg = [0x21, 0x22, 0x23, 0x24];
+        byte[] luma = Enumerable.Repeat((byte)80, 32 * 20).ToArray();
+        int annotatorCalls = 0;
+
+        var desktop = new StubDesktop
+        {
+            FixedJpeg = rawJpeg,
+            FixedLuma = luma,
+            ClickLandedPixel = new DesktopPixel(600, 400),
+            ClickLandedImagePoint = (300, 200)
+        };
+        var model = new ScriptedModelClient(
+            "move 300 200\nclick\nsee_screen",
+            "say \"ok\"\ndone");
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"skydive-v128-seescreen-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using var telemetry = new TelemetryLogger(tempDir);
+            var archive = new ScreenHistoryArchive(Path.Combine(tempDir, "arch"));
+            var memory = new VFSMemoryStore(Path.Combine(tempDir, "mem"));
+            using var session = new AgentSession(
+                model,
+                SkydiveWireProtocol.Default,
+                desktop,
+                new StubOverlay(),
+                telemetry,
+                archive,
+                memory,
+                new AgentSessionOptions { MaxStepsPerTurn = 4, PointerMarkerEnabled = true },
+                crosshairAnnotator: (jpeg, _, _, _, _) => { annotatorCalls++; return [0xEE, 0xFF, .. jpeg]; });
+
+            var report = await session.SubmitTurnAsync("click then see_screen", fromVoice: false);
+            check(report.Completed && model.Requests.Count == 2 && annotatorCalls == 1,
+                $"v1.28 PR#122 R1: click->see_screen still annotates opt-in crosshair via ScreenPixel (calls={annotatorCalls})");
+            check(model.Requests[1].Images.Count == 1 && model.Requests[1].Images[0].Jpeg[0] == 0xEE &&
+                  model.Requests[1].UserText.Contains("Last pointer: click at (300,200) in picture px", StringComparison.Ordinal),
+                "v1.28 PR#122 R1: click->see_screen continuation carries both crosshair JPEG and Last pointer hint");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private static async Task TestVirtualMoveWithRejectedClickDoesNotEmitFalsePointerHintAsync(Action<bool, string> check)
+    {
+        byte[] rawJpeg = [0x31, 0x32, 0x33, 0x34];
+        byte[] luma = Enumerable.Repeat((byte)70, 32 * 20).ToArray();
+        var cursorSession = new VirtualCursorSessionController();
+
+        var desktop = new StubDesktop
+        {
+            FixedJpeg = rawJpeg,
+            FixedLuma = luma,
+            ClickLandedPixel = new DesktopPixel(600, 400),
+            ClickLandedImagePoint = (300, 200),
+            CursorSessionOverride = cursorSession,
+            FailClicks = true
+        };
+        var model = new ScriptedModelClient(
+            "move 300 200\nclick",
+            "say \"done\"\ndone");
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"skydive-v128-vmove-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using var telemetry = new TelemetryLogger(tempDir);
+            var archive = new ScreenHistoryArchive(Path.Combine(tempDir, "arch"));
+            var memory = new VFSMemoryStore(Path.Combine(tempDir, "mem"));
+            using var session = new AgentSession(
+                model,
+                SkydiveWireProtocol.Default,
+                desktop,
+                new StubOverlay(),
+                telemetry,
+                archive,
+                memory,
+                new AgentSessionOptions { MaxStepsPerTurn = 4, PointerMarkerEnabled = false });
+
+            var report = await session.SubmitTurnAsync("virtual move then blocked click", fromVoice: false);
+            check(report.Completed && model.Requests.Count == 2,
+                $"v1.28 PR#122 R1: virtual move + failed click completed cleanly (reqs={model.Requests.Count})");
+            check(!model.Requests[1].UserText.Contains("Last pointer:", StringComparison.Ordinal),
+                $"v1.28 PR#122 R1: pure virtual move followed by rejected click does NOT falsely emit Last pointer (got: {model.Requests[1].UserText})");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
     private static async Task TestKeyboardHoldDoesNotEmitPointerHintOrCrosshairAsync(Action<bool, string> check)
     {
         byte[] rawJpeg = [0x11, 0x22, 0x33, 0x44];
@@ -296,6 +516,10 @@ internal static class V128PointerMarkerAndHintTests
         public byte[]? FixedLuma { get; set; }
         public DesktopPixel ClickLandedPixel { get; set; } = new(600, 400);
         public (double X, double Y) ClickLandedImagePoint { get; set; } = (300, 200);
+        public VirtualCursorSessionController? CursorSessionOverride { get; set; }
+        public bool FailClicks { get; set; }
+        public VirtualCursorSessionController? CursorSession => CursorSessionOverride;
+        public bool TryGetLiveCursorPixel(out DesktopPixel pixel) { pixel = new DesktopPixel(100, 100); return true; }
         public string ActiveAppName => "StubApp";
         public string ActiveWindowTitle => "StubWin";
         public IReadOnlyList<string> HeldInputs { get; } = [];
@@ -331,6 +555,7 @@ internal static class V128PointerMarkerAndHintTests
         {
             return command.Action switch
             {
+                ClickAction when FailClicks => Task.FromResult(ToolExecutionResult.Failure("target.blocked", "blocked")),
                 ClickAction or MoveAction => Task.FromResult(ToolExecutionResult.Success(
                     "{\"ok\":true}",
                     landedPixel: ClickLandedPixel,

@@ -646,25 +646,15 @@ public sealed class SessionCaptureCoordinator
 
     /// <summary>
     /// Returns <see langword="true"/> strictly for real desktop pointer commands (<c>move</c>, <c>click</c>,
-    /// and mouse-button <c>hold</c>), excluding keyboard holds and non-pointer actions (PR #122).
+    /// and mouse-button <c>hold</c> matching <see cref="VirtualCursorSessionController.IsMouseHoldTarget"/>),
+    /// excluding keyboard holds and non-pointer actions (PR #122).
     /// </summary>
     public static bool IsPointerMarkerCommand(WireAction? action) => action switch
     {
         MoveAction or ClickAction => true,
-        HoldAction hold => IsMouseButtonTarget(hold.Target),
+        HoldAction hold => VirtualCursorSessionController.IsMouseHoldTarget(hold.Target),
         _ => false
     };
-
-    private static bool IsMouseButtonTarget(string? target)
-    {
-        if (string.IsNullOrWhiteSpace(target))
-            return false;
-        return target.Trim().ToLowerInvariant() switch
-        {
-            "left" or "right" or "middle" or "mouse" or "mouse_left" or "mouse_right" or "mouse_middle" or "lmb" or "rmb" or "mmb" => true,
-            _ => false
-        };
-    }
 
     /// <summary>Returns <see langword="true"/> iff <paramref name="point"/> lies strictly within <paramref name="desktopBounds"/> (PR #122).</summary>
     public static bool IsPointWithinDisplayBounds(DesktopPixel point, PixelRect desktopBounds) =>
@@ -674,7 +664,8 @@ public sealed class SessionCaptureCoordinator
 
     /// <summary>
     /// Projects a desktop physical pixel onto clamped <c>0..(ImageWidth-1)</c>, <c>0..(ImageHeight-1)</c> picture coordinates
-    /// strictly when the point lies inside <paramref name="frame"/>'s display bounds (PR #122).
+    /// strictly when the point lies inside <paramref name="frame"/>'s display bounds (and inside
+    /// <see cref="CapturedFrame.ZoomRegionInFullImage"/> when <see cref="CapturedFrame.IsZoomed"/> is set) (PR #122).
     /// </summary>
     public static bool TryMapScreenPointToClampedPicturePx(
         DesktopPixel screenPoint,
@@ -690,8 +681,35 @@ public sealed class SessionCaptureCoordinator
             return false;
         }
 
-        double rawX = (screenPoint.X - frame.DesktopBounds.Left) * (double)frame.ImageWidth / frame.DesktopBounds.Width;
-        double rawY = (screenPoint.Y - frame.DesktopBounds.Top) * (double)frame.ImageHeight / frame.DesktopBounds.Height;
+        double rawX;
+        double rawY;
+        if (frame.IsZoomed)
+        {
+            if (frame.ZoomRegionInFullImage is not { IsValid: true } roi ||
+                frame.EffectiveFullWidth <= 0 ||
+                frame.EffectiveFullHeight <= 0)
+            {
+                return false;
+            }
+
+            double fullX = (screenPoint.X - frame.DesktopBounds.Left) * (double)frame.EffectiveFullWidth / frame.DesktopBounds.Width;
+            double fullY = (screenPoint.Y - frame.DesktopBounds.Top) * (double)frame.EffectiveFullHeight / frame.DesktopBounds.Height;
+            if (!double.IsFinite(fullX) || !double.IsFinite(fullY) ||
+                fullX < roi.Left || fullX >= roi.Right ||
+                fullY < roi.Top || fullY >= roi.Bottom)
+            {
+                return false;
+            }
+
+            rawX = (fullX - roi.Left) * (double)frame.ImageWidth / roi.Width;
+            rawY = (fullY - roi.Top) * (double)frame.ImageHeight / roi.Height;
+        }
+        else
+        {
+            rawX = (screenPoint.X - frame.DesktopBounds.Left) * (double)frame.ImageWidth / frame.DesktopBounds.Width;
+            rawY = (screenPoint.Y - frame.DesktopBounds.Top) * (double)frame.ImageHeight / frame.DesktopBounds.Height;
+        }
+
         if (!double.IsFinite(rawX) || !double.IsFinite(rawY))
             return false;
 
