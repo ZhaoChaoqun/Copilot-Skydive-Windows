@@ -377,6 +377,59 @@ public static class PartialASRShadowEvaluator
         return PartialASRStrictDiffKind.LexicalRewrite;
     }
 
+    // This classification is only for cooldown accounting. Promotion still requires exact strict keys.
+    internal static PartialASRStrictDiffKind ClassifySpeculativeMismatch(string partial, string final)
+    {
+        var kind = ClassifyStrictDiff(partial, final) ?? PartialASRStrictDiffKind.LexicalRewrite;
+        if (kind is not (PartialASRStrictDiffKind.TailAppend or PartialASRStrictDiffKind.LexicalRewrite))
+            return kind;
+
+        string prefix = StrictPromotionKey(partial).ToLowerInvariant();
+        string transcript = StrictPromotionKey(final).ToLowerInvariant();
+        if (prefix.Length == 0)
+            return PartialASRStrictDiffKind.LexicalRewrite;
+
+        // ASR can insert spaces between CJK and Latin tokens. Keep the tail's original word boundaries.
+        int offset = 0;
+        foreach (char ch in prefix)
+        {
+            if (char.IsWhiteSpace(ch))
+                continue;
+            while (offset < transcript.Length && char.IsWhiteSpace(transcript[offset]))
+                offset++;
+            if (offset == transcript.Length || transcript[offset++] != ch)
+                return kind;
+        }
+        if (offset == transcript.Length)
+            return kind;
+
+        return IsCorrectionTail(transcript[offset..])
+            ? PartialASRStrictDiffKind.LexicalRewrite
+            : PartialASRStrictDiffKind.TailAppend;
+    }
+
+    private static readonly string[] CorrectionClauses =
+        [",", "，", "。", ".", ";", "；", "!", "！", "?", "？", "然后", "接着", " and ", " then ", " but "];
+    private static readonly string[] CorrectionMarkersZh =
+        ["算了", "别开", "别打开", "别启动", "不要开", "不要打开", "不要启动", "不用开", "不用打开", "不用了",
+         "别发", "不要发", "别点", "不要点", "别删", "不要删", "不对", "改成", "改为"];
+    private static readonly string[] CorrectionMarkersEn =
+        [" never mind ", " nevermind ", " forget it ", " scratch that ", " cancel that ", " cancel it ", " abort it ",
+         " abort that ", " dont open ", " do not open ", " dont launch ", " do not launch ", " dont start ",
+         " do not start ", " dont send ", " do not send ", " stop opening ", " stop launching "];
+
+    private static bool IsCorrectionTail(string tail)
+    {
+        var segments = ActiveTurnBargeInGuard.NormalizeSegments(tail);
+        string compact = string.Concat(segments);
+        string words = $" {string.Join(' ', segments)} ";
+        // Ambiguous words like "cancel" in "search how to cancel a subscription" are not a brake.
+        return CorrectionMarkersZh.Any(marker => compact.Contains(marker, StringComparison.Ordinal)) ||
+               CorrectionMarkersEn.Any(marker => words.Contains(marker, StringComparison.Ordinal)) ||
+               tail.Split(CorrectionClauses, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                   .Any(ActiveTurnBargeInGuard.IsStandaloneBrake);
+    }
+
     private static string StripWhitespace(string text)
     {
         var sb = new StringBuilder(text.Length);

@@ -1718,6 +1718,7 @@ public sealed partial class AgentSession : IDisposable
         VirtualCursorSessionController? cursorSession = _desktop.CursorSession;
         long pointerDismissEpoch = 0;
         bool pointerTurnStarted = false;
+        bool inputObservationStarted = false;
         bool physicalMouseMonitorStarted = false;
         bool turnCompletedCleanly = false;
 
@@ -1892,7 +1893,10 @@ public sealed partial class AgentSession : IDisposable
                 ClearPrefetchedFrame();
             }
 
-            // Record baseline user-input tick after turn-start focus restore / capture.
+            // Start passive attribution before inference. Do not arm immediate pointer cancellation
+            // until borrowing the OS cursor: read-only responses should tolerate user activity.
+            if (DesktopControlEnabled && (!_options.RequireScreenAccessForDesktop || ScreenAccessEnabled))
+                inputObservationStarted = _desktop.TryStartInputObservation(currentTurn.Epoch);
             uint lastKnownInputTick = _desktop.GetLastInputTick();
 
             // Anchor state scoped to the active frame and active window.
@@ -4934,7 +4938,7 @@ public sealed partial class AgentSession : IDisposable
             currentTurn.Permit.Revoke();
             // PR #91: Guaranteed pointer session dismissal, WH_MOUSE_LL teardown, and conditional OS cursor restoration
             // (ONLY on clean non-takeover completion; NEVER snaps back when user moved the mouse!).
-            if (physicalMouseMonitorStarted)
+            if (physicalMouseMonitorStarted || inputObservationStarted)
             {
                 try { _desktop.StopPhysicalMouseMonitor(); } catch { }
             }
@@ -5638,6 +5642,10 @@ public sealed partial class AgentSession : IDisposable
 
     private bool HasUnattributedInput(ref uint previous, uint current)
     {
+        // GetLastInputInfo exposes only the latest tick. An intervening external event must win
+        // even when followed by a HUD message or a tagged post in the same millisecond.
+        if (_desktop.HasExternalInput)
+            return true;
         if (current == previous)
             return false;
         if (!_desktop.TryConsumeOwnUiInputTick(current))

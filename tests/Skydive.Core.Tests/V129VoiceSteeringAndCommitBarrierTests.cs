@@ -258,7 +258,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             "An active review only accepts its own epoch and ID; generic release cannot approve it");
         now = hard.DeadlineSeconds;
         check(!permit.TryResolveReview(hard.Id, 7, true, focus) && permit.BlocksDispatch(false) &&
-              permit.ObserveReviewForStep().Summary?.Contains("expired") == true,
+              permit.ObserveReviewForStep().Summary?.Contains("expired") == true && permit.BlocksDispatch(false),
             "Hard approval expires closed at the monotonic deadline");
 
         var replacement = Start(ActionReviewMode.HardApproval)!;
@@ -281,9 +281,13 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         var approved = Start(ActionReviewMode.HardApproval)!;
         permit.AddBlocker(ExecutionBlocker.PhysicalYield);
         check(permit.TryResolveReview(approved.Id, 7, true, focus) && !permit.TryResolveReview(approved.Id, 7, true, focus) &&
-              permit.ActiveBlockers == ExecutionBlocker.PhysicalYield && permit.RequiresFreshReviewObservation(observation.Revision),
+              permit.ActiveBlockers == ExecutionBlocker.PhysicalYield && permit.RequiresFreshReviewObservation(observation.Revision) &&
+              permit.ObserveReviewForStep().Summary?.Contains("no action executed") == true && permit.ObserveReviewForStep().Summary is null,
             "Explicit approval is single-use, cannot resume a queued action, and cannot clear physical yield");
         permit.RemoveBlocker(ExecutionBlocker.PhysicalYield);
+        var cancelled = Start(ActionReviewMode.HardApproval)!;
+        check(permit.TryResolveReview(cancelled.Id, 7, false) && permit.ObserveReviewForStep().Summary == "cancelled" &&
+              permit.ObserveReviewForStep().Summary is null, "Review cancellation is reported exactly once");
         var redirected = Start(ActionReviewMode.HardApproval)!;
         permit.YieldPlan();
         check(!permit.TryResolveReview(redirected.Id, 7, true, focus) && permit.EvaluateReview() is null &&
@@ -373,6 +377,42 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             var report = await session.SubmitTurnAsync("Type", fromVoice: false).WaitAsync(TimeSpan.FromSeconds(3));
             check(report.Interrupted && report.StopReason == "user.interrupted" && desktop.ExecutedTools.Count == 1,
                 "A delivered composer tick rebases once across both checks; the next external tick interrupts");
+        }
+
+        foreach (uint tick in new uint[] { 1, 3 })
+        {
+            var mixed = new SteeringTestDesktop();
+            var model = new SteeringTestModel((_, _) =>
+            {
+                mixed.HasExternalInput = true;
+                mixed.OwnTick = mixed.InputTick = tick;
+                return Task.FromResult("press return\n");
+            });
+            using var session = CreateSession(model, mixed);
+            var report = await session.SubmitTurnAsync("Submit", false).WaitAsync(TimeSpan.FromSeconds(3));
+            check(report.Interrupted && mixed.ExecutedTools.Count == 0,
+                $"Sticky external activity wins over a subsequent same/next-tick HUD message (tick={tick})");
+        }
+
+        var warped = new SteeringTestDesktop();
+        var warpModel = new SteeringTestModel(
+            (_, _) => Task.FromResult("move 10,20\npress return\n"),
+            (_, _) => Task.FromResult("press tab\n"));
+        int dispatches = 0;
+        warped.BeforePost = _ =>
+        {
+            if (++dispatches != 1) return;
+            var permit = ExecutionPermit.Current!;
+            ExecutionPermit.PostInput(false, () => { warped.InputTick = warped.OwnTick = 17; return 1; });
+            permit.Hold();
+            try { ExecutionPermit.CheckDispatch(commit: true); }
+            finally { permit.Release(); }
+        };
+        using (var session = CreateSession(warpModel, warped))
+        {
+            var report = await session.SubmitTurnAsync("Navigate", false).WaitAsync(TimeSpan.FromSeconds(3));
+            check(report.Completed && dispatches == 2 && warped.ExecutedTools.SequenceEqual(["press"]),
+                "A verified tagged warp before a blocked DOWN does not cause a false takeover on the new observation");
         }
 
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1353,6 +1393,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public bool SearchFocused { get; init; }
         public uint InputTick { get; set; } = 1;
         public uint OwnTick { get; set; }
+        public bool HasExternalInput { get; set; }
         public string ActiveAppName => "TestApp";
         public string ActiveWindowTitle => "TestWin";
         public int ActiveExternalProcessId => CurrentFocus.ProcessId;

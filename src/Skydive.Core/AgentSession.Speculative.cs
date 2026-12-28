@@ -2095,7 +2095,8 @@ public sealed partial class AgentSession
         string reason,
         string? utteranceId,
         bool requestDispatched,
-        long expectedEpoch)
+        long expectedEpoch,
+        PartialASRStrictDiffKind? mismatchKind = null)
     {
         double now = _monotonicNowProvider();
         string? resolvedUid = ResolveTelemetryUtteranceId(utteranceId);
@@ -2105,7 +2106,7 @@ public sealed partial class AgentSession
             {
                 if (string.Equals(reason, "text_mismatch", StringComparison.Ordinal))
                 {
-                    if (requestDispatched &&
+                    if (mismatchKind != PartialASRStrictDiffKind.TailAppend && requestDispatched &&
                         (string.IsNullOrEmpty(resolvedUid) ||
                          _voiceUtteranceLedger.Insert(resolvedUid, VoiceUtteranceFlags.MismatchCounted)))
                     {
@@ -2129,6 +2130,8 @@ public sealed partial class AgentSession
         };
         if (!string.IsNullOrEmpty(resolvedUid))
             missFields["utterance_id"] = resolvedUid;
+        if (mismatchKind is { } kind)
+            missFields["speculative_mismatch_kind"] = kind.ToTelemetryTag();
         _telemetry.RecordEvent("speculative.outcome", Snapshot.TurnId, missFields);
     }
 
@@ -2165,7 +2168,8 @@ public sealed partial class AgentSession
         string? utteranceId = null,
         string? onlyIfMatchesUtteranceId = null,
         string? onlyIfMatchesAltUtteranceId = null,
-        PendingSpeculativeTurn? onlyIfSameInstance = null)
+        PendingSpeculativeTurn? onlyIfSameInstance = null,
+        PartialASRStrictDiffKind? mismatchKind = null)
     {
         PendingSpeculativeTurn? pending;
         SpeculativeLaunchStatus status;
@@ -2200,7 +2204,7 @@ public sealed partial class AgentSession
             _ = _model.DiscardSpeculativeResponseAsync(id);
 
         if (reason is not null && status != SpeculativeLaunchStatus.Skipped)
-            RecordSpeculativeMiss(reason, utteranceId ?? pending.UtteranceId, requestDispatched, pending.TurnEpoch);
+            RecordSpeculativeMiss(reason, utteranceId ?? pending.UtteranceId, requestDispatched, pending.TurnEpoch, mismatchKind);
     }
 
     private void MaybeLaunchSpeculativeInference(
@@ -2718,7 +2722,8 @@ public sealed partial class AgentSession
 
         if (!PartialASRShadowEvaluator.MatchesForSpeculativePromotion(pending.PartialText, finalPrompt))
         {
-            DiscardPendingSpeculative(reason: "text_mismatch", utteranceId: effectiveUid, onlyIfSameInstance: pending);
+            DiscardPendingSpeculative(reason: "text_mismatch", utteranceId: effectiveUid, onlyIfSameInstance: pending,
+                mismatchKind: PartialASRShadowEvaluator.ClassifySpeculativeMismatch(pending.PartialText, finalPrompt));
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
         }
 

@@ -4,27 +4,28 @@ using Skydive.Core;
 namespace Skydive.Windows;
 
 /// <summary>
-/// Dedicated background-thread Win32 <c>WH_MOUSE_LL</c> monitor installed strictly while an active pointer
-/// session is running (0% idle CPU when idle), feeding physical vs Skydive-tagged mouse events into
-/// <see cref="PhysicalMouseTakeoverTracker"/> with strictly O(1) non-blocking callback execution
-/// (aligned with macOS PR #91 <c>PhysicalInputMonitor</c> + 3/3 Windows Playbook A consensus).
+/// Turn-scoped input attribution. Passive observation starts at the desktop turn's input baseline,
+/// and immediate pointer takeover is armed only when borrowing the real cursor. No idle monitoring.
 /// </summary>
 public sealed class PhysicalMouseHookMonitor : IDisposable
 {
     private sealed record TakeoverBinding(long TurnEpoch, Action Handler);
 
     /// <summary>Per-Start isolated worker state so a slow-exiting prior thread can NEVER touch a newer run's hook.</summary>
-    private sealed class HookRunState
+    private sealed class HookRunState(long epoch)
     {
+        public long Epoch { get; } = epoch;
         public Thread? Worker;
         public uint ThreadId;
         public nint HookHandle;
-        public LowLevelMouseProc? PinnedCallback;
+        public LowLevelInputProc? PinnedCallback;
+        public LowLevelInputProc? PinnedActivityCallback;
         public volatile bool Running;
         public volatile bool StopRequested;
     }
 
     private readonly PhysicalMouseTakeoverTracker _tracker;
+    internal OwnWindowInput OwnInput { get; } = new();
     private readonly object _lifecycleGate = new();
 
     private HookRunState? _currentRun;
@@ -38,34 +39,37 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
 
     public bool IsRunning { get { lock (_lifecycleGate) return _currentRun?.Running == true; } }
 
-    /// <summary>
-    /// Installs <c>WH_MOUSE_LL</c> on a dedicated message-pumping thread and binds <paramref name="onTakeover"/>
-    /// strictly to <paramref name="turnEpoch"/>. Fails closed (<see langword="false"/>) if an earlier worker has
-    /// not yet exited cleanly or if hook installation fails.
-    /// </summary>
-    public bool Start(long turnEpoch, Action onTakeover)
-    {
-        ArgumentNullException.ThrowIfNull(onTakeover);
+    internal bool StartObservation(long turnEpoch) => StartCore(turnEpoch, null);
 
+    public bool Start(long turnEpoch, Action onTakeover) =>
+        StartCore(turnEpoch, onTakeover ?? throw new ArgumentNullException(nameof(onTakeover)));
+
+    private bool StartCore(long turnEpoch, Action? onTakeover)
+    {
         lock (_lifecycleGate)
         {
             if (_disposed)
                 return false;
 
-            Volatile.Write(ref _activeBinding, new TakeoverBinding(turnEpoch, onTakeover));
-            if (_currentRun is { Running: true } existing && existing.HookHandle != nint.Zero)
-                return true;
-
-            if (!StopLocked())
+            var binding = onTakeover is null ? null : new TakeoverBinding(turnEpoch, onTakeover);
+            if (_currentRun is { Running: true, StopRequested: false } existing && existing.Epoch == turnEpoch)
             {
-                Volatile.Write(ref _activeBinding, null);
-                return false;
+                Volatile.Write(ref _activeBinding, binding);
+                return true;
             }
 
-            var run = new HookRunState();
+            Volatile.Write(ref _activeBinding, null);
+            if (!StopLocked())
+                return false;
+
+            OwnInput.BeginTurn();
+            Volatile.Write(ref _activeBinding, binding);
+            var run = new HookRunState(turnEpoch);
             var readyTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            LowLevelMouseProc localCallback = (nCode, wParam, lParam) => HookCallback(run, nCode, wParam, lParam);
+            LowLevelInputProc localCallback = (nCode, wParam, lParam) => HookCallback(run, nCode, wParam, lParam);
+            LowLevelInputProc activityCallback = (nCode, wParam, lParam) => KeyboardActivity(run, nCode, wParam, lParam);
             run.PinnedCallback = localCallback;
+            run.PinnedActivityCallback = activityCallback;
 
             var thread = new Thread(() =>
             {
@@ -86,8 +90,11 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                     return;
                 }
 
-                if (run.StopRequested)
+                nint activityHook = SetWindowsHookExW(WH_KEYBOARD_LL, activityCallback, hMod, 0);
+                if (activityHook == nint.Zero || run.StopRequested)
                 {
+                    if (activityHook != nint.Zero)
+                        _ = UnhookWindowsHookEx(activityHook);
                     _ = UnhookWindowsHookEx(hook);
                     readyTcs.TrySetResult(false);
                     return;
@@ -109,6 +116,7 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                 finally
                 {
                     run.Running = false;
+                    _ = UnhookWindowsHookEx(activityHook);
                     nint toUnhook = Interlocked.Exchange(ref run.HookHandle, nint.Zero);
                     if (toUnhook != nint.Zero)
                         _ = UnhookWindowsHookEx(toUnhook);
@@ -136,7 +144,7 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
         }
     }
 
-    /// <summary>Stops and unhooks <c>WH_MOUSE_LL</c> cleanly under the lifecycle lock.</summary>
+    /// <summary>Detaches both observers before another turn can reset attribution.</summary>
     public void Stop()
     {
         lock (_lifecycleGate)
@@ -186,6 +194,21 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    private nint KeyboardActivity(HookRunState run, int nCode, nint wParam, nint lParam)
+    {
+        if (nCode >= 0 && lParam != 0 && !run.StopRequested)
+        {
+            // Read only KBDLLHOOKSTRUCT event metadata. Never read, store or log key codes or text.
+            bool injected = (Marshal.ReadInt32(lParam, 8) & LLKHF_INJECTED) != 0;
+            uint tick = unchecked((uint)Marshal.ReadInt32(lParam, 12));
+            if (injected)
+                OwnInput.ObserveNative(tick, PhysicalMouseTakeoverTracker.IsSkydiveTaggedExtraInfo(unchecked((ulong)Marshal.ReadIntPtr(lParam, 16))));
+            else
+                OwnInput.ObserveKeyboard(tick, ActionGate.InteractiveOwnForeground(), keyUp: wParam is 0x101 or 0x105);
+        }
+        return CallNextHookEx(0, nCode, wParam, lParam);
+    }
+
     private nint HookCallback(HookRunState run, int nCode, nint wParam, nint lParam)
     {
         if (nCode >= 0 && lParam != nint.Zero && !run.StopRequested)
@@ -199,6 +222,7 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
 
             if (!isInjected && ActionGate.IsOwnPointerTarget(point))
             {
+                OwnInput.ObserveNative(info.time, own: true);
                 _tracker.ObserveOwnWindowInput(point);
             }
             else if (msg == WM_MOUSEMOVE)
@@ -208,11 +232,14 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                     isInjected,
                     extra,
                     PhysicalMouseTakeoverTracker.CurrentMonotonicMs());
+                OwnInput.ObserveNative(info.time, own: !obs.IsPhysical);
                 triggered = obs.TriggeredTakeover;
             }
-            else if (msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_MOUSEWHEEL or WM_MOUSEHWHEEL)
+            else
             {
-                triggered = _tracker.ObserveMouseButtonOrWheel(isInjected, extra);
+                OwnInput.ObserveNative(info.time, own: isInjected && PhysicalMouseTakeoverTracker.IsSkydiveTaggedExtraInfo(extra));
+                if (msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_MOUSEWHEEL or WM_MOUSEHWHEEL)
+                    triggered = _tracker.ObserveMouseButtonOrWheel(isInjected, extra);
             }
 
             if (triggered)
@@ -233,6 +260,8 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
         return CallNextHookEx(nint.Zero, nCode, wParam, lParam);
     }
 
+    private const int WH_KEYBOARD_LL = 13;
+    private const int LLKHF_INJECTED = 0x10;
     private const int WH_MOUSE_LL = 14;
     private const uint LLMHF_INJECTED = 0x00000001;
     private const uint WM_QUIT = 0x0012;
@@ -245,7 +274,7 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
     private const int WM_MOUSEWHEEL = 0x020A;
     private const int WM_MOUSEHWHEEL = 0x020E;
 
-    private delegate nint LowLevelMouseProc(int nCode, nint wParam, nint lParam);
+    private delegate nint LowLevelInputProc(int nCode, nint wParam, nint lParam);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X; public int Y; }
@@ -272,7 +301,7 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
     }
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
-    private static extern nint SetWindowsHookExW(int idHook, LowLevelMouseProc lpfn, nint hMod, uint dwThreadId);
+    private static extern nint SetWindowsHookExW(int idHook, LowLevelInputProc lpfn, nint hMod, uint dwThreadId);
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern bool UnhookWindowsHookEx(nint hhk);

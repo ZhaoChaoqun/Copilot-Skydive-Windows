@@ -429,12 +429,37 @@ internal static class TPMHardeningAndRateLimitTests
         bool afterFirst = session.SpeculativeMismatchStreakForTesting == 1 &&
                           session.SpeculativeMismatchCooldownUntilForTesting is null;
 
+        foreach (var (uid, partial, final) in new[]
+        {
+            ("tail-en", "open Teams", "open Teams and search how to cancel a subscription"),
+            ("tail-zh", "打开 Teams", "打开Teams然后搜索取消订单流程")
+        })
+        {
+            int before = Volatile.Read(ref specStarts);
+            session.OnVoiceSpeechStarted(uid);
+            session.OnVoicePartialTranscript(partial, uid);
+            session.OnVoiceSpeechStopped(metrics, uid);
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (Volatile.Read(ref specStarts) == before && DateTime.UtcNow < deadline)
+                await Task.Delay(10);
+            var report = await session.HandleVoiceFinalTranscriptAsync(final, metrics, uid);
+            check(report is { Completed: true } && Volatile.Read(ref specStarts) == before + 2 &&
+                  session.SpeculativeMismatchStreakForTesting == 1 && session.SpeculativeMismatchCooldownUntilForTesting is null,
+                $"{uid}: discard and rerun an extended transcript without counting or erasing a prior rewrite");
+        }
+        check(PartialASRShadowEvaluator.ClassifySpeculativeMismatch("打开 Teams", "打开 Teams 然后取消吧") == PartialASRStrictDiffKind.LexicalRewrite &&
+              PartialASRShadowEvaluator.ClassifySpeculativeMismatch("打开 Teams", "打开Teams 算了不要开了") == PartialASRStrictDiffKind.LexicalRewrite &&
+              PartialASRShadowEvaluator.ClassifySpeculativeMismatch("Open Teams", "Open Teams cancel that") == PartialASRStrictDiffKind.LexicalRewrite &&
+              PartialASRShadowEvaluator.ClassifySpeculativeMismatch("输入 1.5", "输入 1/5 再保存") == PartialASRStrictDiffKind.LexicalRewrite,
+            "An appended brake, negation, or changed punctuation is not a benign speech continuation");
+
         // Miss 2 (utterance u2): stop -> dispatch -> Final mismatch -> streak == 2 -> trips 35s cooldown!
+        int beforeSecond = Volatile.Read(ref specStarts);
         session.OnVoiceSpeechStarted("u2");
         session.OnVoicePartialTranscript("open paint", "u2");
         session.OnVoiceSpeechStopped(metrics, "u2");
         var wait2 = DateTime.UtcNow.AddSeconds(2);
-        while (Volatile.Read(ref specStarts) < 3 && DateTime.UtcNow < wait2)
+        while (Volatile.Read(ref specStarts) == beforeSecond && DateTime.UtcNow < wait2)
             await Task.Delay(10);
         _ = await session.HandleVoiceFinalTranscriptAsync("open terminal", metrics, "u2");
         bool trippedCooldown = session.SpeculativeMismatchStreakForTesting == 2 &&

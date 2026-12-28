@@ -27,6 +27,7 @@ public sealed partial class ExecutionPermit
     private readonly Func<double> _monotonicSeconds;
     private ActionReview? _review;
     private ActionReview? _lastReviewOutcome;
+    private Guid _reportedOutcome;
     private ulong _lastReviewChange;
 
     public ExecutionPermit() : this(0, static () => Environment.TickCount64 / 1000.0) { }
@@ -92,7 +93,14 @@ public sealed partial class ExecutionPermit
     {
         lock (_lock)
         {
+            if (_lifecycle != Lifecycle.Active)
+                return (null, _revision);
             ActionReview? review = _review is null ? null : EvaluateReviewLocked(_monotonicSeconds());
+            if (review is null && _lastReviewOutcome is { } outcome && outcome.Id != _reportedOutcome)
+                review = outcome;
+            if (review is not null && review.Status != ActionReviewStatus.AwaitingUser)
+                _reportedOutcome = review.Id;
+            // Observing an expired or invalidated hard request cannot double as cancelling it.
             if (review?.Status == ActionReviewStatus.Elapsed)
                 ClearReviewLocked();
             return (review?.Summary, _revision);

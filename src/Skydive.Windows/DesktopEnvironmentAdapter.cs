@@ -50,6 +50,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         Actions.OnProgrammaticWarp = target => _cursorSession.RecordProgrammaticWarp(target);
         // Abort real OS input on physical takeover OR system environment dismissal (display unplug / power suspend-resume).
         Actions.IsInputAborted = () =>
+            (_mouseHookMonitor.OwnInput.HasExternalInput && _cursorSession.IsTurnActive) ||
             _cursorSession.TakeoverTracker.IsTakenOver ||
             (_cursorSession.HasBorrowedOsCursor && !_cursorSession.IsTurnActive) ||
             (!_cursorSession.IsTurnActive && _cursorSession.CursorDismissEpoch > 0 && _cursorSession.ActiveTurnEpoch > 0);
@@ -60,6 +61,9 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     public bool TryGetLiveCursorPixel(out DesktopPixel pixel) => Actions.TryGetCurrentCursorPixel(out pixel);
 
     public void RestoreUserCursorPixel(DesktopPixel target) => Actions.SendSyntheticCursorWarp(target);
+
+    public bool TryStartInputObservation(long turnEpoch) => _mouseHookMonitor.StartObservation(turnEpoch);
+    public bool HasExternalInput => _mouseHookMonitor.OwnInput.HasExternalInput;
 
     public bool TryStartPhysicalMouseMonitor(long turnEpoch, Action onTakeover) =>
         _mouseHookMonitor.Start(turnEpoch, onTakeover);
@@ -221,8 +225,8 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         CaptureService.GetLatestStreamThumbnailSample(CaptureService.TargetMonitorHandle);
 
     public uint GetLastInputTick() => Actions.GetLastInputTick();
-    internal OwnWindowInput OwnInput { get; } = new();
-    public bool TryConsumeOwnUiInputTick(uint tick) => OwnInput.TryConsume(tick);
+    internal OwnWindowInput OwnInput => _mouseHookMonitor.OwnInput;
+    public bool TryConsumeOwnUiInputTick(uint tick) => _mouseHookMonitor.IsRunning && OwnInput.TryConsume(tick);
 
     public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) =>
         AppTracker.RestoreExternalFocusAsync(ct);

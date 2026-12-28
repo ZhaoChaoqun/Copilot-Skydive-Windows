@@ -541,6 +541,8 @@ public interface IDesktopEnvironment
     VirtualCursorSessionController? CursorSession => null;
     bool TryGetLiveCursorPixel(out DesktopPixel pixel) { pixel = default; return false; }
     void RestoreUserCursorPixel(DesktopPixel target) { }
+    bool TryStartInputObservation(long turnEpoch) => false;
+    bool HasExternalInput => false;
     bool TryStartPhysicalMouseMonitor(long turnEpoch, Action onTakeover) => true;
     void StopPhysicalMouseMonitor() { }
     Task<ToolExecutionResult> ExecuteVirtualMoveAsync(

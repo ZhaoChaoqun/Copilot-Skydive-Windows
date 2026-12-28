@@ -28,6 +28,10 @@
 
 **v1.33 输入保护**：在 Skydive 输入框打字或点击可交互窗口不再直接视为接管。操作穿透浮层下的其他应用仍会中止当前任务。语音纠正只暂停可能提交的操作；若拖动、滚动或组合按键已部分发出就被拦截，Skydive 会释放按键、停止本批后续动作，不自动重放。审批状态仅为内部基础，`confirm` / `confirm.cancel` 尚未作为模型指令开放。
 
+桌面控制回合内，Skydive 使用 Win32 事件的时间、注入标记和窗口归属判断用户接管。键盘活动检测不读取键码或输入内容；回合结束后即卸载监听。
+
+**语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
+
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
 2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.33.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.33.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：

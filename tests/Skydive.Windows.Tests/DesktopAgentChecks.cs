@@ -226,6 +226,27 @@ internal static class DesktopAgentChecks
         ownInput.ObserveMessage(new MSG { hwnd = hwnd, message = 0x201, time = 42 }, composing: false);
         Check(ownInput.TryConsume(42) && !ownInput.TryConsume(43),
             "A delivered interactive-window click cannot exempt a newer external tick");
+        ownInput.ObserveNative(43, own: true);
+        Check(ownInput.TryConsume(43), "Native own-window attribution precedes delayed WPF delivery");
+        ownInput.ObserveNative(44, own: false);
+        ownInput.ObserveNative(44, own: true);
+        ownInput.ObserveMessage(new MSG { hwnd = hwnd, message = 0x200, time = 45 }, composing: false);
+        Check(ownInput.HasExternalInput && !ownInput.TryConsume(44) && !ownInput.TryConsume(45),
+            "Neither a same-tick tagged post nor a newer HUD message can erase an intervening external event");
+        ownInput.BeginTurn();
+        Check(!ownInput.HasExternalInput && !ownInput.TryConsume(45), "A new turn cannot inherit input attribution");
+        ownInput.Composer = hwnd;
+        ownInput.ObserveKeyboard(46, hwnd, keyUp: false);
+        ownInput.Composer = 0;
+        ownInput.ObserveKeyboard(47, hwnd, keyUp: true);
+        ownInput.ObserveMessage(new MSG { hwnd = hwnd, message = 0xa1, time = 48 }, composing: false);
+        Check(ownInput.TryConsume(47) && ownInput.TryConsume(48),
+            "Dismissing the composer preserves the matching window's key-up and own non-client clicks");
+        ownInput.Composer = hwnd;
+        ownInput.ObserveKeyboard(49, hwnd, keyUp: false);
+        ownInput.ObserveKeyboard(50, 0, keyUp: true);
+        Check(ownInput.HasExternalInput && !ownInput.TryConsume(50),
+            "An external foreground release is never attributed to an earlier composer key-down");
         Check(!ScreenCaptureService.ApplyOverlayCaptureAffinity(0, true) &&
               ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, false) &&
               ScreenCaptureService.ApplyOverlayCaptureAffinity(hwnd, true) &&
@@ -1981,7 +2002,8 @@ internal static class DesktopAgentChecks
             int takeoverCount = 0;
             using var hookMonitor = new PhysicalMouseHookMonitor(liveTracker);
             var liveActions = new DesktopActions();
-            bool started = hookMonitor.Start(turnEpoch: 1, () => Interlocked.Increment(ref takeoverCount));
+            bool started = hookMonitor.StartObservation(turnEpoch: 1) &&
+                hookMonitor.Start(turnEpoch: 1, () => Interlocked.Increment(ref takeoverCount));
             bool roundTripOk = false;
             try
             {
@@ -1990,7 +2012,8 @@ internal static class DesktopAgentChecks
                     liveActions.SendSyntheticCursorWarp(new DesktopPixel(origPx.X + 2, origPx.Y));
                     liveActions.SendSyntheticCursorWarp(origPx);
                     await Task.Delay(40, ct);
-                    roundTripOk = !liveTracker.HasPhysicalMovement &&
+                    roundTripOk = hookMonitor.OwnInput.TryConsume(liveActions.GetLastInputTick()) &&
+                                  !liveTracker.HasPhysicalMovement &&
                                   !liveTracker.IsTakenOver &&
                                   Volatile.Read(ref takeoverCount) == 0;
                 }
@@ -2000,8 +2023,8 @@ internal static class DesktopAgentChecks
                 hookMonitor.Stop();
             }
 
-            Check(started && roundTripOk,
-                "v1.28.1 P0: Live Win32 WH_MOUSE_LL receives 32-bit SkydiveInjectedExtraInfoTag from SendInput with zero false takeover");
+            Check(started && roundTripOk && !hookMonitor.IsRunning,
+                "Live Win32 WH_MOUSE_LL attributes the exact tagged SendInput tick, never takes over, and stops at turn end");
         }
 
         await CheckInputBarriersAsync(ct);
