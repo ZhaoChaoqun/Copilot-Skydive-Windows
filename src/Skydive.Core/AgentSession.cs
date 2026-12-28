@@ -7,7 +7,7 @@ namespace Skydive.Core;
 public sealed class AgentSessionOptions
 {
     /// <summary>Maximum LLM continuation turns per user request (default 60; 0 = unlimited, aligned with macOS 9d392ed).</summary>
-    public int MaxStepsPerTurn { get; set; } = 60;
+    public int MaxStepsPerTurn { get; set; } = SkydiveEnvConfig.DefaultMaxContinuationTurns;
     /// <summary>Per-batch command safety cap (default 100; 0 = unlimited, aligned with macOS 9d392ed &amp; 00e911e).</summary>
     public int MaxCommandsPerBatch { get; set; } = 100;
     public int MaxContinuationScreenshots { get; set; } = 5;
@@ -4050,6 +4050,15 @@ public sealed partial class AgentSession : IDisposable
                     await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
                     lastKnownInputTick = _desktop.GetLastInputTick();
                 }
+
+                // PR #127: Clear any prior finished command action title (e.g. "Running press...") immediately
+                // on continuation / transition recheck dispatch before settle, capture, or waiting on remote response.
+                UpdateSnapshot(s => s with
+                {
+                    State = AgentSessionState.Thinking,
+                    StatusText = "Continuing...",
+                    HeldInputs = _desktop.HeldInputs.ToArray()
+                });
 
                 // Wait for screen settle after desktop mutations and build continuation screenshots
                 // (skipped when aborted on batch cap for fast continuation recovery, per macOS 00e911e;

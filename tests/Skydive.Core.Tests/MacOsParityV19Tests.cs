@@ -125,9 +125,9 @@ public static class MacOsParityV19Tests
     private static async Task RunAgentSessionPacingAndCapChecksAsync(Action<bool, string> check)
     {
         var opts = new AgentSessionOptions();
-        check(opts.MaxStepsPerTurn == 60 && opts.MaxCommandsPerBatch == 100 &&
+        check(opts.MaxStepsPerTurn == 150 && opts.MaxCommandsPerBatch == 100 &&
               opts.ClickOrHotkeySettleMs == 80 && opts.KeystrokeSettleMs == 30,
-            "AgentSessionOptions: defaults align with macOS (60 turns, 100 batch cap, 80ms/30ms pacing)");
+            "AgentSessionOptions: defaults align with macOS (150 turns, 100 batch cap, 80ms/30ms pacing)");
 
         var events = new List<(string EventType, IReadOnlyDictionary<string, object?>? Fields)>();
         var telemetry = new RecordingTelemetry(events);

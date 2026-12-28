@@ -1523,6 +1523,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 using var resp = await httpClient!.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                     .ConfigureAwait(false);
                 statusCode = (int)resp.StatusCode;
+                if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    _connection.NotifyAuthRejected();
                 if (statusCode == 429)
                 {
                     headerRetryAfter = TerraRateLimitGate.ExtractRetryAfterSeconds(resp);
@@ -1749,6 +1751,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 using var resp = await httpClient.SendAsync(probe, HttpCompletionOption.ResponseHeadersRead, token)
                     .ConfigureAwait(false);
                 statusCode = (int)resp.StatusCode;
+                if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    _connection.NotifyAuthRejected();
                 if (statusCode == 429)
                     _rateLimitGate.Arm(TerraRateLimitGate.ExtractRetryAfterSeconds(resp));
             }
@@ -3653,14 +3657,19 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         }
     }
 
-    private static AssistantException ServiceError(HttpStatusCode status, string model) => new(status switch
+    private AssistantException ServiceError(HttpStatusCode status, string model)
     {
-        HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => AzureConnection.AccessDenied,
-        HttpStatusCode.NotFound => $"Model deployment '{model}' was not found on the configured Azure resource.",
-        HttpStatusCode.TooManyRequests => "Azure Responses quota or rate limit exceeded. Please try again later.",
-        HttpStatusCode.BadRequest => "Azure Responses rejected the request.",
-        _ => $"Azure Responses request failed (HTTP {(int)status})."
-    });
+        if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            _connection.NotifyAuthRejected();
+        return new AssistantException(status switch
+        {
+            HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => AzureConnection.AccessDenied,
+            HttpStatusCode.NotFound => $"Model deployment '{model}' was not found on the configured Azure resource.",
+            HttpStatusCode.TooManyRequests => "Azure Responses quota or rate limit exceeded. Please try again later.",
+            HttpStatusCode.BadRequest => "Azure Responses rejected the request.",
+            _ => $"Azure Responses request failed (HTTP {(int)status})."
+        });
+    }
 
     private sealed class TerraSseDecoder(Action<string> onTextDelta)
     {

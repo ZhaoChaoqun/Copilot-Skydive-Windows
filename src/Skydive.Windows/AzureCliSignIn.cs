@@ -11,6 +11,7 @@ internal static class AzureCliSignIn
     private static readonly TokenRequestContext Scope = new(["https://ai.azure.com/.default"]);
     private static readonly SemaphoreSlim TokenGate = new(1, 1);
 
+    private static readonly object CacheSync = new();
     private static AccessToken? _cachedToken;
     private static InteractiveBrowserCredential? _browserCredential;
     private static AzureCliCredential? _cliCredential;
@@ -23,21 +24,31 @@ internal static class AzureCliSignIn
 
     public static void ClearCachedToken()
     {
-        _cachedToken = null;
+        lock (CacheSync)
+        {
+            _cachedToken = null;
+            _cliCredential = null;
+        }
     }
 
     public static AzureConnection Connect()
     {
         return new AzureConnection(async cancellation =>
         {
-            if (_cachedToken is { } fast && fast.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
-                return fast.Token;
+            lock (CacheSync)
+            {
+                if (_cachedToken is { } fast && fast.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
+                    return fast.Token;
+            }
 
             await TokenGate.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
-                if (_cachedToken is { } hit && hit.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
-                    return hit.Token;
+                lock (CacheSync)
+                {
+                    if (_cachedToken is { } hit && hit.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
+                        return hit.Token;
+                }
 
                 string? tenantId = SkydiveEnvConfig.ResolveAzureTenantId();
                 AuthenticationRecord? savedRecord = TryLoadAuthRecord(tenantId);
@@ -48,12 +59,21 @@ internal static class AzureCliSignIn
                 {
                     try
                     {
-                        var cliOpts = new AzureCliCredentialOptions { ProcessTimeout = TimeSpan.FromSeconds(15) };
-                        if (!string.IsNullOrWhiteSpace(tenantId))
-                            cliOpts.TenantId = tenantId;
-                        _cliCredential ??= new AzureCliCredential(cliOpts);
-                        var cliAccess = await _cliCredential.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
-                        _cachedToken = cliAccess;
+                        AzureCliCredential cliCred;
+                        lock (CacheSync)
+                        {
+                            if (_cliCredential is null)
+                            {
+                                var cliOpts = new AzureCliCredentialOptions { ProcessTimeout = TimeSpan.FromSeconds(15) };
+                                if (!string.IsNullOrWhiteSpace(tenantId))
+                                    cliOpts.TenantId = tenantId;
+                                _cliCredential = new AzureCliCredential(cliOpts);
+                            }
+                            cliCred = _cliCredential;
+                        }
+                        var cliAccess = await cliCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
+                        lock (CacheSync)
+                            _cachedToken = cliAccess;
                         return cliAccess.Token;
                     }
                     catch (AuthenticationFailedException)
@@ -74,13 +94,14 @@ internal static class AzureCliSignIn
                 }
 
                 var access = await browserCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
-                _cachedToken = access;
+                lock (CacheSync)
+                    _cachedToken = access;
                 _preferBrowserCredential = true;
                 return access.Token;
             }
             catch (AuthenticationFailedException ex)
             {
-                _cachedToken = null;
+                ClearCachedToken();
                 cancellation.ThrowIfCancellationRequested();
                 throw new AssistantException($"微软 Entra ID 登录失败：{ex.Message} 请在托盘菜单或完整面板点“重新登录”重试。");
             }
@@ -88,7 +109,7 @@ internal static class AzureCliSignIn
             {
                 TokenGate.Release();
             }
-        });
+        }, onAuthRejected: ClearCachedToken);
     }
 
     /// <summary>
@@ -100,7 +121,7 @@ internal static class AzureCliSignIn
         await TokenGate.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
-            _cachedToken = null;
+            ClearCachedToken();
             _browserCredential = null;
             TryDeleteAuthRecord();
 
@@ -112,12 +133,13 @@ internal static class AzureCliSignIn
             var persistedCred = CreateBrowserCredential(tenantId, record);
             AccessToken access = await persistedCred.GetTokenAsync(Scope, cancellation).ConfigureAwait(false);
             _browserCredential = persistedCred;
-            _cachedToken = access;
+            lock (CacheSync)
+                _cachedToken = access;
             _preferBrowserCredential = true;
         }
         catch (AuthenticationFailedException ex)
         {
-            _cachedToken = null;
+            ClearCachedToken();
             cancellation.ThrowIfCancellationRequested();
             throw new AssistantException($"微软账号登录未完成：{ex.Message}");
         }

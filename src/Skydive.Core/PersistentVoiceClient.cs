@@ -67,17 +67,20 @@ public sealed class ClientWebSocketAdapter : IVoiceSocketAdapter
     private readonly ClientWebSocket _socket = new();
     private readonly HttpMessageInvoker _transport;
     private readonly bool _ownsTransport;
+    private readonly Action? _onAuthRejected;
     private int _disposed;
 
-    public ClientWebSocketAdapter() : this(new HttpMessageInvoker(AzureConnection.CreateHandler()), ownsTransport: true) { }
+    public ClientWebSocketAdapter(Action? onAuthRejected = null)
+        : this(new HttpMessageInvoker(AzureConnection.CreateHandler()), ownsTransport: true, onAuthRejected) { }
 
-    internal ClientWebSocketAdapter(HttpMessageHandler handler)
-        : this(new HttpMessageInvoker(handler), ownsTransport: true) { }
+    internal ClientWebSocketAdapter(HttpMessageHandler handler, Action? onAuthRejected = null)
+        : this(new HttpMessageInvoker(handler), ownsTransport: true, onAuthRejected) { }
 
-    private ClientWebSocketAdapter(HttpMessageInvoker transport, bool ownsTransport)
+    private ClientWebSocketAdapter(HttpMessageInvoker transport, bool ownsTransport, Action? onAuthRejected)
     {
         _transport = transport;
         _ownsTransport = ownsTransport;
+        _onAuthRejected = onAuthRejected;
     }
 
     public WebSocketState State => _socket.State;
@@ -98,6 +101,8 @@ public sealed class ClientWebSocketAdapter : IVoiceSocketAdapter
         catch (Exception ex) when (ex is WebSocketException or HttpRequestException or IOException)
         {
             ct.ThrowIfCancellationRequested();
+            if (_socket.HttpStatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                _onAuthRejected?.Invoke();
             throw new AssistantException(_socket.HttpStatusCode switch
             {
                 HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => AzureConnection.AccessDenied,
@@ -265,7 +270,7 @@ public sealed class PersistentVoiceClient : IDisposable
         ITelemetrySink? telemetry = null,
         Func<double>? nowProvider = null)
         : this(
-            () => new ClientWebSocketAdapter(),
+            () => new ClientWebSocketAdapter(connection.NotifyAuthRejected),
             async ct => await connection.GetWebSocketAuthHeadersAsync(ct, forTranscription: true).ConfigureAwait(false),
             AzureConnection.VoiceLive,
             turnDetector,

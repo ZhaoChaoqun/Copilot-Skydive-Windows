@@ -285,20 +285,21 @@ public partial class HudWindow : Window
         _agentBusy = snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
         _agentVoiceActive = snapshot.VoiceActive;
 
-        // PR #59 + #65: Status Pill shows ONLY concise status/command labels, NEVER assistant prose narration.
+        // PR #59 + #65 + #127: Status Pill shows ONLY concise command labels while executing,
+        // and clears stale command titles immediately when entering Thinking/Observing (continuation or recheck)
+        // so BlossomStatusPillPresentation resolves cleanly to canonical "Working" with TaskTitle == "".
         if (_agentBusy)
         {
-            if (!wasBusy)
-                _statusPillModel.BeginResponseTurn();
-
-            string conciseLabel = snapshot.State switch
+            if (snapshot.State == AgentSessionState.Executing)
             {
-                AgentSessionState.Thinking => "Thinking…",
-                AgentSessionState.Observing => "Observing…",
-                AgentSessionState.Executing => FormatConciseWorkingLabel(snapshot.StatusText),
-                _ => "Working"
-            };
-            _statusPillModel.SetTaskTitle(conciseLabel);
+                if (!wasBusy)
+                    _statusPillModel.BeginResponseTurn();
+                _statusPillModel.SetTaskTitle(FormatConciseWorkingLabel(snapshot.StatusText));
+            }
+            else
+            {
+                _statusPillModel.BeginResponseTurn();
+            }
         }
         else
         {

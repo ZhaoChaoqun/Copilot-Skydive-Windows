@@ -967,7 +967,7 @@ public sealed class DesktopAgentHost : IDisposable
                 _memory,
                 new AgentSessionOptions
                 {
-                    MaxStepsPerTurn = 60,
+                    MaxStepsPerTurn = SkydiveEnvConfig.ResolveMaxContinuationTurns(),
                     MaxCommandsPerBatch = 100,
                     MaxContinuationScreenshots = 5,
                     SettleMaxWaitMs = 900,

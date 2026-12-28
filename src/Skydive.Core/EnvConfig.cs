@@ -23,6 +23,7 @@ public static class SkydiveEnvConfig
     public const string AzureTenantIdEnvVar = "SKYDIVE_AZURE_TENANT_ID";
     public const string TerraModelEnvVar = "SKYDIVE_TERRA_MODEL";
     public const string TerraMaxOutputTokensEnvVar = "SKYDIVE_TERRA_MAX_OUTPUT_TOKENS";
+    public const string MaxContinuationTurnsEnvVar = "SKYDIVE_MAX_CONTINUATION_TURNS";
     public const string TranscriptionModelEnvVar = "SKYDIVE_TRANSCRIPTION_MODEL";
     public const string TranscriptionUrlEnvVar = "SKYDIVE_TRANSCRIPTION_URL";
     public const string TranscriptionApiKeyEnvVar = "SKYDIVE_TRANSCRIPTION_API_KEY";
@@ -47,6 +48,8 @@ public static class SkydiveEnvConfig
     public const int DefaultTerraMaxOutputTokens = 1024;
     public const int MinTerraMaxOutputTokens = 16;
     public const int MaxTerraMaxOutputTokens = 16_384;
+    /// <summary>Default maximum LLM continuation turns per user request (`SKYDIVE_MAX_CONTINUATION_TURNS`, PR #126; `0` disables cap).</summary>
+    public const int DefaultMaxContinuationTurns = 150;
 
     /// <summary>Phase 0 benchmark sweet spot (`1056px`): cuts uncached vision tokens ~42% while preserving coordinate accuracy (PR #33).</summary>
     public const int DefaultCaptureMaxWidth = 1056;
@@ -370,6 +373,27 @@ public static class SkydiveEnvConfig
     {
         envReader ??= GetValue;
         return ParseTerraMaxOutputTokens(envReader(TerraMaxOutputTokensEnvVar));
+    }
+
+    /// <summary>
+    /// Resolves maximum LLM continuation turns per user request (<c>SKYDIVE_MAX_CONTINUATION_TURNS</c>, default <c>150</c>;
+    /// <c>0</c> disables the turn cap, negative/invalid falls back to <c>150</c>, aligned 1:1 with macOS PR #126).
+    /// </summary>
+    public static int ResolveMaxContinuationTurns(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        return ParseMaxContinuationTurns(envReader(MaxContinuationTurnsEnvVar));
+    }
+
+    public static int ParseMaxContinuationTurns(string? raw)
+    {
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) &&
+            parsed >= 0)
+        {
+            return parsed;
+        }
+        return DefaultMaxContinuationTurns;
     }
 
     public static int ParseTerraMaxOutputTokens(string? raw)

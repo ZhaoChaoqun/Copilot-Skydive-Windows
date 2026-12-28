@@ -94,9 +94,10 @@ public static class ArchitectureContractTests
         [
             "Teams", "2048", "Slack", "Chrome", "Safari", "WeChat", "Discord",
             "Tetris", "Snake", "Wordle", "Outlook", "Messages", "WhatsApp",
-            "Firefox", "Finder", "VSCode", "Terminal.app", "iTerm"
+            "Firefox", "Finder", "VSCode", "Terminal.app", "iTerm",
+            "SketchUp", "SkyDev", "Scar Dark"
         ];
-        string[] forbiddenMagicBatchQuotas = ["1–4", "1-4", "4–10", "4-10", "6–10", "6-10"];
+        string[] forbiddenMagicBatchQuotas = ["1–4", "1-4", "3–6", "3-6", "4–10", "4-10", "6–10", "6-10"];
         string[] forbiddenTtsPhrases = ["speak aloud", "text-to-speech", "audio output", "play audio", "voice reply"];
 
         bool appAgnostic = disallowedAppOrGameNames.All(a => !prompt.Contains(a, StringComparison.OrdinalIgnoreCase));
@@ -104,6 +105,9 @@ public static class ArchitectureContractTests
         bool hasThroughputPrinciple =
             prompt.Contains("outcomes are predictable from the current screenshot", StringComparison.Ordinal) &&
             prompt.Contains("batch aggressively during continuous keyboard-driven tasks", StringComparison.Ordinal) &&
+            prompt.Contains("whenever the user asks for faster execution", StringComparison.Ordinal) &&
+            !prompt.Contains("ONLY when transitions are predictable and deterministic", StringComparison.Ordinal) &&
+            !prompt.Contains("NEVER emit long blind bursts", StringComparison.Ordinal) &&
             prompt.Contains("focus change", StringComparison.Ordinal) &&
             prompt.Contains("consecutive visual no-ops", StringComparison.Ordinal);
         bool hasBoundaryPrinciple =
@@ -111,7 +115,11 @@ public static class ArchitectureContractTests
             prompt.Contains("app/dialog/modal/irreversible boundary", StringComparison.Ordinal) &&
             prompt.Contains("high outcome uncertainty", StringComparison.Ordinal);
         bool hasAppBoundaryRule = prompt.Contains("App boundaries & dialogs:", StringComparison.Ordinal);
-        bool hasVoiceHomophoneRule = prompt.Contains("ASR homophones", StringComparison.Ordinal);
+        bool hasVoiceHomophoneRule =
+            prompt.Contains("You are Skydive (Copilot Skydive)", StringComparison.Ordinal) &&
+            prompt.Contains("ASR homophones", StringComparison.Ordinal) &&
+            prompt.Contains("ASR often mishears your product name `Skydive`", StringComparison.Ordinal) &&
+            prompt.Contains("interpret those phonetic mishearings as `Skydive` rather than an unrelated application", StringComparison.Ordinal);
         bool zeroTts = prompt.Contains("(no TTS)", StringComparison.Ordinal) &&
                        forbiddenTtsPhrases.All(p => !prompt.Contains(p, StringComparison.OrdinalIgnoreCase));
         bool orthogonalDsl = !SkydiveWireProtocol.Default.SupportedToolNames.Contains("open_app") &&

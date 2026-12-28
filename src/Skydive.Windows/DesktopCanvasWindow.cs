@@ -2950,9 +2950,12 @@ public sealed class DesktopCanvasWindow : Window
                 borderColor = Color.FromArgb(0x55, 0xFF, 0xFF, 0xFF);
             }
 
-            double padX = Math.Clamp(fontSize * 0.65, 10.0, 24.0);
-            double padY = Math.Clamp(fontSize * 0.30, 5.0, 12.0);
-            double corner = Math.Clamp(fontSize * 0.55, 10.0, 28.0);
+            double padX = Math.Clamp(fontSize * 0.65, 10.0, Math.Max(24.0, fontSize * 0.65));
+            double padY = Math.Clamp(fontSize * 0.30, 5.0, Math.Max(12.0, fontSize * 0.30));
+            // PR #131: Scale ink text1 pill corner radius proportionally on large pills without an artificial 28pt cap.
+            double corner = item.IsInkText
+                ? Math.Max(10.0, fontSize * 0.55)
+                : Math.Clamp(fontSize * 0.55, 10.0, 28.0);
             visual = new Border
             {
                 CornerRadius = new CornerRadius(corner),

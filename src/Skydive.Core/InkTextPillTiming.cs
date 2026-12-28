@@ -341,3 +341,187 @@ public sealed record InkTextPillTiming(
     private static double EaseOutQuad(double t) => 1.0 - (1.0 - t) * (1.0 - t);
     private static double EaseInOutQuad(double t) => t < 0.5 ? 2.0 * t * t : 1.0 - Math.Pow(-2.0 * t + 2.0, 2.0) * 0.5;
 }
+
+/// <summary>
+/// Proportional frame geometry for the `ink text1` pill entrance ring, streaming pill, and trailing metaball dot
+/// (aligned 1:1 with macOS PR #131 `InkTextPillGeometry.compute`: scales proportionally with
+/// <c>singleLinePillHeight</c> anchored at the 40pt reference with zero fixed upper ceilings).
+/// </summary>
+public readonly record struct InkTextPillGeometry(
+    OverlayRect PillRect,
+    double PillCornerRadius,
+    OverlayPoint RightCapCenter,
+    double RightCapRadius,
+    OverlayPoint DotCenter,
+    double DotOuterRadius,
+    double DotInnerWhiteRadius,
+    bool BridgeActive,
+    double BridgeProgress,
+    double OverhangWidth,
+    double StreamingDotReserve,
+    double RingDiameter)
+{
+    public static InkTextPillGeometry Compute(
+        InkTextPillFrameState frame,
+        double settledPillWidth,
+        double settledPillHeight,
+        double singleLinePillHeight,
+        double interpolatedTextWidth,
+        double interpolatedTextHeight,
+        double horizontalPadding,
+        double verticalPadding)
+    {
+        double finalW = Math.Max(44.0, double.IsFinite(settledPillWidth) ? settledPillWidth : 44.0);
+        double finalH = Math.Max(28.0, double.IsFinite(settledPillHeight) ? settledPillHeight : 28.0);
+        double rawSingleH = double.IsFinite(singleLinePillHeight) ? singleLinePillHeight : finalH;
+        double baseH = Math.Min(finalH, Math.Max(28.0, rawSingleH));
+
+        // Proportional scaling anchored to the standard 40pt pill reference (macOS PR #131):
+        // dotRadius = 0.24 * baseH (9.6pt at 40pt), dotGap = 0.165 * baseH (6.6pt at 40pt) -> +25.8pt overhang.
+        double dotRadius = Math.Max(7.5, baseH * 0.24);
+        double dotGap = Math.Max(5.0, baseH * 0.165);
+        double overhangMargin = Math.Max(6.0, baseH * 0.15);
+        double overhang = dotGap + dotRadius * 2.0 + overhangMargin;
+
+        // Hollow entrance ring diameter (~68% of single-line pill height, ~27.2pt at 40pt pill)
+        double ringDiameter = Math.Max(22.0, baseH * 0.68);
+        double ringRadius = ringDiameter * 0.5;
+        double ringCenterY = baseH * 0.5;
+        double ringCenterX = Math.Max(ringRadius, baseH * 0.5);
+
+        // Internal white dot clearance inside the right end of the pill while streaming
+        double streamingDotReserve = dotRadius * 1.9 + Math.Max(8.0, baseH * 0.20);
+        // Multi-line corner radius cap (24pt at 40pt pill height, scaling proportionally on large pills)
+        double multiLineMaxCornerRadius = Math.Max(24.0, baseH * 0.60);
+
+        OverlayRect pillRect;
+        double pillCornerRadius;
+        OverlayPoint dotCenter;
+        double dotOuterRadius;
+        double dotInnerWhiteRadius;
+        bool bridgeActive;
+        double bridgeProgress;
+
+        switch (frame.Phase)
+        {
+            case InkTextPillPhase.RingAppear:
+            {
+                double r = ringRadius * Math.Max(0.05, frame.RingScale);
+                pillRect = new OverlayRect(ringCenterX - r, ringCenterY - r, r * 2.0, r * 2.0);
+                pillCornerRadius = r;
+                dotCenter = new OverlayPoint(ringCenterX, ringCenterY);
+                dotOuterRadius = r;
+                dotInnerWhiteRadius = r * frame.RingInnerWhiteRatio;
+                bridgeActive = false;
+                bridgeProgress = 0.0;
+                break;
+            }
+
+            case InkTextPillPhase.PillMorph:
+            {
+                double e = Math.Clamp(frame.PillMorphProgress, 0.0, 1.0);
+                double miniPillW = Math.Min(finalW + streamingDotReserve, Math.Max(baseH * 1.35, 52.0));
+                double curW = Lerp(ringDiameter, miniPillW, e);
+                double curH = Lerp(ringDiameter, baseH, e);
+                double curX = Lerp(ringCenterX - ringRadius, 0.0, e);
+                double curY = (baseH - curH) * 0.5;
+                pillRect = new OverlayRect(curX, curY, curW, curH);
+                pillCornerRadius = curH * 0.5;
+                double innerDotX = pillRect.Right - curH * 0.42;
+                dotCenter = new OverlayPoint(Lerp(ringCenterX, innerDotX, e), pillRect.Top + pillRect.Height * 0.5);
+                dotOuterRadius = Lerp(ringRadius, dotRadius, e);
+                dotInnerWhiteRadius = dotOuterRadius * frame.RingInnerWhiteRatio;
+                bridgeActive = false;
+                bridgeProgress = 0.0;
+                break;
+            }
+
+            case InkTextPillPhase.Streaming:
+            {
+                double minW = Math.Max(baseH * 1.35, 52.0);
+                double rawStreamW = interpolatedTextWidth + horizontalPadding * 2.0 + streamingDotReserve;
+                double curW = Math.Min(finalW + streamingDotReserve * 0.55, Math.Max(minW, rawStreamW));
+                double rawStreamH = interpolatedTextHeight + verticalPadding * 2.0;
+                double curH = Math.Min(finalH, Math.Max(baseH, rawStreamH));
+                pillRect = new OverlayRect(0.0, 0.0, curW, curH);
+                pillCornerRadius = curH <= baseH * 1.3 ? (curH * 0.5) : Math.Min(multiLineMaxCornerRadius, curH * 0.36);
+                double streamingDotInset = Math.Min(curH * 0.42, dotRadius + Math.Max(9.0, baseH * 0.225));
+                dotCenter = new OverlayPoint(pillRect.Right - streamingDotInset, pillRect.Top + pillRect.Height * 0.5);
+                dotOuterRadius = dotRadius;
+                dotInnerWhiteRadius = dotRadius * 0.62;
+                bridgeActive = false;
+                bridgeProgress = 0.0;
+                break;
+            }
+
+            case InkTextPillPhase.MetaballDetach:
+            {
+                double p = Math.Clamp(frame.MetaballDetachProgress, 0.0, 1.0);
+                if (p >= 1.0)
+                {
+                    pillRect = new OverlayRect(0.0, 0.0, finalW, finalH);
+                    pillCornerRadius = finalH <= baseH * 1.3 ? (finalH * 0.5) : Math.Min(multiLineMaxCornerRadius, finalH * 0.36);
+                    dotCenter = new OverlayPoint(finalW + dotGap + dotRadius, pillRect.Top + pillRect.Height * 0.5);
+                    dotOuterRadius = dotRadius * Math.Max(0.0, frame.DetachedDotScale);
+                    dotInnerWhiteRadius = 0.0;
+                    bridgeActive = false;
+                    bridgeProgress = 0.0;
+                }
+                else
+                {
+                    double moveEase = EaseInOutCubic(p);
+                    double widthRelax = EaseOutCubic(Math.Min(1.0, p / 0.55));
+                    double curW = Lerp(finalW + streamingDotReserve * 0.55, finalW, widthRelax);
+                    pillRect = new OverlayRect(0.0, 0.0, curW, finalH);
+                    pillCornerRadius = finalH <= baseH * 1.3 ? (finalH * 0.5) : Math.Min(multiLineMaxCornerRadius, finalH * 0.36);
+
+                    double startDotInset = Math.Min(finalH * 0.40, dotRadius + Math.Max(8.0, baseH * 0.20));
+                    double startDotX = pillRect.Right - startDotInset;
+                    double endDotX = finalW + dotGap + dotRadius;
+                    double snapAmplitude = Math.Max(1.1, baseH * 0.0275);
+                    double snapOvershoot = p > 0.78 ? Math.Sin(((p - 0.78) / 0.22) * Math.PI) * snapAmplitude : 0.0;
+                    double curDotX = Lerp(startDotX, endDotX, moveEase) + snapOvershoot;
+                    dotCenter = new OverlayPoint(curDotX, pillRect.Top + pillRect.Height * 0.5);
+                    dotOuterRadius = dotRadius;
+                    dotInnerWhiteRadius = dotRadius * 0.62 * frame.TrailingWhiteDotRatio;
+                    bridgeActive = p < 0.80;
+                    bridgeProgress = Math.Clamp(p / 0.80, 0.0, 1.0);
+                }
+                break;
+            }
+
+            default: // Settled
+            {
+                pillRect = new OverlayRect(0.0, 0.0, finalW, finalH);
+                pillCornerRadius = finalH <= baseH * 1.3 ? (finalH * 0.5) : Math.Min(multiLineMaxCornerRadius, finalH * 0.36);
+                dotCenter = new OverlayPoint(finalW + dotGap + dotRadius, pillRect.Top + pillRect.Height * 0.5);
+                dotOuterRadius = dotRadius * Math.Max(0.0, frame.DetachedDotScale);
+                dotInnerWhiteRadius = 0.0;
+                bridgeActive = false;
+                bridgeProgress = 0.0;
+                break;
+            }
+        }
+
+        double rightCapRadius = Math.Min(pillCornerRadius, Math.Min(pillRect.Width, pillRect.Height) * 0.5);
+        var rightCapCenter = new OverlayPoint(pillRect.Right - rightCapRadius, pillRect.Top + pillRect.Height * 0.5);
+
+        return new InkTextPillGeometry(
+            PillRect: pillRect,
+            PillCornerRadius: pillCornerRadius,
+            RightCapCenter: rightCapCenter,
+            RightCapRadius: rightCapRadius,
+            DotCenter: dotCenter,
+            DotOuterRadius: dotOuterRadius,
+            DotInnerWhiteRadius: dotInnerWhiteRadius,
+            BridgeActive: bridgeActive,
+            BridgeProgress: bridgeProgress,
+            OverhangWidth: overhang,
+            StreamingDotReserve: streamingDotReserve,
+            RingDiameter: ringDiameter);
+    }
+
+    private static double Lerp(double a, double b, double t) => a + (b - a) * t;
+    private static double EaseOutCubic(double t) => 1.0 - Math.Pow(1.0 - t, 3.0);
+    private static double EaseInOutCubic(double t) => t < 0.5 ? 4.0 * t * t * t : 1.0 - Math.Pow(-2.0 * t + 2.0, 3.0) * 0.5;
+}

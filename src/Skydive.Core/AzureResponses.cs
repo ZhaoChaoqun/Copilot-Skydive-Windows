@@ -77,7 +77,12 @@ public sealed class AzureResponses : IDisposable
                 token.ThrowIfCancellationRequested();
                 using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                     .ConfigureAwait(false);
-                if (!response.IsSuccessStatusCode) throw ServiceError(response.StatusCode);
+                if (!response.IsSuccessStatusCode)
+                {
+                    if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                        connection.NotifyAuthRejected();
+                    throw ServiceError(response.StatusCode);
+                }
                 if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream",
                     StringComparison.OrdinalIgnoreCase))
                     throw new AssistantException("服务没有返回 Responses 事件流。");

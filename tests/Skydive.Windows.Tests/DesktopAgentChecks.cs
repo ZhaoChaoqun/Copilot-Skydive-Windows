@@ -2036,6 +2036,35 @@ internal static class DesktopAgentChecks
             Check(threwUnknown && altTrackedAfterFail && sRefusedWhileStuck && recoveredCleanly,
                 "v1.29 PR#120 R3 P1#6: Failed key-up retains unreleased VK, retries UP first, and refuses new DOWN until UP succeeds");
         }
+
+        // PR #127: HudWindow.ApplyAgentSnapshot clears stale 'Pressing key' BlossomStatusPill title on Thinking continuation!
+        {
+            var hud = new HudWindow();
+            try
+            {
+                hud.ApplyAgentSnapshot(new AgentHudSnapshot(
+                    AgentSessionState.Executing, "Running press...", "", "", 1, 1, [], false, true, true));
+                bool setPressing = hud.StatusPillModelForTesting.TaskTitle == "Pressing key";
+
+                hud.ApplyAgentSnapshot(new AgentHudSnapshot(
+                    AgentSessionState.Thinking, "Continuing...", "", "", 1, 2, [], false, true, true));
+                bool clearedOnContinuation = hud.StatusPillModelForTesting.TaskTitle == string.Empty;
+                var presentation = BlossomStatusPillPresentation.Resolve(
+                    BlossomHudSurfaceMode.WorkingBlossom,
+                    isMuted: false,
+                    taskTitle: hud.StatusPillModelForTesting.TaskTitle,
+                    hasError: false);
+
+                Check(setPressing && clearedOnContinuation &&
+                      presentation.Mode == BlossomStatusPillMode.Working &&
+                      presentation.Label == "Working",
+                    "v1.30 PR#127: HudWindow clears stale 'Pressing key' BlossomStatusPill title immediately on continuation Thinking transition");
+            }
+            finally
+            {
+                hud.Close();
+            }
+        }
     }
 
     private sealed class TestQARpcHost(DesktopAgentHost host, QAAudioFixtureSource source) : IQARpcHostActions

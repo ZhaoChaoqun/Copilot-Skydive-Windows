@@ -44,6 +44,8 @@ public sealed class VoiceLive : IDisposable
         catch (Exception error) when (error is WebSocketException or IOException or HttpRequestException)
         {
             cancellation.ThrowIfCancellationRequested();
+            if (socket.HttpStatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                connection.NotifyAuthRejected();
             throw new AssistantException(socket.HttpStatusCode switch
             {
                 HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => AzureConnection.AccessDenied,

@@ -5,7 +5,8 @@ namespace Skydive.Core;
 
 public sealed class AzureConnection(
     Func<CancellationToken, ValueTask<string>> acquireToken,
-    Func<string, string?>? envReader = null)
+    Func<string, string?>? envReader = null,
+    Action? onAuthRejected = null)
 {
     public const string DefaultResource = "your-resource";
     public const string DefaultChatModel = "gpt-4.1";
@@ -22,6 +23,12 @@ public sealed class AzureConnection(
     public static Uri VoiceLive => ResolveVoiceLiveUri();
 
     internal const string AccessDenied = "当前微软账号无法访问此 Azure AI 服务。请用有资源权限的工作账号重新登录，或联系管理员授予 Cognitive Services OpenAI User 与 Cognitive Services User 权限。";
+
+    /// <summary>
+    /// Invalidates any cached Entra ID token after an upstream HTTP 401/403 so subsequent requests acquire a
+    /// fresh token immediately (picking up newly granted RBAC roles without restarting the app).
+    /// </summary>
+    internal void NotifyAuthRejected() => onAuthRejected?.Invoke();
 
     /// <summary>
     /// Extracts the Azure resource host prefix from <c>AZURE_OPENAI_ENDPOINT</c>
