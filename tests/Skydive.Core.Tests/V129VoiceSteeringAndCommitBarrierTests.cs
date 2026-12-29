@@ -48,6 +48,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await TestV156KeyboardFocusLeaseAndQuitSealingAsync(check);
         await TestV158AdaptiveSleepAndContinuationSpeechHoldAsync(check);
         await TestV159VisualKvWarmupAndStaticScreenshotReuseAsync(check);
+        await TestV160SearchFourStateAndPhysicalReasonAsync(check);
         await TestRound1P0P1HardeningRegressionsAsync(check);
         await TestRound3HardeningRegressionsAsync(check);
     }
@@ -3640,6 +3641,293 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         }
     }
 
+    private static async Task TestV160SearchFourStateAndPhysicalReasonAsync(Action<bool, string> check)
+    {
+        // 1. 4-state SearchOverlayState classification & ExternalEditableFocusDetected red line
+        {
+            var closed = SearchLauncherWindowSnapshot.Empty;
+            var actionOnlyBare = new SearchLauncherWindowSnapshot(new HashSet<nint>(), new HashSet<nint>([9001]));
+            var queryReady = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(),
+                new HashSet<nint>([9001]),
+                QueryFocus: new SearchLauncherQueryFocus(9001),
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>([9001]));
+            var resultReadyFull = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(),
+                new HashSet<nint>([9001]),
+                QueryFocus: null,
+                ResultReadyWindowHandle: 9001,
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>([9001]));
+            var resultReadyTinyPill = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(),
+                new HashSet<nint>([9001]),
+                QueryFocus: null,
+                ResultReadyWindowHandle: 9001,
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>()); // tiny pill NOT in full-size set!
+            var externalRedLineOverQuery = queryReady with { ExternalEditableFocusDetected = true };
+            var externalRedLineOverResult = resultReadyFull with { ExternalEditableFocusDetected = true };
+            var sameTurnFullPanel = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(),
+                new HashSet<nint>([9001]),
+                QueryFocus: null,
+                ResultReadyWindowHandle: null,
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>([9001]));
+
+            bool statesOk =
+                SessionCaptureCoordinator.ClassifySearchOverlay(null) == SearchOverlayState.Closed &&
+                SessionCaptureCoordinator.ClassifySearchOverlay(closed) == SearchOverlayState.Closed &&
+                SessionCaptureCoordinator.ClassifySearchOverlay(actionOnlyBare) == SearchOverlayState.ActionOnly &&
+                // Bare OverlayWindowHandles without FullSizeSearchPanelWindowHandles MUST remain ActionOnly even with continuity!
+                SessionCaptureCoordinator.ClassifySearchOverlay(actionOnlyBare, sameTurnQueryDeliveredWindowHandle: 9001) == SearchOverlayState.ActionOnly &&
+                SessionCaptureCoordinator.ClassifySearchOverlay(queryReady) == SearchOverlayState.QueryReady &&
+                SessionCaptureCoordinator.ClassifySearchOverlay(resultReadyFull) == SearchOverlayState.ResultReady &&
+                SessionCaptureCoordinator.ResolveSearchTargetWindowHandle(resultReadyFull, SearchOverlayState.ResultReady) == 9001 &&
+                SessionCaptureCoordinator.ClassifySearchOverlay(resultReadyTinyPill) == SearchOverlayState.ActionOnly &&
+                SessionCaptureCoordinator.ClassifySearchOverlay(sameTurnFullPanel, sameTurnQueryDeliveredWindowHandle: 9001) == SearchOverlayState.ResultReady &&
+                SessionCaptureCoordinator.ClassifySearchOverlay(externalRedLineOverQuery, sameTurnQueryDeliveredWindowHandle: 9001) == SearchOverlayState.ActionOnly &&
+                SessionCaptureCoordinator.ClassifySearchOverlay(externalRedLineOverResult, sameTurnQueryDeliveredWindowHandle: 9001) == SearchOverlayState.ActionOnly &&
+                SessionCaptureCoordinator.ResolveSearchTargetWindowHandle(externalRedLineOverResult, SearchOverlayState.ResultReady) == 0;
+            check(statesOk,
+                "v1.60 #173: 4-state SearchOverlayState enforces ExternalEditableFocusDetected red line first, full-size panel filter, and non-zero ResultReady target HWND");
+        }
+
+        // 2. Action-specific Search readiness classifier (submit/selection vs query editing vs modified/repeated rejections)
+        {
+            bool actionsOk =
+                SessionCaptureCoordinator.IsSearchSubmitOrSelectionKey(new PressKeysAction("return", 1), []) &&
+                SessionCaptureCoordinator.IsSearchSubmitOrSelectionKey(new PressKeysAction("enter", 1), []) &&
+                SessionCaptureCoordinator.IsSearchSubmitOrSelectionKey(new PressKeysAction("down", 1), []) &&
+                SessionCaptureCoordinator.IsSearchSubmitOrSelectionKey(new PressKeysAction("up", 1), []) &&
+                SessionCaptureCoordinator.IsSearchSubmitOrSelectionKey(new PressKeysAction("tab", 1), []) &&
+                SessionCaptureCoordinator.IsSearchSelectionOnlyKey(new PressKeysAction("tab", 1), []) &&
+                !SessionCaptureCoordinator.IsSearchSelectionOnlyKey(new PressKeysAction("return", 1), []) &&
+                !SessionCaptureCoordinator.IsSearchSubmitOrSelectionKey(new PressKeysAction("return", 2), []) &&
+                !SessionCaptureCoordinator.IsSearchSubmitOrSelectionKey(new PressKeysAction("return", 1), ["ctrl"]) &&
+                !SessionCaptureCoordinator.IsSearchSubmitOrSelectionKey(new HotkeyAction("ctrl+enter"), []) &&
+                !SessionCaptureCoordinator.IsSearchSubmitOrSelectionKey(new HoldAction("return"), []) &&
+                SessionCaptureCoordinator.IsSearchQueryEditingCommand(new TextAction("calc"), []) &&
+                SessionCaptureCoordinator.IsSearchQueryEditingCommand(new PressKeysAction("backspace", 1), []) &&
+                SessionCaptureCoordinator.IsSearchQueryEditingCommand(new HotkeyAction("ctrl+a"), []) &&
+                SessionCaptureCoordinator.IsSearchQueryEditingCommand(new PressKeysAction("v", 1), ["ctrl"]) &&
+                SessionCaptureCoordinator.IsSearchQueryEditingCommand(new HotkeyAction("shift+insert"), []) &&
+                SessionCaptureCoordinator.RequiredSearchReadiness(new PressKeysAction("return", 1), []) == SearchReadinessRequirement.QueryOrResultReady &&
+                SessionCaptureCoordinator.RequiredSearchReadiness(new TextAction("calc"), []) == SearchReadinessRequirement.QueryReady &&
+                SessionCaptureCoordinator.RequiredSearchReadiness(new HotkeyAction("ctrl+enter"), []) == SearchReadinessRequirement.QueryReady;
+            check(actionsOk,
+                "v1.60 #173: Search readiness classifier separates unmodified single-repeat submit/selection keys from query-editing and modified/repeated chords");
+        }
+
+        // 3. Same-window QueryReady -> transient ActionOnly -> ResultReady (with child HWND shift inside SearchHost) + text blocked on ResultReady!
+        {
+            const nint searchHwnd = 9001;
+            var searchFocusQuery = new LiveFocusIdentity(777, searchHwnd, 1) { KeyboardControl = new(1111, 777, 1) };
+            var searchFocusList = new LiveFocusIdentity(777, searchHwnd, 1) { KeyboardControl = new(2222, 777, 1) };
+            var snapEmpty = SearchLauncherWindowSnapshot.Empty;
+            var snapQuery = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(), new HashSet<nint>([searchHwnd]),
+                QueryFocus: new SearchLauncherQueryFocus(searchHwnd),
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>([searchHwnd]));
+            var snapActionOnly = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(), new HashSet<nint>([searchHwnd]),
+                QueryFocus: null, ResultReadyWindowHandle: null,
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>());
+            var snapResult = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(), new HashSet<nint>([searchHwnd]),
+                QueryFocus: null, ResultReadyWindowHandle: searchHwnd,
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>([searchHwnd]));
+
+            int probe = 0;
+            var gate = new PhysicalInputGate(null, () => 1.0);
+            var desktop = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = gate,
+                CurrentFocus = searchFocusQuery,
+                FocusGen = 10
+            };
+            desktop.CustomSearchSnapshot = () =>
+            {
+                int n = Interlocked.Increment(ref probe);
+                if (n == 1) return (true, snapEmpty);         // pre-hotkey search
+                if (n == 2) return (true, snapQuery);         // verify before text Calculator
+                if (n == 3)                                   // 1st probe before press down -> transient ActionOnly!
+                {
+                    desktop.CurrentFocus = searchFocusList;   // child focus moved from SearchBox to ResultsList!
+                    return (true, snapActionOnly);
+                }
+                return (true, snapResult);                    // re-probe -> ResultReady on same searchHwnd!
+            };
+
+            var executed = new List<string>();
+            desktop.OnExecuteFocusedKey = (cmd, hwnd) =>
+            {
+                executed.Add($"{cmd.RawLine}@{hwnd}");
+                return ToolExecutionResult.Success("{\"ok\":true}");
+            };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\ntext Calculator\npress down\npress return\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            var rep = await session.SubmitTurnAsync("Open Calculator via Search", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool resultReadyFlowOk = rep.Completed &&
+                                     executed.SequenceEqual(["text Calculator@9001", "press down@9001", "press return@9001"]);
+
+            // Negative control: `text` MUST be blocked when Search is only ResultReady (never QueryReady)!
+            var desktopBlockText = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusList,
+                FocusGen = 10
+            };
+            int p2 = 0;
+            desktopBlockText.CustomSearchSnapshot = () =>
+                Interlocked.Increment(ref p2) == 1 ? (true, snapEmpty) : (true, snapResult);
+            var modelBlockText = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\ntext ShouldBlock\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionBlockText = CreateSession(modelBlockText, desktopBlockText, captureOnStart: true);
+            _ = await sessionBlockText.SubmitTurnAsync("Text on ResultReady", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool textBlockedOnResultReady = desktopBlockText.FocusedKeyTargets.Count == 0;
+
+            check(resultReadyFlowOk && textBlockedOnResultReady,
+                $"v1.60 #173: transient ActionOnly re-probes to ResultReady allowing child-shift down+return with non-zero HWND, while text stays blocked on ResultReady (flow={resultReadyFlowOk}, blockText={textBlockedOnResultReady})");
+        }
+
+        // 4. Bounded cross-round ResultReady self-heal: succeeds on unchanged FocusGeneration, REJECTS FocusGeneration drift (A->B->A),
+        //    REJECTS ExternalEditableFocusDetected, and REJECTS PartiallyDelivered!
+        {
+            const nint searchHwnd = 9001;
+            var searchFocusQuery = new LiveFocusIdentity(777, searchHwnd, 1) { KeyboardControl = new(1111, 777, 1) };
+            var searchFocusList = new LiveFocusIdentity(777, searchHwnd, 1) { KeyboardControl = new(2222, 777, 1) };
+            var snapEmpty = SearchLauncherWindowSnapshot.Empty;
+            var snapQuery = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(), new HashSet<nint>([searchHwnd]),
+                QueryFocus: new SearchLauncherQueryFocus(searchHwnd),
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>([searchHwnd]));
+            var snapActionOnly = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(), new HashSet<nint>([searchHwnd]),
+                QueryFocus: null, ResultReadyWindowHandle: null,
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>());
+            var snapResult = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(), new HashSet<nint>([searchHwnd]),
+                QueryFocus: null, ResultReadyWindowHandle: searchHwnd,
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>([searchHwnd]));
+
+            async Task<bool> RunCrossRoundSelfHealAsync(bool driftFocusGen, bool externalFocusOnRound2, bool partialDeliveryOnRound1)
+            {
+                int round = 0;
+                int probe = 0;
+                bool returnExecuted = false;
+                var desktop = new SteeringTestDesktop
+                {
+                    ObserverReady = true,
+                    PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                    CurrentFocus = searchFocusQuery,
+                    FocusGen = 20
+                };
+                desktop.CustomSearchSnapshot = () =>
+                {
+                    int n = Interlocked.Increment(ref probe);
+                    if (round == 1)
+                    {
+                        if (n == 1) return (true, snapEmpty);    // pre-hotkey
+                        if (n == 2) return (true, snapQuery);    // before text Notes
+                        return (true, snapActionOnly);           // Round-1 3rd command (text Edit) -> fails search_not_query_ready!
+                    }
+                    // Round 2: Search panel is now ResultReady (unless external focus red line active)
+                    desktop.CurrentFocus = searchFocusList;
+                    return (true, externalFocusOnRound2 ? snapResult with { ExternalEditableFocusDetected = true } : snapResult);
+                };
+                desktop.OnExecuteFocusedKey = (cmd, _) =>
+                {
+                    if (partialDeliveryOnRound1 && cmd.Action is TextAction)
+                        throw new PartiallyDispatchedOutcomeUnknownException("partial test");
+                    if (cmd.Action is PressKeysAction { Key: "return" })
+                        returnExecuted = true;
+                    return ToolExecutionResult.Success("{\"ok\":true}");
+                };
+                var model = new SteeringTestModel(
+                    (_, _) => { round = 1; return Task.FromResult("hotkey search\ntext Notes\ntext More\n"); },
+                    (_, _) =>
+                    {
+                        round = 2;
+                        if (driftFocusGen)
+                            desktop.FocusGen = 21; // Focus left Search and came back!
+                        return Task.FromResult("press return\n");
+                    },
+                    (_, _) => Task.FromResult("done\n"));
+                using var session = CreateSession(model, desktop, captureOnStart: true);
+                _ = await session.SubmitTurnAsync("Cross-round self-heal", false).WaitAsync(TimeSpan.FromSeconds(4));
+                return returnExecuted;
+            }
+
+            bool healSuccess = await RunCrossRoundSelfHealAsync(driftFocusGen: false, externalFocusOnRound2: false, partialDeliveryOnRound1: false);
+            bool healRejectedOnGenDrift = !(await RunCrossRoundSelfHealAsync(driftFocusGen: true, externalFocusOnRound2: false, partialDeliveryOnRound1: false));
+            bool healRejectedOnExternalFocus = !(await RunCrossRoundSelfHealAsync(driftFocusGen: false, externalFocusOnRound2: true, partialDeliveryOnRound1: false));
+            bool healRejectedOnPartialDelivery = !(await RunCrossRoundSelfHealAsync(driftFocusGen: false, externalFocusOnRound2: false, partialDeliveryOnRound1: true));
+
+            check(healSuccess && healRejectedOnGenDrift && healRejectedOnExternalFocus && healRejectedOnPartialDelivery,
+                $"v1.60 #173: bounded cross-round ResultReady self-heal passes on unchanged FocusGeneration and blocks gen-drift, external focus, and partial delivery (ok={healSuccess}, driftBlock={healRejectedOnGenDrift}, extBlock={healRejectedOnExternalFocus}, partialBlock={healRejectedOnPartialDelivery})");
+        }
+
+        // 5. PhysicalInputGate Reason telemetry & ResetActiveInputs() modifier cleanup preserving fence/revision/stop
+        {
+            double t = 10.0;
+            var g1 = new PhysicalInputGate(null, () => t);
+            g1.ObserveMovement(20.0);
+            bool rMotion = g1.Current?.Reason == "mouse_motion";
+            g1.ObserveScroll();
+            bool rScroll = g1.Current?.Reason == "mouse_scroll";
+
+            var g2 = new PhysicalInputGate(null, () => t);
+            g2.ObserveKey(0xA2, down: true, modifier: true); // bare LCtrl -> no fence yet
+            bool bareNoFence = g2.Current is null;
+            var modConflict = g2.Conflict(CommandInputScope.Keyboard);
+            bool rMod = modConflict?.Reason == "modifier_hold";
+            g2.ReconcileHolds(_ => false);
+            bool rReconcile = g2.Current?.Reason == "reconciled_release";
+
+            var g3 = new PhysicalInputGate(null, () => t);
+            g3.ObserveKey(0xA2, down: true, modifier: true);
+            g3.ObserveButton(1, down: true);
+            long revBeforeReset = g3.Current!.Revision;
+            g3.RequestStop();
+            g3.ResetActiveInputs();
+            // Active modifiers/buttons cleared, while fence, revision, and StopRequested are preserved!
+            bool resetPreservedFence = g3.Current?.Revision == revBeforeReset && g3.StopRequested;
+            t += 1.0;
+            bool waitZeroAfterReset = g3.WaitMilliseconds() == 0;
+
+            // End-to-end input.physical_yield telemetry carries non-empty `reason`
+            var gTel = new PhysicalInputGate(new PhysicalQuietPeriods(10, 10, 10));
+            var desktopTel = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = gTel,
+                HandoffTime = _ => StreamThumbnailBuffer.MonotonicNowSeconds() + 0.05
+            };
+            string? yieldReason = null;
+            var tel = new SteeringTestTelemetry
+            {
+                OnEvent = (ev, f) =>
+                {
+                    if (ev == "input.physical_yield" && f is not null)
+                        yieldReason = f.GetValueOrDefault("reason") as string;
+                }
+            };
+            var modelTel = new SteeringTestModel(
+                (_, _) => { gTel.ObserveKey(0x41, down: true, modifier: false); gTel.ObserveKey(0x41, down: false, modifier: false); return Task.FromResult("press b\n"); },
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionTel = CreateSession(modelTel, desktopTel, captureOnStart: true, telemetry: tel);
+            _ = await sessionTel.SubmitTurnAsync("Yield reason telemetry", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool telReasonOk = yieldReason == "key_down";
+
+            check(rMotion && rScroll && bareNoFence && rMod && rReconcile && resetPreservedFence && waitZeroAfterReset && telReasonOk,
+                $"v1.60 #173: PhysicalInputGate reason tracking, ResetActiveInputs preserving fence/stop, and input.physical_yield reason telemetry (mot={rMotion}, scr={rScroll}, bare={bareNoFence}, mod={rMod}, rec={rReconcile}, rst={resetPreservedFence}/{waitZeroAfterReset}, tel={yieldReason})");
+        }
+    }
+
     private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)
     {
         // 1. P0 #1: Final Brake while commit-risk Return is actively suspended in WaitForCommitAsync MUST NEVER open barrier!
@@ -4361,6 +4649,11 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public bool PendingOverlayPublish { get; set; }
         public long DesktopRev { get; set; } = 1;
         public int FreshVerifyCaptures;
+        public long FocusGen { get; set; }
+        public long FocusGeneration => FocusGen;
+        public Func<(bool Active, SearchLauncherWindowSnapshot? Snapshot)>? CustomSearchSnapshot { get; set; }
+        public List<nint> FocusedKeyTargets { get; } = [];
+        public Func<WireCommand, nint, ToolExecutionResult>? OnExecuteFocusedKey { get; set; }
         public bool SupportsLiveStream { get; set; }
         public bool SupportsLiveStreamThumbnails => SupportsLiveStream;
         public StreamThumbnailSample? GetLatestStreamThumbnail() => StreamThumbSample;
@@ -4402,7 +4695,25 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             return true;
         }
         public (bool Active, SearchLauncherWindowSnapshot? Snapshot) CaptureSearchLauncherSnapshot() =>
-            SearchFocused ? (true, SearchLauncherWindowSnapshot.Empty with { QueryFocus = new(CurrentFocus.WindowHandle) }) : (false, null);
+            CustomSearchSnapshot is not null
+                ? CustomSearchSnapshot()
+                : SearchFocused
+                    ? (true, SearchLauncherWindowSnapshot.Empty with { QueryFocus = new(CurrentFocus.WindowHandle) })
+                    : (false, null);
+
+        public Task<ToolExecutionResult> ExecuteFocusedTargetKeyAsync(
+            WireCommand command,
+            nint expectedTargetHwnd,
+            CapturedFrame activeFrame,
+            DesktopPixel? anchoredPixel,
+            (double X, double Y)? anchoredImagePoint,
+            CancellationToken ct)
+        {
+            FocusedKeyTargets.Add(expectedTargetHwnd);
+            if (OnExecuteFocusedKey is not null)
+                return Task.FromResult(OnExecuteFocusedKey(command, expectedTargetHwnd));
+            return ExecuteDesktopActionAsync(command, activeFrame, anchoredPixel, anchoredImagePoint, ct);
+        }
         public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
 
         private static CapturedFrame MakeFrame() => new(

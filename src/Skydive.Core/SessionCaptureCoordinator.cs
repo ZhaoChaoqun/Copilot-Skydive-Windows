@@ -180,19 +180,105 @@ public sealed record SearchLauncherWindowMatch(nint Handle, SearchLauncherWindow
 /// Only populated when the launcher window actually owns foreground keyboard focus, distinguishing a live
 /// Search box from a pre-warmed background <c>SearchHost</c> window.
 /// </summary>
+/// <summary>
+/// 4-state Windows Search / Start overlay classification (aligned with macOS PR #173 <c>SpotlightOverlayState</c>).
+/// </summary>
+public enum SearchOverlayState
+{
+    QueryReady,
+    ResultReady,
+    ActionOnly,
+    Closed
+}
+
+/// <summary>
+/// Action-specific Search readiness contract (aligned with macOS PR #173 <c>SpotlightReadinessRequirement</c>).
+/// </summary>
+public enum SearchReadinessRequirement
+{
+    /// <summary>Typing and query-editing commands (<c>text</c>, <c>backspace</c>, <c>delete</c>, <c>ctrl+a/v/x/z</c>, etc.) strictly require <see cref="SearchOverlayState.QueryReady"/>.</summary>
+    QueryReady,
+    /// <summary>Unmodified single-repeat submit/selection keys (<c>enter</c>/<c>return</c>, <c>up</c>, <c>down</c>, <c>tab</c>) accept <see cref="SearchOverlayState.QueryReady"/> or <see cref="SearchOverlayState.ResultReady"/>.</summary>
+    QueryOrResultReady
+}
+
+/// <summary>
+/// Typed delivery state of a revoked keyboard transaction (aligned with macOS PR #173 <c>KeyboardDeliveryState</c>).
+/// Only <see cref="NotStarted"/> and <see cref="FullyDelivered"/> may ever retain a cross-round Search recovery candidate.
+/// </summary>
+public enum KeyboardDeliveryState
+{
+    NotStarted,
+    PartiallyDelivered,
+    FullyDelivered,
+    SubmissionUncertain,
+    Submitted
+}
+
+public static class SearchGuardExtensions
+{
+    public static string ToWireTag(this SearchOverlayState state) => state switch
+    {
+        SearchOverlayState.QueryReady => "query_ready",
+        SearchOverlayState.ResultReady => "result_ready",
+        SearchOverlayState.ActionOnly => "action_only",
+        _ => "closed"
+    };
+
+    public static bool IsSatisfiedBy(this SearchReadinessRequirement req, SearchOverlayState state) => req switch
+    {
+        SearchReadinessRequirement.QueryReady => state == SearchOverlayState.QueryReady,
+        SearchReadinessRequirement.QueryOrResultReady => state is SearchOverlayState.QueryReady or SearchOverlayState.ResultReady,
+        _ => false
+    };
+
+    public static string ToWireTag(this KeyboardDeliveryState state) => state switch
+    {
+        KeyboardDeliveryState.NotStarted => "not_started",
+        KeyboardDeliveryState.PartiallyDelivered => "partially_delivered",
+        KeyboardDeliveryState.FullyDelivered => "fully_delivered",
+        KeyboardDeliveryState.SubmissionUncertain => "submission_uncertain",
+        KeyboardDeliveryState.Submitted => "submitted",
+        _ => "not_started"
+    };
+
+    public static bool AllowsSearchRecovery(this KeyboardDeliveryState state) =>
+        state is KeyboardDeliveryState.NotStarted or KeyboardDeliveryState.FullyDelivered;
+}
+
 public sealed record SearchLauncherQueryFocus(nint WindowHandle, bool IsInjected = false);
 
 public sealed record SearchLauncherWindowSnapshot(
     IReadOnlySet<nint> ClassicWindowHandles,
     IReadOnlySet<nint> OverlayWindowHandles,
-    SearchLauncherQueryFocus? QueryFocus = null)
+    SearchLauncherQueryFocus? QueryFocus = null,
+    nint? ResultReadyWindowHandle = null,
+    IReadOnlySet<nint>? FullSizeSearchPanelWindowHandles = null,
+    bool ExternalEditableFocusDetected = false)
 {
+    public const int MinFullSizePanelWidth = 360;
+    public const int MinFullSizePanelHeight = 260;
+
     public static SearchLauncherWindowSnapshot Empty { get; } = new(
         new HashSet<nint>(),
         new HashSet<nint>());
 
     public bool IsVisible => ClassicWindowHandles.Count > 0 || OverlayWindowHandles.Count > 0 || QueryFocus is not null;
+
+    public bool ContainsVisibleWindow(nint handle) =>
+        handle != 0 && (ClassicWindowHandles.Contains(handle) || OverlayWindowHandles.Contains(handle));
+
+    public bool IsFullSizeSearchPanel(nint handle) =>
+        ContainsVisibleWindow(handle) &&
+        (FullSizeSearchPanelWindowHandles is null || FullSizeSearchPanelWindowHandles.Contains(handle));
 }
+
+public sealed record SearchLauncherVerificationResult(
+    bool? Visible,
+    SearchOverlayState State,
+    SearchLauncherQueryFocus? QueryFocus,
+    nint TargetWindowHandle,
+    SearchLauncherWindowSnapshot? LatestSnapshot);
 
 /// <summary>
 /// Focused coordinator for frame capture, atomic Issue #35 display-switch synchronization,
@@ -309,6 +395,177 @@ public sealed class SessionCaptureCoordinator
         !string.IsNullOrWhiteSpace(press.Key) &&
         (press.Key.Trim().Equals("return", StringComparison.OrdinalIgnoreCase) ||
          press.Key.Trim().Equals("enter", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Classifies a <see cref="SearchLauncherWindowSnapshot"/> into 4 states
+    /// (<c>QueryReady</c> / <c>ResultReady</c> / <c>ActionOnly</c> / <c>Closed</c>, aligned with macOS PR #173).
+    /// Red line FIRST: if <see cref="SearchLauncherWindowSnapshot.ExternalEditableFocusDetected"/> is <c>true</c>,
+    /// NEVER returns <c>QueryReady</c> or <c>ResultReady</c> (0% cross-app key leakage).
+    /// </summary>
+    public static SearchOverlayState ClassifySearchOverlay(
+        SearchLauncherWindowSnapshot? snapshot,
+        nint? sameTurnQueryDeliveredWindowHandle = null)
+    {
+        if (snapshot is null)
+            return SearchOverlayState.Closed;
+        if (snapshot.ExternalEditableFocusDetected)
+            return snapshot.IsVisible ? SearchOverlayState.ActionOnly : SearchOverlayState.Closed;
+
+        if (snapshot.QueryFocus is { } qf)
+        {
+            if (qf.IsInjected)
+                return SearchOverlayState.QueryReady;
+            bool hasEnumeratedWindows = snapshot.ClassicWindowHandles.Count > 0 || snapshot.OverlayWindowHandles.Count > 0;
+            if (qf.WindowHandle != 0 && (!hasEnumeratedWindows || snapshot.ContainsVisibleWindow(qf.WindowHandle)))
+                return SearchOverlayState.QueryReady;
+            return snapshot.IsVisible ? SearchOverlayState.ActionOnly : SearchOverlayState.Closed;
+        }
+
+        if (snapshot.ResultReadyWindowHandle is { } resultHwnd &&
+            resultHwnd != 0 &&
+            snapshot.IsFullSizeSearchPanel(resultHwnd))
+        {
+            return SearchOverlayState.ResultReady;
+        }
+
+        // Same-turn continuity signal (b): requires explicit full-size panel confirmation AND exact visible HWND match
+        // (never treats a bare OverlayWindowHandles entry without FullSizeSearchPanelWindowHandles as ResultReady).
+        if (sameTurnQueryDeliveredWindowHandle is { } contHwnd &&
+            contHwnd != 0 &&
+            snapshot.FullSizeSearchPanelWindowHandles is { } fullPanels &&
+            fullPanels.Contains(contHwnd) &&
+            snapshot.ContainsVisibleWindow(contHwnd))
+        {
+            return SearchOverlayState.ResultReady;
+        }
+
+        return snapshot.IsVisible ? SearchOverlayState.ActionOnly : SearchOverlayState.Closed;
+    }
+
+    /// <summary>
+    /// Resolves the concrete non-zero Win32 target HWND for a verified <c>QueryReady</c> or <c>ResultReady</c>
+    /// Search overlay so <c>ExecuteFocusedTargetKeyAsync</c> ALWAYS enforces foreground root matching.
+    /// </summary>
+    public static nint ResolveSearchTargetWindowHandle(
+        SearchLauncherWindowSnapshot? snapshot,
+        SearchOverlayState state,
+        nint? sameTurnQueryDeliveredWindowHandle = null)
+    {
+        if (snapshot is null || snapshot.ExternalEditableFocusDetected)
+            return 0;
+        if (state == SearchOverlayState.QueryReady)
+            return snapshot.QueryFocus?.WindowHandle ?? 0;
+        if (state == SearchOverlayState.ResultReady)
+        {
+            if (snapshot.ResultReadyWindowHandle is { } rr && rr != 0 && snapshot.IsFullSizeSearchPanel(rr))
+                return rr;
+            if (sameTurnQueryDeliveredWindowHandle is { } cont &&
+                cont != 0 &&
+                snapshot.FullSizeSearchPanelWindowHandles is { } fullPanels &&
+                fullPanels.Contains(cont) &&
+                snapshot.ContainsVisibleWindow(cont))
+            {
+                return cont;
+            }
+        }
+        return 0;
+    }
+
+    private static bool HasAnyHeldModifier(IReadOnlyList<string> heldInputs)
+    {
+        foreach (string held in heldInputs)
+        {
+            if (VoiceCommitRisk.TryParseModifierToken(held, out _))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Strictly unmodified single-repeat submit/selection keys (<c>enter</c>/<c>return</c>, <c>up</c>, <c>down</c>, <c>tab</c>)
+    /// eligible for <see cref="SearchReadinessRequirement.QueryOrResultReady"/> (macOS PR #173).
+    /// Rejects modified chords (<c>ctrl+enter</c>, <c>shift+tab</c>), <c>hold</c>, and repeated presses (<c>repeat &gt; 1</c>).
+    /// </summary>
+    public static bool IsSearchSubmitOrSelectionKey(WireAction action, IReadOnlyList<string> heldInputs)
+    {
+        if (action is not PressKeysAction press || press.Repeat != 1 || HasAnyHeldModifier(heldInputs))
+            return false;
+        string key = (press.Key ?? string.Empty).Trim().ToLowerInvariant();
+        return key is "return" or "enter" or "up" or "up_arrow" or "arrow_up" or "arrowup"
+            or "down" or "down_arrow" or "arrow_down" or "arrowdown" or "tab";
+    }
+
+    /// <summary>
+    /// Strictly unmodified single-repeat selection-only navigation keys (<c>up</c>, <c>down</c>, <c>tab</c>) —
+    /// distinct from submit (<c>enter</c>/<c>return</c>) (macOS PR #173).
+    /// </summary>
+    public static bool IsSearchSelectionOnlyKey(WireAction action, IReadOnlyList<string> heldInputs) =>
+        IsSearchSubmitOrSelectionKey(action, heldInputs) && !IsSubmitKeyPress(action);
+
+    /// <summary>
+    /// Query-editing commands (<c>text</c>, <c>backspace</c>, <c>delete</c>, <c>ctrl+a/v/x/z</c>, <c>shift+insert</c>)
+    /// that strictly require <see cref="SearchOverlayState.QueryReady"/> and are NEVER eligible for ResultReady self-heal.
+    /// </summary>
+    public static bool IsSearchQueryEditingCommand(WireAction action, IReadOnlyList<string> heldInputs)
+    {
+        if (action is TextAction)
+            return true;
+
+        VoiceCommitRisk.ModifierFlags runningMods = VoiceCommitRisk.ModifierFlags.None;
+        foreach (string held in heldInputs)
+        {
+            if (VoiceCommitRisk.TryParseModifierToken(held, out var m))
+                runningMods |= m;
+        }
+
+        string[] tokens;
+        if (action is PressKeysAction press)
+        {
+            string key = (press.Key ?? string.Empty).Trim().ToLowerInvariant();
+            if (key.Length == 0)
+                return false;
+            tokens = [key];
+        }
+        else if (action is HoldAction hold && !VirtualCursorSessionController.IsMouseHoldTarget(hold.Target))
+        {
+            string key = (hold.Target ?? string.Empty).Trim().ToLowerInvariant();
+            if (key.Length == 0)
+                return false;
+            tokens = [key];
+        }
+        else if (action is HotkeyAction hk)
+        {
+            tokens = (hk.Chord ?? string.Empty).Split('+', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length == 0)
+                return false;
+        }
+        else
+        {
+            return false;
+        }
+
+        foreach (string rawToken in tokens)
+        {
+            string token = rawToken.Trim().ToLowerInvariant();
+            if (VoiceCommitRisk.TryParseModifierToken(token, out var mod))
+            {
+                runningMods |= mod;
+                continue;
+            }
+            if (token is "backspace" or "back" or "delete" or "del" or "forward_delete" or "forwarddelete")
+                return true;
+            if (runningMods == VoiceCommitRisk.ModifierFlags.Control && token is "a" or "v" or "x" or "z")
+                return true;
+            if (runningMods == VoiceCommitRisk.ModifierFlags.Shift && token is "insert" or "ins")
+                return true;
+        }
+        return false;
+    }
+
+    public static SearchReadinessRequirement RequiredSearchReadiness(WireAction action, IReadOnlyList<string> heldInputs) =>
+        IsSearchSubmitOrSelectionKey(action, heldInputs)
+            ? SearchReadinessRequirement.QueryOrResultReady
+            : SearchReadinessRequirement.QueryReady;
 
     /// <summary>
     /// Walks the action's chord tokens in true sequential DOWN order starting from <paramref name="heldInputs"/>
@@ -1188,6 +1445,8 @@ public sealed class SessionCaptureCoordinator
         SearchLauncherWindowSnapshot postSnapshot)
     {
         ArgumentNullException.ThrowIfNull(postSnapshot);
+        if (postSnapshot.ExternalEditableFocusDetected)
+            return false;
 
         if (preSnapshot?.QueryFocus is { } reusedFocus)
             return postSnapshot.QueryFocus == reusedFocus;
@@ -1217,6 +1476,9 @@ public sealed class SessionCaptureCoordinator
     /// Carry the actual query owner out of the successful probe. A new visible window alone
     /// is not permission to type into whichever window happens to be in front.
     /// </summary>
+    public const int SearchCommitReprobeIntervalMs = 20;
+    public const int SearchCommitReprobeMaxAttempts = 2;
+
     public async Task<(bool? Visible, SearchLauncherQueryFocus? Focus)> VerifySearchLauncherVisibleAsync(
         AdaptiveWaitController waitController,
         long epoch,
@@ -1224,6 +1486,36 @@ public sealed class SessionCaptureCoordinator
         bool usePreHotkeySnapshot = false,
         SearchLauncherWindowSnapshot? preHotkeySnapshot = null,
         bool requireQueryFocus = false)
+    {
+        var detailed = await VerifySearchLauncherDetailedAsync(
+            waitController,
+            epoch,
+            ct,
+            usePreHotkeySnapshot: usePreHotkeySnapshot,
+            preHotkeySnapshot: preHotkeySnapshot,
+            requireQueryFocus: requireQueryFocus,
+            requirement: SearchReadinessRequirement.QueryReady,
+            sameTurnQueryDeliveredWindowHandle: null).ConfigureAwait(false);
+        return (detailed.Visible, detailed.QueryFocus);
+    }
+
+    /// <summary>
+    /// Detailed 4-state Search launcher verification (PR #47 + PR #80 + macOS PR #173):
+    /// - Enforces <see cref="SearchLauncherWindowSnapshot.ExternalEditableFocusDetected"/> red line FIRST;
+    /// - Always validates and returns the freshly acquired snapshot (eliminating sticky <c>ActionOnly</c> re-probe);
+    /// - Supports <see cref="SearchReadinessRequirement.QueryOrResultReady"/> for unmodified submit/selection keys
+    ///   while keeping <see cref="SearchReadinessRequirement.QueryReady"/> strict for typing/editing commands;
+    /// - Never returns <c>TargetWindowHandle == 0</c> on <c>ResultReady</c> and never forges <c>QueryFocus</c>.
+    /// </summary>
+    public async Task<SearchLauncherVerificationResult> VerifySearchLauncherDetailedAsync(
+        AdaptiveWaitController waitController,
+        long epoch,
+        CancellationToken ct,
+        bool usePreHotkeySnapshot = false,
+        SearchLauncherWindowSnapshot? preHotkeySnapshot = null,
+        bool requireQueryFocus = false,
+        SearchReadinessRequirement requirement = SearchReadinessRequirement.QueryReady,
+        nint? sameTurnQueryDeliveredWindowHandle = null)
     {
         int pollMs = Math.Max(1, _options.SearchLauncherVerificationPollIntervalMs);
         int timeoutMs = Math.Max(pollMs, _options.SearchLauncherVerificationTimeoutMs);
@@ -1233,78 +1525,156 @@ public sealed class SessionCaptureCoordinator
         {
             if (preHotkeySnapshot?.QueryFocus is { } reusedFocus)
             {
-                // PR #80: No toggle occurred when reusing focused Search. A different/new window is not evidence
-                // of continued focus — verify immediately that the exact focused query still owns keyboard focus.
-                if (ct.IsCancellationRequested || waitController.EpochCoordinator.CurrentEpoch != epoch)
-                    return (false, null);
-                var (reuseActive, reuseCurrent) = _desktop.CaptureSearchLauncherSnapshot();
-                if (!reuseActive)
-                    return (false, null);
-                return reuseCurrent?.QueryFocus == reusedFocus ? (true, reusedFocus) : (false, null);
+                // PR #80 + PR #173: Bounded live re-probe when reusing focused Search — ALWAYS validate and return
+                // the freshly acquired snapshot so a transient ActionOnly never stays sticky, while failing closed
+                // immediately on ExternalEditableFocusDetected or replacement window!
+                SearchLauncherWindowSnapshot? latestReuseSnap = null;
+                SearchOverlayState latestReuseState = SearchOverlayState.Closed;
+                int maxReprobes = Math.Min(SearchCommitReprobeMaxAttempts, maxIntervals);
+                for (int probe = 0; probe <= maxReprobes; probe++)
+                {
+                    if (ct.IsCancellationRequested || waitController.EpochCoordinator.CurrentEpoch != epoch)
+                        return new SearchLauncherVerificationResult(false, SearchOverlayState.Closed, null, 0, latestReuseSnap);
+
+                    var (reuseActive, reuseCurrent) = _desktop.CaptureSearchLauncherSnapshot();
+                    if (!reuseActive)
+                        return new SearchLauncherVerificationResult(false, SearchOverlayState.Closed, null, 0, null);
+
+                    latestReuseSnap = reuseCurrent;
+                    if (reuseCurrent is null || reuseCurrent.ExternalEditableFocusDetected)
+                    {
+                        latestReuseState = ClassifySearchOverlay(reuseCurrent);
+                        return new SearchLauncherVerificationResult(false, latestReuseState, null, 0, latestReuseSnap);
+                    }
+
+                    nint? continuityForReuse =
+                        sameTurnQueryDeliveredWindowHandle is { } cont && cont == reusedFocus.WindowHandle
+                            ? cont
+                            : null;
+                    latestReuseState = ClassifySearchOverlay(reuseCurrent, continuityForReuse);
+
+                    if (latestReuseState == SearchOverlayState.QueryReady && reuseCurrent.QueryFocus == reusedFocus)
+                    {
+                        return new SearchLauncherVerificationResult(
+                            true, SearchOverlayState.QueryReady, reuseCurrent.QueryFocus, reusedFocus.WindowHandle, reuseCurrent);
+                    }
+
+                    if (latestReuseState == SearchOverlayState.ResultReady &&
+                        requirement == SearchReadinessRequirement.QueryOrResultReady)
+                    {
+                        nint resultHwnd = ResolveSearchTargetWindowHandle(reuseCurrent, SearchOverlayState.ResultReady, continuityForReuse);
+                        if (resultHwnd != 0 && (reusedFocus.IsInjected || resultHwnd == reusedFocus.WindowHandle))
+                        {
+                            return new SearchLauncherVerificationResult(
+                                true, SearchOverlayState.ResultReady, QueryFocus: null, TargetWindowHandle: resultHwnd, LatestSnapshot: reuseCurrent);
+                        }
+                    }
+
+                    if (latestReuseState == SearchOverlayState.Closed || probe >= maxReprobes)
+                        break;
+
+                    bool slept = await waitController.SleepCheckingEpochAsync(SearchCommitReprobeIntervalMs, epoch, ct).ConfigureAwait(false);
+                    if (!slept)
+                        return new SearchLauncherVerificationResult(false, SearchOverlayState.Closed, null, 0, latestReuseSnap);
+                }
+
+                return new SearchLauncherVerificationResult(false, latestReuseState, null, 0, latestReuseSnap);
             }
 
             var remainingPreOverlay = preHotkeySnapshot is not null
                 ? new HashSet<nint>(preHotkeySnapshot.OverlayWindowHandles)
                 : null;
+            SearchLauncherWindowSnapshot? latestSnap = null;
+            SearchOverlayState latestState = SearchOverlayState.Closed;
 
             for (int attempt = 0; attempt <= maxIntervals; attempt++)
             {
                 if (ct.IsCancellationRequested || waitController.EpochCoordinator.CurrentEpoch != epoch)
-                    return (false, null);
+                    return new SearchLauncherVerificationResult(false, SearchOverlayState.Closed, null, 0, latestSnap);
 
                 var (active, current) = _desktop.CaptureSearchLauncherSnapshot();
                 if (!active)
-                    return (false, null);
+                    return new SearchLauncherVerificationResult(false, SearchOverlayState.Closed, null, 0, null);
 
+                latestSnap = current;
                 if (current is not null)
                 {
-                    // Only intersect when Win32 enumeration succeeded; a transient null query failure must never
-                    // wipe remainingPreOverlay and misclassify a pre-existing overlay window as newly opened!
                     if (remainingPreOverlay is not null)
                         remainingPreOverlay.IntersectWith(current.OverlayWindowHandles);
+
+                    latestState = ClassifySearchOverlay(current, sameTurnQueryDeliveredWindowHandle);
+                    if (current.ExternalEditableFocusDetected)
+                        return new SearchLauncherVerificationResult(false, latestState, null, 0, current);
 
                     SearchLauncherWindowSnapshot? effectivePre = preHotkeySnapshot is not null
                         ? new SearchLauncherWindowSnapshot(preHotkeySnapshot.ClassicWindowHandles, remainingPreOverlay!)
                         : null;
-                    if ((!requireQueryFocus || current.QueryFocus is { WindowHandle: not 0 }) &&
+
+                    if (latestState == SearchOverlayState.QueryReady &&
                         IsSearchLauncherVisibleAfterHotkey(effectivePre, current))
-                        return (true, current.QueryFocus);
+                    {
+                        nint targetHwnd = current.QueryFocus?.WindowHandle ?? 0;
+                        if (!requireQueryFocus || targetHwnd != 0)
+                        {
+                            return new SearchLauncherVerificationResult(
+                                true, SearchOverlayState.QueryReady, current.QueryFocus, targetHwnd, current);
+                        }
+                    }
+                    else if (latestState == SearchOverlayState.ResultReady &&
+                             requirement == SearchReadinessRequirement.QueryOrResultReady)
+                    {
+                        nint targetHwnd = ResolveSearchTargetWindowHandle(current, SearchOverlayState.ResultReady, sameTurnQueryDeliveredWindowHandle);
+                        if (targetHwnd != 0 &&
+                            (effectivePre is not null || sameTurnQueryDeliveredWindowHandle == targetHwnd))
+                        {
+                            return new SearchLauncherVerificationResult(
+                                true, SearchOverlayState.ResultReady, QueryFocus: null, TargetWindowHandle: targetHwnd, LatestSnapshot: current);
+                        }
+                    }
+                    else if (!requireQueryFocus &&
+                             latestState != SearchOverlayState.Closed &&
+                             requirement == SearchReadinessRequirement.QueryReady &&
+                             current.QueryFocus is null &&
+                             current.ResultReadyWindowHandle is null &&
+                             IsSearchLauncherVisibleAfterHotkey(effectivePre, current))
+                    {
+                        // Preserve legacy non-input-observed classic/new-overlay visibility check when QueryFocus wasn't required.
+                        return new SearchLauncherVerificationResult(
+                            true, latestState, current.QueryFocus, 0, current);
+                    }
                 }
 
                 if (attempt < maxIntervals)
                 {
                     bool completed = await waitController.SleepCheckingEpochAsync(pollMs, epoch, ct).ConfigureAwait(false);
                     if (!completed)
-                        return (false, null);
+                        return new SearchLauncherVerificationResult(false, SearchOverlayState.Closed, null, 0, latestSnap);
                 }
             }
 
-            return (false, null);
+            return new SearchLauncherVerificationResult(false, latestState, null, 0, latestSnap);
         }
 
         bool? initial = _desktop.CheckSearchLauncherVisible();
         if (initial is null)
-            return (null, null);
-        if (initial.Value)
-            return (true, null);
+            return new SearchLauncherVerificationResult(null, SearchOverlayState.Closed, null, 0, null);
+        if (initial == true)
+            return new SearchLauncherVerificationResult(true, SearchOverlayState.QueryReady, null, 0, null);
 
         for (int attempt = 1; attempt <= maxIntervals; attempt++)
         {
-            if (ct.IsCancellationRequested || waitController.EpochCoordinator.CurrentEpoch != epoch)
-                return (false, null);
-
             bool completed = await waitController.SleepCheckingEpochAsync(pollMs, epoch, ct).ConfigureAwait(false);
             if (!completed)
-                return (false, null);
+                return new SearchLauncherVerificationResult(false, SearchOverlayState.Closed, null, 0, null);
 
-            bool? probe = _desktop.CheckSearchLauncherVisible();
-            if (probe is true)
-                return (true, null);
-            if (probe is null)
-                return (null, null);
+            bool? visible = _desktop.CheckSearchLauncherVisible();
+            if (visible is null)
+                return new SearchLauncherVerificationResult(null, SearchOverlayState.Closed, null, 0, null);
+            if (visible == true)
+                return new SearchLauncherVerificationResult(true, SearchOverlayState.QueryReady, null, 0, null);
         }
 
-        return (false, null);
+        return new SearchLauncherVerificationResult(false, SearchOverlayState.Closed, null, 0, null);
     }
 
     /// <summary>Returns <see langword="true"/> iff <paramref name="point"/> lies strictly within <paramref name="desktopBounds"/> (PR #122).</summary>

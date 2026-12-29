@@ -158,6 +158,10 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                     nint toUnhook = Interlocked.Exchange(ref run.HookHandle, nint.Zero);
                     if (toUnhook != nint.Zero)
                         _ = UnhookWindowsHookEx(toUnhook);
+                    // PR #173: Reset active modifier/key/button state strictly AFTER unhooking on the worker
+                    // thread so no late callback can re-populate stale modifiers after observation stops!
+                    run.Input?.ResetActiveInputs();
+                    run.OwnButtons = 0;
                     run.ThreadId = 0;
                 }
             })

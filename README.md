@@ -26,6 +26,11 @@
 
 ## 快速上手
 
+**v1.60 Windows Search 4 态焦点护栏、跨轮安全自愈与物理接管细粒度遥测（#173）**：
+- **4 态搜索覆盖层分类与外部可编辑焦点红线**：新增 `SearchOverlayState`（`QueryReady` / `ResultReady` / `ActionOnly` / `Closed`）与 `SearchReadinessRequirement`（`QueryReady` vs `QueryOrResultReady`）；实时 Win32 前台只要属于非 Search 外部应用即标 `ExternalEditableFocusDetected = true` 并在首道红线拦截，杜绝向微信/记事本/浏览器泄漏按键；`StartMenuExperienceHost` 普通面板保持 `ActionOnly`，每次有界重探返回最新完整快照（彻底修复粘性 `ActionOnly` / 旧 `QueryFocus` 合并问题）。
+- **动作分级与受限跨轮自愈**：输入/编辑命令（`text`、`backspace`/`delete`、`ctrl+a/v/x/z`、`shift+insert`）严格要求 `QueryReady`；无修饰单次 `return`/`enter`/`up`/`down`/`tab` 接受 `QueryReady` 或 `ResultReady` 且强制绑定非零全尺寸面板 HWND；新增 `ExternalAppTracker.FocusGeneration` 单调焦点代次与类型化 `KeyboardDeliveryState` 枚举，仅对完整投递非空查询的同回合原面板在 `NotStarted`/`FullyDelivered` 下允许跨轮 `ResultReady` 自愈（严禁对 `PartiallyDelivered`/`SubmissionUncertain`/`Submitted`、外部焦点或焦点离返漂移自愈）。
+- **物理接管原因遥测与卸钩修饰键归零**：`PhysicalYieldFence` 与 `input.physical_yield` 遥测新增精确 `reason`（`mouse_motion`/`mouse_button`/`mouse_scroll`/`key_down`/`modifier_hold`/`reconciled_release`），`PhysicalMouseHookMonitor` 在工作线程卸钩后自动调用 `PhysicalInputGate.ResetActiveInputs()` 清空在途修饰键与按压态（不破坏既有 fence/急停状态）。
+
 **v1.59 首帧视觉 KV 缓存预热与静态截图精确复用（#168 + #173）**：
 - **无 Caption 首帧图像前置与字节级前缀对齐**：`TerraConversationWindow.AppendUserTurn` 对全无 Caption 的单/首轮与投机截图将 `input_image` 置于动态 `input_text` 之前（带 Caption 多图与 `recall_screen`/`sleep` 续轮保持既有顺序），首轮 `[Screen #seq | ...]` 元数据并入动态文本并共享同一套 `BuildTurnSystemInstructions`，使外带视觉预热与真实首轮在 `model` / `instructions` / `reasoning` / `prompt_cache_key` / `previous_response_id` 及完整 `input_image` 上字节级完全一致。
 - **外带非变异视觉 KV 预热与投机共存**：新增 `SKYDIVE_VISUAL_KV_WARMUP`（默认开启，`0/false/off/no/disabled` 关闭），空闲 `voice.speech_started` 在桌面静态（含 `#173` 1px 任务栏/光标微闪容忍）时发起 `store: false`、`stream: false`、`max_output_tokens: 16` 外带预热，内置 30s 精确去重、仅成功完成时武装的 3s 闪烁冷却与 429 限流门控；短气口停顿触发投机或良性短噪/空转写丢弃时保留在途与已暖视觉缓存，正式回合准入、换屏、撤权、静音、断连与外部 OS 动作时即时取消。

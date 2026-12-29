@@ -29,9 +29,13 @@ public sealed class ExternalAppTracker : IDisposable
     private readonly Dispatcher? _hookDispatcher;
     private int _hookThreadId;
     private nint _winEventHook;
+    private nint _lastObservedForegroundHwnd;
+    private long _focusGeneration;
     private int _disposed;
 
     private TrackedWindow? _lastExternal;
+
+    public long FocusGeneration => Volatile.Read(ref _focusGeneration);
 
     private sealed record TrackedWindow(nint Hwnd, int Pid, string App, string Title, PixelRect Bounds);
 
@@ -124,6 +128,11 @@ public sealed class ExternalAppTracker : IDisposable
         bool pidChanged;
         lock (_gate)
         {
+            if (info.Hwnd != _lastObservedForegroundHwnd)
+            {
+                _lastObservedForegroundHwnd = info.Hwnd;
+                Interlocked.Increment(ref _focusGeneration);
+            }
             pidChanged = _lastExternal?.Pid != info.Pid;
             _lastExternal = new TrackedWindow(info.Hwnd, info.Pid, info.App, info.Title, info.Bounds);
         }
@@ -295,6 +304,14 @@ public sealed class ExternalAppTracker : IDisposable
         if (Volatile.Read(ref _disposed) != 0 || hwnd == 0)
             return;
 
+        lock (_gate)
+        {
+            if (hwnd != _lastObservedForegroundHwnd)
+            {
+                _lastObservedForegroundHwnd = hwnd;
+                Interlocked.Increment(ref _focusGeneration);
+            }
+        }
         RememberWindow(hwnd);
     }
 

@@ -32,7 +32,7 @@ public sealed record PhysicalQuietPeriods(int PointerMs = 300, int KeyboardMs = 
 }
 
 public sealed record PhysicalYieldFence(long Revision, PhysicalInputScope Scope, double Since,
-    double PictureRequiredAfter, double ResumeAfter)
+    double PictureRequiredAfter, double ResumeAfter, string Reason = "")
 {
     public bool Conflicts(CommandInputScope command) => Scope switch
     {
@@ -126,7 +126,7 @@ public sealed class PhysicalInputGate
             double now = _now();
             if (_buttons.Count != 0)
             {
-                AdvanceLocked(PhysicalInputScope.Click, now);
+                AdvanceLocked(PhysicalInputScope.Click, now, "mouse_button");
                 return;
             }
             while (_motion.TryPeek(out var first) && now > first.At + 0.300)
@@ -136,7 +136,7 @@ public sealed class PhysicalInputGate
             _motion.Enqueue((now, distanceDip));
             _travel += distanceDip;
             if (_travel >= 16)
-                AdvanceLocked(PhysicalInputScope.Pointer, now);
+                AdvanceLocked(PhysicalInputScope.Pointer, now, "mouse_motion");
         }
     }
 
@@ -148,14 +148,15 @@ public sealed class PhysicalInputGate
                 _buttons.Add(button);
             else if (!_buttons.Remove(button))
                 return;
-            AdvanceLocked(PhysicalInputScope.Click, _now());
+            string reason = down ? "mouse_button" : (_fence is { Reason.Length: > 0 } existing ? existing.Reason : "mouse_button");
+            AdvanceLocked(PhysicalInputScope.Click, _now(), reason);
         }
     }
 
     public void ObserveScroll()
     {
         lock (_gate)
-            AdvanceLocked(PhysicalInputScope.Click, _now());
+            AdvanceLocked(PhysicalInputScope.Click, _now(), "mouse_scroll");
     }
 
     public void ObserveKey(int key, bool down, bool modifier)
@@ -169,9 +170,9 @@ public sealed class PhysicalInputGate
                 return;
             // Bare modifier transitions before an application hotkey do not constitute typing.
             if (down && !modifier)
-                AdvanceLocked(PhysicalInputScope.Keyboard, _now());
+                AdvanceLocked(PhysicalInputScope.Keyboard, _now(), "key_down");
             else if (_fence is not null)
-                AdvanceLocked(_fence.Scope, _now());
+                AdvanceLocked(_fence.Scope, _now(), _fence.Reason);
             else if (down)
                 Notify(); // A modifier alone can conflict with an agent-held drag during an SSE gap.
         }
@@ -187,10 +188,28 @@ public sealed class PhysicalInputGate
                 return pending.Fence;
             if (_modifiers.Count > 0 && (demand & (CommandInputScope.MouseButton | CommandInputScope.Keyboard)) != 0 &&
                 (_fence is null || _fence.Scope == PhysicalInputScope.Pointer))
-                AdvanceLocked(PhysicalInputScope.Keyboard, _now());
+                AdvanceLocked(PhysicalInputScope.Keyboard, _now(), "modifier_hold");
             return _fence?.Conflicts(demand) == true ? _fence : null;
         }
     }
+
+    /// <summary>
+    /// Clears live held modifier/key/button/motion tracking when observation stops without touching
+    /// existing fences, staged picture state, revision, or emergency-stop state (macOS PR #173).
+    /// </summary>
+    public void ResetActiveInputs()
+    {
+        lock (_gate)
+        {
+            _buttons.Clear();
+            _keys.Clear();
+            _modifiers.Clear();
+            _motion.Clear();
+            _travel = 0;
+        }
+    }
+
+    internal bool HasPendingPresentation { get { lock (_gate) return _presenting is not null; } }
 
     // The OS can lose an UP while switching desktops. Only query keys already known to be held,
     // and only while recovering; the observed release itself requires another fresh picture.
@@ -216,7 +235,7 @@ public sealed class PhysicalInputGate
             _buttons.ExceptWith(released);
             _keys.ExceptWith(released);
             _modifiers.ExceptWith(released);
-            AdvanceLocked(_fence.Scope, _now());
+            AdvanceLocked(_fence.Scope, _now(), "reconciled_release");
         }
     }
 
@@ -277,19 +296,21 @@ public sealed class PhysicalInputGate
                 {
                     Since = old.Since,
                     Scope = old.Scope > newer.Scope ? old.Scope : newer.Scope,
-                    ResumeAfter = Math.Max(old.ResumeAfter, newer.ResumeAfter)
+                    ResumeAfter = Math.Max(old.ResumeAfter, newer.ResumeAfter),
+                    Reason = !string.IsNullOrEmpty(newer.Reason) ? newer.Reason : old.Reason
                 };
             }
             return true;
         }
     }
 
-    private void AdvanceLocked(PhysicalInputScope scope, double now)
+    private void AdvanceLocked(PhysicalInputScope scope, double now, string reason)
     {
         var previous = _fence;
         var merged = previous is not null && previous.Scope > scope ? previous.Scope : scope;
+        string mergedReason = !string.IsNullOrEmpty(reason) ? reason : (previous?.Reason ?? string.Empty);
         _fence = new(++_revision, merged, previous?.Since ?? now, now,
-            Math.Max(previous?.ResumeAfter ?? now, now + _quiet.Seconds(scope)));
+            Math.Max(previous?.ResumeAfter ?? now, now + _quiet.Seconds(scope)), mergedReason);
         Notify();
     }
 

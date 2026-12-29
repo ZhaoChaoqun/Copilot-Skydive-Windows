@@ -95,7 +95,9 @@ public sealed partial class AgentSession
             _ = _model.CancelPromotedSpeculativeResponseAsync(id);
         _telemetry.RecordEvent("input.physical_yield", turn.TurnId, new Dictionary<string, object?>
         {
-            ["scope"] = conflict.Scope.ToString().ToLowerInvariant(), ["revision"] = conflict.Revision
+            ["scope"] = conflict.Scope.ToString().ToLowerInvariant(),
+            ["revision"] = conflict.Revision,
+            ["reason"] = conflict.Reason ?? string.Empty
         });
         return true;
     }

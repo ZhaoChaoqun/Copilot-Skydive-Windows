@@ -51,10 +51,14 @@ public static class SpeechDiscardReasonExtensions
 public sealed class WithheldBeforeDispatchException : Exception
 {
     public bool CommitRisk { get; }
+    public string? Reason { get; }
 
-    public WithheldBeforeDispatchException(string? message = null, bool commitRisk = false)
-        : base(message ?? "Input withheld before dispatch; recheck the execution permit and focus.") =>
+    public WithheldBeforeDispatchException(string? message = null, bool commitRisk = false, string? reason = null)
+        : base(message ?? "Input withheld before dispatch; recheck the execution permit and focus.")
+    {
         CommitRisk = commitRisk;
+        Reason = reason;
+    }
 }
 
 /// <summary>
@@ -852,8 +856,11 @@ public sealed partial class ExecutionPermit
             {
                 if (input.StopRequested)
                     throw new VoiceSupersededInputException("User stopped input.");
-                if (input.Conflict(scope.InputScope, beforePost: true) is not null)
-                    throw new WithheldBeforeDispatchException("Physical input conflicts with this action.", commit);
+                if (input.Conflict(scope.InputScope, beforePost: true) is { } postConflict)
+                {
+                    string reason = input.HasPendingPresentation ? "pending_presentation" : postConflict.Reason;
+                    throw new WithheldBeforeDispatchException("Physical input conflicts with this action.", commit, reason);
+                }
             }
             if (CurrentApprovedTarget is { } approved &&
                 (_lastReviewOutcome is not { Status: ActionReviewStatus.Approved, Mode: ActionReviewMode.HardApproval } claim ||

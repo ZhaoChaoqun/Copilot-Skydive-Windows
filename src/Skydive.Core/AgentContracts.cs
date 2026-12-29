@@ -553,6 +553,8 @@ public interface IDesktopEnvironment
     nint ActiveExternalWindowHandle => 0;
     /// <summary>Live active display monitor handle (HMONITOR) for display-switch verification (PR #53).</summary>
     nint ActiveDisplayHandle => TargetMonitorHandle ?? 0;
+    /// <summary>Monotonic OS foreground-focus change generation for A->B->A drift detection (macOS PR #173).</summary>
+    long FocusGeneration => 0;
     /// <summary>True when a multi-display transition/peek is currently in progress so speculative launches skip safely (PR #53).</summary>
     bool IsInUnstableDisplayTransition => false;
     bool IsForegroundSelf => false;

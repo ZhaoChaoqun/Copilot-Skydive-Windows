@@ -137,6 +137,8 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     public nint ActiveDisplayHandle =>
         ScreenCaptureService.GetActiveMonitorHandle(CaptureService.TargetMonitorHandle, AppTracker.GetCurrentForegroundInfo().Hwnd);
 
+    public long FocusGeneration => AppTracker.FocusGeneration;
+
     public bool IsForegroundSelf => AppTracker.IsSelfForeground();
 
     /// <summary>
@@ -948,13 +950,28 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         var resolvedDisplays = displayBounds ?? ScreenCaptureService.EnumerateDisplays().Select(static d => d.Bounds).ToArray();
         var classic = new HashSet<nint>();
         var overlay = new HashSet<nint>();
+        var fullSizePanels = new HashSet<nint>();
         nint fgHwnd = GetForegroundWindow();
         nint fgRoot = fgHwnd != 0 ? GetAncestor(fgHwnd, GA_ROOT) : 0;
         SearchLauncherQueryFocus? queryFocus = null;
 
+        // PR #173 External Editable Focus Red Line: whenever live Win32 foreground belongs to a DIFFERENT
+        // (non-Search, non-Skydive) external application, set ExternalEditableFocusDetected = true so stale
+        // or background Search panels NEVER classify as QueryReady or ResultReady (0% WeChat/app leakage).
+        bool externalEditableFocusDetected = false;
+        if (fgHwnd != 0 &&
+            GetWindowThreadProcessId(fgHwnd, out int fgPid) != 0 &&
+            fgPid > 0 &&
+            fgPid != Environment.ProcessId)
+        {
+            string fgProc = ExternalAppTracker.ResolveProcessName(fgPid);
+            if (!WindowsSearchLauncherProcessNames.Contains(fgProc))
+                externalEditableFocusDetected = true;
+        }
+
         bool ok = EnumWindows((hwnd, _) =>
         {
-            var (match, procName) = InspectHwndForSearchLauncherWithProcess(hwnd, resolvedDisplays);
+            var (match, procName, bounds) = InspectHwndForSearchLauncherWithProcess(hwnd, resolvedDisplays);
             if (match is not null)
             {
                 if (match.Source == SearchLauncherWindowSource.ClassicSearch)
@@ -962,7 +979,14 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
                 else
                     overlay.Add(match.Handle);
 
-                if (queryFocus is null &&
+                if (bounds.Width >= SearchLauncherWindowSnapshot.MinFullSizePanelWidth &&
+                    bounds.Height >= SearchLauncherWindowSnapshot.MinFullSizePanelHeight)
+                {
+                    fullSizePanels.Add(match.Handle);
+                }
+
+                if (!externalEditableFocusDetected &&
+                    queryFocus is null &&
                     IsDedicatedSearchQueryProcess(procName) &&
                     IsForegroundMatchForSearchLauncher(match.Handle, fgHwnd, fgRoot))
                 {
@@ -975,7 +999,13 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         if (!ok)
             return null;
 
-        return new SearchLauncherWindowSnapshot(classic, overlay, queryFocus);
+        return new SearchLauncherWindowSnapshot(
+            classic,
+            overlay,
+            queryFocus,
+            ResultReadyWindowHandle: null,
+            FullSizeSearchPanelWindowHandles: fullSizePanels,
+            ExternalEditableFocusDetected: externalEditableFocusDetected);
     }
 
     /// <summary>
@@ -984,23 +1014,23 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     public static bool IsWindowsSearchOverlayVisibleLive() =>
         CaptureWindowsSearchLauncherSnapshotLive()?.IsVisible ?? false;
 
-    private static (SearchLauncherWindowMatch? Match, string? ProcessName) InspectHwndForSearchLauncherWithProcess(
+    private static (SearchLauncherWindowMatch? Match, string? ProcessName, PixelRect Bounds) InspectHwndForSearchLauncherWithProcess(
         nint hwnd,
         IReadOnlyList<PixelRect>? displayBounds)
     {
         if (hwnd == 0 || !IsWindowVisible(hwnd))
-            return (null, null);
+            return (null, null, default);
         if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
-            return (null, null);
+            return (null, null, default);
         if (GetWindowThreadProcessId(hwnd, out int pid) == 0 || pid <= 0 || pid == Environment.ProcessId)
-            return (null, null);
+            return (null, null, default);
 
         string procName = ExternalAppTracker.ResolveProcessName(pid);
         if (!WindowsSearchLauncherProcessNames.Contains(procName))
-            return (null, null);
+            return (null, null, default);
 
         PixelRect bounds = ExternalAppTracker.GetWindowBounds(hwnd);
-        return (ClassifySearchLauncherWindow(hwnd, procName, isVisible: true, isCloaked: false, bounds, displayBounds), procName);
+        return (ClassifySearchLauncherWindow(hwnd, procName, isVisible: true, isCloaked: false, bounds, displayBounds), procName, bounds);
     }
 
     private const int DWMWA_CLOAKED = 14;
