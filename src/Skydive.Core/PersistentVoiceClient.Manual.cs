@@ -12,23 +12,29 @@ public sealed partial class PersistentVoiceClient
     private ManualSetupQueue? _manualSetup;
     private (int Thread, ManualBatch? Batch) _manualSender;
 
-    // One write or one setup phrase. Commit IDs bind immediately, but an inline
-    // transcript must not call back into the sender before the write succeeds.
+    // One write or one setup phrase. Settle receipts and cancel deadlines at
+    // ingress; only subscriber notifications may wait for the sender to return.
     private sealed class ManualBatch(ulong epoch, TaskCompletionSource gate)
     {
         public ulong Epoch { get; } = epoch;
         public TaskCompletionSource Gate { get; } = gate;
         public Action? AfterSend;
-        public List<string>? Replies;
+        public List<Action>? Notifications;
+
+        public void Defer(Action notify) => (Notifications ??= []).Add(notify);
     }
 
     private void PublishManualBatch(ManualBatch batch, ulong generation)
     {
         batch.Gate.TrySetResult();
         batch.AfterSend?.Invoke();
-        if (batch.Replies is not null)
-            foreach (string reply in batch.Replies)
-                HandleServerMessage(reply, generation);
+        if (batch.Notifications is null) return;
+        foreach (var notify in batch.Notifications)
+        {
+            lock (_stateLock)
+                if (_activeConnectionGeneration != generation || Volatile.Read(ref _stopped) != 0) return;
+            notify();
+        }
     }
 
     private async Task SendDirectControlAsync(string json, CancellationToken ct, ulong generation, TaskCompletionSource gate)

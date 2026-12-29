@@ -33,6 +33,7 @@ public static class V127AsrDeadlineAndIsolationTests
         await TestManualHandshakeReentryAsync(check);
         await TestManualNotificationReentryAsync(check);
         await TestManualInlineReceiptsAsync(check);
+        await TestManualInlineSettlementAsync(check);
         await TestQueuedManualDeadlineAsync(check);
         await TestManualRecoveryOwnershipAsync(check);
         await TestRetiredManualAckAsync(check);
@@ -662,6 +663,51 @@ public static class V127AsrDeadlineAndIsolationTests
             check(delivered && client.PendingAsrCommits.Count == 0,
                 $"Inline manual server reply follows stop and can synchronously start the next send (failed={failed})");
         }
+    }
+
+    private static async Task TestManualInlineSettlementAsync(Action<bool, string> check)
+    {
+        Action? onCommit = null, onAppend = null;
+        using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+            outboundSenderOverride: json =>
+            {
+                if (json.Contains("input_audio_buffer.commit", StringComparison.Ordinal)) onCommit?.Invoke();
+                if (json.Contains("input_audio_buffer.append", StringComparison.Ordinal)) onAppend?.Invoke();
+            }, commitFinalTimeoutSeconds: 0.25);
+        string? first = null, second = null, discarded = null;
+        int commits = 0, finals = 0;
+        var timedOut = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.AsrCommitTimedOut += (_, _, _, _) => timedOut.TrySetResult();
+        client.CompletedTranscriptReceived += (_, _, _) => finals++;
+        client.SpeechDiscarded += (id, _) => discarded = id;
+        client.SpeechStoppedWithContext += (id, _, _, _, _) =>
+        {
+            if (first is not null) { second = id; return; }
+            first = id;
+            client.AppendAudioPcm16Async(new byte[4800]).WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+            client.CommitAudioBufferAsync().WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+        };
+        onCommit = () => client.HandleServerEventJson(++commits == 1
+            ? """{"type":"error","error":{"code":"input_audio_buffer_commit_empty","message":"empty"}}"""
+            : """{"type":"input_audio_buffer.committed","item_id":"b"}""");
+        await client.ConnectDirectAsync();
+        client.HandleServerEventJson("""{"type":"session.updated"}""");
+        await client.AppendAudioPcm16Async(new byte[4800]);
+        await client.CommitAudioBufferAsync();
+        check(first is not null && second is not null && discarded == first &&
+              client.PendingAsrCommits is [{ ItemId: "b" } pending] && pending.UtteranceId == second,
+            "An inline commit error retires A before its stop listener commits B");
+
+        bool settled = false;
+        onAppend = () =>
+        {
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"b","transcript":"valid"}""");
+            settled = client.PendingAsrCommits.Count == 0 && finals == 0;
+            timedOut.Task.Wait(TimeSpan.FromMilliseconds(400));
+        };
+        await client.AppendAudioPcm16Async(new byte[4800]);
+        check(settled && !timedOut.Task.IsCompleted && finals == 1,
+            "An on-time inline Final immediately cancels its own deadline even while the next write is blocked");
     }
 
     private static async Task TestQueuedManualDeadlineAsync(Action<bool, string> check)

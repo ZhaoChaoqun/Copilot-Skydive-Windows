@@ -2940,19 +2940,12 @@ public sealed partial class PersistentVoiceClient : IDisposable
             }
         }
 
-        if (_turnDetectionMode == AzureTurnDetectionMode.ManualCommit &&
-            (type == "error" || type.StartsWith(TranscriptPrefix, StringComparison.Ordinal)))
+        ManualBatch? inline = null;
+        if (_turnDetectionMode == AzureTurnDetectionMode.ManualCommit)
         {
             lock (_stateLock)
-            {
-                if (_manualSender.Thread == Environment.CurrentManagedThreadId && _manualSender.Batch is { } batch)
-                {
-                    (batch.Replies ??= []).Add(rawJson);
-                    if (type != "error") return false;
-                    var (code, message) = ExtractErrorInfo(root, "Azure transcription error");
-                    return !IsCommitError(code, message);
-                }
-            }
+                if (_manualSender.Thread == Environment.CurrentManagedThreadId)
+                    inline = _manualSender.Batch;
         }
 
         if (type == "session.created")
@@ -3100,14 +3093,22 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     _lastSpeechStoppedMetrics = null;
                 }
                 CancelAllCts(toCancel);
-                EmitDiscards(errDiscards);
-                if (chainErrTerminal is { } ce)
-                    EmitChainTerminalOutcome(ce);
-                else if (!handledByChain && Volatile.Read(ref _stopped) == 0)
-                    TranscriptionErrorReceived?.Invoke(errCode, errMsg, failedUtteranceId);
+                if (inline is null) PublishCommitError();
+                else inline.Defer(PublishCommitError);
                 return false;
+
+                void PublishCommitError()
+                {
+                    EmitDiscards(errDiscards);
+                    if (chainErrTerminal is { } ce)
+                        EmitChainTerminalOutcome(ce);
+                    else if (!handledByChain && Volatile.Read(ref _stopped) == 0)
+                        TranscriptionErrorReceived?.Invoke(errCode, errMsg, failedUtteranceId);
+                }
             }
-            if (Volatile.Read(ref _stopped) == 0)
+            if (inline is not null)
+                inline.Defer(() => TranscriptionErrorReceived?.Invoke(errCode, errMsg, null));
+            else if (Volatile.Read(ref _stopped) == 0)
                 TranscriptionErrorReceived?.Invoke(errCode, errMsg, null);
             return true;
         }
@@ -3710,60 +3711,65 @@ public sealed partial class PersistentVoiceClient : IDisposable
             });
         if (staleDropTelemetry is not null)
             _telemetry.RecordEvent("voice.asr_stale_final_dropped", 0, staleDropTelemetry);
-        EmitDiscards(serverDiscards);
-
-        if (chainTerminalToEmit is { } chainTerminal)
-            EmitChainTerminalOutcome(chainTerminal);
-
-        if (shouldIsolateTaintedDormancy)
-            TriggerTaintedGenerationDormancyIsolation();
-
-        if (Volatile.Read(ref _stopped) == 0)
-        {
-            if (shadowEvalToEmit is { } shadowEval)
-            {
-                LogPartialShadowEval(shadowEval, shadowEvalUtteranceId);
-                PartialShadowEvaluated?.Invoke(shadowEval);
-            }
-
-            if (intermediateToEmit is { } inter)
-            {
-                IntermediateHypothesisReceived?.Invoke(inter.Text, inter.ItemId);
-                if (inter.EmitMetricsBrakePath)
-                    IntermediateHypothesisWithMetricsReceived?.Invoke(inter.Text, inter.ItemId, inter.Metrics);
-            }
-
-            if (deltaToEmit is { } dlt)
-            {
-                DeltaReceived?.Invoke(dlt.Text, dlt.ItemId);
-                if (dlt.EmitMetricsBrakePath)
-                    DeltaWithMetricsReceived?.Invoke(dlt.Text, dlt.ItemId, dlt.Metrics);
-            }
-
-            if (stablePartialToEmit is { } stable)
-                StablePartialReceived?.Invoke(stable.Text, stable.ItemId, stable.Metrics);
-
-            if (completedToEmit is { } comp)
-                CompletedTranscriptReceived?.Invoke(comp.ItemId, comp.Transcript, comp.Metrics);
-
-            if (toEmit != null)
-                TranscriptReceived?.Invoke(toEmit);
-            else if (emptyCompletedRawLength is { } rawLen)
-                EmptyTranscriptCompleted?.Invoke(rawLen);
-
-            if (errorToEmit is { } err)
-                TranscriptionErrorReceived?.Invoke(err.Code, err.Message, err.ItemId);
-        }
-
-        // Signal completion AFTER TranscriptReceived has been delivered so finite-stream drain never races.
-        if (completedToSignal is not null)
-        {
-            completedToSignal.TrySetResult();
-            lock (_stateLock)
-                _inFlightFinalDeliveries.Remove(completedToSignal.Task);
-        }
-
+        if (inline is null) PublishTranscript();
+        else inline.Defer(PublishTranscript);
         return false;
+
+        void PublishTranscript()
+        {
+            EmitDiscards(serverDiscards);
+
+            if (chainTerminalToEmit is { } chainTerminal)
+                EmitChainTerminalOutcome(chainTerminal);
+
+            if (shouldIsolateTaintedDormancy)
+                TriggerTaintedGenerationDormancyIsolation();
+
+            if (Volatile.Read(ref _stopped) == 0)
+            {
+                if (shadowEvalToEmit is { } shadowEval)
+                {
+                    LogPartialShadowEval(shadowEval, shadowEvalUtteranceId);
+                    PartialShadowEvaluated?.Invoke(shadowEval);
+                }
+
+                if (intermediateToEmit is { } inter)
+                {
+                    IntermediateHypothesisReceived?.Invoke(inter.Text, inter.ItemId);
+                    if (inter.EmitMetricsBrakePath)
+                        IntermediateHypothesisWithMetricsReceived?.Invoke(inter.Text, inter.ItemId, inter.Metrics);
+                }
+
+                if (deltaToEmit is { } dlt)
+                {
+                    DeltaReceived?.Invoke(dlt.Text, dlt.ItemId);
+                    if (dlt.EmitMetricsBrakePath)
+                        DeltaWithMetricsReceived?.Invoke(dlt.Text, dlt.ItemId, dlt.Metrics);
+                }
+
+                if (stablePartialToEmit is { } stable)
+                    StablePartialReceived?.Invoke(stable.Text, stable.ItemId, stable.Metrics);
+
+                if (completedToEmit is { } comp)
+                    CompletedTranscriptReceived?.Invoke(comp.ItemId, comp.Transcript, comp.Metrics);
+
+                if (toEmit != null)
+                    TranscriptReceived?.Invoke(toEmit);
+                else if (emptyCompletedRawLength is { } rawLen)
+                    EmptyTranscriptCompleted?.Invoke(rawLen);
+
+                if (errorToEmit is { } err)
+                    TranscriptionErrorReceived?.Invoke(err.Code, err.Message, err.ItemId);
+            }
+
+            // Signal completion AFTER TranscriptReceived has been delivered so finite-stream drain never races.
+            if (completedToSignal is not null)
+            {
+                completedToSignal.TrySetResult();
+                lock (_stateLock)
+                    _inFlightFinalDeliveries.Remove(completedToSignal.Task);
+            }
+        }
     }
 
     private IEnumerable<UtteranceContext> PendingLiveAcksLocked()
