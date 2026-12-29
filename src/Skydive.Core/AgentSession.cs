@@ -2741,7 +2741,8 @@ public sealed partial class AgentSession : IDisposable
                                         bool aborted;
                                         lock (overlayChainGate)
                                             aborted = liveOverlayChainAborted;
-                                        if (aborted || !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested)
+                                        if (aborted || !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested ||
+                                            !IsPromotedStepScreenAccessValid())
                                         {
                                             tcs.TrySetCanceled(turnCt);
                                             return;
@@ -2886,6 +2887,29 @@ public sealed partial class AgentSession : IDisposable
                 bool IsPromotedStepScreenAccessValid() =>
                     promotedStep?.Frame is null ||
                     (promotedStep.FrameScreenAccessRevision is { } rev && IsScreenAccessStillValid(rev));
+
+                async Task<AgentTurnReport> CompletePromotedScreenAccessRevokedAsync()
+                {
+                    lock (overlayChainGate)
+                        liveOverlayChainAborted = true;
+                    ResetStreamingPreviewState();
+                    _overlayProjector.CancelAllStreamingInkTextsSafe();
+                    await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
+                    const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                    EmitSay(permMsg);
+                    return CompleteTurn(
+                        currentTurn,
+                        completed: false,
+                        budgetExhausted: false,
+                        finalSay: permMsg,
+                        stepsExecuted: stepsExecuted,
+                        totalToolCalls: totalToolCalls,
+                        stopReason: "capture_permission_revoked",
+                        totalCaptureMs: totalCaptureMs,
+                        firstTtfbMs: firstTtfbMs,
+                        totalToolExecMs: totalToolExecMs,
+                        turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                }
 
                 void HandleIncomingModelDelta(string delta)
                 {
@@ -3043,6 +3067,11 @@ public sealed partial class AgentSession : IDisposable
                         }
                         else
                         {
+                            // PR #165 R6 P1 #1: Re-check original capture revision AFTER replaying BufferedDeltas
+                            // and BEFORE AwaitPromotedSpeculativeResponseAsync (ScreenAccessEnabled=false may already have removed snap.Id).
+                            if (!IsPromotedStepScreenAccessValid())
+                                return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
+
                             outcome = await _model.AwaitPromotedSpeculativeResponseAsync(
                                 snap.Id,
                                 HandleIncomingModelDelta,
@@ -3120,27 +3149,9 @@ public sealed partial class AgentSession : IDisposable
                             stepCt).ConfigureAwait(false);
                     }
                 }
-                catch (OperationCanceledException) when (!IsPromotedStepScreenAccessValid())
+                catch (Exception ex) when ((ex is OperationCanceledException or AssistantException) && !IsPromotedStepScreenAccessValid())
                 {
-                    lock (overlayChainGate)
-                        liveOverlayChainAborted = true;
-                    ResetStreamingPreviewState();
-                    _overlayProjector.CancelAllStreamingInkTextsSafe();
-                    await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
-                    const string permMsg = "屏幕访问已关闭，已暂停验证。";
-                    EmitSay(permMsg);
-                    return CompleteTurn(
-                        currentTurn,
-                        completed: false,
-                        budgetExhausted: false,
-                        finalSay: permMsg,
-                        stepsExecuted: stepsExecuted,
-                        totalToolCalls: totalToolCalls,
-                        stopReason: "capture_permission_revoked",
-                        totalCaptureMs: totalCaptureMs,
-                        firstTtfbMs: firstTtfbMs,
-                        totalToolExecMs: totalToolExecMs,
-                        turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                    return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
                 {
@@ -3152,27 +3163,7 @@ public sealed partial class AgentSession : IDisposable
                 lastModelRttSeconds = modelSw.Elapsed.TotalSeconds;
 
                 if (!IsPromotedStepScreenAccessValid())
-                {
-                    lock (overlayChainGate)
-                        liveOverlayChainAborted = true;
-                    ResetStreamingPreviewState();
-                    _overlayProjector.CancelAllStreamingInkTextsSafe();
-                    await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
-                    const string permMsg = "屏幕访问已关闭，已暂停验证。";
-                    EmitSay(permMsg);
-                    return CompleteTurn(
-                        currentTurn,
-                        completed: false,
-                        budgetExhausted: false,
-                        finalSay: permMsg,
-                        stepsExecuted: stepsExecuted,
-                        totalToolCalls: totalToolCalls,
-                        stopReason: "capture_permission_revoked",
-                        totalCaptureMs: totalCaptureMs,
-                        firstTtfbMs: firstTtfbMs,
-                        totalToolExecMs: totalToolExecMs,
-                        turnDoneMs: turnStopwatch.ElapsedMilliseconds);
-                }
+                    return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
 
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt) ||
                     currentTurn.PhysicalInput?.FinishPicture(outcome.ResponseGeneration, outcome.CompletedCleanly || outcome.IsIncomplete) == false)
@@ -3269,26 +3260,7 @@ public sealed partial class AgentSession : IDisposable
                 }
 
                 if (!IsPromotedStepScreenAccessValid())
-                {
-                    lock (overlayChainGate)
-                        liveOverlayChainAborted = true;
-                    ResetStreamingPreviewState();
-                    _overlayProjector.CancelAllStreamingInkTextsSafe();
-                    const string permMsg = "屏幕访问已关闭，已暂停验证。";
-                    EmitSay(permMsg);
-                    return CompleteTurn(
-                        currentTurn,
-                        completed: false,
-                        budgetExhausted: false,
-                        finalSay: permMsg,
-                        stepsExecuted: stepsExecuted,
-                        totalToolCalls: totalToolCalls,
-                        stopReason: "capture_permission_revoked",
-                        totalCaptureMs: totalCaptureMs,
-                        firstTtfbMs: firstTtfbMs,
-                        totalToolExecMs: totalToolExecMs,
-                        turnDoneMs: turnStopwatch.ElapsedMilliseconds);
-                }
+                    return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
 
                 bool rejectedText = parsedCommands.Any(c => c.Action is InvalidCommandAction { RejectsText: true });
                 string rawWireFull = _options.KeepTelemetryText && !rejectedText
@@ -3426,6 +3398,9 @@ public sealed partial class AgentSession : IDisposable
                 {
                     if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                    // PR #165 R6 P1 #2: Re-verify promoted speculative frame's original screen-access revision before every command (covers model.turn telemetry & inter-command windows).
+                    if (!IsPromotedStepScreenAccessValid())
+                        return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
 
                     if (queuedScopes is not null)
                     {
@@ -4413,8 +4388,10 @@ public sealed partial class AgentSession : IDisposable
                                         }
                                     }
 
-                                    // PR #120 Round-1/2 P0/P1: Re-verify permissions, physical mouse takeover, AND user
-                                    // input tick on EVERY wake/retry right before dispatching to the OS!
+                                    // PR #120 Round-1/2 P0/P1 + PR #165 R6 P1 #2: Re-verify permissions, speculative frame revision,
+                                    // physical mouse takeover, AND user input tick on EVERY wake/retry right before dispatching to the OS!
+                                    if (!IsPromotedStepScreenAccessValid())
+                                        return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
                                     if (!DesktopControlEnabled || (_options.RequireScreenAccessForDesktop && !ScreenAccessEnabled))
                                     {
                                         result = ToolExecutionResult.Failure("permission.denied", "Desktop control permission was revoked before dispatch.");
@@ -4572,7 +4549,9 @@ public sealed partial class AgentSession : IDisposable
                                                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                                     }
 
-                                                    // PR #120 Round-2 P1: Re-verify permissions, physical takeover, and input tick on each Search clearStep!
+                                                    // PR #120 Round-2 P1 + PR #165 R6 P1 #2: Re-verify permissions, speculative revision, physical takeover, and input tick on each Search clearStep!
+                                                    if (!IsPromotedStepScreenAccessValid())
+                                                        return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
                                                     if (!DesktopControlEnabled || (_options.RequireScreenAccessForDesktop && !ScreenAccessEnabled))
                                                     {
                                                         clearFailure = ToolExecutionResult.Failure("permission.denied", "Desktop control permission was revoked before Search clear step.");

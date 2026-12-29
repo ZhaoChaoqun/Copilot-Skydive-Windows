@@ -2523,6 +2523,74 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         }
         check(inFlightPromotedSpecRevokeBlocked,
             $"v1.56 R5 P1: revoking ScreenAccessEnabled (even false->true) during AwaitPromotedSpeculativeResponseAsync cancels the promoted stream and blocks late stale commands (ok={inFlightPromotedSpecRevokeBlocked})");
+
+        // 10. Round-6 P1 regressions:
+        // (a) Revoking ScreenAccessEnabled right before AwaitPromotedSpeculativeResponseAsync (where Terra removed the ID and throws AssistantException)
+        //     terminates cleanly with capture_permission_revoked without tripping outer error handling or extra epoch advances!
+        bool preAwaitMissingIdHandledCleanly;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            var telemetry = new SteeringTestTelemetry();
+            AgentSession? sessionRef = null;
+            var model = new SteeringTestModel((_, _) => Task.FromResult("done\n"))
+            {
+                EnableSpeculative = true,
+                OnAwaitPromoted = (_, _) => throw new AssistantException("Promoted speculative stream was not found.")
+            };
+            telemetry.OnEvent = (ev, fields) =>
+            {
+                if (ev == "protocol.timing" && fields?.GetValueOrDefault("stage") as string == "first_token")
+                    sessionRef!.ScreenAccessEnabled = false;
+            };
+            using var session = CreateSession(model, desktop, captureOnStart: true, telemetry: telemetry, enableSpeculative: true);
+            sessionRef = session;
+            long epochBefore = session.TurnEpoch;
+            session.OnVoiceSessionStarted();
+            session.OnVoiceSpeechStarted("uSpecPreAwait");
+            session.OnVoicePartialTranscript("打开记事本", "uSpecPreAwait");
+            session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecPreAwait", "打开记事本");
+            await model.SpeculativeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            var rep = await session.HandleVoiceFinalTranscriptAsync("打开记事本", new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecPreAwait");
+            preAwaitMissingIdHandledCleanly = rep is not null && !rep.Completed &&
+                                              rep.StopReason == "capture_permission_revoked" &&
+                                              session.TurnEpoch == epochBefore + 1 &&
+                                              desktop.ExecutedTools.Count == 0;
+        }
+
+        // (b) Toggling ScreenAccessEnabled false->true during `model.turn` telemetry right before command batch execution
+        //     still blocks every stale promoted speculative command!
+        bool postModelTurnTelemetryRevokeBlocked;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            var telemetry = new SteeringTestTelemetry();
+            AgentSession? sessionRef = null;
+            var model = new SteeringTestModel((_, _) => Task.FromResult("done\n"))
+            {
+                EnableSpeculative = true
+            };
+            telemetry.OnEvent = (ev, _) =>
+            {
+                if (ev == "model.turn")
+                {
+                    sessionRef!.ScreenAccessEnabled = false;
+                    sessionRef!.ScreenAccessEnabled = true;
+                }
+            };
+            using var session = CreateSession(model, desktop, captureOnStart: true, telemetry: telemetry, enableSpeculative: true);
+            sessionRef = session;
+            session.OnVoiceSessionStarted();
+            session.OnVoiceSpeechStarted("uSpecModelTurnRevoke");
+            session.OnVoicePartialTranscript("打开记事本", "uSpecModelTurnRevoke");
+            session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecModelTurnRevoke", "打开记事本");
+            await model.SpeculativeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            var rep = await session.HandleVoiceFinalTranscriptAsync("打开记事本", new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecModelTurnRevoke");
+            postModelTurnTelemetryRevokeBlocked = rep is not null && !rep.Completed &&
+                                                  rep.StopReason == "capture_permission_revoked" &&
+                                                  desktop.ExecutedTools.Count == 0;
+        }
+
+        check(preAwaitMissingIdHandledCleanly && postModelTurnTelemetryRevokeBlocked,
+            $"v1.56 R6 P1s: pre-await promoted revoke missing-ID handled cleanly without extra epoch advance, and model.turn-telemetry toggle blocks stale promoted batch (preAwait={preAwaitMissingIdHandledCleanly}, postTel={postModelTurnTelemetryRevokeBlocked})");
     }
 
     private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)
