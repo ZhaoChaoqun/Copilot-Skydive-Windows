@@ -369,14 +369,21 @@ public readonly record struct InkTextPillGeometry(
         double interpolatedTextWidth,
         double interpolatedTextHeight,
         double horizontalPadding,
-        double verticalPadding)
+        double verticalPadding,
+        double? singleLineTextHeight = null)
     {
         double finalW = Math.Max(44.0, double.IsFinite(settledPillWidth) ? settledPillWidth : 44.0);
         double finalH = Math.Max(28.0, double.IsFinite(settledPillHeight) ? settledPillHeight : 28.0);
         double rawSingleH = double.IsFinite(singleLinePillHeight) ? singleLinePillHeight : finalH;
         double baseH = Math.Min(finalH, Math.Max(28.0, rawSingleH));
+        double safePadV = double.IsFinite(verticalPadding) ? Math.Max(0.0, verticalPadding) : 7.0;
+        double resolvedLineHeight = Math.Max(
+            12.0,
+            singleLineTextHeight is { } slh && double.IsFinite(slh)
+                ? slh
+                : Math.Max(12.0, baseH - safePadV * 2.0));
 
-        // Proportional scaling anchored to the standard 40pt pill reference (macOS PR #131):
+        // Proportional scaling anchored to the standard 40pt pill reference (macOS PR #131 + PR #167):
         // dotRadius = 0.24 * baseH (9.6pt at 40pt), dotGap = 0.165 * baseH (6.6pt at 40pt) -> +25.8pt overhang.
         double dotRadius = Math.Max(7.5, baseH * 0.24);
         double dotGap = Math.Max(5.0, baseH * 0.165);
@@ -391,8 +398,26 @@ public readonly record struct InkTextPillGeometry(
 
         // Internal white dot clearance inside the right end of the pill while streaming
         double streamingDotReserve = dotRadius * 1.9 + Math.Max(8.0, baseH * 0.20);
-        // Multi-line corner radius cap (24pt at 40pt pill height, scaling proportionally on large pills)
-        double multiLineMaxCornerRadius = Math.Max(24.0, baseH * 0.60);
+        // PR #167: Multi-line corner radius cap aligned with original Skydive's 20pt rounded card at 40pt baseline,
+        // scaling proportionally (0.50 * baseH) on large pills so 1-line capsule -> multi-line card morphs seamlessly.
+        double multiLineMaxCornerRadius = Math.Max(20.0, baseH * 0.50);
+
+        double ResolvedCornerRadius(double h) =>
+            h <= baseH * 1.3
+                ? Math.Min(multiLineMaxCornerRadius, h * 0.5)
+                : Math.Min(multiLineMaxCornerRadius, h * 0.36);
+
+        double TrailingDotY(OverlayRect rect, double cornerRadius)
+        {
+            double midY = rect.Top + rect.Height * 0.5;
+            if (rect.Height <= baseH * 1.3)
+                return midY;
+            double capR = Math.Min(cornerRadius, Math.Min(rect.Width, rect.Height) * 0.5);
+            double rawLastLineY = rect.Bottom - safePadV - resolvedLineHeight * 0.5;
+            double minY = rect.Top + capR;
+            double maxY = Math.Max(minY, rect.Bottom - capR);
+            return Math.Clamp(rawLastLineY, minY, maxY);
+        }
 
         OverlayRect pillRect;
         double pillCornerRadius;
@@ -441,12 +466,12 @@ public readonly record struct InkTextPillGeometry(
                 double minW = Math.Max(baseH * 1.35, 52.0);
                 double rawStreamW = interpolatedTextWidth + horizontalPadding * 2.0 + streamingDotReserve;
                 double curW = Math.Min(finalW + streamingDotReserve * 0.55, Math.Max(minW, rawStreamW));
-                double rawStreamH = interpolatedTextHeight + verticalPadding * 2.0;
+                double rawStreamH = interpolatedTextHeight + safePadV * 2.0;
                 double curH = Math.Min(finalH, Math.Max(baseH, rawStreamH));
                 pillRect = new OverlayRect(0.0, 0.0, curW, curH);
-                pillCornerRadius = curH <= baseH * 1.3 ? (curH * 0.5) : Math.Min(multiLineMaxCornerRadius, curH * 0.36);
+                pillCornerRadius = ResolvedCornerRadius(curH);
                 double streamingDotInset = Math.Min(curH * 0.42, dotRadius + Math.Max(9.0, baseH * 0.225));
-                dotCenter = new OverlayPoint(pillRect.Right - streamingDotInset, pillRect.Top + pillRect.Height * 0.5);
+                dotCenter = new OverlayPoint(pillRect.Right - streamingDotInset, TrailingDotY(pillRect, pillCornerRadius));
                 dotOuterRadius = dotRadius;
                 dotInnerWhiteRadius = dotRadius * 0.62;
                 bridgeActive = false;
@@ -460,8 +485,8 @@ public readonly record struct InkTextPillGeometry(
                 if (p >= 1.0)
                 {
                     pillRect = new OverlayRect(0.0, 0.0, finalW, finalH);
-                    pillCornerRadius = finalH <= baseH * 1.3 ? (finalH * 0.5) : Math.Min(multiLineMaxCornerRadius, finalH * 0.36);
-                    dotCenter = new OverlayPoint(finalW + dotGap + dotRadius, pillRect.Top + pillRect.Height * 0.5);
+                    pillCornerRadius = ResolvedCornerRadius(finalH);
+                    dotCenter = new OverlayPoint(finalW + dotGap + dotRadius, TrailingDotY(pillRect, pillCornerRadius));
                     dotOuterRadius = dotRadius * Math.Max(0.0, frame.DetachedDotScale);
                     dotInnerWhiteRadius = 0.0;
                     bridgeActive = false;
@@ -473,7 +498,7 @@ public readonly record struct InkTextPillGeometry(
                     double widthRelax = EaseOutCubic(Math.Min(1.0, p / 0.55));
                     double curW = Lerp(finalW + streamingDotReserve * 0.55, finalW, widthRelax);
                     pillRect = new OverlayRect(0.0, 0.0, curW, finalH);
-                    pillCornerRadius = finalH <= baseH * 1.3 ? (finalH * 0.5) : Math.Min(multiLineMaxCornerRadius, finalH * 0.36);
+                    pillCornerRadius = ResolvedCornerRadius(finalH);
 
                     double startDotInset = Math.Min(finalH * 0.40, dotRadius + Math.Max(8.0, baseH * 0.20));
                     double startDotX = pillRect.Right - startDotInset;
@@ -481,7 +506,7 @@ public readonly record struct InkTextPillGeometry(
                     double snapAmplitude = Math.Max(1.1, baseH * 0.0275);
                     double snapOvershoot = p > 0.78 ? Math.Sin(((p - 0.78) / 0.22) * Math.PI) * snapAmplitude : 0.0;
                     double curDotX = Lerp(startDotX, endDotX, moveEase) + snapOvershoot;
-                    dotCenter = new OverlayPoint(curDotX, pillRect.Top + pillRect.Height * 0.5);
+                    dotCenter = new OverlayPoint(curDotX, TrailingDotY(pillRect, pillCornerRadius));
                     dotOuterRadius = dotRadius;
                     dotInnerWhiteRadius = dotRadius * 0.62 * frame.TrailingWhiteDotRatio;
                     bridgeActive = p < 0.80;
@@ -493,8 +518,8 @@ public readonly record struct InkTextPillGeometry(
             default: // Settled
             {
                 pillRect = new OverlayRect(0.0, 0.0, finalW, finalH);
-                pillCornerRadius = finalH <= baseH * 1.3 ? (finalH * 0.5) : Math.Min(multiLineMaxCornerRadius, finalH * 0.36);
-                dotCenter = new OverlayPoint(finalW + dotGap + dotRadius, pillRect.Top + pillRect.Height * 0.5);
+                pillCornerRadius = ResolvedCornerRadius(finalH);
+                dotCenter = new OverlayPoint(finalW + dotGap + dotRadius, TrailingDotY(pillRect, pillCornerRadius));
                 dotOuterRadius = dotRadius * Math.Max(0.0, frame.DetachedDotScale);
                 dotInnerWhiteRadius = 0.0;
                 bridgeActive = false;
@@ -504,7 +529,10 @@ public readonly record struct InkTextPillGeometry(
         }
 
         double rightCapRadius = Math.Min(pillCornerRadius, Math.Min(pillRect.Width, pillRect.Height) * 0.5);
-        var rightCapCenter = new OverlayPoint(pillRect.Right - rightCapRadius, pillRect.Top + pillRect.Height * 0.5);
+        double rightCapCenterY = frame.Phase is InkTextPillPhase.RingAppear or InkTextPillPhase.PillMorph
+            ? pillRect.Top + pillRect.Height * 0.5
+            : dotCenter.Y;
+        var rightCapCenter = new OverlayPoint(pillRect.Right - rightCapRadius, rightCapCenterY);
 
         return new InkTextPillGeometry(
             PillRect: pillRect,
@@ -524,4 +552,38 @@ public readonly record struct InkTextPillGeometry(
     private static double Lerp(double a, double b, double t) => a + (b - a) * t;
     private static double EaseOutCubic(double t) => 1.0 - Math.Pow(1.0 - t, 3.0);
     private static double EaseInOutCubic(double t) => t < 0.5 ? 4.0 * t * t * t : 1.0 - Math.Pow(-2.0 * t + 2.0, 3.0) * 0.5;
+}
+
+/// <summary>
+/// Content-scaled dwell duration policy for finalized unnamed desktop ephemeral <c>ink text1</c> replies
+/// (aligned 1:1 with macOS PR #167 <c>InkTextAutoDismissPolicy</c>: ~6s short 1-line, ~12-15s 4-5 line list, capped 24s).
+/// </summary>
+public sealed record InkTextAutoDismissPolicy(
+    double BaseDwellSeconds = 5.5,
+    double PerCharacterSeconds = 0.05,
+    double PerExtraLineSeconds = 1.0,
+    double MinDwellSeconds = 6.0,
+    double MaxDwellSeconds = 24.0)
+{
+    public static InkTextAutoDismissPolicy Default { get; } = new();
+
+    public double DwellDuration(string? text)
+    {
+        double baseDwell = double.IsFinite(BaseDwellSeconds) ? Math.Max(0.0, BaseDwellSeconds) : 5.5;
+        double perChar = double.IsFinite(PerCharacterSeconds) ? Math.Max(0.0, PerCharacterSeconds) : 0.05;
+        double perExtraLine = double.IsFinite(PerExtraLineSeconds) ? Math.Max(0.0, PerExtraLineSeconds) : 1.0;
+        double minDwell = double.IsFinite(MinDwellSeconds) ? Math.Max(0.01, MinDwellSeconds) : 6.0;
+        double maxDwell = double.IsFinite(MaxDwellSeconds) ? Math.Max(minDwell, MaxDwellSeconds) : Math.Max(minDwell, 24.0);
+
+        string trimmed = (text ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+            return minDwell;
+
+        int charCount = new System.Globalization.StringInfo(trimmed).LengthInTextElements;
+        string normalized = trimmed.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+        int lineCount = Math.Max(1, normalized.Split('\n').Length);
+        int extraLines = Math.Max(0, lineCount - 1);
+        double raw = baseDwell + charCount * perChar + extraLines * perExtraLine;
+        return Math.Clamp(raw, minDwell, maxDwell);
+    }
 }

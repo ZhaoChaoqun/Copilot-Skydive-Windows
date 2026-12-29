@@ -2223,11 +2223,111 @@ internal static class DesktopAgentChecks
 
                 Check(padUnified && streamingFitsBudget && geomProportional && rejectionProtected && stashedInCanvas && restoredInCanvas,
                     "v1.30 PR#127/#131 R2: DesktopCanvasWindow shares PillPadding, budgets streaming dot inside MaxWidth, scales via InkTextPillGeometry, preserves T2 rejection against stale T1, and restores stashed labels");
+
+                // v1.57 #167: Multiline ink text1 WPF visual geometry — symmetric 16/11 padding, 20pt corner cap, and last-line trailing dot!
+                var v20Single = canvas.InspectInkText1VisualDetailedForTesting("Short reply", fontSize: 20.0, isStreaming: true);
+                var v20Multi = canvas.InspectInkText1VisualDetailedForTesting("Line 1\nLine 2\nLine 3\nLine 4", fontSize: 20.0, isStreaming: true);
+                bool wpfMultilineAligned =
+                    Math.Abs(v20Single.PadH - 16.0) < 0.01 &&
+                    Math.Abs(v20Single.PadV - 7.0) < 0.01 &&
+                    Math.Abs(v20Multi.PadH - 16.0) < 0.01 &&
+                    Math.Abs(v20Multi.PadV - 11.0) < 0.01 &&
+                    Math.Abs(v20Multi.CornerRadius - v20Single.CornerRadius) < 1.0 &&
+                    v20Multi.CornerRadius >= 19.5 && v20Multi.CornerRadius <= 22.0 &&
+                    v20Multi.StreamingDotCenterY is { } multiDotY &&
+                    multiDotY > v20Multi.PillHeight * 0.68 &&
+                    multiDotY < v20Multi.PillHeight - 4.0;
+                Check(wpfMultilineAligned,
+                    $"v1.57 #167: WPF multiline ink text1 uses 16/11 padding, seamless ~20pt corner cap, and last-line trailing dot (singlePad={v20Single.PadH}/{v20Single.PadV}, multiPad={v20Multi.PadH}/{v20Multi.PadV}, r={v20Multi.CornerRadius:F1}, dotY={v20Multi.StreamingDotCenterY:F1}/{v20Multi.PillHeight:F1})");
             }
             finally
             {
                 canvas.Close();
             }
+        }
+
+        // 24b. v1.57 #167: Content-scaled 6-24s auto-dismiss lifecycle, immunity, cross-display expiry, overwrite renewal, and stashed non-resurrection
+        {
+            using var overlay167 = new OverlayPresenter(Dispatcher.CurrentDispatcher) { AnimateStrokes = false };
+            var frame167 = new CapturedFrame(
+                167, DateTimeOffset.UtcNow, CreateSyntheticJpeg(1280, 720), 1280, 720,
+                new PixelRect(0, 0, 1280, 720), 101, 0, "TestApp", "TestWin", false);
+            overlay167.UpdateCoordinateSpace(frame167);
+            overlay167.SetActiveDisplay(101);
+            var canvas167 = overlay167.EnsureCanvasForTesting();
+            double nowSec = 100.0;
+            canvas167.MonotonicClockForTesting = () => nowSec;
+
+            // 1. Streaming preview schedules 0 auto-dismiss timers; finalizing starts content-scaled dwell!
+            Guid streamId = Guid.NewGuid();
+            string streamSyncId = InkTextRecord.FormatSyncId(streamId);
+            overlay167.ProjectStreamingInkText1(streamId, new PartialInkText1Preview("white", 20, 120, 120, "Done."), frame167);
+            bool zeroWhileStreaming = canvas167.ActiveEphemeralInkDismissCountForTesting == 0;
+            await overlay167.FinalizeStreamingInkText1Async(streamId, SkydiveWireProtocol.ParseLine("ink text1 white 20 120,120:Done."), frame167, ct);
+            double? shortDwell = canvas167.GetScheduledEphemeralInkDwellForTesting(streamSyncId);
+            bool scheduledOnFinalize = canvas167.ActiveEphemeralInkDismissCountForTesting == 1 &&
+                                       shortDwell is { } sd && Math.Abs(sd - 6.0) < 0.01;
+
+            // 2. Named persistent pill, canvas-scoped pill, ordinary label, and platter remain 100% immune!
+            await overlay167.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 20 120,240 id keep_note:Persistent note"), frame167, ct);
+            await overlay167.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas open id cv167 title \"Board\" 700,80,1180,500"), frame167, ct);
+            await overlay167.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 20 760,180 canvas cv167:Canvas note"), frame167, ct);
+            await overlay167.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("label 120,320 : Plain label"), frame167, ct);
+            await overlay167.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 100,400,420,560 id plat167"), frame167, ct);
+            bool immuneNoExtraTimers = canvas167.ActiveEphemeralInkDismissCountForTesting == 1;
+
+            // 3. Switch to Display 202 and expire Display 101's short pill at t=106.5: removes from BOTH Canvas & InkLayerEngine, stops timer!
+            overlay167.SetActiveDisplay(202);
+            nowSec = 106.5;
+            int expired1 = canvas167.ExpireDueEphemeralInkTextsForTesting();
+            overlay167.SetActiveDisplay(101);
+            var visible101 = canvas167.GetVisibleDesktopInkLabelTexts();
+            bool crossDisplayExpiredClean =
+                expired1 == 1 &&
+                !visible101.Contains("Done.") &&
+                visible101.Contains("Persistent note") &&
+                canvas167.GetCanvasInkLabelTexts("cv167").Contains("Canvas note") &&
+                canvas167.ActiveEphemeralInkDismissCountForTesting == 0 &&
+                !canvas167.IsEphemeralInkDismissTimerEnabledForTesting &&
+                overlay167.InkLayer.Texts.All(t => !string.Equals(t.Text, "Done.", StringComparison.Ordinal));
+
+            // 4. Overwriting same ID with longer 5-line text replaces old 6s deadline (does NOT expire at +6.5s, expires at +15s)!
+            nowSec = 200.0;
+            string longList = "Schedule:\n10:00 Design sync\n11:30 Arch review\n14:30 Project sync\n16:00 Customer demo";
+            string eid = canvas167.AddLabel(
+                new LabelAction(120, 120, "Short", Color: "white", Size: 20, Background: "black", Id: "ephem_ow", IsInkText: true, BackgroundEnabled: true),
+                pictureX: 120, pictureY: 120, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, isStreaming: false);
+            nowSec = 202.0;
+            _ = canvas167.AddLabel(
+                new LabelAction(120, 120, longList, Color: "white", Size: 20, Background: "black", Id: eid, IsInkText: true, BackgroundEnabled: true),
+                pictureX: 120, pictureY: 120, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, isStreaming: false);
+            double? replacedDwell = canvas167.GetScheduledEphemeralInkDwellForTesting(eid);
+            nowSec = 206.5; // Past old 206.0 deadline, before new 202 + ~14.2s deadline!
+            int earlyExpired = canvas167.ExpireDueEphemeralInkTextsForTesting();
+            nowSec = 220.0;
+            int lateExpired = canvas167.ExpireDueEphemeralInkTextsForTesting();
+            bool overwriteReplacesDeadline = replacedDwell is > 12.0 and < 16.0 && earlyExpired == 0 && lateExpired == 1;
+
+            // 5. Stashed ephemeral pill expiring while displaced by overlapping streaming preview NEVER resurrects when preview cancels!
+            nowSec = 300.0;
+            _ = canvas167.AddLabel(
+                new LabelAction(140, 140, "StashedReply", Color: "white", Size: 20, Background: "black", Id: "ephem_stash", IsInkText: true, BackgroundEnabled: true),
+                pictureX: 140, pictureY: 140, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, isStreaming: false);
+            _ = canvas167.AddLabel(
+                new LabelAction(140, 140, "StreamingOver", Color: "white", Size: 20, Background: "black", Id: "stream_over", IsInkText: true, BackgroundEnabled: true),
+                pictureX: 140, pictureY: 140, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, isStreaming: true);
+            nowSec = 307.0;
+            int stashedExpired = canvas167.ExpireDueEphemeralInkTextsForTesting();
+            canvas167.CancelStreamingInkText("stream_over");
+            bool stashedNeverResurrected =
+                stashedExpired == 1 &&
+                !canvas167.GetVisibleDesktopInkLabelTexts().Contains("StashedReply") &&
+                canvas167.ActiveEphemeralInkDismissCountForTesting == 0 &&
+                !canvas167.IsEphemeralInkDismissTimerEnabledForTesting;
+
+            Check(zeroWhileStreaming && scheduledOnFinalize && immuneNoExtraTimers &&
+                  crossDisplayExpiredClean && overwriteReplacesDeadline && stashedNeverResurrected,
+                $"v1.57 #167: ephemeral ink text1 auto-dismiss starts only on finalize, keeps persistent/canvas/label/platter immune, expires cross-display into InkLayerEngine, replaces deadline on overwrite, and prevents stashed resurrection (stream0={zeroWhileStreaming}, fin={scheduledOnFinalize}, imm={immuneNoExtraTimers}, xDisp={crossDisplayExpiredClean}, ow={overwriteReplacesDeadline}, noRes={stashedNeverResurrected})");
         }
 
         // 25. v1.32 PR#129: Live WPF Spatial InkCluster hover-close, atomic Platter close, and ClearDesktopAnnotationsPreservingCanvases

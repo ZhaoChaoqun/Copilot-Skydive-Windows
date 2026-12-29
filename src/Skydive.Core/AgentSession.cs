@@ -6397,6 +6397,7 @@ public sealed partial class AgentSession : IDisposable
         CancelSpeculativePromotionInFlight();
         ResetStreamingPreviewState();
         _overlayProjector.CancelAllStreamingInkTextsSafe();
+        _overlayProjector.ClearDesktopInkTextsSafe();
         _overlayProjector.CancelActiveInkToolsSafe();
         ClearVisualProgressState();
         ResetTurnLatencyMilestones();
@@ -6498,6 +6499,8 @@ public sealed partial class AgentSession : IDisposable
         DiscardPendingSpeculative(reason: null);
         CancelSpeculativePromotionInFlight();
         _overlayProjector.StreamingInkTextDismissed -= HandleStreamingInkTextDismissed;
+        _overlayProjector.CancelAllStreamingInkTextsSafe();
+        _overlayProjector.ClearDesktopInkTextsSafe();
         _model.CancelPrewarmTasks();
         _model.CancelInFlightTurn();
 

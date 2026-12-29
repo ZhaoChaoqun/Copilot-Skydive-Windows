@@ -96,17 +96,21 @@ public static class MacOsParityV113Tests
             check(notSplit && keptProse, $"PR23 negative prose untouched: '{line}'");
         }
 
-        // System prompt contract + app-agnostic 2-line narration+command example
+        // System prompt contract (PR #23 + PR #167 Action-Before-Reply & unified multiline ink text1)
         string prompt = SkydiveWireProtocol.Default.BuildSystemPrompt(
             SkydiveWireProtocol.Default.SupportedToolNames, 1280, 720);
         bool promptOk =
             prompt.Contains("own separate line followed by a newline", StringComparison.Ordinal) &&
             prompt.Contains("NEVER place a command on the same line as narration", StringComparison.Ordinal) &&
-            prompt.Contains("Opening Calculator." + Environment.NewLine + "hotkey search" + Environment.NewLine + "sleep 250" + Environment.NewLine + "text Calculator" + Environment.NewLine + "press return", StringComparison.Ordinal);
+            prompt.Contains("NEVER emit natural-language narration before the first action command", StringComparison.Ordinal) &&
+            prompt.Contains("hotkey search" + Environment.NewLine + "sleep 250" + Environment.NewLine + "text Calculator" + Environment.NewLine + "press return" + Environment.NewLine + "sleep 800" + Environment.NewLine + "Opening Calculator.", StringComparison.Ordinal) &&
+            !prompt.Contains("Opening Calculator." + Environment.NewLine + "hotkey search", StringComparison.Ordinal) &&
+            prompt.Contains("Reserve explicit `platter` + `label` strictly for diagram/canvas layouts", StringComparison.Ordinal) &&
+            prompt.Contains(@"ink text1 white 20 400,130:Tomorrow's schedule:\n10:00 Design sync\n14:30 Project review", StringComparison.Ordinal);
         string[] disallowedApps = ["Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp"];
         bool appAgnostic = disallowedApps.All(app => !prompt.Contains(app, StringComparison.OrdinalIgnoreCase));
         check(promptOk && appAgnostic,
-            "PR23 SystemPrompt enforces narration newline contract with app-agnostic 2-line example");
+            "PR23+PR167 SystemPrompt enforces Action-Before-Reply narration newline contract and unified multiline ink text1 with app-agnostic examples");
 
         // NarrationCapsuleStateMachine streaming hold + CompleteStream + multi-line preservation
         var sm = new NarrationCapsuleStateMachine(NarrationAutoDismissPolicy.Default);

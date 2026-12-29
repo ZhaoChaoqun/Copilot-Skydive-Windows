@@ -163,6 +163,67 @@ internal static class V130TrackBAlignmentTests
 
         check(ref40Exact && largeScalesProportionally,
             "v1.30 PR#131: InkTextPillGeometry preserves 40pt reference and scales dot/ring/reserve/overhang/corner proportionally on large pills");
+
+        // 3. v1.57 PR #167: Multiline ink text1 card padding, 20pt seamless corner cap, last-line trailing dot/rightCap alignment, and 6-24s InkTextAutoDismissPolicy
+        var pad20Single = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, 20.0, scale: 1.0, isMultiline: false);
+        var pad20Multi = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, 20.0, scale: 1.0, isMultiline: true);
+        var pad28Multi = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, 28.0, scale: 1.0, isMultiline: true);
+        var pad48Multi = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, 48.0, scale: 1.0, isMultiline: true);
+        var pad20Dpi150Multi = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, 30.0, scale: 1.5, isMultiline: true);
+        bool paddingAligned =
+            pad20Single == (16.0, 7.0) &&
+            pad20Multi == (16.0, 11.0) &&
+            pad28Multi == (22.0, 14.0) &&
+            pad48Multi == (28.0, 18.0) &&
+            Math.Abs(pad20Dpi150Multi.Horizontal - 24.0) < 1e-6 &&
+            Math.Abs(pad20Dpi150Multi.Vertical - 16.5) < 1e-6;
+
+        var resolvedSingle = FloatingLabelLayoutResolver.ResolveLayout(
+            "Short", 100, 100, 20, true, true, new OverlayRect(0, 0, 1280, 720));
+        var resolvedExplicitMulti = FloatingLabelLayoutResolver.ResolveLayout(
+            "Line 1\nLine 2\nLine 3", 100, 100, 20, true, true, new OverlayRect(0, 0, 1280, 720));
+        var resolvedWrappedMulti = FloatingLabelLayoutResolver.ResolveLayout(
+            new string('A', 60), 1000, 100, 20, true, true, new OverlayRect(0, 0, 1280, 720));
+        bool layoutMultilineOk = !resolvedSingle.IsMultiline && resolvedExplicitMulti.IsMultiline && resolvedWrappedMulti.IsMultiline;
+
+        // 40pt baseline: 1-line capsule (h=40) and 4-line card (h=130) share 20pt corner cap; last-line trailing dot + rightCap align to bottom line!
+        var g40OneLine = InkTextPillGeometry.Compute(settledFrame, 200, 40, 40, 168, 26, 16, 7, singleLineTextHeight: 26);
+        var g40MultiStream = InkTextPillGeometry.Compute(streamFrame, 260, 130, 40, 228, 108, 16, 11, singleLineTextHeight: 26);
+        var g40MultiDetach = InkTextPillGeometry.Compute(detachFrame, 260, 130, 40, 228, 108, 16, 11, singleLineTextHeight: 26);
+        var g40MultiSettled = InkTextPillGeometry.Compute(settledFrame, 260, 130, 40, 228, 108, 16, 11, singleLineTextHeight: 26);
+        var g40MultiRing = InkTextPillGeometry.Compute(ringFrame, 260, 130, 40, 228, 108, 16, 11, singleLineTextHeight: 26);
+        double expectedLastLineY = 130.0 - 11.0 - 26.0 * 0.5; // 106.0 (within [20, 110])
+        bool multilineGeomOk =
+            Math.Abs(g40OneLine.PillCornerRadius - 20.0) < 0.05 &&
+            Math.Abs(g40MultiSettled.PillCornerRadius - 20.0) < 0.05 &&
+            Math.Abs(g40MultiStream.DotCenter.Y - expectedLastLineY) < 0.05 &&
+            Math.Abs(g40MultiDetach.DotCenter.Y - expectedLastLineY) < 0.05 &&
+            Math.Abs(g40MultiSettled.DotCenter.Y - expectedLastLineY) < 0.05 &&
+            Math.Abs(g40MultiStream.RightCapCenter.Y - expectedLastLineY) < 0.05 &&
+            Math.Abs(g40MultiDetach.RightCapCenter.Y - expectedLastLineY) < 0.05 &&
+            Math.Abs(g40MultiSettled.RightCapCenter.Y - expectedLastLineY) < 0.05 &&
+            Math.Abs(g40MultiRing.RightCapCenter.Y - 20.0) < 0.05;
+
+        var policy = InkTextAutoDismissPolicy.Default;
+        double dEmpty = policy.DwellDuration("   ");
+        double dShort = policy.DwellDuration("Done.");
+        string fiveLineList = "Tomorrow's schedule:\n10:00 Design sync\n11:30 Architecture review\n14:30 Project sync\n16:00 Customer demo";
+        double dList = policy.DwellDuration(fiveLineList);
+        double dBlankLines = policy.DwellDuration("A\n\nB"); // 4 chars (incl \n\n) -> 5.5 + 0.2 + 2.0 = 7.7s
+        double dEmoji = policy.DwellDuration("🚀测试"); // 3 grapheme clusters -> 5.5 + 0.15 = 5.65 -> 6.0s; verify long emoji string counts graphemes not UTF-16 code units
+        double dManyEmoji = policy.DwellDuration(string.Concat(Enumerable.Repeat("🚀", 40))); // 40 graphemes -> 5.5 + 2.0 = 7.5s (vs 80 UTF-16 chars -> 9.5s)
+        double dLong = policy.DwellDuration(new string('x', 500) + "\nline2\nline3\nline4");
+        bool dwellPolicyOk =
+            Math.Abs(dEmpty - 6.0) < 1e-6 &&
+            Math.Abs(dShort - 6.0) < 1e-6 &&
+            dList >= 12.0 && dList <= 16.0 &&
+            Math.Abs(dBlankLines - 7.7) < 0.05 &&
+            Math.Abs(dEmoji - 6.0) < 1e-6 &&
+            Math.Abs(dManyEmoji - 7.5) < 0.05 &&
+            Math.Abs(dLong - 24.0) < 1e-6;
+
+        check(paddingAligned && layoutMultilineOk && multilineGeomOk && dwellPolicyOk,
+            $"v1.57 #167: multiline PillPadding (16/11), 20pt seamless corner cap, last-line trailing dot/rightCap alignment, and 6-24s InkTextAutoDismissPolicy (pad={paddingAligned}, multi={layoutMultilineOk}, geom={multilineGeomOk}, dwell={dwellPolicyOk})");
     }
 
     private static async Task TestContinuationAndRecheckClearStaleExecutingStateAsync(Action<bool, string> check)

@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using Skydive.Core;
 using WpfPath = System.Windows.Shapes.Path;
 
@@ -133,6 +134,37 @@ public sealed class DesktopCanvasWindow : Window
 
     private readonly Stack<List<ShapeSceneItem>> _shapeUndoStack = new();
     private List<ShapeSceneItem> _shapeClipboard = [];
+
+    private readonly record struct EphemeralInkDismissEntry(
+        ulong Token,
+        double DeadlineSec,
+        double DwellSec,
+        Guid? InkId,
+        nint? DisplayHandle);
+
+    private readonly Dictionary<FloatingLabelSemanticKey, EphemeralInkDismissEntry> _ephemeralInkDeadlines = new();
+    private ulong _ephemeralInkDismissTokenCounter;
+    private readonly DispatcherTimer _ephemeralInkDismissTimer;
+
+    internal Func<double>? MonotonicClockForTesting { get; set; }
+    internal InkTextAutoDismissPolicy AutoDismissPolicy { get; set; } = InkTextAutoDismissPolicy.Default;
+    internal int ActiveEphemeralInkDismissCountForTesting => RunOnUi(() => _ephemeralInkDeadlines.Count);
+    internal bool IsEphemeralInkDismissTimerEnabledForTesting => RunOnUi(() => _ephemeralInkDismissTimer.IsEnabled);
+
+    internal double? GetScheduledEphemeralInkDwellForTesting(string id) => RunOnUi(() =>
+    {
+        if (string.IsNullOrWhiteSpace(id))
+            return (double?)null;
+        string trimmed = id.Trim();
+        var match = _labels.LastOrDefault(l => string.Equals(l.Id, trimmed, StringComparison.OrdinalIgnoreCase))
+            ?? _stashedFormalLabelsByStreamingId.Values.SelectMany(static s => s)
+                .LastOrDefault(l => string.Equals(l.Id, trimmed, StringComparison.OrdinalIgnoreCase));
+        return match is not null && _ephemeralInkDeadlines.TryGetValue(match.SemanticKey, out var entry)
+            ? entry.DwellSec
+            : (double?)null;
+    });
+
+    internal int ExpireDueEphemeralInkTextsForTesting() => RunOnUi(ExpireDueEphemeralInkTextsOnUi);
 
     private int _nextHighlightSeq = 1;
     private int _nextCardSeq = 1;
@@ -941,6 +973,9 @@ public sealed class DesktopCanvasWindow : Window
         _clickEffectLayer = _transientEffects.ClickEffectLayer;
         _exitingLabelLayer = _transientEffects.ExitingLabelLayer;
 
+        _ephemeralInkDismissTimer = new DispatcherTimer(DispatcherPriority.Normal, Dispatcher);
+        _ephemeralInkDismissTimer.Tick += OnEphemeralInkDismissTimerTick;
+
         _inkCloseController = new InkCloseHoverController(
             Dispatcher,
             getShapes: GetVisibleDesktopShapeDescriptorsOnUi,
@@ -1136,6 +1171,9 @@ public sealed class DesktopCanvasWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _ephemeralInkDismissTimer.Stop();
+        _ephemeralInkDismissTimer.Tick -= OnEphemeralInkDismissTimerTick;
+        _ephemeralInkDeadlines.Clear();
         _isDisposed = true;
         UninstallLeftClickHookOnUi();
         _inkCloseController.Dispose();
@@ -1409,7 +1447,7 @@ public sealed class DesktopCanvasWindow : Window
         if (existingIndex >= 0)
             _labels.RemoveAt(existingIndex);
         else if (!_labelAppearTimesSec.ContainsKey(item.SemanticKey))
-            _labelAppearTimesSec[item.SemanticKey] = MonotonicNowSeconds();
+            _labelAppearTimesSec[item.SemanticKey] = NowSeconds();
         _labels.Add(item);
         // Codex R2 P1: Streaming previews must NEVER evict committed formal labels at the 48-label cap!
         if (!isStreaming)
@@ -1417,11 +1455,133 @@ public sealed class DesktopCanvasWindow : Window
                 SameScope(l.CanvasId, l.DisplayHandle, item.CanvasId, item.DisplayHandle),
                 OverlayCollectionReconciler.MaxFloatingLabels, evicted => DiscardLabelOnUi(evicted, discarded));
 
+        if (IsEphemeralDesktopTurnReply(item))
+            ScheduleEphemeralInkDismissOnUi(item);
+        else
+            _ephemeralInkDeadlines.Remove(item.SemanticKey);
+
         CommitSceneChangeOnUi();
         if (discarded.Count > 0)
             NotifyRemovedInkOnUi(discarded);
         return id;
     });
+
+    private double NowSeconds() => MonotonicClockForTesting?.Invoke() ?? MonotonicNowSeconds();
+
+    private static bool IsEphemeralDesktopTurnReply(LabelSceneItem item) =>
+        item.IsInkText &&
+        !item.IsStreaming &&
+        string.IsNullOrWhiteSpace(item.CanvasId) &&
+        string.IsNullOrWhiteSpace(item.PersistentName);
+
+    private void ScheduleEphemeralInkDismissOnUi(LabelSceneItem item)
+    {
+        double dwell = AutoDismissPolicy.DwellDuration(item.Text);
+        double deadline = NowSeconds() + dwell;
+        ulong token = ++_ephemeralInkDismissTokenCounter;
+        _ephemeralInkDeadlines[item.SemanticKey] = new EphemeralInkDismissEntry(
+            token, deadline, dwell, item.InkId, item.DisplayHandle);
+    }
+
+    private void ReconcileEphemeralInkDeadlinesOnUi()
+    {
+        if (_ephemeralInkDeadlines.Count > 0)
+        {
+            var liveEligibleKeys = new HashSet<FloatingLabelSemanticKey>();
+            foreach (var l in _labels)
+            {
+                if (IsEphemeralDesktopTurnReply(l))
+                    liveEligibleKeys.Add(l.SemanticKey);
+            }
+            foreach (var stashedList in _stashedFormalLabelsByStreamingId.Values)
+            {
+                foreach (var l in stashedList)
+                {
+                    if (IsEphemeralDesktopTurnReply(l))
+                        liveEligibleKeys.Add(l.SemanticKey);
+                }
+            }
+
+            foreach (var key in _ephemeralInkDeadlines.Keys.ToArray())
+            {
+                if (!liveEligibleKeys.Contains(key))
+                    _ephemeralInkDeadlines.Remove(key);
+            }
+        }
+
+        RescheduleEphemeralInkDismissTimerOnUi();
+    }
+
+    private void RescheduleEphemeralInkDismissTimerOnUi()
+    {
+        if (_isDisposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished || _ephemeralInkDeadlines.Count == 0)
+        {
+            _ephemeralInkDismissTimer.Stop();
+            return;
+        }
+
+        double minDeadline = double.PositiveInfinity;
+        foreach (var entry in _ephemeralInkDeadlines.Values)
+        {
+            if (entry.DeadlineSec < minDeadline)
+                minDeadline = entry.DeadlineSec;
+        }
+
+        double remaining = minDeadline - NowSeconds();
+        double clampedSec = Math.Clamp(double.IsFinite(remaining) ? remaining : 6.0, 0.015, 3600.0);
+        _ephemeralInkDismissTimer.Stop();
+        _ephemeralInkDismissTimer.Interval = TimeSpan.FromSeconds(clampedSec);
+        _ephemeralInkDismissTimer.Start();
+    }
+
+    private void OnEphemeralInkDismissTimerTick(object? sender, EventArgs e)
+    {
+        _ephemeralInkDismissTimer.Stop();
+        if (_isDisposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+        _ = ExpireDueEphemeralInkTextsOnUi();
+    }
+
+    private int ExpireDueEphemeralInkTextsOnUi()
+    {
+        if (_isDisposed || _ephemeralInkDeadlines.Count == 0)
+        {
+            _ephemeralInkDismissTimer.Stop();
+            return 0;
+        }
+
+        double now = NowSeconds();
+        var dueKeys = new HashSet<FloatingLabelSemanticKey>();
+        foreach (var (key, entry) in _ephemeralInkDeadlines)
+        {
+            if (entry.DeadlineSec <= now + 1e-6)
+                dueKeys.Add(key);
+        }
+
+        if (dueKeys.Count == 0)
+        {
+            RescheduleEphemeralInkDismissTimerOnUi();
+            return 0;
+        }
+
+        foreach (var key in dueKeys)
+            _ephemeralInkDeadlines.Remove(key);
+
+        var removed = PruneLabelsOnUi(
+            l => dueKeys.Contains(l.SemanticKey) && IsEphemeralDesktopTurnReply(l),
+            animate: true);
+
+        if (removed.Count > 0)
+        {
+            CommitSceneChangeOnUi();
+            NotifyRemovedInkOnUi(removed);
+        }
+        else
+        {
+            RescheduleEphemeralInkDismissTimerOnUi();
+        }
+        return removed.Count;
+    }
 
     /// <summary>
     /// Cancels a specific unfinalized streaming <c>ink text1</c> label (<c>IsStreaming == true</c>),
@@ -1493,11 +1653,15 @@ public sealed class DesktopCanvasWindow : Window
     /// </summary>
     public IReadOnlyList<string> ClearDesktopInkTexts() => RunOnUi(() =>
     {
+        bool removedStashed = false;
         foreach (string key in _stashedFormalLabelsByStreamingId.Keys.ToArray())
         {
-            var keptStashed = _stashedFormalLabelsByStreamingId[key]
+            var priorList = _stashedFormalLabelsByStreamingId[key];
+            var keptStashed = priorList
                 .Where(static l => !l.IsInkText || l.PersistentName is not null || l.CanvasId is not null)
                 .ToList();
+            if (keptStashed.Count != priorList.Count)
+                removedStashed = true;
             if (keptStashed.Count == 0)
                 _stashedFormalLabelsByStreamingId.Remove(key);
             else
@@ -1506,7 +1670,11 @@ public sealed class DesktopCanvasWindow : Window
 
         var departing = _labels.Where(static l => l.IsInkText && l.PersistentName is null && l.CanvasId is null).ToList();
         if (departing.Count == 0)
+        {
+            if (removedStashed)
+                ReconcileEphemeralInkDeadlinesOnUi();
             return (IReadOnlyList<string>)Array.Empty<string>();
+        }
 
         var removedIds = new List<string>(departing.Count);
         foreach (var item in departing)
@@ -2784,6 +2952,7 @@ public sealed class DesktopCanvasWindow : Window
 
     private void CommitSceneChangeOnUi(bool persistentChanged = true)
     {
+        ReconcileEphemeralInkDeadlinesOnUi();
         RebuildSummaryCacheOnUi();
         UpdateLeftClickHookOnUi();
         SyncHoverMonitorOnUi();
@@ -3808,16 +3977,19 @@ public sealed class DesktopCanvasWindow : Window
                 borderColor = Color.FromArgb(0x55, 0xFF, 0xFF, 0xFF);
             }
 
-            // PR #109 + #131 Round-1 + #129 R3 P2 #2: Single source of truth for pill padding scaled identically to
-            // ResolveLabelLayoutPhysicalOnUi & InkCloseHitTester across mixed-DPI monitors!
-            var (padX, padY) = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, renderedFontSize, scale: renderScale);
+            // PR #109 + #131 + #167: Measure actual WPF single-line and wrapped multiline text height so 1-line capsule
+            // (16/7pt) vs multiline card (16/11pt, 20pt corner cap, last-line trailing dot) match original Skydive 1:1!
+            var (singleLineTextH, wrappedTextH, wpfMultiline) = MeasureLabelTextMetricsOnUi(displayText, renderedFontSize, fontWeight, maxTextWidth);
+            bool isMultiline = item.BackgroundEnabled && (layout.IsMultiline || wpfMultiline);
+            var singleLinePad = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, renderedFontSize, scale: renderScale, isMultiline: false);
+            var (padX, padY) = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, renderedFontSize, scale: renderScale, isMultiline: isMultiline);
             double corner;
             UIElement pillContent = textBlock;
             if (item.IsInkText)
             {
-                double singleLinePillH = Math.Max(28.0 * renderScale, renderedFontSize * 1.35 + padY * 2.0);
+                double singleLinePillH = Math.Max(28.0 * renderScale, singleLineTextH + singleLinePad.Vertical * 2.0);
                 double settledPillW = Math.Max(44.0, layout.EstimatedWidth * m11);
-                double settledPillH = Math.Max(singleLinePillH, layout.EstimatedHeight * m22);
+                double settledPillH = Math.Max(singleLinePillH, Math.Max(layout.EstimatedHeight * m22, wrappedTextH + padY * 2.0));
                 int charCount = Math.Max(1, displayText.Length);
                 var pillFrame = item.IsStreaming
                     ? InkTextPillTiming.Default.Evaluate(InkTextPillTiming.Default.MiniPillEnd + 0.05, charCount, isStreaming: true)
@@ -3830,34 +4002,64 @@ public sealed class DesktopCanvasWindow : Window
                     interpolatedTextWidth: Math.Max(0.0, settledPillW - padX * 2.0),
                     interpolatedTextHeight: Math.Max(0.0, settledPillH - padY * 2.0),
                     horizontalPadding: padX,
-                    verticalPadding: padY);
+                    verticalPadding: padY,
+                    singleLineTextHeight: singleLineTextH);
                 corner = pillGeom.PillCornerRadius;
 
                 if (item.IsStreaming)
                 {
                     double dotDiameter = Math.Max(6.0, pillGeom.DotInnerWhiteRadius * 2.0);
                     double dotGap = Math.Max(4.0, pillGeom.DotOuterRadius * 0.45);
-                    // v1.30 R2/R3: Deduct trailing dot + gap from textBlock.MaxWidth; if remaining width is
+                    // v1.30 R2/R3 + v1.57 #167: Deduct trailing dot + gap from textBlock.MaxWidth; if remaining width is
                     // too narrow (< 24 DIP, e.g. 48 DIP near screen edge), hide dot cleanly rather than overflowing!
                     double dotBudget = dotDiameter + dotGap;
                     double remainingTextBudget = maxTextWidth - dotBudget;
                     if (remainingTextBudget >= 24.0)
                     {
                         textBlock.MaxWidth = remainingTextBudget;
+                        var (_, wrappedWithDotH, wpfMultilineWithDot) = MeasureLabelTextMetricsOnUi(
+                            displayText, renderedFontSize, fontWeight, remainingTextBudget);
+                        if (!isMultiline && wpfMultilineWithDot)
+                        {
+                            isMultiline = true;
+                            (padX, padY) = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, renderedFontSize, scale: renderScale, isMultiline: true);
+                        }
+                        settledPillH = Math.Max(singleLinePillH, Math.Max(layout.EstimatedHeight * m22, wrappedWithDotH + padY * 2.0));
+                        pillGeom = InkTextPillGeometry.Compute(
+                            pillFrame,
+                            settledPillWidth: settledPillW,
+                            settledPillHeight: settledPillH,
+                            singleLinePillHeight: singleLinePillH,
+                            interpolatedTextWidth: Math.Max(0.0, settledPillW - padX * 2.0),
+                            interpolatedTextHeight: Math.Max(0.0, settledPillH - padY * 2.0),
+                            horizontalPadding: padX,
+                            verticalPadding: padY,
+                            singleLineTextHeight: singleLineTextH);
+                        corner = pillGeom.PillCornerRadius;
+
+                        double dotBottomMargin = 0.0;
+                        VerticalAlignment dotVAlign = VerticalAlignment.Center;
+                        if (isMultiline)
+                        {
+                            double dotCenterFromContentBottom = Math.Max(dotDiameter * 0.5, (settledPillH - padY) - pillGeom.DotCenter.Y);
+                            dotBottomMargin = Math.Max(0.0, dotCenterFromContentBottom - dotDiameter * 0.5);
+                            dotVAlign = VerticalAlignment.Bottom;
+                        }
+
                         var dot = new Ellipse
                         {
                             Width = dotDiameter,
                             Height = dotDiameter,
                             Fill = new SolidColorBrush(textColor),
                             Opacity = 0.92,
-                            VerticalAlignment = VerticalAlignment.Center,
-                            Margin = new Thickness(dotGap, 0, 0, 0),
+                            VerticalAlignment = dotVAlign,
+                            Margin = new Thickness(dotGap, 0, 0, dotBottomMargin),
                             IsHitTestVisible = false
                         };
                         var row = new StackPanel
                         {
                             Orientation = Orientation.Horizontal,
-                            VerticalAlignment = VerticalAlignment.Center
+                            VerticalAlignment = isMultiline ? VerticalAlignment.Stretch : VerticalAlignment.Center
                         };
                         row.Children.Add(textBlock);
                         row.Children.Add(dot);
@@ -3891,7 +4093,45 @@ public sealed class DesktopCanvasWindow : Window
         return (visual, pos);
     }
 
-    internal (double CornerRadius, double PadH, double PadV, double? StreamingDotDiameter, double EffectiveTextMaxWidth, double TotalMaxContentWidth) InspectInkText1VisualForTesting(
+    private (double SingleLineHeight, double WrappedHeight, bool IsMultiline) MeasureLabelTextMetricsOnUi(
+        string text,
+        double renderedFontSize,
+        FontWeight fontWeight,
+        double maxTextWidth)
+    {
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double pixelsPerDip = Math.Max(1.0, dpi.PixelsPerDip);
+        var typeface = new Typeface(UiFontFamily, FontStyles.Normal, fontWeight, FontStretches.Normal);
+        var singleSample = new FormattedText(
+            "Ag汉",
+            System.Globalization.CultureInfo.CurrentUICulture,
+            FlowDirection.LeftToRight,
+            typeface,
+            renderedFontSize,
+            Brushes.White,
+            pixelsPerDip);
+        double singleH = Math.Max(renderedFontSize * 1.15, Math.Ceiling(singleSample.Height));
+
+        if (string.IsNullOrEmpty(text))
+            return (singleH, singleH, false);
+
+        var wrappedSample = new FormattedText(
+            text,
+            System.Globalization.CultureInfo.CurrentUICulture,
+            FlowDirection.LeftToRight,
+            typeface,
+            renderedFontSize,
+            Brushes.White,
+            pixelsPerDip)
+        {
+            MaxTextWidth = Math.Max(24.0, maxTextWidth)
+        };
+        double wrappedH = Math.Max(singleH, Math.Ceiling(wrappedSample.Height));
+        bool isMulti = text.Contains('\n') || wrappedH > singleH * 1.3;
+        return (singleH, wrappedH, isMulti);
+    }
+
+    internal (double CornerRadius, double PadH, double PadV, double? StreamingDotDiameter, double EffectiveTextMaxWidth, double TotalMaxContentWidth, double PillHeight, double? StreamingDotCenterY) InspectInkText1VisualDetailedForTesting(
         string text,
         double fontSize,
         bool isStreaming) => RunOnUi(() =>
@@ -3915,9 +4155,12 @@ public sealed class DesktopCanvasWindow : Window
             IsStreaming: isStreaming);
         var layout = ResolveLabelLayoutPhysicalOnUi(item, 1.0, 1.0);
         var (visual, _) = BuildLabelVisual(item, precomputedLayout: layout, m11: 1.0, m22: 1.0);
+        visual.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        visual.Arrange(new Rect(new Point(0, 0), visual.DesiredSize));
         if (visual is Border b)
         {
             double? dotDiameter = null;
+            double? dotCenterY = null;
             double effectiveTextMaxW = 0.0;
             double dotBudget = 0.0;
             if (b.Child is StackPanel sp)
@@ -3930,6 +4173,8 @@ public sealed class DesktopCanvasWindow : Window
                     {
                         dotDiameter = ell.Width;
                         dotBudget = ell.Width + ell.Margin.Left;
+                        var pt = ell.TranslatePoint(new Point(ell.ActualWidth * 0.5, ell.ActualHeight * 0.5), b);
+                        dotCenterY = pt.Y;
                     }
                 }
             }
@@ -3937,10 +4182,19 @@ public sealed class DesktopCanvasWindow : Window
             {
                 effectiveTextMaxW = tbOnly.MaxWidth;
             }
-            return (b.CornerRadius.TopLeft, b.Padding.Left, b.Padding.Top, dotDiameter, effectiveTextMaxW, effectiveTextMaxW + dotBudget);
+            return (b.CornerRadius.TopLeft, b.Padding.Left, b.Padding.Top, dotDiameter, effectiveTextMaxW, effectiveTextMaxW + dotBudget, b.ActualHeight, dotCenterY);
         }
-        return (0.0, 0.0, 0.0, (double?)null, 0.0, 0.0);
+        return (0.0, 0.0, 0.0, (double?)null, 0.0, 0.0, 0.0, (double?)null);
     });
+
+    internal (double CornerRadius, double PadH, double PadV, double? StreamingDotDiameter, double EffectiveTextMaxWidth, double TotalMaxContentWidth) InspectInkText1VisualForTesting(
+        string text,
+        double fontSize,
+        bool isStreaming)
+    {
+        var d = InspectInkText1VisualDetailedForTesting(text, fontSize, isStreaming);
+        return (d.CornerRadius, d.PadH, d.PadV, d.StreamingDotDiameter, d.EffectiveTextMaxWidth, d.TotalMaxContentWidth);
+    }
 
     private static double MonotonicNowSeconds() =>
         System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;

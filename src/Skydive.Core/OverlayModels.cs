@@ -814,15 +814,28 @@ public readonly record struct FloatingLabelResolvedLayout(
     double MaxTextWidth,
     double EstimatedWidth,
     double EstimatedHeight,
-    OverlayRect EstimatedRect);
+    OverlayRect EstimatedRect,
+    bool IsMultiline = false);
 
 public static class FloatingLabelLayoutResolver
 {
-    public static (double Horizontal, double Vertical) PillPadding(bool backgroundEnabled, double fontSizeScaled, double scale) =>
-        backgroundEnabled
-            ? (Math.Clamp(fontSizeScaled * 0.65, 10.0 * scale, 24.0 * scale),
-               Math.Clamp(fontSizeScaled * 0.30, 5.0 * scale, 12.0 * scale))
-            : (4.0 * scale, 2.0 * scale);
+    public static (double Horizontal, double Vertical) PillPadding(
+        bool backgroundEnabled,
+        double fontSizeScaled,
+        double scale,
+        bool isMultiline = false)
+    {
+        double safeScale = double.IsFinite(scale) && scale > 0.0 ? scale : 1.0;
+        if (!backgroundEnabled)
+            return (4.0 * safeScale, 2.0 * safeScale);
+
+        double unscaledFont = (double.IsFinite(fontSizeScaled) && fontSizeScaled > 0.0 ? fontSizeScaled : 17.0) / safeScale;
+        double h = unscaledFont >= 48.0 ? 28.0 : (unscaledFont >= 28.0 ? 22.0 : 16.0);
+        double v = isMultiline
+            ? (unscaledFont >= 48.0 ? 18.0 : (unscaledFont >= 28.0 ? 14.0 : 11.0))
+            : (unscaledFont >= 48.0 ? 14.0 : (unscaledFont >= 28.0 ? 11.0 : 7.0));
+        return (h * safeScale, v * safeScale);
+    }
 
     public static OverlayRect ResolveSafeRect(
         OverlayRect displayBounds,
@@ -900,7 +913,18 @@ public static class FloatingLabelLayoutResolver
         double maxTextWidth,
         double scale)
     {
-        var (padH, padV) = PillPadding(backgroundEnabled, fontSizeScaled, scale);
+        var (w, h, _) = EstimateBadgeSizeWithMultiline(text, fontSizeScaled, backgroundEnabled, maxTextWidth, scale);
+        return (w, h);
+    }
+
+    private static (double Width, double Height, bool IsMultiline) EstimateBadgeSizeWithMultiline(
+        string? text,
+        double fontSizeScaled,
+        bool backgroundEnabled,
+        double maxTextWidth,
+        double scale)
+    {
+        var (padH, _) = PillPadding(backgroundEnabled, fontSizeScaled, scale, isMultiline: false);
         double safeTextWidth = Math.Max(24.0 * scale, maxTextWidth);
         string raw = text ?? string.Empty;
         string[] logicalLines = raw.Split('\n');
@@ -917,13 +941,15 @@ public static class FloatingLabelLayoutResolver
             longestLineWidth = Math.Max(longestLineWidth, Math.Min(lineWidth, safeTextWidth));
         }
         totalWrappedLines = Math.Max(1, totalWrappedLines);
+        bool isMultiline = logicalLines.Length > 1 || totalWrappedLines > 1;
+        var (_, padV) = PillPadding(backgroundEnabled, fontSizeScaled, scale, isMultiline);
 
         double lineHeight = fontSizeScaled * 1.35;
         double maxBoxW = safeTextWidth + padH * 2.0;
         double minBoxW = Math.Min(maxBoxW, Math.Max(48.0 * scale, fontSizeScaled * 1.5 + padH * 2.0));
         double estW = Math.Min(maxBoxW, Math.Max(minBoxW, longestLineWidth + padH * 2.0));
         double estH = Math.Max(24.0 * scale, totalWrappedLines * lineHeight + padV * 2.0);
-        return (estW, estH);
+        return (estW, estH, isMultiline);
     }
 
     public static FloatingLabelResolvedLayout ResolveLayout(
@@ -986,12 +1012,12 @@ public static class FloatingLabelLayoutResolver
 
         double probeY0 = Math.Clamp(safeRawY, safeRect.Top + edgeV, Math.Max(safeRect.Top + edgeV, safeRect.Bottom - edgeV));
         double maxW0 = ResolveMaxTextWidth(clampedX, probeY0, anchorTopLeft, backgroundEnabled, fontPx, safeRect, clampToDesktopInsets, platterRects, scale);
-        var size0 = EstimateBadgeSize(text, fontPx, backgroundEnabled, maxW0, scale);
+        var size0 = EstimateBadgeSizeWithMultiline(text, fontPx, backgroundEnabled, maxW0, scale);
         double y1 = ClampY(size0.Height);
 
         double maxW1 = ResolveMaxTextWidth(clampedX, y1, anchorTopLeft, backgroundEnabled, fontPx, safeRect, clampToDesktopInsets, platterRects, scale);
         double finalMaxW;
-        (double Width, double Height) finalSize;
+        (double Width, double Height, bool IsMultiline) finalSize;
         double finalY;
         double eps = 0.5 * scale;
 
@@ -1003,7 +1029,7 @@ public static class FloatingLabelLayoutResolver
         }
         else
         {
-            var size1 = EstimateBadgeSize(text, fontPx, backgroundEnabled, maxW1, scale);
+            var size1 = EstimateBadgeSizeWithMultiline(text, fontPx, backgroundEnabled, maxW1, scale);
             double y2 = ClampY(size1.Height);
             double maxW2 = ResolveMaxTextWidth(clampedX, y2, anchorTopLeft, backgroundEnabled, fontPx, safeRect, clampToDesktopInsets, platterRects, scale);
             if (Math.Abs(maxW2 - maxW1) <= eps)
@@ -1015,7 +1041,7 @@ public static class FloatingLabelLayoutResolver
             else
             {
                 double conservativeW = Math.Min(maxW1, maxW2);
-                var conservativeSize = EstimateBadgeSize(text, fontPx, backgroundEnabled, conservativeW, scale);
+                var conservativeSize = EstimateBadgeSizeWithMultiline(text, fontPx, backgroundEnabled, conservativeW, scale);
                 finalMaxW = conservativeW;
                 finalSize = conservativeSize;
                 finalY = ClampY(conservativeSize.Height);
@@ -1038,7 +1064,7 @@ public static class FloatingLabelLayoutResolver
             estimatedRect = new OverlayRect(originX, originY, rectW, rectH);
         }
 
-        return new FloatingLabelResolvedLayout(clampedX, finalY, finalMaxW, finalSize.Width, finalSize.Height, estimatedRect);
+        return new FloatingLabelResolvedLayout(clampedX, finalY, finalMaxW, finalSize.Width, finalSize.Height, estimatedRect, finalSize.IsMultiline);
     }
 }
 
