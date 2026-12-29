@@ -486,22 +486,43 @@ public sealed class SessionCaptureCoordinator
     /// eligible for <see cref="SearchReadinessRequirement.QueryOrResultReady"/> (macOS PR #173).
     /// Rejects modified chords (<c>ctrl+enter</c>, <c>shift+tab</c>), <c>hold</c>, and repeated presses (<c>repeat &gt; 1</c>).
     /// </summary>
-    /// <summary>
-    /// Any keyboard navigation/selection/submit key (including repeated or modified presses and non-mouse holds)
-    /// that must remain withheld while <c>keyboardFocusLoss</c> is active — strictly broader than
-    /// <see cref="IsSearchSubmitOrSelectionKey"/> which gates ResultReady/self-heal eligibility (PR #173 R1 P1 #2).
-    /// </summary>
-    public static bool IsKeyboardSelectionOrNavigationKey(WireAction action) => action switch
+    private static bool IsNavigationOrSelectionKeyToken(string rawToken)
     {
-        PressKeysAction press => (press.Key ?? string.Empty).Trim().ToLowerInvariant() is
-            "return" or "enter" or "up" or "up_arrow" or "arrow_up" or "arrowup"
+        string key = (rawToken ?? string.Empty).Trim().ToLowerInvariant();
+        return key is "return" or "enter" or "tab" or "space" or "spacebar"
+            or "up" or "up_arrow" or "arrow_up" or "arrowup"
             or "down" or "down_arrow" or "arrow_down" or "arrowdown"
             or "left" or "left_arrow" or "arrow_left" or "arrowleft"
             or "right" or "right_arrow" or "arrow_right" or "arrowright"
-            or "tab" or "home" or "end" or "pageup" or "page_up" or "pagedown" or "page_down" or "space",
-        HoldAction hold => !VirtualCursorSessionController.IsMouseHoldTarget(hold.Target),
-        _ => false
-    };
+            or "home" or "end"
+            or "pageup" or "pgup" or "page_up" or "prior"
+            or "pagedown" or "pgdn" or "page_down" or "next";
+    }
+
+    /// <summary>
+    /// Any keyboard navigation/selection/submit key (including repeated or modified presses, <c>HotkeyAction</c>
+    /// chords containing a navigation/selection token such as <c>shift+down</c>/<c>ctrl+home</c>, aliases
+    /// like <c>pgdn</c>/<c>spacebar</c>, and non-mouse holds) that must remain withheld while
+    /// <c>keyboardFocusLoss</c> is active — strictly broader than <see cref="IsSearchSubmitOrSelectionKey"/>
+    /// which gates ResultReady/self-heal eligibility (PR #173 R1/R2 P1 #2).
+    /// </summary>
+    public static bool IsKeyboardSelectionOrNavigationKey(WireAction action)
+    {
+        if (action is PressKeysAction press)
+            return IsNavigationOrSelectionKeyToken(press.Key);
+        if (action is HoldAction hold)
+            return !VirtualCursorSessionController.IsMouseHoldTarget(hold.Target);
+        if (action is HotkeyAction hk && !IsSearchLauncherHotkey(hk))
+        {
+            string[] tokens = (hk.Chord ?? string.Empty).Split('+', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            foreach (string token in tokens)
+            {
+                if (!VoiceCommitRisk.TryParseModifierToken(token, out _) && IsNavigationOrSelectionKeyToken(token))
+                    return true;
+            }
+        }
+        return false;
+    }
 
     public static bool IsArrowKeyPress(WireAction action) =>
         action is PressKeysAction press &&
@@ -509,7 +530,7 @@ public sealed class SessionCaptureCoordinator
             "up" or "up_arrow" or "arrow_up" or "arrowup"
             or "down" or "down_arrow" or "arrow_down" or "arrowdown"
             or "left" or "left_arrow" or "arrow_left" or "arrowleft"
-            or "right" or "right_arrow" or "arrow_right" or "arrow_right" or "arrowright";
+            or "right" or "right_arrow" or "arrow_right" or "arrowright";
 
     public static bool IsSearchSubmitOrSelectionKey(WireAction action, IReadOnlyList<string> heldInputs)
     {
@@ -1540,7 +1561,9 @@ public sealed class SessionCaptureCoordinator
         SearchLauncherWindowSnapshot? preHotkeySnapshot = null,
         bool requireQueryFocus = false,
         SearchReadinessRequirement requirement = SearchReadinessRequirement.QueryReady,
-        nint? sameTurnQueryDeliveredWindowHandle = null)
+        nint? sameTurnQueryDeliveredWindowHandle = null,
+        nint? boundSearchWindowHandle = null,
+        Func<bool>? focusGenerationMatches = null)
     {
         int pollMs = Math.Max(1, _options.SearchLauncherVerificationPollIntervalMs);
         int timeoutMs = Math.Max(pollMs, _options.SearchLauncherVerificationTimeoutMs);
@@ -1548,11 +1571,15 @@ public sealed class SessionCaptureCoordinator
 
         if (usePreHotkeySnapshot)
         {
-            if (preHotkeySnapshot?.QueryFocus is { } reusedFocus)
+            // PR #80 + PR #173 R2 P1 #3: Distinguish ALREADY-BOUND Search panel (either QueryFocus or bound
+            // ResultReady/turn-opened HWND) from a cold Win+S launch! Bound panels NEVER enter the cold-open
+            // external-focus poll loop and strictly enforce original HWND + FocusGeneration on every probe!
+            SearchLauncherQueryFocus? reusedFocus = preHotkeySnapshot?.QueryFocus;
+            nint effectiveBoundHwnd = boundSearchWindowHandle is { } bh && bh != 0
+                ? bh
+                : (reusedFocus?.WindowHandle ?? 0);
+            if (reusedFocus is not null || effectiveBoundHwnd != 0)
             {
-                // PR #80 + PR #173: Bounded live re-probe when reusing focused Search — ALWAYS validate and return
-                // the freshly acquired snapshot so a transient ActionOnly never stays sticky, while failing closed
-                // immediately on ExternalEditableFocusDetected or replacement window!
                 SearchLauncherWindowSnapshot? latestReuseSnap = null;
                 SearchOverlayState latestReuseState = SearchOverlayState.Closed;
                 int maxReprobes = Math.Min(SearchCommitReprobeMaxAttempts, maxIntervals);
@@ -1560,35 +1587,52 @@ public sealed class SessionCaptureCoordinator
                 {
                     if (ct.IsCancellationRequested || waitController.EpochCoordinator.CurrentEpoch != epoch)
                         return new SearchLauncherVerificationResult(false, SearchOverlayState.Closed, null, 0, latestReuseSnap);
+                    if (focusGenerationMatches is not null && !focusGenerationMatches())
+                        return new SearchLauncherVerificationResult(false, SearchOverlayState.ActionOnly, null, 0, latestReuseSnap);
 
                     var (reuseActive, reuseCurrent) = _desktop.CaptureSearchLauncherSnapshot();
                     if (!reuseActive)
                         return new SearchLauncherVerificationResult(false, SearchOverlayState.Closed, null, 0, null);
 
                     latestReuseSnap = reuseCurrent;
+                    if (focusGenerationMatches is not null && !focusGenerationMatches())
+                        return new SearchLauncherVerificationResult(false, SearchOverlayState.ActionOnly, null, 0, latestReuseSnap);
                     if (reuseCurrent is null || reuseCurrent.ExternalEditableFocusDetected)
                     {
                         latestReuseState = ClassifySearchOverlay(reuseCurrent);
                         return new SearchLauncherVerificationResult(false, latestReuseState, null, 0, latestReuseSnap);
                     }
 
-                    nint? continuityForReuse =
-                        sameTurnQueryDeliveredWindowHandle is { } cont && cont == reusedFocus.WindowHandle
+                    nint? continuityForBound =
+                        sameTurnQueryDeliveredWindowHandle is { } cont &&
+                        cont != 0 &&
+                        (effectiveBoundHwnd == 0 || cont == effectiveBoundHwnd)
                             ? cont
                             : null;
-                    latestReuseState = ClassifySearchOverlay(reuseCurrent, continuityForReuse);
+                    latestReuseState = ClassifySearchOverlay(reuseCurrent, continuityForBound);
 
-                    if (latestReuseState == SearchOverlayState.QueryReady && reuseCurrent.QueryFocus == reusedFocus)
+                    if (latestReuseState == SearchOverlayState.QueryReady)
                     {
-                        return new SearchLauncherVerificationResult(
-                            true, SearchOverlayState.QueryReady, reuseCurrent.QueryFocus, reusedFocus.WindowHandle, reuseCurrent);
+                        bool queryMatches = reusedFocus is not null
+                            ? reuseCurrent.QueryFocus == reusedFocus
+                            : (reuseCurrent.QueryFocus is { } liveQf &&
+                               (liveQf.IsInjected || liveQf.WindowHandle == effectiveBoundHwnd));
+                        if (queryMatches)
+                        {
+                            nint targetHwnd = reuseCurrent.QueryFocus?.WindowHandle ?? effectiveBoundHwnd;
+                            return new SearchLauncherVerificationResult(
+                                true, SearchOverlayState.QueryReady, reuseCurrent.QueryFocus, targetHwnd, reuseCurrent);
+                        }
                     }
 
                     if (latestReuseState == SearchOverlayState.ResultReady &&
                         requirement == SearchReadinessRequirement.QueryOrResultReady)
                     {
-                        nint resultHwnd = ResolveSearchTargetWindowHandle(reuseCurrent, SearchOverlayState.ResultReady, continuityForReuse);
-                        if (resultHwnd != 0 && (reusedFocus.IsInjected || resultHwnd == reusedFocus.WindowHandle))
+                        nint resultHwnd = ResolveSearchTargetWindowHandle(reuseCurrent, SearchOverlayState.ResultReady, continuityForBound);
+                        bool hwndMatches = resultHwnd != 0 &&
+                            ((reusedFocus?.IsInjected == true) ||
+                             (effectiveBoundHwnd != 0 && resultHwnd == effectiveBoundHwnd));
+                        if (hwndMatches)
                         {
                             return new SearchLauncherVerificationResult(
                                 true, SearchOverlayState.ResultReady, QueryFocus: null, TargetWindowHandle: resultHwnd, LatestSnapshot: reuseCurrent);
@@ -1601,6 +1645,8 @@ public sealed class SessionCaptureCoordinator
                     bool slept = await waitController.SleepCheckingEpochAsync(SearchCommitReprobeIntervalMs, epoch, ct).ConfigureAwait(false);
                     if (!slept)
                         return new SearchLauncherVerificationResult(false, SearchOverlayState.Closed, null, 0, latestReuseSnap);
+                    if (focusGenerationMatches is not null && !focusGenerationMatches())
+                        return new SearchLauncherVerificationResult(false, SearchOverlayState.ActionOnly, null, 0, latestReuseSnap);
                 }
 
                 return new SearchLauncherVerificationResult(false, latestReuseState, null, 0, latestReuseSnap);

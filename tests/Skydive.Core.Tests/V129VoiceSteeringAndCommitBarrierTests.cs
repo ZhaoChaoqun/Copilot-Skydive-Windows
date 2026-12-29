@@ -4149,6 +4149,81 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             check(continuingArrowBlocked && repeatedArrowBlocked && coldPollSucceeded &&
                   midReprobeDriftBlocked && tabHealPreservedSearch && partialPreserved,
                 $"v1.60 R1 P1/P2 hardening: continuingQuery external arrow blocked, repeated arrow blocked, cold Win+S polls through Notepad focus, mid-reprobe gen drift blocked, self-healed tab preserves Search, and partial delivery never downgrades (cont={continuingArrowBlocked}, rep={repeatedArrowBlocked}, cold={coldPollSucceeded}, midDrift={midReprobeDriftBlocked}, tab={tabHealPreservedSearch}, part={partialPreserved}/{secondRevokeDelivery})");
+
+            // 7. Round-2 P1/P2 Hardening:
+            //    (a) continuingQuery `press down` when Search is Closed does NOT disarm guard for trailing `hotkey ctrl+a` / `press backspace`!
+            //    (b) `hotkey shift+down`, `press pgdn`, and `press spacebar` are all classified as IsKeyboardSelectionOrNavigationKey and blocked after focus loss!
+            //    (c) Bound ResultReady panel enforces FocusGeneration on subsequent `press return` (A->B->A drift blocks return without falling into cold-open poll)!
+            // (a)
+            int roundG = 0;
+            int probeG = 0;
+            var sentG = new List<string>();
+            var desktopG = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusQuery,
+                FocusGen = 60
+            };
+            desktopG.CustomSearchSnapshot = () =>
+            {
+                int n = Interlocked.Increment(ref probeG);
+                if (roundG == 1)
+                    return n == 1 ? (true, snapEmpty) : (true, snapQuery);
+                // Round 2: Search has closed -> `press down` allowed once, trailing `hotkey ctrl+a` / `press backspace` MUST abort!
+                return (true, snapEmpty);
+            };
+            desktopG.OnExecute = cmd => sentG.Add(cmd.RawLine);
+            var modelG = new SteeringTestModel(
+                (_, _) => { roundG = 1; return Task.FromResult("hotkey search\ntext Calc\n"); },
+                (_, _) => { roundG = 2; return Task.FromResult("press down\nhotkey ctrl+a\npress backspace\n"); },
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionG = CreateSession(modelG, desktopG, captureOnStart: true);
+            _ = await sessionG.SubmitTurnAsync("Arrow does not disarm trailing edits", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool arrowKeepsTrailingGuard = sentG.Contains("press down") && !sentG.Contains("hotkey ctrl+a") && !sentG.Contains("press backspace");
+
+            // (b)
+            bool aliasesAndHotkeysGuarded =
+                SessionCaptureCoordinator.IsKeyboardSelectionOrNavigationKey(new HotkeyAction("shift+down")) &&
+                SessionCaptureCoordinator.IsKeyboardSelectionOrNavigationKey(new HotkeyAction("ctrl+home")) &&
+                SessionCaptureCoordinator.IsKeyboardSelectionOrNavigationKey(new PressKeysAction("pgdn", 1)) &&
+                SessionCaptureCoordinator.IsKeyboardSelectionOrNavigationKey(new PressKeysAction("pgup", 1)) &&
+                SessionCaptureCoordinator.IsKeyboardSelectionOrNavigationKey(new PressKeysAction("spacebar", 1));
+
+            // (c) Bound ResultReady panel enforces FocusGeneration on subsequent `press return`
+            int probeH = 0;
+            var sentH = new List<string>();
+            var desktopH = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusQuery,
+                FocusGen = 70
+            };
+            desktopH.CustomSearchSnapshot = () =>
+            {
+                int n = Interlocked.Increment(ref probeH);
+                if (n == 1) return (true, snapEmpty);
+                if (n == 2) return (true, snapQuery);
+                desktopH.CurrentFocus = searchFocusList;
+                return (true, snapResult);
+            };
+            desktopH.OnExecuteFocusedKey = (cmd, _) =>
+            {
+                sentH.Add(cmd.RawLine);
+                if (cmd.RawLine == "press down")
+                    desktopH.FocusGen = 72; // Focus bounced A -> External -> A between down and return!
+                return ToolExecutionResult.Success("{\"ok\":true}");
+            };
+            var modelH = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\ntext Calc\npress down\npress return\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionH = CreateSession(modelH, desktopH, captureOnStart: true);
+            _ = await sessionH.SubmitTurnAsync("Bound ResultReady focus bounce", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool boundResultDriftBlocked = sentH.SequenceEqual(["text Calc", "press down"]);
+
+            check(arrowKeepsTrailingGuard && aliasesAndHotkeysGuarded && boundResultDriftBlocked,
+                $"v1.60 R2 P1/P2 hardening: continuingQuery arrow preserves trailing edit guard, hotkey/alias selection keys withheld, and bound ResultReady enforces FocusGeneration (trail={arrowKeepsTrailingGuard}, alias={aliasesAndHotkeysGuarded}, boundDrift={boundResultDriftBlocked})");
         }
     }
 
