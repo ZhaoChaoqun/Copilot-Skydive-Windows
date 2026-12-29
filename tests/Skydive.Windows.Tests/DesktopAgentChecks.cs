@@ -3500,9 +3500,21 @@ internal static class DesktopAgentChecks
                                     Math.Abs((resizedDesc.PictureX ?? -1) - 380.0) <= 1.5 &&
                                     Math.Abs((resizedDesc.PictureWidth ?? -1) - 900.0) <= 1.5;
 
+            // (d) Cross-display 1x Display B resizing 2x Display A board to height=30 pic (60 phys > 40 on Display A, 30 <= 40 on Display B)
+            //     must succeed using Display A's scale, while height=10 pic (20 phys <= 40) returns invalid_coordinates (NOT target_window_not_visible).
+            var frameB1x = new CapturedFrame(
+                156, DateTimeOffset.UtcNow, CreateSolidJpeg(720, 1280, 20, 24, 30),
+                720, 1280, new PixelRect(2560, 0, 720, 1280), 202, 2002, "Notepad", "PortraitB1x");
+            var crossSmallOk = await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("canvas resize id notes 400,30"), frameB1x, CancellationToken.None);
+            var crossTooSmall = await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("canvas resize id notes 400,10"), frameB1x, CancellationToken.None);
+            bool crossScaleThresholdOk = crossSmallOk.Ok && !crossTooSmall.Ok &&
+                                         crossTooSmall.Code == "invalid_coordinates";
+
             Check(fullClampedOk && workClampedOk && contentsAligned && !moveMissing.Ok && reopenPreserved &&
-                  zeroAlphaVisiblePolyline && movedLabelSurvived && stayedOnDisplayA,
-                $"v1.54 #149: HiDPI canvas 2-arg move clamps to frame & rcWork taskbar, translates shapes+ink+unnamed label picture coords, preserves size/title on reopen, validates+clamps cross-display resize on owner display, and preserves zero-alpha stroke (zeroAlpha={zeroAlphaVisiblePolyline}, movedLabel={movedLabelSurvived}, stayA={stayedOnDisplayA})");
+                  zeroAlphaVisiblePolyline && movedLabelSurvived && stayedOnDisplayA && crossScaleThresholdOk,
+                $"v1.54 #149: HiDPI canvas 2-arg move clamps to frame & rcWork taskbar, translates shapes+ink+unnamed label picture coords, preserves size/title on reopen, validates+clamps cross-display resize on owner display scale, and preserves zero-alpha stroke (zeroAlpha={zeroAlphaVisiblePolyline}, movedLabel={movedLabelSurvived}, stayA={stayedOnDisplayA}, crossScale={crossScaleThresholdOk})");
         }
     }
 

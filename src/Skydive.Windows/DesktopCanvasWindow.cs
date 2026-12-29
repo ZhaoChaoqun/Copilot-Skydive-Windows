@@ -2109,8 +2109,7 @@ public sealed class DesktopCanvasWindow : Window
             {
                 string? targetId = string.IsNullOrWhiteSpace(action.Id) ? null : action.Id.Trim();
                 CanvasSceneItem? target = ResolveTargetCanvas(targetId);
-                if (target != null && action.Width is > 40 && action.Height is > 40 &&
-                    double.IsFinite(action.Width.Value) && double.IsFinite(action.Height.Value))
+                if (target != null)
                 {
                     bool hasExplicitOrigin = action.X.HasValue && action.Y.HasValue &&
                                              double.IsFinite(action.X.Value) && double.IsFinite(action.Y.Value);
@@ -2152,8 +2151,14 @@ public sealed class DesktopCanvasWindow : Window
                         // coordinate space, stored bounds & work area (never clamping against another display's frame).
                         double aScaleX = target.PictureWidth is > 0 ? target.Width / target.PictureWidth.Value : 1.0;
                         double aScaleY = target.PictureHeight is > 0 ? target.Height / target.PictureHeight.Value : 1.0;
-                        double reqW = pictureWidth is > 0 ? pictureWidth.Value * aScaleX : action.Width.Value;
-                        double reqH = pictureHeight is > 0 ? pictureHeight.Value * aScaleY : action.Height.Value;
+                        double reqW = pictureWidth is > 0 ? pictureWidth.Value * aScaleX : (action.Width ?? 0.0);
+                        double reqH = pictureHeight is > 0 ? pictureHeight.Value * aScaleY : (action.Height ?? 0.0);
+                        if (!double.IsFinite(reqW) || !double.IsFinite(reqH) || reqW <= 40.0 || reqH <= 40.0)
+                        {
+                            return new CanvasOperationResult("resize", target.Id, GetCanvasDescriptorsOnUi(),
+                                ErrorCode: "invalid_coordinates",
+                                ErrorMessage: "Canvas resize dimensions must exceed 40 physical pixels on the target display.");
+                        }
                         OverlayRect? ownerBounds = target.DisplayDesktopBounds;
                         if (target.DisplayHandle is > 0 && ScreenCaptureService.TryGetMonitorWorkArea(target.DisplayHandle.Value, out var targetWork))
                         {
@@ -2177,6 +2182,13 @@ public sealed class DesktopCanvasWindow : Window
                     }
                     else
                     {
+                        if (action.Width is not > 40 || action.Height is not > 40 ||
+                            !double.IsFinite(action.Width.Value) || !double.IsFinite(action.Height.Value))
+                        {
+                            return new CanvasOperationResult("resize", target.Id, GetCanvasDescriptorsOnUi(),
+                                ErrorCode: "invalid_coordinates",
+                                ErrorMessage: "Canvas resize dimensions must exceed 40 physical pixels.");
+                        }
                         var clampBounds = ResolveCanvasClampBoundsOnUi(destDisplay, frameDesktopBounds);
                         double reqX = hasExplicitOrigin ? action.X!.Value : target.X;
                         double reqY = hasExplicitOrigin ? action.Y!.Value : target.Y;
