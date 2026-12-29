@@ -26,6 +26,10 @@
 
 ## 快速上手
 
+**v1.58 续轮活跃语音合并与同窗局部静默睡眠加速（#170 + #173 2800ms 默认）**：
+- **同窗自适应睡眠局部静默加速**：扩展 `EarlyExitWaitDetector` 与 `PerformAdaptiveSleepAsync`，基于 WGC 帧池按需采样（`SampleMotionThumbnailAsync`）与 4×4 分块最大亮度差（`localJumpThreshold = 6.0`、`localSettleThreshold = 2.5`、`localMinFloorMs = 240ms`、`pollIntervalMs = 88ms`、同序号 84ms 静默与跨屏重置）及一次性的外部动作前基线（`SeedStartState`），在防止慢淡入锁存前误早退的同时加速同窗标签切换/新消息出现后的 `sleep` 退出；严格保留 `sleep MS hard` 与 `<500ms` 字面等待，新增 `exit_trigger` 遥测字段。
+- **续轮边界活跃后续语音合并**：新增 `SKYDIVE_CONTINUATION_SPEECH_HOLD_MS`（沿用 `#173` 最新默认 `2800ms`，范围 `[0, 5000]`，`0` 禁用），在应用切换、`hotkey search` 启动或首轮 1–4 步短外部预处理后的续轮抓图前短暂等待在途后续语音 Final，合并为单轮单新图 Steering（避免浪费一轮空转请求），严格排除持键/拖拽、快速无修饰键盘连发、错误批次、强制新观察及转换复核；丢弃/忽略/静音/断连/ASR 超时/物理接管/刹车均即时唤醒，已超时 UID 不重复等待。
+
 **v1.57 多行 `ink text1` 卡片视觉对齐、阅读时长自动消失与动作优先提示词（#167）**：
 - **多行 `ink text1` 视觉与动画对齐**：单/多行回复与列表统一采用转义 `\n` 单条 `ink text1` 胶囊，20pt 基线单行 16/7pt、多行 16/11pt 对称内边距，20pt 连续圆角（随大字号按 `0.50 × baseH` 等比缩放）实现单行到多行无缝变形；流式尾点与液态桥接右端帽严格锚定至多行卡片末行中心（显式 `platter` 尺寸保持不变）。
 - **内容自适应自动消失（6–24s）**：新增 `InkTextAutoDismissPolicy`（`clamp(5.5 + 0.05×字数 + 额外行, 6, 24)`），采用单 `DispatcherTimer` 最近期限唤醒（空闲 0 轮询），严格仅对已终稿的匿名桌面临时 `ink text1` 生效，同步清理主列表、流式暂存与 `InkLayerEngine` 防复活与幽灵占位；命名持久 `id NAME`、浮动画布内标签、流式中胶囊及显式矢量绘图/底板均免疫。

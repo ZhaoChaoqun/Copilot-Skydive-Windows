@@ -25,6 +25,7 @@ public sealed partial class AgentSession
         if (dismissIdleCursor && input.Current is null && held == CommandInputScope.Passive)
             return false; // Leading modifiers of an app shortcut are checked at dispatch, not while planning.
         List<TaskCompletionSource<bool>>? waiters = null;
+        TaskCompletionSource<bool>? holdWaiter = null;
         CancellationTokenSource? toCancel = null;
         Guid? promoted = null;
         long? dismiss = null;
@@ -47,6 +48,7 @@ public sealed partial class AgentSession
             {
                 turn.PhysicalYield = conflict;
                 turn.InputDemand = CommandInputScope.Passive;
+                holdWaiter = DetachContinuationHoldWaiterLocked(turn);
                 if (turn.Review is not null || turn.Permit.ActiveBlockers.HasFlag(ExecutionBlocker.PendingApproval))
                 {
                     // External activity during local approval invalidates the request. A fresh picture
@@ -82,6 +84,7 @@ public sealed partial class AgentSession
             return false;
 
         ExecutionPermit.ResumeWaiters(waiters);
+        holdWaiter?.TrySetResult(true);
         TryCancel(toCancel);
         if (promoted is { } id)
             _ = _model.CancelPromotedSpeculativeResponseAsync(id);

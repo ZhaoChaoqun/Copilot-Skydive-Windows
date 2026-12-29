@@ -1368,6 +1368,7 @@ public sealed class DesktopAgentHost : IDisposable
                 new AgentSessionOptions
                 {
                     MaxStepsPerTurn = SkydiveEnvConfig.ResolveMaxContinuationTurns(),
+                    ContinuationSpeechHoldMs = SkydiveEnvConfig.ResolveContinuationSpeechHoldMs(),
                     MaxCommandsPerBatch = 100,
                     MaxContinuationScreenshots = 5,
                     SettleMaxWaitMs = 900,

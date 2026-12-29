@@ -31,6 +31,7 @@ public static class SkydiveEnvConfig
     public const string TerraModelEnvVar = "SKYDIVE_TERRA_MODEL";
     public const string TerraMaxOutputTokensEnvVar = "SKYDIVE_TERRA_MAX_OUTPUT_TOKENS";
     public const string MaxContinuationTurnsEnvVar = "SKYDIVE_MAX_CONTINUATION_TURNS";
+    public const string ContinuationSpeechHoldMsEnvVar = "SKYDIVE_CONTINUATION_SPEECH_HOLD_MS";
     public const string TranscriptionModelEnvVar = "SKYDIVE_TRANSCRIPTION_MODEL";
     public const string TranscriptionUrlEnvVar = "SKYDIVE_TRANSCRIPTION_URL";
     public const string TranscriptionApiKeyEnvVar = "SKYDIVE_TRANSCRIPTION_API_KEY";
@@ -60,6 +61,9 @@ public static class SkydiveEnvConfig
     public const int MaxTerraMaxOutputTokens = 16_384;
     /// <summary>Default maximum LLM continuation turns per user request (`SKYDIVE_MAX_CONTINUATION_TURNS`, PR #126; `0` disables cap).</summary>
     public const int DefaultMaxContinuationTurns = 150;
+    /// <summary>Default bounded continuation-boundary follow-up speech hold window (`SKYDIVE_CONTINUATION_SPEECH_HOLD_MS`, macOS #170 + #173 net default `2800ms`; `0` disables).</summary>
+    public const double DefaultContinuationSpeechHoldMs = 2800.0;
+    public const double MaxContinuationSpeechHoldMs = 5000.0;
 
     /// <summary>Phase 0 benchmark sweet spot (`1056px`): cuts uncached vision tokens ~42% while preserving coordinate accuracy (PR #33).</summary>
     public const int DefaultCaptureMaxWidth = 1056;
@@ -406,6 +410,27 @@ public static class SkydiveEnvConfig
             return parsed;
         }
         return DefaultMaxContinuationTurns;
+    }
+
+    /// <summary>
+    /// Resolves bounded continuation-boundary follow-up speech hold duration (<c>SKYDIVE_CONTINUATION_SPEECH_HOLD_MS</c>,
+    /// default <c>2800</c> ms per macOS #170 + #173; clamped to <c>[0, 5000]</c>, <c>0</c> disables).
+    /// </summary>
+    public static double ResolveContinuationSpeechHoldMs(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        return ParseContinuationSpeechHoldMs(envReader(ContinuationSpeechHoldMsEnvVar));
+    }
+
+    public static double ParseContinuationSpeechHoldMs(string? raw)
+    {
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) &&
+            double.IsFinite(parsed))
+        {
+            return Math.Clamp(parsed, 0.0, MaxContinuationSpeechHoldMs);
+        }
+        return DefaultContinuationSpeechHoldMs;
     }
 
     public static int ParseTerraMaxOutputTokens(string? raw)

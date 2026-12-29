@@ -24,6 +24,231 @@ public sealed partial class AgentSession
     internal EffectLedger? ActiveEffectLedgerForTesting { get { lock (_turnControlGate) return _activeTurn?.EffectLedger; } }
     internal SteeringInbox? ActiveSteeringInboxForTesting { get { lock (_turnControlGate) return _activeTurn?.SteeringInbox; } }
     internal ExecutionPermit? ActiveExecutionPermitForTesting { get { lock (_turnControlGate) return _activeTurn?.Permit; } }
+    internal bool IsHoldingContinuationForActiveSpeechForTesting { get { lock (_turnControlGate) return _activeTurn?.ContinuationSpeechHoldWaiter is not null; } }
+    internal double? ContinuationSpeechHoldTimeoutMsForTesting { get; set; }
+
+    private static TaskCompletionSource<bool>? DetachContinuationHoldWaiterLocked(
+        TurnRunState? turn,
+        bool clearFollowUpUids = false)
+    {
+        if (turn is null)
+            return null;
+        if (clearFollowUpUids)
+            turn.ActiveFollowUpSpeechUids.Clear();
+        var waiter = turn.ContinuationSpeechHoldWaiter;
+        turn.ContinuationSpeechHoldWaiter = null;
+        return waiter;
+    }
+
+    private void RecordActiveTurnFollowUpSpeech(string? uid)
+    {
+        if (string.IsNullOrWhiteSpace(uid))
+            return;
+        string cleanUid = uid.Trim();
+        if (IsUtteranceResolved(cleanUid))
+            return;
+
+        lock (_voiceStateGate)
+        {
+            if (!_voiceSessionActive || _voiceMuted)
+                return;
+            lock (_turnControlGate)
+            {
+                if (_disposed || _activeTurn is not { } turn || turn.HardRevoked ||
+                    turn.Permit.IsRevoked || !turn.AcceptingSteering)
+                    return;
+                if (string.Equals(cleanUid, turn.InitialVoiceUtteranceId, StringComparison.Ordinal) ||
+                    turn.TimedOutFollowUpSpeechUids.Contains(cleanUid))
+                    return;
+                turn.ActiveFollowUpSpeechUids.Add(cleanUid);
+            }
+        }
+    }
+
+    private void ResolveActiveTurnFollowUpSpeech(string? uid)
+    {
+        string? cleanUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
+        TaskCompletionSource<bool>? waiterToWake = null;
+        lock (_turnControlGate)
+        {
+            if (_activeTurn is { } turn)
+            {
+                if (cleanUid is not null)
+                    turn.ActiveFollowUpSpeechUids.Remove(cleanUid);
+                if (turn.ActiveFollowUpSpeechUids.Count == 0 && turn.ContinuationSpeechHoldWaiter is { } w)
+                {
+                    turn.ContinuationSpeechHoldWaiter = null;
+                    waiterToWake = w;
+                }
+            }
+        }
+        waiterToWake?.TrySetResult(true);
+    }
+
+    private void WakeContinuationSpeechHoldWaiter(bool clearFollowUpUids = false)
+    {
+        TaskCompletionSource<bool>? waiterToWake;
+        lock (_turnControlGate)
+            waiterToWake = DetachContinuationHoldWaiterLocked(_activeTurn, clearFollowUpUids);
+        waiterToWake?.TrySetResult(true);
+    }
+
+    /// <summary>
+    /// Bounded continuation-boundary hold when the user is actively speaking a follow-up utterance right as a
+    /// foreground app switch, Windows Search launch, or short opening-round prep step finishes (macOS PR #170 + #173):
+    /// coalesces arriving Finals into ONE steering round with ONE fresh screenshot instead of wasting a round.
+    /// </summary>
+    private async Task WaitForActiveFollowUpSpeechBeforeContinuationAsync(
+        TurnRunState currentTurn,
+        int completedModelTurns,
+        IReadOnlyList<WireCommand> executedCommands,
+        bool foregroundAppSwitched,
+        bool abortedBatchOnError,
+        bool hasErrorDiagnostics,
+        CancellationToken stepCt,
+        CancellationToken turnCt)
+    {
+        double timeoutMs = ContinuationSpeechHoldTimeoutMsForTesting ?? _options.ContinuationSpeechHoldMs;
+        if (!double.IsFinite(timeoutMs) || timeoutMs <= 0.0)
+            return;
+
+        bool voiceActive;
+        bool voiceMuted;
+        lock (_voiceStateGate)
+        {
+            voiceActive = _voiceSessionActive;
+            voiceMuted = _voiceMuted;
+        }
+        if (!voiceActive || voiceMuted)
+            return;
+
+        if (!AdaptiveWaitController.IsEligibleForSpeechCoalesceContinuationHold(
+                completedModelTurns,
+                executedCommands,
+                _wire,
+                _desktop.HeldInputs,
+                foregroundAppSwitched,
+                abortedBatchOnError,
+                hasErrorDiagnostics))
+        {
+            return;
+        }
+
+        string[] initialUids;
+        lock (_turnControlGate)
+        {
+            if (!ReferenceEquals(_activeTurn, currentTurn) ||
+                !IsCurrentTurn(currentTurn.Epoch, turnCt) ||
+                stepCt.IsCancellationRequested ||
+                currentTurn.HardRevoked ||
+                currentTurn.Permit.IsRevoked ||
+                !currentTurn.AcceptingSteering ||
+                currentTurn.YieldRequested ||
+                currentTurn.SteeringInbox.HasPending ||
+                currentTurn.PhysicalYield is not null ||
+                currentTurn.ActiveFollowUpSpeechUids.Count == 0)
+            {
+                return;
+            }
+            initialUids = currentTurn.ActiveFollowUpSpeechUids.OrderBy(static u => u, StringComparer.Ordinal).ToArray();
+        }
+
+        double holdStartedAt = _monotonicNowProvider();
+        double deadline = holdStartedAt + (timeoutMs / 1000.0);
+        _telemetry.RecordEvent("continuation.speech_coalesce_hold_started", currentTurn.TurnId, new Dictionary<string, object?>
+        {
+            ["utterance_ids"] = initialUids,
+            ["timeout_ms"] = (int)Math.Round(timeoutMs),
+            ["foreground_app_switched"] = foregroundAppSwitched,
+            ["completed_turns"] = completedModelTurns
+        });
+
+        string outcome = "resolved_without_steering";
+        while (true)
+        {
+            TaskCompletionSource<bool>? waiter = null;
+            double remainingSec;
+            bool screenAllowed = ScreenAccessEnabled;
+
+            lock (_turnControlGate)
+            {
+                if (!ReferenceEquals(_activeTurn, currentTurn) ||
+                    !IsCurrentTurn(currentTurn.Epoch, turnCt) ||
+                    currentTurn.HardRevoked ||
+                    currentTurn.Permit.IsRevoked ||
+                    IsVoiceMutedNow ||
+                    !screenAllowed)
+                {
+                    outcome = currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending
+                        ? "coalesced_into_steering"
+                        : "cancelled";
+                    break;
+                }
+                if (currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending)
+                {
+                    outcome = "coalesced_into_steering";
+                    break;
+                }
+                if (currentTurn.PhysicalYield is not null)
+                {
+                    outcome = "physical_yield";
+                    break;
+                }
+                if (currentTurn.ActiveFollowUpSpeechUids.Count == 0)
+                {
+                    outcome = "resolved_without_steering";
+                    break;
+                }
+
+                double now = _monotonicNowProvider();
+                remainingSec = deadline - now;
+                if (remainingSec <= 0.001)
+                {
+                    foreach (string timedOutUid in currentTurn.ActiveFollowUpSpeechUids)
+                        currentTurn.TimedOutFollowUpSpeechUids.Add(timedOutUid);
+                    currentTurn.ActiveFollowUpSpeechUids.Clear();
+                    currentTurn.ContinuationSpeechHoldWaiter = null;
+                    outcome = "timeout";
+                    break;
+                }
+
+                waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var prevWaiter = currentTurn.ContinuationSpeechHoldWaiter;
+                currentTurn.ContinuationSpeechHoldWaiter = waiter;
+                prevWaiter?.TrySetResult(true);
+            }
+
+            if (waiter is null)
+                break;
+
+            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(stepCt, turnCt);
+            waitCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(remainingSec, 0.005, 60.0)));
+            try
+            {
+                await waiter.Task.WaitAsync(waitCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Timeout, steering stepCt cancel, or turn cancel — loop re-evaluates exact outcome under lock!
+            }
+            finally
+            {
+                lock (_turnControlGate)
+                {
+                    if (ReferenceEquals(currentTurn.ContinuationSpeechHoldWaiter, waiter))
+                        currentTurn.ContinuationSpeechHoldWaiter = null;
+                }
+            }
+        }
+
+        double waitedMs = Math.Max(0.0, (_monotonicNowProvider() - holdStartedAt) * 1000.0);
+        _telemetry.RecordEvent("continuation.speech_coalesce_hold_ended", currentTurn.TurnId, new Dictionary<string, object?>
+        {
+            ["outcome"] = outcome,
+            ["waited_ms"] = (int)Math.Round(waitedMs),
+            ["foreground_app_switched"] = foregroundAppSwitched
+        });
+    }
 
     private LiveFocusIdentity? TryCaptureLiveFocusSnapshot(bool keyboard = false)
     {
@@ -187,6 +412,7 @@ public sealed partial class AgentSession
         List<CancellationTokenSource>? timersToCancel = null;
         List<string>? uidsToResolve = null;
         List<TaskCompletionSource<bool>>? waitersToResume = null;
+        TaskCompletionSource<bool>? holdWaiterToWake = null;
         CancellationTokenSource? stepCtsToCancel = null;
         CancellationTokenSource? promoCtsToCancel = null;
         int remainingHolds;
@@ -232,6 +458,7 @@ public sealed partial class AgentSession
                 _activeTurn.HardRevoked = true;
                 _activeTurn.AcceptingSteering = false;
                 waitersToResume = _activeTurn.Permit.RevokeDetachingWaiters();
+                holdWaiterToWake = DetachContinuationHoldWaiterLocked(_activeTurn, clearFollowUpUids: true);
                 stepCtsToCancel = _activeTurn.StepCts;
                 capturedEpoch = _activeTurn.Epoch;
                 shouldInterrupt = true;
@@ -264,6 +491,7 @@ public sealed partial class AgentSession
         }
 
         ExecutionPermit.ResumeWaiters(waitersToResume);
+        holdWaiterToWake?.TrySetResult(true);
         TryCancel(promoCtsToCancel);
         TryCancel(stepCtsToCancel);
         if (timersToCancel is not null)
@@ -303,6 +531,7 @@ public sealed partial class AgentSession
     {
         InvalidateVoiceSessionGeneration(markSessionInactive: true);
         ClearAllPartialBrakes(markResolved: true);
+        WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
         FailClosedHoldSyncAndScheduleInterrupt(null, string.IsNullOrWhiteSpace(reason) ? "voice_faulted" : "voice_faulted", clearAllHolds: true);
     }
 
@@ -319,6 +548,7 @@ public sealed partial class AgentSession
         CancellationTokenSource? stepCtsToCancel = null;
         CancellationTokenSource? promoCtsToCancel = null;
         List<TaskCompletionSource<bool>>? waitersToResume = null;
+        TaskCompletionSource<bool>? brakeHoldWaiter = null;
         long? capturedEpoch;
 
         lock (_turnControlGate)
@@ -337,6 +567,7 @@ public sealed partial class AgentSession
                 _activeTurn.HardRevoked = true;
                 _activeTurn.AcceptingSteering = false;
                 waitersToResume = _activeTurn.Permit.RevokeDetachingWaiters();
+                brakeHoldWaiter = DetachContinuationHoldWaiterLocked(_activeTurn, clearFollowUpUids: true);
                 stepCtsToCancel = _activeTurn.StepCts;
                 capturedEpoch = _activeTurn.Epoch;
             }
@@ -349,13 +580,14 @@ public sealed partial class AgentSession
         }
 
         ExecutionPermit.ResumeWaiters(waitersToResume);
+        brakeHoldWaiter?.TrySetResult(true);
         TryCancel(promoCtsToCancel);
         TryCancel(stepCtsToCancel);
         TryCancel(timerToCancel);
         return capturedEpoch;
     }
 
-    internal void ReleaseVoiceHold(string? uid)
+    internal void ReleaseVoiceHold(string? uid, bool wakeContinuationHold = true)
     {
         if (string.IsNullOrWhiteSpace(uid))
             return;
@@ -363,13 +595,22 @@ public sealed partial class AgentSession
 
         CancellationTokenSource? timerToCancel = null;
         List<TaskCompletionSource<bool>>? waitersToResume = null;
+        TaskCompletionSource<bool>? holdWaiterToWake = null;
 
         lock (_turnControlGate)
         {
-            if (!_voiceHolds.Remove(cleanUid, out timerToCancel))
-                return;
+            if (_activeTurn is { } activeForFollowUp)
+            {
+                activeForFollowUp.ActiveFollowUpSpeechUids.Remove(cleanUid);
+                if (wakeContinuationHold && activeForFollowUp.ActiveFollowUpSpeechUids.Count == 0)
+                    holdWaiterToWake = DetachContinuationHoldWaiterLocked(activeForFollowUp);
+            }
 
-            if (_voiceHolds.Count == 0)
+            if (!_voiceHolds.Remove(cleanUid, out timerToCancel))
+            {
+                // Still wake continuation hold if this UID was tracked without a commit hold (e.g. PTT).
+            }
+            else if (_voiceHolds.Count == 0)
             {
                 bool focusDrifted = false;
                 if (_holdFocusBaseline is { } baseline)
@@ -387,6 +628,7 @@ public sealed partial class AgentSession
 
         TryCancel(timerToCancel);
         ExecutionPermit.ResumeWaiters(waitersToResume);
+        holdWaiterToWake?.TrySetResult(true);
     }
 
     internal void ReleaseVoiceHolds(bool discard)
@@ -394,6 +636,7 @@ public sealed partial class AgentSession
         List<CancellationTokenSource>? timersToCancel = null;
         List<string>? uidsToResolve = null;
         List<TaskCompletionSource<bool>>? waitersToResume = null;
+        TaskCompletionSource<bool>? holdWaiterToWake = null;
 
         lock (_turnControlGate)
         {
@@ -425,6 +668,7 @@ public sealed partial class AgentSession
                 _focusDriftedDuringVoiceHold = false;
 
             waitersToResume = _activeTurn?.Permit.ReleaseDetachingWaiters(invalidateInteractive: focusDrifted);
+            holdWaiterToWake = DetachContinuationHoldWaiterLocked(_activeTurn, clearFollowUpUids: true);
         }
 
         if (uidsToResolve is not null)
@@ -443,6 +687,7 @@ public sealed partial class AgentSession
         }
 
         ExecutionPermit.ResumeWaiters(waitersToResume);
+        holdWaiterToWake?.TrySetResult(true);
     }
 
     private void ClearAllPartialBrakes(bool markResolved)
@@ -625,6 +870,7 @@ public sealed partial class AgentSession
 
         var fragment = mode == JevMode.Off ? SteeringFragment.Complete : VoiceRouter.ClassifySteering(trimmed);
         List<TaskCompletionSource<bool>>? yieldWaiters = null;
+        TaskCompletionSource<bool>? continuationHoldWaiter = null;
         CancellationTokenSource? stepCtsToCancel = null;
         Guid? promotedToCancel = null;
         int queueDepth = 0;
@@ -655,6 +901,8 @@ public sealed partial class AgentSession
 
             queueDepth = active.SteeringInbox.Pending.Count;
             waiting = active.SteeringInbox.Window is { Ready.Task.IsCompleted: false };
+            active.ActiveFollowUpSpeechUids.Remove(cleanUid);
+            continuationHoldWaiter = DetachContinuationHoldWaiterLocked(active);
             if (!alreadyYielding)
             {
                 active.YieldRequested = true;
@@ -664,6 +912,7 @@ public sealed partial class AgentSession
                 stepCtsToCancel = active.StepCts;
                 promotedToCancel = _activePromotedSpeculativeId;
                 _activePromotedSpeculativeId = null;
+                _activePromotedSpeculativeHasFrame = false;
                 clearDesktopInk = active.EffectLedger.ConfirmedCount == 0 && active.VisualProgress.Count == 0;
             }
         }
@@ -697,6 +946,7 @@ public sealed partial class AgentSession
             if (promotedToCancel is { } promId)
                 _ = _model.CancelPromotedSpeculativeResponseAsync(promId);
         }
+        continuationHoldWaiter?.TrySetResult(true);
 
         return true;
     }
@@ -912,7 +1162,10 @@ public sealed partial class AgentSession
 
         if (reason.AllowsCommitRelease())
         {
-            ReleaseVoiceHold(resolvedUid);
+            if (resolvedUid is not null)
+                ReleaseVoiceHold(resolvedUid);
+            else
+                WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
         }
         else if (resolvedUid is not null && HasVoiceHold(resolvedUid))
         {
@@ -921,6 +1174,14 @@ public sealed partial class AgentSession
         else if (resolvedUid is null && HasAnyVoiceHolds())
         {
             FailClosedHoldSyncAndScheduleInterrupt(null, $"speech_discarded_{reason.ToWireReason()}");
+        }
+        else if (resolvedUid is not null)
+        {
+            ResolveActiveTurnFollowUpSpeech(resolvedUid);
+        }
+        else
+        {
+            WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
         }
 
         if (!matchesForeground)

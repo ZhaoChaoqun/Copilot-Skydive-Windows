@@ -30,15 +30,19 @@ public sealed partial class AgentSession
 
     private void InvalidatePendingReviewAndSteering()
     {
+        TaskCompletionSource<bool>? holdWaiter = null;
         lock (_turnControlGate)
         {
             InvalidateSteeringWindowLocked();
+            holdWaiter = DetachContinuationHoldWaiterLocked(_activeTurn);
             _activeTurn?.Permit.InvalidateApprovedDispatch();
-            if (_activeTurn?.Review is not { } pending)
-                return;
-            pending.Invalidated = true;
-            pending.Choice.TrySetResult(ActionReviewStatus.Invalidated);
+            if (_activeTurn?.Review is { } pending)
+            {
+                pending.Invalidated = true;
+                pending.Choice.TrySetResult(ActionReviewStatus.Invalidated);
+            }
         }
+        holdWaiter?.TrySetResult(true);
     }
 
     private async Task<ReviewDecision> ReviewCommandAsync(

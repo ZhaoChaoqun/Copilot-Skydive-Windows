@@ -63,38 +63,109 @@ public sealed class TurnEpochCoordinator
 
 /// <summary>
 /// Pure, app-agnostic early-exit detector for long `sleep` durations (&gt;= 500ms)
-/// using only foreground PID transitions and 32x20 luma thumbnail MAD (aligned 1:1 with macOS PR #41 + PR #47 `EarlyExitWaitDetector`).
+/// using foreground PID transitions and 32x20 luma thumbnail diffs (global MAD + 4x4 block max-MAD)
+/// with sequence-aware duplicate-frame protection and pre-latch local-quiet gating
+/// (aligned 1:1 with macOS PR #41 + PR #47 + PR #170 `EarlyExitWaitDetector`).
 /// </summary>
 public struct EarlyExitWaitDetector
 {
     public const double ActivationThresholdMs = 500.0;
-    public const double PollIntervalMs = 100.0;
+    public const double PollIntervalMs = 88.0;
     public const double MinFloorMs = 200.0;
+    public const double LocalMinFloorMs = 240.0;
+    public const double SameSequenceQuietIntervalMs = 84.0;
     public const double MacroJumpThreshold = 8.0;
+    public const double LocalJumpThreshold = 6.0;
     public const double SettleThreshold = 2.2;
+    public const double LocalSettleThreshold = 2.5;
     public const double SteadyMotionCeiling = 18.0;
     public const double NoSwitchSteadyMotionCeiling = 14.0;
 
     private readonly int? _baselinePid;
     private readonly byte[]? _baselineThumb;
     private byte[]? _previousThumb;
+    private long? _lastSequence;
+    private nint? _lastDisplayHandle;
+    private double _lastVisualSampleElapsedMs;
     private double? _appSwitchElapsedMs;
     private double? _macroJumpElapsedMs;
+    private double? _localJumpElapsedMs;
     private int _consecutiveQuietFrames;
+    private int _consecutiveLocalQuietFrames;
     private int _consecutiveSteadyFrames;
 
-    public EarlyExitWaitDetector(int? baselinePid, byte[]? baselineThumb)
+    public string? LastExitTrigger { get; private set; }
+
+    public EarlyExitWaitDetector(
+        int? baselinePid,
+        byte[]? baselineThumb,
+        long? initialSequence = null,
+        nint? initialDisplayHandle = null)
     {
         _baselinePid = baselinePid;
         _baselineThumb = baselineThumb;
         _previousThumb = baselineThumb;
+        _lastSequence = initialSequence;
+        _lastDisplayHandle = initialDisplayHandle;
+        _lastVisualSampleElapsedMs = 0.0;
         _appSwitchElapsedMs = null;
         _macroJumpElapsedMs = null;
+        _localJumpElapsedMs = null;
         _consecutiveQuietFrames = 0;
+        _consecutiveLocalQuietFrames = 0;
         _consecutiveSteadyFrames = 0;
+        LastExitTrigger = null;
     }
 
-    public bool Observe(double elapsedMs, int? currentPid, byte[]? currentThumb)
+    /// <summary>
+    /// Seeds PID/visual transitions that already happened during the immediately preceding external OS action
+    /// before `sleep` started while keeping all quiet-frame counters at 0 so at least 2 post-start quiet frames
+    /// past the minimum floor are still required before early exit (macOS PR #170).
+    /// </summary>
+    public void SeedStartState(
+        int? currentPid,
+        byte[]? currentThumb,
+        long? sequence = null,
+        nint? displayHandle = null)
+    {
+        if (_baselinePid is { } basePid && currentPid is { } curPid && curPid != basePid && _appSwitchElapsedMs is null)
+            _appSwitchElapsedMs = 0.0;
+
+        if (currentThumb is not null)
+        {
+            bool displaySwitched = displayHandle.HasValue && _lastDisplayHandle.HasValue &&
+                                   displayHandle.Value != _lastDisplayHandle.Value;
+            if (!displaySwitched && _baselineThumb is not null)
+            {
+                if (_macroJumpElapsedMs is null &&
+                    LumaThumbnailMetrics.ComputeMeanAbsDiff(currentThumb, _baselineThumb) >= MacroJumpThreshold)
+                {
+                    _macroJumpElapsedMs = 0.0;
+                }
+                if (_localJumpElapsedMs is null &&
+                    LumaThumbnailMetrics.ComputeMaxBlockMad(currentThumb, _baselineThumb) >= LocalJumpThreshold)
+                {
+                    _localJumpElapsedMs = 0.0;
+                }
+            }
+            _previousThumb = currentThumb;
+            if (sequence.HasValue)
+                _lastSequence = sequence.Value;
+            if (displayHandle.HasValue)
+                _lastDisplayHandle = displayHandle.Value;
+            _lastVisualSampleElapsedMs = 0.0;
+            _consecutiveQuietFrames = 0;
+            _consecutiveLocalQuietFrames = 0;
+            _consecutiveSteadyFrames = 0;
+        }
+    }
+
+    public bool Observe(
+        double elapsedMs,
+        int? currentPid,
+        byte[]? currentThumb,
+        long? sequence = null,
+        nint? displayHandle = null)
     {
         if (_baselinePid is { } basePid && currentPid is { } curPid && curPid != basePid && _appSwitchElapsedMs is null)
             _appSwitchElapsedMs = elapsedMs;
@@ -102,40 +173,115 @@ public struct EarlyExitWaitDetector
         double? interFrameMad = null;
         if (currentThumb is not null)
         {
-            if (_baselineThumb is not null && _macroJumpElapsedMs is null)
+            bool displaySwitched = displayHandle.HasValue && _lastDisplayHandle.HasValue &&
+                                   displayHandle.Value != _lastDisplayHandle.Value;
+            if (displaySwitched)
             {
-                double baseMad = LumaThumbnailMetrics.ComputeMeanAbsDiff(currentThumb, _baselineThumb);
-                if (baseMad >= MacroJumpThreshold)
-                    _macroJumpElapsedMs = elapsedMs;
+                _lastDisplayHandle = displayHandle;
+                _lastSequence = sequence;
+                _lastVisualSampleElapsedMs = elapsedMs;
+                _previousThumb = currentThumb;
+                _consecutiveQuietFrames = 0;
+                _consecutiveLocalQuietFrames = 0;
+                _consecutiveSteadyFrames = 0;
             }
-
-            if (_previousThumb is not null)
+            else
             {
-                double delta = LumaThumbnailMetrics.ComputeMeanAbsDiff(currentThumb, _previousThumb);
-                interFrameMad = delta;
-                if (delta <= SettleThreshold)
-                    _consecutiveQuietFrames++;
+                bool isDuplicateSequence = sequence.HasValue && _lastSequence.HasValue && sequence.Value == _lastSequence.Value;
+                if (isDuplicateSequence)
+                {
+                    if (elapsedMs - _lastVisualSampleElapsedMs >= SameSequenceQuietIntervalMs)
+                    {
+                        _lastVisualSampleElapsedMs = elapsedMs;
+                        interFrameMad = 0.0;
+                        _consecutiveQuietFrames++;
+                        if (_localJumpElapsedMs.HasValue)
+                            _consecutiveLocalQuietFrames++;
+                        _consecutiveSteadyFrames++;
+                    }
+                }
                 else
-                    _consecutiveQuietFrames = 0;
+                {
+                    if (sequence.HasValue)
+                        _lastSequence = sequence.Value;
+                    if (displayHandle.HasValue)
+                        _lastDisplayHandle = displayHandle.Value;
+                    _lastVisualSampleElapsedMs = elapsedMs;
 
-                if (delta <= SteadyMotionCeiling)
-                    _consecutiveSteadyFrames++;
-                else
-                    _consecutiveSteadyFrames = 0;
+                    bool latchedLocalJumpThisPoll = false;
+                    if (_baselineThumb is not null)
+                    {
+                        if (_macroJumpElapsedMs is null)
+                        {
+                            double baseMad = LumaThumbnailMetrics.ComputeMeanAbsDiff(currentThumb, _baselineThumb);
+                            if (baseMad >= MacroJumpThreshold)
+                                _macroJumpElapsedMs = elapsedMs;
+                        }
+                        if (_localJumpElapsedMs is null)
+                        {
+                            double baseBlockMad = LumaThumbnailMetrics.ComputeMaxBlockMad(currentThumb, _baselineThumb);
+                            if (baseBlockMad >= LocalJumpThreshold)
+                            {
+                                _localJumpElapsedMs = elapsedMs;
+                                latchedLocalJumpThisPoll = true;
+                                _consecutiveLocalQuietFrames = 0;
+                            }
+                        }
+                    }
+
+                    if (_previousThumb is not null)
+                    {
+                        double delta = LumaThumbnailMetrics.ComputeMeanAbsDiff(currentThumb, _previousThumb);
+                        double blockDelta = LumaThumbnailMetrics.ComputeMaxBlockMad(currentThumb, _previousThumb);
+                        interFrameMad = delta;
+                        if (delta <= SettleThreshold)
+                            _consecutiveQuietFrames++;
+                        else
+                            _consecutiveQuietFrames = 0;
+
+                        if (latchedLocalJumpThisPoll || _localJumpElapsedMs is null)
+                        {
+                            // Never pre-accumulate local quiet frames before localJump latches or on the latching poll.
+                            _consecutiveLocalQuietFrames = 0;
+                        }
+                        else if (delta <= SettleThreshold && blockDelta <= LocalSettleThreshold)
+                        {
+                            _consecutiveLocalQuietFrames++;
+                        }
+                        else
+                        {
+                            _consecutiveLocalQuietFrames = 0;
+                        }
+
+                        if (delta <= SteadyMotionCeiling)
+                            _consecutiveSteadyFrames++;
+                        else
+                            _consecutiveSteadyFrames = 0;
+                    }
+
+                    _previousThumb = currentThumb;
+                }
             }
-
-            _previousThumb = currentThumb;
         }
 
-        if (elapsedMs < MinFloorMs)
-            return false;
+        bool hasMacroEvent = _appSwitchElapsedMs.HasValue || _macroJumpElapsedMs.HasValue;
 
-        if (_appSwitchElapsedMs is null && _macroJumpElapsedMs is null)
-            return false;
-
-        // Path 1: Static / standard UI settled after transition (2 consecutive quiet frames).
-        if (_consecutiveQuietFrames >= 2)
+        // Path 1: Static / standard UI settled after app switch or macro visual jump (>= 2 quiet frames past MinFloorMs).
+        if (elapsedMs >= MinFloorMs && hasMacroEvent && _consecutiveQuietFrames >= 2)
+        {
+            LastExitTrigger = _appSwitchElapsedMs.HasValue ? "pid_switch" : "macro_jump";
             return true;
+        }
+
+        // Path 1b: Localized same-window visual transition (4x4 max-MAD >= 6.0) settled locally (>= 2 quiet frames past LocalMinFloorMs).
+        if (elapsedMs >= LocalMinFloorMs && _localJumpElapsedMs.HasValue && _consecutiveLocalQuietFrames >= 2)
+        {
+            LastExitTrigger = "local_jump";
+            return true;
+        }
+
+        if (elapsedMs < MinFloorMs || !hasMacroEvent)
+            return false;
 
         // Path 2: Foreground app switched + live/continuous-motion surface (e.g. camera, video, animation).
         if (_appSwitchElapsedMs is { } switchAt)
@@ -144,7 +290,10 @@ public struct EarlyExitWaitDetector
             if (sinceSwitch >= 400.0 && (_macroJumpElapsedMs is not null || sinceSwitch >= 600.0))
             {
                 if (currentThumb is null || _consecutiveSteadyFrames >= 3)
+                {
+                    LastExitTrigger = "pid_switch_steady_motion";
                     return true;
+                }
             }
         }
 
@@ -155,6 +304,7 @@ public struct EarlyExitWaitDetector
             mad <= NoSwitchSteadyMotionCeiling &&
             _consecutiveSteadyFrames >= 4)
         {
+            LastExitTrigger = "macro_jump_steady_motion";
             return true;
         }
 
@@ -175,7 +325,8 @@ public sealed record SleepExecutionOutcome(
     bool RequestedHard,
     bool EffectiveHard,
     bool EarlyExited,
-    SleepExitReason ExitReason)
+    SleepExitReason ExitReason,
+    string? ExitTrigger = null)
 {
     public string ExitReasonTag => ExitReason switch
     {
@@ -184,16 +335,22 @@ public sealed record SleepExecutionOutcome(
         _ => "completed"
     };
 
-    public Dictionary<string, object?> ToTelemetryFields() => new()
+    public Dictionary<string, object?> ToTelemetryFields()
     {
-        ["requested_mode"] = RequestedHard ? "hard" : "soft",
-        ["effective_mode"] = EffectiveHard ? "hard" : "soft",
-        ["requested_ms"] = (int)Math.Round(RequestedMs),
-        ["actual_ms"] = (int)Math.Round(ActualMs),
-        ["saved_ms"] = Math.Max(0, (int)Math.Round(RequestedMs - ActualMs)),
-        ["early_exited"] = EarlyExited,
-        ["exit_reason"] = ExitReasonTag
-    };
+        var fields = new Dictionary<string, object?>
+        {
+            ["requested_mode"] = RequestedHard ? "hard" : "soft",
+            ["effective_mode"] = EffectiveHard ? "hard" : "soft",
+            ["requested_ms"] = (int)Math.Round(RequestedMs),
+            ["actual_ms"] = (int)Math.Round(ActualMs),
+            ["saved_ms"] = Math.Max(0, (int)Math.Round(RequestedMs - ActualMs)),
+            ["early_exited"] = EarlyExited,
+            ["exit_reason"] = ExitReasonTag
+        };
+        if (!string.IsNullOrEmpty(ExitTrigger))
+            fields["exit_trigger"] = ExitTrigger;
+        return fields;
+    }
 }
 
 /// <summary>
@@ -292,6 +449,45 @@ public sealed class AdaptiveWaitController
     }
 
     /// <summary>
+    /// Pure eligibility gate deciding whether a continuation boundary should briefly hold for active in-progress
+    /// follow-up voice speech before settling and dispatching the next cloud round (macOS PR #170):
+    /// returns <c>true</c> ONLY after a foreground app switch, Windows Search launch, or short opening-round
+    /// (1..4 external OS actions) prep step, strictly excluding held inputs/drags, error batches, and rapid
+    /// unmodified keyboard gameplay bursts.
+    /// </summary>
+    public static bool IsEligibleForSpeechCoalesceContinuationHold(
+        int completedModelTurns,
+        IReadOnlyList<WireCommand> executedCommands,
+        IWireProtocol wire,
+        IReadOnlyCollection<string>? heldInputs,
+        bool foregroundAppSwitched,
+        bool abortedBatchOnError,
+        bool hasErrorDiagnostics)
+    {
+        ArgumentNullException.ThrowIfNull(executedCommands);
+        ArgumentNullException.ThrowIfNull(wire);
+
+        if ((heldInputs is { Count: > 0 }) || abortedBatchOnError || hasErrorDiagnostics || executedCommands.Count == 0)
+            return false;
+        if (IsRapidKeyboardContinuation(executedCommands, wire, heldInputs))
+            return false;
+        if (foregroundAppSwitched)
+            return true;
+        if (executedCommands.Any(static c => SessionCaptureCoordinator.IsSearchLauncherHotkey(c.Action)))
+            return true;
+        if (completedModelTurns != 1)
+            return false;
+
+        int externalOsCount = 0;
+        foreach (var cmd in executedCommands)
+        {
+            if (SessionCaptureCoordinator.IsExternalOsAction(cmd.Action))
+                externalOsCount++;
+        }
+        return externalOsCount is >= 1 and <= 4;
+    }
+
+    /// <summary>
     /// Epoch-aware sleep waking immediately when either <paramref name="ct"/> cancels or
     /// <see cref="TurnEpochCoordinator"/> advances past <paramref name="expectedEpoch"/>.
     /// </summary>
@@ -338,7 +534,10 @@ public sealed class AdaptiveWaitController
         long expectedEpoch,
         CancellationToken ct,
         Func<int?>? frontmostPidProvider = null,
-        Func<byte[]?>? streamThumbnailProvider = null)
+        Func<byte[]?>? streamThumbnailProvider = null,
+        Func<CancellationToken, ValueTask<StreamThumbnailSample?>>? streamSampleProvider = null,
+        int? preActionBaselinePid = null,
+        StreamThumbnailSample? preActionBaselineSample = null)
     {
         double reqMs = Math.Max(0.0, requestedMs);
         bool effectiveHard = hard || reqMs < EarlyExitWaitDetector.ActivationThresholdMs;
@@ -376,9 +575,48 @@ public sealed class AdaptiveWaitController
             int pid = _desktop.ActiveExternalProcessId;
             return pid > 0 ? pid : null;
         });
-        Func<byte[]?> resolveThumb = streamThumbnailProvider ?? (() => _desktop.GetLatestStreamThumbnail()?.Thumbnail);
 
-        int? basePid = resolvePid();
+        async ValueTask<(byte[]? Thumb, long? Sequence, nint? DisplayHandle)> ResolveSampleAsync()
+        {
+            if (streamSampleProvider is not null)
+            {
+                try
+                {
+                    var sample = await streamSampleProvider(ct).ConfigureAwait(false);
+                    return sample is null
+                        ? (null, null, null)
+                        : (sample.Thumbnail, sample.Sequence >= 0 ? sample.Sequence : null, sample.DisplayHandle != 0 ? sample.DisplayHandle : null);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    return (null, null, null);
+                }
+            }
+            if (streamThumbnailProvider is not null)
+                return (streamThumbnailProvider(), null, null);
+
+            try
+            {
+                var sample = await _desktop.SampleMotionThumbnailAsync(ct).ConfigureAwait(false);
+                return sample is null
+                    ? (null, null, null)
+                    : (sample.Thumbnail, sample.Sequence >= 0 ? sample.Sequence : null, sample.DisplayHandle != 0 ? sample.DisplayHandle : null);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return (null, null, null);
+            }
+        }
+
+        int? startPid = resolvePid();
         if (IsAborted())
         {
             return new SleepExecutionOutcome(
@@ -390,8 +628,38 @@ public sealed class AdaptiveWaitController
                 ExitReason: SleepExitReason.Cancelled);
         }
 
-        byte[]? baseThumb = resolveThumb();
-        var detector = new EarlyExitWaitDetector(basePid, baseThumb);
+        (byte[]? Thumb, long? Sequence, nint? DisplayHandle) startSample;
+        try
+        {
+            startSample = await ResolveSampleAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return new SleepExecutionOutcome(
+                RequestedMs: reqMs,
+                ActualMs: sw.Elapsed.TotalMilliseconds,
+                RequestedHard: hard,
+                EffectiveHard: false,
+                EarlyExited: false,
+                ExitReason: SleepExitReason.Cancelled);
+        }
+
+        bool usePreSample = streamThumbnailProvider is null &&
+                            preActionBaselineSample is { Thumbnail.Length: > 0 } pre &&
+                            (startSample.DisplayHandle is null || pre.DisplayHandle == 0 || pre.DisplayHandle == startSample.DisplayHandle);
+        int? effectiveBasePid = preActionBaselinePid ?? startPid;
+        byte[]? effectiveBaseThumb = usePreSample ? preActionBaselineSample!.Thumbnail : startSample.Thumb;
+        long? effectiveBaseSeq = usePreSample
+            ? (preActionBaselineSample!.Sequence >= 0 ? preActionBaselineSample.Sequence : null)
+            : startSample.Sequence;
+        nint? effectiveBaseDisplay = usePreSample
+            ? (preActionBaselineSample!.DisplayHandle != 0 ? preActionBaselineSample.DisplayHandle : startSample.DisplayHandle)
+            : startSample.DisplayHandle;
+
+        var detector = new EarlyExitWaitDetector(effectiveBasePid, effectiveBaseThumb, effectiveBaseSeq, effectiveBaseDisplay);
+        if (preActionBaselinePid.HasValue || usePreSample)
+            detector.SeedStartState(startPid, startSample.Thumb, startSample.Sequence, startSample.DisplayHandle);
+
         int pollMs = (int)EarlyExitWaitDetector.PollIntervalMs;
 
         bool earlyExited = false;
@@ -423,8 +691,18 @@ public sealed class AdaptiveWaitController
                 break;
             }
 
-            byte[]? curThumb = resolveThumb();
-            if (detector.Observe(nowElapsedMs, curPid, curThumb))
+            (byte[]? Thumb, long? Sequence, nint? DisplayHandle) curSample;
+            try
+            {
+                curSample = await ResolveSampleAsync().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+                break;
+            }
+
+            if (detector.Observe(nowElapsedMs, curPid, curSample.Thumb, curSample.Sequence, curSample.DisplayHandle))
             {
                 earlyExited = true;
                 break;
@@ -443,7 +721,8 @@ public sealed class AdaptiveWaitController
             RequestedHard: hard,
             EffectiveHard: false,
             EarlyExited: earlyExited,
-            ExitReason: exitReason);
+            ExitReason: exitReason,
+            ExitTrigger: earlyExited ? detector.LastExitTrigger : null);
     }
 
     /// <summary>

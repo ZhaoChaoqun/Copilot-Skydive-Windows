@@ -6,8 +6,10 @@ namespace Skydive.Core;
 
 public sealed class AgentSessionOptions
 {
-    /// <summary>Maximum LLM continuation turns per user request (default 60; 0 = unlimited, aligned with macOS 9d392ed).</summary>
+    /// <summary>Maximum LLM continuation turns per user request (default 150; 0 = unlimited, aligned with macOS 9d392ed / PR #126).</summary>
     public int MaxStepsPerTurn { get; set; } = SkydiveEnvConfig.DefaultMaxContinuationTurns;
+    /// <summary>Bounded continuation-boundary hold window (ms) for active follow-up voice speech (`SKYDIVE_CONTINUATION_SPEECH_HOLD_MS`, macOS #170 + #173 default `2800ms`; `0` disables).</summary>
+    public double ContinuationSpeechHoldMs { get; set; } = SkydiveEnvConfig.ResolveContinuationSpeechHoldMs();
     /// <summary>Per-batch command safety cap (default 100; 0 = unlimited, aligned with macOS 9d392ed &amp; 00e911e).</summary>
     public int MaxCommandsPerBatch { get; set; } = 100;
     public int MaxContinuationScreenshots { get; set; } = 5;
@@ -93,7 +95,13 @@ public sealed partial class AgentSession : IDisposable
         public bool ExecutingNonSleepCommand { get; set; }
         public bool AcceptingSteering { get; set; } = true;
         public bool HardRevoked { get; set; }
+        public string? InitialVoiceUtteranceId { get; set; }
+        public HashSet<string> ActiveFollowUpSpeechUids { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> TimedOutFollowUpSpeechUids { get; } = new(StringComparer.Ordinal);
+        public TaskCompletionSource<bool>? ContinuationSpeechHoldWaiter { get; set; }
     }
+
+    private readonly record struct PreActionSleepBaseline(int? Pid, StreamThumbnailSample? Sample);
 
     private readonly IAgentModelClient _model;
     private readonly IWireProtocol _wire;
@@ -610,6 +618,7 @@ public sealed partial class AgentSession : IDisposable
         }
         ClearAllPartialBrakes(markResolved: true);
         ReleaseVoiceHolds(discard: true);
+        WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
 
         bool hadActive = HasActiveTurn;
         DiscardPendingSpeculative(reason: "cancelled");
@@ -1572,8 +1581,14 @@ public sealed partial class AgentSession : IDisposable
             var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
             currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts, _monotonicNowProvider, rawVisualGoal)
             {
-                StartedDesktopClearRevision = CurrentDesktopClearRevision
+                StartedDesktopClearRevision = CurrentDesktopClearRevision,
+                InitialVoiceUtteranceId = fromVoice ? resolvedVoiceUid : null
             };
+            if (previousTurn?.ContinuationSpeechHoldWaiter is { } prevHoldWaiter)
+            {
+                previousTurn.ContinuationSpeechHoldWaiter = null;
+                prevHoldWaiter.TrySetResult(true);
+            }
             if (_options.PushToTalkEnabled && _voiceHolds.Count > 0)
                 retiredVoiceTimers = TransferPushToTalkHoldsLocked(promotedSpeculative?.PromotionTaskId ?? ownedPromotionTaskId, nextEpoch);
             _focusDriftedDuringVoiceHold = false;
@@ -1581,6 +1596,11 @@ public sealed partial class AgentSession : IDisposable
             {
                 _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
                 currentTurn.Permit.Hold();
+                foreach (string heldUid in _voiceHolds.Keys)
+                {
+                    if (!string.Equals(heldUid, currentTurn.InitialVoiceUtteranceId, StringComparison.Ordinal))
+                        currentTurn.ActiveFollowUpSpeechUids.Add(heldUid);
+                }
             }
             else
             {
@@ -3353,6 +3373,9 @@ public sealed partial class AgentSession : IDisposable
                 bool anchorIsVirtualOnly = false;
                 bool invalidatedVirtualAnchor = false;
                 var rapidBurstState = new AdaptiveWaitController.RapidPressBurstBatchState();
+                PreActionSleepBaseline? preActionSleepBaseline = null;
+                int batchInitialFrontmostPid = 0;
+                bool observedForegroundAppSwitch = false;
                 int batchCommandsRun = 0;
                 // Intermediate captures (e.g. sleep) were not visible to the model that chose this batch.
                 nint observedWindow = activeFrame?.WindowHandle ?? 0;
@@ -3843,6 +3866,9 @@ public sealed partial class AgentSession : IDisposable
                     {
                         totalToolCalls++;
                         int sleepMs = Math.Clamp(sleep.Milliseconds, 0, 60_000);
+                        // PR #170: Consume one-shot pre-action sleep baseline once per sleep; hard/short/fallback sleeps never use it.
+                        PreActionSleepBaseline? consumedSleepBaseline = preActionSleepBaseline;
+                        preActionSleepBaseline = null;
                         SleepExecutionOutcome sleepOutcome;
 
                         if (sleep.Hard)
@@ -3930,8 +3956,15 @@ public sealed partial class AgentSession : IDisposable
                                 });
                             }
 
+                            bool allowPreBaseline = sleepMs >= EarlyExitWaitDetector.ActivationThresholdMs;
                             sleepOutcome = await _waitController
-                                .PerformAdaptiveSleepAsync(sleepMs, hard: false, currentTurn.Epoch, stepCt)
+                                .PerformAdaptiveSleepAsync(
+                                    sleepMs,
+                                    hard: false,
+                                    currentTurn.Epoch,
+                                    stepCt,
+                                    preActionBaselinePid: allowPreBaseline ? consumedSleepBaseline?.Pid : null,
+                                    preActionBaselineSample: allowPreBaseline && ScreenAccessEnabled ? consumedSleepBaseline?.Sample : null)
                                 .ConfigureAwait(false);
                             _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
 
@@ -4420,8 +4453,19 @@ public sealed partial class AgentSession : IDisposable
                                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                     }
 
+                                    int? preActionPidForBaseline = null;
                                     if (isExternalOsAction)
+                                    {
                                         currentTurn.EffectLedger.BeginExecutingExternalAction(cmdDesc);
+                                        if (!_desktop.IsForegroundSelf && _desktop.ActiveExternalProcessId is > 0 and int extPid)
+                                        {
+                                            preActionPidForBaseline = extPid;
+                                            if (batchInitialFrontmostPid == 0)
+                                                batchInitialFrontmostPid = extPid;
+                                        }
+                                        StreamThumbnailSample? preSample = ScreenAccessEnabled ? _desktop.GetLatestStreamThumbnail() : null;
+                                        preActionSleepBaseline = new PreActionSleepBaseline(preActionPidForBaseline, preSample);
+                                    }
 
                                     try
                                     {
@@ -4767,6 +4811,18 @@ public sealed partial class AgentSession : IDisposable
                             // Record tick immediately after real OS actions (never on pure virtual moves so user input is never swallowed, PR #91).
                             if (!isVirtualMove)
                                 lastKnownInputTick = _desktop.GetLastInputTick();
+
+                            if (!result.Ok)
+                            {
+                                preActionSleepBaseline = null;
+                            }
+                            else if (isExternalOsAction && !_desktop.IsForegroundSelf)
+                            {
+                                int postPid = _desktop.ActiveExternalProcessId;
+                                int refPid = preActionSleepBaseline?.Pid ?? batchInitialFrontmostPid;
+                                if (refPid > 0 && postPid > 0 && postPid != refPid)
+                                    observedForegroundAppSwitch = true;
+                            }
 
                             if (result.Ok)
                             {
@@ -5270,6 +5326,40 @@ public sealed partial class AgentSession : IDisposable
                     StatusText = "Continuing...",
                     HeldInputs = _desktop.HeldInputs.ToArray()
                 });
+
+                // PR #170 + #173: Briefly hold continuation before settle/capture when active follow-up voice speech
+                // is in flight after a foreground app switch, Search launch, or short opening-round prep step so the
+                // arriving Final coalesces into ONE steering round with ONE fresh screenshot instead of a wasted round.
+                if (step + 1 < maxSteps &&
+                    transitionRecheck is null &&
+                    !stopErrorSelfHeal &&
+                    !requiresFreshObservation &&
+                    ScreenAccessEnabled)
+                {
+                    bool switchedApp = observedForegroundAppSwitch ||
+                        (batchInitialFrontmostPid > 0 &&
+                         !_desktop.IsForegroundSelf &&
+                         _desktop.ActiveExternalProcessId is > 0 and int livePid &&
+                         livePid != batchInitialFrontmostPid);
+                    await WaitForActiveFollowUpSpeechBeforeContinuationAsync(
+                        currentTurn,
+                        stepsExecuted,
+                        executedCommands,
+                        switchedApp,
+                        abortedBatchOnError: anyFailed || batchTruncated,
+                        hasErrorDiagnostics: lineResults.Any(static r => !r.Ok),
+                        stepCt,
+                        turnCt).ConfigureAwait(false);
+
+                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                    TryYieldToPhysicalInput(currentTurn);
+                    if (IsSteeringYieldRequested())
+                    {
+                        await PrepareSteeringYieldContinuationAsync(parsedCommands, parsedCommands.Count).ConfigureAwait(false);
+                        continue;
+                    }
+                }
 
                 // Wait for screen settle after desktop mutations and build continuation screenshots
                 // (skipped when aborted on batch cap for fast continuation recovery, per macOS 00e911e;
@@ -6205,6 +6295,7 @@ public sealed partial class AgentSession : IDisposable
         Guid? promotedToCancel;
         bool wasActive;
         List<TaskCompletionSource<bool>>? permitWaiters;
+        TaskCompletionSource<bool>? holdWaiter;
         CancellationTokenSource? stepCtsToCancel;
 
         if (discardSpeechHolds)
@@ -6234,6 +6325,7 @@ public sealed partial class AgentSession : IDisposable
                 active.AcceptingSteering = false;
             }
             permitWaiters = active?.Permit.RevokeDetachingWaiters();
+            holdWaiter = DetachContinuationHoldWaiterLocked(active, clearFollowUpUids: true);
             stepCtsToCancel = active?.StepCts;
             _ = HandleInterruptedExternalActionsIfNeeded(active);
             promotedToCancel = _activePromotedSpeculativeId;
@@ -6251,6 +6343,7 @@ public sealed partial class AgentSession : IDisposable
         }
 
         ExecutionPermit.ResumeWaiters(permitWaiters);
+        holdWaiter?.TrySetResult(true);
         // PR #120: Keep surviving younger voiceHolds and their timers intact when discardSpeechHolds == false!
         if (discardSpeechHolds)
             ReleaseVoiceHolds(discard: true);
@@ -6375,6 +6468,7 @@ public sealed partial class AgentSession : IDisposable
     public void ResetSession(bool rotateCacheKey = false)
     {
         TurnRunState? active;
+        TaskCompletionSource<bool>? resetHoldWaiter;
         lock (_turnControlGate)
         {
             _unactedVoiceBuffer.Clear();
@@ -6383,6 +6477,7 @@ public sealed partial class AgentSession : IDisposable
             _activeResponseGeneration = _model.ReserveResponseGeneration();
             AdvanceTurnEpoch();
             active = _activeTurn;
+            resetHoldWaiter = DetachContinuationHoldWaiterLocked(active, clearFollowUpUids: true);
             if (active is not null)
             {
                 active.HardRevoked = true;
@@ -6391,6 +6486,7 @@ public sealed partial class AgentSession : IDisposable
                 _activeTurn = null;
             }
         }
+        resetHoldWaiter?.TrySetResult(true);
 
         DiscardPendingSpeculative(reason: null);
         ResetSpeculativeMismatchBackoff();
@@ -6476,17 +6572,20 @@ public sealed partial class AgentSession : IDisposable
         // PR #45: shutdown / dispose must NOT spawn background consolidation.
         CancelMemoryConsolidation(clearBufferedTrajectories: false);
         TurnRunState? active;
+        TaskCompletionSource<bool>? disposeHoldWaiter;
         lock (_turnControlGate)
         {
             _unactedVoiceBuffer.Clear();
             AdvanceTurnEpoch();
             active = _activeTurn;
+            disposeHoldWaiter = DetachContinuationHoldWaiterLocked(active, clearFollowUpUids: true);
             if (active is not null)
             {
                 active.InterruptReason ??= "disposed";
                 _activeTurn = null;
             }
         }
+        disposeHoldWaiter?.TrySetResult(true);
 
         if (active is not null)
         {
@@ -6543,11 +6642,13 @@ public sealed partial class AgentSession : IDisposable
         // record `turn`'s memory trajectory atomically inside `_turnControlGate -> _memoryGate` — NEVER call
         // global `ReleaseVoiceHolds` and NEVER record/clear a newer replacement turn's trajectory or live HUD!
         List<TaskCompletionSource<bool>>? completedPermitWaiters;
+        TaskCompletionSource<bool>? completedHoldWaiter;
         bool stillOwner;
         lock (_turnControlGate)
         {
             turn.AcceptingSteering = false;
             completedPermitWaiters = turn.Permit.RevokeDetachingWaiters();
+            completedHoldWaiter = DetachContinuationHoldWaiterLocked(turn, clearFollowUpUids: true);
             stillOwner = ReferenceEquals(_activeTurn, turn);
             if (stillOwner)
             {
@@ -6560,6 +6661,7 @@ public sealed partial class AgentSession : IDisposable
             }
         }
         ExecutionPermit.ResumeWaiters(completedPermitWaiters);
+        completedHoldWaiter?.TrySetResult(true);
         if (stillOwner)
         {
             ResetStreamingPreviewState();

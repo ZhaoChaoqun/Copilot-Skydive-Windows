@@ -481,6 +481,10 @@ public sealed partial class AgentSession
             FailClosedHoldSyncAndScheduleInterrupt(normalizedItemId, "transcription_error");
         else if (normalizedItemId is null && HasAnyVoiceHolds())
             FailClosedHoldSyncAndScheduleInterrupt(null, "uncorrelated_transcription_error");
+        else if (normalizedItemId is not null)
+            ResolveActiveTurnFollowUpSpeech(normalizedItemId);
+        else
+            WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
 
         lock (_voiceStateGate)
         {
@@ -546,7 +550,19 @@ public sealed partial class AgentSession
     {
         _cloudDecision?.Reset();
         if (HasActiveTurn)
+        {
+            string? activeVoiceUid;
+            lock (_voiceStateGate)
+            {
+                activeVoiceUid = _activeVoiceTelemetryUtteranceId;
+                _voiceUtteranceActive = false;
+            }
+            if (!string.IsNullOrEmpty(activeVoiceUid))
+                ResolveActiveTurnFollowUpSpeech(activeVoiceUid);
+            else
+                WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
             return;
+        }
 
         CancelSpeechStoppedWatchdog();
         bool activeVoice;
@@ -770,8 +786,18 @@ public sealed partial class AgentSession
             }
         }
 
-        if (shouldHoldCommit && !_options.PushToTalkEnabled && !string.IsNullOrEmpty(assignedTelemetryUid))
-            HoldVoiceCommit(assignedTelemetryUid, timeoutSeconds: 90.0, requireVoiceSessionActive: true);
+        if (shouldHoldCommit && !string.IsNullOrEmpty(assignedTelemetryUid))
+        {
+            if (!_options.PushToTalkEnabled)
+            {
+                RecordActiveTurnFollowUpSpeech(assignedTelemetryUid);
+                HoldVoiceCommit(assignedTelemetryUid, timeoutSeconds: 90.0, requireVoiceSessionActive: true);
+            }
+            else if (pushToTalkHeld)
+            {
+                RecordActiveTurnFollowUpSpeech(assignedTelemetryUid);
+            }
+        }
 
         if (!string.IsNullOrEmpty(assignedTelemetryUid))
         {
@@ -1230,9 +1256,11 @@ public sealed partial class AgentSession
 
         if (!shouldTransition)
         {
-            // PR #120: Refresh commit barrier deadline on active-turn speech_stopped using configured final timeout (fallback 35s).
+            // PR #120 + PR #170: Refresh commit barrier deadline AND ensure active-turn follow-up speech UID is tracked!
             if (!string.IsNullOrEmpty(stoppedTelemetryUid) && (HasActiveTurn || IsPromotingSpeculative))
             {
+                if (!_options.PushToTalkEnabled || IsVoiceCommandAdmitted(stoppedTelemetryUid))
+                    RecordActiveTurnFollowUpSpeech(stoppedTelemetryUid);
                 double holdTimeout = double.IsFinite(SpeechStoppedFinalTimeoutSeconds) && SpeechStoppedFinalTimeoutSeconds > 0.0
                     ? SpeechStoppedFinalTimeoutSeconds
                     : 35.0;
@@ -1488,6 +1516,10 @@ public sealed partial class AgentSession
             FailClosedHoldSyncAndScheduleInterrupt(normUtt, "asr_commit_timed_out");
             return;
         }
+        if (normUtt is not null || normItem is not null)
+            ResolveActiveTurnFollowUpSpeech(normUtt ?? normItem);
+        else
+            WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
 
         // PR #129 R8 P1 #4: Sample TurnEpoch BEFORE HasActiveTurn inside _voiceStateGate!
         long capturedEpochFinalTimeout = TurnEpoch;
@@ -1775,6 +1807,7 @@ public sealed partial class AgentSession
 
         if (wasCancelledUtterance)
         {
+            ResolveActiveTurnFollowUpSpeech(normalizedItemId);
             if (!newerUtteranceInProgress)
             {
                 DiscardPendingSpeculative(reason: "cancelled");
@@ -1822,6 +1855,10 @@ public sealed partial class AgentSession
             {
                 MarkUtteranceResolved(normalizedItemId);
                 ReleaseVoiceHold(normalizedItemId);
+            }
+            else
+            {
+                WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
             }
             bool belongsToActiveUtterance;
             bool activeVoice;
@@ -2081,7 +2118,10 @@ public sealed partial class AgentSession
 
         if (!EffectiveEntryStillValid() ||
             TryHandleReviewFinal(finalPrompt, normalizedItemId, utteranceMetrics, initialRouteEpoch, capturedVoiceGen))
+        {
+            ResolveActiveTurnFollowUpSpeech(normalizedItemId ?? immutableTelemetryUid);
             return null;
+        }
 
         // 4. Active-turn cooperative voice router: Ignore / Brake / Merge / Steer (PR #39 + PR #120).
         if (HasActiveTurn || IsPromotingSpeculative)
@@ -2150,17 +2190,26 @@ public sealed partial class AgentSession
                 case VoiceRouteDecisionKind.Merge:
                 default:
                 {
-                    ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
-                    return await SubmitTurnCoreAsync(
-                        finalPrompt,
-                        fromVoice: true,
-                        ct,
-                        promotedSpeculative: null,
-                        forceFreshCapture: false,
-                        voiceUtteranceId: immutableTelemetryUid,
-                        allowCompoundRedirect: true,
-                        entryStillValid: EffectiveEntryStillValid,
-                        expectedEpochForFallback: initialRouteEpoch).ConfigureAwait(false);
+                    // PR #170: Do NOT wake continuation hold before SubmitTurnCoreAsync advances TurnEpoch
+                    // so the old plan can never sneak a continuation request ahead of the merged replacement turn!
+                    ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid, wakeContinuationHold: false);
+                    try
+                    {
+                        return await SubmitTurnCoreAsync(
+                            finalPrompt,
+                            fromVoice: true,
+                            ct,
+                            promotedSpeculative: null,
+                            forceFreshCapture: false,
+                            voiceUtteranceId: immutableTelemetryUid,
+                            allowCompoundRedirect: true,
+                            entryStillValid: EffectiveEntryStillValid,
+                            expectedEpochForFallback: initialRouteEpoch).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        ResolveActiveTurnFollowUpSpeech(normalizedItemId ?? immutableTelemetryUid);
+                    }
                 }
             }
         }
