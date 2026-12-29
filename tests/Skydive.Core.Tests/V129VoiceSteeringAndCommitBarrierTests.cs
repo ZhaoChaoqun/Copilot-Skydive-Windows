@@ -3092,6 +3092,149 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             check(stoppedSamplingAfterRevoke && staleBaselineDiscarded && doubleRejectSafe && physWakeOk && virtualMoveCountOk && pttUnheldStopSafe,
                 $"v1.58 R1 P1/P2 hardening: revoke stops sampling, OFF->ON discards baseline, anonymous reject preserves A, physical click wakes hold, virtual moves don't inflate count, and PTT unheld stop never holds continuation (rev={stoppedSamplingAfterRevoke}, tog={staleBaselineDiscarded}, dbl={doubleRejectSafe}, phys={physWakeOk}, virt={virtualMoveCountOk}, pttUnheld={pttUnheldStopSafe})");
         }
+
+        // 8. Round-2 P1/P2 Hardening:
+        //    (a) Desktop control revoked during async pre-action SampleMotionThumbnailAsync blocks OS dispatch!
+        //    (b) Steering arriving during async pre-action SampleMotionThumbnailAsync yields cleanly (zero turn.error)!
+        //    (c) Fallback WaitForEarlyExitAsync (no stream thumbnail) is cancelled immediately on ScreenAccessEnabled = false and waits literally!
+        //    (d) Stale HoldVoiceCommit with mismatched expectedTurnEpoch or expectedVoiceGeneration never pollutes newer turn!
+        //    (e) OFF->ON screen-access toggle between action and sleep drops preActionBaselinePid too (no stale pid_switch early exit)!
+        {
+            // (a) Revoke DesktopControlEnabled during async pre-action sample -> OS command MUST NOT dispatch!
+            var desktopCtl = new SteeringTestDesktop { ObserverReady = true };
+            int executedCtl = 0;
+            AgentSession? sCtlRef = null;
+            desktopCtl.OnExecute = _ => executedCtl++;
+            desktopCtl.CustomSampleMotionThumbnail = async ct =>
+            {
+                await Task.Delay(10, ct);
+                sCtlRef!.DesktopControlEnabled = false;
+                return new StreamThumbnailSample(1, 1, 0.0, MakeThumb(100, 100));
+            };
+            var modelCtl = new SteeringTestModel(
+                (_, _) => Task.FromResult("press a\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionCtl = CreateSession(modelCtl, desktopCtl, captureOnStart: true);
+            sCtlRef = sessionCtl;
+            _ = await sessionCtl.SubmitTurnAsync("Press a while control revoked", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool blockedAfterPreSampleRevoke = executedCtl == 0;
+
+            // (b) Steering during async pre-action sample yields cleanly without turn.error!
+            var desktopSt = new SteeringTestDesktop { ObserverReady = true };
+            var sampleEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int turnErrors = 0;
+            bool round2ReceivedSteer = false;
+            int executedSt = 0;
+            var telSt = new SteeringTestTelemetry
+            {
+                OnEvent = (ev, _) => { if (ev == "turn.error") turnErrors++; }
+            };
+            desktopSt.OnExecute = _ => executedSt++;
+            desktopSt.CustomSampleMotionThumbnail = async ct =>
+            {
+                sampleEntered.TrySetResult();
+                await Task.Delay(3000, ct);
+                return new StreamThumbnailSample(1, 1, 0.0, MakeThumb(100, 100));
+            };
+            var modelSt = new SteeringTestModel(
+                (_, _) => Task.FromResult("click\n"),
+                (req, _) =>
+                {
+                    round2ReceivedSteer = req.UserText.Contains("instead press escape", StringComparison.OrdinalIgnoreCase);
+                    return Task.FromResult("done\n");
+                });
+            using var sessionSt = CreateSession(modelSt, desktopSt, captureOnStart: true, telemetry: telSt);
+            sessionSt.OnVoiceSessionStarted();
+            var taskSt = sessionSt.SubmitTurnAsync("Click button", true);
+            await sampleEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await sessionSt.HandleVoiceFinalTranscriptAsync("instead press escape", new SpeechUtteranceMetrics(0.030, 0.018, 300, 15), "uSteerPreSample");
+            var repSt = await taskSt.WaitAsync(TimeSpan.FromSeconds(3));
+            bool preSampleSteerClean = repSt.Completed && turnErrors == 0 && executedSt == 0 && round2ReceivedSteer;
+
+            // (c) Fallback WaitForEarlyExitAsync cancelled immediately on ScreenAccessEnabled = false
+            var desktopFb = new SteeringTestDesktop { ObserverReady = true, StreamThumbSample = null };
+            bool waitTokenCancelled = false;
+            var fbEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sleepEventsFb = new List<IReadOnlyDictionary<string, object?>>();
+            var telFb = new SteeringTestTelemetry
+            {
+                OnEvent = (ev, f) => { if (ev == "sleep.executed" && f is not null) sleepEventsFb.Add(f); }
+            };
+            desktopFb.CustomWaitForEarlyExit = async (waitMs, ct) =>
+            {
+                fbEntered.TrySetResult();
+                try
+                {
+                    await Task.Delay(waitMs, ct);
+                    return (new CapturedFrame(1, DateTimeOffset.UtcNow, [0xFF, 0xD8, 0xFF, 0xD9], 1000, 500, new PixelRect(0, 0, 1000, 500), 1, 1001, "TestApp", "TestWin"), true, true);
+                }
+                catch (OperationCanceledException)
+                {
+                    waitTokenCancelled = true;
+                    throw;
+                }
+            };
+            var modelFb = new SteeringTestModel(
+                (_, _) => Task.FromResult("sleep 520\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionFb = CreateSession(modelFb, desktopFb, captureOnStart: true, telemetry: telFb);
+            var taskFb = sessionFb.SubmitTurnAsync("Fallback sleep revoke", false);
+            await fbEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            sessionFb.ScreenAccessEnabled = false;
+            _ = await taskFb.WaitAsync(TimeSpan.FromSeconds(3));
+            bool fallbackCancelledOnRevoke = waitTokenCancelled && sleepEventsFb.Count == 1 &&
+                                             sleepEventsFb[0].GetValueOrDefault("early_exited") is false;
+
+            // (d) Stale HoldVoiceCommit with mismatched expectedTurnEpoch does NOT pollute active turn
+            var desktopEpoch = new SteeringTestDesktop { ObserverReady = true };
+            var telEpoch = new SteeringTestTelemetry();
+            int holdStartsEpoch = 0;
+            AgentSession? sEpochRef = null;
+            telEpoch.OnEvent = (ev, _) => { if (ev == "continuation.speech_coalesce_hold_started") holdStartsEpoch++; };
+            desktopEpoch.OnExecute = cmd =>
+            {
+                if (cmd.Action is HotkeyAction)
+                    sEpochRef!.HoldVoiceCommit("uStaleEpoch", 90.0, requireVoiceSessionActive: true, expectedTurnEpoch: 99999, recordFollowUpSpeech: true);
+            };
+            var modelEpoch = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionEpoch = CreateSession(modelEpoch, desktopEpoch, captureOnStart: true, telemetry: telEpoch);
+            sEpochRef = sessionEpoch;
+            sessionEpoch.ContinuationSpeechHoldTimeoutMsForTesting = 1500.0;
+            sessionEpoch.OnVoiceSessionStarted();
+            var repEpoch = await sessionEpoch.SubmitTurnAsync("Stale epoch hold", true).WaitAsync(TimeSpan.FromSeconds(2));
+            bool staleEpochRejected = repEpoch.Completed && holdStartsEpoch == 0 && sessionEpoch.ActiveExecutionPermitForTesting is null;
+
+            // (e) OFF->ON screen-access toggle between action and sleep drops preActionBaselinePid too (no stale pid_switch early exit)
+            var desktopPidTog = new SteeringTestDesktop { ObserverReady = true };
+            desktopPidTog.StreamThumbSample = new StreamThumbnailSample(1, 1, 0.0, MakeThumb(100, 100));
+            AgentSession? sPidTogRef = null;
+            var sleepEventsPidTog = new List<IReadOnlyDictionary<string, object?>>();
+            var telPidTog = new SteeringTestTelemetry
+            {
+                OnEvent = (ev, f) => { if (ev == "sleep.executed" && f is not null) sleepEventsPidTog.Add(f); }
+            };
+            desktopPidTog.OnExecute = cmd =>
+            {
+                if (cmd.Action is ClickAction)
+                {
+                    sPidTogRef!.ScreenAccessEnabled = false;
+                    desktopPidTog.CurrentFocus = desktopPidTog.CurrentFocus with { ProcessId = 4242 };
+                    sPidTogRef!.ScreenAccessEnabled = true;
+                }
+            };
+            var modelPidTog = new SteeringTestModel(
+                (_, _) => Task.FromResult("click\nsleep 550\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionPidTog = CreateSession(modelPidTog, desktopPidTog, captureOnStart: true, telemetry: telPidTog);
+            sPidTogRef = sessionPidTog;
+            _ = await sessionPidTog.SubmitTurnAsync("PID switch during OFF->ON", false).WaitAsync(TimeSpan.FromSeconds(4));
+            bool stalePidDropped = sleepEventsPidTog.Count == 1 && sleepEventsPidTog[0].GetValueOrDefault("early_exited") is false;
+
+            check(blockedAfterPreSampleRevoke && preSampleSteerClean && fallbackCancelledOnRevoke && staleEpochRejected && stalePidDropped,
+                $"v1.58 R2 P1/P2 hardening: pre-sample control revoke blocks dispatch, pre-sample steering yields cleanly, fallback WaitForEarlyExit cancels on revoke, stale epoch hold rejected, and OFF->ON drops stale PID baseline (ctl={blockedAfterPreSampleRevoke}, steer={preSampleSteerClean}, fb={fallbackCancelledOnRevoke}, epoch={staleEpochRejected}, pid={stalePidDropped})");
+        }
     }
 
     private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)
@@ -3793,12 +3936,16 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public StreamThumbnailSample? StreamThumbSample { get; set; }
         public int MotionSamples;
         public Action<int>? OnSampleMotionThumbnail { get; set; }
+        public Func<CancellationToken, ValueTask<StreamThumbnailSample?>>? CustomSampleMotionThumbnail { get; set; }
+        public Func<int, CancellationToken, Task<(CapturedFrame Frame, bool Changed, bool Settled)>>? CustomWaitForEarlyExit { get; set; }
         public StreamThumbnailSample? GetLatestStreamThumbnail() => StreamThumbSample;
         public ValueTask<StreamThumbnailSample?> SampleMotionThumbnailAsync(CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             int n = Interlocked.Increment(ref MotionSamples);
             OnSampleMotionThumbnail?.Invoke(n);
+            if (CustomSampleMotionThumbnail is not null)
+                return CustomSampleMotionThumbnail(ct);
             return ValueTask.FromResult(StreamThumbSample);
         }
         public bool? TryStartInputObservation(long turnEpoch) => PhysicalInput is not null ? true : ObserverReady;
@@ -3843,6 +3990,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForEarlyExitAsync(CapturedFrame baseline, int waitMs, CancellationToken ct)
         {
             OnWaitForEarlyExit?.Invoke();
+            if (CustomWaitForEarlyExit is not null)
+                return CustomWaitForEarlyExit(waitMs, ct);
             return Task.FromResult((MakeFrame(), true, true));
         }
 

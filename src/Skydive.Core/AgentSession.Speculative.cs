@@ -683,6 +683,7 @@ public sealed partial class AgentSession
         string? assignedTelemetryUid = null;
         bool shouldHoldCommit = false;
         long onsetVoiceGen = 0;
+        long? onsetBusyTurnEpoch = null;
 
         string? incomingCleanUid = string.IsNullOrWhiteSpace(utteranceId) ? null : utteranceId.Trim();
         var decisionOnset = CaptureDecisionOnset(incomingCleanUid, pushToTalkHeld);
@@ -697,6 +698,7 @@ public sealed partial class AgentSession
             {
                 if (incomingCleanUid is null)
                     return null;
+                long? pttBusyEpoch = null;
                 lock (_turnControlGate)
                 lock (_speculativeGate)
                 {
@@ -704,11 +706,21 @@ public sealed partial class AgentSession
                     if (!_voiceUtteranceLedger.Insert(incomingCleanUid, VoiceUtteranceFlags.OnsetBound,
                             new PushToTalkOnset(pushToTalkHeld, TurnEpoch, promotion)))
                         return null;
+                    if (_activeTurn is not null || _isPromotingSpeculative)
+                        pttBusyEpoch = TurnEpoch;
                 }
-                // Publish the hold before releasing the same voice lock used for turn adoption.
-                // Even an unheld utterance may be an urgent brake.
-                if (HasActiveTurn || IsPromotingSpeculative)
-                    HoldVoiceCommit(incomingCleanUid, 90, requireVoiceSessionActive: true);
+                // Publish the hold + optional follow-up speech tracking atomically before releasing _voiceStateGate.
+                // Even an unheld utterance may be an urgent brake, but only pushToTalkHeld tracks continuation hold.
+                if (pttBusyEpoch is { } pttEpoch)
+                {
+                    HoldVoiceCommit(
+                        incomingCleanUid,
+                        90,
+                        requireVoiceSessionActive: true,
+                        expectedVoiceGeneration: onsetVoiceGen,
+                        expectedTurnEpoch: pttEpoch,
+                        recordFollowUpSpeech: pushToTalkHeld);
+                }
                 if (!pushToTalkHeld)
                     return null;
             }
@@ -716,7 +728,13 @@ public sealed partial class AgentSession
             _hasAnonymousPartialBrake = false;
             watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
             assignedTelemetryUid = incomingCleanUid ?? _telemetry.AllocateUtteranceId();
-            bool turnBusy = HasActiveTurn || IsPromotingSpeculative;
+            bool turnBusy;
+            lock (_turnControlGate)
+            {
+                turnBusy = _activeTurn is not null || IsPromotingSpeculative;
+                if (turnBusy)
+                    onsetBusyTurnEpoch = TurnEpoch;
+            }
             shouldHoldCommit = turnBusy;
             if (turnBusy)
             {
@@ -776,17 +794,15 @@ public sealed partial class AgentSession
             }
         }
 
-        if (shouldHoldCommit && !string.IsNullOrEmpty(assignedTelemetryUid))
+        if (shouldHoldCommit && !_options.PushToTalkEnabled && !string.IsNullOrEmpty(assignedTelemetryUid) && onsetBusyTurnEpoch is { } busyOnsetEpoch)
         {
-            if (!_options.PushToTalkEnabled)
-            {
-                RecordActiveTurnFollowUpSpeech(assignedTelemetryUid, expectedVoiceGeneration: onsetVoiceGen);
-                HoldVoiceCommit(assignedTelemetryUid, timeoutSeconds: 90.0, requireVoiceSessionActive: true);
-            }
-            else if (pushToTalkHeld)
-            {
-                RecordActiveTurnFollowUpSpeech(assignedTelemetryUid, expectedVoiceGeneration: onsetVoiceGen);
-            }
+            HoldVoiceCommit(
+                assignedTelemetryUid,
+                timeoutSeconds: 90.0,
+                requireVoiceSessionActive: true,
+                expectedVoiceGeneration: onsetVoiceGen,
+                expectedTurnEpoch: busyOnsetEpoch,
+                recordFollowUpSpeech: true);
         }
 
         if (!string.IsNullOrEmpty(assignedTelemetryUid))
@@ -1134,6 +1150,7 @@ public sealed partial class AgentSession
         long stopEpoch = 0;
         string effectivePartial = string.Empty;
         long stoppedVoiceGen = 0;
+        long? stoppedBusyTurnEpoch = null;
 
         lock (_voiceStateGate)
         {
@@ -1195,12 +1212,24 @@ public sealed partial class AgentSession
                     stoppedTelemetryUid = normalizedItemId;
                     shouldTransition = false;
                     currentPartial = string.Empty;
+                    lock (_turnControlGate)
+                    {
+                        if ((_activeTurn is not null || IsPromotingSpeculative) &&
+                            normalizedItemId is not null &&
+                            _voiceHolds.ContainsKey(normalizedItemId))
+                            stoppedBusyTurnEpoch = TurnEpoch;
+                    }
                 }
                 else
                 {
                     _voiceUtteranceActive = false;
-                    shouldTransition = !HasActiveTurn && !IsPromotingSpeculative;
-                    stopEpoch = TurnEpoch;
+                    lock (_turnControlGate)
+                    {
+                        shouldTransition = _activeTurn is null && !IsPromotingSpeculative;
+                        stopEpoch = TurnEpoch;
+                        if (!shouldTransition)
+                            stoppedBusyTurnEpoch = stopEpoch;
+                    }
                     if (shouldTransition)
                     {
                         _awaitingVoiceUtteranceFinal = true;
@@ -1248,14 +1277,20 @@ public sealed partial class AgentSession
 
         if (!shouldTransition)
         {
-            // PR #120 + PR #170: Refresh commit barrier deadline AND ensure active-turn follow-up speech UID is tracked!
-            if (!string.IsNullOrEmpty(stoppedTelemetryUid) && (HasActiveTurn || IsPromotingSpeculative))
+            // PR #120 + PR #170 R2 P1 #3: Atomically refresh commit barrier deadline AND track follow-up speech
+            // scoped to exact (stoppedVoiceGen, stoppedBusyTurnEpoch)!
+            if (!string.IsNullOrEmpty(stoppedTelemetryUid) && stoppedBusyTurnEpoch is { } busyStopEpoch)
             {
-                RecordActiveTurnFollowUpSpeech(stoppedTelemetryUid, expectedVoiceGeneration: stoppedVoiceGen);
                 double holdTimeout = double.IsFinite(SpeechStoppedFinalTimeoutSeconds) && SpeechStoppedFinalTimeoutSeconds > 0.0
                     ? SpeechStoppedFinalTimeoutSeconds
                     : 35.0;
-                HoldVoiceCommit(stoppedTelemetryUid, holdTimeout, requireVoiceSessionActive: true);
+                HoldVoiceCommit(
+                    stoppedTelemetryUid,
+                    holdTimeout,
+                    requireVoiceSessionActive: true,
+                    expectedVoiceGeneration: stoppedVoiceGen,
+                    expectedTurnEpoch: busyStopEpoch,
+                    recordFollowUpSpeech: true);
             }
             return;
         }

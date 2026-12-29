@@ -40,41 +40,6 @@ public sealed partial class AgentSession
         return waiter;
     }
 
-    private void RecordActiveTurnFollowUpSpeech(string? uid, long? expectedVoiceGeneration = null, long? expectedTurnEpoch = null)
-    {
-        if (string.IsNullOrWhiteSpace(uid))
-            return;
-        string cleanUid = uid.Trim();
-
-        lock (_voiceStateGate)
-        {
-            if (!_voiceSessionActive || _voiceMuted)
-                return;
-            if (expectedVoiceGeneration is { } reqGen && _voiceSessionGeneration != reqGen)
-                return;
-            lock (_turnControlGate)
-            {
-                if (_disposed || _activeTurn is not { } turn || turn.HardRevoked ||
-                    turn.Permit.IsRevoked || !turn.AcceptingSteering)
-                    return;
-                if (expectedTurnEpoch is { } reqEpoch && turn.Epoch != reqEpoch)
-                    return;
-                if (string.Equals(cleanUid, turn.InitialVoiceUtteranceId, StringComparison.Ordinal) ||
-                    turn.TimedOutFollowUpSpeechUids.Contains(cleanUid))
-                    return;
-                lock (_speculativeGate)
-                {
-                    if (_voiceUtteranceLedger.Contains(cleanUid, VoiceUtteranceFlags.Resolved))
-                        return;
-                    if (_options.PushToTalkEnabled &&
-                        (_voiceUtteranceLedger.Onset(cleanUid) is not { Held: true } onset || !OwnsOnsetLocked(onset)))
-                        return;
-                }
-                turn.ActiveFollowUpSpeechUids.Add(cleanUid);
-            }
-        }
-    }
-
     private void ResolveActiveTurnFollowUpSpeech(string? uid, long? expectedTurnEpoch = null)
     {
         string? cleanUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
@@ -306,7 +271,13 @@ public sealed partial class AgentSession
             return _voiceHolds.Count > 0;
     }
 
-    internal void HoldVoiceCommit(string uid, double timeoutSeconds, bool requireVoiceSessionActive = false)
+    internal void HoldVoiceCommit(
+        string uid,
+        double timeoutSeconds,
+        bool requireVoiceSessionActive = false,
+        long? expectedVoiceGeneration = null,
+        long? expectedTurnEpoch = null,
+        bool recordFollowUpSpeech = false)
     {
         if (string.IsNullOrWhiteSpace(uid))
             return;
@@ -319,26 +290,51 @@ public sealed partial class AgentSession
         CancellationTokenSource timerCts = new();
         CancellationToken timerToken = timerCts.Token;
 
-        // PR #120 Round-1 P0 #2 + Round-3 P1: Linearize voice-session active check, _voiceHolds mutation,
-        // and ExecutionPermit.Hold() strictly under lock order `_voiceStateGate -> _turnControlGate -> ExecutionPermit._lock`
-        // so StopVoiceAsync / mute / concurrent Hold/Release can NEVER leave orphaned holds!
+        // PR #120 Round-1 P0 #2 + Round-3 P1 + PR #170 R2 P1 #3:
+        // Linearize voice-session active + generation + turn-epoch + resolved + PTT onset + _voiceHolds +
+        // ActiveFollowUpSpeechUids + ExecutionPermit.Hold() strictly under a SINGLE
+        // `_voiceStateGate -> _turnControlGate -> _speculativeGate` critical section so stale callbacks
+        // can NEVER pollute a newer turn or leak an orphan 90s commit barrier across stop/restart!
         bool acquired = false;
         if (requireVoiceSessionActive)
         {
             lock (_voiceStateGate)
             {
-                if (_voiceSessionActive && !_voiceMuted)
+                if (_voiceSessionActive && !_voiceMuted &&
+                    (expectedVoiceGeneration is null || _voiceSessionGeneration == expectedVoiceGeneration.Value))
                 {
                     lock (_turnControlGate)
                     {
-                        if (!_disposed && !IsUtteranceResolved(cleanUid))
+                        bool epochMatches = expectedTurnEpoch is null ||
+                            (TurnEpoch == expectedTurnEpoch.Value && (_activeTurn is not null || IsPromotingSpeculative));
+                        if (!_disposed && epochMatches)
                         {
-                            _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
-                            if (_voiceHolds.TryGetValue(cleanUid, out var existing))
-                                previousTimer = existing;
-                            _voiceHolds[cleanUid] = timerCts;
-                            _activeTurn?.Permit.Hold();
-                            acquired = true;
+                            lock (_speculativeGate)
+                            {
+                                if (!_voiceUtteranceLedger.Contains(cleanUid, VoiceUtteranceFlags.Resolved))
+                                {
+                                    _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
+                                    if (_voiceHolds.TryGetValue(cleanUid, out var existing))
+                                        previousTimer = existing;
+                                    _voiceHolds[cleanUid] = timerCts;
+                                    if (_activeTurn is { } turn)
+                                    {
+                                        turn.Permit.Hold();
+                                        if (recordFollowUpSpeech &&
+                                            !turn.HardRevoked &&
+                                            !turn.Permit.IsRevoked &&
+                                            turn.AcceptingSteering &&
+                                            !string.Equals(cleanUid, turn.InitialVoiceUtteranceId, StringComparison.Ordinal) &&
+                                            !turn.TimedOutFollowUpSpeechUids.Contains(cleanUid) &&
+                                            (!_options.PushToTalkEnabled ||
+                                             (_voiceUtteranceLedger.Onset(cleanUid) is { Held: true } onset && OwnsOnsetLocked(onset))))
+                                        {
+                                            turn.ActiveFollowUpSpeechUids.Add(cleanUid);
+                                        }
+                                    }
+                                    acquired = true;
+                                }
+                            }
                         }
                     }
                 }
