@@ -209,9 +209,15 @@ public readonly struct AudioDeviceBucket : IEquatable<AudioDeviceBucket>
         }
 
         // 2. Bluetooth HFP / Hands-Free capture route (checked BEFORE USB so Bluetooth USB dongles never misclassify as USB mic!).
-        if (HasBluetoothHfpEvidence(enumUpper, hardwareTokens, metadata.FormFactor, descUpper))
+        if (ClassifyBluetoothRoute(enumUpper, hardwareTokens, descUpper, out bool isBluetoothBus))
         {
             return BluetoothHfp;
+        }
+        // Any non-HFP / unconfirmed Bluetooth capture bus (e.g. BTHLE without HFP evidence, or Bluetooth dongle)
+        // MUST fail closed to Unknown rather than falling through to USB via an internal Bluetooth USB controller ancestor.
+        if (isBluetoothBus)
+        {
+            return Unknown;
         }
 
         // 3. Confirmed USB audio function (including USB docks / USB-C hubs / Realtek USB audio).
@@ -227,13 +233,19 @@ public readonly struct AudioDeviceBucket : IEquatable<AudioDeviceBucket>
             if (metadata.ConnectorType == WindowsAudioConnectorType.PhysicalExternal)
                 return VirtualOrOther(stableUid);
 
-            bool hasInternalConnector = metadata.ConnectorType is
-                WindowsAudioConnectorType.PhysicalInternal or WindowsAudioConnectorType.SoftwareFixed;
+            // Reject explicit non-internal-microphone form factors (e.g. Headset, Headphones, LineLevel, Handset).
+            if (metadata.FormFactor is not (WindowsAudioEndpointFormFactor.Microphone or WindowsAudioEndpointFormFactor.Unknown))
+                return Unknown;
+
+            // Require positive physical-internal connector proof (SoftwareFixed alone is not physical-internal proof)
+            // plus non-conflicting internal microphone form factor (explicit Microphone, or internal mic-array jack subtype).
+            bool hasPhysicalInternalConnector = metadata.ConnectorType == WindowsAudioConnectorType.PhysicalInternal;
             bool hasInternalMicForm =
                 metadata.FormFactor == WindowsAudioEndpointFormFactor.Microphone ||
-                IsInternalMicrophoneJackSubType(metadata.JackSubTypeGuid);
+                (metadata.FormFactor == WindowsAudioEndpointFormFactor.Unknown &&
+                 IsInternalMicrophoneArrayJackSubType(metadata.JackSubTypeGuid));
 
-            if (hasInternalConnector && hasInternalMicForm)
+            if (hasPhysicalInternalConnector && hasInternalMicForm)
                 return BuiltInMic;
 
             // Missing or conflicting connector/form-factor evidence on an onboard bus -> fail closed to Unknown.
@@ -296,59 +308,71 @@ public readonly struct AudioDeviceBucket : IEquatable<AudioDeviceBucket>
         return false;
     }
 
-    private static bool HasBluetoothHfpEvidence(
+    private static bool ClassifyBluetoothRoute(
         string enumUpper,
         List<string> hardwareTokens,
-        WindowsAudioEndpointFormFactor formFactor,
-        string descUpper)
+        string descUpper,
+        out bool sawBluetoothBus)
     {
         if (enumUpper is "BTHHFENUM" or "BTHHFPAUDIO")
+        {
+            sawBluetoothBus = true;
             return true;
+        }
 
-        bool sawBluetoothBus = enumUpper is "BTHENUM" or "BTH" or "BTHLE";
+        bool sawClassicBt = enumUpper is "BTHENUM" or "BTH";
+        bool sawLeBt = enumUpper == "BTHLE";
         bool sawExplicitHfp = false;
 
         for (int i = 0; i < hardwareTokens.Count; i++)
         {
             string tok = hardwareTokens[i];
             if (tok.StartsWith("BTHHFENUM\\", StringComparison.Ordinal) ||
-                tok.Contains("BTHHFPAUDIO", StringComparison.Ordinal) ||
-                tok.Contains("0000111E", StringComparison.Ordinal) || // Bluetooth HFP UUID
-                tok.Contains("00001108", StringComparison.Ordinal))   // Bluetooth HSP UUID
+                tok.Contains("BTHHFPAUDIO", StringComparison.Ordinal))
             {
+                sawBluetoothBus = true;
                 return true;
             }
 
-            if (tok.StartsWith("BTHENUM\\", StringComparison.Ordinal) ||
-                tok.StartsWith("BTH\\", StringComparison.Ordinal) ||
-                tok.StartsWith("BTHLE\\", StringComparison.Ordinal))
+            bool isClassicToken = tok.StartsWith("BTHENUM\\", StringComparison.Ordinal) ||
+                                  tok.StartsWith("BTH\\", StringComparison.Ordinal);
+            bool isLeToken = tok.StartsWith("BTHLE\\", StringComparison.Ordinal);
+
+            if (isClassicToken)
             {
-                sawBluetoothBus = true;
+                sawClassicBt = true;
+                // Strictly require Bluetooth namespace + full standard HFP/HSP UUID (never match a bare substring in USB serials).
+                if (tok.Contains("0000111E-0000-1000-8000-00805F9B34FB", StringComparison.Ordinal) ||
+                    tok.Contains("00001108-0000-1000-8000-00805F9B34FB", StringComparison.Ordinal) ||
+                    tok.Contains("{0000111E-", StringComparison.Ordinal) ||
+                    tok.Contains("{00001108-", StringComparison.Ordinal))
+                {
+                    sawBluetoothBus = true;
+                    return true;
+                }
+            }
+            else if (isLeToken)
+            {
+                sawLeBt = true;
             }
 
-            if (tok.Contains("HANDS-FREE", StringComparison.Ordinal) ||
-                tok.Contains("HANDSFREE", StringComparison.Ordinal) ||
-                tok.Contains("HFP", StringComparison.Ordinal))
+            if ((isClassicToken || isLeToken) &&
+                (tok.Contains("HANDS-FREE", StringComparison.Ordinal) ||
+                 tok.Contains("HANDSFREE", StringComparison.Ordinal) ||
+                 tok.Contains("HFP", StringComparison.Ordinal)))
             {
                 sawExplicitHfp = true;
             }
         }
 
-        if (!sawBluetoothBus)
+        sawBluetoothBus = sawClassicBt || sawLeBt;
+        if (!sawClassicBt)
             return false;
 
-        // Confirmed Bluetooth capture bus + HFP/Hands-Free/Headset/Handset evidence.
-        if (sawExplicitHfp ||
-            formFactor is WindowsAudioEndpointFormFactor.Headset or WindowsAudioEndpointFormFactor.Handset ||
-            descUpper.Contains("HANDS-FREE", StringComparison.Ordinal) ||
-            descUpper.Contains("HANDSFREE", StringComparison.Ordinal) ||
-            descUpper.Contains("HFP", StringComparison.Ordinal) ||
-            descUpper.Contains("AIRPODS", StringComparison.Ordinal))
-        {
-            return true;
-        }
-
-        return false;
+        return sawExplicitHfp ||
+               descUpper.Contains("HANDS-FREE", StringComparison.Ordinal) ||
+               descUpper.Contains("HANDSFREE", StringComparison.Ordinal) ||
+               descUpper.Contains("HFP", StringComparison.Ordinal);
     }
 
     private static bool HasUsbAudioEvidence(string enumUpper, List<string> hardwareTokens)
@@ -393,14 +417,13 @@ public readonly struct AudioDeviceBucket : IEquatable<AudioDeviceBucket>
         return false;
     }
 
-    private static bool IsInternalMicrophoneJackSubType(string? jackSubTypeGuid)
+    private static bool IsInternalMicrophoneArrayJackSubType(string? jackSubTypeGuid)
     {
         if (string.IsNullOrWhiteSpace(jackSubTypeGuid))
             return false;
         string g = jackSubTypeGuid.Trim().Trim('{', '}').ToUpperInvariant();
-        // KSNODETYPE_MICROPHONE, KSNODETYPE_MICROPHONE_ARRAY, KSNODETYPE_PROCESSING_MICROPHONE_ARRAY
-        return g is "DFF21BE1-F70F-11D0-B917-00A0C9223196"
-            or "DFF21BE5-F70F-11D0-B917-00A0C9223196"
+        // Require explicit internal microphone-array KSNODETYPE (generic KSNODETYPE_MICROPHONE is not internal proof).
+        return g is "DFF21BE5-F70F-11D0-B917-00A0C9223196"
             or "DFF21BE6-F70F-11D0-B917-00A0C9223196";
     }
 
@@ -514,6 +537,8 @@ public sealed record SpeakerMatchResult(
 /// </summary>
 public sealed class OwnerVoicePrototype
 {
+    private readonly float[] _embedding;
+
     public OwnerVoicePrototype(
         float[] embedding,
         int sampleCount = 1,
@@ -521,13 +546,15 @@ public sealed class OwnerVoicePrototype
         double? updatedAtUnixSeconds = null)
     {
         ArgumentNullException.ThrowIfNull(embedding);
-        Embedding = (float[])embedding.Clone();
+        _embedding = (float[])embedding.Clone();
         SampleCount = Math.Max(1, sampleCount);
         QualityScore = float.IsFinite(qualityScore) ? Math.Clamp(qualityScore, 0.0f, 1.0f) : 1.0f;
         UpdatedAtUnixSeconds = updatedAtUnixSeconds ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
     }
 
-    public float[] Embedding { get; }
+    /// <summary>Returns a defensive copy of the 192-d L2-normalized embedding vector.</summary>
+    public float[] Embedding => (float[])_embedding.Clone();
+    internal ReadOnlySpan<float> EmbeddingSpan => _embedding;
     public int SampleCount { get; }
     public float QualityScore { get; }
     public double UpdatedAtUnixSeconds { get; }
@@ -561,11 +588,13 @@ public sealed class DefaultAtomicSpeakerProfileFileStorage : ISpeakerProfileFile
 
     public byte[]? ReadAllBytesIfExists(string path)
     {
-        if (!File.Exists(path))
+        string fullPath = Path.GetFullPath(path);
+        RejectReparsePointAncestors(fullPath);
+        if (!TryGetExistingFileAttributes(fullPath, out FileAttributes attrs))
             return null;
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-            throw new UnauthorizedAccessException("Refusing to read speaker profiles through a reparse point.");
-        return File.ReadAllBytes(path);
+        if ((attrs & FileAttributes.ReparsePoint) != 0 || (attrs & FileAttributes.Directory) != 0)
+            throw new UnauthorizedAccessException("Refusing to read speaker profiles through a reparse point or directory.");
+        return File.ReadAllBytes(fullPath);
     }
 
     public void WriteAtomicPrivate(string path, byte[] payload)
@@ -575,7 +604,10 @@ public sealed class DefaultAtomicSpeakerProfileFileStorage : ISpeakerProfileFile
         if (string.IsNullOrWhiteSpace(parentDir))
             throw new IOException("Speaker profile path has no parent directory.");
 
+        RejectReparsePointAncestors(fullPath);
         Directory.CreateDirectory(parentDir);
+        RejectReparsePointAncestors(fullPath);
+
         string tempPath = Path.Combine(parentDir, $".{Path.GetFileName(fullPath)}.tmp.{Guid.NewGuid():N}");
         bool committed = false;
         try
@@ -592,10 +624,10 @@ public sealed class DefaultAtomicSpeakerProfileFileStorage : ISpeakerProfileFile
                 fs.Flush(flushToDisk: true);
             }
 
-            if (File.Exists(fullPath))
+            if (TryGetExistingFileAttributes(fullPath, out FileAttributes existingAttrs))
             {
-                if ((File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0)
-                    throw new UnauthorizedAccessException("Refusing to replace a reparse point.");
+                if ((existingAttrs & FileAttributes.ReparsePoint) != 0 || (existingAttrs & FileAttributes.Directory) != 0)
+                    throw new UnauthorizedAccessException("Refusing to replace a reparse point or directory.");
                 File.Replace(tempPath, fullPath, destinationBackupFileName: null, ignoreMetadataErrors: false);
             }
             else
@@ -604,10 +636,10 @@ public sealed class DefaultAtomicSpeakerProfileFileStorage : ISpeakerProfileFile
                 {
                     File.Move(tempPath, fullPath, overwrite: false);
                 }
-                catch (IOException) when (File.Exists(fullPath))
+                catch (IOException) when (TryGetExistingFileAttributes(fullPath, out FileAttributes racedAttrs))
                 {
-                    if ((File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0)
-                        throw new UnauthorizedAccessException("Refusing to replace a reparse point.");
+                    if ((racedAttrs & FileAttributes.ReparsePoint) != 0 || (racedAttrs & FileAttributes.Directory) != 0)
+                        throw new UnauthorizedAccessException("Refusing to replace a reparse point or directory.");
                     File.Replace(tempPath, fullPath, destinationBackupFileName: null, ignoreMetadataErrors: false);
                 }
             }
@@ -620,7 +652,7 @@ public sealed class DefaultAtomicSpeakerProfileFileStorage : ISpeakerProfileFile
             {
                 try
                 {
-                    if (File.Exists(tempPath))
+                    if (TryGetExistingFileAttributes(tempPath, out _))
                         File.Delete(tempPath);
                 }
                 catch
@@ -633,19 +665,67 @@ public sealed class DefaultAtomicSpeakerProfileFileStorage : ISpeakerProfileFile
 
     public void DeleteIfExists(string path)
     {
-        if (!File.Exists(path))
+        string fullPath = Path.GetFullPath(path);
+        RejectReparsePointAncestors(fullPath);
+        if (!TryGetExistingFileAttributes(fullPath, out FileAttributes attrs))
             return;
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-            throw new UnauthorizedAccessException("Refusing to delete speaker profiles through a reparse point.");
+        if ((attrs & FileAttributes.ReparsePoint) != 0 || (attrs & FileAttributes.Directory) != 0)
+            throw new UnauthorizedAccessException("Refusing to delete speaker profiles through a reparse point or directory.");
         try
         {
-            File.Delete(path);
+            File.Delete(fullPath);
         }
         catch (FileNotFoundException)
         {
         }
         catch (DirectoryNotFoundException)
         {
+        }
+    }
+
+    /// <summary>
+    /// Queries file attributes directly without <see cref="File.Exists"/> so access-denied / I/O errors
+    /// propagate honestly instead of silently pretending the file is absent.
+    /// </summary>
+    public static bool TryGetExistingFileAttributes(string fullPath, out FileAttributes attributes)
+    {
+        try
+        {
+            attributes = File.GetAttributes(fullPath);
+            return true;
+        }
+        catch (FileNotFoundException)
+        {
+            attributes = default;
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            attributes = default;
+            return false;
+        }
+    }
+
+    public static void RejectReparsePointAncestors(string fullFilePath)
+    {
+        string? root = Path.GetPathRoot(fullFilePath)?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string? current = Path.GetDirectoryName(fullFilePath);
+        while (!string.IsNullOrEmpty(current))
+        {
+            string trimmed = current.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(trimmed, root, StringComparison.OrdinalIgnoreCase))
+                break;
+
+            if (TryGetExistingFileAttributes(current, out FileAttributes dirAttrs) &&
+                (dirAttrs & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new UnauthorizedAccessException($"Refusing to traverse reparse point ancestor: {current}");
+            }
+
+            string? parent = Path.GetDirectoryName(trimmed);
+            if (string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+                break;
+            current = parent;
         }
     }
 }
@@ -673,9 +753,69 @@ public sealed class SpeakerProfileStore
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
     };
 
-    private static readonly object PathQueueRegistryGate = new();
-    private static readonly Dictionary<string, WeakReference<SerialWorkQueue>> PathQueues =
+    private static readonly object PathRegistryGate = new();
+    private static readonly Dictionary<string, WeakReference<PathCoordinator>> PathCoordinators =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+    private enum StoreLoadStatus
+    {
+        Missing = 0,
+        Loaded = 1,
+        Failed = 2
+    }
+
+    private sealed class SharedSpaceState
+    {
+        public required ISpeakerProfileFileStorage Storage { get; init; }
+        public required string EmbeddingSpaceId { get; init; }
+        public StoreLoadStatus LoadStatus { get; set; } = StoreLoadStatus.Missing;
+        public ulong LoadedDiskRevision { get; set; }
+        public Dictionary<string, DeviceProfileState> Profiles { get; set; } = new(StringComparer.Ordinal);
+    }
+
+    private sealed class PathCoordinator
+    {
+        public SerialWorkQueue IoQueue { get; } = new();
+        public object StateLock { get; } = new();
+        public ulong ProfileGeneration { get; set; }
+        public ulong DiskRevision { get; set; }
+        private readonly List<SharedSpaceState> _spaces = [];
+
+        public SharedSpaceState GetOrCreateSpaceLocked(ISpeakerProfileFileStorage storage, string embeddingSpaceId)
+        {
+            for (int i = 0; i < _spaces.Count; i++)
+            {
+                SharedSpaceState s = _spaces[i];
+                if (ReferenceEquals(s.Storage, storage) &&
+                    string.Equals(s.EmbeddingSpaceId, embeddingSpaceId, StringComparison.Ordinal))
+                {
+                    return s;
+                }
+            }
+
+            var created = new SharedSpaceState
+            {
+                Storage = storage,
+                EmbeddingSpaceId = embeddingSpaceId
+            };
+            _spaces.Add(created);
+            return created;
+        }
+
+        public void MarkAllSpacesClearedLocked(ISpeakerProfileFileStorage storage, ulong newDiskRevision)
+        {
+            for (int i = 0; i < _spaces.Count; i++)
+            {
+                SharedSpaceState s = _spaces[i];
+                if (ReferenceEquals(s.Storage, storage))
+                {
+                    s.Profiles = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
+                    s.LoadStatus = StoreLoadStatus.Missing;
+                    s.LoadedDiskRevision = newDiskRevision;
+                }
+            }
+        }
+    }
 
     public sealed record Configuration
     {
@@ -686,7 +826,14 @@ public sealed class SpeakerProfileStore
         public const float MaxOwnerMediumThreshold = SkydiveEnvConfig.MaxSpeakerOwnerMediumThreshold;
         public const int SlidingWindowCoverageRequiredMs = 2_000;
 
-        public int MaxPrototypesPerDevice { get; init; }
+        private readonly int _maxPrototypesPerDevice = DefaultMaxPrototypesPerDevice;
+        private readonly int _maxOtherClustersPerDevice = 16;
+
+        public int MaxPrototypesPerDevice
+        {
+            get => _maxPrototypesPerDevice;
+            init => _maxPrototypesPerDevice = Math.Max(1, value);
+        }
         public float OwnerHighThreshold { get; init; }
         public float OwnerMediumThreshold { get; init; }
         public float NonOwnerHighConfidenceUpperBound { get; init; }
@@ -696,7 +843,11 @@ public sealed class SpeakerProfileStore
         public float PrototypeMergeCosineThreshold { get; init; }
         public float AutoEnrollConsistencyThreshold { get; init; }
         public float OtherClusterCosineThreshold { get; init; }
-        public int MaxOtherClustersPerDevice { get; init; }
+        public int MaxOtherClustersPerDevice
+        {
+            get => _maxOtherClustersPerDevice;
+            init => _maxOtherClustersPerDevice = Math.Max(1, value);
+        }
         public string EmbeddingSpaceId { get; init; }
 
         public static Configuration Default { get; } = new();
@@ -838,14 +989,14 @@ public sealed class SpeakerProfileStore
         public double UpdatedAt { get; set; }
     }
 
-    private readonly object _stateLock = new();
-    private readonly SerialWorkQueue _ioQueue;
+    private readonly PathCoordinator _coordinator;
+    private readonly SharedSpaceState _space;
     private readonly ISpeakerProfileFileStorage _storage;
+    private readonly object _clusterLock = new();
 
-    private Dictionary<string, DeviceProfileState> _deviceProfiles = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<SessionOtherCluster>> _otherClustersByBucket = new(StringComparer.Ordinal);
     private int _nextOtherClusterId = 1;
-    private ulong _profileGeneration;
+    private ulong _instanceGeneration;
 
     public SpeakerProfileStore(
         string? storagePath = null,
@@ -856,7 +1007,12 @@ public sealed class SpeakerProfileStore
         StoragePath = Path.GetFullPath(string.IsNullOrWhiteSpace(storagePath) ? GetDefaultStoragePath() : storagePath);
         Config = configuration ?? Configuration.Default;
         _storage = storage ?? DefaultAtomicSpeakerProfileFileStorage.Instance;
-        _ioQueue = GetOrCreateQueueForPath(StoragePath);
+        _coordinator = GetOrCreateCoordinatorForPath(StoragePath);
+        lock (_coordinator.StateLock)
+        {
+            _space = _coordinator.GetOrCreateSpaceLocked(_storage, Config.EmbeddingSpaceId);
+            _instanceGeneration = _coordinator.ProfileGeneration;
+        }
 
         if (loadFromDisk)
             LoadPersistedProfilesIfPresent();
@@ -865,12 +1021,22 @@ public sealed class SpeakerProfileStore
     public string StoragePath { get; }
     public Configuration Config { get; }
 
+    /// <summary>True when the most recent disk load failed (locked, corrupt, untrusted ACL, or incompatible schema/embedding space).</summary>
+    public bool HasLoadFailure
+    {
+        get
+        {
+            lock (_coordinator.StateLock)
+                return _space.LoadStatus == StoreLoadStatus.Failed;
+        }
+    }
+
     public ulong CurrentProfileGeneration
     {
         get
         {
-            lock (_stateLock)
-                return _profileGeneration;
+            lock (_coordinator.StateLock)
+                return _coordinator.ProfileGeneration;
         }
     }
 
@@ -886,28 +1052,34 @@ public sealed class SpeakerProfileStore
     {
         if (deviceBucket.IsUnknown)
             return false;
-        lock (_stateLock)
-            return _deviceProfiles.TryGetValue(deviceBucket.BucketKey, out DeviceProfileState? state) && state.Prototypes.Count > 0;
+        lock (_coordinator.StateLock)
+            return _space.Profiles.TryGetValue(deviceBucket.BucketKey, out DeviceProfileState? state) && state.Prototypes.Count > 0;
     }
 
     public IReadOnlyList<OwnerVoicePrototype> GetOwnerPrototypes(AudioDeviceBucket deviceBucket)
     {
         if (deviceBucket.IsUnknown)
             return [];
-        lock (_stateLock)
+        lock (_coordinator.StateLock)
         {
-            return _deviceProfiles.TryGetValue(deviceBucket.BucketKey, out DeviceProfileState? state)
-                ? state.Prototypes.ToArray()
-                : [];
+            if (!_space.Profiles.TryGetValue(deviceBucket.BucketKey, out DeviceProfileState? state) || state.Prototypes.Count == 0)
+                return [];
+            var copy = new OwnerVoicePrototype[state.Prototypes.Count];
+            for (int i = 0; i < state.Prototypes.Count; i++)
+            {
+                OwnerVoicePrototype p = state.Prototypes[i];
+                copy[i] = new OwnerVoicePrototype(p.Embedding, p.SampleCount, p.QualityScore, p.UpdatedAtUnixSeconds);
+            }
+            return copy;
         }
     }
 
     public IReadOnlyList<AudioDeviceBucket> GetCalibratedDeviceBuckets()
     {
-        lock (_stateLock)
+        lock (_coordinator.StateLock)
         {
             var list = new List<AudioDeviceBucket>();
-            foreach (DeviceProfileState state in _deviceProfiles.Values)
+            foreach (DeviceProfileState state in _space.Profiles.Values)
             {
                 if (!state.Bucket.IsUnknown && state.Prototypes.Count > 0)
                     list.Add(state.Bucket);
@@ -918,7 +1090,7 @@ public sealed class SpeakerProfileStore
 
     public int GetSessionOtherClusterCount(AudioDeviceBucket deviceBucket)
     {
-        lock (_stateLock)
+        lock (_clusterLock)
         {
             return _otherClustersByBucket.TryGetValue(deviceBucket.BucketKey, out List<SessionOtherCluster>? list)
                 ? list.Count
@@ -930,7 +1102,7 @@ public sealed class SpeakerProfileStore
     /// Evaluates a wake-confirmed candidate utterance for zero-wizard silent Owner enrollment.
     /// Enforces all non-weakening safety floors, fail-closed coverage for <c>&gt;= 2000 ms</c>,
     /// bystander anti-poisoning consistency floor, <paramref name="expectedGeneration"/> fencing,
-    /// and commits atomically to disk BEFORE publishing in-memory state.
+    /// reload-before-mutate safety on prior load failures, and commits atomically to disk BEFORE publishing memory.
     /// </summary>
     public bool RecordAutoEnrollmentCandidate(
         ReadOnlySpan<float> embedding,
@@ -967,15 +1139,10 @@ public sealed class SpeakerProfileStore
         float quality = ComputeQualityScore(voicedMs, snrDb);
         (float safeOwnerHigh, float safeOwnerMedium, _, float consistencyFloor) = ResolveEffectiveThresholds();
 
-        return _ioQueue.RunSync(() =>
+        return _coordinator.IoQueue.RunSync(() =>
         {
-            ulong currentGen;
-            Dictionary<string, DeviceProfileState> snapshot;
-            lock (_stateLock)
-            {
-                currentGen = _profileGeneration;
-                snapshot = CloneProfiles(_deviceProfiles);
-            }
+            if (!EnsureAuthoritativeSnapshotReadyOnIoQueue(out ulong currentGen, out Dictionary<string, DeviceProfileState> snapshot))
+                return false;
 
             if (expectedGeneration.HasValue && currentGen != expectedGeneration.Value)
                 return false;
@@ -999,16 +1166,20 @@ public sealed class SpeakerProfileStore
                 return false;
             }
 
-            lock (_stateLock)
+            lock (_coordinator.StateLock)
             {
-                _deviceProfiles = snapshot;
+                _coordinator.DiskRevision++;
+                _space.Profiles = snapshot;
+                _space.LoadStatus = StoreLoadStatus.Loaded;
+                _space.LoadedDiskRevision = _coordinator.DiskRevision;
+                _instanceGeneration = _coordinator.ProfileGeneration;
             }
             return true;
         });
     }
 
     /// <summary>
-    /// Consumes a <see cref="SpeakerWindowAnalysis"/> directly so omitted VAD duration or partial
+    /// Consumes a <see cref="SpeakerWindowAnalysis"/> directly so omitted/inflated VAD duration or partial
     /// sliding-window coverage can never bypass enrollment safety gates.
     /// </summary>
     public bool RecordAutoEnrollmentCandidate(
@@ -1019,11 +1190,16 @@ public sealed class SpeakerProfileStore
         ulong? expectedGeneration = null)
     {
         ArgumentNullException.ThrowIfNull(analysis);
-        if (!analysis.HasVerifiedVoicedDuration)
+        if (!analysis.HasVerifiedVoicedDuration ||
+            analysis.VoicedDurationMs > analysis.AudioDurationMs ||
+            analysis.WindowCount <= 0 ||
+            analysis.WindowCount != analysis.ExpectedWindowCount)
+        {
             return false;
+        }
 
         return RecordAutoEnrollmentCandidate(
-            embedding: analysis.PrimaryEmbedding,
+            embedding: analysis.PrimaryEmbeddingSpan,
             deviceBucket: deviceBucket,
             voicedMs: analysis.VoicedDurationMs,
             snrDb: snrDb,
@@ -1035,7 +1211,7 @@ public sealed class SpeakerProfileStore
 
     /// <summary>
     /// Explicitly enrolls a verified Owner prototype into <paramref name="deviceBucket"/>,
-    /// committing atomically to disk BEFORE publishing in-memory state.
+    /// refusing destructive overwrite while the on-disk file is unreadable and committing atomically before memory.
     /// </summary>
     public bool EnrollOwnerPrototype(
         ReadOnlySpan<float> embedding,
@@ -1051,11 +1227,10 @@ public sealed class SpeakerProfileStore
 
         float clampedQuality = float.IsFinite(qualityScore) ? Math.Clamp(qualityScore, 0.0f, 1.0f) : 1.0f;
 
-        return _ioQueue.RunSync(() =>
+        return _coordinator.IoQueue.RunSync(() =>
         {
-            Dictionary<string, DeviceProfileState> updated;
-            lock (_stateLock)
-                updated = CloneProfiles(_deviceProfiles);
+            if (!EnsureAuthoritativeSnapshotReadyOnIoQueue(out _, out Dictionary<string, DeviceProfileState> updated))
+                return false;
 
             UpsertOwnerPrototype(updated, normalized, deviceBucket, clampedQuality, Config);
 
@@ -1068,8 +1243,14 @@ public sealed class SpeakerProfileStore
                 return false;
             }
 
-            lock (_stateLock)
-                _deviceProfiles = updated;
+            lock (_coordinator.StateLock)
+            {
+                _coordinator.DiskRevision++;
+                _space.Profiles = updated;
+                _space.LoadStatus = StoreLoadStatus.Loaded;
+                _space.LoadedDiskRevision = _coordinator.DiskRevision;
+                _instanceGeneration = _coordinator.ProfileGeneration;
+            }
             return true;
         });
     }
@@ -1090,98 +1271,100 @@ public sealed class SpeakerProfileStore
         int sanitizedVoicedMs = Math.Max(0, voicedMs);
         string key = deviceBucket.BucketKey;
 
-        lock (_stateLock)
+        IReadOnlyList<OwnerVoicePrototype>? prototypes;
+        lock (_coordinator.StateLock)
         {
-            IReadOnlyList<OwnerVoicePrototype>? prototypes =
-                !deviceBucket.IsUnknown && _deviceProfiles.TryGetValue(key, out DeviceProfileState? state)
-                    ? state.Prototypes
-                    : null;
-            bool isCalibrated = prototypes is not null && prototypes.Count > 0;
-
-            if (!isCalibrated)
-            {
-                return new SpeakerMatchResult(
-                    SpeakerLabel.Unknown,
-                    0.0f,
-                    SpeakerMatchConfidence.Low,
-                    IsCalibratedForDevice: false,
-                    sanitizedVoicedMs,
-                    deviceBucket,
-                    resolvedProximity,
-                    overlapDetected);
-            }
-
-            float[]? normalized = embedding.Length == SpeakerEmbeddingMath.EmbeddingDimension
-                ? SpeakerEmbeddingMath.L2Normalize(embedding)
+            prototypes = !deviceBucket.IsUnknown && _space.Profiles.TryGetValue(key, out DeviceProfileState? state)
+                ? state.Prototypes
                 : null;
-            if (normalized is null)
-            {
-                return new SpeakerMatchResult(
-                    SpeakerLabel.Unknown,
-                    0.0f,
-                    SpeakerMatchConfidence.Low,
-                    IsCalibratedForDevice: true,
-                    sanitizedVoicedMs,
-                    deviceBucket,
-                    resolvedProximity,
-                    overlapDetected);
-            }
+        }
 
-            float ownerSimilarity = MaxSimilarity(normalized, prototypes!);
-            int effectiveMinReliableMs = Math.Max(Configuration.HardFloorMinReliableVoicedMs, Config.MinReliableVoicedMs);
-            bool isReliableDuration = sanitizedVoicedMs >= effectiveMinReliableMs;
-            bool effectiveCompleteCoverage = hasCompleteWindowCoverage ?? (sanitizedVoicedMs < Configuration.SlidingWindowCoverageRequiredMs);
-            bool safetyForcesLowConfidence = !isReliableDuration || overlapDetected || !effectiveCompleteCoverage;
-
-            (float ownerHigh, float ownerMedium, float nonOwnerUpper, _) = ResolveEffectiveThresholds();
-
-            SpeakerLabel label;
-            SpeakerMatchConfidence rawConfidence;
-
-            if (ownerSimilarity >= ownerHigh)
-            {
-                label = SpeakerLabel.Owner;
-                rawConfidence = SpeakerMatchConfidence.High;
-            }
-            else if (ownerSimilarity >= ownerMedium)
-            {
-                label = SpeakerLabel.Owner;
-                rawConfidence = SpeakerMatchConfidence.Medium;
-            }
-            else if (ownerSimilarity <= nonOwnerUpper && ownerSimilarity < ownerMedium)
-            {
-                if (!safetyForcesLowConfidence)
-                {
-                    int clusterId = AssignOrUpdateOtherClusterLocked(normalized, key);
-                    label = SpeakerLabel.Other(clusterId);
-                    rawConfidence = SpeakerMatchConfidence.High;
-                }
-                else
-                {
-                    label = SpeakerLabel.Unknown;
-                    rawConfidence = SpeakerMatchConfidence.Low;
-                }
-            }
-            else
-            {
-                label = SpeakerLabel.Unknown;
-                rawConfidence = SpeakerMatchConfidence.Low;
-            }
-
-            SpeakerMatchConfidence finalConfidence = safetyForcesLowConfidence
-                ? SpeakerMatchConfidence.Low
-                : rawConfidence;
-
+        bool isCalibrated = prototypes is not null && prototypes.Count > 0;
+        if (!isCalibrated)
+        {
             return new SpeakerMatchResult(
-                label,
-                ownerSimilarity,
-                finalConfidence,
+                SpeakerLabel.Unknown,
+                0.0f,
+                SpeakerMatchConfidence.Low,
+                IsCalibratedForDevice: false,
+                sanitizedVoicedMs,
+                deviceBucket,
+                resolvedProximity,
+                overlapDetected);
+        }
+
+        float[]? normalized = embedding.Length == SpeakerEmbeddingMath.EmbeddingDimension
+            ? SpeakerEmbeddingMath.L2Normalize(embedding)
+            : null;
+        if (normalized is null)
+        {
+            return new SpeakerMatchResult(
+                SpeakerLabel.Unknown,
+                0.0f,
+                SpeakerMatchConfidence.Low,
                 IsCalibratedForDevice: true,
                 sanitizedVoicedMs,
                 deviceBucket,
                 resolvedProximity,
                 overlapDetected);
         }
+
+        float ownerSimilarity = MaxSimilarity(normalized, prototypes!);
+        int effectiveMinReliableMs = Math.Max(Configuration.HardFloorMinReliableVoicedMs, Config.MinReliableVoicedMs);
+        bool isReliableDuration = sanitizedVoicedMs >= effectiveMinReliableMs;
+        bool effectiveCompleteCoverage = hasCompleteWindowCoverage ?? (sanitizedVoicedMs < Configuration.SlidingWindowCoverageRequiredMs);
+        bool safetyForcesLowConfidence = !isReliableDuration || overlapDetected || !effectiveCompleteCoverage;
+
+        (float ownerHigh, float ownerMedium, float nonOwnerUpper, _) = ResolveEffectiveThresholds();
+
+        SpeakerLabel label;
+        SpeakerMatchConfidence rawConfidence;
+
+        if (ownerSimilarity >= ownerHigh)
+        {
+            label = SpeakerLabel.Owner;
+            rawConfidence = SpeakerMatchConfidence.High;
+        }
+        else if (ownerSimilarity >= ownerMedium)
+        {
+            label = SpeakerLabel.Owner;
+            rawConfidence = SpeakerMatchConfidence.Medium;
+        }
+        else if (ownerSimilarity <= nonOwnerUpper && ownerSimilarity < ownerMedium)
+        {
+            if (!safetyForcesLowConfidence)
+            {
+                int clusterId;
+                lock (_clusterLock)
+                    clusterId = AssignOrUpdateOtherClusterLocked(normalized, key);
+                label = SpeakerLabel.Other(clusterId);
+                rawConfidence = SpeakerMatchConfidence.High;
+            }
+            else
+            {
+                label = SpeakerLabel.Unknown;
+                rawConfidence = SpeakerMatchConfidence.Low;
+            }
+        }
+        else
+        {
+            label = SpeakerLabel.Unknown;
+            rawConfidence = SpeakerMatchConfidence.Low;
+        }
+
+        SpeakerMatchConfidence finalConfidence = safetyForcesLowConfidence
+            ? SpeakerMatchConfidence.Low
+            : rawConfidence;
+
+        return new SpeakerMatchResult(
+            label,
+            ownerSimilarity,
+            finalConfidence,
+            IsCalibratedForDevice: true,
+            sanitizedVoicedMs,
+            deviceBucket,
+            resolvedProximity,
+            overlapDetected);
     }
 
     public SpeakerMatchResult Score(
@@ -1190,19 +1373,23 @@ public sealed class SpeakerProfileStore
         AcousticProximityMetrics? proximity = null)
     {
         ArgumentNullException.ThrowIfNull(analysis);
+        bool validDuration = analysis.HasVerifiedVoicedDuration && analysis.VoicedDurationMs <= analysis.AudioDurationMs;
+        bool completeCoverage = analysis.HasCompleteWindowCoverage &&
+                                analysis.WindowCount > 0 &&
+                                analysis.WindowCount == analysis.ExpectedWindowCount;
         return Score(
-            embedding: analysis.PrimaryEmbedding,
+            embedding: analysis.PrimaryEmbeddingSpan,
             deviceBucket: deviceBucket,
-            voicedMs: analysis.HasVerifiedVoicedDuration ? analysis.VoicedDurationMs : 0,
+            voicedMs: validDuration ? analysis.VoicedDurationMs : 0,
             proximity: proximity,
             overlapDetected: analysis.OverlapDetected,
-            hasCompleteWindowCoverage: analysis.HasCompleteWindowCoverage);
+            hasCompleteWindowCoverage: completeCoverage);
     }
 
     /// <summary>Clears strictly RAM-only session anonymous <c>other_N</c> clusters while preserving Owner prototypes.</summary>
     public void ResetSessionClusters()
     {
-        lock (_stateLock)
+        lock (_clusterLock)
         {
             _otherClustersByBucket.Clear();
             _nextOtherClusterId = 1;
@@ -1210,45 +1397,54 @@ public sealed class SpeakerProfileStore
     }
 
     /// <summary>
-    /// Synchronously bumps <see cref="CurrentProfileGeneration"/> and deletes persisted voiceprints on disk FIRST,
-    /// clearing in-memory Owner prototypes and session clusters ONLY if disk deletion succeeds.
+    /// Synchronously bumps shared <see cref="CurrentProfileGeneration"/> and deletes persisted voiceprints on disk FIRST,
+    /// clearing shared in-memory Owner prototypes and session clusters ONLY if disk deletion succeeds.
     /// </summary>
     public bool ClearAllProfiles()
     {
-        lock (_stateLock)
-            _profileGeneration++;
-        return _ioQueue.RunSync(PerformClearAllOnIoQueue);
+        lock (_coordinator.StateLock)
+        {
+            _coordinator.ProfileGeneration++;
+            _instanceGeneration = _coordinator.ProfileGeneration;
+        }
+        return _coordinator.IoQueue.RunSync(PerformClearAllOnIoQueue);
     }
 
     /// <summary>
-    /// Non-blocking off-UI-thread variant of <see cref="ClearAllProfiles"/>; bumps <see cref="CurrentProfileGeneration"/>
+    /// Non-blocking off-UI-thread variant of <see cref="ClearAllProfiles"/>; bumps shared <see cref="CurrentProfileGeneration"/>
     /// synchronously at invocation time so queued pre-clear auto-enrollment candidates cannot resurrect deleted profiles.
     /// </summary>
     public Task<bool> ClearAllProfilesAsync(CancellationToken ct = default)
     {
         if (ct.IsCancellationRequested)
             return Task.FromCanceled<bool>(ct);
-        lock (_stateLock)
-            _profileGeneration++;
-        return _ioQueue.EnqueueAsync(PerformClearAllOnIoQueue, CancellationToken.None);
+        lock (_coordinator.StateLock)
+        {
+            _coordinator.ProfileGeneration++;
+            _instanceGeneration = _coordinator.ProfileGeneration;
+        }
+        return _coordinator.IoQueue.EnqueueAsync(PerformClearAllOnIoQueue, CancellationToken.None);
     }
 
     /// <summary>
     /// Removes Owner prototypes and session clusters for a single <paramref name="deviceBucket"/>,
-    /// bumping <see cref="CurrentProfileGeneration"/> synchronously and committing disk update/delete BEFORE memory.
+    /// bumping shared <see cref="CurrentProfileGeneration"/> synchronously, refusing destructive delete on prior load failure,
+    /// and committing disk update/delete BEFORE memory.
     /// </summary>
     public bool ClearProfiles(AudioDeviceBucket deviceBucket)
     {
-        lock (_stateLock)
-            _profileGeneration++;
-
-        return _ioQueue.RunSync(() =>
+        lock (_coordinator.StateLock)
         {
-            string key = deviceBucket.BucketKey;
-            Dictionary<string, DeviceProfileState> updated;
-            lock (_stateLock)
-                updated = CloneProfiles(_deviceProfiles);
+            _coordinator.ProfileGeneration++;
+            _instanceGeneration = _coordinator.ProfileGeneration;
+        }
 
+        return _coordinator.IoQueue.RunSync(() =>
+        {
+            if (!EnsureAuthoritativeSnapshotReadyOnIoQueue(out _, out Dictionary<string, DeviceProfileState> updated))
+                return false;
+
+            string key = deviceBucket.BucketKey;
             updated.Remove(key);
 
             try
@@ -1263,25 +1459,43 @@ public sealed class SpeakerProfileStore
                 return false;
             }
 
-            lock (_stateLock)
+            lock (_coordinator.StateLock)
             {
-                _deviceProfiles = updated;
+                _coordinator.DiskRevision++;
+                _space.Profiles = updated;
+                _space.LoadStatus = updated.Count == 0 ? StoreLoadStatus.Missing : StoreLoadStatus.Loaded;
+                _space.LoadedDiskRevision = _coordinator.DiskRevision;
+            }
+            lock (_clusterLock)
+            {
                 _otherClustersByBucket.Remove(key);
             }
             return true;
         });
     }
 
-    /// <summary>Explicitly flushes current Owner prototypes atomically to disk without holding <c>_stateLock</c>.</summary>
+    /// <summary>
+    /// Explicitly flushes authoritative Owner prototypes atomically to disk without holding state locks.
+    /// Rejects stale saves when a prior load failed or another instance on the same path cleared profiles.
+    /// </summary>
     public void Save()
     {
-        _ioQueue.RunSync(() =>
+        _coordinator.IoQueue.RunSync(() =>
         {
-            Dictionary<string, DeviceProfileState> snapshot;
-            lock (_stateLock)
-                snapshot = CloneProfiles(_deviceProfiles);
+            if (!EnsureAuthoritativeSnapshotReadyOnIoQueue(out ulong currentGen, out Dictionary<string, DeviceProfileState> snapshot))
+                throw new InvalidOperationException("Cannot save speaker profiles while the existing storage file failed to load.");
+
+            if (currentGen != _instanceGeneration)
+                throw new InvalidOperationException("Refusing stale Save() after speaker profiles were cleared on this path.");
 
             PersistPayload(snapshot);
+            lock (_coordinator.StateLock)
+            {
+                _coordinator.DiskRevision++;
+                _space.Profiles = snapshot;
+                _space.LoadStatus = StoreLoadStatus.Loaded;
+                _space.LoadedDiskRevision = _coordinator.DiskRevision;
+            }
             return true;
         });
     }
@@ -1297,13 +1511,44 @@ public sealed class SpeakerProfileStore
             return false;
         }
 
-        lock (_stateLock)
+        lock (_coordinator.StateLock)
         {
-            _deviceProfiles = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
+            _coordinator.DiskRevision++;
+            _coordinator.MarkAllSpacesClearedLocked(_storage, _coordinator.DiskRevision);
+        }
+        lock (_clusterLock)
+        {
             _otherClustersByBucket.Clear();
             _nextOtherClusterId = 1;
         }
         return true;
+    }
+
+    private bool EnsureAuthoritativeSnapshotReadyOnIoQueue(
+        out ulong currentGeneration,
+        out Dictionary<string, DeviceProfileState> snapshot)
+    {
+        bool needsReload;
+        lock (_coordinator.StateLock)
+        {
+            needsReload = _space.LoadStatus == StoreLoadStatus.Failed ||
+                          _space.LoadedDiskRevision != _coordinator.DiskRevision;
+        }
+
+        if (needsReload)
+            TryLoadFromDiskOnIoQueue();
+
+        lock (_coordinator.StateLock)
+        {
+            currentGeneration = _coordinator.ProfileGeneration;
+            if (_space.LoadStatus == StoreLoadStatus.Failed)
+            {
+                snapshot = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
+                return false;
+            }
+            snapshot = CloneProfiles(_space.Profiles);
+            return true;
+        }
     }
 
     private (float OwnerHigh, float OwnerMedium, float NonOwnerUpper, float ConsistencyFloor) ResolveEffectiveThresholds()
@@ -1327,87 +1572,132 @@ public sealed class SpeakerProfileStore
 
     private void LoadPersistedProfilesIfPresent()
     {
-        _ioQueue.RunSync(() =>
+        _coordinator.IoQueue.RunSync(TryLoadFromDiskOnIoQueue);
+    }
+
+    private bool TryLoadFromDiskOnIoQueue()
+    {
+        byte[]? rawBytes;
+        try
         {
-            byte[]? rawBytes;
-            try
+            rawBytes = _storage.ReadAllBytesIfExists(StoragePath);
+        }
+        catch
+        {
+            lock (_coordinator.StateLock)
             {
-                rawBytes = _storage.ReadAllBytesIfExists(StoragePath);
+                _space.Profiles = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
+                _space.LoadStatus = StoreLoadStatus.Failed;
+                _space.LoadedDiskRevision = _coordinator.DiskRevision;
             }
-            catch
+            return false;
+        }
+
+        if (rawBytes is null)
+        {
+            lock (_coordinator.StateLock)
             {
-                return false;
+                _space.Profiles = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
+                _space.LoadStatus = StoreLoadStatus.Missing;
+                _space.LoadedDiskRevision = _coordinator.DiskRevision;
+            }
+            return true;
+        }
+
+        if (rawBytes.Length == 0)
+        {
+            lock (_coordinator.StateLock)
+            {
+                _space.Profiles = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
+                _space.LoadStatus = StoreLoadStatus.Failed;
+                _space.LoadedDiskRevision = _coordinator.DiskRevision;
+            }
+            return false;
+        }
+
+        PersistedPayloadDto? payload;
+        try
+        {
+            payload = JsonSerializer.Deserialize<PersistedPayloadDto>(rawBytes, SerializerOptions);
+        }
+        catch
+        {
+            lock (_coordinator.StateLock)
+            {
+                _space.Profiles = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
+                _space.LoadStatus = StoreLoadStatus.Failed;
+                _space.LoadedDiskRevision = _coordinator.DiskRevision;
+            }
+            return false;
+        }
+
+        if (payload is null ||
+            payload.SchemaVersion != CurrentSchemaVersion ||
+            !string.Equals(payload.EmbeddingSpaceId, Config.EmbeddingSpaceId, StringComparison.Ordinal) ||
+            payload.DeviceBuckets is null)
+        {
+            lock (_coordinator.StateLock)
+            {
+                _space.Profiles = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
+                _space.LoadStatus = StoreLoadStatus.Failed;
+                _space.LoadedDiskRevision = _coordinator.DiskRevision;
+            }
+            return false;
+        }
+
+        int maxProtos = Math.Max(1, Config.MaxPrototypesPerDevice);
+        var validated = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
+        foreach ((string key, PersistedDeviceProfileDto? profile) in payload.DeviceBuckets)
+        {
+            if (profile is null ||
+                !AudioDeviceBucket.TryParseBucketKey(profile.BucketKey ?? key, out AudioDeviceBucket bucket) ||
+                bucket.IsUnknown ||
+                !string.Equals(bucket.BucketKey, key, StringComparison.Ordinal) ||
+                profile.Prototypes is null)
+            {
+                continue;
             }
 
-            if (rawBytes is null || rawBytes.Length == 0)
-                return false;
-
-            PersistedPayloadDto? payload;
-            try
+            var validProtos = new List<OwnerVoicePrototype>(Math.Min(profile.Prototypes.Count, maxProtos));
+            for (int i = 0; i < profile.Prototypes.Count && validProtos.Count < maxProtos; i++)
             {
-                payload = JsonSerializer.Deserialize<PersistedPayloadDto>(rawBytes, SerializerOptions);
-            }
-            catch
-            {
-                return false;
-            }
-
-            if (payload is null ||
-                payload.SchemaVersion != CurrentSchemaVersion ||
-                !string.Equals(payload.EmbeddingSpaceId, Config.EmbeddingSpaceId, StringComparison.Ordinal) ||
-                payload.DeviceBuckets is null)
-            {
-                return false;
-            }
-
-            var validated = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
-            foreach ((string key, PersistedDeviceProfileDto? profile) in payload.DeviceBuckets)
-            {
-                if (profile is null ||
-                    !AudioDeviceBucket.TryParseBucketKey(profile.BucketKey ?? key, out AudioDeviceBucket bucket) ||
-                    bucket.IsUnknown ||
-                    !string.Equals(bucket.BucketKey, key, StringComparison.Ordinal) ||
-                    profile.Prototypes is null)
+                PersistedPrototypeDto? dto = profile.Prototypes[i];
+                if (dto?.Embedding is null ||
+                    dto.Embedding.Length != SpeakerEmbeddingMath.EmbeddingDimension)
                 {
                     continue;
                 }
 
-                var validProtos = new List<OwnerVoicePrototype>(Math.Min(profile.Prototypes.Count, Config.MaxPrototypesPerDevice));
-                for (int i = 0; i < profile.Prototypes.Count && validProtos.Count < Config.MaxPrototypesPerDevice; i++)
-                {
-                    PersistedPrototypeDto? dto = profile.Prototypes[i];
-                    if (dto?.Embedding is null ||
-                        dto.Embedding.Length != SpeakerEmbeddingMath.EmbeddingDimension)
-                    {
-                        continue;
-                    }
+                float[]? normalized = SpeakerEmbeddingMath.L2Normalize(dto.Embedding);
+                if (normalized is null)
+                    continue;
 
-                    float[]? normalized = SpeakerEmbeddingMath.L2Normalize(dto.Embedding);
-                    if (normalized is null)
-                        continue;
-
-                    validProtos.Add(new OwnerVoicePrototype(
-                        normalized,
-                        dto.SampleCount,
-                        dto.QualityScore,
-                        double.IsFinite(dto.UpdatedAt) ? dto.UpdatedAt : null));
-                }
-
-                if (validProtos.Count > 0)
-                {
-                    validated[key] = new DeviceProfileState
-                    {
-                        BucketKey = key,
-                        Bucket = bucket,
-                        Prototypes = validProtos
-                    };
-                }
+                validProtos.Add(new OwnerVoicePrototype(
+                    normalized,
+                    dto.SampleCount,
+                    dto.QualityScore,
+                    double.IsFinite(dto.UpdatedAt) ? dto.UpdatedAt : null));
             }
 
-            lock (_stateLock)
-                _deviceProfiles = validated;
-            return true;
-        });
+            if (validProtos.Count > 0)
+            {
+                validated[key] = new DeviceProfileState
+                {
+                    BucketKey = key,
+                    Bucket = bucket,
+                    Prototypes = validProtos
+                };
+            }
+        }
+
+        lock (_coordinator.StateLock)
+        {
+            _space.Profiles = validated;
+            _space.LoadStatus = StoreLoadStatus.Loaded;
+            _space.LoadedDiskRevision = _coordinator.DiskRevision;
+            _instanceGeneration = _coordinator.ProfileGeneration;
+        }
+        return true;
     }
 
     private void PersistPayload(Dictionary<string, DeviceProfileState> profiles)
@@ -1424,7 +1714,7 @@ public sealed class SpeakerProfileStore
                 OwnerVoicePrototype p = state.Prototypes[i];
                 protoDtos.Add(new PersistedPrototypeDto
                 {
-                    Embedding = (float[])p.Embedding.Clone(),
+                    Embedding = p.Embedding,
                     SampleCount = p.SampleCount,
                     QualityScore = p.QualityScore,
                     UpdatedAt = p.UpdatedAtUnixSeconds
@@ -1458,6 +1748,7 @@ public sealed class SpeakerProfileStore
         Configuration config)
     {
         double now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+        int maxPrototypes = Math.Max(1, config.MaxPrototypesPerDevice);
         string key = deviceBucket.BucketKey;
         if (!profiles.TryGetValue(key, out DeviceProfileState? profile))
         {
@@ -1474,7 +1765,7 @@ public sealed class SpeakerProfileStore
         float bestSim = -1.0f;
         for (int i = 0; i < profile.Prototypes.Count; i++)
         {
-            float sim = SpeakerEmbeddingMath.CosineSimilarity(normalizedEmbedding, profile.Prototypes[i].Embedding);
+            float sim = SpeakerEmbeddingMath.CosineSimilarity(normalizedEmbedding, profile.Prototypes[i].EmbeddingSpan);
             if (sim > bestSim)
             {
                 bestSim = sim;
@@ -1486,7 +1777,7 @@ public sealed class SpeakerProfileStore
         {
             profile.Prototypes[bestIdx] = EmaUpdatedPrototype(profile.Prototypes[bestIdx], normalizedEmbedding, qualityScore, now);
         }
-        else if (profile.Prototypes.Count < config.MaxPrototypesPerDevice)
+        else if (profile.Prototypes.Count < maxPrototypes)
         {
             profile.Prototypes.Add(new OwnerVoicePrototype(normalizedEmbedding, 1, qualityScore, now));
         }
@@ -1500,6 +1791,7 @@ public sealed class SpeakerProfileStore
     private int AssignOrUpdateOtherClusterLocked(float[] normalizedEmbedding, string bucketKey)
     {
         double now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+        int maxClusters = Math.Max(1, Config.MaxOtherClustersPerDevice);
         if (!_otherClustersByBucket.TryGetValue(bucketKey, out List<SessionOtherCluster>? clusters))
         {
             clusters = [];
@@ -1532,7 +1824,7 @@ public sealed class SpeakerProfileStore
         }
 
         int newId = _nextOtherClusterId++;
-        if (clusters.Count >= Config.MaxOtherClustersPerDevice)
+        if (clusters.Count >= maxClusters)
         {
             int oldestIdx = 0;
             for (int i = 1; i < clusters.Count; i++)
@@ -1563,9 +1855,10 @@ public sealed class SpeakerProfileStore
         float rawAlpha = (0.15f + 0.20f * incomingQuality) * MathF.Max(0.5f, supportDampening);
         float alpha = Math.Clamp(rawAlpha, 0.10f, 0.35f);
 
-        var blended = new float[existing.Embedding.Length];
+        ReadOnlySpan<float> existingSpan = existing.EmbeddingSpan;
+        var blended = new float[existingSpan.Length];
         for (int i = 0; i < blended.Length; i++)
-            blended[i] = (1.0f - alpha) * existing.Embedding[i] + alpha * incoming[i];
+            blended[i] = (1.0f - alpha) * existingSpan[i] + alpha * incoming[i];
 
         float[] normalized = SpeakerEmbeddingMath.L2Normalize(blended) ?? existing.Embedding;
         float updatedQuality = Math.Clamp(
@@ -1601,7 +1894,7 @@ public sealed class SpeakerProfileStore
         float best = -1.0f;
         for (int i = 0; i < prototypes.Count; i++)
         {
-            float sim = SpeakerEmbeddingMath.CosineSimilarity(embedding, prototypes[i].Embedding);
+            float sim = SpeakerEmbeddingMath.CosineSimilarity(embedding, prototypes[i].EmbeddingSpan);
             if (sim > best)
                 best = sim;
         }
@@ -1623,30 +1916,30 @@ public sealed class SpeakerProfileStore
         return copy;
     }
 
-    private static SerialWorkQueue GetOrCreateQueueForPath(string normalizedFullPath)
+    private static PathCoordinator GetOrCreateCoordinatorForPath(string normalizedFullPath)
     {
-        lock (PathQueueRegistryGate)
+        lock (PathRegistryGate)
         {
-            if (PathQueues.TryGetValue(normalizedFullPath, out WeakReference<SerialWorkQueue>? existingRef) &&
-                existingRef.TryGetTarget(out SerialWorkQueue? existing))
+            if (PathCoordinators.TryGetValue(normalizedFullPath, out WeakReference<PathCoordinator>? existingRef) &&
+                existingRef.TryGetTarget(out PathCoordinator? existing))
             {
                 return existing;
             }
 
-            if (PathQueues.Count > 64)
+            if (PathCoordinators.Count > 64)
             {
                 var dead = new List<string>();
-                foreach ((string k, WeakReference<SerialWorkQueue> wr) in PathQueues)
+                foreach ((string k, WeakReference<PathCoordinator> wr) in PathCoordinators)
                 {
                     if (!wr.TryGetTarget(out _))
                         dead.Add(k);
                 }
                 foreach (string k in dead)
-                    PathQueues.Remove(k);
+                    PathCoordinators.Remove(k);
             }
 
-            var created = new SerialWorkQueue();
-            PathQueues[normalizedFullPath] = new WeakReference<SerialWorkQueue>(created);
+            var created = new PathCoordinator();
+            PathCoordinators[normalizedFullPath] = new WeakReference<PathCoordinator>(created);
             return created;
         }
     }

@@ -2724,12 +2724,71 @@ internal static class DesktopAgentChecks
             bool tamperedReadRejected = !tamperedLoad.IsCalibrated(AudioDeviceBucket.BuiltInMic);
             bool tamperedReplaceRejected = !store.EnrollOwnerPrototype(emb1, AudioDeviceBucket.ExternalUsb("tampered_usb"));
 
-            // Restore private ACL and confirm async clear deletes the file cleanly
+            // Restore private ACL and confirm async clear deletes the file cleanly; also verify DeleteIfExists
+            // propagates access-denied errors instead of misreporting success via File.Exists!
             fi.SetAccessControl(WindowsPrivateSpeakerProfileStorage.CreateOwnerOnlyFileSecurity());
+            string deniedDir = Path.Combine(tempRoot, "denied-dir");
+            string deniedFile = Path.Combine(deniedDir, "denied-delete.json");
+            Directory.CreateDirectory(deniedDir);
+            File.WriteAllText(deniedFile, "{}");
+            bool deletePropagatedDenied = false;
+            var deniedDirInfo = new DirectoryInfo(deniedDir);
+            var deniedInfo = new FileInfo(deniedFile);
+            var origDirAcl = deniedDirInfo.GetAccessControl();
+            var origFileAcl = deniedInfo.GetAccessControl();
+            try
+            {
+                using var currentId = System.Security.Principal.WindowsIdentity.GetCurrent();
+                var denyFileAcl = new System.Security.AccessControl.FileSecurity();
+                denyFileAcl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                denyFileAcl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    currentId.User!,
+                    System.Security.AccessControl.FileSystemRights.ReadPermissions |
+                    System.Security.AccessControl.FileSystemRights.ChangePermissions,
+                    System.Security.AccessControl.AccessControlType.Allow));
+                denyFileAcl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    currentId.User!,
+                    System.Security.AccessControl.FileSystemRights.ReadAttributes |
+                    System.Security.AccessControl.FileSystemRights.Delete,
+                    System.Security.AccessControl.AccessControlType.Deny));
+                deniedInfo.SetAccessControl(denyFileAcl);
+
+                // Also deny FILE_DELETE_CHILD on parent dir so NTFS cannot bypass file-level Deny Delete via parent FullControl.
+                var denyDirAcl = new System.Security.AccessControl.DirectorySecurity();
+                denyDirAcl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                denyDirAcl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    currentId.User!,
+                    System.Security.AccessControl.FileSystemRights.ReadPermissions |
+                    System.Security.AccessControl.FileSystemRights.ChangePermissions |
+                    System.Security.AccessControl.FileSystemRights.Traverse |
+                    System.Security.AccessControl.FileSystemRights.ReadAttributes,
+                    System.Security.AccessControl.AccessControlType.Allow));
+                denyDirAcl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    currentId.User!,
+                    System.Security.AccessControl.FileSystemRights.DeleteSubdirectoriesAndFiles |
+                    System.Security.AccessControl.FileSystemRights.ListDirectory,
+                    System.Security.AccessControl.AccessControlType.Deny));
+                deniedDirInfo.SetAccessControl(denyDirAcl);
+
+                try
+                {
+                    WindowsPrivateSpeakerProfileStorage.Instance.DeleteIfExists(deniedFile);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    deletePropagatedDenied = true;
+                }
+            }
+            finally
+            {
+                deniedDirInfo.SetAccessControl(origDirAcl);
+                deniedInfo.SetAccessControl(origFileAcl);
+            }
+
             bool clearedAsync = await store.ClearAllProfilesAsync(ct);
 
-            Check(tamperedDetected && tamperedReadRejected && tamperedReplaceRejected && clearedAsync && !File.Exists(profilePath),
-                "v1.61 #136: WindowsPrivateSpeakerProfileStorage rejects non-owner DACL on both read and replace, and ClearAllProfilesAsync deletes cleanly");
+            Check(tamperedDetected && tamperedReadRejected && tamperedReplaceRejected && deletePropagatedDenied && clearedAsync && !File.Exists(profilePath),
+                $"v1.61 #136: WindowsPrivateSpeakerProfileStorage rejects non-owner DACL, propagates delete access errors, and ClearAllProfilesAsync deletes cleanly (td={tamperedDetected}, tr={tamperedReadRejected}, trep={tamperedReplaceRejected}, dpd={deletePropagatedDenied}, ca={clearedAsync})");
         }
         finally
         {

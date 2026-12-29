@@ -497,11 +497,11 @@ public sealed class AcousticProximityEstimator
             double midMinSnrDb = 8.0,
             double midMinDrrProxyDb = 2.0)
         {
-            double safeMinFloor = double.IsFinite(minNumericFloorRms) ? Math.Max(1e-7, minNumericFloorRms) : 1e-5;
+            double safeMinFloor = double.IsFinite(minNumericFloorRms) ? Math.Clamp(minNumericFloorRms, 1e-7, 1.0) : 1e-5;
             MinNumericFloorRms = safeMinFloor;
             NoiseFloorDownAlpha = double.IsFinite(noiseFloorDownAlpha) ? Math.Clamp(noiseFloorDownAlpha, 0.01, 1.0) : 0.20;
             NoiseFloorUpAlpha = double.IsFinite(noiseFloorUpAlpha) ? Math.Clamp(noiseFloorUpAlpha, 0.005, 1.0) : 0.04;
-            InitialNoiseFloorRms = double.IsFinite(initialNoiseFloorRms) ? Math.Max(safeMinFloor, initialNoiseFloorRms) : Math.Max(safeMinFloor, 0.002);
+            InitialNoiseFloorRms = double.IsFinite(initialNoiseFloorRms) ? Math.Clamp(initialNoiseFloorRms, safeMinFloor, 1.0) : Math.Clamp(0.002, safeMinFloor, 1.0);
             NearMinSnrDb = double.IsFinite(nearMinSnrDb) ? nearMinSnrDb : 15.0;
             NearStrongSnrDb = double.IsFinite(nearStrongSnrDb) ? nearStrongSnrDb : 22.0;
             NearMinDrrProxyDb = double.IsFinite(nearMinDrrProxyDb) ? nearMinDrrProxyDb : 4.0;
@@ -536,7 +536,10 @@ public sealed class AcousticProximityEstimator
         if (!double.IsFinite(rms) || rms < 0.0)
             return;
 
-        double clamped = Math.Clamp(rms, Config.MinNumericFloorRms, 1.0);
+        double safeMinFloor = double.IsFinite(Config.MinNumericFloorRms)
+            ? Math.Clamp(Config.MinNumericFloorRms, 1e-7, 1.0)
+            : 1e-5;
+        double clamped = Math.Clamp(rms, safeMinFloor, 1.0);
         lock (_gate)
         {
             if (!_hasObservedAmbient)
@@ -639,7 +642,10 @@ public sealed class AcousticProximityEstimator
         if (voicedWaveform16k.Length < frameSamples || !double.IsFinite(noiseFloorRms) || noiseFloorRms < 0.0)
             return AcousticProximityMetrics.Unknown;
 
-        double effectiveFloor = Math.Max(cfg.MinNumericFloorRms, noiseFloorRms);
+        double safeMinFloor = double.IsFinite(cfg.MinNumericFloorRms)
+            ? Math.Clamp(cfg.MinNumericFloorRms, 1e-7, 1.0)
+            : 1e-5;
+        double effectiveFloor = Math.Max(safeMinFloor, noiseFloorRms);
         double floorEnergy = effectiveFloor * effectiveFloor;
 
         int frameCount = voicedWaveform16k.Length / frameSamples;
@@ -737,6 +743,8 @@ public sealed class AcousticProximityEstimator
 /// </summary>
 public sealed class SpeakerWindowAnalysis
 {
+    private readonly float[] _primaryEmbedding;
+
     public SpeakerWindowAnalysis(
         float[] primaryEmbedding,
         int windowCount,
@@ -749,19 +757,24 @@ public sealed class SpeakerWindowAnalysis
         int? audioDurationMs = null,
         double inferenceMs = 0.0)
     {
-        PrimaryEmbedding = primaryEmbedding ?? throw new ArgumentNullException(nameof(primaryEmbedding));
+        ArgumentNullException.ThrowIfNull(primaryEmbedding);
+        _primaryEmbedding = (float[])primaryEmbedding.Clone();
         WindowCount = Math.Max(0, windowCount);
         ExpectedWindowCount = Math.Max(WindowCount, expectedWindowCount ?? WindowCount);
-        HasCompleteWindowCoverage = hasCompleteWindowCoverage;
+        int rawVoiced = Math.Max(0, voicedDurationMs);
+        AudioDurationMs = Math.Max(0, audioDurationMs ?? rawVoiced);
+        // Verified VAD speech duration can never exceed actual analyzed audio duration.
+        VoicedDurationMs = Math.Min(rawVoiced, AudioDurationMs);
+        HasVerifiedVoicedDuration = hasVerifiedVoicedDuration && rawVoiced <= AudioDurationMs;
+        // Coverage is complete ONLY when explicitly true AND every scheduled window succeeded.
+        HasCompleteWindowCoverage = hasCompleteWindowCoverage && WindowCount > 0 && WindowCount == ExpectedWindowCount;
         MinAdjacentCosine = minAdjacentCosine;
         IsMixedSpeaker = isMixedSpeaker;
-        VoicedDurationMs = Math.Max(0, voicedDurationMs);
-        HasVerifiedVoicedDuration = hasVerifiedVoicedDuration;
-        AudioDurationMs = Math.Max(0, audioDurationMs ?? VoicedDurationMs);
         InferenceMs = double.IsFinite(inferenceMs) ? Math.Max(0.0, inferenceMs) : 0.0;
     }
 
-    public float[] PrimaryEmbedding { get; }
+    public float[] PrimaryEmbedding => (float[])_primaryEmbedding.Clone();
+    internal ReadOnlySpan<float> PrimaryEmbeddingSpan => _primaryEmbedding;
     public int WindowCount { get; }
     public int ExpectedWindowCount { get; }
     public bool HasCompleteWindowCoverage { get; }
@@ -804,8 +817,12 @@ public sealed class SpeakerEmbeddingEngine
             float overlapCosineThreshold = SkydiveEnvConfig.DefaultSpeakerOverlapCosineThreshold)
         {
             SlidingWindowActivationMs = Math.Max(500, slidingWindowActivationMs);
-            WindowDurationSeconds = ClampDurationSeconds(windowDurationSeconds, 0.5, MaxWindowSeconds, DefaultWindowDurationSeconds);
-            WindowStrideSeconds = ClampDurationSeconds(windowStrideSeconds, 0.1, MaxWindowSeconds, DefaultWindowStrideSeconds);
+            double clampedWindow = ClampDurationSeconds(windowDurationSeconds, 0.5, MaxWindowSeconds, DefaultWindowDurationSeconds);
+            WindowDurationSeconds = clampedWindow;
+            // Enforce stride <= windowDuration so sliding windows never leave uncovered middle holes.
+            WindowStrideSeconds = Math.Min(
+                clampedWindow,
+                ClampDurationSeconds(windowStrideSeconds, 0.1, MaxWindowSeconds, DefaultWindowStrideSeconds));
             MinTailCoverageSeconds = ClampDurationSeconds(minTailCoverageSeconds, 0.1, MaxWindowSeconds, DefaultMinTailCoverageSeconds);
             OverlapCosineThreshold = float.IsFinite(overlapCosineThreshold)
                 ? Math.Clamp(overlapCosineThreshold, -1.0f, 1.0f)
@@ -892,37 +909,52 @@ public sealed class SpeakerEmbeddingEngine
     /// </summary>
     public SpeakerWindowAnalysis? AnalyzeUtterance(
         ReadOnlySpan<float> waveform16k,
-        int? voicedDurationMs = null)
+        int? voicedDurationMs = null) =>
+        AnalyzeUtteranceCore(waveform16k, voicedDurationMs, CancellationToken.None);
+
+    private SpeakerWindowAnalysis? AnalyzeUtteranceCore(
+        ReadOnlySpan<float> waveform16k,
+        int? voicedDurationMs,
+        CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (!_backend.IsAvailable || waveform16k.Length < SpeakerEmbeddingMath.MinWaveformSamples)
             return null;
 
         long startTimestamp = Stopwatch.GetTimestamp();
         int audioDurationMs = (int)Math.Round(waveform16k.Length * 1000.0 / SpeakerEmbeddingMath.SampleRate16k);
-        bool hasVerifiedVoicedDuration = voicedDurationMs.HasValue;
-        int effectiveVoicedMs = Math.Max(0, voicedDurationMs ?? 0);
+        // Active voiced duration can never legitimately exceed total waveform duration; reject inflated/negative claims.
+        bool hasVerifiedVoicedDuration = voicedDurationMs.HasValue && voicedDurationMs.Value >= 0 && voicedDurationMs.Value <= audioDurationMs;
+        int effectiveVoicedMs = hasVerifiedVoicedDuration
+            ? voicedDurationMs!.Value
+            : (voicedDurationMs.HasValue ? Math.Clamp(voicedDurationMs.Value, 0, audioDurationMs) : 0);
         int overlapCheckDurationMs = hasVerifiedVoicedDuration ? effectiveVoicedMs : audioDurationMs;
 
         double safeWindowSeconds = Configuration.ClampDurationSeconds(
             Config.WindowDurationSeconds, 0.5, Configuration.MaxWindowSeconds, Configuration.DefaultWindowDurationSeconds);
-        double safeStrideSeconds = Configuration.ClampDurationSeconds(
-            Config.WindowStrideSeconds, 0.1, Configuration.MaxWindowSeconds, Configuration.DefaultWindowStrideSeconds);
+        double safeStrideSeconds = Math.Min(
+            safeWindowSeconds,
+            Configuration.ClampDurationSeconds(
+                Config.WindowStrideSeconds, 0.1, Configuration.MaxWindowSeconds, Configuration.DefaultWindowStrideSeconds));
         double safeTailSeconds = Configuration.ClampDurationSeconds(
             Config.MinTailCoverageSeconds, 0.1, Configuration.MaxWindowSeconds, Configuration.DefaultMinTailCoverageSeconds);
 
         int windowSamples = Math.Max(
             SpeakerEmbeddingMath.MinWaveformSamples,
             (int)Math.Round(safeWindowSeconds * SpeakerEmbeddingMath.SampleRate16k));
-        int strideSamples = Math.Max(
+        int strideSamples = Math.Clamp(
+            (int)Math.Round(safeStrideSeconds * SpeakerEmbeddingMath.SampleRate16k),
             1,
-            (int)Math.Round(safeStrideSeconds * SpeakerEmbeddingMath.SampleRate16k));
+            windowSamples);
         int minTailSamples = Math.Max(
             1,
             (int)Math.Round(safeTailSeconds * SpeakerEmbeddingMath.SampleRate16k));
 
         if (overlapCheckDurationMs < Config.SlidingWindowActivationMs || waveform16k.Length <= windowSamples)
         {
+            ct.ThrowIfCancellationRequested();
             float[]? single = ExtractEmbedding(waveform16k);
+            ct.ThrowIfCancellationRequested();
             if (single is null)
                 return null;
 
@@ -953,9 +985,11 @@ public sealed class SpeakerEmbeddingEngine
         {
             for (int i = 0; i < ranges.Count; i++)
             {
+                ct.ThrowIfCancellationRequested();
                 (int start, int length) = ranges[i];
                 ReadOnlySpan<float> slice = waveform16k.Slice(start, length);
                 float[]? raw = _backend.ExtractEmbedding(slice);
+                ct.ThrowIfCancellationRequested();
                 if (raw is not null &&
                     raw.Length == SpeakerEmbeddingMath.EmbeddingDimension &&
                     SpeakerEmbeddingMath.L2Normalize(raw) is { } normalized)
@@ -966,6 +1000,7 @@ public sealed class SpeakerEmbeddingEngine
             }
         }
 
+        ct.ThrowIfCancellationRequested();
         if (validEmbeddings.Count == 0)
             return null;
 
@@ -1022,7 +1057,7 @@ public sealed class SpeakerEmbeddingEngine
 
     /// <summary>
     /// Copies <paramref name="waveform16k"/> immediately to transfer ownership before queuing onto
-    /// the dedicated serial background worker.
+    /// the dedicated serial background worker. Canceled queued requests complete promptly and drop their PCM copy.
     /// </summary>
     public Task<SpeakerWindowAnalysis?> AnalyzeUtteranceAsync(
         ReadOnlySpan<float> waveform16k,
@@ -1035,7 +1070,7 @@ public sealed class SpeakerEmbeddingEngine
             return Task.FromResult<SpeakerWindowAnalysis?>(null);
 
         float[] ownedCopy = waveform16k.ToArray();
-        return _asyncQueue.EnqueueAsync(() => AnalyzeUtterance(ownedCopy, voicedDurationMs), ct);
+        return _asyncQueue.EnqueueAsync(token => AnalyzeUtteranceCore(ownedCopy, voicedDurationMs, token), ct);
     }
 
     public Task<SpeakerWindowAnalysis?> AnalyzeUtteranceAsync(
@@ -1049,7 +1084,12 @@ public sealed class SpeakerEmbeddingEngine
             return Task.FromResult<SpeakerWindowAnalysis?>(null);
 
         short[] ownedCopy = pcm24kMono.ToArray();
-        return _asyncQueue.EnqueueAsync(() => AnalyzeUtterance(ownedCopy, voicedDurationMs), ct);
+        return _asyncQueue.EnqueueAsync(token =>
+        {
+            token.ThrowIfCancellationRequested();
+            float[] waveform16k = SpeakerEmbeddingMath.Resample24kPcm16To16kFloat(ownedCopy);
+            return AnalyzeUtteranceCore(waveform16k, voicedDurationMs, token);
+        }, ct);
     }
 
     public Task<SpeakerWindowAnalysis?> AnalyzeUtteranceAsync(
@@ -1063,7 +1103,12 @@ public sealed class SpeakerEmbeddingEngine
             return Task.FromResult<SpeakerWindowAnalysis?>(null);
 
         byte[] ownedCopy = pcm24kMonoBytes.ToArray();
-        return _asyncQueue.EnqueueAsync(() => AnalyzeUtterance(ownedCopy, voicedDurationMs), ct);
+        return _asyncQueue.EnqueueAsync(token =>
+        {
+            token.ThrowIfCancellationRequested();
+            float[] waveform16k = SpeakerEmbeddingMath.Resample24kPcm16To16kFloat(ownedCopy);
+            return AnalyzeUtteranceCore(waveform16k, voicedDurationMs, token);
+        }, ct);
     }
 
     internal static List<(int Start, int Length)> ComputeSlidingWindowRanges(
@@ -1076,11 +1121,12 @@ public sealed class SpeakerEmbeddingEngine
         if (totalSamples < windowSamples || windowSamples <= 0 || strideSamples <= 0)
             return ranges;
 
+        int safeStride = Math.Min(strideSamples, windowSamples);
         int start = 0;
         while (start + windowSamples <= totalSamples)
         {
             ranges.Add((start, windowSamples));
-            start += strideSamples;
+            start += safeStride;
         }
 
         if (ranges.Count > 0)
@@ -1103,44 +1149,103 @@ public sealed class SpeakerEmbeddingEngine
 }
 
 /// <summary>
-/// Lightweight FIFO single-writer serial background queue ensuring strict execution ordering
-/// across both synchronous and asynchronous callers without blocking caller locks or thread-pool deadlocks.
+/// Lightweight FIFO single-writer serial background queue with prompt cancellation of queued items
+/// (releasing captured audio delegates immediately), proper <see cref="OperationCanceledException"/>
+/// mapping to canceled tasks, and exception isolation so a failed item never stalls subsequent work.
 /// </summary>
 internal sealed class SerialWorkQueue
 {
-    private readonly object _gate = new();
-    private readonly Queue<Action> _queue = new();
-    private bool _draining;
-
-    public T RunSync<T>(Func<T> work)
+    private abstract class QueuedItem
     {
-        return EnqueueAsync(work, CancellationToken.None).GetAwaiter().GetResult();
+        public abstract void Run();
     }
 
-    public Task<T> EnqueueAsync<T>(Func<T> work, CancellationToken ct = default)
+    private sealed class QueuedItem<T> : QueuedItem
     {
-        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        bool startDrain = false;
-        lock (_gate)
+        private readonly TaskCompletionSource<T> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly CancellationToken _ct;
+        private Func<CancellationToken, T>? _work;
+        private CancellationTokenRegistration _registration;
+        private int _claimed; // 0 = queued, 1 = running or canceled
+
+        public QueuedItem(Func<CancellationToken, T> work, CancellationToken ct)
         {
-            _queue.Enqueue(() =>
+            _work = work;
+            _ct = ct;
+            if (ct.CanBeCanceled)
             {
-                if (ct.IsCancellationRequested)
+                _registration = ct.Register(static state => ((QueuedItem<T>)state!).TryCancelQueued(), this);
+            }
+        }
+
+        public Task<T> Task => _tcs.Task;
+
+        private void TryCancelQueued()
+        {
+            if (Interlocked.CompareExchange(ref _claimed, 1, 0) == 0)
+            {
+                _work = null; // Release captured PCM/state promptly while still queued behind slow work.
+                _registration.Dispose();
+                _tcs.TrySetCanceled(_ct);
+            }
+        }
+
+        public override void Run()
+        {
+            if (Interlocked.CompareExchange(ref _claimed, 1, 0) != 0)
+                return;
+
+            Func<CancellationToken, T>? work = _work;
+            _work = null;
+            try
+            {
+                if (_ct.IsCancellationRequested || work is null)
                 {
-                    tcs.TrySetCanceled(ct);
+                    _tcs.TrySetCanceled(_ct);
                     return;
                 }
 
-                try
-                {
-                    tcs.TrySetResult(work());
-                }
-                catch (Exception ex)
-                {
-                    tcs.TrySetException(ex);
-                }
-            });
+                T result = work(_ct);
+                if (_ct.IsCancellationRequested)
+                    _tcs.TrySetCanceled(_ct);
+                else
+                    _tcs.TrySetResult(result);
+            }
+            catch (OperationCanceledException oce)
+            {
+                _tcs.TrySetCanceled(oce.CancellationToken.CanBeCanceled ? oce.CancellationToken : _ct);
+            }
+            catch (Exception ex)
+            {
+                _tcs.TrySetException(ex);
+            }
+            finally
+            {
+                _registration.Dispose();
+            }
+        }
+    }
 
+    private readonly object _gate = new();
+    private readonly Queue<QueuedItem> _queue = new();
+    private bool _draining;
+
+    public T RunSync<T>(Func<T> work) =>
+        EnqueueAsync(_ => work(), CancellationToken.None).GetAwaiter().GetResult();
+
+    public Task<T> EnqueueAsync<T>(Func<T> work, CancellationToken ct = default) =>
+        EnqueueAsync(_ => work(), ct);
+
+    public Task<T> EnqueueAsync<T>(Func<CancellationToken, T> work, CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested)
+            return Task.FromCanceled<T>(ct);
+
+        var item = new QueuedItem<T>(work, ct);
+        bool startDrain = false;
+        lock (_gate)
+        {
+            _queue.Enqueue(item);
             if (!_draining)
             {
                 _draining = true;
@@ -1151,14 +1256,14 @@ internal sealed class SerialWorkQueue
         if (startDrain)
             _ = Task.Run(Drain);
 
-        return tcs.Task;
+        return item.Task;
     }
 
     private void Drain()
     {
         while (true)
         {
-            Action next;
+            QueuedItem next;
             lock (_gate)
             {
                 if (_queue.Count == 0)
@@ -1169,7 +1274,7 @@ internal sealed class SerialWorkQueue
                 next = _queue.Dequeue();
             }
 
-            next();
+            next.Run();
         }
     }
 }

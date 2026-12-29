@@ -64,37 +64,39 @@ public static class WasapiAudioDeviceBucketResolver
 
     internal static WindowsAudioEndpointMetadata CollectMetadata(MMDevice device)
     {
-        string? endpointId = TryRead(() => device.ID);
+        string? endpointId;
+        try { endpointId = device.ID; }
+        catch { return new WindowsAudioEndpointMetadata(QuerySucceeded: false); }
+
         if (string.IsNullOrWhiteSpace(endpointId))
             return new WindowsAudioEndpointMetadata(QuerySucceeded: false);
 
-        string? instanceId = TryRead(() => device.InstanceId);
+        PropertyStore props;
+        try { props = device.Properties; }
+        catch { return new WindowsAudioEndpointMetadata(QuerySucceeded: false); }
+        if (props is null)
+            return new WindowsAudioEndpointMetadata(QuerySucceeded: false);
+
+        bool criticalReadFailed = false;
+        string? controllerDeviceId = ReadStringPropertyStrict(props, PropertyKeys.PKEY_Device_ControllerDeviceId, ref criticalReadFailed);
+        string? enumeratorName = ReadStringPropertyStrict(props, PkeyDeviceEnumeratorName, ref criticalReadFailed);
+        string? jackSubTypeGuid = ReadStringPropertyStrict(props, PropertyKeys.PKEY_AudioEndpoint_JackSubType, ref criticalReadFailed);
+        uint? rawFormFactor = ReadUIntPropertyStrict(props, PropertyKeys.PKEY_AudioEndpoint_FormFactor, ref criticalReadFailed);
+        if (criticalReadFailed)
+            return new WindowsAudioEndpointMetadata(QuerySucceeded: false);
+
+        string? instanceId = TryRead(() => device.InstanceId) ??
+                             ReadOptionalStringProperty(props, PropertyKeys.PKEY_Device_InstanceId);
         string? friendlyName = TryRead(() => device.FriendlyName);
-        string? deviceFriendlyName = TryRead(() => device.DeviceFriendlyName);
-
-        string? controllerDeviceId = null;
-        string? enumeratorName = null;
-        string? deviceDesc = null;
-        string? jackSubTypeGuid = null;
-        WindowsAudioEndpointFormFactor formFactor = WindowsAudioEndpointFormFactor.Unknown;
-
-        PropertyStore? props = TryRead(() => device.Properties);
-        if (props is not null)
-        {
-            controllerDeviceId = TryReadStringProperty(props, PropertyKeys.PKEY_Device_ControllerDeviceId);
-            enumeratorName = TryReadStringProperty(props, PkeyDeviceEnumeratorName);
-            deviceDesc = TryReadStringProperty(props, PropertyKeys.PKEY_Device_DeviceDesc);
-            jackSubTypeGuid = TryReadStringProperty(props, PropertyKeys.PKEY_AudioEndpoint_JackSubType);
-            if (string.IsNullOrWhiteSpace(instanceId))
-                instanceId = TryReadStringProperty(props, PropertyKeys.PKEY_Device_InstanceId);
-            if (string.IsNullOrWhiteSpace(deviceFriendlyName))
-                deviceFriendlyName = TryReadStringProperty(props, PropertyKeys.PKEY_DeviceInterface_FriendlyName);
-            formFactor = MapFormFactor(TryReadUIntProperty(props, PropertyKeys.PKEY_AudioEndpoint_FormFactor));
-        }
+        string? deviceFriendlyName = TryRead(() => device.DeviceFriendlyName) ??
+                                     ReadOptionalStringProperty(props, PropertyKeys.PKEY_DeviceInterface_FriendlyName);
+        string? deviceDesc = ReadOptionalStringProperty(props, PropertyKeys.PKEY_Device_DeviceDesc);
+        WindowsAudioEndpointFormFactor formFactor = MapFormFactor(rawFormFactor);
 
         string? connectedToDeviceId = null;
         WindowsAudioConnectorType connectorType = WindowsAudioConnectorType.Unknown;
-        TryReadTopologyInfo(device, out connectedToDeviceId, out connectorType);
+        if (!TryReadTopologyInfo(device, out connectedToDeviceId, out connectorType))
+            return new WindowsAudioEndpointMetadata(QuerySucceeded: false);
 
         var pnpAncestors = new List<string>(MaxPnpWalkDepth);
         AppendPnpChain(pnpAncestors, controllerDeviceId);
@@ -117,7 +119,7 @@ public static class WasapiAudioDeviceBucketResolver
             PnpAncestorDeviceIds: pnpAncestors);
     }
 
-    private static void TryReadTopologyInfo(
+    private static bool TryReadTopologyInfo(
         MMDevice device,
         out string? connectedToDeviceId,
         out WindowsAudioConnectorType connectorType)
@@ -129,26 +131,33 @@ public static class WasapiAudioDeviceBucketResolver
         {
             DeviceTopology topology = device.DeviceTopology;
             if (topology is null || topology.ConnectorCount == 0)
-                return;
+                return true;
 
             Connector endpointConnector = topology.GetConnector(0);
             if (endpointConnector is null)
-                return;
+                return true;
 
             if (endpointConnector.IsConnected)
             {
-                connectedToDeviceId = TryRead(() => endpointConnector.ConnectedToDeviceId);
-                Connector? remoteConnector = TryRead(() => endpointConnector.ConnectedTo);
+                connectedToDeviceId = endpointConnector.ConnectedToDeviceId;
+                Connector? remoteConnector = endpointConnector.ConnectedTo;
                 if (remoteConnector is not null)
-                    connectorType = MapConnectorType(TryRead(() => remoteConnector.Type));
+                    connectorType = MapConnectorType(remoteConnector.Type);
             }
 
             if (connectorType == WindowsAudioConnectorType.Unknown)
-                connectorType = MapConnectorType(TryRead(() => endpointConnector.Type));
+                connectorType = MapConnectorType(endpointConnector.Type);
+            return true;
+        }
+        catch (COMException ex) when (unchecked((uint)ex.HResult) == 0x80004002 || unchecked((uint)ex.HResult) == 0x80070490)
+        {
+            // E_NOINTERFACE / E_NOTFOUND: virtual/minimal endpoints may lack a topology interface.
+            return true;
         }
         catch
         {
-            // Topology inspection is best-effort; missing topology stays Unknown (fail-closed for BuiltInMic).
+            // Access denied or unexpected COM failure reading topology -> fail closed.
+            return false;
         }
     }
 
@@ -174,7 +183,7 @@ public static class WasapiAudioDeviceBucketResolver
         _ => WindowsAudioConnectorType.Unknown
     };
 
-    private static string? TryReadStringProperty(PropertyStore props, PropertyKey key)
+    private static string? ReadStringPropertyStrict(PropertyStore props, PropertyKey key, ref bool failed)
     {
         try
         {
@@ -190,11 +199,12 @@ public static class WasapiAudioDeviceBucketResolver
         }
         catch
         {
+            failed = true;
             return null;
         }
     }
 
-    private static uint? TryReadUIntProperty(PropertyStore props, PropertyKey key)
+    private static uint? ReadUIntPropertyStrict(PropertyStore props, PropertyKey key, ref bool failed)
     {
         try
         {
@@ -208,6 +218,27 @@ public static class WasapiAudioDeviceBucketResolver
                 ushort us => us,
                 short s when s >= 0 => (uint)s,
                 _ => null
+            };
+        }
+        catch
+        {
+            failed = true;
+            return null;
+        }
+    }
+
+    private static string? ReadOptionalStringProperty(PropertyStore props, PropertyKey key)
+    {
+        try
+        {
+            if (!props.Contains(key))
+                return null;
+            object? val = props[key].Value;
+            return val switch
+            {
+                string s => s,
+                Guid g => g.ToString("B"),
+                _ => val?.ToString()
             };
         }
         catch
@@ -342,10 +373,10 @@ public sealed class WindowsPrivateSpeakerProfileStorage : ISpeakerProfileFileSto
         string fullPath = Path.GetFullPath(path);
         ValidateParentDirectorySafe(fullPath, createIfMissing: false);
 
-        if (!File.Exists(fullPath))
+        if (!DefaultAtomicSpeakerProfileFileStorage.TryGetExistingFileAttributes(fullPath, out FileAttributes attrs))
             return null;
 
-        RejectReparsePoint(fullPath);
+        RejectReparsePointOrDirectory(fullPath, attrs);
         ValidatePrivateOwnerOnlyFileAcl(fullPath);
         return File.ReadAllBytes(fullPath);
     }
@@ -376,9 +407,9 @@ public sealed class WindowsPrivateSpeakerProfileStorage : ISpeakerProfileFileSto
                 fs.Flush(flushToDisk: true);
             }
 
-            if (File.Exists(fullPath))
+            if (DefaultAtomicSpeakerProfileFileStorage.TryGetExistingFileAttributes(fullPath, out FileAttributes existingAttrs))
             {
-                ReplaceExistingValidatedTarget(tempPath, fullPath);
+                ReplaceExistingValidatedTarget(tempPath, fullPath, existingAttrs);
             }
             else
             {
@@ -386,9 +417,9 @@ public sealed class WindowsPrivateSpeakerProfileStorage : ISpeakerProfileFileSto
                 {
                     File.Move(tempPath, fullPath, overwrite: false);
                 }
-                catch (IOException) when (File.Exists(fullPath))
+                catch (IOException) when (DefaultAtomicSpeakerProfileFileStorage.TryGetExistingFileAttributes(fullPath, out FileAttributes racedAttrs))
                 {
-                    ReplaceExistingValidatedTarget(tempPath, fullPath);
+                    ReplaceExistingValidatedTarget(tempPath, fullPath, racedAttrs);
                 }
             }
 
@@ -400,7 +431,7 @@ public sealed class WindowsPrivateSpeakerProfileStorage : ISpeakerProfileFileSto
             {
                 try
                 {
-                    if (File.Exists(tempPath))
+                    if (DefaultAtomicSpeakerProfileFileStorage.TryGetExistingFileAttributes(tempPath, out _))
                         File.Delete(tempPath);
                 }
                 catch
@@ -414,14 +445,12 @@ public sealed class WindowsPrivateSpeakerProfileStorage : ISpeakerProfileFileSto
     public void DeleteIfExists(string path)
     {
         string fullPath = Path.GetFullPath(path);
-        string? parentDir = Path.GetDirectoryName(fullPath);
-        if (!string.IsNullOrWhiteSpace(parentDir) && Directory.Exists(parentDir))
-            RejectReparsePoint(parentDir);
+        DefaultAtomicSpeakerProfileFileStorage.RejectReparsePointAncestors(fullPath);
 
-        if (!File.Exists(fullPath))
+        if (!DefaultAtomicSpeakerProfileFileStorage.TryGetExistingFileAttributes(fullPath, out FileAttributes attrs))
             return;
 
-        RejectReparsePoint(fullPath);
+        RejectReparsePointOrDirectory(fullPath, attrs);
         try
         {
             File.Delete(fullPath);
@@ -473,9 +502,9 @@ public sealed class WindowsPrivateSpeakerProfileStorage : ISpeakerProfileFileSto
         }
     }
 
-    private static void ReplaceExistingValidatedTarget(string tempPath, string fullPath)
+    private static void ReplaceExistingValidatedTarget(string tempPath, string fullPath, FileAttributes existingAttrs)
     {
-        RejectReparsePoint(fullPath);
+        RejectReparsePointOrDirectory(fullPath, existingAttrs);
         ValidatePrivateOwnerOnlyFileAcl(fullPath);
         File.Replace(tempPath, fullPath, destinationBackupFileName: null, ignoreMetadataErrors: false);
     }
@@ -486,21 +515,20 @@ public sealed class WindowsPrivateSpeakerProfileStorage : ISpeakerProfileFileSto
         if (string.IsNullOrWhiteSpace(parentDir))
             throw new IOException("Speaker profile path has no parent directory.");
 
-        if (Directory.Exists(parentDir))
+        // Validate EVERY existing ancestor directory up to volume root for reparse points.
+        DefaultAtomicSpeakerProfileFileStorage.RejectReparsePointAncestors(fullFilePath);
+
+        if (DefaultAtomicSpeakerProfileFileStorage.TryGetExistingFileAttributes(parentDir, out FileAttributes parentAttrs))
         {
-            RejectReparsePoint(parentDir);
+            if ((parentAttrs & FileAttributes.Directory) == 0)
+                throw new IOException($"Speaker profile parent path is not a directory: {parentDir}");
+            if ((parentAttrs & FileAttributes.ReparsePoint) != 0)
+                throw new UnauthorizedAccessException($"Refusing to access speaker profile reparse point: {parentDir}");
             return parentDir;
         }
 
         if (!createIfMissing)
             return parentDir;
-
-        // Walk upward to verify no existing ancestor is a reparse point before creating missing segments.
-        string? ancestor = parentDir;
-        while (!string.IsNullOrEmpty(ancestor) && !Directory.Exists(ancestor))
-            ancestor = Path.GetDirectoryName(ancestor);
-        if (!string.IsNullOrEmpty(ancestor))
-            RejectReparsePoint(ancestor);
 
         // Apply owner-only DirectorySecurity ONLY when creating a brand-new dedicated directory
         // (never mutate ACLs on pre-existing shared directories like %TEMP% or %LocalAppData%).
@@ -509,8 +537,14 @@ public sealed class WindowsPrivateSpeakerProfileStorage : ISpeakerProfileFileSto
         else
             Directory.CreateDirectory(parentDir);
 
-        RejectReparsePoint(parentDir);
+        DefaultAtomicSpeakerProfileFileStorage.RejectReparsePointAncestors(fullFilePath);
         return parentDir;
+    }
+
+    private static void RejectReparsePointOrDirectory(string path, FileAttributes attrs)
+    {
+        if ((attrs & FileAttributes.ReparsePoint) != 0 || (attrs & FileAttributes.Directory) != 0)
+            throw new UnauthorizedAccessException($"Refusing to access speaker profile reparse point or directory: {path}");
     }
 
     private static bool IsDedicatedPrivateDirectoryCandidate(string dirPath)
@@ -529,13 +563,6 @@ public sealed class WindowsPrivateSpeakerProfileStorage : ISpeakerProfileFileSto
         return !string.Equals(full, tempRoot, StringComparison.OrdinalIgnoreCase) &&
                !string.Equals(full, localAppData, StringComparison.OrdinalIgnoreCase) &&
                !string.Equals(full, userProfile, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static void RejectReparsePoint(string path)
-    {
-        FileAttributes attrs = File.GetAttributes(path);
-        if ((attrs & FileAttributes.ReparsePoint) != 0)
-            throw new UnauthorizedAccessException($"Refusing to access speaker profile reparse point: {path}");
     }
 
     private static void ValidatePrivateOwnerOnlyFileAcl(string fullPath)

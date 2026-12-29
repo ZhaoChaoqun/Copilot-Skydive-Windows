@@ -265,30 +265,102 @@ internal static class V161SpeakerEmbeddingAndProfileTests
             unavail.AnalyzeUtterance(new float[32_000], voicedDurationMs: 2_000) is null,
             "v1.61 #136: Default SpeakerEmbeddingEngine degrades cleanly with IsAvailable == false");
 
-        // 2. IsAvailable never blocks while inferenceLock is held
+        // 2. IsAvailable never blocks while inferenceLock is held (strictly verified BEFORE releasing gate!)
         using var entered = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
         float[] embOwner = MakeUnitEmbedding(0);
         var blockingBackend = new ClosureSpeakerEmbeddingBackend(_ =>
         {
             entered.Set();
-            release.Wait(TimeSpan.FromSeconds(5));
+            release.Wait();
             return embOwner;
         });
         var blockingEngine = new SpeakerEmbeddingEngine(blockingBackend);
         Task<SpeakerWindowAnalysis?> bg = blockingEngine.AnalyzeUtteranceAsync(new float[16_000], voicedDurationMs: 1_000);
         bool enteredOk = entered.Wait(TimeSpan.FromSeconds(3));
-        bool availableWhileBusy = blockingEngine.IsAvailable;
-        release.Set();
-        SpeakerWindowAnalysis? bgResult = await bg;
-        check(enteredOk && availableWhileBusy && bgResult is { WindowCount: 1, HasCompleteWindowCoverage: true },
-            "v1.61 #136: SpeakerEmbeddingEngine.IsAvailable is non-blocking during active inference");
+        bool availableWhileBusy = false;
+        bool probeCompletedWhileHeld = false;
+        bool workerStillBlockedBeforeRelease = false;
+        bool queuedCancelPrompt = false;
+        try
+        {
+            Task<bool> probeTask = Task.Run(() => blockingEngine.IsAvailable);
+            probeCompletedWhileHeld = probeTask.Wait(TimeSpan.FromMilliseconds(500));
+            if (probeCompletedWhileHeld)
+                availableWhileBusy = probeTask.Result;
 
-        // 3. Sliding-window boundaries: 1999ms = single pass; 2000ms (2.0s) = 2 windows with tail alignment detecting late speaker switch!
+            // Queued task B canceled while task A holds the serial worker MUST cancel immediately (never wait for A)!
+            using var cancelQueuedCts = new CancellationTokenSource();
+            Task<SpeakerWindowAnalysis?> queuedB = blockingEngine.AnalyzeUtteranceAsync(new float[16_000], voicedDurationMs: 1_000, ct: cancelQueuedCts.Token);
+            cancelQueuedCts.Cancel();
+            bool canceledFast = false;
+            try
+            {
+                await queuedB.WaitAsync(TimeSpan.FromMilliseconds(500));
+            }
+            catch (OperationCanceledException)
+            {
+                canceledFast = true;
+            }
+            queuedCancelPrompt = canceledFast && queuedB.IsCanceled;
+            workerStillBlockedBeforeRelease = !bg.IsCompleted;
+        }
+        finally
+        {
+            release.Set();
+        }
+        SpeakerWindowAnalysis? bgResult = await bg;
+        check(
+            enteredOk && probeCompletedWhileHeld && availableWhileBusy && workerStillBlockedBeforeRelease && queuedCancelPrompt &&
+            bgResult is { WindowCount: 1, HasCompleteWindowCoverage: true },
+            "v1.61 #136: IsAvailable is truly non-blocking during inference and queued canceled async requests cancel immediately");
+
+        // 2b. Mid-window cancellation cancels cleanly (never returns a valid result or faults) and failed task never stalls next task!
+        using var midWindowCts = new CancellationTokenSource();
+        int midWindowCalls = 0;
+        var midCancelEngine = new SpeakerEmbeddingEngine(new ClosureSpeakerEmbeddingBackend(_ =>
+        {
+            midWindowCalls++;
+            if (midWindowCalls == 1)
+                midWindowCts.Cancel();
+            return embOwner;
+        }));
+        bool midWindowCanceled = false;
+        try
+        {
+            _ = await midCancelEngine.AnalyzeUtteranceAsync(new float[48_000], voicedDurationMs: 3_000, ct: midWindowCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            midWindowCanceled = true;
+        }
+
+        int faultCalls = 0;
+        var faultRecoveryEngine = new SpeakerEmbeddingEngine(new ClosureSpeakerEmbeddingBackend(_ =>
+        {
+            if (++faultCalls == 1)
+                throw new InvalidOperationException("Simulated backend fault");
+            return embOwner;
+        }));
+        bool firstFaulted = false;
+        try
+        {
+            _ = await faultRecoveryEngine.AnalyzeUtteranceAsync(new float[16_000], voicedDurationMs: 1_000);
+        }
+        catch (InvalidOperationException)
+        {
+            firstFaulted = true;
+        }
+        SpeakerWindowAnalysis? secondAfterFault = await faultRecoveryEngine.AnalyzeUtteranceAsync(new float[16_000], voicedDurationMs: 1_000);
+        check(
+            midWindowCanceled && midWindowCalls == 1 && firstFaulted && secondAfterFault is { WindowCount: 1 },
+            "v1.61 #136: Mid-window cancellation halts remaining windows cleanly and backend faults never stall subsequent queued work");
+
+        // 3. Sliding-window boundaries: 1999ms = single pass; 2000ms (2.0s) = 2 windows with tail alignment detecting late speaker switch;
+        //    inflated VAD > audioDurationMs is rejected as unverified & clamped; custom stride > windowDuration is clamped <= windowDuration!
         float[] embOther = MakeUnitEmbedding(1);
         var switchBackend = new ClosureSpeakerEmbeddingBackend(wave =>
         {
-            // Mean amplitude identifies speaker A (> 0.3) vs speaker B (< -0.3)
             double sum = 0;
             for (int i = 0; i < wave.Length; i++) sum += wave[i];
             return (sum / wave.Length) >= 0 ? embOwner : embOther;
@@ -302,13 +374,21 @@ internal static class V161SpeakerEmbeddingAndProfileTests
         SpeakerWindowAnalysis? under2s = engine.AnalyzeUtterance(wave2s, voicedDurationMs: 1_999);
         SpeakerWindowAnalysis? exact2s = engine.AnalyzeUtterance(wave2s, voicedDurationMs: 2_000);
         SpeakerWindowAnalysis? omittedVad = engine.AnalyzeUtterance(wave2s, voicedDurationMs: null);
+        // 1.0s waveform claiming 2000ms VAD MUST NOT report verified 2000ms!
+        SpeakerWindowAnalysis? inflatedVad = engine.AnalyzeUtterance(new float[16_000], voicedDurationMs: 2_000);
+        // Contradictory manual SpeakerWindowAnalysis (1 of 3 windows) MUST auto-force HasCompleteWindowCoverage = false!
+        var contradictory = new SpeakerWindowAnalysis(embOwner, windowCount: 1, expectedWindowCount: 3, voicedDurationMs: 2_000, audioDurationMs: 2_000);
+        var wideStrideCfg = new SpeakerEmbeddingEngine.Configuration(windowDurationSeconds: 1.5, windowStrideSeconds: 3.0);
 
         check(
             under2s is { WindowCount: 1, ExpectedWindowCount: 1, IsMixedSpeaker: false, HasVerifiedVoicedDuration: true, VoicedDurationMs: 1_999 } &&
             exact2s is { WindowCount: 2, ExpectedWindowCount: 2, HasCompleteWindowCoverage: true, IsMixedSpeaker: true, OverlapDetected: true } &&
             exact2s.MinAdjacentCosine < 0.35f &&
-            omittedVad is { VoicedDurationMs: 0, HasVerifiedVoicedDuration: false, IsMixedSpeaker: true, AudioDurationMs: 2_000 },
-            "v1.61 #136: Sliding window activates at 2000ms with tail coverage, detects mixed speech, and marks omitted VAD unverified");
+            omittedVad is { VoicedDurationMs: 0, HasVerifiedVoicedDuration: false, IsMixedSpeaker: true, AudioDurationMs: 2_000 } &&
+            inflatedVad is { HasVerifiedVoicedDuration: false, VoicedDurationMs: 1_000, AudioDurationMs: 1_000 } &&
+            !contradictory.HasCompleteWindowCoverage &&
+            wideStrideCfg.WindowStrideSeconds <= wideStrideCfg.WindowDurationSeconds,
+            "v1.61 #136: Sliding window enforces 2000ms tail coverage, rejects inflated VAD & contradictory counts, and clamps stride <= window");
 
         // 4. Failed middle window must NEVER bridge slots (0, 2) and must set HasCompleteWindowCoverage = false!
         int callIdx = 0;
@@ -376,22 +456,47 @@ internal static class V161SpeakerEmbeddingAndProfileTests
             EnumeratorName: "HDAUDIO",
             FormFactor: WindowsAudioEndpointFormFactor.Microphone,
             ConnectorType: WindowsAudioConnectorType.Unknown));
+        // Codex R1 P1 #4: SoftwareFixed + Headset + generic KSNODETYPE_MICROPHONE MUST fail closed to Unknown!
+        var onboardConflictingHeadset = AudioDeviceBucket.ClassifyWindowsEndpoint(new WindowsAudioEndpointMetadata(
+            QuerySucceeded: true,
+            EndpointId: "{0.0.1.00000000}.{conflict}",
+            ControllerDeviceId: @"HDAUDIO\FUNC_01&VEN_10EC\4&5678",
+            EnumeratorName: "HDAUDIO",
+            FormFactor: WindowsAudioEndpointFormFactor.Headset,
+            JackSubTypeGuid: "{DFF21BE1-F70F-11D0-B917-00A0C9223196}",
+            ConnectorType: WindowsAudioConnectorType.SoftwareFixed));
         check(
             builtIn == AudioDeviceBucket.BuiltInMic &&
             builtIn.BucketKey == "built_in_mic" &&
             onboardExternalJack.Kind == AudioDeviceBucketKind.VirtualOrOther &&
-            onboardMissingConnector.IsUnknown,
-            "v1.61 #136: BuiltInMic requires onboard bus + mic + internal connector; external 3.5mm jack isolates & missing connector fails closed");
+            onboardMissingConnector.IsUnknown &&
+            onboardConflictingHeadset.IsUnknown,
+            "v1.61 #136: BuiltInMic requires onboard bus + non-conflicting mic + PhysicalInternal; SoftwareFixed/Headset/missing fail closed");
 
-        // 3. Bluetooth HFP beats USB even when connected via a Bluetooth USB dongle!
+        // 3. Bluetooth HFP beats USB dongle; USB serial containing '00001108' stays ExternalUsb; BTHLE without HFP fails closed to Unknown!
         var btDongle = AudioDeviceBucket.ClassifyWindowsEndpoint(new WindowsAudioEndpointMetadata(
             QuerySucceeded: true,
             EndpointId: "{0.0.1.00000000}.{airpods}",
             EnumeratorName: "BTHHFENUM",
             FormFactor: WindowsAudioEndpointFormFactor.Headset,
             PnpAncestorDeviceIds: [@"BTHHFENUM\BthHFPAudio\8&111", @"USB\VID_8087&PID_0033\5&222"]));
-        check(btDongle == AudioDeviceBucket.BluetoothHfp && btDongle.BucketKey == "bluetooth_hfp",
-            "v1.61 #136: Bluetooth HFP over USB dongle classifies as BluetoothHfp, never ExternalUsb");
+        var usbWith1108Serial = AudioDeviceBucket.ClassifyWindowsEndpoint(new WindowsAudioEndpointMetadata(
+            QuerySucceeded: true,
+            EndpointId: "{0.0.1.00000000}.{usb1108}",
+            ControllerDeviceId: @"USB\VID_0BDA&PID_402E\000011089999",
+            EnumeratorName: "USB",
+            FormFactor: WindowsAudioEndpointFormFactor.Microphone));
+        var bthLeHeadsetNoHfp = AudioDeviceBucket.ClassifyWindowsEndpoint(new WindowsAudioEndpointMetadata(
+            QuerySucceeded: true,
+            EndpointId: "{0.0.1.00000000}.{bthle}",
+            EnumeratorName: "BTHLE",
+            FormFactor: WindowsAudioEndpointFormFactor.Headset,
+            PnpAncestorDeviceIds: [@"BTHLE\DEV_AABBCC\7&1", @"USB\VID_8087&PID_0033\5&222"]));
+        check(
+            btDongle == AudioDeviceBucket.BluetoothHfp && btDongle.BucketKey == "bluetooth_hfp" &&
+            usbWith1108Serial.Kind == AudioDeviceBucketKind.ExternalUsb &&
+            bthLeHeadsetNoHfp.IsUnknown,
+            "v1.61 #136: Bluetooth HFP beats USB dongle, USB serial '00001108' stays ExternalUsb, and unconfirmed BTHLE fails closed to Unknown");
 
         // 4. Two USB mics with identical FriendlyName but different EndpointIds get distinct hashed ExternalUsb buckets
         var usbA = AudioDeviceBucket.ClassifyWindowsEndpoint(new WindowsAudioEndpointMetadata(
@@ -425,17 +530,23 @@ internal static class V161SpeakerEmbeddingAndProfileTests
     private sealed class ControlledTestStorage : ISpeakerProfileFileStorage
     {
         public byte[]? Bytes { get; set; }
+        public bool FailRead { get; set; }
         public bool FailWrite { get; set; }
         public bool FailDelete { get; set; }
         public ManualResetEventSlim? WriteEntered { get; set; }
         public ManualResetEventSlim? AllowWriteFinish { get; set; }
 
-        public byte[]? ReadAllBytesIfExists(string path) => Bytes is null ? null : (byte[])Bytes.Clone();
+        public byte[]? ReadAllBytesIfExists(string path)
+        {
+            if (FailRead)
+                throw new IOException("Simulated locked file read failure");
+            return Bytes is null ? null : (byte[])Bytes.Clone();
+        }
 
         public void WriteAtomicPrivate(string path, byte[] payload)
         {
             WriteEntered?.Set();
-            AllowWriteFinish?.Wait(TimeSpan.FromSeconds(5));
+            AllowWriteFinish?.Wait();
             if (FailWrite)
                 throw new IOException("Simulated disk flush failure");
             Bytes = (byte[])payload.Clone();
@@ -565,7 +676,8 @@ internal static class V161SpeakerEmbeddingAndProfileTests
                 extremeCfg.AutoEnrollMinSnrDb == 15.0,
                 "v1.61 #136: Configuration clamps extreme thresholds and preserves non-weakening hard safety floors");
 
-            // 7. Concurrent Score() NEVER blocks during slow disk write, disk failure preserves memory, and Clear* generation fences late candidates!
+            // 7. Concurrent Score() NEVER blocks during slow disk write (verified strictly while gate is held!),
+            //    disk failure preserves memory, and Clear* generation fences late candidates!
             var fakeStorage = new ControlledTestStorage
             {
                 WriteEntered = new ManualResetEventSlim(false),
@@ -573,21 +685,89 @@ internal static class V161SpeakerEmbeddingAndProfileTests
             };
             string fakePath = Path.Combine(tempDir, "controlled.json");
             var controlled = new SpeakerProfileStore(fakePath, loadFromDisk: false, storage: fakeStorage);
-            // Seed initial bucket synchronously
             fakeStorage.AllowWriteFinish.Set();
             check(controlled.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BuiltInMic),
                 "v1.61 #136: Controlled store initial enrollment succeeds");
 
-            // Pause next write and verify Score() returns immediately without stalling on disk I/O
+            // Pause next write and strictly assert Score() finishes while slowEnroll is STILL blocked on disk I/O!
             fakeStorage.WriteEntered.Reset();
             fakeStorage.AllowWriteFinish.Reset();
             Task<bool> slowEnroll = Task.Run(() => controlled.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BluetoothHfp));
             bool enteredWrite = fakeStorage.WriteEntered.Wait(TimeSpan.FromSeconds(3));
-            SpeakerMatchResult scoreDuringWrite = controlled.Score(ownerA, AudioDeviceBucket.BuiltInMic, 1_500);
-            fakeStorage.AllowWriteFinish.Set();
+            SpeakerMatchResult? scoreDuringWrite = null;
+            bool scoreCompletedWhileWriteHeld = false;
+            bool writeStillBlockedBeforeRelease = false;
+            try
+            {
+                Task<SpeakerMatchResult> scoreTask = Task.Run(() => controlled.Score(ownerA, AudioDeviceBucket.BuiltInMic, 1_500));
+                scoreCompletedWhileWriteHeld = scoreTask.Wait(TimeSpan.FromMilliseconds(500));
+                if (scoreCompletedWhileWriteHeld)
+                    scoreDuringWrite = scoreTask.Result;
+                writeStillBlockedBeforeRelease = !slowEnroll.IsCompleted;
+            }
+            finally
+            {
+                fakeStorage.AllowWriteFinish.Set();
+            }
             bool slowEnrollOk = await slowEnroll;
-            check(enteredWrite && scoreDuringWrite.SpeakerLabel == SpeakerLabel.Owner && scoreDuringWrite.Confidence == SpeakerMatchConfidence.High && slowEnrollOk,
-                "v1.61 #136: Score() stays completely lock-free of disk I/O while a write is blocked");
+            check(
+                enteredWrite && scoreCompletedWhileWriteHeld && writeStillBlockedBeforeRelease &&
+                scoreDuringWrite is { SpeakerLabel.Kind: SpeakerLabelKind.Owner, Confidence: SpeakerMatchConfidence.High } &&
+                slowEnrollOk,
+                "v1.61 #136: Score() completes strictly lock-free of disk I/O while a write remains blocked");
+
+            // 8. Codex R1 P2: Mutating GetOwnerPrototypes()[0].Embedding NEVER mutates store scoring or saved JSON!
+            float[] returnedVec = controlled.GetOwnerPrototypes(AudioDeviceBucket.BuiltInMic)[0].Embedding;
+            returnedVec[0] = -999.0f;
+            SpeakerMatchResult afterCallerMutation = controlled.Score(ownerA, AudioDeviceBucket.BuiltInMic, 1_500);
+            check(
+                afterCallerMutation is { SpeakerLabel.Kind: SpeakerLabelKind.Owner, Confidence: SpeakerMatchConfidence.High } &&
+                controlled.GetOwnerPrototypes(AudioDeviceBucket.BuiltInMic)[0].Embedding[0] > 0.99f,
+                "v1.61 #136: Mutating returned prototype Embedding arrays cannot alter internal store state");
+
+            // 9. Codex R1 P1 #1: Same-path instances A and B share authoritative state/generation (A.ClearAll blocks B.Save resurrection & A/B enrolls never clobber!)
+            string sharedPath = Path.Combine(tempDir, "shared-instances.json");
+            var instA = new SpeakerProfileStore(sharedPath, loadFromDisk: false);
+            check(instA.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BuiltInMic),
+                "v1.61 #136: Shared-path instance A initial enroll succeeds");
+            var instB = new SpeakerProfileStore(sharedPath, loadFromDisk: true);
+            bool bEnrollPreservesA = instB.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BluetoothHfp) &&
+                                     instA.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
+                                     instA.IsCalibrated(AudioDeviceBucket.BluetoothHfp);
+            bool aCleared = instA.ClearAllProfiles();
+            bool bSeesClear = !instB.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
+                              !instB.IsCalibrated(AudioDeviceBucket.BluetoothHfp) &&
+                              instB.CurrentProfileGeneration == instA.CurrentProfileGeneration;
+            bool bStaleSaveRejected = false;
+            try { instB.Save(); }
+            catch (InvalidOperationException) { bStaleSaveRejected = true; }
+            check(
+                bEnrollPreservesA && aCleared && bSeesClear && bStaleSaveRejected && !File.Exists(sharedPath),
+                "v1.61 #136: Same-path instances preserve concurrent buckets and reject stale Save() resurrection after ClearAllProfiles");
+
+            // 10. Codex R1 P1 #2: Initial load failure (locked file) refuses destructive overwrite/delete until unlock reload succeeds!
+            var lockedStorage = new ControlledTestStorage();
+            string lockedPath = Path.Combine(tempDir, "locked-load.json");
+            var seedStore = new SpeakerProfileStore(lockedPath, loadFromDisk: false, storage: lockedStorage);
+            seedStore.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BuiltInMic);
+            // Simulate another process locking the file while a fresh store starts up
+            var lockedStorage2 = new ControlledTestStorage { Bytes = (byte[])lockedStorage.Bytes!.Clone(), FailRead = true };
+            var failedStartStore = new SpeakerProfileStore(lockedPath, loadFromDisk: true, storage: lockedStorage2);
+            bool blockedWhileLocked =
+                failedStartStore.HasLoadFailure &&
+                !failedStartStore.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
+                !failedStartStore.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BluetoothHfp) &&
+                !failedStartStore.ClearProfiles(AudioDeviceBucket.BluetoothHfp) &&
+                lockedStorage2.Bytes is not null;
+            // Once lock clears, partial ClearProfiles(nonexistent) or Enroll reloads BuiltInMic safely instead of wiping it!
+            lockedStorage2.FailRead = false;
+            bool clearedNonexistentAfterUnlock = failedStartStore.ClearProfiles(AudioDeviceBucket.ExternalUsb("other"));
+            bool preservedBuiltInAfterUnlock =
+                !failedStartStore.HasLoadFailure &&
+                failedStartStore.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
+                lockedStorage2.Bytes is not null;
+            check(blockedWhileLocked && clearedNonexistentAfterUnlock && preservedBuiltInAfterUnlock,
+                "v1.61 #136: Startup load failure blocks destructive overwrite/delete and reloads authoritative disk profiles once readable");
 
             // Simulated disk write failure & delete failure preserve disk/memory parity honestly
             fakeStorage.FailWrite = true;

@@ -63,8 +63,15 @@ public sealed class AudioCaptureEngine
         _chunkSourceOverride = chunkSourceOverride;
     }
 
+    private readonly object _deviceStateGate = new();
+    private AudioDeviceBucket _activeDeviceBucket = AudioDeviceBucket.Unknown;
+
     public string? ActiveDeviceName { get; private set; }
-    public AudioDeviceBucket ActiveDeviceBucket { get; private set; } = AudioDeviceBucket.Unknown;
+    public AudioDeviceBucket ActiveDeviceBucket
+    {
+        get { lock (_deviceStateGate) return _activeDeviceBucket; }
+        private set { lock (_deviceStateGate) _activeDeviceBucket = value; }
+    }
     public string? NativeFormatSummary { get; private set; }
 
     /// <summary>Raised once per 40ms chunk with normalized (Rms, Peak) in [0.0, 1.0] for HUD orb reactivity.</summary>
@@ -138,16 +145,19 @@ public sealed class AudioCaptureEngine
 
         while (!ct.IsCancellationRequested)
         {
+            ActiveDeviceBucket = AudioDeviceBucket.Unknown;
             MMDevice device;
             WasapiCapture capture;
+            AudioDeviceBucket resolvedBucket;
 
             try
             {
-                (device, capture) = OpenDefaultSharedCapture();
+                (device, capture, resolvedBucket) = OpenDefaultSharedCapture();
             }
             catch (COMException ex) when (unchecked((uint)ex.HResult) == AudclntEDeviceInvalidated &&
                                           hotPlugRetries < MaxHotPlugRetries && !ct.IsCancellationRequested)
             {
+                ActiveDeviceBucket = AudioDeviceBucket.Unknown;
                 hotPlugRetries++;
                 DiagnosticMessage?.Invoke("麦克风设备发生变化，正在重新连接到默认输入设备。");
                 await Task.Delay(HotPlugRetryDelayMs, ct).ConfigureAwait(false);
@@ -155,6 +165,7 @@ public sealed class AudioCaptureEngine
             }
             catch (Exception ex) when (ex is COMException or UnauthorizedAccessException)
             {
+                ActiveDeviceBucket = AudioDeviceBucket.Unknown;
                 throw DeviceError(ex.HResult);
             }
 
@@ -263,25 +274,30 @@ public sealed class AudioCaptureEngine
             {
                 ct.ThrowIfCancellationRequested();
                 capture.StartRecording();
+                ActiveDeviceBucket = resolvedBucket;
             }
             catch (COMException ex) when (unchecked((uint)ex.HResult) == AudclntEDeviceInvalidated &&
                                           hotPlugRetries < MaxHotPlugRetries && !ct.IsCancellationRequested)
             {
+                ActiveDeviceBucket = AudioDeviceBucket.Unknown;
                 startFailedHotPlug = true;
             }
             catch (Exception ex) when (ex is COMException or UnauthorizedAccessException)
             {
+                ActiveDeviceBucket = AudioDeviceBucket.Unknown;
                 SafeDisposeCapture(capture, device);
                 throw DeviceError(ex.HResult);
             }
             catch
             {
+                ActiveDeviceBucket = AudioDeviceBucket.Unknown;
                 SafeDisposeCapture(capture, device);
                 throw;
             }
 
             if (startFailedHotPlug)
             {
+                ActiveDeviceBucket = AudioDeviceBucket.Unknown;
                 SafeDisposeCapture(capture, device);
                 hotPlugRetries++;
                 DiagnosticMessage?.Invoke("麦克风设备发生变化，正在重新连接到默认输入设备。");
@@ -323,6 +339,7 @@ public sealed class AudioCaptureEngine
                 cancelReg.Dispose();
                 SafeDisposeCapture(capture, device);
                 channel.Writer.TryComplete();
+                ActiveDeviceBucket = AudioDeviceBucket.Unknown;
                 LevelChanged?.Invoke(0, 0);
             }
 
@@ -335,6 +352,7 @@ public sealed class AudioCaptureEngine
 
             if (isDeviceInvalidated && hotPlugRetries < MaxHotPlugRetries)
             {
+                ActiveDeviceBucket = AudioDeviceBucket.Unknown;
                 hotPlugRetries++;
                 DiagnosticMessage?.Invoke("麦克风设备已断开或切换，正在重试默认输入设备。");
                 await Task.Delay(HotPlugRetryDelayMs, ct).ConfigureAwait(false);
@@ -345,7 +363,7 @@ public sealed class AudioCaptureEngine
         }
     }
 
-    private (MMDevice Device, WasapiCapture Capture) OpenDefaultSharedCapture()
+    private (MMDevice Device, WasapiCapture Capture, AudioDeviceBucket ResolvedBucket) OpenDefaultSharedCapture()
     {
         using var enumerator = new MMDeviceEnumerator();
         MMDevice device = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console);
@@ -353,14 +371,14 @@ public sealed class AudioCaptureEngine
         {
             try { ActiveDeviceName = device.FriendlyName; }
             catch { ActiveDeviceName = null; }
-            ActiveDeviceBucket = WasapiAudioDeviceBucketResolver.ResolveFromDevice(device);
+            AudioDeviceBucket resolvedBucket = WasapiAudioDeviceBucketResolver.ResolveFromDevice(device);
 
             // Shared mode at the device's native WaveFormat avoids 0x88890008 on 48kHz / multi-channel mics.
             var capture = new WasapiCapture(device, useEventSync: true, audioBufferMillisecondsLength: ChunkMs)
             {
                 ShareMode = AudioClientShareMode.Shared
             };
-            return (device, capture);
+            return (device, capture, resolvedBucket);
         }
         catch
         {
