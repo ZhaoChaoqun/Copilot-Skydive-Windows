@@ -1572,7 +1572,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 lock (_stateLock)
                     if (_connectionGeneration != clearGeneration)
                         return;
-                await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct, clearGeneration, slot.Gate).ConfigureAwait(false);
+                await SendDirectControlAsync("""{"type":"input_audio_buffer.clear"}""", ct, clearGeneration, slot.Gate).ConfigureAwait(false);
             }
         }
         finally
@@ -2940,6 +2940,21 @@ public sealed partial class PersistentVoiceClient : IDisposable
             }
         }
 
+        if (_turnDetectionMode == AzureTurnDetectionMode.ManualCommit &&
+            (type == "error" || type.StartsWith(TranscriptPrefix, StringComparison.Ordinal)))
+        {
+            lock (_stateLock)
+            {
+                if (_manualSender.Thread == Environment.CurrentManagedThreadId && _manualSender.Batch is { } batch)
+                {
+                    (batch.Replies ??= []).Add(rawJson);
+                    if (type != "error") return false;
+                    var (code, message) = ExtractErrorInfo(root, "Azure transcription error");
+                    return !IsCommitError(code, message);
+                }
+            }
+        }
+
         if (type == "session.created")
         {
             TouchActivity();
@@ -4072,7 +4087,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     lock (_stateLock)
                         sameGen = _connectionGeneration == muteClearGen && Volatile.Read(ref _stopped) == 0;
                     if (sameGen)
-                        await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", CancellationToken.None, muteClearGen, clearSlot.Gate).ConfigureAwait(false);
+                        await SendDirectControlAsync("""{"type":"input_audio_buffer.clear"}""", CancellationToken.None, muteClearGen, clearSlot.Gate).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (IsDirectTransportFailure(ex))
                 {
@@ -5450,7 +5465,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         ex is WebSocketException or IOException or ObjectDisposedException or OperationCanceledException;
 
     private async Task SendRawJsonDirectAsync(string json, CancellationToken ct, ulong? expectedGeneration = null,
-        TaskCompletionSource? manualGate = null)
+        ManualBatch? manual = null)
     {
         if (_outboundSenderOverride is not null)
         {
@@ -5459,10 +5474,13 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 _outboundSenderOverride(json);
                 return;
             }
-            ArgumentNullException.ThrowIfNull(manualGate);
+            ArgumentNullException.ThrowIfNull(manual);
             lock (_stateLock)
+            {
                 if (_activeConnectionGeneration != manualGeneration || Volatile.Read(ref _stopped) != 0)
                     throw new InvalidOperationException("The manual transcription connection changed before dispatch.");
+                _manualSender = (Environment.CurrentManagedThreadId, manual);
+            }
             bool sent = false;
             try
             {
@@ -5472,8 +5490,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
             }
             finally
             {
+                lock (_stateLock)
+                    _manualSender = default;
                 if (!sent)
-                    IsolateManualSender(manualGeneration, manualGate);
+                    IsolateManualSender(manualGeneration, manual.Gate);
             }
             return;
         }
@@ -5510,14 +5530,14 @@ public sealed partial class PersistentVoiceClient : IDisposable
     }
 
     private Task SendAudioAppendDirectAsync(byte[] pcmBytes, CancellationToken ct, ulong? expectedGeneration = null,
-        TaskCompletionSource? manualGate = null)
+        ManualBatch? manual = null)
     {
         string json = JsonSerializer.Serialize(new
         {
             type = "input_audio_buffer.append",
             audio = Convert.ToBase64String(pcmBytes)
         });
-        return SendRawJsonDirectAsync(json, ct, expectedGeneration, manualGate);
+        return SendRawJsonDirectAsync(json, ct, expectedGeneration, manual);
     }
 
     private async Task SendCommitDirectAsync(
@@ -5568,7 +5588,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             double sendTimeoutSec = _commitFinalTimeoutSeconds > 0.0 ? _commitFinalTimeoutSeconds : 10.0;
             using var commitSendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             commitSendCts.CancelAfter(TimeSpan.FromSeconds(sendTimeoutSec));
-            await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.commit"}""", commitSendCts.Token, expectedGeneration, manual?.Gate).ConfigureAwait(false);
+            await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.commit"}""", commitSendCts.Token, expectedGeneration, manual).ConfigureAwait(false);
         }
         catch
         {
@@ -5849,7 +5869,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         SetConnectionState(VoiceConnectionState.Ready, expectedConnection: manualGeneration);
         if (manualGeneration.HasValue)
         {
-            FlushManualSetup(manualGeneration);
+            _ = FlushManualSetupAsync(manualGeneration.Value);
             lock (_stateLock)
                 if (IsEventGenerationStaleLocked(manualGeneration) || ConnectionState != VoiceConnectionState.Ready)
                     return;

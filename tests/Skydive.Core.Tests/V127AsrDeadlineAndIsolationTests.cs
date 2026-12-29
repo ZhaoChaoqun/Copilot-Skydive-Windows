@@ -32,6 +32,8 @@ public static class V127AsrDeadlineAndIsolationTests
         await TestManualReconnectOwnershipAsync(check);
         await TestManualHandshakeReentryAsync(check);
         await TestManualNotificationReentryAsync(check);
+        await TestManualInlineReceiptsAsync(check);
+        await TestQueuedManualDeadlineAsync(check);
         await TestManualRecoveryOwnershipAsync(check);
         await TestRetiredManualAckAsync(check);
         await TestManualCommitCapacityAsync(check);
@@ -620,6 +622,82 @@ public static class V127AsrDeadlineAndIsolationTests
                   (callback == "stopped" ? appends == 2 : updates == (callback == "recovery" ? 3 : 2)),
                 $"Manual {callback} notification allows a synchronous next write after freeing the sender");
         }
+    }
+
+    private static async Task TestManualInlineReceiptsAsync(Action<bool, string> check)
+    {
+        foreach (bool failed in new[] { false, true })
+        {
+            Action? respond = null;
+            Task? next = null;
+            bool stopped = false, delivered = false;
+            using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+                outboundSenderOverride: json =>
+                {
+                    if (json.Contains("input_audio_buffer.commit", StringComparison.Ordinal)) respond!();
+                });
+            respond = () =>
+            {
+                client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"a"}""");
+                client.HandleServerEventJson(failed
+                    ? """{"type":"conversation.item.input_audio_transcription.failed","item_id":"a","error":{"message":"failed"}}"""
+                    : """{"type":"conversation.item.input_audio_transcription.completed","item_id":"a","transcript":"first"}""");
+            };
+            void Reenter(Task write)
+            {
+                next = write;
+                delivered = write.Wait(TimeSpan.FromSeconds(1)) && stopped;
+            }
+            client.SpeechStopped += (_, _, _) => stopped = true;
+            client.SpeechDiscarded += (_, reason) =>
+            {
+                if (reason == SpeechDiscardReason.ServerError) Reenter(client.ConnectDirectAsync());
+            };
+            client.CompletedTranscriptReceived += (_, _, _) => Reenter(client.AppendAudioPcm16Async(new byte[4800]));
+            await client.ConnectDirectAsync();
+            client.HandleServerEventJson("""{"type":"session.updated"}""");
+            await client.AppendAudioPcm16Async(new byte[4800]);
+            await client.CommitAudioBufferAsync();
+            if (next is not null) await next.WaitAsync(TimeSpan.FromSeconds(3));
+            check(delivered && client.PendingAsrCommits.Count == 0,
+                $"Inline manual server reply follows stop and can synchronously start the next send (failed={failed})");
+        }
+    }
+
+    private static async Task TestQueuedManualDeadlineAsync(Action<bool, string> check)
+    {
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int appended = 0, stopped = 0, finals = 0;
+        using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+            outboundSenderOverride: json =>
+            {
+                if (json.Contains("input_audio_buffer.append", StringComparison.Ordinal) && ++appended == 2)
+                {
+                    blocked.SetResult();
+                    release.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                }
+            }, commitFinalTimeoutSeconds: 0.1, stallRecoveryTimeoutThreshold: 3);
+        client.SpeechStopped += (_, _, _) => Interlocked.Increment(ref stopped);
+        client.CompletedTranscriptReceived += (_, _, _) => Interlocked.Increment(ref finals);
+        client.AsrCommitTimedOut += (_, item, _, _) => { if (item == "a") expired.TrySetResult(); };
+        await client.ConnectDirectAsync();
+        for (int i = 0; i < 2; i++)
+        {
+            await client.AppendAudioPcm16Async(new byte[4800]);
+            await client.CommitAudioBufferAsync();
+        }
+        Task flush = Task.Run(() => client.HandleServerEventJson("""{"type":"session.updated"}"""));
+        await blocked.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"a"}""");
+        await Task.WhenAny(expired.Task, Task.Delay(1000));
+        bool expiredOnTime = expired.Task.IsCompleted && Volatile.Read(ref stopped) == 1;
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"a","transcript":"late"}""");
+        release.TrySetResult();
+        await flush.WaitAsync(TimeSpan.FromSeconds(3));
+        check(expiredOnTime && finals == 0 && stopped == 2 && client.PendingAsrCommits.Count == 1,
+            "A blocked second setup phrase cannot postpone the first manual speech stop or Final deadline");
     }
 
     private static async Task TestManualRecoveryOwnershipAsync(Action<bool, string> check)

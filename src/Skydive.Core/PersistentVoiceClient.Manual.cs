@@ -10,31 +10,63 @@ public sealed partial class PersistentVoiceClient
     private bool _discardManualTail;
     private (ulong Generation, bool Sent, bool Acknowledged) _manualUpdate;
     private ManualSetupQueue? _manualSetup;
+    private (int Thread, ManualBatch? Batch) _manualSender;
 
-    // A setup flush owns one FIFO slot for all queued packets. Notify listeners only
-    // after releasing it: a listener can synchronously submit the next utterance.
+    // One write or one setup phrase. Commit IDs bind immediately, but an inline
+    // transcript must not call back into the sender before the write succeeds.
     private sealed class ManualBatch(ulong epoch, TaskCompletionSource gate)
     {
         public ulong Epoch { get; } = epoch;
         public TaskCompletionSource Gate { get; } = gate;
         public Action? AfterSend;
+        public List<string>? Replies;
+    }
+
+    private void PublishManualBatch(ManualBatch batch, ulong generation)
+    {
+        batch.Gate.TrySetResult();
+        batch.AfterSend?.Invoke();
+        if (batch.Replies is not null)
+            foreach (string reply in batch.Replies)
+                HandleServerMessage(reply, generation);
+    }
+
+    private async Task SendDirectControlAsync(string json, CancellationToken ct, ulong generation, TaskCompletionSource gate)
+    {
+        var batch = _turnDetectionMode == AzureTurnDetectionMode.ManualCommit ? new ManualBatch(0, gate) : null;
+        await SendRawJsonDirectAsync(json, ct, generation, batch).ConfigureAwait(false);
+        if (batch is not null)
+            PublishManualBatch(batch, generation);
     }
 
     // Connecting callers may reuse their arrays before session.updated. Evict complete
     // phrases, or discard an oversized open phrase through its next commit (null).
     private sealed class ManualSetupQueue
     {
-        public Queue<byte[]?> Packets { get; } = new();
+        private readonly Queue<byte[]?> _packets = new();
         private int _bytes;
         private bool _open;
         public bool Discarding { get; private set; }
+        public bool IsEmpty => _packets.Count == 0;
+
+        public List<byte[]?> TakePhrase()
+        {
+            var phrase = new List<byte[]?>();
+            while (_packets.TryDequeue(out var packet))
+            {
+                phrase.Add(packet);
+                if (packet is null) break;
+                _bytes -= packet.Length;
+            }
+            return phrase;
+        }
 
         public long Enqueue(byte[]? pcm)
         {
             if (pcm is null)
             {
                 if (_open)
-                    Packets.Enqueue(null);
+                    _packets.Enqueue(null);
                 _open = Discarding = false;
                 return 0;
             }
@@ -47,7 +79,7 @@ public sealed partial class PersistentVoiceClient
                 byte[]? prior;
                 do
                 {
-                    if (!Packets.TryDequeue(out prior))
+                    if (!_packets.TryDequeue(out prior))
                     {
                         Discarding = true;
                         _open = false;
@@ -60,7 +92,7 @@ public sealed partial class PersistentVoiceClient
                     }
                 } while (prior is not null);
             }
-            Packets.Enqueue(pcm.ToArray());
+            _packets.Enqueue(pcm.ToArray());
             _bytes += pcm.Length;
             _open = true;
             return dropped;
@@ -128,7 +160,7 @@ public sealed partial class PersistentVoiceClient
                     return;
                 _manualUpdate = (generation, false, false);
             }
-            await SendRawJsonDirectAsync(BuildSessionUpdateJson(), ct, generation, slot.Gate).ConfigureAwait(false);
+            await SendDirectControlAsync(BuildSessionUpdateJson(), ct, generation, slot.Gate).ConfigureAwait(false);
         }
         catch (Exception ex) when (recovery && (IsDirectTransportFailure(ex) || ex is InvalidOperationException or TimeoutException))
         {
@@ -197,28 +229,36 @@ public sealed partial class PersistentVoiceClient
         return slot is { } send ? SendManualBatchAsync(send, generation, epoch, pcm, ct) : Task.CompletedTask;
     }
 
-    private void FlushManualSetup(ulong? eventGeneration)
+    private async Task FlushManualSetupAsync(ulong generation)
     {
-        (Task Previous, TaskCompletionSource Gate) slot;
-        ManualSetupQueue pending;
-        ulong generation, epoch;
-        lock (_stateLock)
+        // Reserve only the next whole phrase. Its deadline must run even if the
+        // following append blocks. New arrivals queue behind any remaining phrases.
+        while (true)
         {
-            if (_manualSetup is null || _activeConnectionGeneration is not { } active ||
-                IsEventGenerationStaleLocked(eventGeneration) || ConnectionState != VoiceConnectionState.Ready)
-                return;
-            generation = active;
-            epoch = _audioBufferClearEpoch;
-            pending = _manualSetup;
-            _manualSetup = null;
-            _discardManualTail = pending.Discarding;
-            slot = ReserveDirectSendSlotLocked();
+            (Task Previous, TaskCompletionSource Gate) slot;
+            List<byte[]?> phrase;
+            ulong epoch;
+            lock (_stateLock)
+            {
+                if (_manualSetup is not { } pending || _activeConnectionGeneration != generation ||
+                    ConnectionState != VoiceConnectionState.Ready)
+                    return;
+                phrase = pending.TakePhrase();
+                if (pending.IsEmpty)
+                {
+                    _manualSetup = null;
+                    _discardManualTail = pending.Discarding;
+                }
+                if (phrase.Count == 0) return;
+                epoch = _audioBufferClearEpoch;
+                slot = ReserveDirectSendSlotLocked();
+            }
+            await SendManualBatchAsync(slot, generation, epoch, null, CancellationToken.None, phrase).ConfigureAwait(false);
         }
-        _ = SendManualBatchAsync(slot, generation, epoch, null, CancellationToken.None, pending);
     }
 
     private async Task SendManualBatchAsync((Task Previous, TaskCompletionSource Gate) slot,
-        ulong generation, ulong epoch, byte[]? pcm, CancellationToken ct, ManualSetupQueue? pending = null)
+        ulong generation, ulong epoch, byte[]? pcm, CancellationToken ct, List<byte[]?>? pending = null)
     {
         var batch = new ManualBatch(epoch, slot.Gate);
         try
@@ -232,7 +272,7 @@ public sealed partial class PersistentVoiceClient
             if (pending is null)
                 await WriteAsync(pcm).ConfigureAwait(false);
             else
-                while (pending.Packets.TryDequeue(out var packet))
+                foreach (var packet in pending)
                     await WriteAsync(packet).ConfigureAwait(false);
         }
         catch (Exception ex) when (pending is not null && (IsDirectTransportFailure(ex) || ex is InvalidOperationException or TimeoutException))
@@ -244,7 +284,7 @@ public sealed partial class PersistentVoiceClient
         {
             slot.Gate.TrySetResult();
         }
-        batch.AfterSend?.Invoke();
+        PublishManualBatch(batch, generation);
 
         bool OwnsBufferLocked() => _activeConnectionGeneration == generation && _audioBufferClearEpoch == epoch &&
             !Muted && Volatile.Read(ref _stopped) == 0;
@@ -279,7 +319,7 @@ public sealed partial class PersistentVoiceClient
                 }
                 if (payload is null)
                     return;
-                await SendAudioAppendDirectAsync(payload, ct, generation, slot.Gate).ConfigureAwait(false);
+                await SendAudioAppendDirectAsync(payload, ct, generation, batch).ConfigureAwait(false);
                 lock (_stateLock)
                 {
                     if (!OwnsBufferLocked())
