@@ -301,7 +301,16 @@ public static class InkTextLayout
             : new OverlayRect(0, 0, pictureWidth, pictureHeight);
         double w = Math.Max(24.0, Math.Min(double.IsFinite(pillWidth) ? pillWidth : 24.0, Math.Max(24.0, safeRect.Width)));
         double h = Math.Max(16.0, Math.Min(double.IsFinite(pillHeight) ? pillHeight : 16.0, Math.Max(16.0, safeRect.Height)));
+        double effectiveRightReserve = Math.Max(w, double.IsFinite(minRightReserve) && minRightReserve > 0 ? minRightReserve : 0.0);
+        double minSafeX = Math.Max(0.0, safeRect.Left);
+        double maxSafeX = Math.Max(minSafeX, Math.Min(pictureWidth, safeRect.Right) - effectiveRightReserve);
+        double minSafeY = Math.Max(0.0, safeRect.Top);
+        double maxSafeY = Math.Max(minSafeY, Math.Min(pictureHeight, safeRect.Bottom) - h);
+        double clampedX = Math.Min(Math.Max(requestedAnchor.X, minSafeX), maxSafeX);
+        double clampedY = Math.Min(Math.Max(requestedAnchor.Y, minSafeY), maxSafeY);
+
         var initialRect = new OverlayRect(requestedAnchor.X, requestedAnchor.Y, w, h);
+        var clampedInitialRect = new OverlayRect(clampedX, clampedY, w, h);
         const double pad = 2.0;
 
         static bool IntersectsPadded(OverlayRect a, OverlayRect b, double padding) =>
@@ -311,7 +320,7 @@ public static class InkTextLayout
         var initialCollisions = new List<OverlayRect>();
         foreach (var p in platterRects)
         {
-            if (IntersectsPadded(initialRect, p, pad))
+            if (IntersectsPadded(initialRect, p, pad) || IntersectsPadded(clampedInitialRect, p, pad))
                 initialCollisions.Add(p);
         }
         if (initialCollisions.Count == 0)
@@ -335,14 +344,6 @@ public static class InkTextLayout
             }
             return hits;
         }
-
-        double effectiveRightReserve = Math.Max(w, double.IsFinite(minRightReserve) && minRightReserve > 0 ? minRightReserve : 0.0);
-        double minSafeX = Math.Max(0.0, safeRect.Left);
-        double maxSafeX = Math.Max(minSafeX, Math.Min(pictureWidth, safeRect.Right) - effectiveRightReserve);
-        double minSafeY = Math.Max(0.0, safeRect.Top);
-        double maxSafeY = Math.Max(minSafeY, Math.Min(pictureHeight, safeRect.Bottom) - h);
-        double clampedX = Math.Min(Math.Max(requestedAnchor.X, minSafeX), maxSafeX);
-        double clampedY = Math.Min(Math.Max(requestedAnchor.Y, minSafeY), maxSafeY);
 
         OverlayPoint ClampPoint(double x, double y) =>
             new(Math.Min(Math.Max(x, 0.0), pictureWidth), Math.Min(Math.Max(y, 0.0), pictureHeight));

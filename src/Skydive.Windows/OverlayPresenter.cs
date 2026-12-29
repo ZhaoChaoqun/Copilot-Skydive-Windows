@@ -890,6 +890,11 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             bool anchorRelocated = prior is not null &&
                                    Math.Sqrt(Math.Pow(resolvedX - prior.AnchorX, 2) + Math.Pow(resolvedY - prior.AnchorY, 2)) > 0.5;
 
+            OverlayRect? streamPhysBounds = isDesktopScoped
+                ? ProjectInkEstimateToPhysical(resolvedX, resolvedY, preview.Text, preview.Size,
+                    _inkLayer.ResolveText1Background(preview.Color, preview.Background).Enabled, map)
+                : null;
+
             InkTextRecord entry;
             try
             {
@@ -903,7 +908,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     explicitCanvasId: effectiveCanvasId,
                     explicitBackground: preview.Background,
                     ownerPid: ownerPid,
-                    persistentName: preview.Id);
+                    persistentName: preview.Id,
+                    physicalBounds: streamPhysBounds);
             }
             catch (AssistantException)
             {
@@ -996,6 +1002,11 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             }
             bool anchorRelocated = Math.Sqrt(Math.Pow(resolvedX - liveStream.AnchorX, 2) + Math.Pow(resolvedY - liveStream.AnchorY, 2)) > 0.5;
 
+            OverlayRect? finalPhysBounds = isDesktopScoped
+                ? ProjectInkEstimateToPhysical(resolvedX, resolvedY, label.Text, label.Size,
+                    _inkLayer.ResolveText1Background(label.Color, label.Background).Enabled, map)
+                : null;
+
             InkTextRecord committed;
             try
             {
@@ -1007,7 +1018,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     color: label.Color,
                     size: label.Size,
                     explicitCanvasId: effectiveCanvasId,
-                    explicitBackground: label.Background);
+                    explicitBackground: label.Background,
+                    physicalBounds: finalPhysBounds);
             }
             catch (Exception ex)
             {
@@ -1782,6 +1794,24 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         }
     }
 
+    private OverlayRect ProjectInkEstimateToPhysical(
+        double picX,
+        double picY,
+        string text,
+        double? fontSize,
+        bool backgroundEnabled,
+        ScreenshotMap? map)
+    {
+        double picW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : (_inkLayer.PictureSize.Width > 0 ? _inkLayer.PictureSize.Width : 1280.0);
+        double picH = map is { ImageHeight: > 0 } pmh ? pmh.ImageHeight : (_inkLayer.PictureSize.Height > 0 ? _inkLayer.PictureSize.Height : 720.0);
+        var est = InkTextLayout.EstimatePictureBounds(picX, picY, text, fontSize, backgroundEnabled, picW);
+        double sx = map is { DesktopWidth: > 0 } dw ? dw.DesktopWidth / picW : 1.0;
+        double sy = map is { DesktopHeight: > 0 } dh ? dh.DesktopHeight / picH : 1.0;
+        double left = map?.DesktopLeft ?? 0.0;
+        double top = map?.DesktopTop ?? 0.0;
+        return new OverlayRect(left + est.X * sx, top + est.Y * sy, est.Width * sx, est.Height * sy);
+    }
+
     private (double X, double Y) NormalizePictureCoordinates(double rawX, double rawY, ScreenshotMap? map)
     {
         double picW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : _inkLayer.PictureSize.Width;
@@ -1878,7 +1908,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         double dpiScale = ResolveDesktopDpiScaleOnUi(canvas);
         double resolvedFontPt = ResolveInkTextFontSizePtOnUi(size, hasExplicitPixelSize, map, dpiScale);
         string probeText = string.IsNullOrWhiteSpace(text) ? "…" : text;
-        var wpfMetrics = canvas.EstimateDesktopInkTextLayoutMetricsPhysicalOnUi(probeText, resolvedFontPt, backgroundEnabled: true, safePhys);
+        var reqPhys = MapPoint(reqX, reqY, map);
+        var wpfMetrics = canvas.EstimateDesktopInkTextLayoutMetricsPhysicalOnUi(probeText, resolvedFontPt, backgroundEnabled: true, safePhys, probePhysX: reqPhys.X);
 
         var safeUnmapped = UnmapPhysicalRect(safePhys.Left, safePhys.Top, safePhys.Width, safePhys.Height, map);
         var insetPic = UnmapPhysicalRect(safePhys.Left, safePhys.Top, wpfMetrics.EdgeInsetPhys, wpfMetrics.EdgeInsetPhys, map);
@@ -1967,6 +1998,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             {
                 try
                 {
+                    bool bgOn = _inkLayer.ResolveText1Background(label.Color, label.Background).Enabled;
+                    var formalPhysBounds = ProjectInkEstimateToPhysical(effectiveRawX, effectiveRawY, label.Text, label.Size, bgOn, map);
                     var formal = _inkLayer.CommitFormalText1(
                         x: effectiveRawX,
                         y: effectiveRawY,
@@ -1976,7 +2009,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         explicitCanvasId: null,
                         explicitBackground: label.Background,
                         ownerPid: attachedPid,
-                        persistentName: null);
+                        persistentName: null,
+                        physicalBounds: formalPhysBounds);
                     effectiveInkId = formal.Id;
                     if (string.IsNullOrWhiteSpace(effectiveLabelId))
                         effectiveLabelId = formal.SyncId;
@@ -2001,8 +2035,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
         double picW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : 1280.0;
         double picH = map is { ImageHeight: > 0 } pmh ? pmh.ImageHeight : 720.0;
-        double picX = (effectiveRawX >= 0 && effectiveRawX <= 1 && (effectiveRawX is > 0 and < 1)) ? effectiveRawX * picW : effectiveRawX;
-        double picY = (effectiveRawY >= 0 && effectiveRawY <= 1 && (effectiveRawY is > 0 and < 1)) ? effectiveRawY * picH : effectiveRawY;
+        double picX = effectiveRawX;
+        double picY = effectiveRawY;
         double picFont = label.Size ?? 17.0;
 
         string? resolvedColor = label.Color;
@@ -2034,12 +2068,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             }
             else
             {
-                double nx = map is { ImageWidth: > 0 } mw
-                    ? (effectiveRawX <= 1.0 && effectiveRawX >= 0.0 && mw.ImageWidth > 1 && (effectiveRawX > 0 && effectiveRawX < 1) ? effectiveRawX : effectiveRawX / mw.ImageWidth)
-                    : 0.5;
-                double ny = map is { ImageHeight: > 0 } mh
-                    ? (effectiveRawY <= 1.0 && effectiveRawY >= 0.0 && mh.ImageHeight > 1 && (effectiveRawY > 0 && effectiveRawY < 1) ? effectiveRawY : effectiveRawY / mh.ImageHeight)
-                    : 0.5;
+                double nx = map is { ImageWidth: > 0 } mw ? Math.Clamp(picX / mw.ImageWidth, 0.0, 1.0) : 0.5;
+                double ny = map is { ImageHeight: > 0 } mh ? Math.Clamp(picY / mh.ImageHeight, 0.0, 1.0) : 0.5;
 
                 (resolvedColor, resolvedBg) = BackdropContrastResolver.ResolvePillContrast(
                     resolvedColor,

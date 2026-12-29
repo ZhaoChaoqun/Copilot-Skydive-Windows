@@ -3656,6 +3656,43 @@ internal static class DesktopAgentChecks
 
             Check(renderedClearLeft && erasedFromEngine && normBothSurvived && fbDesktopOnly && reprojectedNoOverlap,
                 $"v1.55 R1 P1s: right-reserve avoids WPF clamp-back, eraser-by-ID clears engine, normalized coords stay synced, fallback stays off floating canvas, and physical obstacle reprojection prevents scale-switch overlap (left={renderedClearLeft}, erase={erasedFromEngine}, norm={normBothSurvived}, fbDesk={fbDesktopOnly}, reproj={reprojectedNoOverlap})");
+
+            // R2 P1 regressions:
+            // (a) Requested (1220,200) right of platter (200,10)-(1170,700) would be clamped by WPF 160 DIP reserve to 1120 -> solver detects clamped collision & moves to left!
+            using var r2Overlay = new OverlayPresenter();
+            r2Overlay.SetActiveDisplay(306);
+            r2Overlay.SetActiveExternalAppPid(4504);
+            var frameR2 = new CapturedFrame(
+                161, DateTimeOffset.UtcNow, CreateSolidJpeg(1280, 720, 20, 24, 30),
+                1280, 720, new PixelRect(0, 0, 1280, 720), 306, 3004, "Notepad", "R2");
+            await r2Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 200,10,1170,700 id r2_card"), frameR2, CancellationToken.None);
+            await r2Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 1220,200:OK"), frameR2, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var r2Win = r2Overlay.CanvasWindowForTesting!;
+            var r2Layout = r2Win.GetRenderedLabelLayoutForTesting(r2Overlay.InkLayer.Texts.First().SyncId, FloatingLabelSource.Ink);
+            bool r2ClampedInitialMovedLeft = r2Layout is { } r2l && r2l.EstimatedRect.Right <= 200.0;
+
+            // (b) Single-pass both-axes normalization: (640,180) then (0.5,180) must NOT re-expand 0.5 -> 640 and wipe first pill!
+            await r2Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear"), frameR2, CancellationToken.None);
+            await r2Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 640,180:At640"), frameR2, CancellationToken.None);
+            await r2Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 0.5,180:AtHalfPx"), frameR2, CancellationToken.None);
+            bool r2NoSingleAxisReexpand = r2Overlay.InkLayer.Texts.Count == 2 && r2Win.GetVisibleLabelIds().Count == 2;
+
+            // (c) Cross-resolution (1280x720 half-res -> 2560x1440 native) same picture coords (480,300) are physically 480px apart -> BOTH survive in BOTH stores!
+            using var crossResOverlay = new OverlayPresenter();
+            crossResOverlay.SetActiveDisplay(307);
+            crossResOverlay.SetActiveExternalAppPid(4505);
+            var fHalf = new CapturedFrame(162, DateTimeOffset.UtcNow, CreateSolidJpeg(1280, 720, 20, 24, 30),
+                1280, 720, new PixelRect(0, 0, 2560, 1440), 307, 3005, "Notepad", "Half");
+            var fNative = new CapturedFrame(163, DateTimeOffset.UtcNow, CreateSolidJpeg(2560, 1440, 20, 24, 30),
+                2560, 1440, new PixelRect(0, 0, 2560, 1440), 307, 3005, "Notepad", "Native");
+            await crossResOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 480,300:HalfPos"), fHalf, CancellationToken.None);
+            await crossResOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 480,300:NativePos"), fNative, CancellationToken.None);
+            bool r2CrossResBothSurvived = crossResOverlay.InkLayer.Texts.Count == 2 &&
+                                          crossResOverlay.CanvasWindowForTesting!.GetVisibleLabelIds().Count == 2;
+
+            Check(r2ClampedInitialMovedLeft && r2NoSingleAxisReexpand && r2CrossResBothSurvived,
+                $"v1.55 R2 P1s: clamped initial collision relocates left, mixed-axis (0.5,180) never re-expands, and cross-resolution physical overlap preserves separate pills (clampedLeft={r2ClampedInitialMovedLeft}, noReexpand={r2NoSingleAxisReexpand}, crossRes={r2CrossResBothSurvived})");
         }
     }
 

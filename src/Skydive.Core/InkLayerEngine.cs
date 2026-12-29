@@ -13,7 +13,8 @@ public sealed record InkTextRecord(
     string? CanvasId = null,
     bool IsStreaming = false,
     int? OwnerPid = null,
-    string? PersistentName = null)
+    string? PersistentName = null,
+    OverlayRect? PhysicalBounds = null)
 {
     public string SyncId => FormatSyncId(Id);
 
@@ -21,6 +22,13 @@ public sealed record InkTextRecord(
 
     public InkBoundsRect EstimatedPictureBounds(double pictureWidth) =>
         InkTextLayout.EstimatePictureBounds(AnchorX, AnchorY, Text, FontSize, BackgroundEnabled, pictureWidth);
+
+    internal bool OverlapsInScope(InkTextRecord other, double pictureWidth)
+    {
+        if (PhysicalBounds is { Width: > 0, Height: > 0 } a && other.PhysicalBounds is { Width: > 0, Height: > 0 } b)
+            return a.Left < b.Right && a.Right > b.Left && a.Top < b.Bottom && a.Bottom > b.Top;
+        return EstimatedPictureBounds(pictureWidth).Intersects(other.EstimatedPictureBounds(pictureWidth));
+    }
 }
 
 public sealed record InkStrokeRecord(
@@ -375,7 +383,8 @@ public sealed class InkLayerEngine
         string? explicitCanvasId = null,
         string? explicitBackground = null,
         int? ownerPid = null,
-        string? persistentName = null)
+        string? persistentName = null,
+        OverlayRect? physicalBounds = null)
     {
         lock (_gate)
         {
@@ -396,9 +405,9 @@ public sealed class InkLayerEngine
                 CanvasId: string.IsNullOrWhiteSpace(explicitCanvasId) ? null : explicitCanvasId.Trim(),
                 IsStreaming: true,
                 OwnerPid: ownerPid,
-                PersistentName: persistentName);
+                PersistentName: persistentName,
+                PhysicalBounds: physicalBounds);
 
-            var newBounds = entry.EstimatedPictureBounds(_pictureWidth);
             int newCanvasIndex = FindCanvasIndex(canvasFrames, anchor.X, anchor.Y);
             if (!_stashedTextsByStreamingId.TryGetValue(display, out var displayStash))
                 displayStash = null;
@@ -413,7 +422,9 @@ public sealed class InkLayerEngine
                     continue;
                 if (!SameCanvasScope(existing, entry, canvasFrames, newCanvasIndex))
                     continue;
-                if (!existing.EstimatedPictureBounds(_pictureWidth).Intersects(newBounds))
+                if (!InkTextLayout.IsAttachmentVisible(existing.OwnerPid, ownerPid))
+                    continue;
+                if (!existing.OverlapsInScope(entry, _pictureWidth))
                     continue;
 
                 if (!existing.IsStreaming)
@@ -459,7 +470,8 @@ public sealed class InkLayerEngine
         double? size = null,
         IReadOnlyList<OverlayRect>? canvasFrames = null,
         string? explicitCanvasId = null,
-        string? explicitBackground = null)
+        string? explicitBackground = null,
+        OverlayRect? physicalBounds = null)
     {
         lock (_gate)
         {
@@ -480,19 +492,19 @@ public sealed class InkLayerEngine
                     explicitBackground: explicitBackground,
                     state: state,
                     ownerPid: preview?.OwnerPid,
-                    persistentName: preview?.PersistentName);
+                    persistentName: preview?.PersistentName,
+                    physicalBounds: physicalBounds);
                 if (_stashedTextsByStreamingId.TryGetValue(display, out var stashMap))
                 {
                     if (stashMap.Remove(id, out var stashedList) && stashedList is { Count: > 0 })
                     {
                         // PR #127 Round-1 P1 #1: Restore any stashed formal label that no longer intersects the
                         // finalized ink text1's committed bounds (e.g. preview had trailing \n before final Trim!).
-                        var committedBounds = committed.EstimatedPictureBounds(_pictureWidth);
                         foreach (var stashed in stashedList)
                         {
                             if (state.Texts.Any(t => t.Id == stashed.Id))
                                 continue;
-                            if (!stashed.EstimatedPictureBounds(_pictureWidth).Intersects(committedBounds))
+                            if (!stashed.OverlapsInScope(committed, _pictureWidth))
                                 state.Texts.Add(stashed);
                         }
                     }
@@ -525,7 +537,8 @@ public sealed class InkLayerEngine
         string? explicitCanvasId = null,
         string? explicitBackground = null,
         int? ownerPid = null,
-        string? persistentName = null)
+        string? persistentName = null,
+        OverlayRect? physicalBounds = null)
     {
         lock (_gate)
         {
@@ -542,7 +555,8 @@ public sealed class InkLayerEngine
                 explicitBackground: explicitBackground,
                 state: state,
                 ownerPid: ownerPid,
-                persistentName: persistentName);
+                persistentName: persistentName,
+                physicalBounds: physicalBounds);
         }
     }
 
@@ -989,7 +1003,8 @@ public sealed class InkLayerEngine
         string? explicitBackground,
         DisplayInkState state,
         int? ownerPid = null,
-        string? persistentName = null)
+        string? persistentName = null,
+        OverlayRect? physicalBounds = null)
     {
         string trimmed = (text ?? string.Empty).Trim();
         if (trimmed.Length == 0)
@@ -1011,9 +1026,9 @@ public sealed class InkLayerEngine
             CanvasId: string.IsNullOrWhiteSpace(explicitCanvasId) ? null : explicitCanvasId.Trim(),
             IsStreaming: false,
             OwnerPid: ownerPid,
-            PersistentName: persistentName);
+            PersistentName: persistentName,
+            PhysicalBounds: physicalBounds);
 
-        var newBounds = entry.EstimatedPictureBounds(_pictureWidth);
         int newCanvasIndex = FindCanvasIndex(canvasFrames, anchor.X, anchor.Y);
         state.Texts.RemoveAll(existing =>
             existing.Id != resolvedId &&
@@ -1021,7 +1036,7 @@ public sealed class InkLayerEngine
             InkTextLayout.IsAttachmentVisible(existing.OwnerPid, ownerPid) &&
             (existing.PersistentName is { } name
                 ? string.Equals(name, persistentName, StringComparison.OrdinalIgnoreCase)
-                : existing.EstimatedPictureBounds(_pictureWidth).Intersects(newBounds)));
+                : existing.OverlapsInScope(entry, _pictureWidth)));
 
         int idx = state.Texts.FindIndex(t => t.Id == resolvedId);
         if (idx >= 0)
