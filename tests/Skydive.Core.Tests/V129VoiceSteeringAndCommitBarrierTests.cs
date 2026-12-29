@@ -2075,6 +2075,116 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             check(quitSealedOk && repeatQuitRejected,
                 $"v1.56 #165: Alt+F4 seals trailing commands/done, forces fresh post-quit screenshot, and rejects repeated quit (steps={report.StepsExecuted}, tools={string.Join(',', desktop.ExecutedTools)}, repBlocked={repeatQuitRejected})");
         }
+
+        // 5. Round-1 P0 + P1 regressions:
+        // (a) Sequential DOWN chord prefixes (`ctrl+v+alt`, `alt+f4+shift`, `ctrl+a+v`) never bypass focus/quit classifiers.
+        bool prefixChordsOk =
+            SessionCaptureCoordinator.RequiresKeyboardFocus(new HotkeyAction("ctrl+v+alt"), []) &&
+            SessionCaptureCoordinator.RequiresKeyboardFocus(new HotkeyAction("ctrl+a+v"), []) &&
+            SessionCaptureCoordinator.IsSubmitAction(new HotkeyAction("ctrl+enter"), []) &&
+            SessionCaptureCoordinator.IsSubmitAction(new HoldAction("return"), []) &&
+            SessionCaptureCoordinator.IsQuitShortcut(new HotkeyAction("alt+f4+shift"), [], out bool rep5) && !rep5 &&
+            SessionCaptureCoordinator.IsQuitShortcut(new HotkeyAction("alt+f4+a"), [], out bool rep6) && rep6;
+
+        // (b) Cross-response split `text` -> `hotkey ctrl+enter` & split `hold ctrl` + `press enter` catch control drift!
+        bool splitChordBlocked;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = new LiveFocusIdentity(101, 1001, 1) with { KeyboardControl = new(5001, 101, 8) };
+            desktop.OnExecute = cmd => { if (cmd.Action is HoldAction h) desktop.Held = [h.Target]; else if (cmd.Action is ReleaseAction) desktop.Held = []; };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("text Draft\n"),
+                (_, _) =>
+                {
+                    desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(5002, 101, 8) };
+                    return Task.FromResult("hold ctrl\npress enter\n");
+                },
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            await session.SubmitTurnAsync("Split hold ctrl + enter drift", false);
+            splitChordBlocked = !desktop.ExecutedTools.Contains("press");
+        }
+
+        // (c) P0: Disabling ScreenAccessEnabled right after focus loss/Quit NEVER performs fallback capture!
+        bool noCaptureWhenRevoked;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            int postQuitCaptures = 0;
+            AgentSession? sessionRef = null;
+            desktop.OnExecute = cmd =>
+            {
+                if (cmd.Action is HotkeyAction)
+                    sessionRef!.ScreenAccessEnabled = false;
+            };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey alt+f4\n"),
+                (req, _) => { postQuitCaptures += req.Images.Count; return Task.FromResult("done\n"); });
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            sessionRef = session;
+            var rep = await session.SubmitTurnAsync("Quit then revoke screen", false);
+            noCaptureWhenRevoked = !rep.Completed && rep.StopReason == "capture_permission_revoked" && postQuitCaptures == 0;
+        }
+
+        // (d) Unverified `focus_window` (null KeyboardTarget when another window stole focus) NEVER clears KeyboardFocusLoss!
+        bool focusWindowFailClosed;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true, ReportKeyboardTarget = false };
+            desktop.CurrentFocus = new LiveFocusIdentity(101, 1001, 1) with { KeyboardControl = new(6001, 101, 8) };
+            var model = new SteeringTestModel(
+                (_, _) =>
+                {
+                    desktop.CurrentFocus = new LiveFocusIdentity(202, 2002, 1) with { KeyboardControl = new(6002, 202, 9) };
+                    return Task.FromResult("text Drift\n");
+                },
+                (_, _) => Task.FromResult("focus_window WindowA\ntext ShouldStayBlocked\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            await session.SubmitTurnAsync("Focus window stolen", false);
+            focusWindowFailClosed = !desktop.ExecutedTools.Contains("text");
+        }
+
+        // (e) Standalone `hotkey alt+f4` binds observedWindow so window drift A->B before dispatch blocks closing B!
+        bool quitBoundToObservedWindow;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = new LiveFocusIdentity(101, 1001, 1) with { KeyboardControl = new(7001, 101, 8) };
+            var model = new SteeringTestModel(
+                (_, _) =>
+                {
+                    desktop.CurrentFocus = new LiveFocusIdentity(202, 2002, 1) with { KeyboardControl = new(7002, 202, 9) };
+                    return Task.FromResult("hotkey alt+f4\n");
+                },
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            await session.SubmitTurnAsync("Close only observed window", false);
+            quitBoundToObservedWindow = !desktop.ExecutedTools.Contains("hotkey");
+        }
+
+        // (f) Non-steering voice-hold focus drift (released by ShortBurst) blocks ordinary `text`!
+        bool voiceDriftBlocksText;
+        {
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = new LiveFocusIdentity(101, 1001, 1) with { KeyboardControl = new(8001, 101, 8) };
+            var model = new SteeringTestModel(
+                async (_, ct) => { entered.TrySetResult(); await release.Task.WaitAsync(ct); return "text AfterVoiceDrift\n"; },
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            session.OnVoiceSessionStarted();
+            var task = session.SubmitTurnAsync("Type after speech drift", false);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            session.OnVoiceSpeechStarted("uDriftText");
+            desktop.CurrentFocus = new LiveFocusIdentity(202, 2002, 1) with { KeyboardControl = new(8002, 202, 9) };
+            session.OnVoiceSpeechDiscarded("uDriftText", SpeechDiscardReason.ShortBurst);
+            release.TrySetResult();
+            await task.WaitAsync(TimeSpan.FromSeconds(3));
+            voiceDriftBlocksText = !desktop.ExecutedTools.Contains("text");
+        }
+
+        check(prefixChordsOk && splitChordBlocked && noCaptureWhenRevoked && focusWindowFailClosed &&
+              quitBoundToObservedWindow && voiceDriftBlocksText,
+            $"v1.56 R1 P0/P1s: sequential chord prefixes, split ctrl+enter, revoked screen-access zero-capture, fail-closed focus_window, observedWindow-bound Alt+F4, and voice-drift text block (prefix={prefixChordsOk}, split={splitChordBlocked}, noCap={noCaptureWhenRevoked}, fw={focusWindowFailClosed}, quitWin={quitBoundToObservedWindow}, vDrift={voiceDriftBlocksText})");
     }
 
     private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)

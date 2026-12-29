@@ -3786,17 +3786,20 @@ public sealed partial class AgentSession : IDisposable
                             bool fieldNavigation = verifiedSearchTargetHwnd == 0 && SessionCaptureCoordinator.IsFieldNavigation(cmd.Action, heldInputs);
                             bool requiresKeyboardFocus = SessionCaptureCoordinator.RequiresKeyboardFocus(cmd.Action, heldInputs);
                             bool isQuitShortcut = SessionCaptureCoordinator.IsQuitShortcut(cmd.Action, heldInputs, out bool quitMultiOrRepeat);
-                            bool isSplitCommit = pendingSubmitTarget.HasValue && SessionCaptureCoordinator.IsSubmitKeyPress(cmd.Action);
+                            bool isSubmitAction = SessionCaptureCoordinator.IsSubmitAction(cmd.Action, heldInputs);
+                            bool isSplitCommit = pendingSubmitTarget.HasValue && isSubmitAction;
                             bool bindsField = cmd.Action is TextAction || keyboardHold || fieldNavigation;
-                            LiveFocusIdentity? coupledTarget = keyboard ? (keyboardTarget ?? (isSplitCommit ? pendingSubmitTarget : null)) : null;
+                            LiveFocusIdentity? coupledTarget = keyboard ? keyboardTarget : null;
                             if (verifiedSearchTargetHwnd != 0 || reusingQuery)
                                 coupledTarget ??= queryKeyboardTarget;
-                            bool pinKeyboard = keyboard && (bindsField || requiresKeyboardFocus || coupledTarget.HasValue ||
+                            bool pinKeyboard = keyboard && (bindsField || requiresKeyboardFocus || isQuitShortcut ||
+                                coupledTarget.HasValue || isSplitCommit ||
                                 verifiedSearchTargetHwnd != 0 || reusingQuery ||
                                 _options.EnterpriseGuardrailEnabled || VoiceCommitRisk.RequiresBarrier(cmd.Action, heldInputs));
                             // Bind before any permit wait, approval or UIA preflight. Retries must keep this same destination.
                             LiveFocusIdentity? preCommandFocus = TryCaptureLiveFocusSnapshot(pinKeyboard);
-                            bool checkFrameOwner = (bindsField || requiresKeyboardFocus) && inputObservationStarted == true &&
+                            bool checkFrameOwner = (bindsField || requiresKeyboardFocus || isQuitShortcut) &&
+                                inputObservationStarted == true &&
                                 verifiedSearchTargetHwnd == 0 && observedWindow != 0;
 
                             bool executedAnyOsMutation = false;
@@ -3832,6 +3835,29 @@ public sealed partial class AgentSession : IDisposable
                                             "Repeated or multi-action quit shortcuts are blocked to avoid closing multiple windows.");
                                         break;
                                     }
+                                    if (!isLauncherHotkey && (requiresKeyboardFocus || fieldNavigation || isQuitShortcut) &&
+                                        !VoiceCommitRisk.RequiresBarrier(cmd.Action, heldInputs))
+                                    {
+                                        // PR #165 R1 P1 #5: Non-commit protected keyboard inputs (e.g. plain text/paste after
+                                        // benign ShortBurst release without steering) must also observe prior voice-hold focus drift.
+                                        bool voiceHoldFocusDrifted = false;
+                                        lock (_turnControlGate)
+                                        {
+                                            if (_focusDriftedDuringVoiceHold)
+                                            {
+                                                _focusDriftedDuringVoiceHold = false;
+                                                voiceHoldFocusDrifted = true;
+                                            }
+                                        }
+                                        if (voiceHoldFocusDrifted)
+                                        {
+                                            RevokeKeyboardFocus("voice_hold_focus_drift", "not_started");
+                                            revokedFocusForCurrentCommand = true;
+                                            result = ToolExecutionResult.Failure("input.keyboard_focus_lost",
+                                                $"Blocked {cmd.ToolName} because focus changed during speech. {keyboardFocusLoss!.Value.RecoveryHint}");
+                                            break;
+                                        }
+                                    }
                                     if (keyboardFocusLoss is { } activeLoss && !isLauncherHotkey &&
                                         (requiresKeyboardFocus || fieldNavigation || (keyboard && isKeyHeld)))
                                     {
@@ -3852,7 +3878,8 @@ public sealed partial class AgentSession : IDisposable
                                     }
                                     if ((pinKeyboard && inputObservationStarted == true && preCommandFocus is not { IsValid: true }) ||
                                         (checkFrameOwner && preCommandFocus?.WindowHandle != observedWindow) ||
-                                        (coupledTarget is { } original && (preCommandFocus is not { IsValid: true } live || !original.MatchesKeyboard(live))))
+                                        (coupledTarget is { } original && (preCommandFocus is not { IsValid: true } live || !original.MatchesKeyboard(live))) ||
+                                        (isSplitCommit && pendingSubmitTarget is { } submitOrigin && (preCommandFocus is not { IsValid: true } submitLive || !submitOrigin.MatchesKeyboard(submitLive))))
                                     {
                                         RevokeKeyboardFocus("focus_drift", "not_started");
                                         revokedFocusForCurrentCommand = true;
@@ -4295,7 +4322,7 @@ public sealed partial class AgentSession : IDisposable
                                     launcherVerificationUsesSnapshot = capturedSnapshotActive;
                                     preHotkeyLauncherSnapshot = capturedPreHotkeySnapshot;
                                 }
-                                else if (cmd.Action is ClickAction or FocusWindowAction || SessionCaptureCoordinator.IsSubmitKeyPress(cmd.Action))
+                                else if (cmd.Action is ClickAction or FocusWindowAction || isSubmitAction)
                                 {
                                     if (cmd.Action is ClickAction or FocusWindowAction)
                                     {
@@ -4305,8 +4332,9 @@ public sealed partial class AgentSession : IDisposable
                                         bool invalidTransfer = isKeyHeld && (keyboardFocusLoss.HasValue ||
                                             keyboardTarget is not { } origin || result.KeyboardTarget is not { } selected ||
                                             !origin.AllowsFieldNavigationTo(selected));
-                                        var effectiveTarget = result.KeyboardTarget ??
-                                            (cmd.Action is FocusWindowAction ? TryCaptureLiveFocusSnapshot(keyboard: true) : null);
+                                        // PR #165 R1 P1 #4: Never fall back to arbitrary live foreground on FocusWindowAction
+                                        // when DesktopActions could not verify the requested HWND took focus.
+                                        var effectiveTarget = result.KeyboardTarget;
                                         if (invalidTransfer)
                                         {
                                             RevokeKeyboardFocus("invalid_held_transfer", "not_started");
@@ -4322,7 +4350,7 @@ public sealed partial class AgentSession : IDisposable
                                             }
                                             else if (inputObservationStarted == true)
                                             {
-                                                RevokeKeyboardFocus("unverified_click_target", "not_started");
+                                                RevokeKeyboardFocus(cmd.Action is FocusWindowAction ? "unverified_focus_window_target" : "unverified_click_target", "not_started");
                                             }
                                             else
                                             {
@@ -4796,7 +4824,43 @@ public sealed partial class AgentSession : IDisposable
                             turnCt).ConfigureAwait(false);
                     }
 
-                    if (reviewBoundary || rejectedText || requiresFreshObservation || motion is not null)
+                    if (requiresFreshObservation)
+                    {
+                        try
+                        {
+                            settledFrame = await _desktop
+                                .CaptureAfterInputAsync(turnCt)
+                                .ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (turnCt.IsCancellationRequested)
+                        {
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        }
+                        catch
+                        {
+                            settledFrame = new CapturedFrame(0, DateTimeOffset.UtcNow, [], 0, 0, default, 0, 0, string.Empty, string.Empty);
+                        }
+                        if (settledFrame.Jpeg is null || settledFrame.Jpeg.Length == 0)
+                        {
+                            const string failMsg = "无法获取操作后的新屏幕画面，已暂停后续输入。";
+                            EmitSay(failMsg);
+                            return CompleteTurn(
+                                currentTurn,
+                                completed: false,
+                                budgetExhausted: false,
+                                finalSay: failMsg,
+                                stepsExecuted: stepsExecuted,
+                                totalToolCalls: totalToolCalls,
+                                stopReason: "fresh_capture_unavailable",
+                                totalCaptureMs: totalCaptureMs,
+                                firstTtfbMs: firstTtfbMs,
+                                totalToolExecMs: totalToolExecMs,
+                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                        }
+                        changed = true;
+                        settled = true;
+                    }
+                    else if (reviewBoundary || rejectedText || motion is not null)
                     {
                         settledFrame = await _desktop
                             .CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt)
@@ -4891,6 +4955,24 @@ public sealed partial class AgentSession : IDisposable
                 List<FrameAttachment> continuationImages;
                 if (transitionRecheck is not null || requiresFreshObservation)
                 {
+                    // PR #80 + PR #165 R1 P0 #1: Re-check ScreenAccessEnabled BEFORE any fallback capture!
+                    if (!ScreenAccessEnabled)
+                    {
+                        const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                        EmitSay(permMsg);
+                        return CompleteTurn(
+                            currentTurn,
+                            completed: false,
+                            budgetExhausted: false,
+                            finalSay: permMsg,
+                            stepsExecuted: stepsExecuted,
+                            totalToolCalls: totalToolCalls,
+                            stopReason: "capture_permission_revoked",
+                            totalCaptureMs: totalCaptureMs,
+                            firstTtfbMs: firstTtfbMs,
+                            totalToolExecMs: totalToolExecMs,
+                            turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                    }
                     // PR #80: A pre-done screenshot (recall_screen / earlier sleep) may predate the wait or UI transition.
                     // Verify strictly against ONE fresh post-batch frame — reuse settledAttachment only if it was just captured
                     // at the end of this batch, otherwise always force a brand-new full-screen capture!
@@ -4902,9 +4984,21 @@ public sealed partial class AgentSession : IDisposable
                     else
                     {
                         var recheckCapSw = Stopwatch.StartNew();
-                        CapturedFrame freshRecheck = await _desktop
-                            .CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt)
-                            .ConfigureAwait(false);
+                        CapturedFrame freshRecheck;
+                        try
+                        {
+                            freshRecheck = requiresFreshObservation
+                                ? await _desktop.CaptureAfterInputAsync(turnCt).ConfigureAwait(false)
+                                : await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (turnCt.IsCancellationRequested)
+                        {
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        }
+                        catch
+                        {
+                            freshRecheck = new CapturedFrame(0, DateTimeOffset.UtcNow, [], 0, 0, default, 0, 0, string.Empty, string.Empty);
+                        }
                         recheckCapSw.Stop();
                         totalCaptureMs += recheckCapSw.ElapsedMilliseconds;
 

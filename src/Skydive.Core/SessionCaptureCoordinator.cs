@@ -134,106 +134,123 @@ public sealed class SessionCaptureCoordinator
         (press.Key.Trim().Equals("return", StringComparison.OrdinalIgnoreCase) ||
          press.Key.Trim().Equals("enter", StringComparison.OrdinalIgnoreCase));
 
-    private static (VoiceCommitRisk.ModifierFlags Modifiers, string? PrimaryKey, int NonModifierCount, int Repeat) ParseKeyboardChord(
+    /// <summary>
+    /// Walks the action's chord tokens in true sequential DOWN order starting from <paramref name="heldInputs"/>
+    /// so prefix keys (e.g. <c>ctrl+v+alt</c>, <c>alt+f4+shift</c>, <c>ctrl+a+v</c>) are evaluated with the exact
+    /// modifiers held at the moment each non-modifier key goes down (macOS PR #165).
+    /// </summary>
+    private static (bool RequiresFocus, bool IsSubmit, bool IsQuit, bool QuitMultiOrRepeated, bool IsAddressBar) ClassifyKeyboardChord(
         WireAction action, IReadOnlyList<string> heldInputs)
     {
-        VoiceCommitRisk.ModifierFlags mods = VoiceCommitRisk.ModifierFlags.None;
+        if (action is TextAction)
+            return (true, false, false, false, false);
+
+        VoiceCommitRisk.ModifierFlags runningMods = VoiceCommitRisk.ModifierFlags.None;
         foreach (string held in heldInputs)
         {
             if (VoiceCommitRisk.TryParseModifierToken(held, out var m))
-                mods |= m;
+                runningMods |= m;
         }
 
+        string[] tokens;
+        int repeat = 1;
         if (action is PressKeysAction press)
         {
             string key = (press.Key ?? string.Empty).Trim().ToLowerInvariant();
             if (key.Length == 0)
-                return (mods, null, 0, Math.Max(1, press.Repeat));
-            if (VoiceCommitRisk.TryParseModifierToken(key, out var m))
-                return (mods | m, null, 0, Math.Max(1, press.Repeat));
-            return (mods, key, 1, Math.Max(1, press.Repeat));
+                return (false, false, false, false, false);
+            tokens = [key];
+            repeat = Math.Max(1, press.Repeat);
         }
-
-        if (action is HoldAction hold && !VirtualCursorSessionController.IsMouseHoldTarget(hold.Target))
+        else if (action is HoldAction hold && !VirtualCursorSessionController.IsMouseHoldTarget(hold.Target))
         {
             string key = (hold.Target ?? string.Empty).Trim().ToLowerInvariant();
             if (key.Length == 0)
-                return (mods, null, 0, 1);
-            if (VoiceCommitRisk.TryParseModifierToken(key, out var m))
-                return (mods | m, null, 0, 1);
-            return (mods, key, 1, 1);
+                return (false, false, false, false, false);
+            tokens = [key];
         }
-
-        if (action is HotkeyAction hotkey && !string.IsNullOrWhiteSpace(hotkey.Chord))
+        else if (action is HotkeyAction hotkey && !string.IsNullOrWhiteSpace(hotkey.Chord))
         {
-            string[] parts = hotkey.Chord.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            string? primary = null;
-            int nonMod = 0;
-            foreach (string raw in parts)
-            {
-                string token = raw.ToLowerInvariant();
-                if (VoiceCommitRisk.TryParseModifierToken(token, out var m))
-                    mods |= m;
-                else
-                {
-                    primary ??= token;
-                    nonMod++;
-                }
-            }
-            return (mods, primary, nonMod, 1);
+            tokens = hotkey.Chord.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            for (int i = 0; i < tokens.Length; i++)
+                tokens[i] = tokens[i].ToLowerInvariant();
+        }
+        else
+        {
+            return (false, false, false, false, false);
         }
 
-        return (mods, null, 0, 1);
+        bool requiresFocus = false;
+        bool isSubmit = false;
+        bool isQuit = false;
+        bool isAddressBar = false;
+        int nonModCount = 0;
+
+        foreach (string tok in tokens)
+        {
+            if (VoiceCommitRisk.TryParseModifierToken(tok, out var mod))
+            {
+                runningMods |= mod;
+                continue;
+            }
+
+            nonModCount++;
+            if (tok is "return" or "enter")
+            {
+                requiresFocus = true;
+                isSubmit = true;
+            }
+            if (tok == "v" && (runningMods & VoiceCommitRisk.ModifierFlags.Control) != 0 &&
+                (runningMods & (VoiceCommitRisk.ModifierFlags.Alt | VoiceCommitRisk.ModifierFlags.Win)) == 0)
+            {
+                requiresFocus = true;
+            }
+            if (tok is "insert" or "ins" && (runningMods & VoiceCommitRisk.ModifierFlags.Shift) != 0 &&
+                (runningMods & (VoiceCommitRisk.ModifierFlags.Control | VoiceCommitRisk.ModifierFlags.Alt | VoiceCommitRisk.ModifierFlags.Win)) == 0)
+            {
+                requiresFocus = true;
+            }
+            if ((tok == "f4" && runningMods == VoiceCommitRisk.ModifierFlags.Alt) ||
+                (tok == "q" && runningMods == VoiceCommitRisk.ModifierFlags.Control))
+            {
+                isQuit = true;
+            }
+            if ((tok == "l" && runningMods == VoiceCommitRisk.ModifierFlags.Control) ||
+                (tok == "d" && runningMods == VoiceCommitRisk.ModifierFlags.Alt))
+            {
+                isAddressBar = true;
+            }
+        }
+
+        bool quitMultiOrRepeated = isQuit && (repeat > 1 || nonModCount > 1);
+        return (requiresFocus, isSubmit, isQuit, quitMultiOrRepeated, isAddressBar && nonModCount == 1);
     }
+
+    internal static bool IsSubmitAction(WireAction action, IReadOnlyList<string> heldInputs) =>
+        ClassifyKeyboardChord(action, heldInputs).IsSubmit;
 
     /// <summary>
     /// Returns <see langword="true"/> when <paramref name="action"/> requires an unbroken keyboard focus lease:
     /// plain/structured <c>text</c>, standalone or chorded <c>Return</c>/<c>Enter</c>, or clipboard paste
-    /// (<c>Ctrl+V</c> / <c>Shift+Insert</c>, including split held modifiers) (macOS PR #165).
+    /// (<c>Ctrl+V</c> / <c>Shift+Insert</c>, including split held modifiers and multi-key prefixes) (macOS PR #165).
     /// </summary>
-    internal static bool RequiresKeyboardFocus(WireAction action, IReadOnlyList<string> heldInputs)
-    {
-        if (action is TextAction)
-            return true;
-        var (mods, key, nonMod, _) = ParseKeyboardChord(action, heldInputs);
-        if (nonMod == 0 || key is null)
-            return false;
-        if (key is "return" or "enter")
-            return true;
-        if (key == "v" && (mods & VoiceCommitRisk.ModifierFlags.Control) != 0 &&
-            (mods & (VoiceCommitRisk.ModifierFlags.Alt | VoiceCommitRisk.ModifierFlags.Win)) == 0)
-            return true;
-        if (key is "insert" or "ins" && (mods & VoiceCommitRisk.ModifierFlags.Shift) != 0 &&
-            (mods & (VoiceCommitRisk.ModifierFlags.Control | VoiceCommitRisk.ModifierFlags.Alt | VoiceCommitRisk.ModifierFlags.Win)) == 0)
-            return true;
-        return false;
-    }
+    internal static bool RequiresKeyboardFocus(WireAction action, IReadOnlyList<string> heldInputs) =>
+        ClassifyKeyboardChord(action, heldInputs).RequiresFocus;
 
     /// <summary>
     /// Detects Windows application/window quit shortcuts (<c>Alt+F4</c> or <c>Ctrl+Q</c>, including split held
-    /// modifiers) so the batch seals, trailing commands/stop are discarded, and a fresh screenshot is forced (#165).
+    /// modifiers and multi-key prefixes) so the batch seals, trailing commands/stop are discarded, and a fresh
+    /// screenshot is forced (#165).
     /// </summary>
     internal static bool IsQuitShortcut(WireAction action, IReadOnlyList<string> heldInputs, out bool isMultiActionOrRepeated)
     {
-        isMultiActionOrRepeated = false;
-        var (mods, key, nonMod, repeat) = ParseKeyboardChord(action, heldInputs);
-        if (nonMod == 0 || key is null)
-            return false;
-        bool altF4 = key == "f4" && mods == VoiceCommitRisk.ModifierFlags.Alt;
-        bool ctrlQ = key == "q" && mods == VoiceCommitRisk.ModifierFlags.Control;
-        if (!altF4 && !ctrlQ)
-            return false;
-        isMultiActionOrRepeated = repeat > 1 || nonMod > 1;
-        return true;
+        var c = ClassifyKeyboardChord(action, heldInputs);
+        isMultiActionOrRepeated = c.QuitMultiOrRepeated;
+        return c.IsQuit;
     }
 
-    internal static bool IsAddressBarShortcut(WireAction action, IReadOnlyList<string> heldInputs)
-    {
-        var (mods, key, nonMod, _) = ParseKeyboardChord(action, heldInputs);
-        return nonMod == 1 &&
-               ((mods == VoiceCommitRisk.ModifierFlags.Control && key == "l") ||
-                (mods == VoiceCommitRisk.ModifierFlags.Alt && key == "d"));
-    }
+    internal static bool IsAddressBarShortcut(WireAction action, IReadOnlyList<string> heldInputs) =>
+        ClassifyKeyboardChord(action, heldInputs).IsAddressBar;
 
     public static bool IsFieldNavigationKey(string key, IReadOnlyList<string> heldInputs) =>
         heldInputs.Count switch
