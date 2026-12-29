@@ -448,6 +448,8 @@ public sealed partial class AgentSession : IDisposable
             VoiceActive: false,
             DesktopControlEnabled: _desktopControlEnabled,
             ScreenAccessEnabled: _screenAccessEnabled);
+        if (_cloudDecision is { IsActive: true })
+            _cloudDecision.PlanSuggested += OnDecisionPlanSuggested;
     }
 
     public AgentHudSnapshot Snapshot
@@ -911,7 +913,10 @@ public sealed partial class AgentSession : IDisposable
                 if (_screenAccessEnabled == value)
                     return;
                 if (!value)
+                {
+                    Interlocked.Increment(ref _decisionAccessRevision);
                     _cloudDecision?.Reset();
+                }
                 _screenAccessEnabled = value;
             }
 
@@ -941,12 +946,18 @@ public sealed partial class AgentSession : IDisposable
                 if (_desktopControlEnabled == value)
                     return;
                 if (!value)
+                {
+                    Interlocked.Increment(ref _decisionAccessRevision);
                     _cloudDecision?.Reset();
+                }
                 _desktopControlEnabled = value;
             }
 
             if (!value)
+            {
+                DiscardChangedDecision(null, null, verified: false);
                 InvalidatePendingReviewAndSteering();
+            }
             UpdateSnapshot(s => s with { DesktopControlEnabled = value });
         }
     }
@@ -1312,6 +1323,8 @@ public sealed partial class AgentSession : IDisposable
         ulong? previousCancelBarrierGeneration = null;
         List<TaskCompletionSource<bool>>? previousPermitWaiters = null;
         string initialActiveApp = _desktop.ActiveAppName;
+        bool earlyContextChanged = promotedSpeculative?.Decision is { } earlyPlan &&
+            !DecisionDesktopCurrent(earlyPlan.Onset, earlyPlan.Proposal);
         bool invalidatedPrewarmedFrame = forceFreshCapture;
         string effectivePrompt = string.Empty;
         IReadOnlyList<string> turnUtteranceIds = [];
@@ -1352,8 +1365,11 @@ public sealed partial class AgentSession : IDisposable
                 // PR #129 R7 P1 #2: Also abort & re-submit formally if deferred preempted fragments arrived
                 // after B started speculating so the merged A+B request is never lost behind B-only speculation!
                 bool clearOrDeferredDrifted = !hardRejected &&
-                    (CurrentDesktopClearRevision != promotedSpeculative.ExpectedDesktopClearRevision ||
-                     hadDeferredFragments);
+                    (earlyContextChanged || CurrentDesktopClearRevision != promotedSpeculative.ExpectedDesktopClearRevision ||
+                     !DecisionPrefixMatchesLocked(promotedSpeculative.Decision?.Proposal, hadDeferredFragments) ||
+                     (promotedSpeculative.Decision is { } early &&
+                      (early.Onset.AccessRevision != Volatile.Read(ref _decisionAccessRevision) ||
+                       early.Onset.VoiceGeneration != Volatile.Read(ref _voiceSessionGeneration))));
                 if (hardRejected || clearOrDeferredDrifted ||
                     (promotedSpeculative.Snapshot.ResponseGeneration is { } confirmGen &&
                      !_model.TryConfirmPromotedSpeculativeAdoption(confirmGen)))
@@ -1565,10 +1581,10 @@ public sealed partial class AgentSession : IDisposable
             {
                 ClearPrefetchedFrame();
                 RecordSpeculativeMiss(
-                    "annotations_cleared",
+                    promotedSpeculative.Decision is null ? "annotations_cleared" : "decision_context_changed",
                     promotedSpeculative.TelemetryUtteranceId ?? voiceUtteranceId,
                     promotedSpeculative.RequestDispatched,
-                    promotedSpeculative.ExpectedEpoch);
+                    promotedSpeculative.ExpectedEpoch, trigger: promotedSpeculative.Trigger);
                 if (!externalCt.IsCancellationRequested &&
                     (entryStillValid is null || entryStillValid()) &&
                     !IsVoiceMutedNow &&
@@ -1633,7 +1649,7 @@ public sealed partial class AgentSession : IDisposable
             var specHitFields = new Dictionary<string, object?>
             {
                 ["hit"] = true,
-                ["trigger_source"] = SpeculativeTriggerSourceTag,
+                ["trigger_source"] = promotedSpeculative.Trigger,
                 ["request_dispatched"] = promotedSpeculative.RequestDispatched,
                 ["head_start_ms"] = promotedSpeculative.HeadStartMs,
                 ["buffered_chars"] = promotedSpeculative.Snapshot.BufferedCharCount

@@ -402,6 +402,10 @@ public sealed class SpeculativeAttemptState
 
     private int _state = StatePending;
 
+    // Live speech can change while the transport awaits authentication.
+    internal Func<bool>? DispatchGuard { get; init; }
+    internal string TriggerSource => DispatchGuard is null ? "speech_stopped" : "cloud_decision";
+
     public bool IsCancelled
     {
         get
@@ -424,8 +428,17 @@ public sealed class SpeculativeAttemptState
     /// Atomically transitions <c>Pending -> Dispatched</c> right before network dispatch.
     /// Returns <c>false</c> if already cancelled so the transport aborts without sending a request.
     /// </summary>
-    public bool TryMarkDispatched() =>
-        Interlocked.CompareExchange(ref _state, StateDispatched, StatePending) == StatePending;
+    public bool TryMarkDispatched()
+    {
+        if (Volatile.Read(ref _state) != StatePending)
+            return false;
+        if (DispatchGuard?.Invoke() == false)
+        {
+            CancelAndQueryDispatched();
+            return false;
+        }
+        return Interlocked.CompareExchange(ref _state, StateDispatched, StatePending) == StatePending;
+    }
 
     /// <summary>
     /// Atomically cancels the attempt and returns <c>true</c> iff the underlying HTTP request was already dispatched.

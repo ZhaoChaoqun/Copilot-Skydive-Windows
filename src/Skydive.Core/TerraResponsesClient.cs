@@ -2350,12 +2350,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
     // MARK: - Isolated Partial ASR Speculative Responses (TTFT-4, PR #53)
 
-    private void RecordSpeculativeSkipped(string reason, string? utteranceId)
+    private void RecordSpeculativeSkipped(string reason, string? utteranceId, SpeculativeAttemptState? attempt)
     {
         var fields = new Dictionary<string, object?>
         {
             ["reason"] = reason,
-            ["trigger_source"] = "speech_stopped",
+            ["trigger_source"] = attempt?.TriggerSource ?? "speech_stopped",
             ["request_dispatched"] = false
         };
         if (!string.IsNullOrWhiteSpace(utteranceId))
@@ -2378,7 +2378,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
         if (SpeculativeSkipReason is { } skipReason)
         {
-            RecordSpeculativeSkipped(skipReason, utteranceId);
+            RecordSpeculativeSkipped(skipReason, utteranceId, attempt);
             return Task.FromResult<Guid?>(null);
         }
 
@@ -2815,7 +2815,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     {
                         entry.SawError = true;
                         entry.ErrorMessage = skipReason;
-                        RecordSpeculativeSkipped(skipReason, entry.UtteranceId);
+                        RecordSpeculativeSkipped(skipReason, entry.UtteranceId, entry.Attempt);
                         return;
                     }
                     if (isPromotedNow && entry.PromotedGeneration is { } gen && _activeStreamGeneration != gen)
@@ -2830,6 +2830,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 {
                     if (!entry.Attempt.TryMarkDispatched())
                     {
+                        if (entry.Attempt.DispatchGuard is not null)
+                            RecordSpeculativeSkipped("decision_revoked", entry.UtteranceId, entry.Attempt);
                         HandleSpeculativeCancelled(entry);
                         return;
                     }

@@ -26,6 +26,10 @@
 
 ## 快速上手
 
+**v1.50 可选的 CloudDecisionSidecar 提前规划**：未配置 `SKYDIVE_DECISION_DEPLOYMENT` 时关闭。填入自己的 Microsoft Decision 部署名后默认 `shadow`，只观察。只有再设置 `SKYDIVE_CLOUD_DECISION_MODE=active` 才允许在说话时提前请求主模型；`SKYDIVE_SPECULATIVE_PARTIAL_ASR=off` 禁止提前规划。请先阅读下方的数据说明并重启应用。默认判断条件是可以开始的分数至少 0.85，取消或改口的分数至多 0.15。
+
+`active` 要求能确认转写片段属于当前这句话、已允许屏幕访问和桌面控制，且当前没有执行中的任务。短暂停顿（最多 1.2 秒）后接着说时，会等前一段最终转写到齐再判断。每条语音链最多提前规划一次。主模型可能提前收到转写片段和已授权的截图，但结果先隔离，不显示、不执行、不写入正式对话。最终转写和上下文通过复核后才采用；补充或改口按完整指令重新规划，喊停则丢弃。不会提前启动应用、代替人工确认或绕过用户接管。
+
 **v1.49 手动语音提交**：使用 `ManualCommit` 直连接口时，开头不足 100 毫秒的音频只暂存在本地。此时提交会丢弃这段音频，不占用识别回执，也不会拼到下一句。连接建立期间最多暂存 4.8 秒音频，超限时按整句丢弃。发送失败后需重新连接，不会自动重放。这不改变桌面端默认的自动断句模式。
 
 **v1.48 断线后不执行半句话**：使用混合语音检测时，如果识别连接在说话或续说期间中断，Skydive 会丢弃这句话，不把剩下的几个字当作新指令。例如，“不要发送”断在“不要”之后，重连也不会单独提交“发送”。请停顿后再完整说一遍；Smart-Turn 默认需要连续安静 1.2 秒，期间再次断线不会提前恢复。此更新不启用新的语音服务，也不改变默认麦克风通路或操作审批。
@@ -68,7 +72,7 @@
 
 **v1.37 语音续说与锁屏**：连续讲话时最多合并前 4 段尚未执行的内容。超过 15 秒没有有效语音就丢弃，每段最多保留 30 秒；仅检测到声音不会延长时间。后一句已提交时，迟到的前一句不会再单独执行。锁屏或切断会话时，Skydive 停止语音和当前任务，丢弃待处理的语音和截图缓存；解锁后需手动重新打开麦克风。已在运行的任务仍保留语音打断、操作确认和物理接管保护。
 
-**v1.36 可选语音决策观察**：未设置 `SKYDIVE_DECISION_DEPLOYMENT` 时不请求决策服务。只有已部署 Microsoft Decision 的用户才需配置此项；设置后默认 `shadow`，会将有效的**语音转写片段、前台应用名和空闲状态**发给指定的 Azure AI 资源，不附带音频、窗口标题或截图。默认说话满 1.2 秒才开始判断，实际请求间隔至少 400 毫秒，850 毫秒未返回就放弃本次结果。`voice.cloud_decision_tick` 只记录判断、耗时等元数据，不记录原文。结果不触发规划、桌面控制或审批，正式执行仍需最终转写。`SKYDIVE_CLOUD_DECISION_MODE=off` 可关闭，Windows 暂不支持 `active`。
+**语音决策的数据与时限**：`shadow` 和 `active` 都会将有效的**语音转写片段、前台应用名和空闲状态**发给指定的 Azure AI 决策资源，不附带音频、窗口标题或截图。默认说话满 1.2 秒才开始判断，实际请求间隔至少 400 毫秒，850 毫秒未返回就放弃本次结果。`voice.cloud_decision_tick` 只记录判断、耗时等元数据，不记录原文。`SKYDIVE_CLOUD_DECISION_MODE=off` 可关闭决策服务。
 
 默认从 `SKYDIVE_RESPONSES_ENDPOINT` 或 `AZURE_OPENAI_ENDPOINT` 的 Azure 资源名推导 Foundry 地址，也可设置 `SKYDIVE_DECISION_ENDPOINT=https://<资源名>.services.ai.azure.com`。只接受可信 HTTPS 地址，不跟随重定向。认证使用已缓存的 Entra 登录或单独的 `SKYDIVE_DECISION_API_KEY`，不复用 ASR/LLM 密钥，也不会为观察功能弹出登录窗口。转写中损坏的替换字符会被移除，修复过的最终转写不能用于语音批准。
 
@@ -83,7 +87,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.49.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.49.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.50.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.50.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -116,6 +120,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.49.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.49.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.50.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.50.0-win-x64
 ```

@@ -8,7 +8,7 @@ using System.Text.RegularExpressions;
 
 namespace Skydive.Core;
 
-/// <summary>Observes admitted speech only. There is no callback into the planner or the input permit.</summary>
+/// <summary>Scores admitted speech. Explicit active mode may offer one isolated plan, never an input permit.</summary>
 public sealed class CloudDecisionSidecar : IDisposable
 {
     private const string Path = "/providers/microsoft/v1/systemone";
@@ -41,13 +41,21 @@ public sealed class CloudDecisionSidecar : IDisposable
         public List<(string Uid, string? Text)> Predecessors { get; } = [];
         public string Partial { get; set; } = string.Empty;
         public string? LastScored { get; set; }
+        public bool Claimed { get; set; }
     }
 
     private sealed record Sample(Chain Chain, string Text, double ElapsedMs)
     {
         public double? SentMs { get; set; }
         public int DeltaChars { get; set; }
+        public Proposal? Proposal { get; set; }
     }
+
+    internal sealed record Proposal(long ChainId, string Uid, string Partial,
+        (string Uid, string Text)[] Predecessors, string App, double ElapsedMs);
+
+    internal bool IsActive { get; }
+    internal event Action<Proposal>? PlanSuggested;
     internal Task WhenIdle { get { lock (_gate) return _drain; } }
 
     public static CloudDecisionSidecar? FromEnvironment(AzureConnection cachedConnection, ITelemetrySink telemetry,
@@ -68,7 +76,7 @@ public sealed class CloudDecisionSidecar : IDisposable
             return null;
         }
 
-        if (mode is not (null or "" or "shadow" or "observe" or "dryrun" or "dry_run"))
+        if (mode is not (null or "" or "shadow" or "observe" or "dryrun" or "dry_run" or "active"))
             return Disabled("unsupported_mode");
         if (deployment.Length > 128 || deployment.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
             return Disabled("invalid_deployment");
@@ -78,12 +86,12 @@ public sealed class CloudDecisionSidecar : IDisposable
         if (key?.Any(c => c is < '!' or > '~') == true)
             return Disabled("invalid_decision_key");
 
-        return new CloudDecisionSidecar(connection, telemetry, foreground, endpoint, deployment, key,
+        return new CloudDecisionSidecar(connection, telemetry, foreground, endpoint, deployment, key, mode == "active",
             read, handler ?? AzureConnection.CreateHandler(), nowMs ?? (() => Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency));
     }
 
     private CloudDecisionSidecar(AzureConnection connection, ITelemetrySink telemetry, Func<string?> foreground,
-        Uri endpoint, string deployment, string? key, Func<string, string?> read, HttpMessageHandler handler, Func<double> nowMs)
+        Uri endpoint, string deployment, string? key, bool active, Func<string, string?> read, HttpMessageHandler handler, Func<double> nowMs)
     {
         _connection = connection;
         _telemetry = telemetry;
@@ -91,6 +99,7 @@ public sealed class CloudDecisionSidecar : IDisposable
         _nowMs = nowMs;
         _deployment = deployment;
         _key = key;
+        IsActive = active;
         int Milliseconds(string name, int fallback, int min, int max) =>
             int.TryParse(read(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) &&
             value >= min && value <= max ? value : fallback;
@@ -216,7 +225,7 @@ public sealed class CloudDecisionSidecar : IDisposable
     private void QueueLatestLocked(Chain chain)
     {
         double elapsed = _nowMs() - chain.StartMs;
-        if (chain.StoppedMs.HasValue || chain.Partial.Length == 0 || elapsed < _minElapsedMs ||
+        if (chain.Claimed || chain.StoppedMs.HasValue || chain.Partial.Length == 0 || elapsed < _minElapsedMs ||
             chain.Predecessors.Any(p => p.Text is null))
         {
             _pending = _latest = null;
@@ -224,7 +233,9 @@ public sealed class CloudDecisionSidecar : IDisposable
         }
         string text = chain.Predecessors.Count == 0 ? chain.Partial :
             PersistentVoiceClient.JoinContinuationSegments([.. chain.Predecessors.Select(p => p.Text!), chain.Partial]);
-        if (text.Length > PersistentVoiceClient.MaxTranscriptChars)
+        if (text.Length > PersistentVoiceClient.MaxTranscriptChars ||
+            (IsActive && (PartialASRShadowEvaluator.IsCorrectionTail(text) ||
+                VoiceRouter.ClassifySteering(text) == SteeringFragment.Redirect)))
         {
             ClearLocked();
             return;
@@ -236,6 +247,22 @@ public sealed class CloudDecisionSidecar : IDisposable
         {
             _draining = true;
             _drain = Task.Run(DrainAsync);
+        }
+    }
+
+    internal bool IsSameForeground(Proposal proposal) => _foreground() == proposal.App;
+
+    internal bool TryClaim(Proposal proposal)
+    {
+        lock (_gate)
+        {
+            if (!IsActive || _disposed || !ReferenceEquals(_latest?.Proposal, proposal) ||
+                _chain is not { Claimed: false, StoppedMs: null } chain ||
+                chain.Id != proposal.ChainId || chain.Uid != proposal.Uid || chain.Partial != proposal.Partial)
+                return false;
+            chain.Claimed = true;
+            _latest = _pending = null;
+            return true;
         }
     }
 
@@ -368,31 +395,41 @@ public sealed class CloudDecisionSidecar : IDisposable
                 lock (_gate)
                     if (!ReferenceEquals(_latest, sample)) return;
                 if (_foreground() == app)
-                    Record(sample, null, start, cancel);
+                    Record(sample, null, start, cancel, app);
                 else
                     Record(sample, "desktop_changed");
             }
         }
     }
 
-    private void Record(Sample sample, string? reason, double? start = null, double? cancel = null)
+    private void Record(Sample sample, string? reason, double? start = null, double? cancel = null, string? app = null)
     {
+        Proposal? proposal = null;
         lock (_gate)
         {
             if (!ReferenceEquals(sample, _latest))
                 return;
-            bool positive = start >= _threshold && cancel <= 0.15;
+            bool positive = reason is null && start >= _threshold && cancel <= 0.15;
             string outcome = reason is not null ? "abstain" : cancel >= 0.85 ? "cancel_or_correction" :
-                positive ? "shadow_would_dispatch" : "hold";
+                !positive ? "hold" : IsActive ? "plan_eligible" : "shadow_would_dispatch";
+            if (IsActive && positive && app is not null && !sample.Chain.Claimed)
+            {
+                var chain = sample.Chain;
+                proposal = sample.Proposal = new Proposal(chain.Id, chain.Uid, chain.Partial,
+                    [.. chain.Predecessors.Select(p => (p.Uid, p.Text!))], app, sample.ElapsedMs);
+            }
             _telemetry.RecordEvent("voice.cloud_decision_tick", 0, new Dictionary<string, object?>
             {
-                ["chain_id"] = $"chain_{sample.Chain.Id}", ["mode"] = "shadow", ["outcome"] = outcome,
+                ["chain_id"] = $"chain_{sample.Chain.Id}", ["mode"] = IsActive ? "active" : "shadow", ["outcome"] = outcome,
                 ["would_dispatch"] = positive, ["elapsed_ms"] = Math.Round(sample.ElapsedMs, 1),
                 ["delta_chars"] = sample.DeltaChars,
                 ["latency_ms"] = sample.SentMs is { } sent ? Math.Round(Math.Max(0, _nowMs() - sent), 1) : null,
                 ["can_start_now"] = start, ["is_cancel_or_correction"] = cancel, ["abstain_reason"] = reason
             });
         }
+        // The session takes its own admission locks before atomically claiming this exact sample.
+        if (proposal is not null)
+            PlanSuggested?.Invoke(proposal);
     }
 
     internal static bool TryReadScores(byte[] data, out double start, out double cancel)
@@ -446,6 +483,7 @@ public sealed class CloudDecisionSidecar : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            PlanSuggested = null;
             ClearLocked();
         }
         _shutdown.Cancel();

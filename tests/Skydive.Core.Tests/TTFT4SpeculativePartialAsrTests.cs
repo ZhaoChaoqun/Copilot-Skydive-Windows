@@ -27,6 +27,9 @@ public static class TTFT4SpeculativePartialAsrTests
         await TestDecisionSingleFlightAsync(check);
         await TestDecisionCadenceAsync(check);
         await TestDecisionInvalidationAsync(check);
+        await TestActiveDecisionPlanAsync(check);
+        await TestActiveDecisionFinalAsync(check);
+        await TestActiveDecisionRevocationAsync(check);
         TestSpeculativeKillSwitchAndStrictPromotionMatcher(check);
         await TestSpeculativeHitStreamingBuffersPromotesAtomicallyAndReplaysLiveFifoAsync(check);
         await TestSpeculativeHitAlreadyCompletedBeforeFinalFinalizesImmediatelyAsync(check);
@@ -892,11 +895,12 @@ public static class TTFT4SpeculativePartialAsrTests
             key => config.GetValueOrDefault(key), handler, () => now);
 
         config.Remove("SKYDIVE_DECISION_DEPLOYMENT");
+        config["SKYDIVE_CLOUD_DECISION_MODE"] = "active";
         bool noDeployment = Create() is null;
         config = DecisionConfig();
         config["SKYDIVE_CLOUD_DECISION_MODE"] = "off";
         bool off = Create() is null;
-        config["SKYDIVE_CLOUD_DECISION_MODE"] = "active";
+        config["SKYDIVE_CLOUD_DECISION_MODE"] = "automatic";
         bool unsupported = Create() is null;
         config.Remove("SKYDIVE_CLOUD_DECISION_MODE");
         bool rejected = new[] { "http://unit.services.ai.azure.com", "https://unit.services.ai.azure.com.other.test",
@@ -909,7 +913,7 @@ public static class TTFT4SpeculativePartialAsrTests
         config.Remove("SKYDIVE_DECISION_ENDPOINT");
         config["SKYDIVE_DECISION_MIN_ELAPSED_MS"] = "0";
         check(noDeployment && off && unsupported && rejected && bodies.Count == 0,
-            "Decision requires explicit deployment, observation-only mode and a trusted HTTPS Foundry origin");
+            "Decision requires explicit deployment, a recognized mode and a trusted HTTPS Foundry origin");
         check(!CloudDecisionSidecar.HasMeaningfulChange("open saf", "open safa") &&
               CloudDecisionSidecar.HasMeaningfulChange("Search Alice", "Search Bob") &&
               !CloudDecisionSidecar.HasMeaningfulChange("看看", "看看天") &&
@@ -1162,6 +1166,203 @@ public static class TTFT4SpeculativePartialAsrTests
             "A fresh onset restores shadow observation, not authority to follow a redirect");
     }
 
+    private static CloudDecisionSidecar ActiveDecision(RecordingTelemetry telemetry, Func<double> clock,
+        Func<HttpRequestMessage, Task<HttpResponseMessage>>? score = null)
+    {
+        var config = DecisionConfig();
+        config["SKYDIVE_CLOUD_DECISION_MODE"] = "active";
+        return CloudDecisionSidecar.Create(FakeConnection, telemetry, () => "TestApp",
+            key => config.GetValueOrDefault(key), new DecisionHandler(score ?? (_ =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(PositiveDecision) }))), clock)!;
+    }
+
+    private static HttpResponseMessage DecisionReply(string result) => StaticSseResponse(
+        """{"type":"response.created","response":{"id":"r_plan"}}""",
+        Delta($"say \"{result}\"\ndone\n"),
+        """{"type":"response.completed","response":{"id":"r_plan","status":"completed"}}""");
+
+    private static async Task TestActiveDecisionPlanAsync(Action<bool, string> check)
+    {
+        foreach (bool split in new[] { false, true })
+        {
+            double now = 0;
+            var telemetry = new RecordingTelemetry();
+            var desktop = new ControllableDesktop();
+            var decision = ActiveDecision(telemetry, () => Volatile.Read(ref now));
+            var requests = new ConcurrentQueue<string>();
+            using var terra = new TerraResponsesClient(FakeConnection, new DecisionHandler(async request =>
+            {
+                requests.Enqueue(await request.Content!.ReadAsStringAsync());
+                return DecisionReply("planned");
+            }));
+            terra.SyncPictureGeometry(1056, 594, 1.5, CursorSpeedPreset.Balanced);
+            using var session = CreateSpeculativeSession(terra, desktop, telemetry, decision: decision);
+            session.DesktopControlEnabled = session.ScreenAccessEnabled = true;
+            session.OnVoiceSessionStarted();
+            if (split)
+            {
+                session.OnVoiceSpeechStarted("a");
+                now = 900;
+                session.OnVoiceSpeechStopped(Near, "a", "");
+                now = 991;
+            }
+            session.OnVoiceSpeechStarted("b");
+            string text = split ? "private note" : "Find private note";
+            now = 1199;
+            session.OnVoicePartialTranscript(text, "b", Near, identityVerified: true);
+            await decision.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            bool quiet = requests.IsEmpty && desktop.CaptureCount == 0;
+            now = 1200;
+            session.OnVoicePartialTranscript(text, "b", Near, identityVerified: true);
+            if (split)
+            {
+                await decision.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+                quiet &= requests.IsEmpty && desktop.CaptureCount == 0;
+                await session.HandleVoiceFinalTranscriptAsync("Find", Near, "a");
+            }
+            await decision.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            await WaitUntilAsync(() => !requests.IsEmpty);
+            bool preplanned = quiet && requests.Count == 1 && terra.Window.ItemCount == 0 &&
+                              session.HasPendingSpeculativeTurnForTesting && !session.HasActiveTurn &&
+                              !session.IsSpeechStoppedWatchdogArmedForTesting && desktop.ExecutedTools.Count == 0;
+            string body = requests.FirstOrDefault() ?? "{}";
+            using var parsed = JsonDocument.Parse(body);
+            bool header = parsed.RootElement.TryGetProperty("input", out var input) &&
+                input.GetRawText().Contains("[Live partial:") && input.GetRawText().Contains("private note") &&
+                (!split || input.GetRawText().Contains("[Earlier unexecuted voice]: Find")) &&
+                !parsed.RootElement.GetProperty("instructions").GetString()!.Contains("[Live partial:");
+            now = 2200;
+            session.OnVoicePartialTranscript(text, "b", Near, identityVerified: true);
+            session.OnVoiceSpeechStopped(Near, "b", text);
+            var report = await session.HandleVoiceFinalTranscriptAsync(text + ".", Near, "b").WaitAsync(TimeSpan.FromSeconds(5));
+            var ticks = telemetry.Events.Where(e => e.Type is "voice.cloud_decision_tick" or "voice.early_turn_planning").ToArray();
+            check(preplanned && header && report is { Completed: true, FinalSay: "planned" } && requests.Count == 1 &&
+                  terra.Window.ItemCount == 2 && ticks.Length == 2 && !JsonSerializer.Serialize(ticks).Contains("private note") &&
+                  telemetry.Events.Any(e => e.Type == "speculative.outcome" && e.Fields["hit"] is true &&
+                      e.Fields["trigger_source"] is "cloud_decision"),
+                $"Active Decision plans once before speech stop, uses only a dynamic header and adopts after exact Final (split={split}, early={preplanned}, header={header}, calls={requests.Count})");
+        }
+    }
+
+    private static async Task TestActiveDecisionFinalAsync(Action<bool, string> check)
+    {
+        foreach (string scenario in new[] { "additive", "correction", "stop", "control", "window", "takeover", "repaired" })
+        {
+            double now = 0;
+            var telemetry = new RecordingTelemetry();
+            var desktop = new ControllableDesktop();
+            var decision = ActiveDecision(telemetry, () => Volatile.Read(ref now));
+            var requests = new ConcurrentQueue<string>();
+            using var terra = new TerraResponsesClient(FakeConnection, new DecisionHandler(async request =>
+            {
+                requests.Enqueue(await request.Content!.ReadAsStringAsync());
+                return DecisionReply(requests.Count == 1 ? "early" : "formal");
+            }));
+            terra.SyncPictureGeometry(1056, 594, 1.5, CursorSpeedPreset.Balanced);
+            using var session = CreateSpeculativeSession(terra, desktop, telemetry, decision: decision);
+            session.DesktopControlEnabled = session.ScreenAccessEnabled = true;
+            session.OnVoiceSessionStarted();
+            session.OnVoiceSpeechStarted("live");
+            now = 1300;
+            const string partial = "Find Alice";
+            session.OnVoicePartialTranscript(partial, "live", Near, identityVerified: true);
+            await decision.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            await WaitUntilAsync(() => requests.Count == 1);
+            bool planned = requests.Count == 1 && terra.Window.ItemCount == 0 && desktop.ExecutedTools.Count == 0;
+            string final = scenario switch
+            {
+                "additive" => partial + " in contacts",
+                "correction" => "Find Bob",
+                "stop" => "stop",
+                _ => partial
+            };
+            if (scenario is "correction" or "stop")
+                session.OnVoicePartialTranscript(final, "live", Near, identityVerified: true);
+            if (scenario == "control")
+            {
+                session.DesktopControlEnabled = false;
+                session.DesktopControlEnabled = true;
+            }
+            if (scenario == "window") desktop.ExternalHwnd++;
+            if (scenario == "takeover") desktop.InputTick++;
+            bool revoked = scenario is not ("control" or "correction" or "stop") || !session.HasPendingSpeculativeTurnForTesting;
+            session.OnVoiceSpeechStopped(Near, "live", scenario == "additive" ? partial : final);
+            var result = await session.HandleVoiceFinalTranscriptAsync(final,
+                Near with { TranscriptRepaired = scenario == "repaired" }, "live").WaitAsync(TimeSpan.FromSeconds(5));
+            bool handoff = scenario == "stop"
+                ? result is null && requests.Count == 1 && terra.Window.ItemCount == 0
+                : result is { Completed: true, FinalSay: "formal" } && requests.Count == 2 &&
+                  requests.Last().Contains(final) && !requests.Last().Contains("[Live partial:");
+            check(planned && revoked && handoff && desktop.ExecutedTools.Count == 0,
+                $"Active Decision never adopts a changed or stale plan and preserves only the full Final ({scenario}, calls={requests.Count})");
+        }
+    }
+
+    private static async Task TestActiveDecisionRevocationAsync(Action<bool, string> check)
+    {
+        foreach (string scenario in new[] { "stale", "veto", "muted", "unverified", "ptt", "auth" })
+        {
+            double now = 0;
+            var telemetry = new RecordingTelemetry();
+            var scoring = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var decision = ActiveDecision(telemetry, () => Volatile.Read(ref now), async _ =>
+            {
+                scoring.TrySetResult();
+                await reply.Task;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(scenario == "veto" ? PositiveDecision.Replace("0.1", "0.16") : PositiveDecision)
+                };
+            });
+            var authenticating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var auth = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var connection = new AzureConnection(ct =>
+            {
+                authenticating.TrySetResult();
+                return new ValueTask<string>(auth.Task.WaitAsync(ct));
+            });
+            int posts = 0;
+            using var terra = new TerraResponsesClient(connection, new StreamingStubHandler((_, _) =>
+            {
+                Interlocked.Increment(ref posts);
+                return DecisionReply("unexpected");
+            }), telemetry: telemetry);
+            var desktop = new ControllableDesktop();
+            using var session = CreateSpeculativeSession(terra, desktop, telemetry, decision: decision, pushToTalk: scenario == "ptt");
+            session.ScreenAccessEnabled = session.DesktopControlEnabled = true;
+            session.OnVoiceSessionStarted();
+            session.OnVoiceSpeechStarted("a");
+            now = 1200;
+            session.OnVoicePartialTranscript("Find Alice", "a", Near, identityVerified: scenario != "unverified");
+            if (scenario is not ("unverified" or "ptt")) await scoring.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            if (scenario == "stale") session.OnVoiceSpeechStarted("b");
+            if (scenario == "muted") session.OnVoiceMutedChanged(true);
+            reply.SetResult();
+            await decision.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            if (scenario == "auth")
+            {
+                await authenticating.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                desktop.InputTick++;
+            }
+            auth.SetResult("fake");
+            bool checkedAtPost = true;
+            if (scenario == "auth")
+            {
+                bool RevocationObserved() => telemetry.Events.Any(e => e.Type == "speculative.skipped" &&
+                    e.Fields["reason"] is "decision_revoked" && e.Fields["trigger_source"] is "cloud_decision");
+                await WaitUntilAsync(() => RevocationObserved() || Volatile.Read(ref posts) != 0);
+                checkedAtPost = RevocationObserved();
+                session.OnVoiceSpeechStopped(Near, "a", "Find Alice");
+                await session.HandleVoiceFinalTranscriptAsync("stop", Near, "a");
+            }
+            check(checkedAtPost && Volatile.Read(ref posts) == 0 && !session.HasPendingSpeculativeTurnForTesting &&
+                  (scenario == "auth" || desktop.CaptureCount == 0) &&
+                  (scenario is not ("unverified" or "ptt") || !scoring.Task.IsCompleted),
+                $"Active Decision rejects ineligible speech or a revoked verdict without sending the planner request ({scenario})");
+        }
+    }
+
     // MARK: - Helpers
 
     private static AgentSession CreateSpeculativeSession(
@@ -1325,7 +1526,8 @@ public static class TTFT4SpeculativePartialAsrTests
         public nint ActiveExternalWindowHandle => ExternalHwnd;
         public nint ActiveDisplayHandle => DisplayHandle;
         public IReadOnlyList<string> HeldInputs => [];
-        public uint GetLastInputTick() => 1;
+        public uint InputTick { get; set; } = 1;
+        public uint GetLastInputTick() => InputTick;
         public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
         public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct)
         {
