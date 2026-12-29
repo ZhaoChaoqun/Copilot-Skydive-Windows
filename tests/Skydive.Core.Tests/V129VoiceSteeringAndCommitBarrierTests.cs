@@ -1760,6 +1760,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 $"Split {modifier} + {key} always releases and rebinds only for local field navigation (otherHost={otherHost}, posted={string.Join(',', desktop.ExecutedTools)})");
         }
 
+        foreach (bool split in new[] { false, true })
         {
             var desktop = new SteeringTestDesktop { ObserverReady = true };
             desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1081, 101, 8) };
@@ -1767,13 +1768,62 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             {
                 if (cmd.Action is not HoldAction hold) return;
                 desktop.Held = [hold.Target];
-                desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1082, 101, 8) };
+                if (!split)
+                    desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1082, 101, 8) };
             };
-            var model = new SteeringTestModel((_, _) => Task.FromResult("hold shift\npress tab\nrelease\ntext Next\n"));
+            const string tail = "press tab\nrelease\ntext Next\npress return\n";
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("hold shift\n" + (split ? "" : tail)),
+                (_, _) =>
+                {
+                    desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1082, 202, 9) };
+                    return Task.FromResult(split ? tail : "done\n");
+                });
             using var session = CreateSession(model, desktop, captureOnStart: true);
             await session.SubmitTurnAsync("Go back one field", false);
             check(desktop.ExecutedTools.SequenceEqual(["hold"]) && desktop.HeldInputs.Count == 0,
-                "A focus change after Shift down stops before Tab and cleans up the held modifier");
+                $"A focus change after Shift down stops before Tab and cleans up the held modifier (split={split}, posted={string.Join(',', desktop.ExecutedTools)})");
+        }
+
+        foreach (string boundary in new[] { "press tab", "press return", "click" })
+        foreach (bool drift in new[] { false, true })
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1081, 101, 8) };
+            var typed = new List<nint?>();
+            desktop.OnExecute = cmd =>
+            {
+                if (cmd.Action is HoldAction hold)
+                    desktop.Held = [hold.Target];
+                else if (cmd.RawLine == "press tab" || cmd.Action is ClickAction)
+                    desktop.CurrentFocus = desktop.CurrentFocus with
+                    {
+                        KeyboardControl = new(1082, drift && cmd.Action is ClickAction ? 202 : 101, 8)
+                    };
+                else if (cmd.Action is ReleaseAction)
+                    desktop.Held = [];
+                else if (cmd.Action is TextAction)
+                    typed.Add(ExecutionPermit.CurrentGuardedFocus?.KeyboardControl?.Handle);
+            };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult($"hold shift\n{boundary}\n"),
+                (_, _) =>
+                {
+                    if (drift && boundary != "click")
+                        desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1083, 101, 8) };
+                    return Task.FromResult("release\ntext Next\n");
+                },
+                (_, _) =>
+                {
+                    desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1084, 202, 9) };
+                    return Task.FromResult("text Fresh\n");
+                });
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            await session.SubmitTurnAsync("Continue typing after navigation", false);
+            nint lastField = boundary == "press return" ? 1081 : 1082;
+            check(desktop.ExecutedTools.Take(3).SequenceEqual(["hold", boundary == "click" ? "click" : "press", "release"]) &&
+                  typed.SequenceEqual(drift ? [1084] : [lastField, 1084]),
+                $"A held chord carries its verified field through {boundary} and release, not into a fresh unheld batch (drift={drift})");
         }
 
         foreach (bool split in new[] { false, true })

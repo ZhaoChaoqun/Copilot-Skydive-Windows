@@ -1884,6 +1884,8 @@ public sealed partial class AgentSession : IDisposable
             bool launcherVerificationUsesSnapshot = false;
             SearchLauncherWindowSnapshot? preHotkeyLauncherSnapshot = null;
             LiveFocusIdentity? queryKeyboardTarget = null;
+            LiveFocusIdentity? keyboardTarget = null;
+            bool keyboardNeedsObservation = false;
             // PR #80: One transition recheck budget per transition kind per user turn (at most two).
             var checkedTransitions = new HashSet<TransitionRecheckKind>();
             // PR #93: At most 1 bounded self-heal continuation per user turn when `done`/`stop` follows command/parse errors.
@@ -2958,8 +2960,16 @@ public sealed partial class AgentSession : IDisposable
                 // Intermediate captures (e.g. sleep) were not visible to the model that chose this batch.
                 nint observedWindow = activeFrame?.WindowHandle ?? 0;
                 bool continuingQuery = awaitingLauncherVerification && preHotkeyLauncherSnapshot?.QueryFocus is not null;
-                LiveFocusIdentity? typedTarget = null;
-                bool keyboardNeedsObservation = false;
+                // A new model batch is not a new keyboard gesture while a key is still down.
+                if ((PhysicalInputGate.HeldScope(_desktop.HeldInputs) & CommandInputScope.Keyboard) == 0)
+                {
+                    keyboardTarget = null;
+                    keyboardNeedsObservation = false;
+                }
+                else if (keyboardTarget is not { IsValid: true })
+                {
+                    keyboardNeedsObservation = true;
+                }
                 (string ActionName, DesktopPixel? ScreenPixel, (double X, double Y)? ImagePoint)? lastPointerAction = null;
                 CapturedFrame? lastAttachedSourceFrame = null;
                 SessionCaptureCoordinator.SleepScreenSnapshot? lastAttachedSleepSnapshot = null;
@@ -3635,10 +3645,10 @@ public sealed partial class AgentSession : IDisposable
                             // PR #91 (Round-1 P1/P2): Compute virtual move semantics BEFORE recording external OS actions
                             // so pure virtual moves neither clear unacted voice fragments nor borrow the OS cursor.
                             WireAction? nextActionInBatch = i + 1 < parsedCommands.Count ? parsedCommands[i + 1].Action : null;
-                            bool isMouseButtonHeld = _desktop.HeldInputs.Any(static h =>
-                                h.Equals("left", StringComparison.OrdinalIgnoreCase) ||
-                                h.Equals("right", StringComparison.OrdinalIgnoreCase) ||
-                                h.Equals("middle", StringComparison.OrdinalIgnoreCase));
+                            var heldInputs = _desktop.HeldInputs;
+                            var heldScope = PhysicalInputGate.HeldScope(heldInputs);
+                            bool isMouseButtonHeld = (heldScope & CommandInputScope.MouseButton) != 0;
+                            bool isKeyHeld = (heldScope & CommandInputScope.Keyboard) != 0;
                             bool isVirtualMove =
                                 cursorSession is not null &&
                                 cmd.Action is MoveAction moveAction &&
@@ -3657,7 +3667,7 @@ public sealed partial class AgentSession : IDisposable
                                  VirtualCursorSessionController.IsMouseHoldAction(cmd.Action));
                             CommandInputScope commandScope = PhysicalInputGate.Classify(cmd.Action, isMouseButtonHeld);
                             if (commandScope != CommandInputScope.Passive && currentTurn.PhysicalInput is not null)
-                                commandScope |= PhysicalInputGate.HeldScope(_desktop.HeldInputs);
+                                commandScope |= heldScope;
                             currentTurn.InputDemand |= commandScope;
                             long pointerDismissEpoch = cursorSession?.CursorDismissEpoch ?? 0;
 
@@ -3685,10 +3695,9 @@ public sealed partial class AgentSession : IDisposable
                             bool keyboardHold = cmd.Action is HoldAction held && !VirtualCursorSessionController.IsMouseHoldTarget(held.Target);
                             bool keyboard = cmd.Action is TextAction or PressKeysAction or HotkeyAction || keyboardHold;
                             bool reusingQuery = isLauncherHotkey && capturedSnapshotActive && capturedPreHotkeySnapshot?.QueryFocus is not null;
-                            var heldInputs = _desktop.HeldInputs;
                             bool fieldNavigation = verifiedSearchTargetHwnd == 0 && SessionCaptureCoordinator.IsFieldNavigation(cmd.Action, heldInputs);
                             bool bindsField = cmd.Action is TextAction || keyboardHold || fieldNavigation;
-                            LiveFocusIdentity? coupledTarget = keyboard ? typedTarget : null;
+                            LiveFocusIdentity? coupledTarget = keyboard ? keyboardTarget : null;
                             if (verifiedSearchTargetHwnd != 0 || reusingQuery)
                                 coupledTarget ??= queryKeyboardTarget;
                             bool pinKeyboard = keyboard && (bindsField || coupledTarget.HasValue ||
@@ -4142,7 +4151,8 @@ public sealed partial class AgentSession : IDisposable
                                 {
                                     // Reuse cleared an existing field. A fresh launch has no verified query control yet.
                                     queryKeyboardTarget = reusingQuery ? preCommandFocus : null;
-                                    typedTarget = null;
+                                    if (!isKeyHeld)
+                                        keyboardTarget = null;
                                     continuingQuery = false;
                                     awaitingLauncherVerification = true;
                                     launcherVerificationUsesSnapshot = capturedSnapshotActive;
@@ -4152,13 +4162,16 @@ public sealed partial class AgentSession : IDisposable
                                 {
                                     if (cmd.Action is ClickAction or FocusWindowAction)
                                     {
-                                        typedTarget = result.KeyboardTarget;
-                                        keyboardNeedsObservation = inputObservationStarted == true && typedTarget is not { IsValid: true };
-                                        observedWindow = typedTarget?.WindowHandle ?? observedWindow;
+                                        bool invalidTransfer = isKeyHeld && (keyboardNeedsObservation ||
+                                            keyboardTarget is not { } origin || result.KeyboardTarget is not { } selected ||
+                                            !origin.AllowsFieldNavigationTo(selected));
+                                        keyboardTarget = result.KeyboardTarget;
+                                        keyboardNeedsObservation = invalidTransfer || (inputObservationStarted == true && keyboardTarget is not { IsValid: true });
+                                        observedWindow = keyboardTarget?.WindowHandle ?? observedWindow;
                                     }
-                                    else
+                                    else if (!isKeyHeld)
                                     {
-                                        typedTarget = null;
+                                        keyboardTarget = null;
                                     }
                                     awaitingLauncherVerification = false;
                                     launcherVerificationUsesSnapshot = false;
@@ -4169,14 +4182,14 @@ public sealed partial class AgentSession : IDisposable
                                 {
                                     // An intentional field change may never authorize a different application or window.
                                     if (TryCaptureLiveFocusSnapshot(keyboard: true) is { } next && prior.AllowsFieldNavigationTo(next))
-                                        typedTarget = next;
+                                        keyboardTarget = next;
                                     else
                                         keyboardNeedsObservation = true;
                                 }
                                 else if (cmd.Action is TextAction || keyboardHold)
                                 {
                                     // A split chord must keep the destination from the first modifier down.
-                                    typedTarget = preCommandFocus is { IsValid: true } targetFocus ? targetFocus : null;
+                                    keyboardTarget = preCommandFocus is { IsValid: true } targetFocus ? targetFocus : null;
                                 }
                                 if (awaitingLauncherVerification && verifiedSearchTargetHwnd != 0)
                                     queryKeyboardTarget ??= preCommandFocus;
