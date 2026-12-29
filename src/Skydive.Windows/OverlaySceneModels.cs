@@ -303,11 +303,13 @@ internal sealed class ShapeSceneItem(
         if (IsPenStroke)
             return InkPenGeometryResolver.ComputeScreenBounds(Points, StrokeWidth, dpiScale);
 
-        if ((Kind is "circle" or "ellipse" or "oval" or "arc") && Radius is > 0)
+        bool ellipse = Kind is "circle" or "ellipse" or "oval";
+        if (Kind == "arc" || (ellipse && (Radius is > 0 || Points.Count == 1)))
         {
-            double r = Radius.Value;
-            double cx = Points[0].X;
-            double cy = Points[0].Y;
+            var (cx, cy) = Points[0];
+            double r = Radius is > 0 ? Radius.Value :
+                Points.Count >= 2 ? Math.Max(6 * dpiScale, double.Hypot(Points[1].X - cx, Points[1].Y - cy)) :
+                (ellipse ? 24 : 40) * dpiScale;
             return new OverlayRect(cx - r, cy - r, r * 2.0, r * 2.0);
         }
 
@@ -321,6 +323,8 @@ internal sealed class ShapeSceneItem(
             if (p.Y > maxY) maxY = p.Y;
         }
 
+        if (ellipse)
+            return new OverlayRect(minX, minY, Math.Max(4 * dpiScale, maxX - minX), Math.Max(4 * dpiScale, maxY - minY));
         if (Kind is "rect" or "box" or "rectangle" or "fill")
             return new OverlayRect(minX, minY, maxX - minX, maxY - minY);
 
@@ -338,9 +342,10 @@ internal sealed class ShapeSceneItem(
         if (_closeDescriptor is { } cached && cached.Group == Group && _closeScale == scale)
             return cached;
 
+        var bounds = ComputeScreenBounds(scale);
         InkCloseGeometry geometry = Kind switch
         {
-            "circle" or "ellipse" or "oval" when Radius is > 0 => InkCloseGeometry.Circle,
+            "circle" or "ellipse" or "oval" => bounds.Width == bounds.Height ? InkCloseGeometry.Circle : InkCloseGeometry.Ellipse,
             "arc" when Math.Abs((EndAngle ?? 180) - (StartAngle ?? 0)) >= 359.99 => InkCloseGeometry.Circle,
             "arc" => InkCloseGeometry.Arc,
             "fill" when Points.Count >= 3 => InkCloseGeometry.Path,
@@ -363,7 +368,7 @@ internal sealed class ShapeSceneItem(
                 path[^1] = path[0];
         }
         _closeScale = scale;
-        return _closeDescriptor = new InkCloseShapeDescriptor(Id, Group, ComputeScreenBounds(scale), DisplayHandle,
+        return _closeDescriptor = new InkCloseShapeDescriptor(Id, Group, bounds, DisplayHandle,
             IsPenStroke, path, Math.Clamp(StrokeWidth, 1, 48) * scale, geometry, filled, OwnerPid)
         {
             StartAngle = StartAngle ?? 0.0,

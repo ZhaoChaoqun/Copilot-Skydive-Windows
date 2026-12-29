@@ -1061,7 +1061,8 @@ public sealed class DesktopCanvasWindow : Window
 
     private IReadOnlyList<InkCloseShapeDescriptor> GetVisibleDesktopShapeDescriptorsOnUi()
     {
-        double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle);
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        double dpiScale = SurfacePixelsPerDip(m11, m22);
         return GetReconciledVisibleShapesOnUi()
             .Where(CanDismissShape)
             .Select(s => s.ToCloseDescriptor(dpiScale))
@@ -2581,8 +2582,7 @@ public sealed class DesktopCanvasWindow : Window
     private Point ToCanvasDip(double physX, double physY, double m11, double m22) =>
         new((physX - _surfaceOriginPhysX) * m11, (physY - _surfaceOriginPhysY) * m22);
 
-    private static double ToDipLength(double physLength, double m11, double m22) =>
-        physLength * ((m11 + m22) * 0.5);
+    private static double SurfacePixelsPerDip(double m11, double m22) => 2.0 / (m11 + m22);
 
     private void ClearPersistentVisualLayersOnUi()
     {
@@ -2976,55 +2976,26 @@ public sealed class DesktopCanvasWindow : Window
             case "ellipse":
             case "oval":
             {
-                double left, top, width, height;
-                if (item.Radius is > 0)
-                {
-                    double rDip = ToDipLength(item.Radius.Value, m11, m22);
-                    left = pts[0].X - rDip;
-                    top = pts[0].Y - rDip;
-                    width = rDip * 2;
-                    height = rDip * 2;
-                }
-                else if (pts.Count >= 2)
-                {
-                    var rect = ComputeBoundingRect(pts);
-                    left = rect.Left;
-                    top = rect.Top;
-                    width = Math.Max(4, rect.Width);
-                    height = Math.Max(4, rect.Height);
-                }
-                else
-                {
-                    double rDip = 24;
-                    left = pts[0].X - rDip;
-                    top = pts[0].Y - rDip;
-                    width = rDip * 2;
-                    height = rDip * 2;
-                }
-
+                var bounds = item.ComputeScreenBounds(SurfacePixelsPerDip(m11, m22));
+                var origin = ToCanvasDip(bounds.Left, bounds.Top, m11, m22);
                 var ellipse = new Ellipse
                 {
-                    Width = width,
-                    Height = height,
+                    Width = bounds.Width * m11,
+                    Height = bounds.Height * m22,
                     Stroke = strokeBrush,
                     StrokeThickness = strokeDip,
                     Fill = fillBrush
                 };
-                Canvas.SetLeft(ellipse, left);
-                Canvas.SetTop(ellipse, top);
+                Canvas.SetLeft(ellipse, origin.X);
+                Canvas.SetTop(ellipse, origin.Y);
                 return ellipse;
             }
 
             case "arc":
             {
                 Point center = pts[0];
-                double rDip;
-                if (item.Radius is > 0)
-                    rDip = ToDipLength(item.Radius.Value, m11, m22);
-                else if (pts.Count >= 2)
-                    rDip = Math.Max(6, (pts[1] - pts[0]).Length);
-                else
-                    rDip = 40;
+                double scale = SurfacePixelsPerDip(m11, m22);
+                double rDip = item.ComputeScreenBounds(scale).Width * 0.5 / scale;
 
                 double startDeg = item.StartAngle ?? 0.0;
                 double endDeg = item.EndAngle ?? 180.0;

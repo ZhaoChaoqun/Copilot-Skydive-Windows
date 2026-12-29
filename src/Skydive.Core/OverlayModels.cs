@@ -471,7 +471,7 @@ public sealed record InkCloseTarget(
     };
 }
 
-public enum InkCloseGeometry { Rectangle, Circle, Arc, Path }
+public enum InkCloseGeometry { Rectangle, Circle, Arc, Path, Ellipse }
 
 public sealed record InkCloseShapeDescriptor(
     string Id,
@@ -1075,6 +1075,8 @@ public static class InkCloseHitTester
 
     public static bool IsSpatialClusterCandidate(InkCloseShapeDescriptor shape) =>
         shape.ScreenBounds.IsFinite && !string.IsNullOrWhiteSpace(shape.Id) &&
+        // Non-circular WPF ovals have no Wire circle radius; keep these custom overlays independent.
+        shape.Geometry != InkCloseGeometry.Ellipse &&
         string.IsNullOrWhiteSpace(shape.Group) &&
         !shape.Id.TrimStart().StartsWith("ink_text_", StringComparison.OrdinalIgnoreCase);
 
@@ -1465,6 +1467,9 @@ public static class InkCloseHitTester
         if (shape.Geometry == InkCloseGeometry.Circle)
             return double.Hypot(cursorPoint.X - shape.ScreenBounds.MidX, cursorPoint.Y - shape.ScreenBounds.MidY)
                 <= shape.ScreenBounds.Width * 0.5 + maxDist;
+        if (shape.Geometry == InkCloseGeometry.Ellipse)
+            return double.Hypot((cursorPoint.X - expanded.MidX) / (expanded.Width * 0.5),
+                                (cursorPoint.Y - expanded.MidY) / (expanded.Height * 0.5)) <= 1;
         return true;
     }
 

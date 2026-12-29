@@ -2419,8 +2419,8 @@ internal static class DesktopAgentChecks
         InkCloseTarget? Hit(double x, double y) => InkCloseHitTester.HitTest(new(x, y),
             canvas.GetVisibleDesktopShapeDescriptorsForTesting(), [], display, VisualTreeHelper.GetDpi(canvas).DpiScaleX);
         static InkCloseShapeDescriptor Geometry(string kind, List<(double, double)> points,
-            double? radius = null, double? start = null, double? end = null) =>
-            new ShapeSceneItem("element", kind, points, radius, start, end, "blue", null, 3, null, null).ToCloseDescriptor();
+            double? radius = null, double? start = null, double? end = null, double dpi = 1) =>
+            new ShapeSceneItem("element", kind, points, radius, start, end, "blue", null, 3, null, null).ToCloseDescriptor(dpi);
         static bool Joins(InkCloseShapeDescriptor a, InkCloseShapeDescriptor b) =>
             InkCloseHitTester.ClusterInkStrokes([a, b with { Id = "neighbor" }]).Count == 1;
         var arc = Geometry("arc", [(600, 500)], 400, 13, 349);
@@ -2431,6 +2431,24 @@ internal static class DesktopAgentChecks
             !InkCloseHitTester.PointHitsShape(new(450, 450), triangle, 16);
         Check(arcOk && triangleOk,
             $"A sampled chord or empty polygon corner never joins an unrelated mark (arc={arcOk}, triangle={triangleOk})");
+        var inferred = Geometry("arc", [(400, 400), (600, 400)], null, 0, 180);
+        var centerMark = Geometry("pen", [(400, 400)]);
+        var atRim = Geometry("pen", [(400, 600)]);
+        var circleFromCorners = Geometry("circle", [(200, 200), (600, 600)]);
+        Check(!Joins(inferred, centerMark) && Joins(inferred, atRim) &&
+              !InkCloseHitTester.PointHitsShape(new(400, 400), inferred, 16) &&
+              InkCloseHitTester.PointHitsShape(new(400, 600), inferred, 16) &&
+              !Joins(Geometry("arc", [(400, 400)]), centerMark) &&
+              !Joins(circleFromCorners, centerMark) && Joins(circleFromCorners, atRim),
+            "Implicit arc radius, default radius and two-corner circle agree with rendered geometry, never a padded chord");
+        var defaultArc = Geometry("arc", [(400, 400)], dpi: 2);
+        var customOval = Geometry("oval", [(100, 200), (700, 600)]);
+        Check(InkCloseHitTester.PointHitsShape(new(400, 480), defaultArc, 2) &&
+              !InkCloseHitTester.PointHitsShape(new(400, 440), defaultArc, 2) &&
+              InkCloseHitTester.PointHitsShape(new(400, 400), customOval, 2) &&
+              !InkCloseHitTester.PointHitsShape(new(105, 205), customOval, 2) &&
+              InkCloseHitTester.HitTest(new(400, 400), [customOval], [], display) is { Kind: InkCloseTargetKind.ShapeGroup },
+            "Default arc sizes follow surface DPI once and custom ovals stay independently closable without corner hits");
         var petal = Hit(610, 162);
         var stem = Hit(610, 405);
         var leaf = Hit(548, 286);
