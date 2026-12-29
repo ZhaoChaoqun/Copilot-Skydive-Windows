@@ -286,7 +286,8 @@ public static class InkTextLayout
         double pictureHeight = 720.0,
         double gap = DefaultInkPlatterAvoidanceGapPx,
         IReadOnlyList<OverlayRect>? forbiddenCanvasRects = null,
-        double minRightReserve = 0.0)
+        double minRightReserve = 0.0,
+        Func<double, double, OverlayRect>? candidateBoundsResolver = null)
     {
         if (platterRects is null || platterRects.Count == 0 ||
             !double.IsFinite(requestedAnchor.X) || !double.IsFinite(requestedAnchor.Y) ||
@@ -301,6 +302,7 @@ public static class InkTextLayout
             : new OverlayRect(0, 0, pictureWidth, pictureHeight);
         double w = Math.Max(24.0, Math.Min(double.IsFinite(pillWidth) ? pillWidth : 24.0, Math.Max(24.0, safeRect.Width)));
         double h = Math.Max(16.0, Math.Min(double.IsFinite(pillHeight) ? pillHeight : 16.0, Math.Max(16.0, safeRect.Height)));
+
         double effectiveRightReserve = Math.Max(w, double.IsFinite(minRightReserve) && minRightReserve > 0 ? minRightReserve : 0.0);
         double minSafeX = Math.Max(0.0, safeRect.Left);
         double maxSafeX = Math.Max(minSafeX, Math.Min(pictureWidth, safeRect.Right) - effectiveRightReserve);
@@ -309,8 +311,19 @@ public static class InkTextLayout
         double clampedX = Math.Min(Math.Max(requestedAnchor.X, minSafeX), maxSafeX);
         double clampedY = Math.Min(Math.Max(requestedAnchor.Y, minSafeY), maxSafeY);
 
-        var initialRect = new OverlayRect(requestedAnchor.X, requestedAnchor.Y, w, h);
-        var clampedInitialRect = new OverlayRect(clampedX, clampedY, w, h);
+        OverlayRect ProbeRect(double x, double y)
+        {
+            if (candidateBoundsResolver is not null)
+            {
+                var r = candidateBoundsResolver(x, y);
+                if (double.IsFinite(r.Left) && double.IsFinite(r.Top) && r.Width > 0 && r.Height > 0)
+                    return r;
+            }
+            return new OverlayRect(x, y, w, h);
+        }
+
+        var initialRect = ProbeRect(requestedAnchor.X, requestedAnchor.Y);
+        var clampedInitialRect = ProbeRect(clampedX, clampedY);
         const double pad = 2.0;
 
         static bool IntersectsPadded(OverlayRect a, OverlayRect b, double padding) =>
@@ -353,8 +366,7 @@ public static class InkTextLayout
             existing.X >= minSafeX - 0.5 && existing.X <= maxSafeX + 0.5 &&
             existing.Y >= minSafeY - 0.5 && existing.Y <= maxSafeY + 0.5)
         {
-            var existingRect = new OverlayRect(existing.X, existing.Y, w, h);
-            if (OverlappingObstacles(existingRect).Count == 0)
+            if (OverlappingObstacles(ProbeRect(existing.X, existing.Y)).Count == 0)
                 return ClampPoint(existing.X, existing.Y);
         }
 
@@ -375,7 +387,7 @@ public static class InkTextLayout
         double belowY = unionBottom + gap;
         for (int step = 0; step < maxSteps && belowY <= maxSafeY; step++)
         {
-            var hits = OverlappingObstacles(new OverlayRect(clampedX, belowY, w, h));
+            var hits = OverlappingObstacles(ProbeRect(clampedX, belowY));
             if (hits.Count == 0)
                 return ClampPoint(clampedX, belowY);
             double nextMaxY = hits.Max(static r => r.Bottom);
@@ -389,7 +401,7 @@ public static class InkTextLayout
         double aboveY = unionTop - gap - h;
         for (int step = 0; step < maxSteps && aboveY >= minSafeY; step++)
         {
-            var hits = OverlappingObstacles(new OverlayRect(clampedX, aboveY, w, h));
+            var hits = OverlappingObstacles(ProbeRect(clampedX, aboveY));
             if (hits.Count == 0)
                 return ClampPoint(clampedX, aboveY);
             double nextMinY = hits.Min(static r => r.Top);
@@ -399,26 +411,26 @@ public static class InkTextLayout
                 break;
         }
 
-        // 3. Right or left of a tall platter when space exists inside safePictureRect.
+        // 3. Right or left of a tall platter when space exists inside safePictureRect (re-measuring wrapped height at candidate X!).
         double rightX = unionRight + gap;
-        if (rightX <= maxSafeX && OverlappingObstacles(new OverlayRect(rightX, clampedY, w, h)).Count == 0)
+        if (rightX <= maxSafeX && OverlappingObstacles(ProbeRect(rightX, clampedY)).Count == 0)
             return ClampPoint(rightX, clampedY);
 
         double leftX = unionLeft - gap - w;
-        if (leftX >= minSafeX && OverlappingObstacles(new OverlayRect(leftX, clampedY, w, h)).Count == 0)
+        if (leftX >= minSafeX && OverlappingObstacles(ProbeRect(leftX, clampedY)).Count == 0)
             return ClampPoint(leftX, clampedY);
 
         // 4. Probe horizontal sibling slots along bottom / top rows around colliding obstacles.
         OverlayPoint? FirstFreeHorizontalSlot(double rowY)
         {
-            var initialHits = OverlappingObstacles(new OverlayRect(clampedX, rowY, w, h));
+            var initialHits = OverlappingObstacles(ProbeRect(clampedX, rowY));
             if (initialHits.Count == 0)
                 return new OverlayPoint(clampedX, rowY);
 
             double candidateRight = initialHits.Max(static r => r.Right) + gap;
             for (int step = 0; step < maxSteps && candidateRight <= maxSafeX; step++)
             {
-                var hits = OverlappingObstacles(new OverlayRect(candidateRight, rowY, w, h));
+                var hits = OverlappingObstacles(ProbeRect(candidateRight, rowY));
                 if (hits.Count == 0)
                     return new OverlayPoint(candidateRight, rowY);
                 double nextRight = hits.Max(static r => r.Right) + gap;
@@ -430,7 +442,7 @@ public static class InkTextLayout
             double candidateLeft = initialHits.Min(static r => r.Left) - gap - w;
             for (int step = 0; step < maxSteps && candidateLeft >= minSafeX; step++)
             {
-                var hits = OverlappingObstacles(new OverlayRect(candidateLeft, rowY, w, h));
+                var hits = OverlappingObstacles(ProbeRect(candidateLeft, rowY));
                 if (hits.Count == 0)
                     return new OverlayPoint(candidateLeft, rowY);
                 double nextLeft = hits.Min(static r => r.Left) - gap - w;
@@ -453,13 +465,12 @@ public static class InkTextLayout
         //    otherwise pick bottom vs top minimizing platter overlap, then all-obstacle overlap (preferring bottom on tie).
         double OverlapScore(double ox, double oy, IEnumerable<OverlayRect> rects)
         {
+            var probe = ProbeRect(ox, oy);
             double total = 0.0;
-            double rRight = ox + w;
-            double rBottom = oy + h;
             foreach (var r in rects)
             {
-                double iw = Math.Min(rRight, r.Right) - Math.Max(ox, r.Left);
-                double ih = Math.Min(rBottom, r.Bottom) - Math.Max(oy, r.Top);
+                double iw = Math.Min(probe.Right, r.Right) - Math.Max(probe.Left, r.Left);
+                double ih = Math.Min(probe.Bottom, r.Bottom) - Math.Max(probe.Top, r.Top);
                 if (iw > 0 && ih > 0)
                     total += iw * ih;
             }
@@ -470,7 +481,7 @@ public static class InkTextLayout
         {
             if (forbiddenCanvasRects is not { Count: > 0 })
                 return false;
-            var probe = new OverlayRect(ox, oy, w, h);
+            var probe = ProbeRect(ox, oy);
             foreach (var c in forbiddenCanvasRects)
             {
                 if ((ox >= c.Left && ox <= c.Right && oy >= c.Top && oy <= c.Bottom) ||

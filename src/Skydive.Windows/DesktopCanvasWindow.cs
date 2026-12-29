@@ -1310,33 +1310,40 @@ public sealed class DesktopCanvasWindow : Window
         // permanently so cancelling/aborting before finalization restores prior formal labels cleanly!
         if (item.IsInkText)
         {
-            static OverlayRect ProjectEstimateToDesktopPhysical(LabelSceneItem l)
-            {
-                var est = InkTextLayout.EstimatePictureBounds(
-                    l.PictureX, l.PictureY, l.Text, l.PictureFontSize, l.BackgroundEnabled, l.PictureWidth);
-                double pw = l.PictureWidth > 0 ? l.PictureWidth : 1280.0;
-                double ph = l.PictureHeight > 0 ? l.PictureHeight : 720.0;
-                double sx = l.DesktopWidth > 0 ? l.DesktopWidth / pw : 1.0;
-                double sy = l.DesktopHeight > 0 ? l.DesktopHeight / ph : 1.0;
-                return new OverlayRect(
-                    l.DesktopLeft + est.X * sx,
-                    l.DesktopTop + est.Y * sy,
-                    est.Width * sx,
-                    est.Height * sy);
-            }
+            static bool SameFrameSpace(LabelSceneItem a, LabelSceneItem b) =>
+                Math.Abs(a.PictureWidth - b.PictureWidth) <= 0.5 &&
+                Math.Abs(a.PictureHeight - b.PictureHeight) <= 0.5 &&
+                Math.Abs(a.DesktopLeft - b.DesktopLeft) <= 0.5 &&
+                Math.Abs(a.DesktopTop - b.DesktopTop) <= 0.5 &&
+                Math.Abs(a.DesktopWidth - b.DesktopWidth) <= 0.5 &&
+                Math.Abs(a.DesktopHeight - b.DesktopHeight) <= 0.5;
 
-            bool usePhysicalOverlap = item.CanvasId is null;
-            var newPhysBounds = usePhysicalOverlap ? ProjectEstimateToDesktopPhysical(item) : default;
             var newBounds = InkTextLayout.EstimatePictureBounds(
                 item.PictureX, item.PictureY, item.Text, item.PictureFontSize, item.BackgroundEnabled, item.PictureWidth);
+            OverlayRect? newPhysBoundsCache = null;
+            double m11 = 1.0, m22 = 1.0;
+            bool dpiLoaded = false;
+            OverlayRect GetActualPhysicalRect(LabelSceneItem l)
+            {
+                if (!dpiLoaded)
+                {
+                    var dpi = VisualTreeHelper.GetDpi(this);
+                    m11 = 1.0 / Math.Max(0.25, dpi.DpiScaleX);
+                    m22 = 1.0 / Math.Max(0.25, dpi.DpiScaleY);
+                    dpiLoaded = true;
+                }
+                return ResolveLabelLayoutPhysicalOnUi(l, m11, m22).EstimatedRect;
+            }
 
             bool IntersectsItem(LabelSceneItem candidate)
             {
-                if (usePhysicalOverlap)
+                // Same screenshot frame space keeps exact picture-space bounds contract (including direct AddLabel tests);
+                // cross-resolution / cross-ROI desktop pills compare their actual WPF physical layout rectangles!
+                if (item.CanvasId is null && !SameFrameSpace(item, candidate))
                 {
-                    var candPhys = ProjectEstimateToDesktopPhysical(candidate);
-                    return candPhys.Left < newPhysBounds.Right && candPhys.Right > newPhysBounds.Left &&
-                           candPhys.Top < newPhysBounds.Bottom && candPhys.Bottom > newPhysBounds.Top;
+                    var a = newPhysBoundsCache ??= GetActualPhysicalRect(item);
+                    var b = GetActualPhysicalRect(candidate);
+                    return a.Left < b.Right && a.Right > b.Left && a.Top < b.Bottom && a.Bottom > b.Top;
                 }
                 var candPic = InkTextLayout.EstimatePictureBounds(
                     candidate.PictureX, candidate.PictureY, candidate.Text, candidate.PictureFontSize, candidate.BackgroundEnabled, candidate.PictureWidth);
@@ -1860,12 +1867,35 @@ public sealed class DesktopCanvasWindow : Window
         return (IReadOnlyList<OverlayRect>)result;
     });
 
-    internal (double WidthPhys, double HeightPhys, double RightReservePhys, double EdgeInsetPhys) EstimateDesktopInkTextLayoutMetricsPhysicalOnUi(
+    internal OverlayRect EvaluateDesktopInkTextRectPhysicalOnUi(
         string text,
+        double rawPhysX,
+        double rawPhysY,
         double resolvedFontSize,
         bool backgroundEnabled,
-        OverlayRect safeBoundsPhysical,
-        double? probePhysX = null) => RunOnUi(() =>
+        OverlayRect displayBoundsPhysical,
+        OverlayRect safeBoundsPhysical) => RunOnUi(() =>
+    {
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double m11 = 1.0 / Math.Max(0.25, dpi.DpiScaleX);
+        double m22 = 1.0 / Math.Max(0.25, dpi.DpiScaleY);
+        double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
+        return FloatingLabelLayoutResolver.ResolveLayout(
+            text: text,
+            rawX: rawPhysX,
+            rawY: rawPhysY,
+            fontSize: resolvedFontSize,
+            backgroundEnabled: backgroundEnabled,
+            anchorTopLeft: true,
+            displayBounds: displayBoundsPhysical,
+            workAreaBounds: safeBoundsPhysical,
+            clampToDesktopInsets: true,
+            topInset: 0.0,
+            platterRects: null,
+            scaleFactor: dpiScale).EstimatedRect;
+    });
+
+    internal (double RightReservePhys, double EdgeInsetPhys) GetDesktopInkTextInsetsPhysicalOnUi(OverlayRect safeBoundsPhysical) => RunOnUi(() =>
     {
         var dpi = VisualTreeHelper.GetDpi(this);
         double m11 = 1.0 / Math.Max(0.25, dpi.DpiScaleX);
@@ -1873,42 +1903,7 @@ public sealed class DesktopCanvasWindow : Window
         double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
         double leftMargin = 12.0 * dpiScale;
         double rightReserve = Math.Min(160.0 * dpiScale, Math.Max(48.0 * dpiScale, safeBoundsPhysical.Width - leftMargin * 2.0));
-        double minX = safeBoundsPhysical.Left + leftMargin;
-        double maxX = Math.Max(minX, safeBoundsPhysical.Right - rightReserve);
-        double evalX = probePhysX is { } px && double.IsFinite(px) ? Math.Clamp(px, minX, maxX) : minX;
-        var layoutAtAnchor = FloatingLabelLayoutResolver.ResolveLayout(
-            text: text,
-            rawX: evalX,
-            rawY: safeBoundsPhysical.Top + leftMargin,
-            fontSize: resolvedFontSize,
-            backgroundEnabled: backgroundEnabled,
-            anchorTopLeft: true,
-            displayBounds: safeBoundsPhysical,
-            workAreaBounds: safeBoundsPhysical,
-            clampToDesktopInsets: true,
-            topInset: 0.0,
-            platterRects: null,
-            scaleFactor: dpiScale);
-        var layoutAtLeft = evalX > minX + 1.0
-            ? FloatingLabelLayoutResolver.ResolveLayout(
-                text: text,
-                rawX: minX,
-                rawY: safeBoundsPhysical.Top + leftMargin,
-                fontSize: resolvedFontSize,
-                backgroundEnabled: backgroundEnabled,
-                anchorTopLeft: true,
-                displayBounds: safeBoundsPhysical,
-                workAreaBounds: safeBoundsPhysical,
-                clampToDesktopInsets: true,
-                topInset: 0.0,
-                platterRects: null,
-                scaleFactor: dpiScale)
-            : layoutAtAnchor;
-        return (
-            Math.Max(layoutAtAnchor.EstimatedRect.Width, layoutAtLeft.EstimatedRect.Width),
-            Math.Max(layoutAtAnchor.EstimatedRect.Height, layoutAtLeft.EstimatedRect.Height),
-            rightReserve,
-            leftMargin);
+        return (rightReserve, leftMargin);
     });
 
     internal OverlayRect ResolveSafeDesktopBoundsPhysicalOnUi(OverlayRect? frameDesktopBounds) =>

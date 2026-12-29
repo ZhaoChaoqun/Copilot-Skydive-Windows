@@ -3693,6 +3693,42 @@ internal static class DesktopAgentChecks
 
             Check(r2ClampedInitialMovedLeft && r2NoSingleAxisReexpand && r2CrossResBothSurvived,
                 $"v1.55 R2 P1s: clamped initial collision relocates left, mixed-axis (0.5,180) never re-expands, and cross-resolution physical overlap preserves separate pills (clampedLeft={r2ClampedInitialMovedLeft}, noReexpand={r2NoSingleAxisReexpand}, crossRes={r2CrossResBothSurvived})");
+
+            // R3 P1 regressions:
+            // (1) Tiny fractional (0.0005, 0.001) -> (0.64, 0.72) must NOT be double-normalized to (819.2, 518.4)!
+            await r2Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear"), frameR2, CancellationToken.None);
+            Guid tinySid = Guid.NewGuid();
+            r2Overlay.ProjectStreamingInkText1(tinySid, new PartialInkText1Preview("white", 16, 0.0005, 0.001, "Tiny"), frameR2);
+            await r2Overlay.FinalizeStreamingInkText1Async(tinySid, SkydiveWireProtocol.ParseLine("ink text1 white 16 0.0005,0.001:Tiny"), frameR2, CancellationToken.None);
+            var tinyDesk = r2Win.GetVisibleDesktopLabelDescriptorsForTesting().FirstOrDefault(l => l.Id == InkTextRecord.FormatSyncId(tinySid));
+            bool r3NoDoubleNorm = tinyDesk is not null && tinyDesk.AnchorX < 50.0 && tinyDesk.AnchorY < 50.0;
+
+            // (2) Right candidate that wraps taller at x=760 and clamps vertically into second card (800,610)-(1200,660) is rejected!
+            await r2Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear"), frameR2, CancellationToken.None);
+            await r2Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 100,10,748,700 id card_big"), frameR2, CancellationToken.None);
+            await r2Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 800,610,1200,660 id card_low"), frameR2, CancellationToken.None);
+            string wideW = new('W', 40);
+            await r2Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine($"ink text1 white 16 240,668:{wideW}"), frameR2, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var wrapLayout = r2Win.GetRenderedLabelLayoutForTesting(r2Overlay.InkLayer.Texts.First().SyncId, FloatingLabelSource.Ink);
+            bool r3WrapClearOfLowCard = wrapLayout is { } wl &&
+                !(wl.EstimatedRect.Left < 1200.0 && wl.EstimatedRect.Right > 800.0 &&
+                  wl.EstimatedRect.Top < 660.0 && wl.EstimatedRect.Bottom > 610.0);
+
+            // (3) Cross-resolution actual WPF physical overlap: place second pill on native frame just 20px past first pill's
+            //     actual rendered physical right edge (where naive 2x picture-estimate would falsely evict!) -> BOTH survive on every DPI!
+            await crossResOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear"), fHalf, CancellationToken.None);
+            await crossResOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 240,300:AAAAAAAAAA"), fHalf, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var crossWin = crossResOverlay.CanvasWindowForTesting!;
+            var aActualRect = crossWin.GetRenderedLabelLayoutForTesting(crossResOverlay.InkLayer.Texts.First().SyncId, FloatingLabelSource.Ink)!.Value.EstimatedRect;
+            int safeNativeX = (int)Math.Ceiling(aActualRect.Right) + 20;
+            await crossResOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine($"ink text1 white {safeNativeX},600:BBBBBBBBBB"), fNative, CancellationToken.None);
+            bool r3ActualPhysNoFalseEvict = crossResOverlay.InkLayer.Texts.Count == 2 &&
+                                             crossWin.GetVisibleLabelIds().Count == 2;
+
+            Check(r3NoDoubleNorm && r3WrapClearOfLowCard && r3ActualPhysNoFalseEvict,
+                $"v1.55 R3 P1s: tiny fractional coords normalize once, candidate-X wrap checks secondary cards, and cross-res uses actual WPF physical bounds (noDbl={r3NoDoubleNorm}, wrapClear={r3WrapClearOfLowCard}, actualPhys={r3ActualPhysNoFalseEvict})");
         }
     }
 

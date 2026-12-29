@@ -891,9 +891,10 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                                    Math.Sqrt(Math.Pow(resolvedX - prior.AnchorX, 2) + Math.Pow(resolvedY - prior.AnchorY, 2)) > 0.5;
 
             OverlayRect? streamPhysBounds = isDesktopScoped
-                ? ProjectInkEstimateToPhysical(resolvedX, resolvedY, preview.Text, preview.Size,
+                ? EvaluateDesktopInkActualPhysicalRectOnUi(canvas, resolvedX, resolvedY, preview.Text, preview.Size, preview.Size.HasValue,
                     _inkLayer.ResolveText1Background(preview.Color, preview.Background).Enabled, map)
                 : null;
+            string? streamSpaceKey = isDesktopScoped ? BuildFrameSpaceKey(map) : null;
 
             InkTextRecord entry;
             try
@@ -909,7 +910,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     explicitBackground: preview.Background,
                     ownerPid: ownerPid,
                     persistentName: preview.Id,
-                    physicalBounds: streamPhysBounds);
+                    physicalBounds: streamPhysBounds,
+                    frameSpaceKey: streamSpaceKey);
             }
             catch (AssistantException)
             {
@@ -933,7 +935,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 BackgroundEnabled: !string.Equals(preview.Background, "off", StringComparison.OrdinalIgnoreCase),
                 ExplicitBackground: !string.IsNullOrWhiteSpace(preview.Background) && !string.Equals(preview.Background, "off", StringComparison.OrdinalIgnoreCase));
 
-            ApplyLabelOnUi(syntheticAction, map, activeFrame, entry, skipAnchorAvoidance: true, anchorRelocated: anchorRelocated);
+            ApplyLabelOnUi(syntheticAction, map, activeFrame, entry, skipAnchorAvoidance: true, anchorRelocated: anchorRelocated, alreadyNormalized: true);
             return true;
         }
 
@@ -1003,9 +1005,10 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             bool anchorRelocated = Math.Sqrt(Math.Pow(resolvedX - liveStream.AnchorX, 2) + Math.Pow(resolvedY - liveStream.AnchorY, 2)) > 0.5;
 
             OverlayRect? finalPhysBounds = isDesktopScoped
-                ? ProjectInkEstimateToPhysical(resolvedX, resolvedY, label.Text, label.Size,
+                ? EvaluateDesktopInkActualPhysicalRectOnUi(canvas, resolvedX, resolvedY, label.Text, label.Size, label.HasExplicitPixelSize,
                     _inkLayer.ResolveText1Background(label.Color, label.Background).Enabled, map)
                 : null;
+            string? finalSpaceKey = isDesktopScoped ? BuildFrameSpaceKey(map) : null;
 
             InkTextRecord committed;
             try
@@ -1019,7 +1022,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     size: label.Size,
                     explicitCanvasId: effectiveCanvasId,
                     explicitBackground: label.Background,
-                    physicalBounds: finalPhysBounds);
+                    physicalBounds: finalPhysBounds,
+                    frameSpaceKey: finalSpaceKey);
             }
             catch (Exception ex)
             {
@@ -1028,7 +1032,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             }
 
             var finalizedLabel = label with { X = resolvedX, Y = resolvedY, Id = canonicalId, CanvasId = effectiveCanvasId };
-            return ApplyLabelOnUi(finalizedLabel, map, activeFrame, committed, skipAnchorAvoidance: true, anchorRelocated: anchorRelocated);
+            return ApplyLabelOnUi(finalizedLabel, map, activeFrame, committed, skipAnchorAvoidance: true, anchorRelocated: anchorRelocated, alreadyNormalized: true);
         }, ct).ConfigureAwait(false);
     }
 
@@ -1794,22 +1798,36 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         }
     }
 
-    private OverlayRect ProjectInkEstimateToPhysical(
-        double picX,
-        double picY,
-        string text,
-        double? fontSize,
-        bool backgroundEnabled,
-        ScreenshotMap? map)
+    private string BuildFrameSpaceKey(ScreenshotMap? map)
     {
         double picW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : (_inkLayer.PictureSize.Width > 0 ? _inkLayer.PictureSize.Width : 1280.0);
         double picH = map is { ImageHeight: > 0 } pmh ? pmh.ImageHeight : (_inkLayer.PictureSize.Height > 0 ? _inkLayer.PictureSize.Height : 720.0);
-        var est = InkTextLayout.EstimatePictureBounds(picX, picY, text, fontSize, backgroundEnabled, picW);
-        double sx = map is { DesktopWidth: > 0 } dw ? dw.DesktopWidth / picW : 1.0;
-        double sy = map is { DesktopHeight: > 0 } dh ? dh.DesktopHeight / picH : 1.0;
-        double left = map?.DesktopLeft ?? 0.0;
-        double top = map?.DesktopTop ?? 0.0;
-        return new OverlayRect(left + est.X * sx, top + est.Y * sy, est.Width * sx, est.Height * sy);
+        double dl = map?.DesktopLeft ?? 0.0;
+        double dt = map?.DesktopTop ?? 0.0;
+        double dw = map is { DesktopWidth: > 0 } d ? d.DesktopWidth : picW;
+        double dh = map is { DesktopHeight: > 0 } h ? h.DesktopHeight : picH;
+        return $"{picW:F0}x{picH:F0}|{dl:F0},{dt:F0},{dw:F0}x{dh:F0}";
+    }
+
+    private OverlayRect EvaluateDesktopInkActualPhysicalRectOnUi(
+        DesktopCanvasWindow canvas,
+        double picX,
+        double picY,
+        string text,
+        double? rawSize,
+        bool hasExplicitPixelSize,
+        bool backgroundEnabled,
+        ScreenshotMap? map)
+    {
+        double dpiScale = ResolveDesktopDpiScaleOnUi(canvas);
+        double fontPt = ResolveInkTextFontSizePtOnUi(rawSize, hasExplicitPixelSize, map, dpiScale);
+        var physPt = MapPoint(picX, picY, map, alreadyNormalized: true);
+        OverlayRect? frameDesktopBounds = map is { DesktopWidth: > 0, DesktopHeight: > 0 } dm
+            ? new OverlayRect(dm.DesktopLeft, dm.DesktopTop, dm.DesktopWidth, dm.DesktopHeight)
+            : null;
+        var safePhys = canvas.ResolveSafeDesktopBoundsPhysicalOnUi(frameDesktopBounds);
+        var displayPhys = frameDesktopBounds ?? safePhys;
+        return canvas.EvaluateDesktopInkTextRectPhysicalOnUi(text, physPt.X, physPt.Y, fontPt, backgroundEnabled, displayPhys, safePhys);
     }
 
     private (double X, double Y) NormalizePictureCoordinates(double rawX, double rawY, ScreenshotMap? map)
@@ -1905,14 +1923,23 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             ? new OverlayRect(dm.DesktopLeft, dm.DesktopTop, dm.DesktopWidth, dm.DesktopHeight)
             : null;
         var safePhys = canvas.ResolveSafeDesktopBoundsPhysicalOnUi(frameDesktopBounds);
+        var displayPhys = frameDesktopBounds ?? safePhys;
         double dpiScale = ResolveDesktopDpiScaleOnUi(canvas);
         double resolvedFontPt = ResolveInkTextFontSizePtOnUi(size, hasExplicitPixelSize, map, dpiScale);
         string probeText = string.IsNullOrWhiteSpace(text) ? "…" : text;
-        var reqPhys = MapPoint(reqX, reqY, map);
-        var wpfMetrics = canvas.EstimateDesktopInkTextLayoutMetricsPhysicalOnUi(probeText, resolvedFontPt, backgroundEnabled: true, safePhys, probePhysX: reqPhys.X);
+        var (rightReservePhys, edgeInsetPhys) = canvas.GetDesktopInkTextInsetsPhysicalOnUi(safePhys);
+
+        OverlayRect ResolveCandidatePictureRect(double candPicX, double candPicY)
+        {
+            var candPhys = MapPoint(candPicX, candPicY, map, alreadyNormalized: true);
+            var actualPhys = canvas.EvaluateDesktopInkTextRectPhysicalOnUi(
+                probeText, candPhys.X, candPhys.Y, resolvedFontPt, backgroundEnabled: true, displayPhys, safePhys);
+            var unmapped = UnmapPhysicalRect(actualPhys.Left, actualPhys.Top, actualPhys.Width, actualPhys.Height, map);
+            return new OverlayRect(unmapped.X, unmapped.Y, unmapped.W, unmapped.H);
+        }
 
         var safeUnmapped = UnmapPhysicalRect(safePhys.Left, safePhys.Top, safePhys.Width, safePhys.Height, map);
-        var insetPic = UnmapPhysicalRect(safePhys.Left, safePhys.Top, wpfMetrics.EdgeInsetPhys, wpfMetrics.EdgeInsetPhys, map);
+        var insetPic = UnmapPhysicalRect(safePhys.Left, safePhys.Top, edgeInsetPhys, edgeInsetPhys, map);
         double marginX = Math.Max(8.0, insetPic.W);
         double marginY = Math.Max(8.0, insetPic.H);
         double safeMinX = Math.Clamp(safeUnmapped.X + marginX, 0.0, picW);
@@ -1923,12 +1950,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             ? new OverlayRect(safeMinX, safeMinY, safeMaxX - safeMinX, safeMaxY - safeMinY)
             : new OverlayRect(8.0, 8.0, Math.Max(1.0, picW - 16.0), Math.Max(1.0, picH - 16.0));
 
-        var wpfSizePic = UnmapPhysicalRect(safePhys.Left, safePhys.Top, wpfMetrics.WidthPhys, wpfMetrics.HeightPhys, map);
-        var wpfRightReservePic = UnmapPhysicalRect(safePhys.Left, safePhys.Top, wpfMetrics.RightReservePhys, 1.0, map);
+        var baselineRect = ResolveCandidatePictureRect(safeMinX, safeMinY);
+        var wpfRightReservePic = UnmapPhysicalRect(safePhys.Left, safePhys.Top, rightReservePhys, 1.0, map);
         var est = InkTextLayout.EstimatePictureBounds(reqX, reqY, probeText, size, backgroundEnabled: true, picW);
         double resolvedFont = Math.Max(11.0, size ?? 17.0);
-        double pillW = Math.Max(Math.Max(est.Width, resolvedFont * 3.0), wpfSizePic.W);
-        double pillH = Math.Max(Math.Max(est.Height, resolvedFont * 1.35 + 4.0), wpfSizePic.H);
+        double pillW = Math.Max(Math.Max(est.Width, resolvedFont * 3.0), baselineRect.Width);
+        double pillH = Math.Max(Math.Max(est.Height, resolvedFont * 1.35 + 4.0), baselineRect.Height);
 
         var adjusted = InkTextLayout.ResolvePlatterAvoidingText1Anchor(
             new OverlayPoint(reqX, reqY),
@@ -1942,7 +1969,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             pictureHeight: picH,
             gap: InkTextLayout.DefaultInkPlatterAvoidanceGapPx,
             forbiddenCanvasRects: canvasPicRects,
-            minRightReserve: wpfRightReservePic.W);
+            minRightReserve: wpfRightReservePic.W,
+            candidateBoundsResolver: ResolveCandidatePictureRect);
 
         bool relocated = Math.Sqrt(Math.Pow(adjusted.X - reqX, 2) + Math.Pow(adjusted.Y - reqY, 2)) > 0.5;
         return relocated ? (adjusted.X, adjusted.Y, true) : (reqX, reqY, false);
@@ -1954,14 +1982,17 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         CapturedFrame? activeFrame,
         InkTextRecord? stream = null,
         bool skipAnchorAvoidance = false,
-        bool anchorRelocated = false)
+        bool anchorRelocated = false,
+        bool alreadyNormalized = false)
     {
         var canvas = EnsureCanvasOnUi();
         // PR #129 R4 P2: Convert explicit screenshot-pixel font sizes using the target monitor's effective DPI
         // (matching BuildPositionedLabelElement's targetDpiScale) so mixed-DPI monitors never double-scale font size!
         double dpiScale = ResolveDesktopDpiScaleOnUi(canvas);
-        (double effectiveRawX, double effectiveRawY) = NormalizePictureCoordinates(label.X, label.Y, map);
-        var pos = MapPoint(effectiveRawX, effectiveRawY, map);
+        (double effectiveRawX, double effectiveRawY) = alreadyNormalized || stream is not null
+            ? (label.X, label.Y)
+            : NormalizePictureCoordinates(label.X, label.Y, map);
+        var pos = MapPoint(effectiveRawX, effectiveRawY, map, alreadyNormalized: true);
 
         // Preserve already-resolved stream scope verbatim (including explicit desktop null!) so relocated
         // streaming pills can never silently re-attach to an unrelated floating canvas.
@@ -1987,7 +2018,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     preferredExistingAnchor: null, excludeLabelId: null);
                 if (moved)
                 {
-                    pos = MapPoint(effectiveRawX, effectiveRawY, map);
+                    pos = MapPoint(effectiveRawX, effectiveRawY, map, alreadyNormalized: true);
                     anchorRelocated = true;
                 }
             }
@@ -1999,7 +2030,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 try
                 {
                     bool bgOn = _inkLayer.ResolveText1Background(label.Color, label.Background).Enabled;
-                    var formalPhysBounds = ProjectInkEstimateToPhysical(effectiveRawX, effectiveRawY, label.Text, label.Size, bgOn, map);
+                    var formalPhysBounds = EvaluateDesktopInkActualPhysicalRectOnUi(
+                        canvas, effectiveRawX, effectiveRawY, label.Text, label.Size, label.HasExplicitPixelSize, bgOn, map);
                     var formal = _inkLayer.CommitFormalText1(
                         x: effectiveRawX,
                         y: effectiveRawY,
@@ -2010,7 +2042,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         explicitBackground: label.Background,
                         ownerPid: attachedPid,
                         persistentName: null,
-                        physicalBounds: formalPhysBounds);
+                        physicalBounds: formalPhysBounds,
+                        frameSpaceKey: BuildFrameSpaceKey(map));
                     effectiveInkId = formal.Id;
                     if (string.IsNullOrWhiteSpace(effectiveLabelId))
                         effectiveLabelId = formal.SyncId;
@@ -2246,7 +2279,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         return activeFrame.ToScreenshotMap();
     }
 
-    private static (double X, double Y) MapPoint(double x, double y, ScreenshotMap? map)
+    private static (double X, double Y) MapPoint(double x, double y, ScreenshotMap? map, bool alreadyNormalized = false)
     {
         if (!double.IsFinite(x) || !double.IsFinite(y))
             return (0, 0);
@@ -2255,7 +2288,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         {
             double ix = x;
             double iy = y;
-            if (m.ImageWidth > 1 && m.ImageHeight > 1 &&
+            if (!alreadyNormalized && m.ImageWidth > 1 && m.ImageHeight > 1 &&
                 ix >= 0 && ix <= 1 && iy >= 0 && iy <= 1 &&
                 (ix is > 0 and < 1 || iy is > 0 and < 1))
             {
@@ -2271,7 +2304,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             return (Math.Round(physX), Math.Round(physY));
         }
 
-        if (x >= 0 && x <= 1 && y >= 0 && y <= 1 && (x is > 0 and < 1 || y is > 0 and < 1))
+        if (!alreadyNormalized && x >= 0 && x <= 1 && y >= 0 && y <= 1 && (x is > 0 and < 1 || y is > 0 and < 1))
         {
             int screenW = GetSystemMetrics(SM_CXSCREEN);
             int screenH = GetSystemMetrics(SM_CYSCREEN);

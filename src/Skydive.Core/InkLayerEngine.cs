@@ -14,7 +14,8 @@ public sealed record InkTextRecord(
     bool IsStreaming = false,
     int? OwnerPid = null,
     string? PersistentName = null,
-    OverlayRect? PhysicalBounds = null)
+    OverlayRect? PhysicalBounds = null,
+    string? FrameSpaceKey = null)
 {
     public string SyncId => FormatSyncId(Id);
 
@@ -25,8 +26,14 @@ public sealed record InkTextRecord(
 
     internal bool OverlapsInScope(InkTextRecord other, double pictureWidth)
     {
-        if (PhysicalBounds is { Width: > 0, Height: > 0 } a && other.PhysicalBounds is { Width: > 0, Height: > 0 } b)
+        if (CanvasId is null && other.CanvasId is null &&
+            FrameSpaceKey is not null && other.FrameSpaceKey is not null &&
+            !string.Equals(FrameSpaceKey, other.FrameSpaceKey, StringComparison.Ordinal) &&
+            PhysicalBounds is { Width: > 0, Height: > 0 } a &&
+            other.PhysicalBounds is { Width: > 0, Height: > 0 } b)
+        {
             return a.Left < b.Right && a.Right > b.Left && a.Top < b.Bottom && a.Bottom > b.Top;
+        }
         return EstimatedPictureBounds(pictureWidth).Intersects(other.EstimatedPictureBounds(pictureWidth));
     }
 }
@@ -384,7 +391,8 @@ public sealed class InkLayerEngine
         string? explicitBackground = null,
         int? ownerPid = null,
         string? persistentName = null,
-        OverlayRect? physicalBounds = null)
+        OverlayRect? physicalBounds = null,
+        string? frameSpaceKey = null)
     {
         lock (_gate)
         {
@@ -406,7 +414,8 @@ public sealed class InkLayerEngine
                 IsStreaming: true,
                 OwnerPid: ownerPid,
                 PersistentName: persistentName,
-                PhysicalBounds: physicalBounds);
+                PhysicalBounds: physicalBounds,
+                FrameSpaceKey: frameSpaceKey);
 
             int newCanvasIndex = FindCanvasIndex(canvasFrames, anchor.X, anchor.Y);
             if (!_stashedTextsByStreamingId.TryGetValue(display, out var displayStash))
@@ -471,7 +480,8 @@ public sealed class InkLayerEngine
         IReadOnlyList<OverlayRect>? canvasFrames = null,
         string? explicitCanvasId = null,
         string? explicitBackground = null,
-        OverlayRect? physicalBounds = null)
+        OverlayRect? physicalBounds = null,
+        string? frameSpaceKey = null)
     {
         lock (_gate)
         {
@@ -493,7 +503,8 @@ public sealed class InkLayerEngine
                     state: state,
                     ownerPid: preview?.OwnerPid,
                     persistentName: preview?.PersistentName,
-                    physicalBounds: physicalBounds);
+                    physicalBounds: physicalBounds,
+                    frameSpaceKey: frameSpaceKey);
                 if (_stashedTextsByStreamingId.TryGetValue(display, out var stashMap))
                 {
                     if (stashMap.Remove(id, out var stashedList) && stashedList is { Count: > 0 })
@@ -538,7 +549,8 @@ public sealed class InkLayerEngine
         string? explicitBackground = null,
         int? ownerPid = null,
         string? persistentName = null,
-        OverlayRect? physicalBounds = null)
+        OverlayRect? physicalBounds = null,
+        string? frameSpaceKey = null)
     {
         lock (_gate)
         {
@@ -556,7 +568,8 @@ public sealed class InkLayerEngine
                 state: state,
                 ownerPid: ownerPid,
                 persistentName: persistentName,
-                physicalBounds: physicalBounds);
+                physicalBounds: physicalBounds,
+                frameSpaceKey: frameSpaceKey);
         }
     }
 
@@ -1004,7 +1017,8 @@ public sealed class InkLayerEngine
         DisplayInkState state,
         int? ownerPid = null,
         string? persistentName = null,
-        OverlayRect? physicalBounds = null)
+        OverlayRect? physicalBounds = null,
+        string? frameSpaceKey = null)
     {
         string trimmed = (text ?? string.Empty).Trim();
         if (trimmed.Length == 0)
@@ -1027,7 +1041,8 @@ public sealed class InkLayerEngine
             IsStreaming: false,
             OwnerPid: ownerPid,
             PersistentName: persistentName,
-            PhysicalBounds: physicalBounds);
+            PhysicalBounds: physicalBounds,
+            FrameSpaceKey: frameSpaceKey);
 
         int newCanvasIndex = FindCanvasIndex(canvasFrames, anchor.X, anchor.Y);
         state.Texts.RemoveAll(existing =>
