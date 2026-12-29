@@ -92,12 +92,13 @@ public sealed partial class AgentSession
         return true;
     }
 
-    private void CheckHandoffAccess(TurnRunState turn, PhysicalInputGate input, CancellationToken ct)
+    private void CheckHandoffAccess(TurnRunState turn, PhysicalInputGate input, CancellationToken ct, long? expectedScreenAccessRevision = null)
     {
         ct.ThrowIfCancellationRequested();
         if (!IsCurrentTurn(turn.Epoch, ct) || IsTurnHardRevoked(turn))
             throw new OperationCanceledException(ct);
-        if (!ScreenAccessEnabled || !DesktopControlEnabled ||
+        bool screenOk = expectedScreenAccessRevision is { } rev ? IsScreenAccessStillValid(rev) : ScreenAccessEnabled;
+        if (!screenOk || !DesktopControlEnabled ||
             !ReferenceEquals(input, _desktop.PhysicalInput) || _desktop.HasExternalInput || _desktop.HeldInputs.Count != 0)
             throw new AssistantException("无法核对用户接管后的桌面状态，操作已停止。");
     }
@@ -134,7 +135,7 @@ public sealed partial class AgentSession
         }
     }
 
-    private async Task<(CapturedFrame Frame, PhysicalYieldFence Fence)> CaptureForHandoffAsync(
+    private async Task<(CapturedFrame Frame, PhysicalYieldFence Fence, long ScreenAccessRevision)> CaptureForHandoffAsync(
         TurnRunState turn, PhysicalInputGate input, CancellationToken ct)
     {
         UpdateSnapshotIf(() => IsCurrentTurn(turn.Epoch, ct), s => s with
@@ -159,6 +160,8 @@ public sealed partial class AgentSession
                 continue;
             }
 
+            if (!TryReadScreenAccessRevision(out long captureAccessRev))
+                throw new AssistantException("无法核对用户接管后的桌面状态，操作已停止。");
             CapturedFrame? frame = null;
             try
             {
@@ -171,10 +174,10 @@ public sealed partial class AgentSession
                     ["reason"] = ex.Message, ["revision"] = fence.Revision
                 });
             }
-            CheckHandoffAccess(turn, input, ct);
+            CheckHandoffAccess(turn, input, ct, captureAccessRev);
             if (frame is { Jpeg.Length: > 0, ImageWidth: > 0, ImageHeight: > 0, IsZoomed: false } &&
                 input.IsFreshPicture(fence.Revision, frame.CapturedAtMonotonic))
-                return (frame, fence);
+                return (frame, fence, captureAccessRev);
 
             // Further human activity is not a capture-provider failure.
             if (input.Current?.Revision == fence.Revision && ++attempts >= 24)

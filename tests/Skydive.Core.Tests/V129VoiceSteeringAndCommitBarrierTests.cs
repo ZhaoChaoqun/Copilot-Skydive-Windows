@@ -2185,6 +2185,127 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         check(prefixChordsOk && splitChordBlocked && noCaptureWhenRevoked && focusWindowFailClosed &&
               quitBoundToObservedWindow && voiceDriftBlocksText,
             $"v1.56 R1 P0/P1s: sequential chord prefixes, split ctrl+enter, revoked screen-access zero-capture, fail-closed focus_window, observedWindow-bound Alt+F4, and voice-drift text block (prefix={prefixChordsOk}, split={splitChordBlocked}, noCap={noCaptureWhenRevoked}, fw={focusWindowFailClosed}, quitWin={quitBoundToObservedWindow}, vDrift={voiceDriftBlocksText})");
+
+        // 6. Round-2 P0 + P1 regressions:
+        // (a) P0: Revoking ScreenAccessEnabled during CaptureAfterInputAsync (even toggled false->true) NEVER archives or sends the frame;
+        //     revoking right before StreamTurnAsync (during OnInspect) also stops before sending the outbound image!
+        bool midCaptureRevokeClean;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            var archive = new SteeringTestArchive();
+            int round2Calls = 0;
+            AgentSession? sessionRef = null;
+            desktop.OnCaptureAfterInput = () =>
+            {
+                sessionRef!.ScreenAccessEnabled = false;
+                sessionRef!.ScreenAccessEnabled = true;
+            };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey alt+f4\n"),
+                (_, _) => { round2Calls++; return Task.FromResult("done\n"); });
+            using var session = CreateSession(model, desktop, captureOnStart: true, archive: archive);
+            sessionRef = session;
+            var rep = await session.SubmitTurnAsync("Revoke mid CaptureAfterInput", false);
+            midCaptureRevokeClean = !rep.Completed && rep.StopReason == "capture_permission_revoked" &&
+                                    archive.RecordedCount == 1 && round2Calls == 0;
+        }
+        bool preSendRevokeClean;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            int inspectCount = 0;
+            int round2Calls = 0;
+            AgentSession? sessionRef = null;
+            desktop.OnInspect = () =>
+            {
+                if (++inspectCount == 2)
+                    sessionRef!.ScreenAccessEnabled = false;
+            };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey alt+f4\n"),
+                (_, _) => { round2Calls++; return Task.FromResult("done\n"); });
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            sessionRef = session;
+            var rep = await session.SubmitTurnAsync("Revoke right before model send", false);
+            preSendRevokeClean = !rep.Completed && rep.StopReason == "capture_permission_revoked" && round2Calls == 0;
+        }
+
+        // (b) P1: Same-window control drift during voice hold + ShortBurst release invalidates in-flight non-commit text permit!
+        bool sameWindowVoiceControlDriftBlocked;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = new LiveFocusIdentity(101, 1001, 1) with { KeyboardControl = new(9001, 101, 8) };
+            AgentSession? sessionRef = null;
+            bool injected = false;
+            desktop.BeforePost = cmd =>
+            {
+                if (!injected && cmd.Action is TextAction)
+                {
+                    injected = true;
+                    sessionRef!.OnVoiceSpeechStarted("uSameWinCtrl");
+                    desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(9002, 101, 8) };
+                    sessionRef!.OnVoiceSpeechDiscarded("uSameWinCtrl", SpeechDiscardReason.ShortBurst);
+                    desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(9001, 101, 8) };
+                }
+            };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("text ShouldBeWithheld\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            sessionRef = session;
+            session.OnVoiceSessionStarted();
+            await session.SubmitTurnAsync("Mid-setup same-window control drift", false);
+            sameWindowVoiceControlDriftBlocked = injected && !desktop.ExecutedTools.Contains("text");
+        }
+
+        // (c) P1: First `hold return` preserves keyboardTarget so same-batch subsequent input cannot land in another control!
+        bool holdReturnPinsControl;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = new LiveFocusIdentity(101, 1001, 1) with { KeyboardControl = new(9101, 101, 8) };
+            desktop.OnExecute = cmd =>
+            {
+                if (cmd.Action is HoldAction h)
+                {
+                    desktop.Held = [h.Target];
+                    desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(9102, 101, 8) };
+                }
+                else if (cmd.Action is ReleaseAction)
+                {
+                    desktop.Held = [];
+                }
+            };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("hold return\ntext WrongControlAfterHoldReturn\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            await session.SubmitTurnAsync("Hold return pins control", false);
+            holdReturnPinsControl = desktop.ExecutedTools.SequenceEqual(["hold"]);
+        }
+
+        // (d) P1: Immediate voice steering right after `hotkey alt+f4` still forces CaptureAfterInputAsync (never stale CaptureScreenAsync)!
+        bool steeringAfterQuitForcesFresh;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            int round2Images = 0;
+            AgentSession? sessionRef = null;
+            desktop.OnExecute = cmd =>
+            {
+                if (cmd.Action is HotkeyAction)
+                    _ = sessionRef!.HandleVoiceFinalTranscriptAsync("改打开设置", new SpeechUtteranceMetrics(0.020, 0.012, 300, 15), "uSteerAfterQuit");
+            };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey alt+f4\n"),
+                (req, _) => { round2Images = req.Images.Count; return Task.FromResult("done\n"); });
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            sessionRef = session;
+            session.OnVoiceSessionStarted();
+            var rep = await session.SubmitTurnAsync("Quit then immediate steering", false);
+            steeringAfterQuitForcesFresh = rep.Completed && desktop.HandoffCaptures >= 1 && round2Images == 1;
+        }
+
+        check(midCaptureRevokeClean && preSendRevokeClean && sameWindowVoiceControlDriftBlocked &&
+              holdReturnPinsControl && steeringAfterQuitForcesFresh,
+            $"v1.56 R2 P0/P1s: mid-capture & pre-send screen-revoke guards, same-window voice control-drift permit invalidation, hold-return target pinning, and steering post-quit CaptureAfterInputAsync (midCap={midCaptureRevokeClean}, preSend={preSendRevokeClean}, ctrlDrift={sameWindowVoiceControlDriftBlocked}, holdRet={holdReturnPinsControl}, steerFresh={steeringAfterQuitForcesFresh})");
     }
 
     private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)
@@ -2730,7 +2851,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, bool guardrail = false,
         Func<double>? clock = null, bool captureOnStart = false, JevMode mode = JevMode.Active,
-        ITelemetrySink? telemetry = null, bool ptt = false)
+        ITelemetrySink? telemetry = null, bool ptt = false, IScreenArchive? archive = null)
     {
         var session = new AgentSession(
             model,
@@ -2738,7 +2859,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             desktop,
             new SteeringTestOverlay(),
             telemetry ?? new SteeringTestTelemetry(),
-            new SteeringTestArchive(),
+            archive ?? new SteeringTestArchive(),
             new SteeringTestMemory(),
             new AgentSessionOptions
             {
@@ -2819,6 +2940,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public Func<double?>? LiveFrameTime { get; init; }
         public Func<int, double?> HandoffTime { get; init; } = _ => StreamThumbnailBuffer.MonotonicNowSeconds();
         public Action? OnInspect { get; set; }
+        public Action? OnCaptureAfterInput { get; set; }
         public bool? TryStartInputObservation(long turnEpoch) => PhysicalInput is not null ? true : ObserverReady;
         public string ActiveAppName => "TestApp";
         public string ActiveWindowTitle => "TestWin";
@@ -2853,6 +2975,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public Task<CapturedFrame> CaptureAfterInputAsync(CancellationToken ct)
         {
             int n = ++HandoffCaptures;
+            OnCaptureAfterInput?.Invoke();
             return Task.FromResult(MakeFrame() with { CapturedAtMonotonic = HandoffTime(n), Jpeg = [0xff, 0xd8, (byte)n, 0xff, 0xd9] });
         }
 
@@ -2919,6 +3042,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
     private sealed class SteeringTestArchive : IScreenArchive
     {
         private int _seq;
+        public int RecordedCount => Volatile.Read(ref _seq);
         public int RecordFrame(byte[] jpeg, int width, int height, string app, string windowTitle, string action, string hint) => Interlocked.Increment(ref _seq);
         public IReadOnlyList<ArchivedFrameInfo> QueryList(string? filter = null) => [];
         public IReadOnlyList<FrameAttachment> RecallFrames(RecallScreenAction query) => [];

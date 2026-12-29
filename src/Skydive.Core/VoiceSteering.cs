@@ -682,10 +682,10 @@ public sealed partial class ExecutionPermit
             throw new ArgumentOutOfRangeException(nameof(blocker), "Change one execution blocker at a time.");
     }
 
-    private void AdvanceRevisionLocked(ExecutionBlocker blocker)
+    private void AdvanceRevisionLocked(ExecutionBlocker blocker, bool invalidateInteractive = false)
     {
         _revision++;
-        if ((blocker & InteractiveBlockers) != 0)
+        if (invalidateInteractive || (blocker & InteractiveBlockers) != 0)
             _lastInteractiveRevision = _revision;
     }
 
@@ -695,24 +695,31 @@ public sealed partial class ExecutionPermit
     /// resumed OUTSIDE <c>_turnControlGate</c> via <see cref="ResumeWaiters"/> so <c>_voiceHolds</c>
     /// and permit phase can NEVER interleave out of order (PR #120 Round-1 P0 #2).
     /// </summary>
-    internal List<TaskCompletionSource<bool>>? ReleaseDetachingWaiters() =>
-        RemoveBlockerDetachingWaiters(ExecutionBlocker.VoiceCorrection);
+    internal List<TaskCompletionSource<bool>>? ReleaseDetachingWaiters(bool invalidateInteractive = false) =>
+        RemoveBlockerDetachingWaiters(ExecutionBlocker.VoiceCorrection, invalidateInteractive);
 
-    internal List<TaskCompletionSource<bool>>? RemoveBlockerDetachingWaiters(ExecutionBlocker blocker)
+    internal List<TaskCompletionSource<bool>>? RemoveBlockerDetachingWaiters(ExecutionBlocker blocker, bool invalidateInteractive = false)
     {
         ValidateBlocker(blocker);
         lock (_lock)
         {
             if ((_blockers & blocker) == 0 || (blocker == ExecutionBlocker.PendingApproval && _review is not null))
+            {
+                if (invalidateInteractive && _lifecycle == Lifecycle.Active)
+                {
+                    _revision++;
+                    _lastInteractiveRevision = _revision;
+                }
                 return null;
-            return RemoveBlockerLocked(blocker);
+            }
+            return RemoveBlockerLocked(blocker, invalidateInteractive);
         }
     }
 
-    private List<TaskCompletionSource<bool>>? RemoveBlockerLocked(ExecutionBlocker blocker)
+    private List<TaskCompletionSource<bool>>? RemoveBlockerLocked(ExecutionBlocker blocker, bool invalidateInteractive = false)
     {
         _blockers &= ~blocker;
-        AdvanceRevisionLocked(blocker);
+        AdvanceRevisionLocked(blocker, invalidateInteractive);
         // Non-commit waiters may now run even when voice correction is still active.
         return DetachWaitersLocked();
     }

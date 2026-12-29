@@ -31,6 +31,9 @@ public sealed partial class AgentSession
         return captured ? live : null;
     }
 
+    private LiveFocusIdentity? TryCaptureHoldFocusBaseline() =>
+        TryCaptureLiveFocusSnapshot(keyboard: true) ?? TryCaptureLiveFocusSnapshot(keyboard: false);
+
     private bool FocusMatches(LiveFocusIdentity baseline)
     {
         return TryCaptureLiveFocusSnapshot(baseline.KeyboardControl.HasValue) is { } current &&
@@ -81,7 +84,7 @@ public sealed partial class AgentSession
                     {
                         if (!_disposed && !IsUtteranceResolved(cleanUid))
                         {
-                            _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
+                            _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
                             if (_voiceHolds.TryGetValue(cleanUid, out var existing))
                                 previousTimer = existing;
                             _voiceHolds[cleanUid] = timerCts;
@@ -98,7 +101,7 @@ public sealed partial class AgentSession
             {
                 if (!_disposed)
                 {
-                    _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
+                    _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
                     if (_voiceHolds.TryGetValue(cleanUid, out var existing))
                         previousTimer = existing;
                     _voiceHolds[cleanUid] = timerCts;
@@ -368,13 +371,17 @@ public sealed partial class AgentSession
 
             if (_voiceHolds.Count == 0)
             {
+                bool focusDrifted = false;
                 if (_holdFocusBaseline is { } baseline)
                 {
                     if (!FocusMatches(baseline))
+                    {
                         _focusDriftedDuringVoiceHold = true;
+                        focusDrifted = true;
+                    }
                     _holdFocusBaseline = null;
                 }
-                waitersToResume = _activeTurn?.Permit.ReleaseDetachingWaiters();
+                waitersToResume = _activeTurn?.Permit.ReleaseDetachingWaiters(invalidateInteractive: focusDrifted);
             }
         }
 
@@ -391,8 +398,12 @@ public sealed partial class AgentSession
         lock (_turnControlGate)
         {
             bool hasActive = _activeTurn is not null;
+            bool focusDrifted = false;
             if (hasActive && _holdFocusBaseline is { } baseline && !FocusMatches(baseline))
+            {
                 _focusDriftedDuringVoiceHold = true;
+                focusDrifted = true;
+            }
 
             if (_voiceHolds.Count > 0)
             {
@@ -413,7 +424,7 @@ public sealed partial class AgentSession
             if (!hasActive)
                 _focusDriftedDuringVoiceHold = false;
 
-            waitersToResume = _activeTurn?.Permit.ReleaseDetachingWaiters();
+            waitersToResume = _activeTurn?.Permit.ReleaseDetachingWaiters(invalidateInteractive: focusDrifted);
         }
 
         if (uidsToResolve is not null)

@@ -133,6 +133,7 @@ public sealed partial class AgentSession : IDisposable
     private AgentHudSnapshot _snapshot;
     private int _turnCounter;
     private bool _screenAccessEnabled = true;
+    private long _screenAccessRevision;
     private bool _desktopControlEnabled;
     private bool _disposed;
     private string? _lastInterruptedActionSummary;
@@ -922,6 +923,7 @@ public sealed partial class AgentSession : IDisposable
                     return;
                 if (!value)
                 {
+                    _screenAccessRevision++;
                     Interlocked.Increment(ref _decisionAccessRevision);
                     _cloudDecision?.Reset();
                 }
@@ -938,6 +940,21 @@ public sealed partial class AgentSession : IDisposable
 
             UpdateSnapshot(s => s with { ScreenAccessEnabled = value });
         }
+    }
+
+    private bool TryReadScreenAccessRevision(out long revision)
+    {
+        lock (_snapshotGate)
+        {
+            revision = _screenAccessRevision;
+            return _screenAccessEnabled;
+        }
+    }
+
+    private bool IsScreenAccessStillValid(long expectedRevision)
+    {
+        lock (_snapshotGate)
+            return _screenAccessEnabled && _screenAccessRevision == expectedRevision;
     }
 
     public bool DesktopControlEnabled
@@ -1537,7 +1554,7 @@ public sealed partial class AgentSession : IDisposable
             _focusDriftedDuringVoiceHold = false;
             if (_voiceHolds.Count > 0)
             {
-                _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
+                _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
                 currentTurn.Permit.Hold();
             }
             else
@@ -1801,12 +1818,13 @@ public sealed partial class AgentSession : IDisposable
             // Capture initial frame (or commit confirmed speculative frame / reuse fresh non-stale prefetched voice frame).
             CapturedFrame? activeFrame = null;
             List<FrameAttachment> nextImages = [];
+            long? nextImagesAccessRevision = null;
             double? nextLivePictureTime = null;
             if (promotedSpeculative is not null)
             {
                 // PR #53: apply speculative frame & consume peeked notices ONLY upon confirmed promotion!
                 ClearPrefetchedFrame();
-                if (promotedSpeculative.Frame is { } specFrame)
+                if (promotedSpeculative.Frame is { } specFrame && TryReadScreenAccessRevision(out long specAccessRev))
                 {
                     activeFrame = FinalizeFrame(specFrame);
                     SyncTransportPictureGeometryIfNeeded(activeFrame);
@@ -1830,6 +1848,7 @@ public sealed partial class AgentSession : IDisposable
                         ["app"] = activeFrame.ActiveApp,
                         ["window"] = activeFrame.ActiveWindowTitle
                     });
+                    nextImagesAccessRevision = specAccessRev;
                 }
                 ConsumePeekedMemoryUpdateNotices(promotedSpeculative.PeekedMemoryNoticeCount);
                 ConsumePeekedInterruptedActionSummary(promotedSpeculative.PeekedInterruptedActionSummary);
@@ -1840,7 +1859,7 @@ public sealed partial class AgentSession : IDisposable
                 if (promotedSpeculative.Snapshot.IsCompleted)
                     CommitDeliveredVisualSummary(currentTurn);
             }
-            else if (ScreenAccessEnabled && _options.EnableAutoCaptureOnTurnStart)
+            else if (TryReadScreenAccessRevision(out long initAccessRev) && _options.EnableAutoCaptureOnTurnStart)
             {
                 var captureSw = Stopwatch.StartNew();
                 bool reusedPrefetch = false;
@@ -1868,36 +1887,46 @@ public sealed partial class AgentSession : IDisposable
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                // Atomic Issue #35 frame finalization: LatestFrame+Backdrop -> CoordinateSpace -> Overlay Display Sync -> DisplayHandle publish.
-                activeFrame = FinalizeFrame(activeFrame!);
-                SyncTransportPictureGeometryIfNeeded(activeFrame);
-
-                int seq = _archive.RecordFrame(
-                    activeFrame.Jpeg,
-                    activeFrame.ImageWidth,
-                    activeFrame.ImageHeight,
-                    activeFrame.ActiveApp,
-                    activeFrame.ActiveWindowTitle,
-                    "turn_start",
-                    TruncateHint(userInput));
-
-                _telemetry.SaveFrame(currentTurn.TurnId, 0, "initial", activeFrame.Jpeg);
-                _telemetry.RecordEvent("capture.initial", currentTurn.TurnId, new Dictionary<string, object?>
+                if (!IsScreenAccessStillValid(initAccessRev))
                 {
-                    ["capture_ms"] = reusedPrefetch ? 0 : captureSw.ElapsedMilliseconds,
-                    ["reused_prefetch"] = reusedPrefetch,
-                    ["frame_seq"] = seq,
-                    ["width"] = activeFrame.ImageWidth,
-                    ["height"] = activeFrame.ImageHeight,
-                    ["app"] = activeFrame.ActiveApp,
-                    ["window"] = activeFrame.ActiveWindowTitle
-                });
+                    activeFrame = null;
+                    nextImages.Clear();
+                    nextImagesAccessRevision = null;
+                }
+                else
+                {
+                    // Atomic Issue #35 frame finalization: LatestFrame+Backdrop -> CoordinateSpace -> Overlay Display Sync -> DisplayHandle publish.
+                    activeFrame = FinalizeFrame(activeFrame!);
+                    SyncTransportPictureGeometryIfNeeded(activeFrame);
 
-                nextImages.Add(new FrameAttachment(
-                    activeFrame.Jpeg,
-                    activeFrame.ImageWidth,
-                    activeFrame.ImageHeight,
-                    BuildInitialFrameCaption(activeFrame, seq)));
+                    int seq = _archive.RecordFrame(
+                        activeFrame.Jpeg,
+                        activeFrame.ImageWidth,
+                        activeFrame.ImageHeight,
+                        activeFrame.ActiveApp,
+                        activeFrame.ActiveWindowTitle,
+                        "turn_start",
+                        TruncateHint(userInput));
+
+                    _telemetry.SaveFrame(currentTurn.TurnId, 0, "initial", activeFrame.Jpeg);
+                    _telemetry.RecordEvent("capture.initial", currentTurn.TurnId, new Dictionary<string, object?>
+                    {
+                        ["capture_ms"] = reusedPrefetch ? 0 : captureSw.ElapsedMilliseconds,
+                        ["reused_prefetch"] = reusedPrefetch,
+                        ["frame_seq"] = seq,
+                        ["width"] = activeFrame.ImageWidth,
+                        ["height"] = activeFrame.ImageHeight,
+                        ["app"] = activeFrame.ActiveApp,
+                        ["window"] = activeFrame.ActiveWindowTitle
+                    });
+
+                    nextImages.Add(new FrameAttachment(
+                        activeFrame.Jpeg,
+                        activeFrame.ImageWidth,
+                        activeFrame.ImageHeight,
+                        BuildInitialFrameCaption(activeFrame, seq)));
+                    nextImagesAccessRevision = initAccessRev;
+                }
             }
             else if (!fromVoice)
             {
@@ -1926,6 +1955,8 @@ public sealed partial class AgentSession : IDisposable
             LiveFocusIdentity? keyboardTarget = null;
             LiveFocusIdentity? pendingSubmitTarget = null;
             KeyboardFocusLoss? keyboardFocusLoss = null;
+            // PR #165 R2 P1 #4: Survive steering yields across responses until a verified post-input CaptureAfterInputAsync frame is obtained.
+            bool requiresFreshObservation = false;
             // PR #80: One transition recheck budget per transition kind per user turn (at most two).
             var checkedTransitions = new HashSet<TransitionRecheckKind>();
             // PR #93: At most 1 bounded self-heal continuation per user turn when `done`/`stop` follows command/parse errors.
@@ -2008,22 +2039,140 @@ public sealed partial class AgentSession : IDisposable
                     }
 
                     nextImages = [];
-                    if (currentTurn.PhysicalInput?.Current is null && ScreenAccessEnabled && IsCurrentTurn(currentTurn.Epoch, turnCt))
+                    nextImagesAccessRevision = null;
+                    bool voiceHoldDriftedAtSteering;
+                    lock (_turnControlGate)
+                        voiceHoldDriftedAtSteering = _focusDriftedDuringVoiceHold;
+
+                    if (currentTurn.PhysicalInput?.Current is null && IsCurrentTurn(currentTurn.Epoch, turnCt))
                     {
-                        CapturedFrame fresh = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
-                        activeFrame = FinalizeFrame(fresh);
-                        SyncTransportPictureGeometryIfNeeded(activeFrame);
-                        InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
-                        int seq = _archive.RecordFrame(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight,
-                            activeFrame.ActiveApp, activeFrame.ActiveWindowTitle, "voice_steering", "fresh");
-                        _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "voice_steering", activeFrame.Jpeg);
-                        nextImages.Add(new FrameAttachment(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight,
-                            BuildFrameCaption(activeFrame, seq, changed: true, settled: true, clickPoint: null)));
-                        lastSentScreenSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
+                        if (requiresFreshObservation)
+                        {
+                            if (!TryReadScreenAccessRevision(out long steerAccessRev))
+                            {
+                                const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                                EmitSay(permMsg);
+                                return CompleteTurn(
+                                    currentTurn,
+                                    completed: false,
+                                    budgetExhausted: false,
+                                    finalSay: permMsg,
+                                    stepsExecuted: stepsExecuted,
+                                    totalToolCalls: totalToolCalls,
+                                    stopReason: "capture_permission_revoked",
+                                    totalCaptureMs: totalCaptureMs,
+                                    firstTtfbMs: firstTtfbMs,
+                                    totalToolExecMs: totalToolExecMs,
+                                    turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                            }
+
+                            CapturedFrame fresh;
+                            try
+                            {
+                                fresh = await _desktop.CaptureAfterInputAsync(turnCt).ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) when (turnCt.IsCancellationRequested)
+                            {
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                            }
+                            catch
+                            {
+                                fresh = new CapturedFrame(0, DateTimeOffset.UtcNow, [], 0, 0, default, 0, 0, string.Empty, string.Empty);
+                            }
+
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+
+                            if (!IsScreenAccessStillValid(steerAccessRev))
+                            {
+                                const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                                EmitSay(permMsg);
+                                return CompleteTurn(
+                                    currentTurn,
+                                    completed: false,
+                                    budgetExhausted: false,
+                                    finalSay: permMsg,
+                                    stepsExecuted: stepsExecuted,
+                                    totalToolCalls: totalToolCalls,
+                                    stopReason: "capture_permission_revoked",
+                                    totalCaptureMs: totalCaptureMs,
+                                    firstTtfbMs: firstTtfbMs,
+                                    totalToolExecMs: totalToolExecMs,
+                                    turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                            }
+
+                            if (fresh.Jpeg is null || fresh.Jpeg.Length == 0)
+                            {
+                                const string failMsg = "无法获取操作后的新屏幕画面，已暂停后续输入。";
+                                EmitSay(failMsg);
+                                return CompleteTurn(
+                                    currentTurn,
+                                    completed: false,
+                                    budgetExhausted: false,
+                                    finalSay: failMsg,
+                                    stepsExecuted: stepsExecuted,
+                                    totalToolCalls: totalToolCalls,
+                                    stopReason: "fresh_capture_unavailable",
+                                    totalCaptureMs: totalCaptureMs,
+                                    firstTtfbMs: firstTtfbMs,
+                                    totalToolExecMs: totalToolExecMs,
+                                    turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                            }
+
+                            activeFrame = FinalizeFrame(fresh);
+                            SyncTransportPictureGeometryIfNeeded(activeFrame);
+                            InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
+                            int seq = _archive.RecordFrame(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight,
+                                activeFrame.ActiveApp, activeFrame.ActiveWindowTitle, "voice_steering", "fresh");
+                            _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "voice_steering", activeFrame.Jpeg);
+                            nextImages.Add(new FrameAttachment(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight,
+                                BuildFrameCaption(activeFrame, seq, changed: true, settled: true, clickPoint: null)));
+                            nextImagesAccessRevision = steerAccessRev;
+                            lastSentScreenSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
+                            requiresFreshObservation = false;
+                        }
+                        else if (TryReadScreenAccessRevision(out long steerAccessRev))
+                        {
+                            CapturedFrame fresh = voiceHoldDriftedAtSteering
+                                ? await _desktop.CaptureAfterInputAsync(turnCt).ConfigureAwait(false)
+                                : await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                            if (IsScreenAccessStillValid(steerAccessRev) && fresh.Jpeg is { Length: > 0 })
+                            {
+                                activeFrame = FinalizeFrame(fresh);
+                                SyncTransportPictureGeometryIfNeeded(activeFrame);
+                                InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
+                                int seq = _archive.RecordFrame(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight,
+                                    activeFrame.ActiveApp, activeFrame.ActiveWindowTitle, "voice_steering", "fresh");
+                                _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "voice_steering", activeFrame.Jpeg);
+                                nextImages.Add(new FrameAttachment(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight,
+                                    BuildFrameCaption(activeFrame, seq, changed: true, settled: true, clickPoint: null)));
+                                nextImagesAccessRevision = steerAccessRev;
+                                lastSentScreenSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
+                            }
+                        }
                     }
                     if (currentTurn.PhysicalInput is { Current: not null } gate)
                     {
                         var observation = await CaptureForHandoffAsync(currentTurn, gate, turnCt).ConfigureAwait(false);
+                        if (!IsScreenAccessStillValid(observation.ScreenAccessRevision))
+                        {
+                            const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                            EmitSay(permMsg);
+                            return CompleteTurn(
+                                currentTurn,
+                                completed: false,
+                                budgetExhausted: false,
+                                finalSay: permMsg,
+                                stepsExecuted: stepsExecuted,
+                                totalToolCalls: totalToolCalls,
+                                stopReason: "capture_permission_revoked",
+                                totalCaptureMs: totalCaptureMs,
+                                firstTtfbMs: firstTtfbMs,
+                                totalToolExecMs: totalToolExecMs,
+                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                        }
                         handoff = observation.Fence;
                         activeFrame = FinalizeFrame(observation.Frame);
                         SyncTransportPictureGeometryIfNeeded(activeFrame);
@@ -2037,9 +2186,11 @@ public sealed partial class AgentSession : IDisposable
                         _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "physical_yield", activeFrame.Jpeg);
                         nextImages = [new FrameAttachment(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight,
                             BuildFrameCaption(activeFrame, seq, changed: true, settled: true, clickPoint: null))];
+                        nextImagesAccessRevision = observation.ScreenAccessRevision;
                         lastSentScreenSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
                         lastKnownInputTick = _desktop.GetLastInputTick();
                         isContinuation = true;
+                        requiresFreshObservation = false;
                     }
 
                     // PR #120 Round-3 P0 #1: Re-verify turn ownership, HardRevoked == false, and Yielding
@@ -2070,7 +2221,7 @@ public sealed partial class AgentSession : IDisposable
                             _focusDriftedDuringVoiceHold = false;
                             if (_voiceHolds.Count > 0)
                             {
-                                _holdFocusBaseline ??= TryCaptureLiveFocusSnapshot();
+                                _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
                                 nextPermit.Hold();
                             }
                             else
@@ -2804,6 +2955,25 @@ public sealed partial class AgentSession : IDisposable
                     }
                     else
                     {
+                        // PR #165 R2 P0 #1: Re-verify screen access revision right before sending outbound screenshots to the model.
+                        if (request.Images.Count > 0 &&
+                            (!ScreenAccessEnabled || (nextImagesAccessRevision is { } imgRev && !IsScreenAccessStillValid(imgRev))))
+                        {
+                            const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                            EmitSay(permMsg);
+                            return CompleteTurn(
+                                currentTurn,
+                                completed: false,
+                                budgetExhausted: false,
+                                finalSay: permMsg,
+                                stepsExecuted: stepsExecuted,
+                                totalToolCalls: totalToolCalls,
+                                stopReason: "capture_permission_revoked",
+                                totalCaptureMs: totalCaptureMs,
+                                firstTtfbMs: firstTtfbMs,
+                                totalToolExecMs: totalToolExecMs,
+                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                        }
                         if (!StageInputPicture(currentTurn, request, stepGeneration, handoff, activeFrame, nextLivePictureTime, turnCt))
                         {
                             if (!IsSteeringYieldRequested() && !TryYieldToPhysicalInput(currentTurn, CommandInputScope.MouseButton))
@@ -3007,11 +3177,12 @@ public sealed partial class AgentSession : IDisposable
                 var batchSayLines = new List<string>();
                 var recalledAttachments = new List<FrameAttachment>();
                 var explicitAttachments = new List<FrameAttachment>();
+                long? explicitAttachmentsAccessRev = null;
                 var sleepCapturedFrames = new List<CapturedFrame>();
                 bool anyFailed = false;
                 bool batchTruncated = false;
                 bool needsPostActionSettle = false;
-                bool requiresFreshObservation = false;
+                bool capturedFreshForStep = false;
                 bool batchHasObservingCommand = parsedCommands.Any(c => _wire.RequiresPostActionObservation(c.ToolName));
                 bool prematureCompletionSuppressed = false;
                 bool abortedOnBatchCap = false;
@@ -3347,7 +3518,7 @@ public sealed partial class AgentSession : IDisposable
                     }
                     else if (cmd.Action is SeeScreenAction see)
                     {
-                        if (!ScreenAccessEnabled)
+                        if (!TryReadScreenAccessRevision(out long seeAccessRev))
                         {
                             result = ToolExecutionResult.Failure("permission.denied", "Screen access is disabled.");
                         }
@@ -3359,57 +3530,83 @@ public sealed partial class AgentSession : IDisposable
                             capSw.Stop();
                             totalCaptureMs += capSw.ElapsedMilliseconds;
 
-                            activeFrame = FinalizeFrame(captured);
-                            SyncTransportPictureGeometryIfNeeded(activeFrame);
-                            InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
-                            needsPostActionSettle = false;
-                            if (lastPointerAction is { } prevSeePointer)
-                                lastPointerAction = prevSeePointer.ScreenPixel.HasValue ? prevSeePointer with { ImagePoint = null } : null;
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                            int seq = _archive.RecordFrame(
-                                activeFrame.Jpeg,
-                                activeFrame.ImageWidth,
-                                activeFrame.ImageHeight,
-                                activeFrame.ActiveApp,
-                                activeFrame.ActiveWindowTitle,
-                                "see_screen",
-                                see.HighDetail ? "high_detail" : string.Empty);
-                            _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "see_screen", activeFrame.Jpeg);
+                            if (!IsScreenAccessStillValid(seeAccessRev))
+                            {
+                                result = ToolExecutionResult.Failure("permission.denied", "Screen access was revoked during capture.");
+                            }
+                            else
+                            {
+                                activeFrame = FinalizeFrame(captured);
+                                SyncTransportPictureGeometryIfNeeded(activeFrame);
+                                InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
+                                needsPostActionSettle = false;
+                                if (lastPointerAction is { } prevSeePointer)
+                                    lastPointerAction = prevSeePointer.ScreenPixel.HasValue ? prevSeePointer with { ImagePoint = null } : null;
 
-                            explicitAttachments.Add(new FrameAttachment(
-                                activeFrame.Jpeg,
-                                activeFrame.ImageWidth,
-                                activeFrame.ImageHeight,
-                                $"[Screen capture #{seq} | {activeFrame.ActiveApp} | {SafeTitle(activeFrame.ActiveWindowTitle)}]"));
+                                int seq = _archive.RecordFrame(
+                                    activeFrame.Jpeg,
+                                    activeFrame.ImageWidth,
+                                    activeFrame.ImageHeight,
+                                    activeFrame.ActiveApp,
+                                    activeFrame.ActiveWindowTitle,
+                                    "see_screen",
+                                    see.HighDetail ? "high_detail" : string.Empty);
+                                _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "see_screen", activeFrame.Jpeg);
 
-                            result = ToolExecutionResult.Success(
-                                JsonSerializer.Serialize(new
+                                if (explicitAttachmentsAccessRev is { } prevSeeRev && prevSeeRev != seeAccessRev)
                                 {
-                                    ok = true,
-                                    seq,
-                                    width = activeFrame.ImageWidth,
-                                    height = activeFrame.ImageHeight,
-                                    app = activeFrame.ActiveApp,
-                                    window = activeFrame.ActiveWindowTitle
-                                }),
-                                explicitFrame: activeFrame);
+                                    explicitAttachments.Clear();
+                                    sleepCapturedFrames.Clear();
+                                }
+                                explicitAttachments.Add(new FrameAttachment(
+                                    activeFrame.Jpeg,
+                                    activeFrame.ImageWidth,
+                                    activeFrame.ImageHeight,
+                                    $"[Screen capture #{seq} | {activeFrame.ActiveApp} | {SafeTitle(activeFrame.ActiveWindowTitle)}]"));
+                                explicitAttachmentsAccessRev = seeAccessRev;
+
+                                result = ToolExecutionResult.Success(
+                                    JsonSerializer.Serialize(new
+                                    {
+                                        ok = true,
+                                        seq,
+                                        width = activeFrame.ImageWidth,
+                                        height = activeFrame.ImageHeight,
+                                        app = activeFrame.ActiveApp,
+                                        window = activeFrame.ActiveWindowTitle
+                                    }),
+                                    explicitFrame: activeFrame);
+                            }
                         }
                     }
                     else if (cmd.Action is ZoomAction zoom)
                     {
-                        if (!ScreenAccessEnabled)
+                        if (!TryReadScreenAccessRevision(out long zoomAccessRev))
                         {
                             result = ToolExecutionResult.Failure("permission.denied", "Screen access is disabled.");
                         }
                         else
                         {
+                            bool zoomRevoked = false;
                             if (activeFrame is null)
                             {
-                                activeFrame = FinalizeFrame(
-                                    await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false));
+                                CapturedFrame baseCap = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
+                                if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                    return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                if (!IsScreenAccessStillValid(zoomAccessRev))
+                                    zoomRevoked = true;
+                                else
+                                    activeFrame = FinalizeFrame(baseCap);
                             }
 
-                            if (!TryComputeZoomRoi(zoom, activeFrame, _captureCoordinator.LastFullFrameWidth, _captureCoordinator.LastFullFrameHeight, out PixelRect roi))
+                            if (zoomRevoked)
+                            {
+                                result = ToolExecutionResult.Failure("permission.denied", "Screen access was revoked during capture.");
+                            }
+                            else if (!TryComputeZoomRoi(zoom, activeFrame!, _captureCoordinator.LastFullFrameWidth, _captureCoordinator.LastFullFrameHeight, out PixelRect roi))
                             {
                                 result = ToolExecutionResult.Failure("zoom.invalid_roi", "Zoom region is empty or outside the full frame.");
                             }
@@ -3421,38 +3618,54 @@ public sealed partial class AgentSession : IDisposable
                                 capSw.Stop();
                                 totalCaptureMs += capSw.ElapsedMilliseconds;
 
-                                activeFrame = FinalizeFrame(zoomed);
-                                InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
-                                needsPostActionSettle = false;
-                                if (lastPointerAction is { } prevZoomPointer)
-                                    lastPointerAction = prevZoomPointer.ScreenPixel.HasValue ? prevZoomPointer with { ImagePoint = null } : null;
+                                if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                    return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                                int seq = _archive.RecordFrame(
-                                    activeFrame.Jpeg,
-                                    activeFrame.ImageWidth,
-                                    activeFrame.ImageHeight,
-                                    activeFrame.ActiveApp,
-                                    activeFrame.ActiveWindowTitle,
-                                    "zoom",
-                                    $"{roi.Left},{roi.Top},{roi.Width}x{roi.Height}");
-                                _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "zoom", activeFrame.Jpeg);
+                                if (!IsScreenAccessStillValid(zoomAccessRev))
+                                {
+                                    result = ToolExecutionResult.Failure("permission.denied", "Screen access was revoked during capture.");
+                                }
+                                else
+                                {
+                                    activeFrame = FinalizeFrame(zoomed);
+                                    InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
+                                    needsPostActionSettle = false;
+                                    if (lastPointerAction is { } prevZoomPointer)
+                                        lastPointerAction = prevZoomPointer.ScreenPixel.HasValue ? prevZoomPointer with { ImagePoint = null } : null;
 
-                                explicitAttachments.Add(new FrameAttachment(
-                                    activeFrame.Jpeg,
-                                    activeFrame.ImageWidth,
-                                    activeFrame.ImageHeight,
-                                    $"[Zoom #{seq} roi=({roi.Left},{roi.Top},{roi.Width}x{roi.Height}) on {activeFrame.EffectiveFullWidth}x{activeFrame.EffectiveFullHeight}]"));
+                                    int seq = _archive.RecordFrame(
+                                        activeFrame.Jpeg,
+                                        activeFrame.ImageWidth,
+                                        activeFrame.ImageHeight,
+                                        activeFrame.ActiveApp,
+                                        activeFrame.ActiveWindowTitle,
+                                        "zoom",
+                                        $"{roi.Left},{roi.Top},{roi.Width}x{roi.Height}");
+                                    _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "zoom", activeFrame.Jpeg);
 
-                                result = ToolExecutionResult.Success(
-                                    JsonSerializer.Serialize(new
+                                    if (explicitAttachmentsAccessRev is { } prevZoomRev && prevZoomRev != zoomAccessRev)
                                     {
-                                        ok = true,
-                                        seq,
-                                        roi = new { left = roi.Left, top = roi.Top, width = roi.Width, height = roi.Height },
-                                        width = activeFrame.ImageWidth,
-                                        height = activeFrame.ImageHeight
-                                    }),
-                                    explicitFrame: activeFrame);
+                                        explicitAttachments.Clear();
+                                        sleepCapturedFrames.Clear();
+                                    }
+                                    explicitAttachments.Add(new FrameAttachment(
+                                        activeFrame.Jpeg,
+                                        activeFrame.ImageWidth,
+                                        activeFrame.ImageHeight,
+                                        $"[Zoom #{seq} roi=({roi.Left},{roi.Top},{roi.Width}x{roi.Height}) on {activeFrame.EffectiveFullWidth}x{activeFrame.EffectiveFullHeight}]"));
+                                    explicitAttachmentsAccessRev = zoomAccessRev;
+
+                                    result = ToolExecutionResult.Success(
+                                        JsonSerializer.Serialize(new
+                                        {
+                                            ok = true,
+                                            seq,
+                                            roi = new { left = roi.Left, top = roi.Top, width = roi.Width, height = roi.Height },
+                                            width = activeFrame.ImageWidth,
+                                            height = activeFrame.ImageHeight
+                                        }),
+                                        explicitFrame: activeFrame);
+                                }
                             }
                         }
                     }
@@ -3484,33 +3697,45 @@ public sealed partial class AgentSession : IDisposable
                             if (sleepOutcome.ExitReason == SleepExitReason.Cancelled || !IsCurrentTurn(currentTurn.Epoch, turnCt))
                                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                            if (activeFrame is not null && ScreenAccessEnabled)
+                            if (activeFrame is not null && TryReadScreenAccessRevision(out long hardSleepAccessRev))
                             {
                                 var capSw = Stopwatch.StartNew();
                                 CapturedFrame postFrame = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
                                 capSw.Stop();
                                 totalCaptureMs += capSw.ElapsedMilliseconds;
 
-                                activeFrame = FinalizeFrame(postFrame);
-                                SyncTransportPictureGeometryIfNeeded(activeFrame);
-                                needsPostActionSettle = false;
+                                if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                    return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                                int seq = _archive.RecordFrame(
-                                    activeFrame.Jpeg,
-                                    activeFrame.ImageWidth,
-                                    activeFrame.ImageHeight,
-                                    activeFrame.ActiveApp,
-                                    activeFrame.ActiveWindowTitle,
-                                    "sleep",
-                                    "hard");
-                                _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "sleep", activeFrame.Jpeg);
+                                if (IsScreenAccessStillValid(hardSleepAccessRev))
+                                {
+                                    activeFrame = FinalizeFrame(postFrame);
+                                    SyncTransportPictureGeometryIfNeeded(activeFrame);
+                                    needsPostActionSettle = false;
 
-                                explicitAttachments.Add(new FrameAttachment(
-                                    activeFrame.Jpeg,
-                                    activeFrame.ImageWidth,
-                                    activeFrame.ImageHeight,
-                                    BuildFrameCaption(activeFrame, seq, changed: true, settled: true, clickPoint: null)));
-                                sleepCapturedFrames.Add(activeFrame);
+                                    int seq = _archive.RecordFrame(
+                                        activeFrame.Jpeg,
+                                        activeFrame.ImageWidth,
+                                        activeFrame.ImageHeight,
+                                        activeFrame.ActiveApp,
+                                        activeFrame.ActiveWindowTitle,
+                                        "sleep",
+                                        "hard");
+                                    _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "sleep", activeFrame.Jpeg);
+
+                                    if (explicitAttachmentsAccessRev is { } prevHardRev && prevHardRev != hardSleepAccessRev)
+                                    {
+                                        explicitAttachments.Clear();
+                                        sleepCapturedFrames.Clear();
+                                    }
+                                    explicitAttachments.Add(new FrameAttachment(
+                                        activeFrame.Jpeg,
+                                        activeFrame.ImageWidth,
+                                        activeFrame.ImageHeight,
+                                        BuildFrameCaption(activeFrame, seq, changed: true, settled: true, clickPoint: null)));
+                                    explicitAttachmentsAccessRev = hardSleepAccessRev;
+                                    sleepCapturedFrames.Add(activeFrame);
+                                }
                             }
 
                             result = ToolExecutionResult.Success(
@@ -3549,33 +3774,45 @@ public sealed partial class AgentSession : IDisposable
                             if (sleepOutcome.ExitReason == SleepExitReason.Cancelled || !IsCurrentTurn(currentTurn.Epoch, turnCt))
                                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                            if (activeFrame is not null && ScreenAccessEnabled)
+                            if (activeFrame is not null && TryReadScreenAccessRevision(out long softSleepAccessRev))
                             {
                                 var capSw = Stopwatch.StartNew();
                                 CapturedFrame postFrame = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
                                 capSw.Stop();
                                 totalCaptureMs += capSw.ElapsedMilliseconds;
 
-                                activeFrame = FinalizeFrame(postFrame);
-                                SyncTransportPictureGeometryIfNeeded(activeFrame);
-                                needsPostActionSettle = false;
+                                if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                    return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                                int seq = _archive.RecordFrame(
-                                    activeFrame.Jpeg,
-                                    activeFrame.ImageWidth,
-                                    activeFrame.ImageHeight,
-                                    activeFrame.ActiveApp,
-                                    activeFrame.ActiveWindowTitle,
-                                    "sleep",
-                                    sleepOutcome.EarlyExited ? "early_exit" : "completed");
-                                _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "sleep", activeFrame.Jpeg);
+                                if (IsScreenAccessStillValid(softSleepAccessRev))
+                                {
+                                    activeFrame = FinalizeFrame(postFrame);
+                                    SyncTransportPictureGeometryIfNeeded(activeFrame);
+                                    needsPostActionSettle = false;
 
-                                explicitAttachments.Add(new FrameAttachment(
-                                    activeFrame.Jpeg,
-                                    activeFrame.ImageWidth,
-                                    activeFrame.ImageHeight,
-                                    BuildFrameCaption(activeFrame, seq, changed: sleepOutcome.EarlyExited, settled: true, clickPoint: null)));
-                                sleepCapturedFrames.Add(activeFrame);
+                                    int seq = _archive.RecordFrame(
+                                        activeFrame.Jpeg,
+                                        activeFrame.ImageWidth,
+                                        activeFrame.ImageHeight,
+                                        activeFrame.ActiveApp,
+                                        activeFrame.ActiveWindowTitle,
+                                        "sleep",
+                                        sleepOutcome.EarlyExited ? "early_exit" : "completed");
+                                    _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "sleep", activeFrame.Jpeg);
+
+                                    if (explicitAttachmentsAccessRev is { } prevSoftRev && prevSoftRev != softSleepAccessRev)
+                                    {
+                                        explicitAttachments.Clear();
+                                        sleepCapturedFrames.Clear();
+                                    }
+                                    explicitAttachments.Add(new FrameAttachment(
+                                        activeFrame.Jpeg,
+                                        activeFrame.ImageWidth,
+                                        activeFrame.ImageHeight,
+                                        BuildFrameCaption(activeFrame, seq, changed: sleepOutcome.EarlyExited, settled: true, clickPoint: null)));
+                                    explicitAttachmentsAccessRev = softSleepAccessRev;
+                                    sleepCapturedFrames.Add(activeFrame);
+                                }
                             }
 
                             result = ToolExecutionResult.Success(
@@ -3835,7 +4072,7 @@ public sealed partial class AgentSession : IDisposable
                                             "Repeated or multi-action quit shortcuts are blocked to avoid closing multiple windows.");
                                         break;
                                     }
-                                    if (!isLauncherHotkey && (requiresKeyboardFocus || fieldNavigation || isQuitShortcut) &&
+                                    if (!isLauncherHotkey && (requiresKeyboardFocus || fieldNavigation || isQuitShortcut || keyboardHold) &&
                                         !VoiceCommitRisk.RequiresBarrier(cmd.Action, heldInputs))
                                     {
                                         // PR #165 R1 P1 #5: Non-commit protected keyboard inputs (e.g. plain text/paste after
@@ -4368,7 +4605,9 @@ public sealed partial class AgentSession : IDisposable
                                     else
                                     {
                                         pendingSubmitTarget = null;
-                                        if (!isKeyHeld)
+                                        if (keyboardHold)
+                                            keyboardTarget = preCommandFocus is { IsValid: true } targetFocus ? targetFocus : null;
+                                        else if (!isKeyHeld)
                                             keyboardTarget = null;
                                     }
                                     awaitingLauncherVerification = false;
@@ -4798,7 +5037,8 @@ public sealed partial class AgentSession : IDisposable
                 // (skipped when aborted on batch cap for fast continuation recovery, per macOS 00e911e;
                 // uses sequence-aware 32x20 motion stabilization for rapid unmodified keyboard bursts, per PR #36).
                 FrameAttachment? settledAttachment = null;
-                if ((needsPostActionSettle || requiresFreshObservation) && !abortedOnBatchCap && ScreenAccessEnabled)
+                long? settledAttachmentAccessRev = null;
+                if ((needsPostActionSettle || requiresFreshObservation) && !abortedOnBatchCap && TryReadScreenAccessRevision(out long settleAccessRev))
                 {
                     UpdateSnapshot(s => s with
                     {
@@ -4840,23 +5080,6 @@ public sealed partial class AgentSession : IDisposable
                         {
                             settledFrame = new CapturedFrame(0, DateTimeOffset.UtcNow, [], 0, 0, default, 0, 0, string.Empty, string.Empty);
                         }
-                        if (settledFrame.Jpeg is null || settledFrame.Jpeg.Length == 0)
-                        {
-                            const string failMsg = "无法获取操作后的新屏幕画面，已暂停后续输入。";
-                            EmitSay(failMsg);
-                            return CompleteTurn(
-                                currentTurn,
-                                completed: false,
-                                budgetExhausted: false,
-                                finalSay: failMsg,
-                                stepsExecuted: stepsExecuted,
-                                totalToolCalls: totalToolCalls,
-                                stopReason: "fresh_capture_unavailable",
-                                totalCaptureMs: totalCaptureMs,
-                                firstTtfbMs: firstTtfbMs,
-                                totalToolExecMs: totalToolExecMs,
-                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
-                        }
                         changed = true;
                         settled = true;
                     }
@@ -4897,66 +5120,115 @@ public sealed partial class AgentSession : IDisposable
                     if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                    // Atomic Issue #35 frame finalization + uncomposed backdrop preservation (#27).
-                    activeFrame = FinalizeFrame(settledFrame);
-                    SyncTransportPictureGeometryIfNeeded(activeFrame);
-                    InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
-
-                    // Archive the clean (unannotated) frame.
-                    int seq = _archive.RecordFrame(
-                        activeFrame.Jpeg,
-                        activeFrame.ImageWidth,
-                        activeFrame.ImageHeight,
-                        activeFrame.ActiveApp,
-                        activeFrame.ActiveWindowTitle,
-                        "post_action",
-                        changed ? "changed" : "settled");
-
-                    _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "post_action", activeFrame.Jpeg);
-
-                    _telemetry.RecordEvent("capture.settle", currentTurn.TurnId, new Dictionary<string, object?>
+                    if (!IsScreenAccessStillValid(settleAccessRev))
                     {
-                        ["step"] = step + 1,
-                        ["capture_ms"] = settleSw.ElapsedMilliseconds,
-                        ["changed"] = changed,
-                        ["settled"] = settled,
-                        ["frame_seq"] = seq,
-                        ["motion_stabilized"] = motion?.Reason == MotionStabilizationReason.StabilizedEarly
-                    });
-
-                    (double X, double Y)? captionClickPt = null;
-                    if (lastPointerAction is { ActionName: "click" } clickRec)
-                    {
-                        if (clickRec.ScreenPixel is { } sp &&
-                            SessionCaptureCoordinator.TryMapScreenPointToClampedPicturePx(sp, activeFrame, out int cx, out int cy))
+                        if (requiresFreshObservation || transitionRecheck is not null)
                         {
-                            captionClickPt = (cx, cy);
-                        }
-                        else if (clickRec.ScreenPixel is null)
-                        {
-                            captionClickPt = clickRec.ImagePoint;
+                            const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                            EmitSay(permMsg);
+                            return CompleteTurn(
+                                currentTurn,
+                                completed: false,
+                                budgetExhausted: false,
+                                finalSay: permMsg,
+                                stepsExecuted: stepsExecuted,
+                                totalToolCalls: totalToolCalls,
+                                stopReason: "capture_permission_revoked",
+                                totalCaptureMs: totalCaptureMs,
+                                firstTtfbMs: firstTtfbMs,
+                                totalToolExecMs: totalToolExecMs,
+                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                         }
                     }
+                    else
+                    {
+                        if (requiresFreshObservation && (settledFrame.Jpeg is null || settledFrame.Jpeg.Length == 0))
+                        {
+                            const string failMsg = "无法获取操作后的新屏幕画面，已暂停后续输入。";
+                            EmitSay(failMsg);
+                            return CompleteTurn(
+                                currentTurn,
+                                completed: false,
+                                budgetExhausted: false,
+                                finalSay: failMsg,
+                                stepsExecuted: stepsExecuted,
+                                totalToolCalls: totalToolCalls,
+                                stopReason: "fresh_capture_unavailable",
+                                totalCaptureMs: totalCaptureMs,
+                                firstTtfbMs: firstTtfbMs,
+                                totalToolExecMs: totalToolExecMs,
+                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                        }
 
-                    settledAttachment = new FrameAttachment(
-                        activeFrame.Jpeg,
-                        activeFrame.ImageWidth,
-                        activeFrame.ImageHeight,
-                        BuildFrameCaption(activeFrame, seq, changed, settled, captionClickPt));
-                    lastAttachedSourceFrame = activeFrame;
-                    lastAttachedSleepSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
+                        // Atomic Issue #35 frame finalization + uncomposed backdrop preservation (#27).
+                        activeFrame = FinalizeFrame(settledFrame);
+                        SyncTransportPictureGeometryIfNeeded(activeFrame);
+                        InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
+
+                        // Archive the clean (unannotated) frame.
+                        int seq = _archive.RecordFrame(
+                            activeFrame.Jpeg,
+                            activeFrame.ImageWidth,
+                            activeFrame.ImageHeight,
+                            activeFrame.ActiveApp,
+                            activeFrame.ActiveWindowTitle,
+                            "post_action",
+                            changed ? "changed" : "settled");
+
+                        _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "post_action", activeFrame.Jpeg);
+
+                        _telemetry.RecordEvent("capture.settle", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["step"] = step + 1,
+                            ["capture_ms"] = settleSw.ElapsedMilliseconds,
+                            ["changed"] = changed,
+                            ["settled"] = settled,
+                            ["frame_seq"] = seq,
+                            ["motion_stabilized"] = motion?.Reason == MotionStabilizationReason.StabilizedEarly
+                        });
+
+                        (double X, double Y)? captionClickPt = null;
+                        if (lastPointerAction is { ActionName: "click" } clickRec)
+                        {
+                            if (clickRec.ScreenPixel is { } sp &&
+                                SessionCaptureCoordinator.TryMapScreenPointToClampedPicturePx(sp, activeFrame, out int cx, out int cy))
+                            {
+                                captionClickPt = (cx, cy);
+                            }
+                            else if (clickRec.ScreenPixel is null)
+                            {
+                                captionClickPt = clickRec.ImagePoint;
+                            }
+                        }
+
+                        settledAttachment = new FrameAttachment(
+                            activeFrame.Jpeg,
+                            activeFrame.ImageWidth,
+                            activeFrame.ImageHeight,
+                            BuildFrameCaption(activeFrame, seq, changed, settled, captionClickPt));
+                        settledAttachmentAccessRev = settleAccessRev;
+                        lastAttachedSourceFrame = activeFrame;
+                        lastAttachedSleepSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
+                        if (requiresFreshObservation)
+                        {
+                            capturedFreshForStep = true;
+                            requiresFreshObservation = false;
+                        }
+                    }
                 }
-                else if (explicitAttachments.Count > 0 && activeFrame is not null)
+                else if (explicitAttachments.Count > 0 && activeFrame is not null &&
+                         (explicitAttachmentsAccessRev is not { } expRev || IsScreenAccessStillValid(expRev)))
                 {
                     lastAttachedSourceFrame = activeFrame;
                     lastAttachedSleepSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
                 }
 
                 List<FrameAttachment> continuationImages;
-                if (transitionRecheck is not null || requiresFreshObservation)
+                long? continuationImagesAccessRev = null;
+                if (transitionRecheck is not null || requiresFreshObservation || capturedFreshForStep)
                 {
-                    // PR #80 + PR #165 R1 P0 #1: Re-check ScreenAccessEnabled BEFORE any fallback capture!
-                    if (!ScreenAccessEnabled)
+                    // PR #80 + PR #165 R1/R2 P0 #1: Re-check ScreenAccessEnabled & revision BEFORE and AFTER any fallback capture!
+                    if (!TryReadScreenAccessRevision(out long recheckAccessRev))
                     {
                         const string permMsg = "屏幕访问已关闭，已暂停验证。";
                         EmitSay(permMsg);
@@ -4975,11 +5247,29 @@ public sealed partial class AgentSession : IDisposable
                     }
                     // PR #80: A pre-done screenshot (recall_screen / earlier sleep) may predate the wait or UI transition.
                     // Verify strictly against ONE fresh post-batch frame — reuse settledAttachment only if it was just captured
-                    // at the end of this batch, otherwise always force a brand-new full-screen capture!
+                    // at the end of this batch and its permission revision is still current!
                     continuationImages = new List<FrameAttachment>(1);
                     if (settledAttachment is not null && settledAttachment.Jpeg.Length > 0)
                     {
+                        if (settledAttachmentAccessRev is not { } sRev || !IsScreenAccessStillValid(sRev))
+                        {
+                            const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                            EmitSay(permMsg);
+                            return CompleteTurn(
+                                currentTurn,
+                                completed: false,
+                                budgetExhausted: false,
+                                finalSay: permMsg,
+                                stepsExecuted: stepsExecuted,
+                                totalToolCalls: totalToolCalls,
+                                stopReason: "capture_permission_revoked",
+                                totalCaptureMs: totalCaptureMs,
+                                firstTtfbMs: firstTtfbMs,
+                                totalToolExecMs: totalToolExecMs,
+                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                        }
                         continuationImages.Add(settledAttachment);
+                        continuationImagesAccessRev = sRev;
                     }
                     else
                     {
@@ -4987,7 +5277,7 @@ public sealed partial class AgentSession : IDisposable
                         CapturedFrame freshRecheck;
                         try
                         {
-                            freshRecheck = requiresFreshObservation
+                            freshRecheck = (requiresFreshObservation || capturedFreshForStep)
                                 ? await _desktop.CaptureAfterInputAsync(turnCt).ConfigureAwait(false)
                                 : await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
                         }
@@ -5004,6 +5294,24 @@ public sealed partial class AgentSession : IDisposable
 
                         if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+
+                        if (!IsScreenAccessStillValid(recheckAccessRev))
+                        {
+                            const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                            EmitSay(permMsg);
+                            return CompleteTurn(
+                                currentTurn,
+                                completed: false,
+                                budgetExhausted: false,
+                                finalSay: permMsg,
+                                stepsExecuted: stepsExecuted,
+                                totalToolCalls: totalToolCalls,
+                                stopReason: "capture_permission_revoked",
+                                totalCaptureMs: totalCaptureMs,
+                                firstTtfbMs: firstTtfbMs,
+                                totalToolExecMs: totalToolExecMs,
+                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                        }
 
                         if (freshRecheck.Jpeg is null || freshRecheck.Jpeg.Length == 0)
                         {
@@ -5042,17 +5350,39 @@ public sealed partial class AgentSession : IDisposable
                             activeFrame.ImageWidth,
                             activeFrame.ImageHeight,
                             BuildFrameCaption(activeFrame, recheckSeq, changed: true, settled: true, clickPoint: null)));
+                        continuationImagesAccessRev = recheckAccessRev;
                         lastAttachedSourceFrame = activeFrame;
                         lastAttachedSleepSnapshot = SessionCaptureCoordinator.SleepScreenSnapshot.TryCreate(activeFrame);
+                        if (requiresFreshObservation)
+                        {
+                            capturedFreshForStep = true;
+                            requiresFreshObservation = false;
+                        }
                     }
                 }
                 else
                 {
+                    if (settledAttachmentAccessRev is { } sRev && !IsScreenAccessStillValid(sRev))
+                        settledAttachment = null;
+                    if (explicitAttachmentsAccessRev is { } eRev && !IsScreenAccessStillValid(eRev))
+                        explicitAttachments.Clear();
+                    if (!ScreenAccessEnabled)
+                        recalledAttachments.Clear();
+
                     continuationImages = SessionCaptureCoordinator.SelectContinuationScreenshots(
                         recalledAttachments,
                         explicitAttachments,
                         settledAttachment,
                         Math.Max(1, _options.MaxContinuationScreenshots));
+                    if (continuationImages.Count > 0)
+                    {
+                        if (settledAttachment is not null && continuationImages.Contains(settledAttachment))
+                            continuationImagesAccessRev = settledAttachmentAccessRev;
+                        else if (explicitAttachments.Count > 0 && continuationImages.Any(c => explicitAttachments.Contains(c)))
+                            continuationImagesAccessRev = explicitAttachmentsAccessRev;
+                        else if (TryReadScreenAccessRevision(out long recallRev))
+                            continuationImagesAccessRev = recallRev;
+                    }
                 }
 
                 // PR #62 + PR #122: Base sleep-dedup snapshot strictly on the ACTUAL final selected screenshot
@@ -5062,13 +5392,15 @@ public sealed partial class AgentSession : IDisposable
                     continuationImages.Count > 0 &&
                     ((settledAttachment is not null && ReferenceEquals(continuationImages[^1], settledAttachment)) ||
                      (explicitAttachments.Count > 0 && ReferenceEquals(continuationImages[^1], explicitAttachments[^1])) ||
-                     transitionRecheck is not null);
+                     transitionRecheck is not null ||
+                     capturedFreshForStep);
                 SessionCaptureCoordinator.SleepScreenSnapshot? currentScreenSnapshot =
                     lastSelectedIsLiveFrame ? lastAttachedSleepSnapshot : null;
 
                 bool canOmitUnchangedSleepScreenshot =
                     transitionRecheck is null &&
                     !requiresFreshObservation &&
+                    !capturedFreshForStep &&
                     executedCommands.Count > 0 &&
                     executedCommands.All(static c => c.Action is SleepAction) &&
                     !anyFailed &&
@@ -5207,6 +5539,7 @@ public sealed partial class AgentSession : IDisposable
                 }
 
                 nextImages = continuationImages;
+                nextImagesAccessRevision = continuationImages.Count > 0 ? continuationImagesAccessRev : null;
                 nextLivePictureTime = lastSelectedIsLiveFrame && hasScreenshot && continuationImages[^1].Jpeg.Length != 0
                     ? lastAttachedSourceFrame?.CapturedAtMonotonic : null;
                 isContinuation = true;
