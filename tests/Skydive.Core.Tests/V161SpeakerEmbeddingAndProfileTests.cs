@@ -875,6 +875,42 @@ internal static class V161SpeakerEmbeddingAndProfileTests
                 distinctBAfterClear is { SpeakerLabel.Kind: SpeakerLabelKind.Unknown, Confidence: SpeakerMatchConfidence.Low },
                 "v1.61 #136: Same-path clear invalidates distinct storage instances, small-cap load never truncates shared K=5, and B read failure preserves healthy A");
 
+            // 12. Codex R3 P1: Unified read/write HardMaxPrototypesPerDevice (64) — config >64 clamps cleanly and
+            //     an external file containing 65 valid prototypes fails closed instead of silently truncating on Save()!
+            var capCfg = new SpeakerProfileStore.Configuration(maxPrototypesPerDevice: 65);
+            string cap64Path = Path.Combine(tempDir, "cap64.json");
+            var cap64Store = new SpeakerProfileStore(cap64Path, capCfg, loadFromDisk: false);
+            for (int k = 0; k < 65; k++)
+                cap64Store.EnrollOwnerPrototype(MakeUnitEmbedding(k), AudioDeviceBucket.BuiltInMic, qualityScore: 0.9f);
+            var cap64Reloaded = new SpeakerProfileStore(cap64Path, capCfg, loadFromDisk: true);
+            bool cap64RoundTrip =
+                capCfg.MaxPrototypesPerDevice == SpeakerProfileStore.Configuration.HardMaxPrototypesPerDevice &&
+                cap64Store.GetOwnerPrototypes(AudioDeviceBucket.BuiltInMic).Count == 64 &&
+                cap64Reloaded.GetOwnerPrototypes(AudioDeviceBucket.BuiltInMic).Count == 64 &&
+                !cap64Reloaded.HasLoadFailure;
+
+            // External oversized JSON with 65 valid prototypes MUST fail closed rather than silently dropping #65!
+            string over65Path = Path.Combine(tempDir, "over65.json");
+            var sb65 = new StringBuilder();
+            sb65.Append("{\"schemaVersion\":1,\"embeddingSpaceId\":\"").Append(SpeakerEmbeddingMath.EmbeddingSpaceId)
+                .Append("\",\"updatedAt\":1,\"deviceBuckets\":{\"built_in_mic\":{\"bucketKey\":\"built_in_mic\",\"prototypes\":[");
+            for (int k = 0; k < 65; k++)
+            {
+                if (k > 0) sb65.Append(',');
+                float[] v = MakeUnitEmbedding(k);
+                sb65.Append("{\"embedding\":").Append(JsonSerializer.Serialize(v)).Append(",\"sampleCount\":1,\"qualityScore\":1,\"updatedAt\":1}");
+            }
+            sb65.Append("]}}}");
+            File.WriteAllText(over65Path, sb65.ToString(), Encoding.UTF8);
+            var over65Store = new SpeakerProfileStore(over65Path, loadFromDisk: true);
+            bool over65SaveBlocked = false;
+            try { over65Store.Save(); }
+            catch (InvalidOperationException) { over65SaveBlocked = true; }
+            check(
+                cap64RoundTrip && over65Store.HasLoadFailure && !over65Store.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
+                !over65Store.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BluetoothHfp) && over65SaveBlocked,
+                "v1.61 #136: Unified HardMaxPrototypesPerDevice (64) round-trips cleanly and 65-prototype external files fail closed without silent truncation");
+
             // Simulated disk write failure & delete failure preserve disk/memory parity honestly
             fakeStorage.FailWrite = true;
             bool failedWrite = !controlled.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.ExternalUsb("usb1"));

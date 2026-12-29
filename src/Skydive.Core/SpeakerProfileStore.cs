@@ -821,6 +821,7 @@ public sealed class SpeakerProfileStore
         public const float DefaultAutoEnrollConsistencyFloor = 0.55f;
         public const float MaxOwnerMediumThreshold = SkydiveEnvConfig.MaxSpeakerOwnerMediumThreshold;
         public const int SlidingWindowCoverageRequiredMs = 2_000;
+        public const int HardMaxPrototypesPerDevice = 64;
 
         private readonly int _maxPrototypesPerDevice = DefaultMaxPrototypesPerDevice;
         private readonly int _maxOtherClustersPerDevice = 16;
@@ -828,7 +829,7 @@ public sealed class SpeakerProfileStore
         public int MaxPrototypesPerDevice
         {
             get => _maxPrototypesPerDevice;
-            init => _maxPrototypesPerDevice = Math.Max(1, value);
+            init => _maxPrototypesPerDevice = Math.Clamp(value, 1, HardMaxPrototypesPerDevice);
         }
         public float OwnerHighThreshold { get; init; }
         public float OwnerMediumThreshold { get; init; }
@@ -862,7 +863,7 @@ public sealed class SpeakerProfileStore
             int maxOtherClustersPerDevice = 16,
             string embeddingSpaceId = DefaultEmbeddingSpaceId)
         {
-            MaxPrototypesPerDevice = Math.Max(1, maxPrototypesPerDevice);
+            MaxPrototypesPerDevice = Math.Clamp(maxPrototypesPerDevice, 1, HardMaxPrototypesPerDevice);
             float safeHigh = float.IsFinite(ownerHighThreshold)
                 ? Math.Clamp(ownerHighThreshold, 0.0f, 1.0f)
                 : SkydiveEnvConfig.DefaultSpeakerOwnerHighThreshold;
@@ -1681,9 +1682,9 @@ public sealed class SpeakerProfileStore
             return false;
         }
 
-        // Load ALL valid persisted prototypes into the authoritative shared snapshot (never truncate
-        // by a single instance's smaller MaxPrototypesPerDevice cap; enforce only a generous defensive ceiling).
-        const int authoritativeMaxLoadedPrototypes = 64;
+        // Load ALL valid persisted prototypes up to the unified read/write ceiling (HardMaxPrototypesPerDevice).
+        // If an external file exceeds the ceiling, fail closed rather than silently truncating prototypes on Save().
+        const int authoritativeMaxLoadedPrototypes = Configuration.HardMaxPrototypesPerDevice;
         var validated = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
         foreach ((string key, PersistedDeviceProfileDto? profile) in payload.DeviceBuckets)
         {
@@ -1697,7 +1698,7 @@ public sealed class SpeakerProfileStore
             }
 
             var validProtos = new List<OwnerVoicePrototype>(Math.Min(profile.Prototypes.Count, authoritativeMaxLoadedPrototypes));
-            for (int i = 0; i < profile.Prototypes.Count && validProtos.Count < authoritativeMaxLoadedPrototypes; i++)
+            for (int i = 0; i < profile.Prototypes.Count; i++)
             {
                 PersistedPrototypeDto? dto = profile.Prototypes[i];
                 if (dto?.Embedding is null ||
@@ -1709,6 +1710,13 @@ public sealed class SpeakerProfileStore
                 float[]? normalized = SpeakerEmbeddingMath.L2Normalize(dto.Embedding);
                 if (normalized is null)
                     continue;
+
+                if (validProtos.Count >= authoritativeMaxLoadedPrototypes)
+                {
+                    lock (_coordinator.StateLock)
+                        _localLoadFailed = true;
+                    return false;
+                }
 
                 validProtos.Add(new OwnerVoicePrototype(
                     normalized,
@@ -1787,7 +1795,7 @@ public sealed class SpeakerProfileStore
         Configuration config)
     {
         double now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
-        int maxPrototypes = Math.Max(1, config.MaxPrototypesPerDevice);
+        int maxPrototypes = Math.Clamp(config.MaxPrototypesPerDevice, 1, Configuration.HardMaxPrototypesPerDevice);
         string key = deviceBucket.BucketKey;
         if (!profiles.TryGetValue(key, out DeviceProfileState? profile))
         {
