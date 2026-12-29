@@ -124,6 +124,18 @@ internal static class V132InkClusterPlatterClearTests
               InkCloseHitTester.IsLiveShapeTarget(cluster, [box, nearby], 2) &&
               !InkCloseHitTester.IsLiveShapeTarget(cluster, [box, nearby with { }], 2),
             "A reused hover index follows DPI and scene changes; identical replacement does not inherit an old click");
+
+        var rightHalf = new InkCloseShapeDescriptor("right", null, new(250, 250, 300, 300), Geometry: InkCloseGeometry.Arc)
+            { StartAngle = 90, EndAngle = -90 };
+        var crossing = new InkCloseShapeDescriptor("shaft", null, new(50, 398, 700, 4), Geometry: InkCloseGeometry.Path,
+            Points: [new(50, 400), new(750, 400)]);
+        var facing = rightHalf with { Id = "left", ScreenBounds = new(500, 300, 200, 200), EndAngle = 270 };
+        check(InkCloseHitTester.ClusterInkStrokes([rightHalf, crossing]).Count == 1 &&
+              InkCloseHitTester.ClusterInkStrokes([rightHalf, facing]).Count == 1 &&
+              InkCloseHitTester.ClusterInkStrokes([rightHalf, facing with { EndAngle = -90 }]).Count == 2 &&
+              InkCloseHitTester.PointHitsShape(new(550, 400), rightHalf, 1) &&
+              !InkCloseHitTester.PointHitsShape(new(250, 400), rightHalf, 1),
+            "Signed arcs join crossing segments and facing arcs between endpoints but exclude the opposite sweep");
     }
 
     private static void TestHitTestPriorityActiveTargetAndEdgeInset(Action<bool, string> check)
@@ -282,6 +294,22 @@ internal static class V132InkClusterPlatterClearTests
         check(engine.Texts.Contains(active) && engine.ActiveTool == InkToolKind.Pen &&
               engine.GetTexts(0) is [{ CanvasId: "board1" }],
             "Clearing the unbound desktop is not a wildcard for other displays' live previews and pen gestures");
+
+        var selected = new InkLayerEngine();
+        selected.Execute(new(InkToolKind.Pen, InkGestureKind.Stroke, [new(120, 120)], Id: "keep", OwnerPid: 1));
+        selected.Execute(new(InkToolKind.Pen, InkGestureKind.Stroke, [new(250, 250)], Id: "remove", OwnerPid: 1));
+        selected.Execute(new(InkToolKind.Selection, InkGestureKind.Down, [new(100, 100)]));
+        selected.Execute(new(InkToolKind.Selection, InkGestureKind.Up, [new(300, 300)]));
+        selected.Execute(new(InkToolKind.Selection, InkGestureKind.Down, [new(700, 500)]));
+        selected.DismissDesktopStrokes(0, 1, new HashSet<string> { "remove" });
+        check(selected.Selection.SelectedStrokeIds.SetEquals(["keep"]) && selected.ActiveTool == InkToolKind.Selection,
+            "Dismissing one member during a new selection drag does not recompute unrelated selections against its unfinished rectangle");
+        selected.CancelActiveTools();
+        selected.Execute(new(InkToolKind.Pen, InkGestureKind.Down, [new(130, 140)], Id: "keep"));
+        selected.DismissDesktopStrokes(0, 1, new HashSet<string> { "keep" });
+        check(selected.Strokes.Count == 0 && selected.Selection.SelectedStrokeIds.Count == 0 &&
+              selected.ActiveTool == InkToolKind.Pen,
+            "An owner-specific dismissal preserves an unbound live pen with the same ID after a cancelled selection");
     }
 
     private static async Task TestAgentSessionClearAndDoubleEscapeAsync(Action<bool, string> check)

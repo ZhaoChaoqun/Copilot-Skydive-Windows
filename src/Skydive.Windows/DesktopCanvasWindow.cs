@@ -4029,9 +4029,21 @@ public sealed class DesktopCanvasWindow : Window
 
             case "arc":
             {
-                var arc = shape.SampleArc();
-                for (int i = 1; i < arc.Length; i++)
-                    segs.Add(((arc[i - 1].X, arc[i - 1].Y), (arc[i].X, arc[i].Y)));
+                double cx = pts[0].X;
+                double cy = pts[0].Y;
+                double r = shape.Radius is > 0
+                    ? shape.Radius.Value
+                    : (pts.Count >= 2 ? Hypot(pts[1].X - cx, pts[1].Y - cy) : 40.0);
+                double start = (shape.StartAngle ?? 0.0) * Math.PI / 180.0;
+                double end = (shape.EndAngle ?? 180.0) * Math.PI / 180.0;
+                const int steps = 24;
+                for (int i = 0; i < steps; i++)
+                {
+                    double a0 = start + (end - start) * i / steps;
+                    double a1 = start + (end - start) * (i + 1) / steps;
+                    segs.Add(((cx + r * Math.Cos(a0), cy + r * Math.Sin(a0)),
+                              (cx + r * Math.Cos(a1), cy + r * Math.Sin(a1))));
+                }
                 break;
             }
 

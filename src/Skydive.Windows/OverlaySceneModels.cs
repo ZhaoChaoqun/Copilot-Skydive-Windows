@@ -342,34 +342,33 @@ internal sealed class ShapeSceneItem(
         {
             "circle" or "ellipse" or "oval" when Radius is > 0 => InkCloseGeometry.Circle,
             "arc" when Math.Abs((EndAngle ?? 180) - (StartAngle ?? 0)) >= 359.99 => InkCloseGeometry.Circle,
+            "arc" => InkCloseGeometry.Arc,
+            "fill" when Points.Count >= 3 => InkCloseGeometry.Path,
             "rect" or "box" or "rectangle" or "fill" => InkCloseGeometry.Rectangle,
             _ => InkCloseGeometry.Path
         };
+        var fillColor = OverlayColorParser.ResolveFillColor(Kind, Fill, OverlayColorParser.Parse(Color));
+        bool filled = geometry == InkCloseGeometry.Path
+            ? Points.Count >= 3 && (Kind == "fill" ? fillColor is not { A: 0 } :
+                (Kind is "polygon" or "polyline" && fillColor is { A: > 0 }))
+            : fillColor is { A: > 0 };
         OverlayPoint[]? path = null;
         if (geometry == InkCloseGeometry.Path)
-            path = Kind == "arc" ? SampleArc() : Points.Select(p => new OverlayPoint(p.X, p.Y)).ToArray();
-        bool filled = geometry != InkCloseGeometry.Path &&
-            OverlayColorParser.ResolveFillColor(Kind, Fill, OverlayColorParser.Parse(Color)) is { A: > 0 };
+        {
+            bool close = (filled || Kind == "polygon") && Points.Count >= 3 && Points[0] != Points[^1];
+            path = new OverlayPoint[Points.Count + (close ? 1 : 0)];
+            for (int i = 0; i < Points.Count; i++)
+                path[i] = new(Points[i].X, Points[i].Y);
+            if (close)
+                path[^1] = path[0];
+        }
         _closeScale = scale;
         return _closeDescriptor = new InkCloseShapeDescriptor(Id, Group, ComputeScreenBounds(scale), DisplayHandle,
-            IsPenStroke, path, Math.Clamp(StrokeWidth, 1, 48) * scale, geometry, filled, OwnerPid);
-    }
-
-    public OverlayPoint[] SampleArc()
-    {
-        var (cx, cy) = Points[0];
-        double r = Radius is > 0 ? Radius.Value :
-            Points.Count >= 2 ? double.Hypot(Points[1].X - cx, Points[1].Y - cy) : 40.0;
-        double start = (StartAngle ?? 0.0) * Math.PI / 180.0;
-        double end = (EndAngle ?? 180.0) * Math.PI / 180.0;
-        const int steps = 24;
-        var points = new OverlayPoint[steps + 1];
-        for (int i = 0; i <= steps; i++)
+            IsPenStroke, path, Math.Clamp(StrokeWidth, 1, 48) * scale, geometry, filled, OwnerPid)
         {
-            var (sin, cos) = Math.SinCos(start + (end - start) * i / steps);
-            points[i] = new(cx + r * cos, cy + r * sin);
-        }
-        return points;
+            StartAngle = StartAngle ?? 0.0,
+            EndAngle = EndAngle ?? 180.0
+        };
     }
 
     public ShapeSceneItem Clone() => CloneWithId(Id);

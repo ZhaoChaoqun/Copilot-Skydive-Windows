@@ -2418,6 +2418,19 @@ internal static class DesktopAgentChecks
         var canvas = overlay.CanvasWindowForTesting!;
         InkCloseTarget? Hit(double x, double y) => InkCloseHitTester.HitTest(new(x, y),
             canvas.GetVisibleDesktopShapeDescriptorsForTesting(), [], display, VisualTreeHelper.GetDpi(canvas).DpiScaleX);
+        static InkCloseShapeDescriptor Geometry(string kind, List<(double, double)> points,
+            double? radius = null, double? start = null, double? end = null) =>
+            new ShapeSceneItem("element", kind, points, radius, start, end, "blue", null, 3, null, null).ToCloseDescriptor();
+        static bool Joins(InkCloseShapeDescriptor a, InkCloseShapeDescriptor b) =>
+            InkCloseHitTester.ClusterInkStrokes([a, b with { Id = "neighbor" }]).Count == 1;
+        var arc = Geometry("arc", [(600, 500)], 400, 13, 349);
+        var triangle = Geometry("fill", [(100, 100), (500, 100), (100, 500)]);
+        bool arcOk = !Joins(arc, Geometry("pen", [(600, 862)])) && Joins(arc, Geometry("pen", [(600, 864)]));
+        bool triangleOk = !Joins(triangle, Geometry("pen", [(450, 450)])) &&
+            Joins(triangle, Geometry("pen", [(200, 200)])) &&
+            !InkCloseHitTester.PointHitsShape(new(450, 450), triangle, 16);
+        Check(arcOk && triangleOk,
+            $"A sampled chord or empty polygon corner never joins an unrelated mark (arc={arcOk}, triangle={triangleOk})");
         var petal = Hit(610, 162);
         var stem = Hit(610, 405);
         var leaf = Hit(548, 286);

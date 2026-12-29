@@ -471,7 +471,7 @@ public sealed record InkCloseTarget(
     };
 }
 
-public enum InkCloseGeometry { Rectangle, Circle, Path }
+public enum InkCloseGeometry { Rectangle, Circle, Arc, Path }
 
 public sealed record InkCloseShapeDescriptor(
     string Id,
@@ -485,6 +485,8 @@ public sealed record InkCloseShapeDescriptor(
     bool IsFilled = false,
     int? OwnerPid = null)
 {
+    public double StartAngle { get; init; }
+    public double EndAngle { get; init; } = 180;
     internal bool IsPath => IsPenStroke || Geometry == InkCloseGeometry.Path;
 }
 
@@ -1262,28 +1264,40 @@ public static class InkCloseHitTester
         {
             if (shape.IsPath)
                 return new(shape, shape.Points ?? []);
-            if (shape.Geometry == InkCloseGeometry.Circle)
+            if (shape.Geometry is InkCloseGeometry.Circle or InkCloseGeometry.Arc)
                 return new(shape, []);
             var b = shape.ScreenBounds.Standardized();
             return new(shape, [new(b.Left, b.Top), new(b.Right, b.Top), new(b.Right, b.Bottom),
                 new(b.Left, b.Bottom), new(b.Left, b.Top)]);
         }
 
-        private bool IsFilledBox => !Shape.IsPath && Shape.Geometry == InkCloseGeometry.Rectangle && Shape.IsFilled;
+        private bool ContainsFill(OverlayPoint p) => Shape.IsFilled &&
+            (Shape.IsPath ? InPolygon(p, Outline) : Shape.ScreenBounds.Contains(p));
 
         public bool WithinGap(ClusterGeometry other, double gap)
         {
             if (RectToRectDistanceSquared(Shape.ScreenBounds, other.Shape.ScreenBounds) > gap * gap)
                 return false;
+            if (Shape.Geometry == InkCloseGeometry.Arc)
+                return ArcWithinGap(other, gap);
+            if (other.Shape.Geometry == InkCloseGeometry.Arc)
+                return other.ArcWithinGap(this, gap);
             if (Shape.Geometry == InkCloseGeometry.Circle)
                 return CircleWithinGap(other, gap);
             if (other.Shape.Geometry == InkCloseGeometry.Circle)
                 return other.CircleWithinGap(this, gap);
             if (Outline.Count == 0 || other.Outline.Count == 0)
                 return false;
-            return (IsFilledBox && Shape.ScreenBounds.Contains(other.Outline[0])) ||
-                   (other.IsFilledBox && other.Shape.ScreenBounds.Contains(Outline[0])) ||
+            return ContainsFill(other.Outline[0]) || other.ContainsFill(Outline[0]) ||
                    PolylineDistanceSquared(Outline, other.Outline) <= gap * gap;
+        }
+
+        private bool ArcWithinGap(ClusterGeometry other, double gap)
+        {
+            var arc = new CircularArc(Shape);
+            if (other.Shape.Geometry is InkCloseGeometry.Arc or InkCloseGeometry.Circle)
+                return arc.Touches(new CircularArc(other.Shape), gap);
+            return other.ContainsFill(arc.Start) || arc.Touches(other.Outline, gap);
         }
 
         private bool CircleWithinGap(ClusterGeometry other, double gap)
@@ -1304,7 +1318,7 @@ public static class InkCloseHitTester
             // The distances on a continuous outline form an interval. A hollow rim also needs
             // the farthest vertex to reach the inside edge of the tolerance band.
             double outer = radius + gap;
-            if (!(other.IsFilledBox && other.Shape.ScreenBounds.Contains(center)) &&
+            if (!other.ContainsFill(center) &&
                 PointToPolylineDistanceSquared(center, other.Outline) > outer * outer)
                 return false;
             if (Shape.IsFilled || radius <= gap)
@@ -1320,6 +1334,117 @@ public static class InkCloseHitTester
         }
     }
 
+    private static bool InPolygon(OverlayPoint p, IReadOnlyList<OverlayPoint> points)
+    {
+        if (points.Count < 3)
+            return false;
+        bool inside = false;
+        var prev = points[^1];
+        foreach (var next in points)
+        {
+            if ((prev.Y > p.Y) != (next.Y > p.Y) &&
+                p.X < prev.X + (p.Y - prev.Y) * (next.X - prev.X) / (next.Y - prev.Y))
+                inside = !inside;
+            prev = next;
+        }
+        return inside;
+    }
+
+    // An arc's gap region is an annular sector plus its two endpoint disks. Testing the
+    // boundaries avoids treating the chords of a coarse polyline as part of a large arc.
+    private readonly struct CircularArc
+    {
+        private readonly OverlayPoint _center;
+        private readonly double _radius;
+        private readonly double _start;
+        private readonly double _sweep;
+        private readonly bool _disk;
+
+        public CircularArc(InkCloseShapeDescriptor shape)
+        {
+            var b = shape.ScreenBounds;
+            _center = new(b.MidX, b.MidY);
+            _radius = b.Width * 0.5;
+            _start = shape.StartAngle * (Math.PI / 180);
+            _sweep = shape.Geometry == InkCloseGeometry.Circle ? Math.Tau :
+                (shape.EndAngle - shape.StartAngle) * (Math.PI / 180);
+            _disk = shape.Geometry == InkCloseGeometry.Circle && shape.IsFilled;
+        }
+
+        public OverlayPoint Start => At(_start);
+        private OverlayPoint End => At(_start + _sweep);
+        private OverlayPoint At(double angle) =>
+            new(_center.X + _radius * Math.Cos(angle), _center.Y + _radius * Math.Sin(angle));
+
+        private bool Covers(OverlayPoint p)
+        {
+            double angle = Math.Atan2(p.Y - _center.Y, p.X - _center.X);
+            double delta = (_sweep < 0 ? _start - angle : angle - _start) % Math.Tau;
+            return (delta < 0 ? delta + Math.Tau : delta) <= Math.Abs(_sweep);
+        }
+
+        public bool Touches(OverlayPoint p, double gap)
+        {
+            if (!Covers(p))
+                return PointToSegmentDistanceSquared(p, Start, Start) <= gap * gap ||
+                       PointToSegmentDistanceSquared(p, End, End) <= gap * gap;
+            double d = double.Hypot(p.X - _center.X, p.Y - _center.Y);
+            return d <= _radius + gap && (_disk || d >= _radius - gap);
+        }
+
+        public bool Touches(IReadOnlyList<OverlayPoint> path, double gap)
+        {
+            if (path.Count == 0)
+                return false;
+            if (Touches(path[0], gap) || PointToPolylineDistanceSquared(Start, path) <= gap * gap ||
+                PointToPolylineDistanceSquared(End, path) <= gap * gap)
+                return true;
+            for (int i = 1; i < path.Count; i++)
+            {
+                if (Crosses(path[i - 1], path[i], _radius + gap) ||
+                    (_radius > gap && Crosses(path[i - 1], path[i], _radius - gap)))
+                    return true;
+            }
+            return false;
+        }
+
+        private bool Crosses(OverlayPoint a, OverlayPoint b, double radius)
+        {
+            double dx = b.X - a.X, dy = b.Y - a.Y;
+            double length2 = dx * dx + dy * dy;
+            if (length2 == 0)
+                return false;
+            double t = ((_center.X - a.X) * dx + (_center.Y - a.Y) * dy) / length2;
+            double x = a.X + t * dx, y = a.Y + t * dy;
+            double height2 = radius * radius - ((x - _center.X) * (x - _center.X) + (y - _center.Y) * (y - _center.Y));
+            if (height2 < 0)
+                return false;
+            double offset = Math.Sqrt(height2 / length2);
+            return (t - offset is >= 0 and <= 1 && Covers(new(x - offset * dx, y - offset * dy))) ||
+                   (t + offset is >= 0 and <= 1 && Covers(new(x + offset * dx, y + offset * dy)));
+        }
+
+        public bool Touches(CircularArc other, double gap) =>
+            Touches(other.Start, gap) || Touches(other.End, gap) ||
+            other.Touches(Start, gap) || other.Touches(End, gap) ||
+            Crosses(other, _radius + gap) || (_radius > gap && Crosses(other, _radius - gap));
+
+        private bool Crosses(CircularArc other, double radius)
+        {
+            double dx = other._center.X - _center.X, dy = other._center.Y - _center.Y;
+            double d = double.Hypot(dx, dy);
+            // Concentric arcs can overlap only if at least one endpoint already matched.
+            if (d == 0 || d > radius + other._radius || d < Math.Abs(radius - other._radius))
+                return false;
+            double along = (radius * radius - other._radius * other._radius + d * d) / (2 * d);
+            double offset = Math.Sqrt(Math.Max(0, radius * radius - along * along)) / d;
+            double x = _center.X + along * dx / d, y = _center.Y + along * dy / d;
+            var left = new OverlayPoint(x - offset * dy, y + offset * dx);
+            var right = new OverlayPoint(x + offset * dy, y - offset * dx);
+            return (Covers(left) && other.Covers(left)) || (Covers(right) && other.Covers(right));
+        }
+    }
+
     public static bool PointHitsShape(OverlayPoint cursorPoint, InkCloseShapeDescriptor shape, double slop)
     {
         if (!shape.ScreenBounds.IsFinite)
@@ -1330,10 +1455,12 @@ public static class InkCloseHitTester
 
         double halfStroke = Math.Max(1.0, double.IsFinite(shape.StrokeWidth) ? shape.StrokeWidth * 0.5 : 1.0);
         double maxDist = slop + halfStroke;
+        if (shape.Geometry == InkCloseGeometry.Arc)
+            return new CircularArc(shape).Touches(cursorPoint, maxDist);
         if (shape.IsPath)
         {
             return shape.Points is { Count: > 0 } pts &&
-                PointToPolylineDistanceSquared(cursorPoint, pts) <= maxDist * maxDist;
+                ((shape.IsFilled && InPolygon(cursorPoint, pts)) || PointToPolylineDistanceSquared(cursorPoint, pts) <= maxDist * maxDist);
         }
         if (shape.Geometry == InkCloseGeometry.Circle)
             return double.Hypot(cursorPoint.X - shape.ScreenBounds.MidX, cursorPoint.Y - shape.ScreenBounds.MidY)

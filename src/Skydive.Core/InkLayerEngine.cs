@@ -1341,9 +1341,13 @@ public sealed class InkLayerEngine
     private static bool RemoveMatchingStrokes(DisplayInkState state, Predicate<InkStrokeRecord> matches)
     {
         bool removed = state.Strokes.RemoveAll(matches) > 0;
-        if (removed && state.SelectedStrokeIds.Count > 0 && state.SelectionRect is { } rect)
+        if (removed && state.SelectedStrokeIds.Count > 0)
+        {
+            // During a drag SelectionRect is a preview, not the selection these IDs came from.
+            var selection = state.SelectionStartPoint is null ? state.SelectionRect : null;
             state.SelectedStrokeIds.IntersectWith(state.Strokes
-                .Where(s => RectsIntersect(s.BoundingRect, rect)).Select(s => s.Id));
+                .Where(s => selection is not { } rect || RectsIntersect(s.BoundingRect, rect)).Select(s => s.Id));
+        }
         if (state.ActiveStroke is not { } active || !matches(active))
             return removed;
         state.DiscardActiveStroke();
