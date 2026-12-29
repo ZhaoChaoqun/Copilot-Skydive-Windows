@@ -940,7 +940,8 @@ internal static class V161SpeakerEmbeddingAndProfileTests
             catch (InvalidOperationException) { cachedMissingCSaveBlocked = true; }
             bool cachedMissingAEnrollBlocked = !missingA.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BuiltInMic);
 
-            // Codex R6 P1: Successful load in space Y MUST NOT clear space X's pending disk revalidation flag!
+            // Codex R6 + R7 P1: Successful load in space Y MUST NOT clear space X's pending disk revalidation flag,
+            // AND even WITHOUT any prior failed load in space X, space Y loading a file MUST invalidate space X's write snapshot!
             string crossSpacePath = Path.Combine(tempDir, "cross-space-reval.json");
             var spaceXA = new SpeakerProfileStore(crossSpacePath, new SpeakerProfileStore.Configuration(embeddingSpaceId: "space_x"), loadFromDisk: true);
             string spaceYJson = BuildPrototypePayloadJson(1).Replace(SpeakerEmbeddingMath.EmbeddingSpaceId, "space_y", StringComparison.Ordinal);
@@ -952,6 +953,15 @@ internal static class V161SpeakerEmbeddingAndProfileTests
             catch (InvalidOperationException) { spaceXASaveBlockedAfterYLoad = true; }
             bool spaceYFilePreserved = File.ReadAllText(crossSpacePath, utf8NoBom).Contains("space_y", StringComparison.Ordinal);
 
+            string crossSpaceNoFailPath = Path.Combine(tempDir, "cross-space-no-fail.json");
+            var directXA = new SpeakerProfileStore(crossSpaceNoFailPath, new SpeakerProfileStore.Configuration(embeddingSpaceId: "space_x"), loadFromDisk: true);
+            File.WriteAllText(crossSpaceNoFailPath, spaceYJson, utf8NoBom);
+            var directYC = new SpeakerProfileStore(crossSpaceNoFailPath, new SpeakerProfileStore.Configuration(embeddingSpaceId: "space_y"), loadFromDisk: true);
+            bool directXASaveBlocked = false;
+            try { directXA.Save(); }
+            catch (InvalidOperationException) { directXASaveBlocked = true; }
+            bool directYPreserved = File.ReadAllText(crossSpaceNoFailPath, utf8NoBom).Contains("space_y", StringComparison.Ordinal);
+
             check(
                 cap64RoundTrip && raw64PositiveControlOk &&
                 over65Store.HasLoadFailure && !over65Store.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
@@ -959,8 +969,9 @@ internal static class V161SpeakerEmbeddingAndProfileTests
                 over65LazySaveBlocked && over65LazyEnrollBlocked && over65LazyStore.HasLoadFailure &&
                 failedB.HasLoadFailure && cachedMissingCSaveBlocked && cachedMissingAEnrollBlocked &&
                 spaceXB.HasLoadFailure && !spaceYC.HasLoadFailure && spaceYC.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
-                spaceXASaveBlockedAfterYLoad && spaceYFilePreserved,
-                "v1.61 #136: Per-space disk revalidation blocks cross-space Save() overwrite and 65-prototype external files fail closed");
+                spaceXASaveBlockedAfterYLoad && spaceYFilePreserved &&
+                !directYC.HasLoadFailure && directXASaveBlocked && directYPreserved,
+                "v1.61 #136: Per-space disk revalidation blocks cross-space Save() overwrite with or without prior load failure and 65-prototype external files fail closed");
 
             // Simulated disk write failure & delete failure preserve disk/memory parity honestly
             fakeStorage.FailWrite = true;

@@ -809,6 +809,15 @@ public sealed class SpeakerProfileStore
                 _spaces[i].RequiresDiskRevalidation = true;
         }
 
+        public void MarkOtherSpacesRequireRevalidationLocked(SharedSpaceState currentSpace)
+        {
+            for (int i = 0; i < _spaces.Count; i++)
+            {
+                if (!ReferenceEquals(_spaces[i], currentSpace))
+                    _spaces[i].RequiresDiskRevalidation = true;
+            }
+        }
+
         public void MarkAllSpacesClearedLocked(ulong newDiskRevision)
         {
             for (int i = 0; i < _spaces.Count; i++)
@@ -1662,6 +1671,7 @@ public sealed class SpeakerProfileStore
                 _space.LoadStatus = StoreLoadStatus.Missing;
                 _space.LoadedDiskRevision = _coordinator.DiskRevision;
                 _space.RequiresDiskRevalidation = false;
+                _coordinator.MarkOtherSpacesRequireRevalidationLocked(_space);
                 _localLoadFailed = false;
             }
             return true;
@@ -1768,6 +1778,7 @@ public sealed class SpeakerProfileStore
             _space.LoadStatus = StoreLoadStatus.Loaded;
             _space.LoadedDiskRevision = _coordinator.DiskRevision;
             _space.RequiresDiskRevalidation = false;
+            _coordinator.MarkOtherSpacesRequireRevalidationLocked(_space);
             _instanceGeneration = _coordinator.ProfileGeneration;
             _localLoadFailed = false;
         }
