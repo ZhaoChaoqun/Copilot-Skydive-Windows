@@ -1809,8 +1809,11 @@ public sealed class DesktopCanvasWindow : Window
         return (IReadOnlyList<OverlayRect>)result;
     });
 
-    internal IReadOnlyList<OverlayRect> GetCommittedEphemeralDesktopInkTextRectsPictureOnUi(int? ownerPid, string? excludeId) => RunOnUi(() =>
+    internal IReadOnlyList<OverlayRect> GetCommittedEphemeralDesktopInkTextRectsPhysicalOnUi(int? ownerPid, string? excludeId) => RunOnUi(() =>
     {
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double m11 = 1.0 / Math.Max(0.25, dpi.DpiScaleX);
+        double m22 = 1.0 / Math.Max(0.25, dpi.DpiScaleY);
         var result = new List<OverlayRect>();
         foreach (var l in _labels)
         {
@@ -1822,12 +1825,40 @@ public sealed class DesktopCanvasWindow : Window
                 continue;
             if (!InkTextLayout.IsAttachmentVisible(l.AttachedAppPid, ownerPid))
                 continue;
-            var b = InkTextLayout.EstimatePictureBounds(
-                l.PictureX, l.PictureY, l.Text, l.PictureFontSize, l.BackgroundEnabled, l.PictureWidth);
-            if (b.Width > 0 && b.Height > 0)
-                result.Add(new OverlayRect(b.X, b.Y, b.Width, b.Height));
+            var layout = ResolveLabelLayoutPhysicalOnUi(l, m11, m22);
+            var rect = layout.EstimatedRect;
+            if (rect.Width > 0 && rect.Height > 0)
+                result.Add(rect);
         }
         return (IReadOnlyList<OverlayRect>)result;
+    });
+
+    internal (double WidthPhys, double HeightPhys, double RightReservePhys, double EdgeInsetPhys) EstimateDesktopInkTextLayoutMetricsPhysicalOnUi(
+        string text,
+        double resolvedFontSize,
+        bool backgroundEnabled,
+        OverlayRect safeBoundsPhysical) => RunOnUi(() =>
+    {
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double m11 = 1.0 / Math.Max(0.25, dpi.DpiScaleX);
+        double m22 = 1.0 / Math.Max(0.25, dpi.DpiScaleY);
+        double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
+        var layout = FloatingLabelLayoutResolver.ResolveLayout(
+            text: text,
+            rawX: safeBoundsPhysical.Left + 12.0 * dpiScale,
+            rawY: safeBoundsPhysical.Top + 12.0 * dpiScale,
+            fontSize: resolvedFontSize,
+            backgroundEnabled: backgroundEnabled,
+            anchorTopLeft: true,
+            displayBounds: safeBoundsPhysical,
+            workAreaBounds: safeBoundsPhysical,
+            clampToDesktopInsets: true,
+            topInset: 0.0,
+            platterRects: null,
+            scaleFactor: dpiScale);
+        double leftMargin = 12.0 * dpiScale;
+        double rightReserve = Math.Min(160.0 * dpiScale, Math.Max(48.0 * dpiScale, safeBoundsPhysical.Width - leftMargin * 2.0));
+        return (layout.EstimatedRect.Width, layout.EstimatedRect.Height, rightReserve, leftMargin);
     });
 
     internal OverlayRect ResolveSafeDesktopBoundsPhysicalOnUi(OverlayRect? frameDesktopBounds) =>
@@ -2351,9 +2382,25 @@ public sealed class DesktopCanvasWindow : Window
 
             if (removed == 0)
             {
-                removed += _labels.RemoveAll(l => string.Equals(l.Id, target, StringComparison.OrdinalIgnoreCase));
+                List<LabelSceneItem>? removedLabels = null;
+                for (int i = _labels.Count - 1; i >= 0; i--)
+                {
+                    if (string.Equals(_labels[i].Id, target, StringComparison.OrdinalIgnoreCase))
+                    {
+                        removedLabels ??= [];
+                        DiscardLabelOnUi(_labels[i], removedLabels);
+                        _animatedLabelKeys.Remove(_labels[i].SemanticKey);
+                        _labels.RemoveAt(i);
+                        removed++;
+                    }
+                }
                 removed += _platters.RemoveAll(p => string.Equals(p.Id, target, StringComparison.OrdinalIgnoreCase));
                 removed += _highlights.RemoveAll(h => string.Equals(h.Id, target, StringComparison.OrdinalIgnoreCase));
+                if (removed > 0)
+                    CommitSceneChangeOnUi();
+                if (removedLabels is { Count: > 0 })
+                    NotifyRemovedInkOnUi(removedLabels);
+                return removed;
             }
 
             if (removed > 0)

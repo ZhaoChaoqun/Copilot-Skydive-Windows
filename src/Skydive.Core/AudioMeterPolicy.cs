@@ -285,7 +285,8 @@ public static class InkTextLayout
         double pictureWidth = 1280.0,
         double pictureHeight = 720.0,
         double gap = DefaultInkPlatterAvoidanceGapPx,
-        IReadOnlyList<OverlayRect>? forbiddenCanvasRects = null)
+        IReadOnlyList<OverlayRect>? forbiddenCanvasRects = null,
+        double minRightReserve = 0.0)
     {
         if (platterRects is null || platterRects.Count == 0 ||
             !double.IsFinite(requestedAnchor.X) || !double.IsFinite(requestedAnchor.Y) ||
@@ -335,8 +336,9 @@ public static class InkTextLayout
             return hits;
         }
 
+        double effectiveRightReserve = Math.Max(w, double.IsFinite(minRightReserve) && minRightReserve > 0 ? minRightReserve : 0.0);
         double minSafeX = Math.Max(0.0, safeRect.Left);
-        double maxSafeX = Math.Max(minSafeX, Math.Min(pictureWidth, safeRect.Right) - w);
+        double maxSafeX = Math.Max(minSafeX, Math.Min(pictureWidth, safeRect.Right) - effectiveRightReserve);
         double minSafeY = Math.Max(0.0, safeRect.Top);
         double maxSafeY = Math.Max(minSafeY, Math.Min(pictureHeight, safeRect.Bottom) - h);
         double clampedX = Math.Min(Math.Max(requestedAnchor.X, minSafeX), maxSafeX);
@@ -446,7 +448,8 @@ public static class InkTextLayout
         if (FirstFreeHorizontalSlot(topRowY) is { } topSlot)
             return ClampPoint(topSlot.X, topSlot.Y);
 
-        // 5. Last resort: pick bottom vs top minimizing overlap against platters (+ forbidden canvases), then all obstacles.
+        // 5. Last resort: never place a desktop pill inside a forbidden floating canvas when any non-canvas candidate exists;
+        //    otherwise pick bottom vs top minimizing platter overlap, then all-obstacle overlap (preferring bottom on tie).
         double OverlapScore(double ox, double oy, IEnumerable<OverlayRect> rects)
         {
             double total = 0.0;
@@ -462,13 +465,34 @@ public static class InkTextLayout
             return total;
         }
 
-        var primaryObstacles = forbiddenCanvasRects is { Count: > 0 }
-            ? platterRects.Concat(forbiddenCanvasRects)
-            : (IEnumerable<OverlayRect>)platterRects;
-        double bottomPrimary = OverlapScore(clampedX, bottomRowY, primaryObstacles);
-        double topPrimary = OverlapScore(clampedX, topRowY, primaryObstacles);
-        if (Math.Abs(bottomPrimary - topPrimary) > 0.5)
-            return ClampPoint(clampedX, bottomPrimary < topPrimary ? bottomRowY : topRowY);
+        bool AnchorInsideForbiddenCanvas(double ox, double oy)
+        {
+            if (forbiddenCanvasRects is not { Count: > 0 })
+                return false;
+            var probe = new OverlayRect(ox, oy, w, h);
+            foreach (var c in forbiddenCanvasRects)
+            {
+                if ((ox >= c.Left && ox <= c.Right && oy >= c.Top && oy <= c.Bottom) ||
+                    IntersectsPadded(probe, c, 0.0))
+                    return true;
+            }
+            return false;
+        }
+
+        if (forbiddenCanvasRects is { Count: > 0 })
+        {
+            bool bottomInCanvas = AnchorInsideForbiddenCanvas(clampedX, bottomRowY);
+            bool topInCanvas = AnchorInsideForbiddenCanvas(clampedX, topRowY);
+            if (bottomInCanvas != topInCanvas)
+                return ClampPoint(clampedX, bottomInCanvas ? topRowY : bottomRowY);
+            if (bottomInCanvas && topInCanvas && !AnchorInsideForbiddenCanvas(clampedX, clampedY))
+                return ClampPoint(clampedX, clampedY);
+        }
+
+        double bottomPlatter = OverlapScore(clampedX, bottomRowY, platterRects);
+        double topPlatter = OverlapScore(clampedX, topRowY, platterRects);
+        if (Math.Abs(bottomPlatter - topPlatter) > 0.5)
+            return ClampPoint(clampedX, bottomPlatter < topPlatter ? bottomRowY : topRowY);
 
         double bottomAll = OverlapScore(clampedX, bottomRowY, allObstacles);
         double topAll = OverlapScore(clampedX, topRowY, allObstacles);

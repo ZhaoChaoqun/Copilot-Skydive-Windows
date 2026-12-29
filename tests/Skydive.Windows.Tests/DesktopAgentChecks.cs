@@ -3589,6 +3589,73 @@ internal static class DesktopAgentChecks
 
             Check(stackedBelowCard && crossPidIsolated && flippedAboveAndDesktop,
                 $"v1.55 #151: live WPF ephemeral ink text1 avoids active platters across direct/streaming/finalize paths, stacks without collision, isolates PIDs, preserves regular/named labels, and avoids floating canvases (stacked={stackedBelowCard}, crossPid={crossPidIsolated}, above={flippedAboveAndDesktop})");
+
+            // R1 P1 regressions:
+            // (1) Right-edge 160 DIP reserve prevents WPF from clamping right-of-platter pill back into card -> lands cleanly on left!
+            using var r1Overlay = new OverlayPresenter();
+            r1Overlay.SetActiveDisplay(304);
+            r1Overlay.SetActiveExternalAppPid(4502);
+            var frame1x = new CapturedFrame(
+                158, DateTimeOffset.UtcNow, CreateSolidJpeg(1280, 720, 20, 24, 30),
+                1280, 720, new PixelRect(0, 0, 1280, 720), 304, 3002, "Notepad", "R1Edge");
+            await r1Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("platter 200,10,1170,700 id tall_right"), frame1x, CancellationToken.None);
+            var edgeRes = await r1Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink text1 white 16 240,200:OK"), frame1x, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var edgeWin = r1Overlay.CanvasWindowForTesting!;
+            string edgeId = r1Overlay.InkLayer.Texts.First().SyncId;
+            var edgeLayout = edgeWin.GetRenderedLabelLayoutForTesting(edgeId, FloatingLabelSource.Ink);
+            bool renderedClearLeft = edgeRes.Ok && edgeLayout is { } el && el.EstimatedRect.Right <= 200.0;
+
+            // (2) eraser id <syncId> clears BOTH WPF label and InkLayerEngine (HasDesktopAnnotations -> false after platter removed)!
+            await r1Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine($"eraser {edgeId}"), frame1x, CancellationToken.None);
+            bool erasedFromEngine = r1Overlay.InkLayer.Texts.Count == 0 && !edgeWin.GetVisibleLabelIds().Contains(edgeId);
+
+            // (3) Normalized (0..1) direct coordinates without platters expand consistently in BOTH stores (neither wipes the other)!
+            await r1Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear"), frame1x, CancellationToken.None);
+            await r1Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 0.2,0.2:NormA"), frame1x, CancellationToken.None);
+            await r1Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 0.8,0.8:NormB"), frame1x, CancellationToken.None);
+            bool normBothSurvived = r1Overlay.InkLayer.Texts.Count == 2 &&
+                                    r1Overlay.InkLayer.Texts.Any(t => t.Text == "NormA" && Math.Abs(t.AnchorX - 256.0) < 1.0) &&
+                                    r1Overlay.InkLayer.Texts.Any(t => t.Text == "NormB" && Math.Abs(t.AnchorX - 1024.0) < 1.0);
+
+            // (4) Streaming fallback with full platter + full-width canvas NEVER re-attaches desktop stream to the floating canvas!
+            await r1Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear"), frame1x, CancellationToken.None);
+            await r1Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 1,1,1279,600 id full_card"), frame1x, CancellationToken.None);
+            await r1Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas open full_board \"Board\" 1,610,1279,719"), frame1x, CancellationToken.None);
+            Guid fbStream = Guid.NewGuid();
+            bool fbProj = r1Overlay.ProjectStreamingInkText1(fbStream, new PartialInkText1Preview("white", 20, 240, 200, "OK"), frame1x);
+            var fbFin = await r1Overlay.FinalizeStreamingInkText1Async(fbStream, SkydiveWireProtocol.ParseLine("ink text1 white 20 240,200:OK"), frame1x, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            string fbSyncId = InkTextRecord.FormatSyncId(fbStream);
+            bool fbDesktopOnly = fbProj && fbFin.Ok &&
+                                 r1Overlay.InkLayer.Texts.Any(t => t.Id == fbStream && t.CanvasId is null) &&
+                                 edgeWin.GetVisibleDesktopLabelDescriptorsForTesting().Any(l => l.Id == fbSyncId);
+
+            // (5) Physical obstacle reprojection across 2x -> 1x scale change prevents overlap!
+            using var scaleOverlay = new OverlayPresenter();
+            scaleOverlay.SetActiveDisplay(305);
+            scaleOverlay.SetActiveExternalAppPid(4503);
+            var frameHalf = new CapturedFrame(
+                159, DateTimeOffset.UtcNow, CreateSolidJpeg(1280, 720, 20, 24, 30),
+                1280, 720, new PixelRect(0, 0, 2560, 1440), 305, 3003, "Notepad", "Scale2x");
+            var frameFullRes = new CapturedFrame(
+                160, DateTimeOffset.UtcNow, CreateSolidJpeg(2560, 1440, 20, 24, 30),
+                2560, 1440, new PixelRect(0, 0, 2560, 1440), 305, 3003, "Notepad", "Scale1x");
+            await scaleOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 200,150,600,330 id sc_card"), frameHalf, CancellationToken.None);
+            await scaleOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 240,200:FirstScale"), frameHalf, CancellationToken.None);
+            await scaleOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 480,400:SecondScale"), frameFullRes, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var scaleWin = scaleOverlay.CanvasWindowForTesting!;
+            var scIds = scaleOverlay.InkLayer.Texts.Select(t => t.SyncId).ToArray();
+            var l1 = scIds.Length == 2 ? scaleWin.GetRenderedLabelLayoutForTesting(scIds[0], FloatingLabelSource.Ink) : null;
+            var l2 = scIds.Length == 2 ? scaleWin.GetRenderedLabelLayoutForTesting(scIds[1], FloatingLabelSource.Ink) : null;
+            bool reprojectedNoOverlap = l1 is { } r1 && l2 is { } r2 &&
+                                        r2.EstimatedRect.Top >= r1.EstimatedRect.Bottom - 0.5;
+
+            Check(renderedClearLeft && erasedFromEngine && normBothSurvived && fbDesktopOnly && reprojectedNoOverlap,
+                $"v1.55 R1 P1s: right-reserve avoids WPF clamp-back, eraser-by-ID clears engine, normalized coords stay synced, fallback stays off floating canvas, and physical obstacle reprojection prevents scale-switch overlap (left={renderedClearLeft}, erase={erasedFromEngine}, norm={normBothSurvived}, fbDesk={fbDesktopOnly}, reproj={reprojectedNoOverlap})");
         }
     }
 

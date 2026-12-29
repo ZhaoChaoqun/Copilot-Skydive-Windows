@@ -360,8 +360,22 @@ public static class MacOsParityV113Tests
                 safePictureRect: safe, forbiddenCanvasRects: [canvasBelow]);
             bool avoidCanvasOk = avoidCanvasPt.Y + 32 <= card.Top - 10; // Flipped cleanly above card instead of entering canvasBelow!
 
-            check(untouched && belowOk && stackOk && aboveOk && sideOk && siblingOk && streamStableOk && avoidCanvasOk,
-                $"v1.55 #151: InkTextLayout.ResolvePlatterAvoidingText1Anchor handles below/stack/above/side/horizontal-sibling/streaming-lock/canvas-exclusion (untouched={untouched}, below={belowOk}, stack={stackOk}, above={aboveOk}, side={sideOk}, sibling={siblingOk}, stream={streamStableOk}, canvas={avoidCanvasOk})");
+            // 9. Last-resort fallback when platter + full-width canvas fill the screen NEVER enters the forbidden canvas;
+            //    and minRightReserve=160 skips a cramped right margin and picks the open left slot instead!
+            var fullPlatter = new OverlayRect(1, 1, 1278, 599);
+            var fullCanvas = new OverlayRect(1, 610, 1278, 109);
+            var fallbackNoCanvas = InkTextLayout.ResolvePlatterAvoidingText1Anchor(new(240, 200), 60, 31, [fullPlatter],
+                safePictureRect: safe, forbiddenCanvasRects: [fullCanvas]);
+            bool fallbackAvoidedCanvas = fallbackNoCanvas.Y < fullCanvas.Top;
+
+            var nearRightPlatter = new OverlayRect(200, 10, 970, 690); // Right=1170; with 160 reserve maxSafeX=1112 -> must pick left!
+            var reserveLeftPt = InkTextLayout.ResolvePlatterAvoidingText1Anchor(new(240, 200), 60, 32, [nearRightPlatter],
+                safePictureRect: safe, minRightReserve: 160.0);
+            bool reserveChoseLeft = reserveLeftPt.X + 60 <= nearRightPlatter.Left - 10;
+
+            check(untouched && belowOk && stackOk && aboveOk && sideOk && siblingOk && streamStableOk && avoidCanvasOk &&
+                  fallbackAvoidedCanvas && reserveChoseLeft,
+                $"v1.55 #151: InkTextLayout.ResolvePlatterAvoidingText1Anchor handles below/stack/above/side/horizontal-sibling/streaming-lock/canvas-exclusion/right-reserve (untouched={untouched}, below={belowOk}, stack={stackOk}, above={aboveOk}, side={sideOk}, sibling={siblingOk}, stream={streamStableOk}, canvas={avoidCanvasOk}, fbNoCanvas={fallbackAvoidedCanvas}, resLeft={reserveChoseLeft})");
         }
 
         // AgentSession calls ClearDesktopInkTexts on new text/voice turns and TryDismissDesktopInkTextAt on plain left click
