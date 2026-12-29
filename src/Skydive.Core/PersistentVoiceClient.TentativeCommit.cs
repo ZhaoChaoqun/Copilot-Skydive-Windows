@@ -747,14 +747,14 @@ public sealed partial class PersistentVoiceClient
             {
                 _continuationChains.RemoveAt(idx);
                 if (_connectionGeneration == chain.ConnectionGeneration &&
-                    string.Equals(_activeDirectUtteranceId, chain.TelemetryUtteranceId, StringComparison.Ordinal))
+                    string.Equals(_activeDirectCapture?.Uid, chain.TelemetryUtteranceId, StringComparison.Ordinal))
                 {
                     if (resolution.Kind == SegmentResolutionKind.TimedOut)
                         _hybridVad?.ResetAfterTransportLoss();
                     else
                         _hybridVad?.Reset();
                     _activeShadow.Reset();
-                    _activeDirectUtteranceId = null;
+                    _activeDirectCapture = null;
                 }
                 terminalToEmit = BuildTerminalEmissionLocked(
                     chain,
@@ -985,11 +985,11 @@ public sealed partial class PersistentVoiceClient
             }
             if (chain.IsActiveCapture &&
                 _connectionGeneration == commitGen &&
-                string.Equals(_activeDirectUtteranceId, chain.TelemetryUtteranceId, StringComparison.Ordinal))
+                string.Equals(_activeDirectCapture?.Uid, chain.TelemetryUtteranceId, StringComparison.Ordinal))
             {
                 _hybridVad?.Reset();
                 _activeShadow.Reset();
-                _activeDirectUtteranceId = null;
+                _activeDirectCapture = null;
             }
             if (!chain.TerminalEmitted)
             {

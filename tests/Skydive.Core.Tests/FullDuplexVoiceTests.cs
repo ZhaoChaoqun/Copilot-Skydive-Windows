@@ -21,6 +21,7 @@ public static class FullDuplexVoiceTests
         await RunPersistentVoiceClientTestsAsync(check);
         await RunWakeBufferChecksAsync(check);
         await RunInterruptedHybridCaptureChecksAsync(check);
+        await RunQueuedHandshakeLossCheckAsync(check);
     }
 
     private static void RunPcmResamplerTests(Action<bool, string> check)
@@ -932,8 +933,10 @@ public static class FullDuplexVoiceTests
         byte[] tail = MakePcm16Tone(24_000, 3840, 500, 6000);
         byte[] fresh = MakePcm16Tone(24_000, 3840, 700, 8000);
         byte[] quiet = new byte[60 * PersistentVoiceClient.FrameBytes20ms];
-        foreach (string failure in new[] { "receive", "handshake", "append", "tentative" })
+        foreach (string failure in new[] { "receive", "handshake", "append", "tentative", "created EOF", "updated EOF",
+                                           "capped append", "capped commit", "clear", "mute" })
         {
+            bool capped = failure.StartsWith("capped", StringComparison.Ordinal);
             var sockets = new List<FakeVoiceSocket>();
             var dormant = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var starts = new ConcurrentQueue<string>();
@@ -948,9 +951,13 @@ public static class FullDuplexVoiceTests
                     switch (message.GetProperty("type").GetString())
                     {
                         case "session.update" when first && failure == "handshake":
-                        case "input_audio_buffer.append" when first && failure == "append" && ++appended == 3:
-                        case "input_audio_buffer.commit" when first && failure == "tentative":
+                        case "input_audio_buffer.append" when first && failure is "append" or "capped append" && ++appended == (capped ? 20 : 3):
+                        case "input_audio_buffer.commit" when first && failure is "tentative" or "capped commit":
+                        case "input_audio_buffer.clear" when first && failure is "clear" or "mute":
                             throw new WebSocketException("Simulated voice transport loss");
+                        case "session.update" when first && failure == "updated EOF":
+                            s.SimulateServerIdleClose();
+                            break;
                         case "session.update":
                             s.EnqueueServer(SessionUpdatedJson);
                             break;
@@ -959,12 +966,14 @@ public static class FullDuplexVoiceTests
                             s.EnqueueServer("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"fresh","transcript":"calendar"}""");
                             break;
                     }
-                });
+                }, autoCreated: !first || failure != "created EOF");
+                if (first && failure == "created EOF")
+                    socket.SimulateServerIdleClose();
                 sockets.Add(socket);
                 return socket;
             }
 
-            using var client = new PersistentVoiceClient(new HybridVadConfiguration { MinOnsetFrames = 1 },
+            using var client = new PersistentVoiceClient(new HybridVadConfiguration { MinOnsetFrames = 1, MaxTurnSeconds = capped ? 0.4 : 30 },
                 turnPredictor: new HoldPredictor(), envReader: _ => null, socketFactory: Open);
             client.SpeechStarted += starts.Enqueue;
             client.SpeechDiscarded += (id, _) => discards.Enqueue(id);
@@ -976,7 +985,7 @@ public static class FullDuplexVoiceTests
             bool quietBeforeFresh = false;
             async IAsyncEnumerable<byte[]> Capture()
             {
-                yield return prefix;
+                yield return capped ? MakePcm16Tone(24_000, 9600, 300, 4000) : prefix;
                 if (failure == "receive")
                 {
                     sockets[0].SimulateServerIdleClose();
@@ -984,18 +993,73 @@ public static class FullDuplexVoiceTests
                 }
                 if (failure == "tentative")
                     yield return new byte[40 * PersistentVoiceClient.FrameBytes20ms];
-                yield return tail;
-                yield return quiet;
+                if (failure is "clear" or "mute")
+                {
+                    if (failure == "mute")
+                    {
+                        client.Muted = true;
+                        client.Muted = false;
+                    }
+                    else
+                    {
+                        try { await client.ClearAudioBufferAsync(); }
+                        catch (WebSocketException) { }
+                    }
+                    await dormant.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                }
+                else
+                {
+                    yield return tail;
+                    yield return quiet;
+                }
                 quietBeforeFresh = starts.Count == 1 && sockets.Count == 1 && finals.IsEmpty;
                 yield return fresh;
                 yield return quiet;
             }
-            await client.RunAsync(Capture(), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(6));
+            try { await client.RunAsync(Capture(), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(6)); }
+            catch (AssistantException) when (failure is "created EOF" or "updated EOF")
+            {
+                check(false, $"Hybrid {failure} stopped the entire session");
+                continue;
+            }
             check(quietBeforeFresh && sockets.Count == 2 && starts.Count == 2 && discards.SequenceEqual([starts.First()]) &&
                   finals.SequenceEqual(["calendar"]) && sockets[1].CommitCount == 1 &&
-                  sockets[1].GetAllAppendedAudio().SequenceEqual(fresh.Concat(quiet.Take(40 * PersistentVoiceClient.FrameBytes20ms))),
+                  sockets[1].GetAllAppendedAudio().SequenceEqual(fresh.Concat(quiet.Take((capped ? 12 : 40) * PersistentVoiceClient.FrameBytes20ms))),
                 $"Hybrid {failure} loss wakes only for fresh PCM, not an interrupted suffix (opens={sockets.Count}, starts={starts.Count}, finals={finals.Count})");
         }
+    }
+
+    private static async Task RunQueuedHandshakeLossCheckAsync(Action<bool, string> check)
+    {
+        var first = new FakeVoiceSocket((_, _) => throw new WebSocketException("Wake failed"), autoCreated: false);
+        var next = new FakeVoiceSocket((s, m) =>
+        {
+            if (m.GetProperty("type").GetString() == "session.update")
+                s.EnqueueServer(SessionUpdatedJson);
+        });
+        int opens = 0;
+        var starts = new List<string>();
+        var discards = new ConcurrentQueue<string?>();
+        using var client = new PersistentVoiceClient(new HybridVadConfiguration { MinOnsetFrames = 1, SilenceDurationMs = 160 },
+            socketFactory: () => ++opens == 1 ? first : next);
+        client.SpeechStarted += starts.Add;
+        client.SpeechDiscarded += (uid, _) => discards.Enqueue(uid);
+        byte[] quiet = new byte[8 * PersistentVoiceClient.FrameBytes20ms];
+        byte[] fresh = MakePcm16Tone(24_000, 3840, 700, 8000);
+        var opening = client.AppendAudioPcm16Async(MakePcm16Tone(24_000, 3840, 300, 4000));
+        var queued = Task.WhenAll(
+            client.AppendAudioPcm16Async(MakePcm16Tone(24_000, 3840, 500, 6000)),
+            client.AppendAudioPcm16Async(quiet),
+            client.AppendAudioPcm16Async(fresh),
+            client.AppendAudioPcm16Async(quiet));
+        first.EnqueueServer("""{"type":"session.created"}""");
+        bool failed = false;
+        try { await opening.WaitAsync(TimeSpan.FromSeconds(3)); }
+        catch (WebSocketException) { failed = true; }
+        await queued.WaitAsync(TimeSpan.FromSeconds(3));
+        check(failed && starts.Count == 2 && discards.SequenceEqual([starts[0]]) && opens == 2 &&
+              next.CommitCount == 1 && next.GetAllAppendedAudio().SequenceEqual(fresh.Concat(quiet)),
+            $"A failed cold wake invalidates only that phrase even when both endpoints were already queued (commits={next.CommitCount}, discards={discards.Count})");
     }
 
     private static async Task RunWakeBufferChecksAsync(Action<bool, string> check)

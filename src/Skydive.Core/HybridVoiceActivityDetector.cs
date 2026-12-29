@@ -377,7 +377,8 @@ public sealed class HybridVoiceActivityDetector
 
     private bool _isSpeaking;
     private bool _tentativeCommitActive;
-    private double? _interruptedSilenceMs;
+    private double? _cutSpeechSilenceMs;
+    private bool _discardInterruptedSpeech;
     private double _speechDurationMs;
     private double _trailingSilenceMs;
     private double _turnDurationMs;
@@ -411,7 +412,7 @@ public sealed class HybridVoiceActivityDetector
 
     public bool IsSpeaking { get { lock (_gate) return _isSpeaking; } }
     public bool IsTentativeCommitActive { get { lock (_gate) return _tentativeCommitActive; } }
-    internal bool IsDiscardingInterruptedSpeech { get { lock (_gate) return _interruptedSilenceMs.HasValue; } }
+    internal bool IsDiscardingInterruptedSpeech { get { lock (_gate) return _discardInterruptedSpeech; } }
     public double SpeechDurationMs { get { lock (_gate) return _speechDurationMs; } }
     public double TrailingSilenceMs { get { lock (_gate) return _trailingSilenceMs; } }
     public double TurnDurationMs { get { lock (_gate) return _turnDurationMs; } }
@@ -522,7 +523,7 @@ public sealed class HybridVoiceActivityDetector
 
             SpeechActivityEvaluation? neuralEval = null;
             bool bypassedByPreGate = false;
-            bool trackSpeech = _isSpeaking || _interruptedSilenceMs.HasValue;
+            bool trackSpeech = _isSpeaking || _discardInterruptedSpeech;
             if (SpeechDetector is not null)
             {
                 if (ShouldRunNeuralSpeechDetector(rms, trackSpeech, _pendingOnsetChunks.Count > 0, effectiveIdlePreGate))
@@ -544,18 +545,19 @@ public sealed class HybridVoiceActivityDetector
 
             float? speechProb = bypassedByPreGate ? 0.0f : neuralEval?.Probability;
             bool continuesSpeech = neuralEval?.IsSpeech ?? (rms >= Configuration.EffectiveStopRms && rms > 0.0);
-            if (_interruptedSilenceMs is { } elapsed)
+            int quietBoundaryMs = Predictor is null ? Math.Max(0, Configuration.SilenceDurationMs) : Configuration.ClampedSmartTurnMaxSilenceMs;
+            if (_cutSpeechSilenceMs is { } elapsed)
             {
-                // A missing prefix invalidates the whole utterance. Never retain its tail as pre-roll,
-                // and do not let early prediction, a tentative commit or the duration cap re-arm it.
                 double quietMs = continuesSpeech ? 0 : elapsed + chunkDurationMs;
-                int boundaryMs = Predictor is null ? Configuration.SilenceDurationMs : Configuration.ClampedSmartTurnMaxSilenceMs;
-                if (!continuesSpeech && quietMs + 1e-6 >= boundaryMs)
-                    Reset();
-                else
-                    _interruptedSilenceMs = quietMs;
-                return new HybridVadDecision(rms, dbfs, crestFactor, continuesSpeech, false, false, false,
-                    false, false, Array.Empty<byte[]>(), SpeechProbability: speechProb);
+                _cutSpeechSilenceMs = !continuesSpeech && quietMs + 1e-6 >= quietBoundaryMs ? null : quietMs;
+                if (_discardInterruptedSpeech)
+                {
+                    // Never let the discarded tail enter pre-roll, prediction or a new turn.
+                    if (!_cutSpeechSilenceMs.HasValue)
+                        Reset();
+                    return new HybridVadDecision(rms, dbfs, crestFactor, continuesSpeech, false, false, false,
+                        false, false, Array.Empty<byte[]>(), SpeechProbability: speechProb);
+                }
             }
             int activeMinSpeechMs = (neuralEval.HasValue || bypassedByPreGate)
                 ? Math.Max(0, Configuration.NeuralMinSpeechMs)
@@ -616,6 +618,7 @@ public sealed class HybridVoiceActivityDetector
                     }
 
                     _isSpeaking = true;
+                    _cutSpeechSilenceMs = null;
                     didStartSpeech = true;
                     _speechDurationMs = _pendingOnsetDurationMs;
                     _trailingSilenceMs = 0.0;
@@ -746,6 +749,10 @@ public sealed class HybridVoiceActivityDetector
                 }
                 if (shouldClearBuffer)
                     preservedLatencyMs = _turnDurationMs - _tentativeSpeechEndMs;
+                // A duration cap ends an upload, not necessarily the spoken phrase. Keep the
+                // acoustic boundary available if its last append or commit loses the connection.
+                if (hitMaxTurnLimit && (isSpeechFrame || _trailingSilenceMs + epsilon < quietBoundaryMs))
+                    _cutSpeechSilenceMs = _trailingSilenceMs;
                 ResetActiveTurnStateLocked();
             }
 
@@ -1136,14 +1143,16 @@ public sealed class HybridVoiceActivityDetector
     {
         lock (_gate)
         {
-            if (_interruptedSilenceMs.HasValue)
+            if (_discardInterruptedSpeech)
                 return;
-            if (!_isSpeaking)
+            if (_isSpeaking)
+                _cutSpeechSilenceMs = _trailingSilenceMs;
+            if (!_cutSpeechSilenceMs.HasValue)
             {
                 Reset();
                 return;
             }
-            _interruptedSilenceMs = _trailingSilenceMs;
+            _discardInterruptedSpeech = true;
             ResetActiveTurnStateLocked();
             _preRoll.Clear();
         }
@@ -1154,7 +1163,8 @@ public sealed class HybridVoiceActivityDetector
         lock (_gate)
         {
             ResetActiveTurnStateLocked();
-            _interruptedSilenceMs = null;
+            _cutSpeechSilenceMs = null;
+            _discardInterruptedSpeech = false;
             _noiseFloorRms = 0.0;
             _neuralPreGateBypassCount = 0;
             _neuralDetectorDirty = false;

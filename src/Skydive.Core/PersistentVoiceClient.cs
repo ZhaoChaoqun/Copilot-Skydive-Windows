@@ -229,7 +229,14 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private readonly Queue<string> _lastSpeechStoppedPartialOrder = new();
     private readonly Dictionary<string, string> _utteranceAliasMap = new(StringComparer.Ordinal);
     private readonly Queue<string> _utteranceAliasOrder = new();
-    private string? _activeDirectUtteranceId;
+    // Several frames can have their VAD decision queued behind the same cold handshake.
+    // They keep this owner even if the detector has already ended the phrase or started another.
+    private sealed class DirectCapture(string uid)
+    {
+        public string Uid { get; } = uid;
+        public bool WakeFailed { get; set; }
+    }
+    private DirectCapture? _activeDirectCapture;
     private string? _lastCommittedItemId;
     private bool _serverVadSpeechActive;
     private bool _localAudioLoopSpeaking;
@@ -540,7 +547,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 return trimmed;
             if (_pendingCommitSlots.Count > 0)
                 return trimmed;
-            string? activeCanonical = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+            string? activeCanonical = _activeDirectCapture?.Uid ?? _currentAudioUtteranceId;
             return !string.IsNullOrWhiteSpace(activeCanonical) ? activeCanonical : trimmed;
         }
     }
@@ -554,7 +561,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         if (item is null) return false;
         lock (_stateLock)
         {
-            string? current = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+            string? current = _activeDirectCapture?.Uid ?? _currentAudioUtteranceId;
             if (current is null || HasAmbiguousDecisionCommitLocked() ||
                 _activeShadow.BoundUid != current || _activeShadow.LatestItemId != item ||
                 _activeShadow.AmbiguousIdentity || IsStaleCommittedItemIdLocked(item) ||
@@ -568,19 +575,19 @@ public sealed partial class PersistentVoiceClient : IDisposable
     // A distinct, acknowledged older item can coexist with an explicitly tracked live WebSocket
     // utterance. Without that live context (direct mode), wait for all previous commits to finish.
     private bool HasAmbiguousDecisionCommitLocked() =>
-        _pendingCommitSlots.Count != 0 && (_activeDirectUtteranceId is not null ||
+        _pendingCommitSlots.Count != 0 && (_activeDirectCapture is not null ||
             _pendingCommitSlots.Any(static slot => slot.BoundItemId is null));
 
     private void BindLivePartialLocked(string? item)
     {
-        string? uid = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+        string? uid = _activeDirectCapture?.Uid ?? _currentAudioUtteranceId;
         if (item is null || uid is null ||
             (_activeShadow.LatestItemId is { } previous && previous != item) ||
             (_activeShadow.BoundUid is { } bound && bound != uid) ||
             (_activeShadow.OnsetItemId is { } onset && onset != item) ||
             (_utteranceAliasMap.TryGetValue(item, out var alias) && alias != uid) ||
             HasAmbiguousDecisionCommitLocked() ||
-            (_activeDirectUtteranceId is null && (_activeStreamingUtterance is not { Cancelled: false, Finalized: false } live ||
+            (_activeDirectCapture is null && (_activeStreamingUtterance is not { Cancelled: false, Finalized: false } live ||
                 live.UtteranceId != uid || (live.ItemId is not null && live.ItemId != item))))
         {
             _activeShadow.AmbiguousIdentity = true;
@@ -785,6 +792,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 PartialASRShadowSnapshot? preCommitSnapshot = null;
                 string? shadowItemId = null;
                 string? startedUtteranceId = null;
+                DirectCapture? capture;
                 string? currentTelemetryUid = null;
                 (string Text, string? ItemId, SpeechUtteranceMetrics? Metrics)? stableToEmit = null;
                 (Task Previous, TaskCompletionSource Gate)? sendSlot = null;
@@ -813,9 +821,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     {
                         startedUtteranceId = _telemetry.AllocateUtteranceId();
                         CancelDirectDormancyTimerLocked();
-                        _activeDirectUtteranceId = startedUtteranceId;
+                        _activeDirectCapture = new(startedUtteranceId);
                     }
-                    currentTelemetryUid = _activeDirectUtteranceId;
+                    capture = _activeDirectCapture;
+                    currentTelemetryUid = capture?.Uid;
                     string? newlyStable = UpdateShadowStateForClientVadDecisionLocked(decision, now);
                     if (newlyStable is not null && vad.IsSpeaking &&
                         !decision.ShouldTentativeCommit && !decision.ShouldCommit && !decision.ShouldClearBuffer)
@@ -898,7 +907,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     }
 
                     if (decision.ShouldCommit || decision.ShouldClearBuffer || decision.DidEndSpeech)
-                        _activeDirectUtteranceId = null;
+                        _activeDirectCapture = null;
 
                     if (!orphanedPromotionDropped &&
                         (decision.ChunksToSend.Count > 0 ||
@@ -955,6 +964,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
                     if (sendSlot is { } slot)
                         await slot.Previous.ConfigureAwait(false);
+                    if (capture is { WakeFailed: true })
+                        return;
 
                     // PR #125 R1 P1 #3 + R2 P1 #5/#6: On live cold-start or hibernation wake, legitimately adopt the newly opened
                     // connectionGeneration ONLY after re-verifying clearEpoch (skipped for already-frozen Finalized continuation tails!)
@@ -980,16 +991,25 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             }
                             catch (Exception ex) when (IsDirectTransportFailure(ex) && !ct.IsCancellationRequested)
                             {
-                                // A failed handshake has no published socket for the receive loop to retire.
-                                List<CancellationTokenSource>? toCancel = null;
+                                // No socket has been published. Abort this capture's unsent frames and
+                                // preallocated segments, without resetting a newer, independent phrase.
                                 List<(string Uid, SpeechDiscardReason Reason)>? lost = null;
                                 lock (_stateLock)
                                 {
-                                    if (_socket is null && _connectionGeneration == startConnectionGen &&
-                                        _audioBufferClearEpoch == startClearEpoch && _activeDirectUtteranceId == currentTelemetryUid)
-                                        ClearCommitTrackingStateLocked(ref toCancel, ref lost, SpeechDiscardReason.Disconnected);
+                                    if (capture is not null && _socket is null && _connectionGeneration == startConnectionGen &&
+                                        _audioBufferClearEpoch == startClearEpoch)
+                                    {
+                                        capture.WakeFailed = true;
+                                        _continuationChains.RemoveAll(c => c.TelemetryUtteranceId == capture.Uid);
+                                        QueueDiscardLocked(ref lost, capture.Uid, SpeechDiscardReason.Disconnected);
+                                        if (_activeDirectCapture is null || _activeDirectCapture == capture)
+                                        {
+                                            vad.ResetAfterTransportLoss();
+                                            _activeShadow.Reset();
+                                            _activeDirectCapture = null;
+                                        }
+                                    }
                                 }
-                                CancelAllCts(toCancel);
                                 EmitDiscards(lost);
                                 throw;
                             }
@@ -1312,7 +1332,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         PartialASRShadowSnapshot preCommitSnapshot = new();
         SmartTurnShadowTelemetry? manualShadowTelemetry = null;
         string? shadowItemId = null;
-        string? committedTelemetryUid;
+        DirectCapture? capture;
         ChainPromotionDispatch? manualPromotion = null;
         (Guid ChainId, Guid Token, string UtteranceId)? manualFinalSeg = null;
         ulong startGen;
@@ -1322,6 +1342,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             if (_hybridVad is { IsDiscardingInterruptedSpeech: true })
                 return;
+            capture = _activeDirectCapture;
             startGen = _connectionGeneration;
             startClearEpoch = _audioBufferClearEpoch;
             int activeChainIdx = FindActiveContinuationChainIndexLocked();
@@ -1334,8 +1355,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 manualShadowTelemetry = _hybridVad.TakeShadowTelemetry(didResume: false);
                 _hybridVad.Reset();
                 _activeShadow.Reset();
-                committedTelemetryUid = _activeDirectUtteranceId;
-                _activeDirectUtteranceId = null;
+                _activeDirectCapture = null;
                 manualPromotion = PrepareChainPromotionLocked(
                     activeChainIdx,
                     stopLatencyMs,
@@ -1361,8 +1381,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 }
                 shadowItemId = _activeShadow.LatestItemId;
                 preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
-                committedTelemetryUid = _activeDirectUtteranceId;
-                _activeDirectUtteranceId = null;
+                _activeDirectCapture = null;
                 if (activeChainIdx >= 0)
                 {
                     var chain = _continuationChains[activeChainIdx];
@@ -1381,9 +1400,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
         try
         {
             if (manualShadowTelemetry is not null)
-                LogSmartTurnShadowTelemetry(manualShadowTelemetry, "manual_commit", committedTelemetryUid);
+                LogSmartTurnShadowTelemetry(manualShadowTelemetry, "manual_commit", capture?.Uid);
 
             await sendSlot.Previous.ConfigureAwait(false);
+            if (capture is { WakeFailed: true })
+                return;
             if (manualPromotion is { } promo)
             {
                 // PR #125 R1 P1 #5: Promoted Finalized chains are preserved across ClearAudioBufferAsync —
@@ -1419,7 +1440,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     stopLatencyMs,
                     smartTurnProbe: null,
                     shadowItemId,
-                    committedTelemetryUid,
+                    capture?.Uid,
                     commitReason: "manual",
                     ct).ConfigureAwait(false);
                 return;
@@ -1437,7 +1458,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 preferredItemId: shadowItemId,
                 ct,
                 startGen,
-                explicitUtteranceId: committedTelemetryUid).ConfigureAwait(false);
+                explicitUtteranceId: capture?.Uid).ConfigureAwait(false);
         }
         finally
         {
@@ -1496,12 +1517,12 @@ public sealed partial class PersistentVoiceClient : IDisposable
             _activeShadow.Reset();
 
             var cancelledChainUids = CancelAllActiveContinuationChainsLocked(SpeechDiscardReason.Cleared, ref toCancel, ref discards);
-            if (_activeDirectUtteranceId is not null && !cancelledChainUids.Contains(_activeDirectUtteranceId))
-                QueueDiscardLocked(ref discards, _activeDirectUtteranceId, SpeechDiscardReason.Cleared);
+            if (_activeDirectCapture is { } capture && !cancelledChainUids.Contains(capture.Uid))
+                QueueDiscardLocked(ref discards, capture.Uid, SpeechDiscardReason.Cleared);
             if (_currentAudioUtteranceId is not null && !cancelledChainUids.Contains(_currentAudioUtteranceId))
                 QueueDiscardLocked(ref discards, _currentAudioUtteranceId, SpeechDiscardReason.Cleared);
 
-            _activeDirectUtteranceId = null;
+            _activeDirectCapture = null;
             _currentAudioUtteranceId = null;
             _serverVadSpeechActive = false;
             _localAudioLoopSpeaking = false;
@@ -1572,8 +1593,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
             int activeChainIdx = FindActiveContinuationChainIndexLocked();
             if (decision.ShouldCommit)
             {
-                flushedTelemetryUid = _activeDirectUtteranceId;
-                _activeDirectUtteranceId = null;
+                flushedTelemetryUid = _activeDirectCapture?.Uid;
+                _activeDirectCapture = null;
                 if (decision.DidPromoteTentativeCommit)
                 {
                     _activeShadow.Reset();
@@ -1620,8 +1641,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
             else if (decision.ShouldClearBuffer)
             {
                 _activeShadow.Reset();
-                flushedTelemetryUid = _activeDirectUtteranceId;
-                _activeDirectUtteranceId = null;
+                flushedTelemetryUid = _activeDirectCapture?.Uid;
+                _activeDirectCapture = null;
                 if (activeChainIdx >= 0)
                 {
                     var nc = _continuationChains[activeChainIdx];
@@ -2753,7 +2774,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private static async Task PerformHandshakeAsync(IVoiceSocketAdapter socket, CancellationToken ct)
     {
         string? createdText = await socket.ReceiveTextAsync(ct).ConfigureAwait(false)
-            ?? throw new AssistantException("语音连接在握手阶段意外关闭。");
+            ?? throw new WebSocketException(WebSocketError.ConnectionClosedPrematurely, "语音连接在握手阶段意外关闭。");
 
         using (var createdDoc = JsonDocument.Parse(createdText))
         {
@@ -2782,7 +2803,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         await socket.SendTextAsync(sessionUpdateJson, ct).ConfigureAwait(false);
 
         string? updatedText = await socket.ReceiveTextAsync(ct).ConfigureAwait(false)
-            ?? throw new AssistantException("语音连接在等待 session.updated 时关闭。");
+            ?? throw new WebSocketException(WebSocketError.ConnectionClosedPrematurely, "语音连接在等待 session.updated 时关闭。");
 
         using var updatedDoc = JsonDocument.Parse(updatedText);
         var root = updatedDoc.RootElement;
@@ -2932,10 +2953,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 if (IsEventGenerationStaleLocked(eventGeneration) || _hybridVad is { IsDiscardingInterruptedSpeech: true })
                     return false;
                 utteranceId = _telemetry.AllocateUtteranceId();
-                if (!string.IsNullOrWhiteSpace(_activeDirectUtteranceId))
-                    QueueDiscardLocked(ref startDiscards, _activeDirectUtteranceId, SpeechDiscardReason.Cleared);
+                if (_activeDirectCapture is { } previous)
+                    QueueDiscardLocked(ref startDiscards, previous.Uid, SpeechDiscardReason.Cleared);
                 _serverVadSpeechActive = true;
-                _activeDirectUtteranceId = utteranceId;
+                _activeDirectCapture = new(utteranceId);
                 _activeShadow.Reset();
                 _activeShadow.OnsetItemId = NormalizeItemId(GetString(root, "item_id"));
                 _activeShadow.RecordVoicedFrame(now);
@@ -2968,8 +2989,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 if (IsEventGenerationStaleLocked(eventGeneration) || _hybridVad is { IsDiscardingInterruptedSpeech: true })
                     return false;
                 _serverVadSpeechActive = false;
-                string? canonicalUid = _activeDirectUtteranceId;
-                _activeDirectUtteranceId = null;
+                string? canonicalUid = _activeDirectCapture?.Uid;
+                _activeDirectCapture = null;
                 string? serverItemId = rawServerItemId ?? _activeShadow.LatestItemId;
                 utteranceId = !string.IsNullOrWhiteSpace(canonicalUid)
                     ? canonicalUid
@@ -3983,11 +4004,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 SpeechDiscardReason.Cleared,
                 ref muteDeadlineCancels,
                 ref muteDiscards);
-            if (_activeDirectUtteranceId is not null)
+            if (_activeDirectCapture is { } capture)
             {
-                if (!cancelledChainUids.Contains(_activeDirectUtteranceId))
-                    QueueDiscardLocked(ref muteDiscards, _activeDirectUtteranceId, SpeechDiscardReason.Cleared);
-                _activeDirectUtteranceId = null;
+                if (!cancelledChainUids.Contains(capture.Uid))
+                    QueueDiscardLocked(ref muteDiscards, capture.Uid, SpeechDiscardReason.Cleared);
+                _activeDirectCapture = null;
             }
 
             // PR #125 R1/R2/R3 P1 #4: Reserve an ordered `input_audio_buffer.clear` on `_directSendTail`
@@ -4173,7 +4194,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         if (trimmed.Length == 0)
             return null;
 
-        string? canonicalId = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+        string? canonicalId = _activeDirectCapture?.Uid ?? _currentAudioUtteranceId;
         if (!string.IsNullOrWhiteSpace(canonicalId))
         {
             if (!string.IsNullOrWhiteSpace(itemId) && !string.Equals(itemId, canonicalId, StringComparison.Ordinal))
@@ -4805,9 +4826,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             unchecked { _audioBufferClearEpoch++; }
             if (FindActiveContinuationChainIndexLocked() < 0)
-                QueueDiscardLocked(ref discards, _activeDirectUtteranceId, SpeechDiscardReason.Disconnected);
+                QueueDiscardLocked(ref discards, _activeDirectCapture?.Uid, SpeechDiscardReason.Disconnected);
             vad.ResetAfterTransportLoss();
-            _activeDirectUtteranceId = null;
+            _activeDirectCapture = null;
         }
 
         // PR #125: Settle all continuation chains owned by `previousGen` so no pending chain orphans after stall recovery!
@@ -5090,7 +5111,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
     private bool HasAnyOlderPendingCommitSlotLocked()
     {
-        string? activeUid = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+        string? activeUid = _activeDirectCapture?.Uid ?? _currentAudioUtteranceId;
         if (_activeStreamingUtterance is not null && PendingLiveAcksLocked().Any())
             return true;
         if (_pendingCommitSlots.Count > 0)
@@ -5118,7 +5139,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
     private bool IsPartialBelongingToOlderPendingCommitLocked(string? eventItemId)
     {
-        string? activeUid = _activeDirectUtteranceId ?? _currentAudioUtteranceId;
+        string? activeUid = _activeDirectCapture?.Uid ?? _currentAudioUtteranceId;
         // PR #120 Round-3 P1: When an older utterance is still awaiting commit ACK / unbound while a newer
         // utterance is speaking, an anonymous partial (`eventItemId` missing) is genuinely ambiguous and MUST
         // NEVER enter shadow, associate with the newer utterance, borrow its live RMS, or trigger partial brake!
@@ -5205,12 +5226,12 @@ public sealed partial class PersistentVoiceClient : IDisposable
             }
         }
         _continuationChains.Clear();
-        if (!string.IsNullOrEmpty(_activeDirectUtteranceId) &&
+        if (_activeDirectCapture is { } capture &&
             (string.IsNullOrEmpty(excludeRetryingUid) ||
-             !string.Equals(_activeDirectUtteranceId, excludeRetryingUid, StringComparison.Ordinal)) &&
-            notifiedUids.Add(_activeDirectUtteranceId))
+             !string.Equals(capture.Uid, excludeRetryingUid, StringComparison.Ordinal)) &&
+            notifiedUids.Add(capture.Uid))
         {
-            QueueDiscardLocked(ref discards, _activeDirectUtteranceId, reason);
+            QueueDiscardLocked(ref discards, capture.Uid, reason);
         }
         _pendingCommitSlots.Clear();
         _committedItemIds.Clear();
@@ -5232,7 +5253,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         _utteranceAliasOrder.Clear();
         _lastSpeechStoppedPartials.Clear();
         _lastSpeechStoppedPartialOrder.Clear();
-        _activeDirectUtteranceId = null;
+        _activeDirectCapture = null;
         _lastSpeechStoppedItemId = null;
         _activeShadow.Reset();
         _lastCommittedItemId = null;
@@ -5248,7 +5269,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
     {
         if (_turnDetectionMode == AzureTurnDetectionMode.ClientEnergyVad &&
             _hybridVad is { IsSpeaking: true } &&
-            !string.IsNullOrWhiteSpace(_activeDirectUtteranceId))
+            _activeDirectCapture is not null)
         {
             return _hybridVad.CurrentUtteranceMetrics;
         }
@@ -5457,7 +5478,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             if (_connectionGeneration != expectedGeneration)
                 return;
-            // PR #113 Round-1 P1 #2: NEVER re-read _activeDirectUtteranceId here (all callers freeze & release
+            // PR #113 Round-1 P1 #2: NEVER re-read _activeDirectCapture here (all callers freeze & release
             // their UID before await so a concurrent next utterance's UID can never be stolen!).
             utteranceId = !string.IsNullOrWhiteSpace(explicitUtteranceId)
                 ? explicitUtteranceId.Trim()
