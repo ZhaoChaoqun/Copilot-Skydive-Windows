@@ -736,6 +736,18 @@ public sealed partial class AgentSession
                     onsetBusyTurnEpoch = TurnEpoch;
             }
             shouldHoldCommit = turnBusy;
+            if (turnBusy && !_options.PushToTalkEnabled && !string.IsNullOrEmpty(assignedTelemetryUid) && onsetBusyTurnEpoch is { } busyOnsetEpoch)
+            {
+                // PR #170 R3 P1 #1: Register commit barrier + follow-up speech tracking atomically BEFORE
+                // releasing _voiceStateGate so a concurrent speculative promotion can never advance TurnEpoch first!
+                HoldVoiceCommit(
+                    assignedTelemetryUid,
+                    timeoutSeconds: 90.0,
+                    requireVoiceSessionActive: true,
+                    expectedVoiceGeneration: onsetVoiceGen,
+                    expectedTurnEpoch: busyOnsetEpoch,
+                    recordFollowUpSpeech: true);
+            }
             if (turnBusy)
             {
                 _cloudDecision?.Reset();
@@ -792,17 +804,6 @@ public sealed partial class AgentSession
                 _activeVoiceTelemetryUtteranceId = assignedTelemetryUid;
                 _transcriptBuffer = string.Empty;
             }
-        }
-
-        if (shouldHoldCommit && !_options.PushToTalkEnabled && !string.IsNullOrEmpty(assignedTelemetryUid) && onsetBusyTurnEpoch is { } busyOnsetEpoch)
-        {
-            HoldVoiceCommit(
-                assignedTelemetryUid,
-                timeoutSeconds: 90.0,
-                requireVoiceSessionActive: true,
-                expectedVoiceGeneration: onsetVoiceGen,
-                expectedTurnEpoch: busyOnsetEpoch,
-                recordFollowUpSpeech: true);
         }
 
         if (!string.IsNullOrEmpty(assignedTelemetryUid))
@@ -1256,6 +1257,22 @@ public sealed partial class AgentSession
                     else
                         _cloudDecision?.Stop(normalizedItemId, allowSalvage: shouldTransition && effectivePartial.Length > 0);
                 }
+
+                // PR #120 + PR #170 R3 P1 #1: Refresh commit barrier deadline AND track follow-up speech atomically
+                // BEFORE releasing _voiceStateGate so a concurrent speculative promotion cannot advance TurnEpoch first!
+                if (!shouldTransition && !string.IsNullOrEmpty(stoppedTelemetryUid) && stoppedBusyTurnEpoch is { } busyStopEpoch)
+                {
+                    double holdTimeout = double.IsFinite(SpeechStoppedFinalTimeoutSeconds) && SpeechStoppedFinalTimeoutSeconds > 0.0
+                        ? SpeechStoppedFinalTimeoutSeconds
+                        : 35.0;
+                    HoldVoiceCommit(
+                        stoppedTelemetryUid,
+                        holdTimeout,
+                        requireVoiceSessionActive: true,
+                        expectedVoiceGeneration: stoppedVoiceGen,
+                        expectedTurnEpoch: busyStopEpoch,
+                        recordFollowUpSpeech: true);
+                }
             }
         }
 
@@ -1276,24 +1293,7 @@ public sealed partial class AgentSession
         }
 
         if (!shouldTransition)
-        {
-            // PR #120 + PR #170 R2 P1 #3: Atomically refresh commit barrier deadline AND track follow-up speech
-            // scoped to exact (stoppedVoiceGen, stoppedBusyTurnEpoch)!
-            if (!string.IsNullOrEmpty(stoppedTelemetryUid) && stoppedBusyTurnEpoch is { } busyStopEpoch)
-            {
-                double holdTimeout = double.IsFinite(SpeechStoppedFinalTimeoutSeconds) && SpeechStoppedFinalTimeoutSeconds > 0.0
-                    ? SpeechStoppedFinalTimeoutSeconds
-                    : 35.0;
-                HoldVoiceCommit(
-                    stoppedTelemetryUid,
-                    holdTimeout,
-                    requireVoiceSessionActive: true,
-                    expectedVoiceGeneration: stoppedVoiceGen,
-                    expectedTurnEpoch: busyStopEpoch,
-                    recordFollowUpSpeech: true);
-            }
             return;
-        }
 
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = _monotonicNowProvider();

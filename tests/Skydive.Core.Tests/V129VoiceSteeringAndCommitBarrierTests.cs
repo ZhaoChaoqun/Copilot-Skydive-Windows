@@ -3234,6 +3234,57 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
             check(blockedAfterPreSampleRevoke && preSampleSteerClean && fallbackCancelledOnRevoke && staleEpochRejected && stalePidDropped,
                 $"v1.58 R2 P1/P2 hardening: pre-sample control revoke blocks dispatch, pre-sample steering yields cleanly, fallback WaitForEarlyExit cancels on revoke, stale epoch hold rejected, and OFF->ON drops stale PID baseline (ctl={blockedAfterPreSampleRevoke}, steer={preSampleSteerClean}, fb={fallbackCancelledOnRevoke}, epoch={staleEpochRejected}, pid={stalePidDropped})");
+
+            // 9. Round-3 P1/P2 Hardening:
+            //    (a) Fallback WaitForEarlyExitAsync returning normally AFTER ScreenAccessEnabled=false STILL waits remaining duration literally!
+            //    (b) ScreenAccessEnabled=false inside sleep.executed telemetry callback prevents archiving/saving settledFrame!
+            var desktopFbNorm = new SteeringTestDesktop { ObserverReady = true, StreamThumbSample = null };
+            AgentSession? sFbNormRef = null;
+            var sleepEventsFbNorm = new List<IReadOnlyDictionary<string, object?>>();
+            var telFbNorm = new SteeringTestTelemetry
+            {
+                OnEvent = (ev, f) => { if (ev == "sleep.executed" && f is not null) sleepEventsFbNorm.Add(f); }
+            };
+            desktopFbNorm.CustomWaitForEarlyExit = (_, _) =>
+            {
+                // Revoke screen access and return early WITHOUT throwing OCE!
+                sFbNormRef!.ScreenAccessEnabled = false;
+                return Task.FromResult((new CapturedFrame(1, DateTimeOffset.UtcNow, [0xFF, 0xD8, 0xFF, 0xD9], 1000, 500, new PixelRect(0, 0, 1000, 500), 1, 1001, "TestApp", "TestWin"), true, true));
+            };
+            var modelFbNorm = new SteeringTestModel(
+                (_, _) => Task.FromResult("sleep 520\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionFbNorm = CreateSession(modelFbNorm, desktopFbNorm, captureOnStart: true, telemetry: telFbNorm);
+            sFbNormRef = sessionFbNorm;
+            var swFbNorm = System.Diagnostics.Stopwatch.StartNew();
+            _ = await sessionFbNorm.SubmitTurnAsync("Fallback normal return after revoke", false).WaitAsync(TimeSpan.FromSeconds(3));
+            swFbNorm.Stop();
+            bool normalRevokeWaitedFull = swFbNorm.ElapsedMilliseconds >= 450 &&
+                                          sleepEventsFbNorm.Count == 1 &&
+                                          sleepEventsFbNorm[0].GetValueOrDefault("early_exited") is false;
+
+            var desktopCbRev = new SteeringTestDesktop { ObserverReady = true, StreamThumbSample = null };
+            AgentSession? sCbRevRef = null;
+            int savedSleepFrames = 0;
+            var telCbRev = new SteeringTestTelemetry();
+            telCbRev.OnEvent = (ev, _) =>
+            {
+                if (ev == "sleep.executed")
+                    sCbRevRef!.ScreenAccessEnabled = false;
+            };
+            telCbRev.OnSaveFrame = (_, label) => { if (label == "sleep") savedSleepFrames++; };
+            desktopCbRev.CustomWaitForEarlyExit = (_, _) => Task.FromResult((
+                new CapturedFrame(1, DateTimeOffset.UtcNow, [0xFF, 0xD8, 0xFF, 0xD9], 1000, 500, new PixelRect(0, 0, 1000, 500), 1, 1001, "TestApp", "TestWin"), true, true));
+            var modelCbRev = new SteeringTestModel(
+                (_, _) => Task.FromResult("sleep 520\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionCbRev = CreateSession(modelCbRev, desktopCbRev, captureOnStart: true, telemetry: telCbRev);
+            sCbRevRef = sessionCbRev;
+            _ = await sessionCbRev.SubmitTurnAsync("Revoke during sleep.executed telemetry", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool noArchiveAfterCallbackRevoke = savedSleepFrames == 0;
+
+            check(normalRevokeWaitedFull && noArchiveAfterCallbackRevoke,
+                $"v1.58 R3 P1/P2 hardening: fallback normal return after revoke waits remaining sleep literally ({swFbNorm.ElapsedMilliseconds}ms) and revoke during sleep.executed skips frame archive (waited={normalRevokeWaitedFull}, noArchive={noArchiveAfterCallbackRevoke})");
         }
     }
 
@@ -4058,7 +4109,12 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 LastDecision = fields;
             OnEvent?.Invoke(eventType, fields);
         }
-        public string? SaveFrame(int turn, int step, string tag, byte[] jpeg) => null;
+        public Action<int, string>? OnSaveFrame { get; set; }
+        public string? SaveFrame(int turn, int step, string tag, byte[] jpeg)
+        {
+            OnSaveFrame?.Invoke(step, tag);
+            return null;
+        }
         public string? GenerateHtmlReport() => null;
         public string AllocateUtteranceId() => $"u{Interlocked.Increment(ref _u):000}";
     }

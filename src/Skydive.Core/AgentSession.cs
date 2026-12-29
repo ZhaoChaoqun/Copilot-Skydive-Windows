@@ -4143,6 +4143,14 @@ public sealed partial class AgentSession : IDisposable
                                     }
                                 }
 
+                                // PR #170 R3 P2 #4: If screen access was revoked even when WaitForEarlyExitAsync returned
+                                // normally (without throwing OCE), STILL wait the remaining sleep duration literally!
+                                if (!revokedDuringEarlyExit && !IsScreenAccessStillValid(earlyExitAccessRev))
+                                {
+                                    revokedDuringEarlyExit = true;
+                                    settledFrame = null;
+                                }
+
                                 if (revokedDuringEarlyExit)
                                 {
                                     int remainingMs = Math.Max(0, sleepMs - (int)Math.Floor(waitSw.Elapsed.TotalMilliseconds));
@@ -4168,9 +4176,11 @@ public sealed partial class AgentSession : IDisposable
                                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                                bool screenStillValid = !revokedDuringEarlyExit && settledFrame is not null && IsScreenAccessStillValid(earlyExitAccessRev);
                                 bool effectiveHard = sleepMs < EarlyExitWaitDetector.ActivationThresholdMs;
-                                bool earlyExited = screenStillValid && !effectiveHard && settled && waitSw.Elapsed.TotalMilliseconds < sleepMs - 20.0;
+                                bool earlyExited = !revokedDuringEarlyExit && settledFrame is not null &&
+                                                   IsScreenAccessStillValid(earlyExitAccessRev) &&
+                                                   !effectiveHard && settled &&
+                                                   waitSw.Elapsed.TotalMilliseconds < sleepMs - 20.0;
                                 sleepOutcome = new SleepExecutionOutcome(
                                     RequestedMs: sleepMs,
                                     ActualMs: waitSw.Elapsed.TotalMilliseconds,
@@ -4180,7 +4190,9 @@ public sealed partial class AgentSession : IDisposable
                                     ExitReason: earlyExited ? SleepExitReason.EarlyExit : SleepExitReason.Completed);
                                 _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
 
-                                if (screenStillValid)
+                                // PR #170 R3 P1 #3: Re-verify live screen-access revision AFTER telemetry callback
+                                // before updating activeFrame, archiving, or saving frame artifacts!
+                                if (!revokedDuringEarlyExit && settledFrame is not null && IsScreenAccessStillValid(earlyExitAccessRev))
                                 {
                                     activeFrame = FinalizeFrame(settledFrame!);
                                     SyncTransportPictureGeometryIfNeeded(activeFrame);
@@ -4555,6 +4567,14 @@ public sealed partial class AgentSession : IDisposable
                                             }
                                         }
                                         preActionSleepBaseline = new PreActionSleepBaseline(preActionPidForBaseline, preSample, preRev);
+                                    }
+
+                                    // PR #170 R3 P1 #2: Check pending steering yield right after async pre-action sampling
+                                    // returns normally (before guarded review-revision check can misclassify it as review.target_changed)!
+                                    if (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
+                                    {
+                                        dispatchYieldedToSteering = true;
+                                        break;
                                     }
 
                                     // PR #120 Round-1/2 P0/P1 + PR #165 R6 P1 #2: Re-verify permissions, speculative frame revision,
