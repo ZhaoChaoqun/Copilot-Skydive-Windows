@@ -388,7 +388,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         {
             return await InvokeOnUiAsync(() =>
             {
-                string id = EnsureCanvasOnUi().DrawShape(translated);
+                string id = EnsureCanvasOnUi().DrawShape(translated, ownerPid: ResolveDesktopOwnerPid());
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                 {
                     ok = true, tool = "draw_shape", id, kind = shape.Kind, group = shape.Group, points = mappedPoints.Count
@@ -410,6 +410,26 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             : Math.Clamp(DefaultStrokeSpeedPtPerSec, 1.0, 10_000.0);
         double speedPxPerSec = speedPtPerSec * dpiScale;
 
+        ShapeSceneItem? previous = null;
+        long cursorEpoch = Volatile.Read(ref _cursorDismissEpoch);
+        long clearEpoch = Volatile.Read(ref _desktopClearEpoch);
+        bool desktop = string.IsNullOrWhiteSpace(translated.CanvasId);
+        Task<bool> DrawFrame(DrawShapeAction frame, DesktopPixel tip) => InvokeOnUiAsync(() =>
+        {
+            if (_disposed || (desktop && Volatile.Read(ref _desktopClearEpoch) != clearEpoch))
+                return false;
+            bool first = previous is null;
+            int? owner = first ? ResolveDesktopOwnerPid() : previous!.OwnerPid;
+            previous = EnsureCanvasOnUi().DrawAnimationFrameOnUi(frame, previous, owner);
+            if (previous is null)
+                return false;
+            if (first)
+                PersistentVisualMutated?.Invoke(sourceCommand);
+            if (Volatile.Read(ref _cursorDismissEpoch) == cursorEpoch)
+                EnsureCursorOnUi().MoveToPixel(tip, clickPulse: false, cursorEpoch);
+            return true;
+        }, ct);
+
         if (isCircle)
         {
             var center = mappedPoints[0];
@@ -418,15 +438,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             double totalMs = Math.Clamp(circumference / speedPxPerSec * 1000.0, 80.0, 1500.0);
             int steps = Math.Clamp((int)Math.Round(totalMs / frameMs), 5, 60);
             string shapeId = string.IsNullOrWhiteSpace(translated.Id) ? $"shape-anim-{Guid.NewGuid():N}"[..18] : translated.Id.Trim();
-            long animCursorEpoch = Volatile.Read(ref _cursorDismissEpoch);
-            bool isDesktopScoped = string.IsNullOrWhiteSpace(translated.CanvasId);
-            long startDesktopClearEpoch = Volatile.Read(ref _desktopClearEpoch);
-
             for (int step = 1; step <= steps; step++)
             {
                 ct.ThrowIfCancellationRequested();
-                if (isDesktopScoped && Volatile.Read(ref _desktopClearEpoch) != startDesktopClearEpoch)
-                    break;
                 double progress = step / (double)steps;
                 double sweepDeg = 360.0 * progress;
                 double rad = (sweepDeg - 90.0) * Math.PI / 180.0;
@@ -438,17 +452,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     ? translated with { Id = shapeId }
                     : translated with { Id = shapeId, Kind = "arc", StartAngle = -90.0, EndAngle = -90.0 + sweepDeg };
 
-                bool pushUndo = step == 1;
-                await InvokeOnUiAsync(() =>
-                {
-                    if (_disposed) return;
-                    if (isDesktopScoped && Volatile.Read(ref _desktopClearEpoch) != startDesktopClearEpoch) return;
-                    EnsureCanvasOnUi().DrawShape(frameAction, pushUndo);
-                    if (step == 1)
-                        PersistentVisualMutated?.Invoke(sourceCommand);
-                    if (Volatile.Read(ref _cursorDismissEpoch) == animCursorEpoch)
-                        EnsureCursorOnUi().MoveToPixel(nib, clickPulse: false, animCursorEpoch);
-                }, ct).ConfigureAwait(false);
+                if (!await DrawFrame(frameAction, nib).ConfigureAwait(false))
+                    break;
 
                 if (step < steps)
                     await Task.Delay((int)frameMs, ct).ConfigureAwait(false);
@@ -476,7 +481,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         {
             return await InvokeOnUiAsync(() =>
             {
-                string id = EnsureCanvasOnUi().DrawShape(translated);
+                string id = EnsureCanvasOnUi().DrawShape(translated, ownerPid: ResolveDesktopOwnerPid());
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                 {
                     ok = true, tool = "draw_shape", id, kind = shape.Kind, group = shape.Group, points = mappedPoints.Count
@@ -490,30 +495,15 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             ? (ShapeSceneItem.IsPenKind(kind) ? $"ink_{Guid.NewGuid():N}"[..12] : $"shape-anim-{Guid.NewGuid():N}"[..18])
             : translated.Id.Trim();
 
-        long pathCursorEpoch = Volatile.Read(ref _cursorDismissEpoch);
-        bool pathDesktopScoped = string.IsNullOrWhiteSpace(translated.CanvasId);
-        long pathDesktopClearEpoch = Volatile.Read(ref _desktopClearEpoch);
         for (int step = 1; step <= totalSteps; step++)
         {
             ct.ThrowIfCancellationRequested();
-            if (pathDesktopScoped && Volatile.Read(ref _desktopClearEpoch) != pathDesktopClearEpoch)
-                break;
             double targetDist = totalLength * (step / (double)totalSteps);
             var partial = SamplePathPrefix(mappedPoints, segLengths, targetDist, out var tip);
             var partialAction = translated with { Id = assignedId, Points = partial };
             var tipPixel = new DesktopPixel((int)Math.Round(tip.X), (int)Math.Round(tip.Y));
-            bool pushUndo = step == 1;
-
-            await InvokeOnUiAsync(() =>
-            {
-                if (_disposed) return;
-                if (pathDesktopScoped && Volatile.Read(ref _desktopClearEpoch) != pathDesktopClearEpoch) return;
-                EnsureCanvasOnUi().DrawShape(partialAction, pushUndo);
-                if (step == 1)
-                    PersistentVisualMutated?.Invoke(sourceCommand);
-                if (Volatile.Read(ref _cursorDismissEpoch) == pathCursorEpoch)
-                    EnsureCursorOnUi().MoveToPixel(tipPixel, clickPulse: false, pathCursorEpoch);
-            }, ct).ConfigureAwait(false);
+            if (!await DrawFrame(partialAction, tipPixel).ConfigureAwait(false))
+                break;
 
             if (step < totalSteps)
                 await Task.Delay((int)frameMs, ct).ConfigureAwait(false);
@@ -1250,7 +1240,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 var p1 = MapPoint(highlight.X1, highlight.Y1, map);
                 var p2 = MapPoint(highlight.X2, highlight.Y2, map);
                 var translated = highlight with { X1 = p1.X, Y1 = p1.Y, X2 = p2.X, Y2 = p2.Y };
-                string id = EnsureCanvasOnUi().AddHighlight(translated);
+                string id = EnsureCanvasOnUi().AddHighlight(translated, ResolveDesktopOwnerPid());
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                 {
                     ok = true,
@@ -1271,7 +1261,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
             case ShowCardAction card:
             {
-                string id = EnsureCanvasOnUi().ShowCard(card);
+                string id = EnsureCanvasOnUi().ShowCard(card, ResolveDesktopOwnerPid());
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "show_card", id }));
             }
 
@@ -1299,7 +1289,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         Color: inkBg.Color,
                         Size: inkBg.Size,
                         Speed: inkBg.Speed,
-                        CanvasId: bgCanvasId));
+                        CanvasId: bgCanvasId,
+                        OwnerPid: bgCanvasId is null && inkBg.Gesture == InkGestureKind.Down ? ResolveDesktopOwnerPid() : null));
                     var strokeToProject = outcome.CommittedStroke ?? outcome.ActiveStroke;
                     if (strokeToProject is not null && strokeToProject.Points.Count > 0)
                     {
@@ -1312,7 +1303,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                             Id: strokeToProject.Id,
                             Group: strokeToProject.Group,
                             CanvasId: strokeToProject.CanvasId);
-                        EnsureCanvasOnUi().DrawShape(shapeAction, pushUndo: outcome.CommittedStroke is not null, isPreview: outcome.CommittedStroke is null);
+                        EnsureCanvasOnUi().ProjectStrokeOnUi(shapeAction, strokeToProject, outcome.CommittedStroke is not null);
                     }
                     return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                     {
@@ -1368,7 +1359,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     // PR #108: Resolve spatial canvas ownership ONCE before calling InkLayerEngine so
                     // active gestures migrate and clear identically in both InkLayerEngine and DesktopCanvasWindow!
                     string? resolvedCanvasId = !string.IsNullOrWhiteSpace(shape.CanvasId) ? shape.CanvasId.Trim() : null;
-                    if (resolvedCanvasId is null && inkPoints.Count > 0 && inkPoints[0].IsAbsolute && _canvas is { } existingCanvas)
+                    if (shape.Gesture == InkGestureKind.Down && resolvedCanvasId is null &&
+                        inkPoints.Count > 0 && inkPoints[0].IsAbsolute && _canvas is { } existingCanvas)
                     {
                         var firstPhys = MapPoint(inkPoints[0].X, inkPoints[0].Y, map);
                         resolvedCanvasId = existingCanvas.FindEnclosingCanvasId(firstPhys.X, firstPhys.Y);
@@ -1383,7 +1375,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         Speed: shape.Speed,
                         Id: shape.Id,
                         Group: shape.Group,
-                        CanvasId: resolvedCanvasId));
+                        CanvasId: resolvedCanvasId,
+                        OwnerPid: resolvedCanvasId is null && shape.Gesture == InkGestureKind.Down ? ResolveDesktopOwnerPid() : null));
 
                     var stroke = outcome.CommittedStroke ?? outcome.ActiveStroke;
                     string? projectedId = stroke?.Id;
@@ -1403,7 +1396,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                             Group: stroke.Group,
                             CanvasId: stroke.CanvasId,
                             Speed: stroke.Speed);
-                        projectedId = EnsureCanvasOnUi().DrawShape(translatedStroke, pushUndo: outcome.CommittedStroke is not null, isPreview: outcome.CommittedStroke is null);
+                        projectedId = EnsureCanvasOnUi().ProjectStrokeOnUi(translatedStroke, stroke, outcome.CommittedStroke is not null);
                     }
 
                     return ToolExecutionResult.Success(JsonSerializer.Serialize(new
@@ -1424,7 +1417,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
                 double? mappedRadius = shape.Radius.HasValue ? MapScalarLength(shape.Radius.Value, map) : null;
                 var translated = shape with { Points = mappedPoints, Radius = mappedRadius };
-                string id = EnsureCanvasOnUi().DrawShape(translated);
+                string id = EnsureCanvasOnUi().DrawShape(translated, ownerPid: ResolveDesktopOwnerPid());
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                 {
                     ok = true,
@@ -1632,6 +1625,25 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "undo_shape", undone }));
             }
 
+            case ClearOverlayAction { TargetId: { } id } item:
+            {
+                string? board = item.CanvasId;
+                int removed = 0;
+                if (board is null || _canvas?.GetOpenCanvasIds().Contains(board) == true)
+                {
+                    int? owner = board is null ? ResolveDesktopOwnerPid() : null;
+                    bool stroke = _inkLayer.RemoveStrokeById(id, board, owner);
+                    removed = _canvas?.ClearByIdOnUi(id, board, owner) ?? 0;
+                    if (stroke && removed == 0)
+                        removed = 1;
+                }
+                return ToolExecutionResult.Success(JsonSerializer.Serialize(new
+                {
+                    ok = true, tool = "clear_overlay", scope = item.Scope, id, canvas = board, removed,
+                    reason = removed == 0 ? "annotation_not_found" : null
+                }));
+            }
+
             case ClearOverlayAction clear:
             {
                 int removed;
@@ -1815,7 +1827,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             desktopHeight: map?.DesktopHeight ?? picH,
             isStreaming: isStreaming,
             persistentName: persistentName,
-            hasAutoContrast: autoContrast);
+            hasAutoContrast: autoContrast,
+            inkId: stream?.Id);
         return ToolExecutionResult.Success(JsonSerializer.Serialize(new
         {
             ok = true,
@@ -1851,7 +1864,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             canvas.LabelDismissedWithSourceAndDisplay += OnCanvasLabelDismissedWithSourceAndDisplay;
             canvas.PlatterDismissed += OnCanvasPlatterDismissed;
             canvas.InkTextsRemoved += (display, canvasId, ids) =>
-                _inkLayer.RemoveTextsBySyncIds(ids, display, exactDisplayMatch: canvasId is null, canvasId: canvasId);
+                _inkLayer.RemoveTextsById(ids, display, canvasId);
             canvas.DesktopStrokesRemoved += (display, ids) =>
                 _inkLayer.RemoveStrokesById(ids, display, desktopOnly: true, exactDisplayMatch: true);
             canvas.StreamingInkTextDismissed += id => StreamingInkTextDismissed?.Invoke(id);

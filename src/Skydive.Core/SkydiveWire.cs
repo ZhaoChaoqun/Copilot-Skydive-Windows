@@ -208,7 +208,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (enabled.Contains("label"))
         {
             sb.AppendLine("- label X,Y [color ...] [style ...] [size N] [emphasized] [bg=off|glass|dark|white|<color>] [id ...] [canvas ...] : TEXT  (use \\n for line breaks and \\\\ for literal backslashes such as Windows paths)");
-            sb.AppendLine("- ink text1 [COLOR] [SIZE] X,Y:TEXT  (auto fit-content pill; use \\n for line breaks and \\\\ for literal backslashes such as Windows paths; match pill contrast to backdrop: `ink text1 black` for white pill on dark windows, `ink text1 white` for black pill on light windows; `ink bg on [COLOR]` / `ink bg off` tints or hides the per-label pill)");
+            sb.AppendLine("- ink text1 [COLOR] [SIZE] X,Y [id NAME]:TEXT  (unnamed pills expire next turn; named pills persist. Use \\n for line breaks and \\\\ for literal backslashes such as Windows paths; match pill contrast to backdrop: `ink text1 black` for white pill on dark windows, `ink text1 white` for black pill on light windows; `ink bg on [COLOR]` / `ink bg off` tints or hides the per-label pill)");
         }
         if (enabled.Contains("clear_labels"))
             sb.AppendLine("- clear_labels");
@@ -227,6 +227,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             sb.AppendLine("- move_shapes dx dy [group] | scale_shapes factor [dx dy group] | copy_shapes [group] | paste_shapes [x y] | undo_shape");
         if (enabled.Contains("clear") || enabled.Contains("clear_annotations") || enabled.Contains("clear_shapes"))
             sb.AppendLine("- clear [all|shapes|labels|platters|canvases|<id|group>] | clear_annotations | clear_shapes. Bare `clear` targets only the current desktop; `clear all` also removes other displays' annotations and floating canvases.");
+        if (enabled.Contains("clear"))
+            sb.AppendLine("- Prefer `clear id NAME [canvas CID]` to remove one annotation by literal ID, not its group. Use stable IDs (1..64 ASCII letters, digits, _ or -). `canvas CID clear id NAME` removes one item; `canvas clear id CID` empties the entire board.");
         if (enabled.Contains("style_answer"))
             sb.AppendLine("- style_answer [color=...] [size=N] [scale=N] [bold] [reset]");
 
@@ -456,8 +458,9 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (trimmedStart[0] == '{')
         {
             var structured = ParseAppActionJson(trimmedStart, lineIndex);
-            if (structured.Action is not TextAction)
-                throw new AssistantException("Only a text payload may use JSON in a Wire reply.");
+            if (structured.Action is not (TextAction or ClearOverlayAction { TargetId: not null }) ||
+                trimmedStart.IndexOfAny(['\r', '\n']) >= 0)
+                throw new AssistantException("Only one-line text and clear-by-ID payloads may use JSON in a Wire reply.");
             return structured;
         }
 
@@ -535,8 +538,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             "copy_shapes" => new WireCommand(lineIndex, line, "copy_shapes", ParseCopyShapes(rest)),
             "paste_shapes" => new WireCommand(lineIndex, line, "paste_shapes", ParsePasteShapes(rest)),
             "undo_shape" => new WireCommand(lineIndex, line, "undo_shape", ParseNoArgs(line, "undo_shape", static () => new UndoShapeAction())),
-            "clear" => new WireCommand(lineIndex, line, "clear", ParseClear(line)),
-            "annotations.clear" => new WireCommand(lineIndex, line, "clear", ParseNoArgs(line, "annotations.clear", static () => new ClearOverlayAction(ActiveDesktopOnly: true))),
+            "clear" or "annotations.clear" => new WireCommand(lineIndex, line, "clear", ParseClear(rest, allowScope: verb == "clear")),
             "clear_annotations" => new WireCommand(lineIndex, line, "clear_annotations", ParseNoArgs(line, "clear_annotations", static () => new ClearOverlayAction("annotations", ActiveDesktopOnly: true))),
             "clear_shapes" => new WireCommand(lineIndex, line, "clear_shapes", ParseNoArgs(line, "clear_shapes", static () => new ClearOverlayAction("shapes"))),
             "style_answer" => new WireCommand(lineIndex, line, "style_answer", ParseStyleAnswer(rest)),
@@ -1153,6 +1155,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             "move" => "Use move X,Y [SPEED] or move X Y [SPEED].",
             "click" => "Use move X,Y first, then click [left|right|middle] with NO coordinates.",
             "text" => TextUsage,
+            "clear" or "annotations.clear" => "Use clear id NAME [canvas CID] to remove one annotation. Bare clear clears the current desktop.",
             "label" => "Use label X,Y [color] [size N] [bg=dark|glass|off] : TEXT.",
             "circle" => "Use circle cx cy r [color=C] [fill=C] [w=N].",
             "rect" or "box" or "fill" => "Use rect x1,y1,x2,y2 [color=C] [fill=C] [w=N].",
@@ -1690,6 +1693,32 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string command = (cmdProp.GetString() ?? string.Empty).Trim().ToLowerInvariant();
         switch (command)
         {
+            case "clear":
+            case "annotations.clear":
+            {
+                string? id = null, canvas = null;
+                foreach (var field in obj.EnumerateObject())
+                {
+                    if (field.Name == "command")
+                        continue;
+                    if (field.Value.ValueKind != JsonValueKind.String)
+                        throw new AssistantException("Clear selectors must be strings.");
+                    string value = WireId.Normalize(field.Value.GetString()!.Trim());
+                    switch (field.Name)
+                    {
+                        case "id": id = value; break;
+                        case "canvas" or "canvas_id" or "canvasID" when canvas is null || canvas == value:
+                            canvas = value;
+                            break;
+                        default: throw new AssistantException("Unknown or conflicting clear selector.");
+                    }
+                }
+                if (id is null && canvas is not null)
+                    return new WireCommand(lineIndex, json, "canvas", new CanvasAction("clear", canvas, ExplicitId: true));
+                return new WireCommand(lineIndex, json, "clear",
+                    id is null ? new ClearOverlayAction(ActiveDesktopOnly: true) : ClearOverlayAction.ById(id, canvas));
+            }
+
             case "text":
             {
                 if (json.IndexOfAny(['\r', '\n']) >= 0 || obj.EnumerateObject().Count() != 2 ||
@@ -2693,6 +2722,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             {
                 string id = tokens[1].Text;
                 bool explicitId = tokens[1].WasQuoted;
+                if (op == "clear" && !explicitId && id.Equals("id", StringComparison.OrdinalIgnoreCase))
+                    throw new AssistantException("canvas clear id requires a canvas ID.");
                 if (!tokens[1].WasQuoted && id.StartsWith("id=", StringComparison.OrdinalIgnoreCase))
                 {
                     id = UnquoteValueIfNeeded(id[3..]);
@@ -2831,6 +2862,11 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 throw new AssistantException("canvas resize requires finite positive width and height.");
             return new WireCommand(lineIndex, line, "canvas", new CanvasAction("resize", Id: resizeId, Width: rw, Height: rh));
         }
+
+        if (op != "open" && tokens.Count == 4 && tokens.All(t => !t.WasQuoted) &&
+            tokens[1].Text.Equals("clear", StringComparison.OrdinalIgnoreCase) &&
+            tokens[2].Text.Equals("id", StringComparison.OrdinalIgnoreCase))
+            return new WireCommand(lineIndex, line, "clear", ClearOverlayAction.ById(tokens[3].Text, tokens[0].Text));
 
         if (op != "open")
             throw new AssistantException($"Unknown canvas operation '{op}'.");
@@ -3046,15 +3082,29 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         throw new AssistantException("paste_shapes accepts optional x y or x,y.");
     }
 
-    private static ClearOverlayAction ParseClear(string line)
+    private static ClearOverlayAction ParseClear(string rest, bool allowScope)
     {
-        string[] tokens = SplitWhitespace(line);
-        if (tokens.Length == 1)
+        if (rest.Length == 0)
             return new ClearOverlayAction(ActiveDesktopOnly: true);
-        if (tokens.Length == 2)
-            return new ClearOverlayAction(RequireNonEmpty(tokens[1], "clear scope"));
 
-        throw new AssistantException("clear accepts at most one scope or id/group argument.");
+        var tokens = TokenizeRespectingQuotes(rest);
+        if (allowScope && tokens is [{ WasQuoted: false, Text: var scope }] && !scope.Contains('=') &&
+            scope.ToLowerInvariant() is not ("id" or "canvas"))
+            return new ClearOverlayAction(scope);
+
+        string? id = null, canvas = null;
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            var (key, value, last) = ReadAttribute(tokens, i, "clear");
+            i = last;
+            switch (key)
+            {
+                case "id" when id is null: id = value; break;
+                case "canvas" when canvas is null: canvas = value; break;
+                default: throw new AssistantException("Expected clear id NAME [canvas CID].");
+            }
+        }
+        return ClearOverlayAction.ById(id ?? throw new AssistantException("Missing annotation ID."), canvas);
     }
 
     private static StyleAnswerAction ParseStyleAnswer(string rest)
@@ -4296,6 +4346,11 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
 
         if (SkydiveWireProtocol.TryParseLine(cleaned, out var command, out string? error))
         {
+            if (_pendingText is not null && cleaned.StartsWith('{') && command!.Action is ClearOverlayAction)
+            {
+                RejectText(emitted);
+                return;
+            }
             Accept(emitted, command!);
             return;
         }

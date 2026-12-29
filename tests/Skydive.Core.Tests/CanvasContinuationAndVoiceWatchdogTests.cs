@@ -16,6 +16,7 @@ public static class CanvasContinuationAndVoiceWatchdogTests
     {
         TestContinuation8LevelRules(check);
         TestCanvasWireSyntaxAndCoordinateValidation(check);
+        TestSelectiveClear(check);
         TestInkLayerCanvasClearCancelAndMigrate(check);
         await TestTerminationQueuedBlocksTrailingCommandsAndProseAsync(check);
         await TestSpeechStoppedWatchdogAndMuteGuardAsync(check);
@@ -124,6 +125,71 @@ public static class CanvasContinuationAndVoiceWatchdogTests
               hangup.Action is DoneAction &&
               rejectedNegativeResize && rejectedBadMove,
             "PR66: Wire parses canvas clear/focus/move/resize/rename & hangup while rejecting invalid geometry");
+    }
+
+    private static void TestSelectiveClear(Action<bool, string> check)
+    {
+        static WireCommand? Parse(string line) =>
+            SkydiveWireProtocol.TryParseLine(line, out var cmd, out _) ? cmd : null;
+        static WireCommand? Json(string payload)
+        {
+            try { return SkydiveWireProtocol.ParseAppActionJson(payload); }
+            catch (AssistantException) { return null; }
+        }
+
+        var desktop = Parse("clear id ALL");
+        var item = Parse("clear id All canvas Board_1");
+        check(desktop is { ToolName: "clear", Action: ClearOverlayAction } &&
+              desktop.Action != Parse("clear all")?.Action &&
+              desktop.Action == Parse("annotations.clear id all")?.Action &&
+              desktop.Action == Json("""{"command":"clear","id":" all "}""")?.Action &&
+              Parse("clear team")?.Action is ClearOverlayAction { Scope: "team" } &&
+              Parse("clear id " + new string('x', 64)) is not null,
+            "Literal names are case-insensitive, distinct from all/group scopes and accept the 64-character boundary");
+        check(item is { ToolName: "clear", Action: ClearOverlayAction } && item.Action != desktop?.Action &&
+              item.Action == Parse("canvas board_1 clear id all")?.Action &&
+              item.Action == Parse("annotations.clear canvas board_1 id all")?.Action &&
+              item.Action == Json("""{"command":"annotations.clear","canvas_id":"board_1","id":"ALL"}""")?.Action &&
+              Json("""{"command":"clear","canvasID":"Board_1"}""")?.Action is CanvasAction { Operation: "clear", Id: "board_1" },
+            "Both canvas item forms and structured selectors agree without turning whole-board clear into an item operation");
+
+        string[] invalid =
+        [
+            "clear id", "clear canvas", "clear canvas board", "clear id x canvas", "annotations.clear all",
+            "clear id x id y", "clear id x canvas a canvas b", "clear id x trailing", "clear id bad.name",
+            "clear id x canvas /", "clear id " + new string('x', 65), "clear id \u212A",
+            "canvas board clear id", "canvas board clear id x extra", "canvas a:b clear id x",
+            "canvas board clear id x!", "canvas clear id", "canvas clear clear id x"
+        ];
+        check(invalid.All(line => Parse(line) is null),
+            "Invalid or unfinished item selectors never become a desktop, board or group clear");
+        string[] badJson =
+        [
+            """{"command":"clear","id":null}""", """{"command":"annotations.clear","id":12}""",
+            """{"command":"clear","id":" "}""", """{"command":"clear","id":"x","canvas":""}""",
+            """{"command":"clear","id":"x","canvas":"a","canvasID":"b"}""",
+            """{"command":"clear","id":"x","id":"y"}""", """{"command":"clear","ID":"x"}""",
+            """{"command":"clear","canvas":"a","item":"x"}""", """{"command":"clear","canvas":"a b"}"""
+        ];
+        check(badJson.All(payload => Json(payload) is null),
+            "Null, conflicting, duplicate and misspelled JSON selectors cannot widen a clear");
+
+        var parser = new SkydiveWireStreamParser(resilient: true);
+        var commands = parser.Feed("text <<END_TEXT\nclear id all\nEND_TEXT\ncanvas board_1 clear id all\n" +
+            "{\"command\":\"clear\",\"id\":\"all\"}\n");
+        check(commands is [{ Action: TextAction { Literal: "clear id all" } }, { ToolName: "clear" }, { ToolName: "clear" }] &&
+              commands[1].Action == item?.Action && commands[2].Action == desktop?.Action &&
+              Parse("""{"command":"clear"}""") is null && Parse("""{"command":"clear","canvas":"board"}""") is null,
+            "Streaming wire preserves literal block contents and allows only targeted JSON clears, never a blanket clear");
+
+        bool Continues(string clear) => AgentSession.ShouldContinueAfterResponse(
+            [SkydiveWireProtocol.ParseLine("ink pen down 10,20 id=All canvas=board_1"),
+             SkydiveWireProtocol.ParseLine("ink pen move 30,40"), SkydiveWireProtocol.ParseLine(clear),
+             SkydiveWireProtocol.ParseLine("ink text1 100,120:Ready")],
+            SkydiveWireProtocol.Default, anyFailed: false, batchTruncated: false);
+        check(Continues("clear id all") && Continues("canvas board_1 clear id other") &&
+              !Continues("canvas board_1 clear id all"),
+            "A targeted clear closes only its own open gesture for response continuation");
     }
 
     private static void TestInkLayerCanvasClearCancelAndMigrate(Action<bool, string> check)

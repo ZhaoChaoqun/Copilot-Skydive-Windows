@@ -69,6 +69,16 @@ public sealed record ArchivedFrameInfo(
 // Strongly typed Skydive-Wire v1 command payloads aligned with macOS HEAD (a09e158 + 1e46cd8 + cd380d0).
 public abstract record WireAction;
 
+internal static class WireId
+{
+    public static bool IsValid(string? value) =>
+        value is { Length: > 0 and <= 64 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
+
+    public static string Normalize(string value) => IsValid(value)
+        ? value.ToLowerInvariant()
+        : throw new AssistantException("Expected an ID of 1..64 ASCII letters, digits, underscores or hyphens.");
+}
+
 public sealed record MoveAction(double X, double Y, bool RelativeX, bool RelativeY, bool Normalized, double? Speed = null) : WireAction;
 public sealed record ClickAction(string Button = "left") : WireAction;
 public sealed record HoldAction(string Target, double? X = null, double? Y = null, bool RelativeX = false, bool RelativeY = false) : WireAction;
@@ -223,7 +233,17 @@ public sealed record ScaleShapesAction(double Factor, double? Dx = null, double?
 public sealed record CopyShapesAction(string? Group = null) : WireAction;
 public sealed record PasteShapesAction(double? X = null, double? Y = null) : WireAction;
 public sealed record UndoShapeAction() : WireAction;
-public sealed record ClearOverlayAction(string Scope = "all", bool ActiveDesktopOnly = false) : WireAction;
+public sealed record ClearOverlayAction(string Scope = "all", bool ActiveDesktopOnly = false) : WireAction
+{
+    public string? TargetId { get; private init; }
+    public string? CanvasId { get; private init; }
+
+    public static ClearOverlayAction ById(string id, string? canvasId = null) => new("id")
+    {
+        TargetId = WireId.Normalize(id),
+        CanvasId = canvasId is null ? null : WireId.Normalize(canvasId)
+    };
+}
 public sealed record StyleAnswerAction(string? Color = null, double? Size = null, double? Scale = null, bool? Bold = null, bool Reset = false) : WireAction;
 
 public enum CursorSpeedPreset

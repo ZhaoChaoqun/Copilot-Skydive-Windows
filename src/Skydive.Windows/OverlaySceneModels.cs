@@ -100,14 +100,16 @@ internal sealed record HighlightSceneItem(
     double Y2,
     string? Label,
     string? Color,
-    nint DisplayHandle);
+    nint DisplayHandle,
+    int? OwnerPid);
 
 internal sealed record CardSceneItem(
     string Id,
     string Title,
     string Body,
     string? Badge,
-    nint DisplayHandle);
+    nint DisplayHandle,
+    int? OwnerPid);
 
 internal sealed record LabelSceneItem(
     string Id,
@@ -135,7 +137,8 @@ internal sealed record LabelSceneItem(
     nint? DisplayHandle = null,
     bool IsStreaming = false,
     string? PersistentName = null,
-    bool HasAutoContrast = false)
+    bool HasAutoContrast = false,
+    Guid? InkId = null)
 {
     public FloatingLabelSource Source => IsInkText ? FloatingLabelSource.Ink : FloatingLabelSource.Drawing;
 
@@ -240,7 +243,8 @@ internal sealed class ShapeSceneItem(
     double strokeWidth,
     string? group,
     string? canvasId,
-    nint? displayHandle = null)
+    nint? displayHandle = null,
+    int? ownerPid = null)
 {
     public string Id { get; } = id;
     public string Kind { get; } = kind;
@@ -254,6 +258,7 @@ internal sealed class ShapeSceneItem(
     public string? Group { get; set; } = group;
     public string? CanvasId { get; } = canvasId;
     public nint? DisplayHandle { get; } = displayHandle;
+    public int? OwnerPid { get; } = ownerPid;
     public long Revision { get; private set; } = 1;
 
     public void MarkMutated() => Revision++;
@@ -340,5 +345,6 @@ internal sealed class ShapeSceneItem(
         StrokeWidth,
         Group,
         CanvasId,
-        DisplayHandle);
+        DisplayHandle,
+        OwnerPid);
 }

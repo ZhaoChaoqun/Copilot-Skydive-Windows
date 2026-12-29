@@ -109,6 +109,13 @@ internal sealed class InkCloseHoverController : IDisposable
         }
     }
 
+    public void InvalidateTarget(nint display, IEnumerable<string> removedIds)
+    {
+        if (_currentTarget is { } target && (target.DisplayHandle ?? 0) == display &&
+            target.CanonicalIds.Intersect(removedIds, StringComparer.OrdinalIgnoreCase).Any())
+            HideImmediately();
+    }
+
     public void HideImmediately()
     {
         _hideGraceTimer.Stop();

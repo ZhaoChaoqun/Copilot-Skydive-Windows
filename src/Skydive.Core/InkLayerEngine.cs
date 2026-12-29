@@ -31,7 +31,8 @@ public sealed record InkStrokeRecord(
     double LineWidth,
     string? Group = null,
     string? CanvasId = null,
-    double? Speed = null)
+    double? Speed = null,
+    int? OwnerPid = null)
 {
     /// <summary>
     /// Returns <c>true</c> only when the stroke moved away from its starting point (preserving drawn paths
@@ -91,7 +92,8 @@ public sealed record InkCommandRequest(
     double? Speed = null,
     string? Id = null,
     string? Group = null,
-    string? CanvasId = null);
+    string? CanvasId = null,
+    int? OwnerPid = null);
 
 public sealed record InkExecutionOutcome(
     string Summary,
@@ -148,6 +150,14 @@ public sealed class InkLayerEngine
         public string? BgColor;
         public List<InkStrokeRecord> Strokes = [];
         public List<InkTextRecord> Texts = [];
+
+        public void DiscardActiveStroke()
+        {
+            ActiveTool = null;
+            ActiveStroke = null;
+            ActiveStrokePoints.Clear();
+            Cursor = Cursor with { ActiveTool = null };
+        }
     }
 
     private readonly object _gate = new();
@@ -716,12 +726,7 @@ public sealed class InkLayerEngine
                 // `up` gesture can never commit a stroke onto a cleared/closed canvas.
                 if (st.ActiveStroke is not null &&
                     string.Equals(st.ActiveStroke.CanvasId, targetId, StringComparison.OrdinalIgnoreCase))
-                {
-                    st.ActiveTool = null;
-                    st.ActiveStroke = null;
-                    st.ActiveStrokePoints.Clear();
-                    st.Cursor = st.Cursor with { ActiveTool = null };
-                }
+                    st.DiscardActiveStroke();
 
                 for (int i = st.Texts.Count - 1; i >= 0; i--)
                 {
@@ -786,12 +791,7 @@ public sealed class InkLayerEngine
                     st.SelectedStrokeIds.ExceptWith(removedStrokeIds);
 
                 if (st.ActiveStroke is not null && !string.IsNullOrWhiteSpace(st.ActiveStroke.CanvasId))
-                {
-                    st.ActiveTool = null;
-                    st.ActiveStroke = null;
-                    st.ActiveStrokePoints.Clear();
-                    st.Cursor = st.Cursor with { ActiveTool = null };
-                }
+                    st.DiscardActiveStroke();
 
                 for (int i = st.Texts.Count - 1; i >= 0; i--)
                 {
@@ -1256,10 +1256,14 @@ public sealed class InkLayerEngine
     }
 
     public bool RemoveTextsBySyncIds(
-        IReadOnlySet<string> syncIds, nint? displayHandle = null, bool exactDisplayMatch = false, string? canvasId = null)
+        IReadOnlySet<string> syncIds, nint? displayHandle = null, bool exactDisplayMatch = false, string? canvasId = null) =>
+        syncIds is { Count: > 0 } && RemoveTexts(t => syncIds.Contains(t.SyncId), displayHandle, exactDisplayMatch, canvasId);
+
+    public bool RemoveTextsById(IReadOnlySet<Guid> ids, nint? displayHandle, string? canvasId) =>
+        ids.Count > 0 && RemoveTexts(t => ids.Contains(t.Id), displayHandle, canvasId is null, canvasId);
+
+    private bool RemoveTexts(Predicate<InkTextRecord> matchesId, nint? displayHandle, bool exactDisplayMatch, string? canvasId)
     {
-        if (syncIds is null || syncIds.Count == 0)
-            return false;
         lock (_gate)
         {
             bool any = false;
@@ -1277,7 +1281,7 @@ public sealed class InkLayerEngine
                     continue;
                 }
                 bool Matches(InkTextRecord t) =>
-                    string.Equals(t.CanvasId, canvasId, StringComparison.OrdinalIgnoreCase) && syncIds.Contains(t.SyncId);
+                    string.Equals(t.CanvasId, canvasId, StringComparison.OrdinalIgnoreCase) && matchesId(t);
                 var removedStreams = st.Texts.Where(t => t.IsStreaming && Matches(t)).Select(t => t.Id).ToArray();
                 if (st.Texts.RemoveAll(Matches) > 0)
                     any = true;
@@ -1301,6 +1305,37 @@ public sealed class InkLayerEngine
                     RestoreStashedFormalTextsLocked(id, disp, st);
             }
             return any;
+        }
+    }
+
+    public bool RemoveStrokeById(string id, string? canvasId, int? ownerPid)
+    {
+        bool Matches(InkStrokeRecord stroke) =>
+            string.Equals(stroke.Id, id, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(stroke.CanvasId, canvasId, StringComparison.OrdinalIgnoreCase) &&
+            (canvasId is not null || stroke.OwnerPid is null || stroke.OwnerPid == ownerPid);
+
+        lock (_gate)
+        {
+            bool removed = false;
+            foreach (var (display, state) in _statesByDisplay)
+            {
+                if (canvasId is null && display != _activeDisplayHandle)
+                    continue;
+                if (state.Strokes.RemoveAll(Matches) > 0)
+                {
+                    removed = true;
+                    if (state.SelectionRect is { } rect && !state.Strokes.Any(s =>
+                            string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase) && RectsIntersect(s.BoundingRect, rect)))
+                        state.SelectedStrokeIds.Remove(id);
+                }
+                if (state.ActiveStroke is { } active && Matches(active))
+                {
+                    state.DiscardActiveStroke();
+                    removed = true;
+                }
+            }
+            return removed;
         }
     }
 
@@ -1434,7 +1469,7 @@ public sealed class InkLayerEngine
                 double width = cmd.Size is > 0 && double.IsFinite(cmd.Size.Value) ? cmd.Size.Value : 18.0;
                 state.ActiveTool = InkToolKind.Bg;
                 state.ActiveStrokePoints = points;
-                state.ActiveStroke = new InkStrokeRecord(id, InkToolKind.Bg, points.ToArray(), cmd.Color, width, cmd.Group, cmd.CanvasId, cmd.Speed);
+                state.ActiveStroke = new InkStrokeRecord(id, InkToolKind.Bg, points.ToArray(), cmd.Color, width, cmd.Group, cmd.CanvasId, cmd.Speed, cmd.OwnerPid);
                 state.BgPositionedPoint = last;
                 state.Cursor = new InkPlatterCursorState(last.X, last.Y, InkToolKind.Bg);
                 return new InkExecutionOutcome(
@@ -1475,7 +1510,7 @@ public sealed class InkLayerEngine
                 var resolved = ResolvePointsLocked(cmd.Points, startingFrom: null);
                 double width = cmd.Size is > 0 && double.IsFinite(cmd.Size.Value) ? cmd.Size.Value : DefaultPenWidth(cmd.Tool);
                 string id = ResolveStrokeId(cmd.Id);
-                var stroke = new InkStrokeRecord(id, cmd.Tool, resolved, cmd.Color, width, cmd.Group, cmd.CanvasId, cmd.Speed);
+                var stroke = new InkStrokeRecord(id, cmd.Tool, resolved, cmd.Color, width, cmd.Group, cmd.CanvasId, cmd.Speed, cmd.OwnerPid);
                 state.Strokes.Add(stroke);
                 var last = resolved[^1];
                 state.Cursor = new InkPlatterCursorState(last.X, last.Y, null);
@@ -1500,7 +1535,7 @@ public sealed class InkLayerEngine
                 string id = ResolveStrokeId(cmd.Id);
                 state.ActiveTool = cmd.Tool;
                 state.ActiveStrokePoints = resolved;
-                state.ActiveStroke = new InkStrokeRecord(id, cmd.Tool, resolved.ToArray(), cmd.Color, width, cmd.Group, cmd.CanvasId, cmd.Speed);
+                state.ActiveStroke = new InkStrokeRecord(id, cmd.Tool, resolved.ToArray(), cmd.Color, width, cmd.Group, cmd.CanvasId, cmd.Speed, cmd.OwnerPid);
                 state.Cursor = new InkPlatterCursorState(last.X, last.Y, cmd.Tool);
                 string countSuffix = resolved.Count > 1 ? $" ({resolved.Count} pts)" : string.Empty;
                 return new InkExecutionOutcome(

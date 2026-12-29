@@ -1089,6 +1089,14 @@ public sealed partial class AgentSession : IDisposable
         return true;
     }
 
+    private static void RecordOverlayEffect(EffectLedger ledger, WireCommand cmd, ToolExecutionResult result)
+    {
+        if (cmd.Action is ClearOverlayAction { TargetId: not null } && !IsEffectiveVisualMutation(cmd, result))
+            return;
+        ledger.RecordExecuted(SessionCaptureCoordinator.FormatCompactExternalActionDescription(cmd.Action),
+            isExternalAction: false, isVisualAction: true);
+    }
+
     private static string BuildDrawingPausedHint(bool hasCommittedStrokes) =>
         hasCommittedStrokes
             ? "Drawing paused. Ink is preserved. Restart tools with absolute coordinates."
@@ -2661,10 +2669,7 @@ public sealed partial class AgentSession : IDisposable
                             preTask.IsCompletedSuccessfully &&
                             preTask.Result.Ok)
                         {
-                            currentTurn.EffectLedger.RecordExecuted(
-                                SessionCaptureCoordinator.FormatCompactExternalActionDescription(skipped.Action),
-                                isExternalAction: false,
-                                isVisualAction: true);
+                            RecordOverlayEffect(currentTurn.EffectLedger, skipped, preTask.Result);
                         }
                         else
                         {
@@ -3208,10 +3213,6 @@ public sealed partial class AgentSession : IDisposable
                         if (!wasStreamed && result.Ok)
                         {
                             RecordVisualCommandAppliedIfCurrent(currentTurn, cmd, result);
-                            currentTurn.EffectLedger.RecordExecuted(
-                                SessionCaptureCoordinator.FormatCompactExternalActionDescription(cmd.Action),
-                                isExternalAction: false,
-                                isVisualAction: true);
                             if (cmd.Action is LabelAction lbl && !string.IsNullOrWhiteSpace(lbl.Text))
                             {
                                 EmitTurnTtfMeaningfulIfNeeded(
@@ -3220,13 +3221,8 @@ public sealed partial class AgentSession : IDisposable
                                     streamed: false);
                             }
                         }
-                        else if (wasStreamed && result.Ok)
-                        {
-                            currentTurn.EffectLedger.RecordExecuted(
-                                SessionCaptureCoordinator.FormatCompactExternalActionDescription(cmd.Action),
-                                isExternalAction: false,
-                                isVisualAction: true);
-                        }
+                        if (result.Ok)
+                            RecordOverlayEffect(currentTurn.EffectLedger, cmd, result);
                     }
                     else if (cmd.Action is ApplyPatchAction applyPatch)
                     {
@@ -5994,22 +5990,32 @@ public sealed partial class AgentSession : IDisposable
     private static bool HasUnclosedInkGesture(IReadOnlyList<WireCommand> commands)
     {
         InkToolKind? openTool = null;
+        DrawShapeAction? stroke = null;
         foreach (var cmd in commands)
         {
             if (cmd.Action is ClearOverlayAction clear &&
-                (clear.ActiveDesktopOnly || string.Equals(clear.Scope, "all", StringComparison.OrdinalIgnoreCase)))
+                (clear.ActiveDesktopOnly || string.Equals(clear.Scope, "all", StringComparison.OrdinalIgnoreCase) ||
+                 (clear.TargetId is not null && stroke is not null &&
+                  string.Equals(clear.TargetId, stroke.Id, StringComparison.OrdinalIgnoreCase) &&
+                  string.Equals(clear.CanvasId, stroke.CanvasId, StringComparison.OrdinalIgnoreCase))))
             {
                 openTool = null;
+                stroke = null;
                 continue;
             }
 
             if (cmd.Action is DrawShapeAction draw && draw.Gesture is { } drawGesture)
             {
                 var tool = Enum.TryParse<InkToolKind>(draw.Kind, ignoreCase: true, out var parsed) ? parsed : InkToolKind.Pen;
+                if (drawGesture == InkGestureKind.Down)
+                    stroke = draw;
                 if (drawGesture is InkGestureKind.Down or InkGestureKind.Move)
                     openTool = tool;
                 else if (drawGesture == InkGestureKind.Up && openTool == tool)
+                {
                     openTool = null;
+                    stroke = null;
+                }
             }
             else if (cmd.Action is EraserAction eraser && eraser.Gesture is { } eraserGesture)
             {

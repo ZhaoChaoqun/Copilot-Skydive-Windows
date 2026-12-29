@@ -2571,6 +2571,127 @@ internal static class DesktopAgentChecks
         Check(new[] { initial, moved, streamed }.All(r => r.Ok && r.SummaryJson.Contains("\"bg\":\"white\"")) &&
               canvas.GetAllInkLabelTexts().SequenceEqual(["Again"]) && overlay.InkLayer.Texts is [{ Text: "Again" }],
             "Named ink reuses contrast across streamed and direct moves without leaking an old canonical ID");
+
+        await Draw("clear all", "canvas open id=board title=\"Board\" 800 400 320 200",
+            "box 820,450,890,510 blue id all canvas board", "box 50,55,150,95 red id all",
+            "box 210,55,290,95 cyan id keep group all", "ink bg on navy",
+            "ink pen down id=path 400,50 510,90", "ink pen up",
+            "ink pen down id=path canvas=board 835,480 910,510", "ink pen up");
+        Switch(202, 6101);
+        await Draw("box 30,35,80,70 green id all", "ink pen down id=path 50,200 60,235", "ink pen up");
+        Switch(101, 6101);
+        await Draw("clear id ALL");
+        Check(canvas.GetShapeIdsForDisplay(101).Order().SequenceEqual(["keep", "path"]) &&
+              canvas.GetShapeIdsForDisplay(202).Order().SequenceEqual(["all", "path"]) &&
+              canvas.GetVisibleShapeIds().Contains("all") && canvas.GetOpenCanvasIds().Contains("board") &&
+              overlay.InkLayer.Strokes.Count == 2 && overlay.InkLayer.ResolveText1Background(null, null).Color == "navy",
+            "Literal all leaves the same-name group, other screen, whiteboard, background and unrelated ink unchanged");
+        long beforeMiss = canvas.PersistentVisualRevisionForTesting;
+        var miss = await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear id path canvas missing"), frame, ct);
+        Check(miss.Ok && miss.SummaryJson.Contains("\"removed\":0") && miss.SummaryJson.Contains("missing") &&
+              canvas.PersistentVisualRevisionForTesting == beforeMiss && overlay.InkLayer.Strokes.Count == 2,
+            "A missing board reports a no-op without falling back to the focused board or repainting");
+        await Draw("canvas board clear id path", "clear id all canvas board");
+        Check(overlay.InkLayer.Strokes is [{ Id: "path", CanvasId: null }] &&
+              canvas.GetVisibleShapeIds().Order().SequenceEqual(["keep", "path"]) &&
+              canvas.GetOpenCanvasIds().Contains("board"),
+            "Canvas item deletion retires the exact committed stroke and leaves the board open");
+        await Draw("ink pen down id=live 420,220 480,250", "clear id path");
+        Check(overlay.HasActiveInkTool && overlay.InkLayer.Strokes.Count == 0 &&
+              canvas.GetVisibleShapeIds().Order().SequenceEqual(["keep", "live"]),
+            "Removing the desktop stroke preserves an unrelated active gesture");
+        await Draw("clear id live", "undo_shape");
+        var staleUp = await new DesktopOverlayProjector(overlay).ExecuteOverlaySafeAsync(
+            SkydiveWireProtocol.ParseLine("ink pen up"), frame, ct);
+        Check(!staleUp.Ok && !overlay.HasActiveInkTool && overlay.InkLayer.Cursor.ActiveTool is null &&
+              !canvas.GetVisibleShapeIds().Any(id => id is "live" or "path" or "all"),
+            "Late lift and undo of other work cannot revive a selectively deleted gesture");
+
+        await Draw("clear all", "ink pen down id=trace 120,220 220,250",
+            "canvas open id=cover 80 120 360 200", "ink pen up 310,235");
+        var wrongBoard = await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear id trace canvas cover"), frame, ct);
+        Check(wrongBoard.SummaryJson.Contains("\"removed\":0") &&
+              canvas.GetShapeSnapshotsForTesting() is [{ Id: "trace", CanvasId: null, Points.Count: 3 }] &&
+              overlay.InkLayer.Strokes is [{ Id: "trace", CanvasId: null }],
+            "A board opened over an active stroke cannot change its target between Down and Up");
+        Switch(101, 7202);
+        await Draw("clear id trace");
+        Check(canvas.GetVisibleShapeIds().Contains("trace") && overlay.InkLayer.Strokes.Count == 1,
+            "A different desktop owner cannot remove a named stroke from either store");
+        Switch(101, 6101);
+        await Draw("ink selection down 100,190", "ink selection up 250,270", "clear id trace");
+        Check(canvas.GetVisibleShapeIds().Count == 0 && overlay.InkLayer.Strokes.Count == 0 &&
+              overlay.InkLayer.Selection.SelectedStrokeIds.Count == 0,
+            "Selective deletion removes the stroke from the active selection as well as the display");
+
+        await Draw("clear all", "platter 100,100,420,280 id left", "platter 340,100,650,280 id right",
+            "label 125,130 id=one : One", "label 365,140 id=joint : Shared",
+            "ink text1 id=labels 160,200:Original", "show_card title=\"Keep\" body=\"Owner A\" id=note");
+        Switch(101, 7202);
+        await Draw("ink text1 id=labels 160,200:Other", "clear id left", "clear id note", "clear id one");
+        Check(canvas.GetVisiblePlatterIds().Contains("left") && canvas.GetVisibleLabelIds().Contains("one") &&
+              overlay.DescribeVisibleOverlays().Contains("note"),
+            "Selective clear cannot delete another app's platter, answer or status card");
+        Switch(101, 6101);
+        await Draw("clear id one");
+        Check(canvas.GetVisiblePlatterIds().Count == 2 && !canvas.GetVisibleLabelIds().Contains("one"),
+            "Removing a label never deletes its platter");
+        long beforePlatter = canvas.PersistentVisualRevisionForTesting;
+        await Draw("clear id left");
+        Check(canvas.PersistentVisualRevisionForTesting == beforePlatter + 1 &&
+              canvas.GetVisiblePlatterIds().SequenceEqual(["right"]) && canvas.GetVisibleLabelIds().Contains("joint") &&
+              canvas.GetAllInkLabelTexts().SequenceEqual(["Other"]),
+            "Platter deletion prunes only unshared, same-owner labels in one revision");
+
+        await Draw("clear all", "canvas open id=board 800 400 320 200",
+            "platter 800,430,990,570 id paper canvas board", "platter 940,430,1110,570 id sibling canvas board",
+            "label 820,470 id=a canvas=board : A", "label 960,470 id=shared canvas=board : S",
+            "label 820,470 id=a : Desktop");
+        Guid onBoard = Guid.NewGuid();
+        var onPaper = namedPreview with { Id = "labels", CanvasId = "board", X = 825, Y = 510 };
+        bool boardPreview = overlay.ProjectStreamingInkText1(onBoard, onPaper, frame);
+        dismissed.Clear();
+        await Draw("annotations.clear canvas board id paper");
+        Check(boardPreview && dismissed.SequenceEqual([InkTextRecord.FormatSyncId(onBoard)]) &&
+              canvas.GetVisibleLabelIds().Order().SequenceEqual(["a", "shared"]) &&
+              canvas.GetVisiblePlatterIds().SequenceEqual(["sibling"]) && overlay.InkLayer.Texts.Count == 0 &&
+              !overlay.ProjectStreamingInkText1(onBoard, onPaper, frame),
+            "Canvas platter clear retires a streaming label while retaining a shared and an overlapping desktop label");
+
+        await Draw("clear all", "ink text1 id=labels 200,120:Prior", "ink text1 id=keep 510,110:Keep");
+        Guid editing = Guid.NewGuid();
+        var edit = namedPreview with { Id = "labels", X = 300, Y = 150 };
+        dismissed.Clear();
+        bool editingStarted = overlay.ProjectStreamingInkText1(editing, edit, frame);
+        await Draw("clear id labels");
+        bool lateDelta = overlay.ProjectStreamingInkText1(editing, edit, frame);
+        var lateFinal = await overlay.FinalizeStreamingInkText1Async(editing,
+            SkydiveWireProtocol.ParseLine("ink text1 id=labels 300,150:Final"), frame, ct);
+        Check(editingStarted && !lateDelta && lateFinal.SummaryJson.Contains("skipped") &&
+              !overlay.CancelStreamingInkText1(editing) && dismissed.SequenceEqual([InkTextRecord.FormatSyncId(editing)]) &&
+              canvas.GetAllInkLabelTexts().SequenceEqual(["Keep"]) && overlay.InkLayer.Texts.Count == 0,
+            "A literal labels clear removes the named formal and live preview exactly once, not every label");
+
+        await Draw("clear all");
+        Guid covered = Guid.NewGuid(), editingOver = Guid.NewGuid();
+        overlay.ProjectStreamingInkText1(covered, preview, frame);
+        await overlay.FinalizeStreamingInkText1Async(covered, final, frame, ct);
+        bool covering = overlay.ProjectStreamingInkText1(editingOver, preview with { Text = "Edit", Id = "editing" }, frame);
+        await Draw($"clear id {InkTextRecord.FormatSyncId(covered)}");
+        Check(covering && overlay.InkLayer.Texts is [{ IsStreaming: true }] && overlay.CancelStreamingInkText1(editingOver) &&
+              canvas.GetAllInkLabelTexts().Count == 0 && overlay.InkLayer.Texts.Count == 0,
+            "Clearing an item displaced by another preview prunes its stash without cancelling that preview");
+
+        await Draw("clear all");
+        overlay.AnimateStrokes = true;
+        var firstFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        overlay.PersistentVisualMutated += _ => firstFrame.TrySetResult();
+        var drawing = Draw("pen red @250 80,150 420,150 id anim");
+        await firstFrame.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        await Draw("clear id anim");
+        await drawing;
+        Check(!canvas.GetVisibleShapeIds().Contains("anim") && !canvas.InkCloseControllerForTesting.IsHoverTimerRunningForTesting,
+            "In-flight animated frames cannot repaint a deleted drawing or keep its hover monitor running");
     }
 
     private sealed class TestQARpcHost(DesktopAgentHost host, QAAudioFixtureSource source) : IQARpcHostActions

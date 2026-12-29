@@ -272,6 +272,23 @@ internal static class V123OverlayInkCaptureTests
                 "v1.23 PR108 R1 P1: liveOverlayChain short-circuits trailing ink commands after runtime failure, seals open gesture, and injects ink.gesture_paused");
         }
 
+        {
+            var model = new V123ScriptedModel((_, _) =>
+                Task.FromResult("ink pen down id=trace 10,20\nclear id trace\nclear id miss\n"));
+            using var session = new AgentSession(model, SkydiveWireProtocol.Default, new V123Desktop(),
+                new V123TrackingOverlay(), new V123Telemetry(), new V123Archive(), new V123Memory(),
+                new AgentSessionOptions { EnableInterCommandPacing = false, MaxStepsPerTurn = 3 });
+            int confirmed = -1;
+            model.SetTurnHook(1, (_, _) =>
+            {
+                confirmed = session.ActiveEffectLedgerForTesting?.ConfirmedCount ?? -1;
+                return Task.FromResult("done\n");
+            });
+            var report = await session.SubmitTurnAsync("Remove the mark", fromVoice: false);
+            check(report.Completed && confirmed == 2,
+                $"Only the drawing and matching clear count as visual effects, not a miss (confirmed={confirmed})");
+        }
+
         // 7. PR #110: System prompt directs model to check visible canvases/desktop ink & never click decorations/title bar
         {
             string prompt = SkydiveWireProtocol.Default.BuildSystemPrompt(
@@ -298,6 +315,11 @@ internal static class V123OverlayInkCaptureTests
 
         public Task<ToolExecutionResult> ApplyOverlayAsync(WireCommand command, CapturedFrame? activeFrame, CancellationToken ct)
         {
+            if (command.Action is ClearOverlayAction { TargetId: { } id } clear)
+            {
+                int removed = _ink.RemoveStrokeById(id, clear.CanvasId, null) ? 1 : 0;
+                return Task.FromResult(ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, removed })));
+            }
             if (command.Action is DrawShapeAction shape && InkLayerEngine.TryParsePenTool(shape.Kind, out var tool))
             {
                 var pts = shape.InkPoints ?? shape.Points.Select(static p => new InkPoint(p.X, p.Y)).ToArray();

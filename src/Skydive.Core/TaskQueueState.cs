@@ -27,20 +27,7 @@ public sealed class TaskQueueState
         public SessionTaskStatus Status { get; set; } = status;
     }
 
-    public static bool IsValidTaskId(string? id)
-    {
-        if (string.IsNullOrEmpty(id) || id.Length > 64)
-            return false;
-        foreach (char c in id)
-        {
-            bool ok = (c is >= 'a' and <= 'z') ||
-                      (c is >= 'A' and <= 'Z') ||
-                      (c is >= '0' and <= '9') ||
-                      c is '_' or '-';
-            if (!ok) return false;
-        }
-        return true;
-    }
+    public static bool IsValidTaskId(string? id) => WireId.IsValid(id);
 
     public string EnqueueAndActivate(string title, string? explicitId = null)
     {

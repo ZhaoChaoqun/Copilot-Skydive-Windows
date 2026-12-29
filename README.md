@@ -26,6 +26,10 @@
 
 ## 快速上手
 
+**v1.45 按名称清除标注**：`clear id ring` 只删除当前屏幕上名为 `ring` 的桌面标注，不按组名匹配，也不删除其他应用绑定的标注。`clear id all` 中的 `all` 是名称，不是全清。名称可用 1–64 个英文字母、数字、下划线或连字符，不区分大小写。未找到目标时不做改动。
+
+要从白板 `board` 上单独删除 `ring`，用 `clear id ring canvas board` 或 `canvas board clear id ring`。注意 `canvas clear id board` 仍会清空整张白板。删除答案卡底板时会一起移除专属文字，其他底板共用的文字会保留。
+
 **v1.44 可选按住说话**：在 `.env` 设置 `SKYDIVE_VOICE_INTERACTION_MODE=push_to_talk` 后重启。桌面 Agent 模式下，先按住 `Ctrl+Alt+Space`，看到「识别中」后再开口。每句话在本地检测到语音开始时判断一次；说完松键不影响迟到的终稿，先说话再按键不会补授权。未按住时可以喊「停」「别发」中断当前任务，但不能批准操作、改派任务或执行后半句。快捷键冲突时请使用文字输入。此模式不会回退到完整面板的自动语音提交。
 
 **松键不等于关麦。** 为了随时听到紧急停止，开启语音后，麦克风和云端 ASR 仍在工作。点击悬浮条的停止按钮或从托盘关闭语音才能结束识别。按键只控制指令准入，不识别说话人，也不会代替操作审批。删去此配置或设为 `personal` 后重启，可恢复默认的语音开关。
@@ -46,7 +50,7 @@
 
 **v1.39 多屏标注与答案卡**：同一屏幕上，新答案卡与旧卡大幅重叠时，会一起替换旧底板和专属文字。更改同一张卡的颜色或圆角不会删除文字。不同应用的卡片不会仅因位置相同而互相替换。每块屏幕和每个白板独立计算标注上限。新一轮提问会清理临时回复，保留具名 `ink text1`。
 
-模型发出 `clear` 只清当前屏的桌面标注，`clear <名称>` 可移除当前屏的指定标注。清除白板内容请用 `canvas clear`，关闭白板用 `canvas close`。空闲时双击 `Esc` 清除所有屏幕的桌面标注，保留白板；显式 `clear all` 连白板一起清除。
+模型发出 `clear` 只清当前屏的桌面标注。旧语法 `clear <名称>` 也会匹配组名或清除范围，删除单项请用 `clear id <名称>`。清除白板内容请用 `canvas clear`，关闭白板用 `canvas close`。空闲时双击 `Esc` 清除所有屏幕的桌面标注，保留白板；显式 `clear all` 连白板一起清除。
 
 **v1.38 输入与截图**：输入长文本时，Skydive 会在每个 Unicode 分块、计算器按键及同批后续提交前核对目标窗口。焦点丢失时停止后续输入，不自动重放已发出的部分。Windows 搜索必须取得查询焦点后才允许输入。模型收到的截图不再绘制红十字，旧的 `SKYDIVE_POINTER_MARKER` 配置不再生效；实际落点通过 `Last pointer` 文本提示传递，不影响本地点击特效。快速按键后只在等待期间读取 WGC 缩略图：无明显动作时至少观察 95 毫秒，出现动作后可在下一张稳定帧提前结束，快速检测上限为 120 毫秒。
 
@@ -67,7 +71,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.44.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.44.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.45.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.45.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -100,6 +104,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.44.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.44.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.45.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.45.0-win-x64
 ```
