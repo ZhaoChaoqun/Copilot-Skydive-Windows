@@ -1816,7 +1816,9 @@ public sealed class DesktopCanvasWindow : Window
         double? pictureWidth = null,
         double? pictureHeight = null,
         Func<double, double, double, double, (double X, double Y, double W, double H)>? physicalToPictureRect = null,
-        OverlayRect? frameDesktopBounds = null) => RunOnUi(() =>
+        OverlayRect? frameDesktopBounds = null,
+        double? framePictureWidth = null,
+        double? framePictureHeight = null) => RunOnUi(() =>
     {
         string op = string.IsNullOrWhiteSpace(action.Operation) ? "list" : action.Operation.Trim().ToLowerInvariant();
         nint? activeDisplay = _activeDisplayHandle != 0 ? _activeDisplayHandle : null;
@@ -1852,7 +1854,8 @@ public sealed class DesktopCanvasWindow : Window
         void TransformCanvasContentsOnUi(
             CanvasSceneItem target,
             double newX, double newY, double newW, double newH,
-            double newPicX, double newPicY, double newPicW, double newPicH)
+            double newPicX, double newPicY, double newPicW, double newPicH,
+            double? destPictureWidth)
         {
             double sx = target.Width > 0 ? newW / target.Width : 1.0;
             double sy = target.Height > 0 ? newH / target.Height : 1.0;
@@ -1862,7 +1865,10 @@ public sealed class DesktopCanvasWindow : Window
             double oldPicH = target.PictureHeight ?? target.Height;
             double psx = oldPicW > 0 ? newPicW / oldPicW : sx;
             double psy = oldPicH > 0 ? newPicH / oldPicH : sy;
-            if (Math.Abs(newX - target.X) <= 1e-6 && Math.Abs(newY - target.Y) <= 1e-6 &&
+            bool pictureWidthChanged = destPictureWidth is > 0 &&
+                (!target.DisplayPictureWidth.HasValue || Math.Abs(destPictureWidth.Value - target.DisplayPictureWidth.Value) > 0.5);
+            if (!pictureWidthChanged &&
+                Math.Abs(newX - target.X) <= 1e-6 && Math.Abs(newY - target.Y) <= 1e-6 &&
                 Math.Abs(sx - 1.0) <= 1e-6 && Math.Abs(sy - 1.0) <= 1e-6 &&
                 Math.Abs(newPicX - oldPicX) <= 1e-6 && Math.Abs(newPicY - oldPicY) <= 1e-6 &&
                 Math.Abs(psx - 1.0) <= 1e-6 && Math.Abs(psy - 1.0) <= 1e-6)
@@ -1873,7 +1879,8 @@ public sealed class DesktopCanvasWindow : Window
                 X = newX + (lbl.X - target.X) * sx,
                 Y = newY + (lbl.Y - target.Y) * sy,
                 PictureX = newPicX + (lbl.PictureX - oldPicX) * psx,
-                PictureY = newPicY + (lbl.PictureY - oldPicY) * psy
+                PictureY = newPicY + (lbl.PictureY - oldPicY) * psy,
+                PictureWidth = destPictureWidth is > 0 ? destPictureWidth.Value : lbl.PictureWidth
             };
 
             foreach (var s in _shapes.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
@@ -1973,12 +1980,15 @@ public sealed class DesktopCanvasWindow : Window
                     PictureX: picX,
                     PictureY: picY,
                     PictureWidth: picW,
-                    PictureHeight: picH);
+                    PictureHeight: picH,
+                    DisplayDesktopBounds: frameDesktopBounds ?? existing?.DisplayDesktopBounds,
+                    DisplayPictureWidth: framePictureWidth ?? existing?.DisplayPictureWidth,
+                    DisplayPictureHeight: framePictureHeight ?? existing?.DisplayPictureHeight);
 
                 if (existing is not null)
                 {
                     _canvases[existingIdx] = item;
-                    TransformCanvasContentsOnUi(existing, x, y, w, h, picX, picY, picW, picH);
+                    TransformCanvasContentsOnUi(existing, x, y, w, h, picX, picY, picW, picH, item.DisplayPictureWidth);
                 }
                 else
                 {
@@ -2079,13 +2089,16 @@ public sealed class DesktopCanvasWindow : Window
                         PictureX = picX,
                         PictureY = picY,
                         PictureWidth = picW,
-                        PictureHeight = picH
+                        PictureHeight = picH,
+                        DisplayDesktopBounds = frameDesktopBounds ?? target.DisplayDesktopBounds,
+                        DisplayPictureWidth = framePictureWidth ?? target.DisplayPictureWidth,
+                        DisplayPictureHeight = framePictureHeight ?? target.DisplayPictureHeight
                     };
                     int idx = _canvases.IndexOf(target);
                     if (idx >= 0)
                         _canvases[idx] = updated;
                     FocusOnly(target.Id);
-                    TransformCanvasContentsOnUi(target, newX, newY, newW, newH, picX, picY, picW, picH);
+                    TransformCanvasContentsOnUi(target, newX, newY, newW, newH, picX, picY, picW, picH, updated.DisplayPictureWidth);
                     CommitSceneChangeOnUi();
                     return new CanvasOperationResult("move", target.Id, GetCanvasDescriptorsOnUi(), ToDescriptor(target), ToDescriptor(updated));
                 }
@@ -2110,30 +2123,57 @@ public sealed class DesktopCanvasWindow : Window
                         ? (activeDisplay ?? target.DisplayHandle)
                         : (target.DisplayHandle ?? activeDisplay);
 
+                    // Validate 2-arg resize dimensions against the TARGET board's own display picture bounds
+                    // (never rejecting a valid landscape Display A resize merely because Display B is narrower!).
+                    double? limitPicW = crossDisplayInPlace ? target.DisplayPictureWidth : framePictureWidth;
+                    double? limitPicH = crossDisplayInPlace ? target.DisplayPictureHeight : framePictureHeight;
+                    if (!hasExplicitOrigin)
+                    {
+                        if (pictureWidth.HasValue && limitPicW is > 0 && (!double.IsFinite(pictureWidth.Value) || pictureWidth.Value <= 0 || pictureWidth.Value > limitPicW.Value))
+                        {
+                            return new CanvasOperationResult("resize", target.Id, GetCanvasDescriptorsOnUi(),
+                                ErrorCode: "invalid_coordinates",
+                                ErrorMessage: $"Canvas width ({pictureWidth.Value}) is outside target display picture width {limitPicW.Value}.");
+                        }
+                        if (pictureHeight.HasValue && limitPicH is > 0 && (!double.IsFinite(pictureHeight.Value) || pictureHeight.Value <= 0 || pictureHeight.Value > limitPicH.Value))
+                        {
+                            return new CanvasOperationResult("resize", target.Id, GetCanvasDescriptorsOnUi(),
+                                ErrorCode: "invalid_coordinates",
+                                ErrorMessage: $"Canvas height ({pictureHeight.Value}) is outside target display picture height {limitPicH.Value}.");
+                        }
+                    }
+
                     double newX, newY, newW, newH, picX, picY, picW, picH;
+                    OverlayRect? nextDisplayDesktopBounds;
+                    double? nextDisplayPicW, nextDisplayPicH;
                     if (crossDisplayInPlace)
                     {
                         // Keep an in-place cross-display resize strictly inside the target board's own display
-                        // coordinate space & work area (never clamping against or unmapping through another display's frame).
+                        // coordinate space, stored bounds & work area (never clamping against another display's frame).
                         double aScaleX = target.PictureWidth is > 0 ? target.Width / target.PictureWidth.Value : 1.0;
                         double aScaleY = target.PictureHeight is > 0 ? target.Height / target.PictureHeight.Value : 1.0;
                         double reqW = pictureWidth is > 0 ? pictureWidth.Value * aScaleX : action.Width.Value;
                         double reqH = pictureHeight is > 0 ? pictureHeight.Value * aScaleY : action.Height.Value;
+                        OverlayRect? ownerBounds = target.DisplayDesktopBounds;
                         if (target.DisplayHandle is > 0 && ScreenCaptureService.TryGetMonitorWorkArea(target.DisplayHandle.Value, out var targetWork))
                         {
-                            (newX, newY, newW, newH) = ClampCanvasFrame(target.X, target.Y, reqW, reqH,
-                                new OverlayRect(targetWork.Left, targetWork.Top, targetWork.Width, targetWork.Height));
+                            var workRect = new OverlayRect(targetWork.Left, targetWork.Top, targetWork.Width, targetWork.Height);
+                            ownerBounds = ownerBounds is { Width: > 0, Height: > 0 } ob && IntersectRects(ob, workRect) is { } clipped
+                                ? clipped
+                                : workRect;
                         }
-                        else
-                        {
-                            (newX, newY, newW, newH) = (target.X, target.Y, reqW, reqH);
-                        }
+                        (newX, newY, newW, newH) = ownerBounds is { Width: > 0, Height: > 0 } bounds
+                            ? ClampCanvasFrame(target.X, target.Y, reqW, reqH, bounds)
+                            : (target.X, target.Y, reqW, reqH);
                         double basePicX = target.PictureX ?? (target.X / aScaleX);
                         double basePicY = target.PictureY ?? (target.Y / aScaleY);
                         picX = basePicX + (newX - target.X) / aScaleX;
                         picY = basePicY + (newY - target.Y) / aScaleY;
                         picW = newW / aScaleX;
                         picH = newH / aScaleY;
+                        nextDisplayDesktopBounds = target.DisplayDesktopBounds;
+                        nextDisplayPicW = target.DisplayPictureWidth;
+                        nextDisplayPicH = target.DisplayPictureHeight;
                     }
                     else
                     {
@@ -2145,6 +2185,9 @@ public sealed class DesktopCanvasWindow : Window
                             newX, newY, newW, newH,
                             action.X ?? target.X, action.Y ?? target.Y, action.Width, action.Height,
                             pictureX ?? target.PictureX, pictureY ?? target.PictureY, pictureWidth, pictureHeight);
+                        nextDisplayDesktopBounds = frameDesktopBounds ?? target.DisplayDesktopBounds;
+                        nextDisplayPicW = framePictureWidth ?? target.DisplayPictureWidth;
+                        nextDisplayPicH = framePictureHeight ?? target.DisplayPictureHeight;
                     }
 
                     string title = !string.IsNullOrWhiteSpace(action.Title) ? action.Title.Trim() : target.Title;
@@ -2160,13 +2203,16 @@ public sealed class DesktopCanvasWindow : Window
                         PictureX = picX,
                         PictureY = picY,
                         PictureWidth = picW,
-                        PictureHeight = picH
+                        PictureHeight = picH,
+                        DisplayDesktopBounds = nextDisplayDesktopBounds,
+                        DisplayPictureWidth = nextDisplayPicW,
+                        DisplayPictureHeight = nextDisplayPicH
                     };
                     int idx = _canvases.IndexOf(target);
                     if (idx >= 0)
                         _canvases[idx] = updated;
                     FocusOnly(target.Id);
-                    TransformCanvasContentsOnUi(target, newX, newY, newW, newH, picX, picY, picW, picH);
+                    TransformCanvasContentsOnUi(target, newX, newY, newW, newH, picX, picY, picW, picH, updated.DisplayPictureWidth);
                     CommitSceneChangeOnUi();
                     return new CanvasOperationResult("resize", target.Id, GetCanvasDescriptorsOnUi(), ToDescriptor(target), ToDescriptor(updated));
                 }

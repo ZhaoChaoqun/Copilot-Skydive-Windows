@@ -47,7 +47,9 @@ public sealed record CanvasOperationResult(
     IReadOnlyList<CanvasDescriptor> Canvases,
     CanvasDescriptor? PreviousCanvas = null,
     CanvasDescriptor? UpdatedCanvas = null,
-    bool ClosedAll = false);
+    bool ClosedAll = false,
+    string? ErrorCode = null,
+    string? ErrorMessage = null);
 
 /// <summary>
 /// Shared overlay color parser extracted from <see cref="DesktopCanvasWindow"/> (PR #40 overlay modularity).
@@ -244,7 +246,10 @@ internal sealed record CanvasSceneItem(
     double? PictureX = null,
     double? PictureY = null,
     double? PictureWidth = null,
-    double? PictureHeight = null);
+    double? PictureHeight = null,
+    OverlayRect? DisplayDesktopBounds = null,
+    double? DisplayPictureWidth = null,
+    double? DisplayPictureHeight = null);
 
 internal sealed class ShapeSceneItem(
     string id,

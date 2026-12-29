@@ -3469,36 +3469,40 @@ internal static class DesktopAgentChecks
             bool zeroAlphaVisiblePolyline = win.GetShapeVisualElementForTesting("zero_alpha") is System.Windows.Shapes.Polyline zPoly &&
                                             zPoly.Stroke is not null && zPoly.Fill is null;
 
-            // (b) Reopen/move migrates label PictureX/PictureY so adding a new label at the old spot does NOT delete the moved label.
+            // (b) Reopen/move migrates UNNAMED ink text1 PictureX/PictureY AND PictureWidth so adding an unnamed label
+            //     at the old pre-move spot genuinely exercises overlap detection and does NOT delete the moved label!
             await v154Overlay.ApplyOverlayAsync(
-                SkydiveWireProtocol.ParseLine("ink text1 white 18 240,190 id=lbl_moved canvas=notes:MovedNote"), frame2x, CancellationToken.None);
+                SkydiveWireProtocol.ParseLine("ink text1 white 18 240,190 canvas=notes:MovedNote"), frame2x, CancellationToken.None);
             await v154Overlay.ApplyOverlayAsync(
                 SkydiveWireProtocol.ParseLine("canvas open notes 600,200"), frame2x, CancellationToken.None);
             await v154Overlay.ApplyOverlayAsync(
-                SkydiveWireProtocol.ParseLine("ink text1 white 18 240,190 id=lbl_oldspot canvas=notes:OldSpotNote"), frame2x, CancellationToken.None);
+                SkydiveWireProtocol.ParseLine("ink text1 white 18 240,190 canvas=notes:OldSpotNote"), frame2x, CancellationToken.None);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            var labelIds = win.GetVisibleLabelIds();
-            bool movedLabelSurvived = labelIds.Contains("lbl_moved") && labelIds.Contains("lbl_oldspot");
+            bool movedLabelSurvived = win.GetVisibleLabelIds().Count == 2;
 
-            // (c) Cross-display in-place 2-arg resize keeps Display A board on Display A (never teleports into Display B's frame!).
+            // (c) Cross-display portrait Display B (720x1280) resizing Landscape Display A (1280x720) board to 900x300:
+            //     validates against Display A's 1280 width (NOT Display B's 720!), clamps into Display A's 2560x1440 bounds
+            //     (1200 + 1800 > 2560 -> X clamps to 760 phys = 380 pic), keeps DisplayHandle=101, and rejects 1400x300!
             win.ActiveDisplayWorkAreaOverrideForTesting = null;
             v154Overlay.SetActiveDisplay(202);
             var frameB = new CapturedFrame(
-                155, DateTimeOffset.UtcNow, CreateSolidJpeg(1280, 720, 20, 24, 30),
-                1280, 720, new PixelRect(2560, 0, 1920, 1080), 202, 2002, "Notepad", "DisplayB");
+                155, DateTimeOffset.UtcNow, CreateSolidJpeg(720, 1280, 20, 24, 30),
+                720, 1280, new PixelRect(2560, 0, 1080, 1920), 202, 2002, "Notepad", "PortraitB");
             var crossResize = await v154Overlay.ApplyOverlayAsync(
-                SkydiveWireProtocol.ParseLine("canvas resize id notes 400,300"), frameB, CancellationToken.None);
+                SkydiveWireProtocol.ParseLine("canvas resize id notes 900,300"), frameB, CancellationToken.None);
+            var crossTooWide = await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("canvas resize id notes 1400,300"), frameB, CancellationToken.None);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             var resizedDesc = win.HandleCanvas(new CanvasAction("list")).Canvases.FirstOrDefault(c => c.Id == "notes");
-            bool stayedOnDisplayA = crossResize.Ok && resizedDesc is not null &&
+            bool stayedOnDisplayA = crossResize.Ok && !crossTooWide.Ok && resizedDesc is not null &&
                                     resizedDesc.DisplayHandle == 101 &&
-                                    Math.Abs(resizedDesc.X - 1200.0) <= 1.5 &&
-                                    Math.Abs((resizedDesc.PictureX ?? -1) - 600.0) <= 1.5 &&
-                                    Math.Abs((resizedDesc.PictureWidth ?? -1) - 400.0) <= 1.5;
+                                    Math.Abs(resizedDesc.X - 760.0) <= 1.5 &&
+                                    Math.Abs((resizedDesc.PictureX ?? -1) - 380.0) <= 1.5 &&
+                                    Math.Abs((resizedDesc.PictureWidth ?? -1) - 900.0) <= 1.5;
 
             Check(fullClampedOk && workClampedOk && contentsAligned && !moveMissing.Ok && reopenPreserved &&
                   zeroAlphaVisiblePolyline && movedLabelSurvived && stayedOnDisplayA,
-                $"v1.54 #149: HiDPI canvas 2-arg move clamps to frame & rcWork taskbar, translates shapes+ink+label picture coords, preserves size/title on reopen, keeps cross-display resize on owner display, and preserves zero-alpha stroke (zeroAlpha={zeroAlphaVisiblePolyline}, movedLabel={movedLabelSurvived}, stayA={stayedOnDisplayA})");
+                $"v1.54 #149: HiDPI canvas 2-arg move clamps to frame & rcWork taskbar, translates shapes+ink+unnamed label picture coords, preserves size/title on reopen, validates+clamps cross-display resize on owner display, and preserves zero-alpha stroke (zeroAlpha={zeroAlphaVisiblePolyline}, movedLabel={movedLabelSurvived}, stayA={stayedOnDisplayA})");
         }
     }
 

@@ -1488,7 +1488,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             case CanvasAction canvas:
             {
                 string op = string.IsNullOrWhiteSpace(canvas.Operation) ? "list" : canvas.Operation.Trim().ToLowerInvariant();
-                if (map is { ImageWidth: > 0, ImageHeight: > 0 } picMap && op is "open" or "move" or "resize")
+                bool isInPlaceTwoArgResize = op == "resize" && !canvas.X.HasValue && !canvas.Y.HasValue;
+                if (map is { ImageWidth: > 0, ImageHeight: > 0 } picMap && op is "open" or "move" or "resize" && !isInPlaceTwoArgResize)
                 {
                     if (canvas.X.HasValue && (!double.IsFinite(canvas.X.Value) || canvas.X.Value < 0 || canvas.X.Value > picMap.ImageWidth))
                         return ToolExecutionResult.Failure("invalid_coordinates", $"Canvas X ({canvas.X.Value}) is outside picture width {picMap.ImageWidth}.");
@@ -1533,6 +1534,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 OverlayRect? frameDesktopBounds = map is { DesktopWidth: > 0, DesktopHeight: > 0 } dm
                     ? new OverlayRect(dm.DesktopLeft, dm.DesktopTop, dm.DesktopWidth, dm.DesktopHeight)
                     : null;
+                double? framePicW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : null;
+                double? framePicH = map is { ImageHeight: > 0 } pmh ? pmh.ImageHeight : null;
 
                 var translated = canvas with { X = mappedX, Y = mappedY, Width = mappedW, Height = mappedH };
                 var result = EnsureCanvasOnUi().HandleCanvas(
@@ -1542,7 +1545,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     pictureWidth: canvas.Width,
                     pictureHeight: canvas.Height,
                     physicalToPictureRect: (px, py, pw, ph) => UnmapPhysicalRect(px, py, pw, ph, map),
-                    frameDesktopBounds: frameDesktopBounds);
+                    frameDesktopBounds: frameDesktopBounds,
+                    framePictureWidth: framePicW,
+                    framePictureHeight: framePicH);
+
+                if (!string.IsNullOrEmpty(result.ErrorCode))
+                {
+                    return ToolExecutionResult.Failure(result.ErrorCode, result.ErrorMessage ?? "Canvas operation failed.");
+                }
 
                 if ((op is "move" or "resize") && result.UpdatedCanvas is null)
                 {
