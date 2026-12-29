@@ -770,14 +770,15 @@ public sealed class DesktopActions
                 expectedForegroundHwnd != 0 || HeldInputs.Count != 0 ||
                 (SendInputInvokerForTesting is null &&
                  !ExternalAppTracker.ResolveProcessName(target.ProcessId).Equals("Notepad", StringComparison.OrdinalIgnoreCase)) ||
-                (documentEdit = ReadDocumentEdit(target)) == 0)
+                (documentEdit = ReadDocumentEdit(target)) == 0 ||
+                (target.KeyboardControl is { } control && control.Handle != documentEdit))
             {
                 return ToolExecutionResult.Failure("input.document_target_required",
                     "Multiline text requires a verified writable document editor. Nothing was typed. Do not retry with Return, Tab or paste.");
             }
         }
 
-        var gate = _actionGate.VerifyTextInputAllowed();
+        var gate = _actionGate.VerifyTextInputAllowed(target);
         if (!gate.Allowed)
             return ToolExecutionResult.Failure(gate.Code, gate.Message);
 
@@ -882,7 +883,7 @@ public sealed class DesktopActions
         expectedWindow != 0 && ReadKeyboardFocus() is { IsValid: true } focus && focus.WindowHandle == expectedWindow
             ? focus : null;
 
-    private LiveFocusIdentity? ReadKeyboardFocus()
+    internal LiveFocusIdentity? ReadKeyboardFocus()
     {
         if (SendInputInvokerForTesting is not null && KeyboardFocusForTesting is { } probe)
             return probe();
@@ -891,10 +892,13 @@ public sealed class DesktopActions
         if (hwnd == 0 || !ActionGate.HasInteractiveDesktop())
             return null;
         uint threadId = GetWindowThreadProcessId(hwnd, out int pid);
-        if (threadId == 0 || pid <= 0 || pid == Environment.ProcessId || ActionGate.IsWin32PasswordFocus(threadId))
+        if (threadId == 0 || pid <= 0 || pid == Environment.ProcessId ||
+            !ActionGate.TryCaptureKeyboardControl(hwnd, threadId, out var control))
             return null;
         nint monitor = ScreenCaptureService.GetActiveMonitorHandle(foregroundHwnd: hwnd);
-        return GetForegroundWindow() == hwnd ? new LiveFocusIdentity(pid, hwnd, monitor) : null;
+        return monitor != 0 && GetForegroundWindow() == hwnd
+            ? new LiveFocusIdentity(pid, hwnd, monitor) { KeyboardControl = control }
+            : null;
     }
 
     private nint ReadDocumentEdit(LiveFocusIdentity target) =>
@@ -992,13 +996,24 @@ public sealed class DesktopActions
         // without double-sleeping in AgentSession, while preserving full ~42ms pacing (18ms + 24ms) for
         // UI-boundary keys (return/enter, tab, escape) and modified chords.
         PressPacingProfile pacing = PressPacingProfile.Resolve(keySpec.CanonicalName, HeldInputs);
+        var keyTarget = ExecutionPermit.CurrentGuardedFocus;
+        bool canNavigate = repeat > 1 && keyTarget?.KeyboardControl is not null &&
+            heldMods == VoiceCommitRisk.ModifierFlags.None && expectedForegroundHwnd == 0 &&
+            ExecutionPermit.CurrentApprovedTarget is null && SessionCaptureCoordinator.IsFieldNavigationKey(keySpec.CanonicalName);
         int dispatchedTaps = 0;
         for (int i = 0; i < repeat; i++)
         {
             try
             {
                 ct.ThrowIfCancellationRequested();
-                SendKeyEvent(keySpec.VirtualKey, keyUp: false, keySpec.IsExtended, gateWithPermit: true, commitRisk: pressCommitRisk, expectedRevision: pressCommitRisk ? pressPermitRev : null);
+                if (i > 0 && canNavigate && keyTarget is { } prior)
+                {
+                    if (ReadKeyboardFocus() is not { } next || !prior.AllowsFieldNavigationTo(next))
+                        throw new PartiallyDispatchedOutcomeUnknownException("The keyboard destination changed during navigation.");
+                    keyTarget = next;
+                }
+                SendKeyEvent(keySpec.VirtualKey, keyUp: false, keySpec.IsExtended, gateWithPermit: true,
+                    commitRisk: pressCommitRisk, expectedRevision: pressCommitRisk ? pressPermitRev : null, keyboardTarget: keyTarget);
                 dispatchedTaps++;
             }
             catch (PartiallyDispatchedOutcomeUnknownException)
@@ -1751,7 +1766,8 @@ public sealed class DesktopActions
         SendInputs([input], gateWithPermit, commitRisk: false);
     }
 
-    private void SendKeyEvent(ushort vk, bool keyUp, bool isExtended, bool gateWithPermit = false, bool commitRisk = false, ulong? expectedRevision = null)
+    private void SendKeyEvent(ushort vk, bool keyUp, bool isExtended, bool gateWithPermit = false, bool commitRisk = false,
+        ulong? expectedRevision = null, LiveFocusIdentity? keyboardTarget = null)
     {
         uint flags = 0;
         if (isExtended) flags |= KEYEVENTF_EXTENDEDKEY;
@@ -1772,7 +1788,8 @@ public sealed class DesktopActions
             }
         };
         // Key-up events are NEVER gated by ExecutionPermit!
-        SendInputs([input], gateWithPermit: !keyUp && gateWithPermit, commitRisk: !keyUp && commitRisk, expectedRevision: !keyUp ? expectedRevision : null);
+        SendInputs([input], gateWithPermit: !keyUp && gateWithPermit, commitRisk: !keyUp && commitRisk,
+            expectedRevision: !keyUp ? expectedRevision : null, keyboardTarget: keyboardTarget);
     }
 
     private void SendKeyTap(ushort vk, bool isExtended, bool gateWithPermit = false, bool commitRisk = false,
@@ -1902,7 +1919,7 @@ public sealed class DesktopActions
             if (gateWithPermit && (keyboardTarget ?? ExecutionPermit.CurrentGuardedFocus) is { } focus)
             {
                 bool matches = inputs[0].Type == INPUT_KEYBOARD
-                    ? ReadKeyboardFocus() is { IsValid: true } live && focus.Matches(live)
+                    ? ReadKeyboardFocus() is { IsValid: true } live && focus.MatchesKeyboard(live)
                     : GetForegroundWindow() == focus.WindowHandle &&
                       GetWindowThreadProcessId(focus.WindowHandle, out int pid) != 0 && pid == focus.ProcessId;
                 if (!matches || (documentEdit != 0 && ReadDocumentEdit(focus) != documentEdit))

@@ -855,11 +855,13 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 "Standard mode does not inspect or intercept shortcuts");
         }
 
-        foreach (string action in new[] { "approve", "deny", "window", "button", "permission", "expiry", "disconnect" })
+        foreach (string action in new[] { "approve", "deny", "window", "control", "button", "permission", "expiry", "disconnect" })
         {
             double now = 100;
             var host = new ReviewHost();
             var d = new SteeringTestDesktop { ReviewHost = host };
+            if (action == "control")
+                d.CurrentFocus = d.CurrentFocus with { KeyboardControl = new(1011, 101, 11) };
             var scripted = new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\npress return\n"));
             using var session = CreateSession(scripted, d, guardrail: true, clock: () => Volatile.Read(ref now));
             var work = session.SubmitTurnAsync("Send once", false);
@@ -871,6 +873,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             switch (action)
             {
                 case "window": d.CurrentFocus = d.CurrentFocus with { WindowHandle = 202 }; break;
+                case "control": d.CurrentFocus = d.CurrentFocus with { KeyboardControl = new(1012, 101, 11) }; break;
                 case "button": host.TargetChanged = true; break;
                 case "permission": session.DesktopControlEnabled = false; session.DesktopControlEnabled = true; break;
                 case "expiry": Volatile.Write(ref now, 116); break;
@@ -1670,6 +1673,44 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 $"The text destination stays pinned through Return; a same-process window change requires a new observation (drift={drift})");
         }
 
+        foreach (string followUp in new[] { "press return", "hotkey ctrl+enter", "text More", "hotkey ctrl+a" })
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1081, 101, 8) };
+            desktop.OnExecute = cmd =>
+            {
+                if (cmd.Action is TextAction)
+                    desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1082, 101, 8) };
+            };
+            ModelTurnRequest? retryFrame = null;
+            var model = new SteeringTestModel((_, _) => Task.FromResult($"text Original\n{followUp}\npress return\n"),
+                (request, _) => { retryFrame = request; return Task.FromResult("done\n"); });
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            await session.SubmitTurnAsync("Use the original field", false);
+            check(desktop.ExecutedTools.SequenceEqual(["text"]) && retryFrame is { Images.Count: 1 } &&
+                  retryFrame.UserText.Contains("input.keyboard_target_changed", StringComparison.Ordinal),
+                $"Same-window field drift after typing blocks {followUp} and its tail before a fresh observation");
+        }
+
+        foreach (string navigation in new[] { "press tab", "hotkey shift+tab", "hotkey ctrl+l" })
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1081, 101, 8) };
+            var pinned = new List<nint?>();
+            desktop.OnExecute = cmd =>
+            {
+                pinned.Add(ExecutionPermit.CurrentGuardedFocus?.KeyboardControl?.Handle);
+                if (cmd.RawLine == navigation)
+                    desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1082, 101, 8) };
+            };
+            var model = new SteeringTestModel((_, _) => Task.FromResult($"text First\n{navigation}\ntext Next\npress return\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            await session.SubmitTurnAsync("Navigate inside this window", false);
+            check(pinned.SequenceEqual([1081, 1081, 1082, 1082]),
+                $"{navigation} may intentionally rebind within the original window; the next text and submit share the new field");
+        }
+
         int prefixPosts = 0;
         var interrupted = new SteeringTestDesktop
         {
@@ -2363,7 +2404,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public nint ActiveDisplayHandle => CurrentFocus.DisplayHandle;
         public volatile string[] Held = [];
         public IReadOnlyList<string> HeldInputs => Held;
-        public bool TryCaptureLiveFocus(out LiveFocusIdentity focus) { focus = CurrentFocus; return focus.IsValid; }
+        public bool TryCaptureLiveFocus(out LiveFocusIdentity focus) { focus = CurrentFocus with { KeyboardControl = null }; return focus.IsValid; }
+        public bool TryCaptureKeyboardFocus(out LiveFocusIdentity focus) { focus = CurrentFocus; return focus.IsValid; }
         public uint GetLastInputTick() => InputTick;
         public bool TryConsumeOwnUiInputTick(uint tick)
         {

@@ -506,18 +506,27 @@ public sealed record AgentHudSnapshot(
     bool ScreenAccessEnabled,
     long SnapshotSequence = 0);
 
+public readonly record struct KeyboardControlIdentity(nint Handle, int ProcessId, uint ThreadId);
+
 public readonly record struct LiveFocusIdentity(
     int ProcessId,
     nint WindowHandle,
     nint DisplayHandle,
     bool IsSelf = false)
 {
+    public KeyboardControlIdentity? KeyboardControl { get; init; }
     public bool IsValid => !IsSelf && ProcessId > 0 && WindowHandle != nint.Zero;
 
     public bool Matches(LiveFocusIdentity other) =>
         ProcessId == other.ProcessId &&
         WindowHandle == other.WindowHandle &&
         DisplayHandle == other.DisplayHandle;
+
+    public bool MatchesKeyboard(LiveFocusIdentity other) =>
+        Matches(other) && KeyboardControl == other.KeyboardControl;
+
+    public bool AllowsFieldNavigationTo(LiveFocusIdentity other) =>
+        IsValid && other.IsValid && Matches(other) && KeyboardControl?.ProcessId == other.KeyboardControl?.ProcessId;
 }
 
 public interface IDesktopEnvironment
@@ -543,6 +552,8 @@ public interface IDesktopEnvironment
         focus = new LiveFocusIdentity(ActiveExternalProcessId, ActiveExternalWindowHandle, ActiveDisplayHandle, IsForegroundSelf);
         return !focus.IsSelf && (focus.ProcessId > 0 || focus.WindowHandle != nint.Zero || focus.DisplayHandle != nint.Zero);
     }
+    /// <summary>Capture the keyboard destination, including the native child where available.</summary>
+    bool TryCaptureKeyboardFocus(out LiveFocusIdentity focus) => TryCaptureLiveFocus(out focus);
     IReadOnlyList<string> HeldInputs { get; }
     CursorSpeedPreset CursorSpeed { get => CursorSpeedPreset.Balanced; set { } }
     nint? TargetMonitorHandle { get => null; set { } }

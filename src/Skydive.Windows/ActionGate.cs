@@ -309,7 +309,7 @@ public sealed class ActionGate
         }
 
         // Bounded UIA focus check on MTA thread so a slow UIA provider never hangs input.
-        return checkLiveUiaFocus ? CheckUiaFocusedElementBounded(allowSelf) : GateDecision.Allow;
+        return checkLiveUiaFocus ? VerifyKeyboardFocusAllowed(ExecutionPermit.CurrentGuardedFocus, allowSelf) : GateDecision.Allow;
     }
 
     public GateDecision VerifyTargetAtPoint(DesktopPixel pixel) => VerifyTargetAtPoint(pixel, blockSystemChrome: false);
@@ -360,7 +360,7 @@ public sealed class ActionGate
         return GateDecision.Allow;
     }
 
-    public GateDecision VerifyTextInputAllowed()
+    public GateDecision VerifyTextInputAllowed(LiveFocusIdentity? target = null)
     {
         if (AllowAllForUnitTests)
             return GateDecision.Allow;
@@ -383,7 +383,20 @@ public sealed class ActionGate
         }
 
         // Bounded UIA focus check on MTA thread so a slow UIA provider never hangs input.
-        return CheckUiaFocusedElementBounded();
+        return VerifyKeyboardFocusAllowed(target ?? ExecutionPermit.CurrentGuardedFocus);
+    }
+
+    private GateDecision VerifyKeyboardFocusAllowed(LiveFocusIdentity? target, bool allowSelf = false)
+    {
+        // A hosted control can legitimately belong to a different process. Check that exact owner
+        // outside the permit; the final post only compares the native identity.
+        if (target is { KeyboardControl: { } control } root && control.ProcessId != root.ProcessId)
+        {
+            var child = VerifyProcessAllowed(control.ProcessId);
+            if (!child.Allowed)
+                return child;
+        }
+        return CheckUiaFocusedElementBounded(allowSelf);
     }
 
     /// <summary>Opt-in QA safety sandbox fence active strictly under <c>--qa-sandbox-mode</c> (PR #69).</summary>
@@ -539,13 +552,41 @@ public sealed class ActionGate
     internal static bool IsWin32PasswordFocus(uint threadId)
     {
         var info = new GUITHREADINFO { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
-        if (!GetGUIThreadInfo(threadId, ref info) || info.hwndFocus == 0)
+        return GetGUIThreadInfo(threadId, ref info) && info.hwndFocus != 0 && IsPasswordControl(info.hwndFocus) == true;
+    }
+
+    internal static bool IsKeyboardRoute(nint foreground, nint active, nint focus, nint root,
+        nint menuOwner, nint movingWindow, uint flags)
+    {
+        const uint menuOrMove = 0x02 | 0x04 | 0x08 | 0x10; // GUI_INMOVESIZE and the three GUI_*MENUMODE flags
+        return foreground != 0 && active == foreground && focus != 0 && root == foreground &&
+               menuOwner == 0 && movingWindow == 0 && (flags & menuOrMove) == 0;
+    }
+
+    internal static bool TryCaptureKeyboardControl(nint foreground, uint threadId, out KeyboardControlIdentity control)
+    {
+        control = default;
+        var info = new GUITHREADINFO { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
+        if (threadId == 0 || !GetGUIThreadInfo(threadId, ref info) ||
+            !IsKeyboardRoute(foreground, info.hwndActive, info.hwndFocus, GetAncestor(info.hwndFocus, GA_ROOT),
+                info.hwndMenuOwner, info.hwndMoveSize, info.flags))
             return false;
 
-        var className = new StringBuilder(64);
-        int len = GetClassNameW(info.hwndFocus, className, className.Capacity);
-        if (len <= 0)
+        uint ownerThread = GetWindowThreadProcessId(info.hwndFocus, out int pid);
+        if (ownerThread == 0 || pid <= 0 || pid == Environment.ProcessId ||
+            !IsWindowEnabled(foreground) || !IsWindowEnabled(info.hwndFocus) || !IsWindowVisible(info.hwndFocus) ||
+            IsPasswordControl(info.hwndFocus) is not false)
             return false;
+        control = new(info.hwndFocus, pid, ownerThread);
+        return true;
+    }
+
+    private static bool? IsPasswordControl(nint hwnd)
+    {
+        var className = new StringBuilder(64);
+        int len = GetClassNameW(hwnd, className, className.Capacity);
+        if (len <= 0)
+            return null;
 
         string cls = className.ToString(0, len);
         bool isEditClass =
@@ -555,7 +596,9 @@ public sealed class ActionGate
         if (!isEditClass)
             return false;
 
-        int style = GetWindowLongW(info.hwndFocus, GWL_STYLE);
+        int style = GetWindowLongW(hwnd, GWL_STYLE);
+        if (style == 0 && Marshal.GetLastWin32Error() != 0)
+            return null;
         return (style & ES_PASSWORD) != 0;
     }
 

@@ -2939,7 +2939,16 @@ internal static class DesktopAgentChecks
             "A nearby untagged injected pointer cannot masquerade as a tagged scoped warp");
 
         var events = new List<DesktopActions.SyntheticInputProbe>();
-        var originalFocus = new LiveFocusIdentity(42, 1001, 1);
+        Check(ActionGate.IsKeyboardRoute(10, 10, 12, 10, 0, 0, 1) &&
+              ActionGate.IsKeyboardRoute(10, 10, 10, 10, 0, 0, 0) &&
+              !ActionGate.IsKeyboardRoute(10, 10, 0, 10, 0, 0, 0) &&
+              !ActionGate.IsKeyboardRoute(10, 11, 12, 10, 0, 0, 0) &&
+              !ActionGate.IsKeyboardRoute(10, 10, 12, 11, 0, 0, 0) &&
+              !ActionGate.IsKeyboardRoute(10, 10, 12, 10, 13, 0, 0) &&
+              !ActionGate.IsKeyboardRoute(10, 10, 12, 10, 0, 13, 0) &&
+              new uint[] { 2, 4, 8, 16 }.All(flags => !ActionGate.IsKeyboardRoute(10, 10, 12, 10, 0, 0, flags)),
+            "The active root or its native control can receive keys, never a menu, modal, move loop or missing destination");
+        var originalFocus = new LiveFocusIdentity(42, 1001, 1) { KeyboardControl = new(1101, 42, 7) };
         LiveFocusIdentity? currentFocus = originalFocus;
         var actions = new DesktopActions(new ActionGate { AllowAllForUnitTests = true })
         {
@@ -2975,11 +2984,14 @@ internal static class DesktopAgentChecks
         }
         permit.Release();
         foreach (bool calculator in new[] { false, true })
+        foreach (bool childOnly in new[] { false, true })
         {
             actions.CalculatorForTesting = calculator;
             currentFocus = originalFocus;
             int before = events.Count;
-            afterPost = () => currentFocus = originalFocus with { WindowHandle = 1002 };
+            afterPost = () => currentFocus = childOnly
+                ? originalFocus with { KeyboardControl = new(1102, 42, 7) }
+                : originalFocus with { WindowHandle = 1002 };
             using var scope = ExecutionPermit.PushCurrent(permit, permit.Revision, originalFocus);
             bool unknown = false;
             try
@@ -2989,11 +3001,40 @@ internal static class DesktopAgentChecks
             catch (PartiallyDispatchedOutcomeUnknownException) { unknown = true; }
             Check(unknown && ExecutionPermit.HasPostedInput && events.Count - before == (calculator ? 2 : 62) &&
                   events[^1].IsKeyUp && !events.Skip(before).Any(e => e.VirtualKey == VoiceCommitRisk.VkReturn),
-                $"A same-process window switch stops after one complete {(calculator ? "Calculator tap" : "Unicode chunk without splitting a surrogate pair")}");
+                $"A same-process {(childOnly ? "field" : "window")} switch stops after one complete {(calculator ? "Calculator tap" : "Unicode chunk without splitting a surrogate pair")}");
         }
         actions.CalculatorForTesting = false;
+        currentFocus = originalFocus;
+        afterPost = () => currentFocus = originalFocus with { KeyboardControl = new(1102, 42, 7) };
+        using (ExecutionPermit.PushCurrent(permit, permit.Revision, originalFocus))
+        {
+            int before = events.Count;
+            bool partial = false;
+            try { await actions.HotkeyAsync("ctrl+enter", ct); }
+            catch (PartiallyDispatchedOutcomeUnknownException) { partial = true; }
+            Check(partial && events.Count == before + 2 && !events[before].IsKeyUp && events[^1].IsKeyUp &&
+                  events[before].VirtualKey == events[^1].VirtualKey && events[^1].VirtualKey != VoiceCommitRisk.VkReturn,
+                "A field switch during Ctrl+Enter suppresses Return but releases the posted modifier");
+        }
+        foreach (bool sameWindow in new[] { true, false })
+        {
+            currentFocus = originalFocus;
+            afterPost = () => currentFocus = originalFocus with
+            {
+                WindowHandle = sameWindow ? 1001 : 1010, KeyboardControl = new(1102, 42, 7)
+            };
+            int before = events.Count;
+            using var scope = ExecutionPermit.PushCurrent(permit, permit.Revision, originalFocus);
+            bool partial = false;
+            try { await actions.PressKeyAsync("tab", 2, ct); }
+            catch (PartiallyDispatchedOutcomeUnknownException) { partial = true; }
+            Check(partial != sameWindow && events.Count - before == (sameWindow ? 4 : 2) && events[^1].IsKeyUp,
+                $"Explicit repeated Tab navigates controls but never leaves the bound window (sameWindow={sameWindow})");
+        }
         afterPost = null;
-        foreach (var lost in new LiveFocusIdentity?[] { null, originalFocus with { ProcessId = 43 }, originalFocus with { DisplayHandle = 2 } })
+        foreach (var lost in new LiveFocusIdentity?[] { null, originalFocus with { ProcessId = 43 }, originalFocus with { DisplayHandle = 2 },
+            originalFocus with { KeyboardControl = null }, originalFocus with { KeyboardControl = new(1102, 42, 7) },
+            originalFocus with { KeyboardControl = new(1101, 42, 9) }, originalFocus with { KeyboardControl = new(1101, 43, 7) } })
         {
             currentFocus = lost;
             int before = events.Count;

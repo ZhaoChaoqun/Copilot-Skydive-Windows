@@ -159,6 +159,13 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         return !isSelf && pid > 0 && fgHwnd != nint.Zero;
     }
 
+    public bool TryCaptureKeyboardFocus(out LiveFocusIdentity focus)
+    {
+        focus = Actions.ReadKeyboardFocus() ?? default;
+        return focus.IsValid && focus.DisplayHandle ==
+            ScreenCaptureService.GetActiveMonitorHandle(CaptureService.TargetMonitorHandle, focus.WindowHandle);
+    }
+
     public IReadOnlyList<string> HeldInputs => Actions.HeldInputs;
 
     /// <summary>Optional deterministic override for Windows Search launcher visibility tests (PR #32 Issue #29).</summary>

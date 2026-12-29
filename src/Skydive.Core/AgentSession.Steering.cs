@@ -25,14 +25,16 @@ public sealed partial class AgentSession
     internal SteeringInbox? ActiveSteeringInboxForTesting { get { lock (_turnControlGate) return _activeTurn?.SteeringInbox; } }
     internal ExecutionPermit? ActiveExecutionPermitForTesting { get { lock (_turnControlGate) return _activeTurn?.Permit; } }
 
-    private LiveFocusIdentity? TryCaptureLiveFocusSnapshot() =>
-        _desktop.TryCaptureLiveFocus(out var live) ? live : null;
+    private LiveFocusIdentity? TryCaptureLiveFocusSnapshot(bool keyboard = false)
+    {
+        bool captured = keyboard ? _desktop.TryCaptureKeyboardFocus(out var live) : _desktop.TryCaptureLiveFocus(out live);
+        return captured ? live : null;
+    }
 
     private bool FocusMatches(LiveFocusIdentity baseline)
     {
-        if (!_desktop.TryCaptureLiveFocus(out var current))
-            return false;
-        return current.Matches(baseline);
+        return TryCaptureLiveFocusSnapshot(baseline.KeyboardControl.HasValue) is { } current &&
+               baseline.MatchesKeyboard(current);
     }
 
     private bool HasVoiceHoldLocked(string? uid) =>

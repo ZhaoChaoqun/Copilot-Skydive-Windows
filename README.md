@@ -26,6 +26,10 @@
 
 ## 快速上手
 
+**v1.47 同一窗口内的输入保护**：发送每段文字、计算器按键和同批后续提交前，Skydive 会核对实际接收键盘输入的 Windows 控件。如果焦点意外换到另一个控件、菜单接管输入或目标无法确认，剩余内容和提交指令会停止，已经发出的部分不会自动重放。明确使用 `Tab`、`Shift+Tab`、`Ctrl+L` 等指令导航时，只能在原窗口和控件所属进程内更新目标。
+
+这项检查识别原生窗口和控件句柄，不能区分共用同一原生控件的网页输入框。多行输入仍只允许已核实的记事本编辑区，操作审批和用户接管规则不变。
+
 **v1.46 一次关闭整幅手绘**：在桌面上画一朵花，把鼠标移到花瓣、花茎或手绘的叶子上，点击 `×` 就能一起移除。未显式分组的图形和笔迹会按相邻距离（不超过 36 DIP）连成一组。空心圆和矩形按轮廓判断距离，不会仅因圈住另一幅画就把它带走。
 
 不同屏幕、应用和白板上的内容不会混在一起。若悬停后图形被替换或组内成员变化，旧按钮不会删除新内容。要只删一项，仍可用 `clear id <名称>`。
@@ -75,7 +79,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.46.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.46.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.47.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.47.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -108,6 +112,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.46.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.46.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.47.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.47.0-win-x64
 ```

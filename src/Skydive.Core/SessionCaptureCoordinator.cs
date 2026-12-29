@@ -134,6 +134,16 @@ public sealed class SessionCaptureCoordinator
         (press.Key.Trim().Equals("return", StringComparison.OrdinalIgnoreCase) ||
          press.Key.Trim().Equals("enter", StringComparison.OrdinalIgnoreCase));
 
+    public static bool IsFieldNavigationKey(string key) => key.Trim().ToLowerInvariant() is "tab" or "f6";
+
+    internal static bool IsFieldNavigation(WireAction action) => action switch
+    {
+        PressKeysAction press => IsFieldNavigationKey(press.Key),
+        HotkeyAction hotkey => hotkey.Chord.Trim().ToLowerInvariant() is
+            "shift+tab" or "ctrl+l" or "ctrl+f" or "ctrl+k" or "alt+d",
+        _ => false
+    };
+
     public static bool IsExternalOsAction(WireAction action) =>
         action is MoveAction or ClickAction or ScrollAction or PressKeysAction or HoldAction or ReleaseAction or TextAction or HotkeyAction;
 

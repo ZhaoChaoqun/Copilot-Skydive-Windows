@@ -166,7 +166,7 @@ public sealed partial class ExecutionPermit
             review = EvaluateReviewLocked(_monotonicSeconds())!;
             if (approve && review.Status != ActionReviewStatus.AwaitingUser)
                 return false;
-            if (approve && (liveFocus is not { IsValid: true } focus || !review.Focus.Matches(focus)))
+            if (approve && (liveFocus is not { IsValid: true } focus || !review.Focus.MatchesKeyboard(focus)))
             {
                 _lastReviewOutcome = _review = review with { Status = ActionReviewStatus.Invalidated };
                 return false;

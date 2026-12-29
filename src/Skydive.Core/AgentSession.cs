@@ -3680,11 +3680,14 @@ public sealed partial class AgentSession : IDisposable
                             // and enforce ExecutionPermit commit barrier + live focus drift revalidation before SendInput!
                             bool isExternalOsAction = !isVirtualMove && SessionCaptureCoordinator.IsExternalOsAction(cmd.Action);
                             string cmdDesc = SessionCaptureCoordinator.FormatCompactExternalActionDescription(cmd.Action);
-                            LiveFocusIdentity? preCommandFocus = TryCaptureLiveFocusSnapshot();
                             bool keyboard = cmd.Action is TextAction or PressKeysAction or HotkeyAction ||
                                 cmd.Action is HoldAction held && !VirtualCursorSessionController.IsMouseHoldTarget(held.Target);
                             LiveFocusIdentity? coupledTarget = keyboard ? typedTarget : null;
-                            bool pinKeyboard = cmd.Action is TextAction || coupledTarget.HasValue || verifiedSearchTargetHwnd != 0;
+                            bool pinKeyboard = keyboard && (cmd.Action is TextAction || coupledTarget.HasValue ||
+                                verifiedSearchTargetHwnd != 0 || capturedPreHotkeySnapshot?.QueryFocus is not null ||
+                                _options.EnterpriseGuardrailEnabled || VoiceCommitRisk.RequiresBarrier(cmd.Action, _desktop.HeldInputs));
+                            // Bind before any permit wait, approval or UIA preflight. Retries must keep this same destination.
+                            LiveFocusIdentity? preCommandFocus = TryCaptureLiveFocusSnapshot(pinKeyboard);
                             bool checkFrameOwner = cmd.Action is TextAction && inputObservationStarted == true &&
                                 verifiedSearchTargetHwnd == 0 && observedWindow != 0;
 
@@ -3715,7 +3718,7 @@ public sealed partial class AgentSession : IDisposable
                                     if ((keyboard && keyboardNeedsObservation) ||
                                         (pinKeyboard && inputObservationStarted == true && preCommandFocus is not { IsValid: true }) ||
                                         (checkFrameOwner && preCommandFocus?.WindowHandle != observedWindow) ||
-                                        (coupledTarget is { } original && (preCommandFocus is not { IsValid: true } live || !original.Matches(live))))
+                                        (coupledTarget is { } original && (preCommandFocus is not { IsValid: true } live || !original.MatchesKeyboard(live))))
                                     {
                                         needsPostActionSettle = true;
                                         result = ToolExecutionResult.Failure("input.keyboard_target_changed",
@@ -4154,6 +4157,15 @@ public sealed partial class AgentSession : IDisposable
                                 else if (cmd.Action is TextAction)
                                 {
                                     typedTarget = preCommandFocus is { IsValid: true } targetFocus ? targetFocus : null;
+                                }
+                                else if (coupledTarget is { } prior && verifiedSearchTargetHwnd == 0 &&
+                                         _desktop.HeldInputs.Count == 0 && SessionCaptureCoordinator.IsFieldNavigation(cmd.Action))
+                                {
+                                    // An intentional field change may never authorize a different application or window.
+                                    if (TryCaptureLiveFocusSnapshot(keyboard: true) is { } next && prior.AllowsFieldNavigationTo(next))
+                                        typedTarget = next;
+                                    else
+                                        keyboardNeedsObservation = true;
                                 }
 
                                 if (cmd.Action is MoveAction)
