@@ -1388,6 +1388,9 @@ public sealed partial class AgentSession : IDisposable
             // and two-phase Terra adoption inside _turnControlGate!
             if (promotedSpeculative is not null)
             {
+                bool speculativeFrameRevoked = promotedSpeculative.Frame is not null &&
+                    (promotedSpeculative.FrameScreenAccessRevision is not { } specFrameRev ||
+                     !IsScreenAccessStillValid(specFrameRev));
                 bool hardRejected =
                     unresolvedChain ||
                     externalCt.IsCancellationRequested ||
@@ -1395,7 +1398,8 @@ public sealed partial class AgentSession : IDisposable
                     _activeTurn is not null ||
                     TurnEpoch != promotedSpeculative.ExpectedEpoch ||
                     !IsSpeculativePromotionTaskCurrent(promotedSpeculative.PromotionTaskId) ||
-                    IsVoiceMutedNow;
+                    IsVoiceMutedNow ||
+                    speculativeFrameRevoked;
                 // PR #129 R7 P1 #2: Also abort & re-submit formally if deferred preempted fragments arrived
                 // after B started speculating so the merged A+B request is never lost behind B-only speculation!
                 bool clearOrDeferredDrifted = !hardRejected &&
@@ -1729,6 +1733,22 @@ public sealed partial class AgentSession : IDisposable
         bool? inputObservationStarted = false;
         bool physicalMouseMonitorStarted = false;
         bool turnCompletedCleanly = false;
+        Guid? pendingPromotedCancelId = promotedSpeculative is { Snapshot.IsCompleted: false } adoptedPending
+            ? adoptedPending.Snapshot.Id
+            : null;
+
+        async Task CancelPendingPromotedSpeculativeAsync()
+        {
+            if (pendingPromotedCancelId is not { } cancelId)
+                return;
+            pendingPromotedCancelId = null;
+            lock (_turnControlGate)
+            {
+                if (_activePromotedSpeculativeId == cancelId)
+                    _activePromotedSpeculativeId = null;
+            }
+            await _model.CancelPromotedSpeculativeResponseAsync(cancelId).ConfigureAwait(false);
+        }
 
         try
         {
@@ -1829,12 +1849,15 @@ public sealed partial class AgentSession : IDisposable
             double? nextLivePictureTime = null;
             if (promotedSpeculative is not null)
             {
-                // PR #53: apply speculative frame & consume peeked notices ONLY upon confirmed promotion!
+                // PR #53 + PR #165 R4 P1 #3/#4: Verify the ORIGINAL capture-time screen-access revision before archiving;
+                // cancel & roll back any in-flight promoted speculative response BEFORE calling CompleteTurn!
                 ClearPrefetchedFrame();
                 if (promotedSpeculative.Frame is { } specFrame)
                 {
-                    if (!TryReadScreenAccessRevision(out long specAccessRev))
+                    if (promotedSpeculative.FrameScreenAccessRevision is not { } specAccessRev ||
+                        !IsScreenAccessStillValid(specAccessRev))
                     {
+                        await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
                         const string permMsg = "屏幕访问已关闭，已暂停验证。";
                         EmitSay(permMsg);
                         return CompleteTurn(
@@ -2948,6 +2971,27 @@ public sealed partial class AgentSession : IDisposable
                 {
                     if (promotedStep is not null)
                     {
+                        // PR #165 R4 P1 #3/#4: Re-verify original capture-time screen-access revision before replaying promoted speculative output.
+                        if (promotedStep.Frame is not null &&
+                            (promotedStep.FrameScreenAccessRevision is not { } stepSpecRev ||
+                             !IsScreenAccessStillValid(stepSpecRev)))
+                        {
+                            await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
+                            const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                            EmitSay(permMsg);
+                            return CompleteTurn(
+                                currentTurn,
+                                completed: false,
+                                budgetExhausted: false,
+                                finalSay: permMsg,
+                                stepsExecuted: stepsExecuted,
+                                totalToolCalls: totalToolCalls,
+                                stopReason: "capture_permission_revoked",
+                                totalCaptureMs: totalCaptureMs,
+                                firstTtfbMs: firstTtfbMs,
+                                totalToolExecMs: totalToolExecMs,
+                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                        }
                         var snap = promotedStep.Snapshot;
                         foreach (string bufferedDelta in snap.BufferedDeltas)
                         {
@@ -2981,6 +3025,7 @@ public sealed partial class AgentSession : IDisposable
                                 HandleIncomingModelDelta,
                                 stepGeneration,
                                 stepCt).ConfigureAwait(false);
+                            pendingPromotedCancelId = null;
                             lock (_turnControlGate)
                             {
                                 if (_activePromotedSpeculativeId == snap.Id)
@@ -2990,7 +3035,6 @@ public sealed partial class AgentSession : IDisposable
                     }
                     else
                     {
-                        // PR #165 R2/R3 P0 #1: Re-verify screen access revision (and reject unversioned images) right before sending outbound screenshots to the model.
                         if (!AreOutboundImagesAuthorized(request.Images, nextImagesAccessRevision))
                         {
                             const string permMsg = "屏幕访问已关闭，已暂停验证。";
@@ -3023,6 +3067,25 @@ public sealed partial class AgentSession : IDisposable
                                 ["revision"] = handoff.Revision, ["screenshot_count"] = request.Images.Count,
                                 ["picture_w"] = activeFrame?.ImageWidth, ["picture_h"] = activeFrame?.ImageHeight
                             });
+                        }
+                        // PR #165 R4 P0 #1: Final authorization check immediately before StreamTurnAsync (covers StageInputPicture + telemetry).
+                        if (!AreOutboundImagesAuthorized(request.Images, nextImagesAccessRevision))
+                        {
+                            currentTurn.PhysicalInput?.FinishPicture(stepGeneration, committed: false);
+                            const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                            EmitSay(permMsg);
+                            return CompleteTurn(
+                                currentTurn,
+                                completed: false,
+                                budgetExhausted: false,
+                                finalSay: permMsg,
+                                stepsExecuted: stepsExecuted,
+                                totalToolCalls: totalToolCalls,
+                                stopReason: "capture_permission_revoked",
+                                totalCaptureMs: totalCaptureMs,
+                                firstTtfbMs: firstTtfbMs,
+                                totalToolExecMs: totalToolExecMs,
+                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                         }
                         outcome = await _model.StreamTurnAsync(
                             request,
@@ -3210,6 +3273,7 @@ public sealed partial class AgentSession : IDisposable
                 var lineResults = new List<WireLineResult>(parsedCommands.Count);
                 var batchSayLines = new List<string>();
                 var recalledAttachments = new List<FrameAttachment>();
+                long? recalledAttachmentsAccessRev = null;
                 var explicitAttachments = new List<FrameAttachment>();
                 long? explicitAttachmentsAccessRev = null;
                 var sleepCapturedFrames = new List<CapturedFrame>();
@@ -3548,7 +3612,7 @@ public sealed partial class AgentSession : IDisposable
                     else if (cmd.Action is RecallScreenAction recall)
                     {
                         totalToolCalls++;
-                        result = ExecuteRecallScreen(recall, recalledAttachments);
+                        result = ExecuteRecallScreen(recall, recalledAttachments, ref recalledAttachmentsAccessRev);
                     }
                     else if (cmd.Action is SeeScreenAction see)
                     {
@@ -5447,7 +5511,7 @@ public sealed partial class AgentSession : IDisposable
                         explicitAttachments.Clear();
                         sleepCapturedFrames.Clear();
                     }
-                    if (!ScreenAccessEnabled)
+                    if (recalledAttachments.Count > 0 && (recalledAttachmentsAccessRev is not { } rRev || !IsScreenAccessStillValid(rRev)))
                         recalledAttachments.Clear();
 
                     continuationImages = SessionCaptureCoordinator.SelectContinuationScreenshots(
@@ -5461,8 +5525,8 @@ public sealed partial class AgentSession : IDisposable
                             continuationImagesAccessRev = settledAttachmentAccessRev;
                         else if (explicitAttachments.Count > 0 && continuationImages.Any(c => explicitAttachments.Contains(c)))
                             continuationImagesAccessRev = explicitAttachmentsAccessRev;
-                        else if (TryReadScreenAccessRevision(out long recallRev))
-                            continuationImagesAccessRev = recallRev;
+                        else if (recalledAttachments.Count > 0 && continuationImages.Any(c => recalledAttachments.Contains(c)))
+                            continuationImagesAccessRev = recalledAttachmentsAccessRev;
                     }
                 }
 
@@ -5853,19 +5917,8 @@ public sealed partial class AgentSession : IDisposable
             }
 
             // Guarantee any unconsumed promoted speculative handle is ALWAYS cancelled if this turn exited
-            // early (cancelled/thrown before step == 0 consumed it).
-            Guid? orphanedPromotedId = null;
-            lock (_turnControlGate)
-            {
-                if (promotedSpeculative is { Snapshot.IsCompleted: false } p &&
-                    _activePromotedSpeculativeId == p.Snapshot.Id)
-                {
-                    orphanedPromotedId = p.Snapshot.Id;
-                    _activePromotedSpeculativeId = null;
-                }
-            }
-            if (orphanedPromotedId is { } orphanId)
-                await _model.CancelPromotedSpeculativeResponseAsync(orphanId).ConfigureAwait(false);
+            // early (cancelled/thrown/revoked before step == 0 finished consuming it, even if CompleteTurn ran).
+            await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
 
             // Out-of-queue held-input safety (cb87e0a) + active ink tool cleanup (PR #66 + PR #108):
             // ONLY seal/finish visual actions when this turn is still the active epoch so an exiting old turn
@@ -6945,7 +6998,8 @@ public sealed partial class AgentSession : IDisposable
 
     private ToolExecutionResult ExecuteRecallScreen(
         RecallScreenAction action,
-        List<FrameAttachment> recalledAttachments)
+        List<FrameAttachment> recalledAttachments,
+        ref long? recalledAttachmentsAccessRev)
     {
         try
         {
@@ -6963,9 +7017,20 @@ public sealed partial class AgentSession : IDisposable
                 }));
             }
 
+            if (!TryReadScreenAccessRevision(out long recallAccessRev))
+                return ToolExecutionResult.Failure("permission.denied", "Screen access is disabled.");
+
             IReadOnlyList<FrameAttachment> frames = _archive.RecallFrames(action);
+            if (!IsScreenAccessStillValid(recallAccessRev))
+                return ToolExecutionResult.Failure("permission.denied", "Screen access was revoked during recall.");
+
             if (frames.Count > 0)
+            {
+                if (recalledAttachmentsAccessRev is { } prevRecallRev && prevRecallRev != recallAccessRev)
+                    recalledAttachments.Clear();
                 recalledAttachments.AddRange(frames);
+                recalledAttachmentsAccessRev = recallAccessRev;
+            }
 
             return ToolExecutionResult.Success(
                 JsonSerializer.Serialize(new

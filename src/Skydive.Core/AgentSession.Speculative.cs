@@ -94,6 +94,7 @@ public sealed partial class AgentSession
         public long DesktopClearRevision { get; init; }
         public double LaunchedAtMonotonic { get; init; }
         public CapturedFrame? Frame { get; set; }
+        public long? FrameScreenAccessRevision { get; set; }
         public int PeekedMemoryNoticeCount { get; set; }
         public string? PeekedInterruptedActionSummary { get; set; }
         public string? PeekedVisualSummary { get; set; }
@@ -120,7 +121,8 @@ public sealed partial class AgentSession
         string? PeekedUserClearedNotice = null,
         long PeekedUserClearedNoticeRevision = 0,
         long ExpectedDesktopClearRevision = 0,
-        DecisionPlan? Decision = null)
+        DecisionPlan? Decision = null,
+        long? FrameScreenAccessRevision = null)
     {
         public string Trigger => Decision is null ? SpeculativeTriggerSourceTag : DecisionTrigger;
     }
@@ -2721,9 +2723,10 @@ public sealed partial class AgentSession
             // SyncPictureGeometry, or consumes pending notices prior to Final verification!
             // Fail-closed onset verification ensures drifted/unverifiable onset frames trigger fresh capture.
             CapturedFrame? resolvedFrame = null;
-            bool screenAllowedAtLaunch = ScreenAccessEnabled;
-            if (screenAllowedAtLaunch && _options.EnableAutoCaptureOnTurnStart)
+            long? specFrameAccessRev = null;
+            if (TryReadScreenAccessRevision(out long launchAccessRev) && _options.EnableAutoCaptureOnTurnStart)
             {
+                specFrameAccessRev = launchAccessRev;
                 if (_captureCoordinator.TryPeekFreshPrefetchedFrame(
                         out CapturedFrame? prewarmed,
                         out _,
@@ -2753,9 +2756,9 @@ public sealed partial class AgentSession
             if (!IsStillValid())
                 return;
 
-            // Re-verify ScreenAccessEnabled after async capture so disabling screen access mid-capture
+            // Re-verify ScreenAccessEnabled & revision after async capture so disabling (even false->true) mid-capture
             // NEVER attaches a screenshot to a speculative request.
-            if (resolvedFrame is not null && !ScreenAccessEnabled)
+            if (resolvedFrame is not null && (specFrameAccessRev is not { } capRev || !IsScreenAccessStillValid(capRev)))
             {
                 lock (_speculativeGate)
                 {
@@ -2883,7 +2886,11 @@ public sealed partial class AgentSession
             if (CurrentDesktopClearRevision != pending.DesktopClearRevision)
                 return;
 
+            if (resolvedFrame is not null && (specFrameAccessRev is not { } sendRev || !IsScreenAccessStillValid(sendRev)))
+                return;
+
             pending.Frame = resolvedFrame;
+            pending.FrameScreenAccessRevision = resolvedFrame is not null ? specFrameAccessRev : null;
             pending.PeekedMemoryNoticeCount = peekedNoticeCount;
             pending.PeekedInterruptedActionSummary = peekedInterrupted;
             pending.PeekedVisualSummary = peekedVisual;
@@ -3305,7 +3312,8 @@ public sealed partial class AgentSession
                 PeekedUserClearedNotice: resolved.PeekedUserClearedNotice,
                 PeekedUserClearedNoticeRevision: resolved.PeekedUserClearedNoticeRevision,
                 ExpectedDesktopClearRevision: resolved.DesktopClearRevision,
-                Decision: resolved.Decision);
+                Decision: resolved.Decision,
+                FrameScreenAccessRevision: resolved.FrameScreenAccessRevision);
 
             // Ownership transfers into SubmitTurnCoreAsync (which unconditionally aborts if rejected before adoption).
             resolvedHandleIdForCleanup = null;

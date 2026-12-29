@@ -2391,6 +2391,100 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
         check(earlyExitSleepRevokeClean && budgetSummaryRevokeClean && initCaptureRevokeAborts && activeVoiceHoldControlDriftBlocked,
             $"v1.56 R3 P0/P1s: WaitForEarlyExitAsync revoke guard, budget-summary revoke guard, initial-capture revoke fail-closed, and active-voice-hold same-window control-drift text block (sleep={earlyExitSleepRevokeClean}, budget={budgetSummaryRevokeClean}, init={initCaptureRevokeAborts}, activeHold={activeVoiceHoldControlDriftBlocked})");
+
+        // 8. Round-4 P0 + P1 regressions:
+        // (a) P0: Handoff post-stage / post-telemetry ScreenAccess revocation immediately before StreamTurnAsync blocks send!
+        bool handoffPreSendRevokeClean;
+        {
+            var gate = new PhysicalInputGate(new(0, 0, 0));
+            var desktop = new SteeringTestDesktop { ObserverReady = true, PhysicalInput = gate };
+            var telemetry = new SteeringTestTelemetry();
+            int round2Calls = 0;
+            AgentSession? sessionRef = null;
+            bool yielded = false;
+            desktop.BeforePost = cmd =>
+            {
+                if (!yielded && cmd.Action is TextAction)
+                {
+                    yielded = true;
+                    gate.ObserveScroll();
+                }
+            };
+            telemetry.OnEvent = (ev, fields) =>
+            {
+                if (ev == "continuation.input" && fields?.GetValueOrDefault("trigger") as string == "physical_yield_nack")
+                    sessionRef!.ScreenAccessEnabled = false;
+            };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("text TriggerHandoff\n"),
+                (_, _) => { round2Calls++; return Task.FromResult("done\n"); });
+            using var session = CreateSession(model, desktop, captureOnStart: true, telemetry: telemetry);
+            sessionRef = session;
+            var rep = await session.SubmitTurnAsync("Handoff revoke right before StreamTurnAsync", false);
+            handoffPreSendRevokeClean = yielded && !rep.Completed && rep.StopReason == "capture_permission_revoked" && round2Calls == 0;
+        }
+
+        // (b) P0: recall_screen frames bound to original read-time revision NEVER get re-authorized after false->true toggle!
+        bool recallNoReauth;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            var archive = new SteeringTestArchive
+            {
+                RecallResult = [new FrameAttachment([0xff, 0xd8, 0x09, 0xff, 0xd9], 1000, 500, "recalled_old")]
+            };
+            int round2Images = -1;
+            AgentSession? sessionRef = null;
+            desktop.OnWaitForEarlyExit = () =>
+            {
+                sessionRef!.ScreenAccessEnabled = false;
+                sessionRef!.ScreenAccessEnabled = true;
+            };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("recall_screen seq 1\nsleep 100\n"),
+                (req, _) => { round2Images = req.Images.Count; return Task.FromResult("done\n"); });
+            using var session = CreateSession(model, desktop, captureOnStart: true, archive: archive);
+            sessionRef = session;
+            var rep = await session.SubmitTurnAsync("Recall revoke toggle", false);
+            recallNoReauth = rep.Completed && round2Images == 0;
+        }
+
+        // (c) + (d) P1: Promoted speculative frame retains original capture-time revision (catching false->true toggle)
+        //     AND early capture_permission_revoked cancels the unconsumed promoted speculative response before CompleteTurn!
+        bool promotedSpecRevokeCancels;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            var archive = new SteeringTestArchive();
+            var telemetry = new SteeringTestTelemetry();
+            var model = new SteeringTestModel((_, _) => Task.FromResult("text FallbackShouldNotRun\ndone\n"))
+            {
+                EnableSpeculative = true
+            };
+            AgentSession? sessionRef = null;
+            telemetry.OnEvent = (ev, _) =>
+            {
+                if (ev == "turn.start")
+                {
+                    sessionRef!.ScreenAccessEnabled = false;
+                    sessionRef!.ScreenAccessEnabled = true;
+                }
+            };
+            using var session = CreateSession(model, desktop, captureOnStart: true, telemetry: telemetry, archive: archive, enableSpeculative: true);
+            sessionRef = session;
+            session.OnVoiceSessionStarted();
+            session.OnVoiceSpeechStarted("uSpecRevoke");
+            session.OnVoicePartialTranscript("打开记事本", "uSpecRevoke");
+            session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecRevoke", "打开记事本");
+            await model.SpeculativeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            var rep = await session.HandleVoiceFinalTranscriptAsync("打开记事本", new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecRevoke");
+            promotedSpecRevokeCancels = rep is not null && !rep.Completed &&
+                                        rep.StopReason == "capture_permission_revoked" &&
+                                        archive.RecordedCount == 0 &&
+                                        model.CancelledPromotedIds.Count == 1 &&
+                                        desktop.ExecutedTools.Count == 0;
+        }
+
+        check(handoffPreSendRevokeClean && recallNoReauth && promotedSpecRevokeCancels,
+            $"v1.56 R4 P0/P1s: handoff pre-StreamTurnAsync revoke guard, recall_screen original-revision binding, and promoted speculative original-revision + cancel-before-CompleteTurn (handoff={handoffPreSendRevokeClean}, recall={recallNoReauth}, spec={promotedSpecRevokeCancels})");
     }
 
     private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)
@@ -2936,7 +3030,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, bool guardrail = false,
         Func<double>? clock = null, bool captureOnStart = false, JevMode mode = JevMode.Active,
-        ITelemetrySink? telemetry = null, bool ptt = false, IScreenArchive? archive = null, int maxSteps = 6)
+        ITelemetrySink? telemetry = null, bool ptt = false, IScreenArchive? archive = null, int maxSteps = 6,
+        bool enableSpeculative = false)
     {
         var session = new AgentSession(
             model,
@@ -2950,6 +3045,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             {
                 EnableInterCommandPacing = false,
                 EnableAutoCaptureOnTurnStart = captureOnStart || desktop.ReviewHost is not null,
+                SpeculativePartialAsrEnabled = enableSpeculative,
                 EnterpriseGuardrailEnabled = guardrail,
                 JevMode = mode,
                 PushToTalkEnabled = ptt,
@@ -2978,11 +3074,53 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         private readonly Queue<Func<ModelTurnRequest, CancellationToken, Task<string>>> _handlers;
         private ulong _gen;
         public Func<ulong?, CancellationToken, Task>? AfterDelta { get; init; }
+        public bool EnableSpeculative { get; init; }
+        public TaskCompletionSource<Guid> SpeculativeStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public List<Guid> CancelledPromotedIds { get; } = [];
+        public List<Guid> AbortedPromotedIds { get; } = [];
 
         public SteeringTestModel(params Func<ModelTurnRequest, CancellationToken, Task<string>>[] handlers) =>
             _handlers = new Queue<Func<ModelTurnRequest, CancellationToken, Task<string>>>(handlers);
 
         public ulong? ReserveResponseGeneration() => Interlocked.Increment(ref _gen);
+
+        public bool SupportsSpeculativeResponses => EnableSpeculative;
+
+        public Task<Guid?> StartSpeculativeResponseAsync(ModelTurnRequest request, string? utteranceId, SpeculativeAttemptState? attempt, CancellationToken ct = default)
+        {
+            if (!EnableSpeculative)
+                return Task.FromResult<Guid?>(null);
+            Guid id = Guid.NewGuid();
+            attempt?.TryMarkDispatched();
+            SpeculativeStarted.TrySetResult(id);
+            return Task.FromResult<Guid?>(id);
+        }
+
+        public Task<SpeculativePromotionResult> PromoteSpeculativeResponseAsync(Guid id, CancellationToken ct = default) =>
+            Task.FromResult(SpeculativePromotionResult.Success(new SpeculativePromotionSnapshot(
+                Id: id,
+                ReceivedResponseCreated: true,
+                BufferedDeltas: ["text StaleSpec\ndone\n"],
+                FullAssistantTextIfNoDeltas: null,
+                IsCompleted: false,
+                IsIncomplete: false,
+                ResponseId: "spec-resp",
+                Usage: null,
+                ResponseGeneration: ReserveResponseGeneration())));
+
+        public bool TryConfirmPromotedSpeculativeAdoption(ulong responseGeneration) => true;
+
+        public Task AbortSpeculativePromotionAsync(Guid id, ulong? responseGeneration = null)
+        {
+            AbortedPromotedIds.Add(id);
+            return Task.CompletedTask;
+        }
+
+        public Task CancelPromotedSpeculativeResponseAsync(Guid id)
+        {
+            CancelledPromotedIds.Add(id);
+            return Task.CompletedTask;
+        }
 
         public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct) =>
             StreamTurnAsync(request, onTextDelta, null, ct);
@@ -3125,10 +3263,12 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         private int _u;
         public string? TelemetryDirectory => null;
         public IReadOnlyDictionary<string, object?>? LastDecision { get; private set; }
+        public Action<string, IReadOnlyDictionary<string, object?>?>? OnEvent { get; set; }
         public void RecordEvent(string eventType, int turn, IReadOnlyDictionary<string, object?>? fields = null)
         {
             if (eventType == "voice.jev_decision")
                 LastDecision = fields;
+            OnEvent?.Invoke(eventType, fields);
         }
         public string? SaveFrame(int turn, int step, string tag, byte[] jpeg) => null;
         public string? GenerateHtmlReport() => null;
@@ -3139,9 +3279,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
     {
         private int _seq;
         public int RecordedCount => Volatile.Read(ref _seq);
+        public IReadOnlyList<FrameAttachment> RecallResult { get; set; } = [];
         public int RecordFrame(byte[] jpeg, int width, int height, string app, string windowTitle, string action, string hint) => Interlocked.Increment(ref _seq);
         public IReadOnlyList<ArchivedFrameInfo> QueryList(string? filter = null) => [];
-        public IReadOnlyList<FrameAttachment> RecallFrames(RecallScreenAction query) => [];
+        public IReadOnlyList<FrameAttachment> RecallFrames(RecallScreenAction query) => RecallResult;
     }
 
     private sealed class SteeringTestMemory : IMemoryStore
