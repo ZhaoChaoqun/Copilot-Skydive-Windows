@@ -356,6 +356,48 @@ internal static class V161SpeakerEmbeddingAndProfileTests
             midWindowCanceled && midWindowCalls == 1 && firstFaulted && secondAfterFault is { WindowCount: 1 },
             "v1.61 #136: Mid-window cancellation halts remaining windows cleanly and backend faults never stall subsequent queued work");
 
+        // 2c. Codex R2 P2: Single-window async request canceled while waiting for _inferenceLock MUST NOT invoke backend!
+        using var syncEntered = new ManualResetEventSlim(false);
+        using var syncRelease = new ManualResetEventSlim(false);
+        int lockWaitCalls = 0;
+        var lockWaitEngine = new SpeakerEmbeddingEngine(new ClosureSpeakerEmbeddingBackend(_ =>
+        {
+            int c = Interlocked.Increment(ref lockWaitCalls);
+            if (c == 1)
+            {
+                syncEntered.Set();
+                syncRelease.Wait();
+            }
+            return embOwner;
+        }));
+        Task<float[]?> syncHolder = Task.Run(() => lockWaitEngine.ExtractEmbedding(new float[16_000]));
+        bool syncHeld = syncEntered.Wait(TimeSpan.FromSeconds(3));
+        bool asyncSingleCanceledBeforeBackend = false;
+        try
+        {
+            using var singleWaitCts = new CancellationTokenSource();
+            Task<SpeakerWindowAnalysis?> blockedSingle = lockWaitEngine.AnalyzeUtteranceAsync(new float[16_000], voicedDurationMs: 1_000, ct: singleWaitCts.Token);
+            // Give the async worker a moment to dequeue and block on _inferenceLock, then cancel before releasing syncHolder
+            await Task.Delay(60);
+            singleWaitCts.Cancel();
+            syncRelease.Set();
+            try
+            {
+                _ = await blockedSingle;
+            }
+            catch (OperationCanceledException)
+            {
+                asyncSingleCanceledBeforeBackend = true;
+            }
+        }
+        finally
+        {
+            syncRelease.Set();
+        }
+        _ = await syncHolder;
+        check(syncHeld && asyncSingleCanceledBeforeBackend && lockWaitCalls == 1,
+            "v1.61 #136: Single-window async request canceled while awaiting _inferenceLock never invokes backend");
+
         // 3. Sliding-window boundaries: 1999ms = single pass; 2000ms (2.0s) = 2 windows with tail alignment detecting late speaker switch;
         //    inflated VAD > audioDurationMs is rejected as unverified & clamped; custom stride > windowDuration is clamped <= windowDuration!
         float[] embOther = MakeUnitEmbedding(1);
@@ -376,8 +418,9 @@ internal static class V161SpeakerEmbeddingAndProfileTests
         SpeakerWindowAnalysis? omittedVad = engine.AnalyzeUtterance(wave2s, voicedDurationMs: null);
         // 1.0s waveform claiming 2000ms VAD MUST NOT report verified 2000ms!
         SpeakerWindowAnalysis? inflatedVad = engine.AnalyzeUtterance(new float[16_000], voicedDurationMs: 2_000);
-        // Contradictory manual SpeakerWindowAnalysis (1 of 3 windows) MUST auto-force HasCompleteWindowCoverage = false!
+        // Contradictory manual SpeakerWindowAnalysis (both 1/3 AND reversed 3/1) MUST auto-force HasCompleteWindowCoverage = false!
         var contradictory = new SpeakerWindowAnalysis(embOwner, windowCount: 1, expectedWindowCount: 3, voicedDurationMs: 2_000, audioDurationMs: 2_000);
+        var reversedCounts = new SpeakerWindowAnalysis(embOwner, windowCount: 3, expectedWindowCount: 1, voicedDurationMs: 2_000, audioDurationMs: 2_000);
         var wideStrideCfg = new SpeakerEmbeddingEngine.Configuration(windowDurationSeconds: 1.5, windowStrideSeconds: 3.0);
 
         check(
@@ -387,8 +430,9 @@ internal static class V161SpeakerEmbeddingAndProfileTests
             omittedVad is { VoicedDurationMs: 0, HasVerifiedVoicedDuration: false, IsMixedSpeaker: true, AudioDurationMs: 2_000 } &&
             inflatedVad is { HasVerifiedVoicedDuration: false, VoicedDurationMs: 1_000, AudioDurationMs: 1_000 } &&
             !contradictory.HasCompleteWindowCoverage &&
+            reversedCounts is { WindowCount: 3, ExpectedWindowCount: 1, HasCompleteWindowCoverage: false } &&
             wideStrideCfg.WindowStrideSeconds <= wideStrideCfg.WindowDurationSeconds,
-            "v1.61 #136: Sliding window enforces 2000ms tail coverage, rejects inflated VAD & contradictory counts, and clamps stride <= window");
+            "v1.61 #136: Sliding window enforces 2000ms tail coverage, rejects inflated VAD & forward/reversed contradictory counts, and clamps stride <= window");
 
         // 4. Failed middle window must NEVER bridge slots (0, 2) and must set HasCompleteWindowCoverage = false!
         int callIdx = 0;
@@ -465,15 +509,24 @@ internal static class V161SpeakerEmbeddingAndProfileTests
             FormFactor: WindowsAudioEndpointFormFactor.Headset,
             JackSubTypeGuid: "{DFF21BE1-F70F-11D0-B917-00A0C9223196}",
             ConnectorType: WindowsAudioConnectorType.SoftwareFixed));
+        var onboardSpeakersWithArrayGuid = AudioDeviceBucket.ClassifyWindowsEndpoint(new WindowsAudioEndpointMetadata(
+            QuerySucceeded: true,
+            EndpointId: "{0.0.1.00000000}.{speakers}",
+            ControllerDeviceId: @"HDAUDIO\FUNC_01&VEN_10EC\4&5678",
+            EnumeratorName: "HDAUDIO",
+            FormFactor: WindowsAudioEndpointFormFactor.OtherNonMicrophone,
+            JackSubTypeGuid: "{DFF21BE5-F70F-11D0-B917-00A0C9223196}",
+            ConnectorType: WindowsAudioConnectorType.PhysicalInternal));
         check(
             builtIn == AudioDeviceBucket.BuiltInMic &&
             builtIn.BucketKey == "built_in_mic" &&
             onboardExternalJack.Kind == AudioDeviceBucketKind.VirtualOrOther &&
             onboardMissingConnector.IsUnknown &&
-            onboardConflictingHeadset.IsUnknown,
-            "v1.61 #136: BuiltInMic requires onboard bus + non-conflicting mic + PhysicalInternal; SoftwareFixed/Headset/missing fail closed");
+            onboardConflictingHeadset.IsUnknown &&
+            onboardSpeakersWithArrayGuid.IsUnknown,
+            "v1.61 #136: BuiltInMic requires onboard bus + non-conflicting mic + PhysicalInternal; SoftwareFixed/Headset/Speakers/missing fail closed");
 
-        // 3. Bluetooth HFP beats USB dongle; USB serial containing '00001108' stays ExternalUsb; BTHLE without HFP fails closed to Unknown!
+        // 3. Bluetooth HFP precision: USB serial with '00001108' or 'BTHHFPAUDIO' stays ExternalUsb; truncated BT GUID & BTHLE without HFP fail closed!
         var btDongle = AudioDeviceBucket.ClassifyWindowsEndpoint(new WindowsAudioEndpointMetadata(
             QuerySucceeded: true,
             EndpointId: "{0.0.1.00000000}.{airpods}",
@@ -486,6 +539,18 @@ internal static class V161SpeakerEmbeddingAndProfileTests
             ControllerDeviceId: @"USB\VID_0BDA&PID_402E\000011089999",
             EnumeratorName: "USB",
             FormFactor: WindowsAudioEndpointFormFactor.Microphone));
+        var usbWithBthNameSerial = AudioDeviceBucket.ClassifyWindowsEndpoint(new WindowsAudioEndpointMetadata(
+            QuerySucceeded: true,
+            EndpointId: "{0.0.1.00000000}.{usbbth}",
+            ControllerDeviceId: @"USB\VID_0BDA&PID_402E\SN_BTHHFPAUDIO_01",
+            EnumeratorName: "USB",
+            FormFactor: WindowsAudioEndpointFormFactor.Microphone));
+        var btTruncatedUuid = AudioDeviceBucket.ClassifyWindowsEndpoint(new WindowsAudioEndpointMetadata(
+            QuerySucceeded: true,
+            EndpointId: "{0.0.1.00000000}.{bttrunc}",
+            ControllerDeviceId: @"BTHENUM\{0000111E-1234-5678-9999-AABBCCDDEEFF}\7&1",
+            EnumeratorName: "BTHENUM",
+            FormFactor: WindowsAudioEndpointFormFactor.Headset));
         var bthLeHeadsetNoHfp = AudioDeviceBucket.ClassifyWindowsEndpoint(new WindowsAudioEndpointMetadata(
             QuerySucceeded: true,
             EndpointId: "{0.0.1.00000000}.{bthle}",
@@ -495,8 +560,10 @@ internal static class V161SpeakerEmbeddingAndProfileTests
         check(
             btDongle == AudioDeviceBucket.BluetoothHfp && btDongle.BucketKey == "bluetooth_hfp" &&
             usbWith1108Serial.Kind == AudioDeviceBucketKind.ExternalUsb &&
+            usbWithBthNameSerial.Kind == AudioDeviceBucketKind.ExternalUsb &&
+            btTruncatedUuid.IsUnknown &&
             bthLeHeadsetNoHfp.IsUnknown,
-            "v1.61 #136: Bluetooth HFP beats USB dongle, USB serial '00001108' stays ExternalUsb, and unconfirmed BTHLE fails closed to Unknown");
+            "v1.61 #136: Bluetooth HFP requires BT namespace + full standard UUID; USB serials stay ExternalUsb and unconfirmed BT fails closed");
 
         // 4. Two USB mics with identical FriendlyName but different EndpointIds get distinct hashed ExternalUsb buckets
         var usbA = AudioDeviceBucket.ClassifyWindowsEndpoint(new WindowsAudioEndpointMetadata(
@@ -768,6 +835,45 @@ internal static class V161SpeakerEmbeddingAndProfileTests
                 lockedStorage2.Bytes is not null;
             check(blockedWhileLocked && clearedNonexistentAfterUnlock && preservedBuiltInAfterUnlock,
                 "v1.61 #136: Startup load failure blocks destructive overwrite/delete and reloads authoritative disk profiles once readable");
+
+            // 11. Codex R2 P1 #1/#2 & P2 #1: Distinct storage instances on same path invalidate on clear,
+            //     small-capacity instance NEVER truncates 5 shared prototypes, and failed startup on B NEVER wipes healthy A!
+            string r2Path = Path.Combine(tempDir, "r2-authority.json");
+            var storageInst1 = new DefaultAtomicSpeakerProfileFileStorage();
+            var storageInst2 = new DefaultAtomicSpeakerProfileFileStorage();
+            var bigA = new SpeakerProfileStore(r2Path, loadFromDisk: false, storage: storageInst1);
+            for (int k = 0; k < 5; k++)
+                bigA.EnrollOwnerPrototype(MakeUnitEmbedding(50 + k), AudioDeviceBucket.BuiltInMic, qualityScore: 0.7f + 0.05f * k);
+            // Distinct storage instance B loads same path
+            var distinctB = new SpeakerProfileStore(r2Path, loadFromDisk: true, storage: storageInst2);
+            bool distinctBStartsOwner = distinctB.Score(MakeUnitEmbedding(50), AudioDeviceBucket.BuiltInMic, 1_500) is
+                { SpeakerLabel.Kind: SpeakerLabelKind.Owner, Confidence: SpeakerMatchConfidence.High };
+            // Small-cap instance C (maxPrototypesPerDevice: 1) loads same path -> MUST NOT truncate A's 5 prototypes!
+            var smallC = new SpeakerProfileStore(r2Path, new SpeakerProfileStore.Configuration(maxPrototypesPerDevice: 1), loadFromDisk: true, storage: storageInst1);
+            bigA.Save();
+            bool fivePreserved = bigA.GetOwnerPrototypes(AudioDeviceBucket.BuiltInMic).Count == 5 &&
+                                 smallC.GetOwnerPrototypes(AudioDeviceBucket.BuiltInMic).Count == 5;
+            // Transient locked-file startup on D (same storage singleton!) MUST NOT wipe healthy running A!
+            var sharedFailStorage = new ControlledTestStorage();
+            string r2FailPath = Path.Combine(tempDir, "r2-fail-isolation.json");
+            var healthyA = new SpeakerProfileStore(r2FailPath, loadFromDisk: false, storage: sharedFailStorage);
+            healthyA.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BuiltInMic);
+            sharedFailStorage.FailRead = true;
+            var transientFailB = new SpeakerProfileStore(r2FailPath, loadFromDisk: true, storage: sharedFailStorage);
+            bool healthyUnaffectedByBFail =
+                transientFailB.HasLoadFailure &&
+                !transientFailB.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
+                !healthyA.HasLoadFailure &&
+                healthyA.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
+                healthyA.Score(ownerA, AudioDeviceBucket.BuiltInMic, 1_500).SpeakerLabel == SpeakerLabel.Owner;
+            // Clear on bigA (storageInst1) MUST IMMEDIATELY invalidate distinctB (storageInst2)!
+            bool clearedBigA = bigA.ClearAllProfiles();
+            SpeakerMatchResult distinctBAfterClear = distinctB.Score(MakeUnitEmbedding(50), AudioDeviceBucket.BuiltInMic, 1_500);
+            check(
+                distinctBStartsOwner && fivePreserved && healthyUnaffectedByBFail && clearedBigA &&
+                !distinctB.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
+                distinctBAfterClear is { SpeakerLabel.Kind: SpeakerLabelKind.Unknown, Confidence: SpeakerMatchConfidence.Low },
+                "v1.61 #136: Same-path clear invalidates distinct storage instances, small-cap load never truncates shared K=5, and B read failure preserves healthy A");
 
             // Simulated disk write failure & delete failure preserve disk/memory parity honestly
             fakeStorage.FailWrite = true;

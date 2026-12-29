@@ -163,14 +163,16 @@ public static class WasapiAudioDeviceBucketResolver
 
     private static WindowsAudioEndpointFormFactor MapFormFactor(uint? raw) => raw switch
     {
+        null or 10 => WindowsAudioEndpointFormFactor.Unknown, // Absent or explicit UnknownFormFactor (10)
         0 => WindowsAudioEndpointFormFactor.RemoteNetworkDevice,
+        1 => WindowsAudioEndpointFormFactor.OtherNonMicrophone, // Speakers — explicitly conflicting with BuiltInMic
         2 => WindowsAudioEndpointFormFactor.LineLevel,
         3 => WindowsAudioEndpointFormFactor.Headphones,
         4 => WindowsAudioEndpointFormFactor.Microphone,
         5 => WindowsAudioEndpointFormFactor.Headset,
         6 => WindowsAudioEndpointFormFactor.Handset,
         7 or 8 or 9 => WindowsAudioEndpointFormFactor.DigitalDisplayOrPassthrough,
-        _ => WindowsAudioEndpointFormFactor.Unknown
+        _ => WindowsAudioEndpointFormFactor.OtherNonMicrophone
     };
 
     private static WindowsAudioConnectorType MapConnectorType(ConnectorType raw) => raw switch
@@ -211,14 +213,21 @@ public static class WasapiAudioDeviceBucketResolver
             if (!props.Contains(key))
                 return null;
             object? val = props[key].Value;
-            return val switch
+            switch (val)
             {
-                uint u => u,
-                int i when i >= 0 => (uint)i,
-                ushort us => us,
-                short s when s >= 0 => (uint)s,
-                _ => null
-            };
+                case uint u:
+                    return u;
+                case int i when i >= 0:
+                    return (uint)i;
+                case ushort us:
+                    return us;
+                case short s when s >= 0:
+                    return (uint)s;
+                default:
+                    // Present property with unexpected/corrupted non-uint type -> fail closed!
+                    failed = true;
+                    return null;
+            }
         }
         catch
         {

@@ -760,14 +760,19 @@ public sealed class SpeakerWindowAnalysis
         ArgumentNullException.ThrowIfNull(primaryEmbedding);
         _primaryEmbedding = (float[])primaryEmbedding.Clone();
         WindowCount = Math.Max(0, windowCount);
-        ExpectedWindowCount = Math.Max(WindowCount, expectedWindowCount ?? WindowCount);
+        ExpectedWindowCount = expectedWindowCount.HasValue
+            ? Math.Max(0, expectedWindowCount.Value)
+            : WindowCount;
         int rawVoiced = Math.Max(0, voicedDurationMs);
         AudioDurationMs = Math.Max(0, audioDurationMs ?? rawVoiced);
         // Verified VAD speech duration can never exceed actual analyzed audio duration.
         VoicedDurationMs = Math.Min(rawVoiced, AudioDurationMs);
         HasVerifiedVoicedDuration = hasVerifiedVoicedDuration && rawVoiced <= AudioDurationMs;
-        // Coverage is complete ONLY when explicitly true AND every scheduled window succeeded.
-        HasCompleteWindowCoverage = hasCompleteWindowCoverage && WindowCount > 0 && WindowCount == ExpectedWindowCount;
+        // Coverage is complete ONLY when explicitly true AND positive actual == expected window counts.
+        HasCompleteWindowCoverage = hasCompleteWindowCoverage &&
+                                    WindowCount > 0 &&
+                                    ExpectedWindowCount > 0 &&
+                                    WindowCount == ExpectedWindowCount;
         MinAdjacentCosine = minAdjacentCosine;
         IsMixedSpeaker = isMixedSpeaker;
         InferenceMs = double.IsFinite(inferenceMs) ? Math.Max(0.0, inferenceMs) : 0.0;
@@ -874,14 +879,22 @@ public sealed class SpeakerEmbeddingEngine
     public static float[]? MeanNormalizeFbank(ReadOnlySpan<float> features, int frameCount, int melBins = SpeakerEmbeddingMath.MelBinCount) =>
         SpeakerEmbeddingMath.MeanNormalizeFbank(features, frameCount, melBins);
 
-    public float[]? ExtractEmbedding(ReadOnlySpan<float> waveform16k)
+    public float[]? ExtractEmbedding(ReadOnlySpan<float> waveform16k) =>
+        ExtractEmbeddingCore(waveform16k, CancellationToken.None);
+
+    private float[]? ExtractEmbeddingCore(ReadOnlySpan<float> waveform16k, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (!_backend.IsAvailable || waveform16k.Length < SpeakerEmbeddingMath.MinWaveformSamples)
             return null;
 
         lock (_inferenceLock)
         {
+            // Re-check cancellation AFTER acquiring _inferenceLock so a request canceled while waiting
+            // for an earlier synchronous inference never invokes the backend or stalls queued work.
+            ct.ThrowIfCancellationRequested();
             float[]? raw = _backend.ExtractEmbedding(waveform16k);
+            ct.ThrowIfCancellationRequested();
             if (raw is null || raw.Length != SpeakerEmbeddingMath.EmbeddingDimension)
                 return null;
             return SpeakerEmbeddingMath.L2Normalize(raw);
@@ -953,7 +966,7 @@ public sealed class SpeakerEmbeddingEngine
         if (overlapCheckDurationMs < Config.SlidingWindowActivationMs || waveform16k.Length <= windowSamples)
         {
             ct.ThrowIfCancellationRequested();
-            float[]? single = ExtractEmbedding(waveform16k);
+            float[]? single = ExtractEmbeddingCore(waveform16k, ct);
             ct.ThrowIfCancellationRequested();
             if (single is null)
                 return null;
