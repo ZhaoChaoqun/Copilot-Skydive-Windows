@@ -1228,8 +1228,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 double tolPhys = Math.Max(0.0, tolerance);
                 if (m.ImageWidth > 0 && m.ImageHeight > 0 && m.DesktopWidth > 0 && m.DesktopHeight > 0)
                 {
-                    double sx = m.DesktopWidth / m.ImageWidth;
-                    double sy = m.DesktopHeight / m.ImageHeight;
+                    double sx = (double)m.DesktopWidth / m.ImageWidth;
+                    double sy = (double)m.DesktopHeight / m.ImageHeight;
                     tolPhys *= (sx + sy) * 0.5;
                 }
                 return canvas.DismissDesktopInkTextAtPhysical(phys.X, phys.Y, tolPhys, toleranceIsPhysical: true) is not null;

@@ -2487,8 +2487,20 @@ internal static class DesktopAgentChecks
                 // Click at (120, 126) AGAIN (21px above PillB, > 8px screenshot-mapped tolerance): MUST NOT dismiss PillB!
                 bool outsideToleranceMissesB = !overlay167.TryDismissDesktopInkTextAt(120, 126, frame167, tolerance: 8.0) &&
                                                canvas167.GetVisibleDesktopInkLabelTexts().Contains("PillB");
-                Check(exactPriorityPreservesB && outsideToleranceMissesB,
-                    $"v1.57 R4 P1: exact containment precedes tolerance and screenshot-mapped tolerance never inflates by HWND DPI (exactA={exactPriorityPreservesB}, missB={outsideToleranceMissesB})");
+                // R5 P1: 1.5x desktop-to-image mapping (1920x1080 -> 1280x720) scales 8px pic tolerance to 12px physical (NOT int-truncated 8px)!
+                var frame15x = new CapturedFrame(
+                    168, DateTimeOffset.UtcNow, CreateSyntheticJpeg(1280, 720), 1280, 720,
+                    new PixelRect(0, 0, 1920, 1080), 101, 0, "TestApp", "TestWin", false);
+                overlay167.UpdateCoordinateSpace(frame15x);
+                canvas167.ActiveDisplayBoundsPhysical = new PixelRect(0, 0, 1920, 1080);
+                canvas167.ActiveDisplayWorkAreaOverrideForTesting = new PixelRect(0, 0, 1920, 1080);
+                await overlay167.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 20 200,200 id pin_c:ScaledTol"), frame15x, ct);
+                // Top of pin_c is at phys y = 200 * 1.5 = 300; click at pic y = 290/1.5 = 193.33 -> phys y = 290 (10px above top: > 8px, <= 12px)!
+                bool scaled15xToleranceHits =
+                    overlay167.TryDismissDesktopInkTextAt(220, 290.0 / 1.5, frame15x, tolerance: 8.0) &&
+                    !canvas167.GetVisibleDesktopInkLabelTexts().Contains("ScaledTol");
+                Check(exactPriorityPreservesB && outsideToleranceMissesB && scaled15xToleranceHits,
+                    $"v1.57 R4/R5 P1: exact containment precedes tolerance, screenshot-mapped tolerance never inflates by HWND DPI, and 1.5x float ratio avoids int truncation (exactA={exactPriorityPreservesB}, missB={outsideToleranceMissesB}, ratio15x={scaled15xToleranceHits})");
             }
             finally
             {
