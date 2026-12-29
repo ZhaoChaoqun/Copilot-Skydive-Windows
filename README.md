@@ -26,6 +26,11 @@
 
 ## 快速上手
 
+**v1.61 本地说话人嵌入基础设施、动态近场估算与 WASAPI 分设备声纹库（#136 + #143）**：
+- **纯 .NET 10 声纹数学与 Kaldi int16 缩放（#143）**：新增 `SpeakerEmbeddingMath`（支持非零偏移 `ReadOnlySpan<byte>` PCM16 解码与奇尾截断、精确 3:2 24kHz→16kHz 线性重采样、`BuildPreprocessorWaveform16k` 严格按 `* 32768.0` 缩放 CAM++ v2 预处理器输入而不影响 ASR/近场计算、逐频带 80-bin FBank 均值归一化、双精度 L2/余弦与嵌入均值）及可注入 `ISpeakerEmbeddingBackend`（无模型时默认 `UnavailableSpeakerEmbeddingBackend` 安全退化 `IsAvailable == false`，保持 `Skydive.Core` 零 NuGet 依赖，线上语音行为零变更）。
+- **动态近场估算与长句滑窗混说检测**：新增 `AcousticProximityEstimator`（非语音环境底噪双速 EMA `0.20/0.04`、动态有声 SNR 与直达混响比代理 `DrrProxyDb`，输出 `Near`/`Mid`/`Far`/`Unknown`）与 `SpeakerEmbeddingEngine`（`>=2000ms` 激活 1.5s/0.75s/0.35s 尾窗滑窗混说检测，失败窗不跨空比较、`HasCompleteWindowCoverage` 与真实 VAD `HasVerifiedVoicedDuration` 严格门控，后台串行异步队列隔离音频采集）。
+- **WASAPI 正向设备分桶与 NTFS 独占 ACL 原子声纹库**：新增 `AudioDeviceBucket`（`Unknown` 为零值，键格式与 macOS 1:1 对齐，长端点 ID 经 SHA-256 稳定摘要）+ `WasapiAudioDeviceBucketResolver`（仅凭 `MMDevice` 属性/`DeviceTopology` 连接器类型/CfgMgr32 PnP 父链正向分类，COM 异常或证据不足一律 fail-closed 为 `Unknown`，不靠友好名称误判内置麦）；`SpeakerProfileStore` 维护每设备 `K=5` Owner 原型、RAM-only 匿名 `other_N` 集群、不可弱化安全底线（`>=1000ms`/`>=1500ms` & `>=15.0 dB`）、旁观者防污染门槛、`CurrentProfileGeneration` 防复活围栏，以及 `WindowsPrivateSpeakerProfileStorage`（创建即生效的当前用户独占受保护 NTFS DACL、`WriteThrough + Flush(true)`、禁止重解析点与原子 `Move`/`Replace`，`Score()` 永不阻塞于磁盘 I/O）；新增 `SKYDIVE_SPEAKER_EMBEDDING*` 环境变量配置。
+
 **v1.60 Windows Search 4 态焦点护栏、跨轮安全自愈与物理接管细粒度遥测（#173）**：
 - **4 态搜索覆盖层分类与外部可编辑焦点红线**：新增 `SearchOverlayState`（`QueryReady` / `ResultReady` / `ActionOnly` / `Closed`）与 `SearchReadinessRequirement`（`QueryReady` vs `QueryOrResultReady`）；实时 Win32 前台只要属于非 Search 外部应用即标 `ExternalEditableFocusDetected = true` 并在首道红线拦截，杜绝向微信/记事本/浏览器泄漏按键；`StartMenuExperienceHost` 普通面板保持 `ActionOnly`，每次有界重探返回最新完整快照（彻底修复粘性 `ActionOnly` / 旧 `QueryFocus` 合并问题）。
 - **动作分级与受限跨轮自愈**：输入/编辑命令（`text`、`backspace`/`delete`、`ctrl+a/v/x/z`、`shift+insert`）严格要求 `QueryReady`；无修饰单次 `return`/`enter`/`up`/`down`/`tab` 接受 `QueryReady` 或 `ResultReady` 且强制绑定非零全尺寸面板 HWND；新增 `ExternalAppTracker.FocusGeneration` 单调焦点代次与类型化 `KeyboardDeliveryState` 枚举，仅对完整投递非空查询的同回合原面板在 `NotStarted`/`FullyDelivered` 下允许跨轮 `ResultReady` 自愈（严禁对 `PartiallyDelivered`/`SubmissionUncertain`/`Submitted`、外部焦点或焦点离返漂移自愈）。

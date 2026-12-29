@@ -64,6 +64,7 @@ public sealed class AudioCaptureEngine
     }
 
     public string? ActiveDeviceName { get; private set; }
+    public AudioDeviceBucket ActiveDeviceBucket { get; private set; } = AudioDeviceBucket.Unknown;
     public string? NativeFormatSummary { get; private set; }
 
     /// <summary>Raised once per 40ms chunk with normalized (Rms, Peak) in [0.0, 1.0] for HUD orb reactivity.</summary>
@@ -111,6 +112,7 @@ public sealed class AudioCaptureEngine
         if (_chunkSourceOverride is not null)
         {
             ActiveDeviceName = "QA Audio Fixture Source";
+            ActiveDeviceBucket = AudioDeviceBucket.Unknown;
             NativeFormatSummary = $"{TargetSampleRate}Hz 1ch 16-bit PCM (QA Fixture)";
             float overrideSmoothed = 0f;
             try
@@ -351,6 +353,7 @@ public sealed class AudioCaptureEngine
         {
             try { ActiveDeviceName = device.FriendlyName; }
             catch { ActiveDeviceName = null; }
+            ActiveDeviceBucket = WasapiAudioDeviceBucketResolver.ResolveFromDevice(device);
 
             // Shared mode at the device's native WaveFormat avoids 0x88890008 on 48kHz / multi-channel mics.
             var capture = new WasapiCapture(device, useEventSync: true, audioBufferMillisecondsLength: ChunkMs)

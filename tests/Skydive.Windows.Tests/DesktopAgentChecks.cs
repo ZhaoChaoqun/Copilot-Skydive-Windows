@@ -2656,6 +2656,92 @@ internal static class DesktopAgentChecks
 
         await RunAnswerCardChecksAsync(ct);
         await RunMixedDrawingCloseChecksAsync(ct);
+        await RunV161SpeakerStorageAndWasapiChecksAsync(ct);
+    }
+
+    private static async Task RunV161SpeakerStorageAndWasapiChecksAsync(CancellationToken ct)
+    {
+        // 1. Null device always fails closed to Unknown; live default capture bucket resolution never throws.
+        AudioDeviceBucket nullBucket = WasapiAudioDeviceBucketResolver.ResolveFromDevice(null);
+        AudioDeviceBucket liveBucket = WasapiAudioDeviceBucketResolver.ResolveCurrentDefaultCaptureBucket();
+        Check(nullBucket.IsUnknown && !string.IsNullOrWhiteSpace(liveBucket.BucketKey),
+            "v1.61 #136: WasapiAudioDeviceBucketResolver fails closed on null and resolves live default endpoint without throwing");
+
+        // 2. WindowsPrivateSpeakerProfileStorage: owner-only NTFS DACL on create & atomic File.Replace update,
+        //    locked-target rejection with zero orphaned temp files, and tampered-ACL fail-closed rejection!
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"skydive-v161-win-{Guid.NewGuid():N}");
+        string profilePath = Path.Combine(tempRoot, "private-sub", "speaker-profiles.json");
+        try
+        {
+            float[] emb1 = new float[SpeakerEmbeddingMath.EmbeddingDimension];
+            emb1[0] = 1.0f;
+            float[] emb2 = new float[SpeakerEmbeddingMath.EmbeddingDimension];
+            emb2[1] = 1.0f;
+
+            SpeakerProfileStore store = WindowsPrivateSpeakerProfileStorage.CreateStore(profilePath, loadFromDisk: false);
+            bool created = store.EnrollOwnerPrototype(emb1, AudioDeviceBucket.BuiltInMic);
+            bool aclAfterCreate = File.Exists(profilePath) && WindowsPrivateSpeakerProfileStorage.IsOwnerOnlyPrivateFileAcl(profilePath);
+
+            // Second enrollment exercises atomic File.Replace path and preserves private owner-only DACL
+            bool replaced = store.EnrollOwnerPrototype(emb2, AudioDeviceBucket.BluetoothHfp);
+            bool aclAfterReplace = WindowsPrivateSpeakerProfileStorage.IsOwnerOnlyPrivateFileAcl(profilePath);
+
+            // Reload from disk succeeds cleanly when ACL is owner-only
+            SpeakerProfileStore reloaded = WindowsPrivateSpeakerProfileStorage.CreateStore(profilePath, loadFromDisk: true);
+            bool reloadOk = reloaded.IsCalibrated(AudioDeviceBucket.BuiltInMic) && reloaded.IsCalibrated(AudioDeviceBucket.BluetoothHfp);
+
+            // Target file exclusively locked -> enroll & clear fail honestly, memory stays consistent, and zero .tmp.* orphans remain!
+            bool lockedWriteRejected;
+            bool lockedClearRejected;
+            using (new FileStream(profilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                lockedWriteRejected = !store.EnrollOwnerPrototype(emb1, AudioDeviceBucket.ExternalUsb("locked_usb"));
+                lockedClearRejected = !store.ClearAllProfiles();
+            }
+            string? parentDir = Path.GetDirectoryName(profilePath);
+            int orphanTemps = parentDir is not null && Directory.Exists(parentDir)
+                ? Directory.GetFiles(parentDir, "*.tmp.*").Length
+                : -1;
+            bool memIntactAfterLock = store.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
+                                      !store.IsCalibrated(AudioDeviceBucket.ExternalUsb("locked_usb"));
+
+            Check(
+                created && aclAfterCreate && replaced && aclAfterReplace && reloadOk &&
+                lockedWriteRejected && lockedClearRejected && memIntactAfterLock && orphanTemps == 0,
+                $"v1.61 #136: WindowsPrivateSpeakerProfileStorage enforces owner-only NTFS ACL across Create/Replace and handles locked files cleanly (orphans={orphanTemps})");
+
+            // Tampered / world-readable DACL (granting BuiltinUsersSid Read) MUST be rejected fail-closed on BOTH read and replace!
+            var fi = new FileInfo(profilePath);
+            var tampered = fi.GetAccessControl();
+            tampered.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null),
+                System.Security.AccessControl.FileSystemRights.Read,
+                System.Security.AccessControl.AccessControlType.Allow));
+            fi.SetAccessControl(tampered);
+
+            bool tamperedDetected = !WindowsPrivateSpeakerProfileStorage.IsOwnerOnlyPrivateFileAcl(profilePath);
+            SpeakerProfileStore tamperedLoad = WindowsPrivateSpeakerProfileStorage.CreateStore(profilePath, loadFromDisk: true);
+            bool tamperedReadRejected = !tamperedLoad.IsCalibrated(AudioDeviceBucket.BuiltInMic);
+            bool tamperedReplaceRejected = !store.EnrollOwnerPrototype(emb1, AudioDeviceBucket.ExternalUsb("tampered_usb"));
+
+            // Restore private ACL and confirm async clear deletes the file cleanly
+            fi.SetAccessControl(WindowsPrivateSpeakerProfileStorage.CreateOwnerOnlyFileSecurity());
+            bool clearedAsync = await store.ClearAllProfilesAsync(ct);
+
+            Check(tamperedDetected && tamperedReadRejected && tamperedReplaceRejected && clearedAsync && !File.Exists(profilePath),
+                "v1.61 #136: WindowsPrivateSpeakerProfileStorage rejects non-owner DACL on both read and replace, and ClearAllProfilesAsync deletes cleanly");
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(tempRoot))
+                    Directory.Delete(tempRoot, recursive: true);
+            }
+            catch
+            {
+            }
+        }
     }
 
     private static async Task RunMixedDrawingCloseChecksAsync(CancellationToken ct)

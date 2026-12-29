@@ -55,6 +55,24 @@ public static class SkydiveEnvConfig
     public const string JevModeEnvVar = "SKYDIVE_JEV_MODE";
     public const string VoiceInteractionModeEnvVar = "SKYDIVE_VOICE_INTERACTION_MODE";
     public const string VoiceCuesEnvVar = "SKYDIVE_VOICE_CUES";
+    public const string SpeakerEmbeddingEnvVar = "SKYDIVE_SPEAKER_EMBEDDING";
+    public const string SpeakerEmbeddingModelsDirEnvVar = "SKYDIVE_SPEAKER_EMBEDDING_MODELS_DIR";
+    public const string SpeakerOwnerHighThresholdEnvVar = "SKYDIVE_SPEAKER_OWNER_HIGH_THRESHOLD";
+    public const string SpeakerOwnerMediumThresholdEnvVar = "SKYDIVE_SPEAKER_OWNER_MEDIUM_THRESHOLD";
+    public const string SpeakerOverlapCosineThresholdEnvVar = "SKYDIVE_SPEAKER_OVERLAP_COSINE_THRESHOLD";
+    public const string SpeakerAutoEnrollMinSnrDbEnvVar = "SKYDIVE_SPEAKER_AUTO_ENROLL_MIN_SNR_DB";
+
+    /// <summary>Default high-confidence Owner cosine similarity threshold (macOS PR #136).</summary>
+    public const float DefaultSpeakerOwnerHighThreshold = 0.62f;
+    /// <summary>Default medium-confidence Owner cosine similarity threshold (macOS PR #136).</summary>
+    public const float DefaultSpeakerOwnerMediumThreshold = 0.48f;
+    /// <summary>Hard ceiling for Owner medium threshold so calibrated-bucket consistency stays strictly above it (macOS PR #136).</summary>
+    public const float MaxSpeakerOwnerMediumThreshold = 0.95f;
+    /// <summary>Default consecutive 1.5s sliding-window cosine threshold below which overlap/mixed speech triggers (macOS PR #136).</summary>
+    public const float DefaultSpeakerOverlapCosineThreshold = 0.35f;
+    /// <summary>Non-weakening minimum dynamic SNR (dB) required for silent Owner voiceprint auto-enrollment (macOS PR #136).</summary>
+    public const double DefaultSpeakerAutoEnrollMinSnrDb = 15.0;
+    public const double MaxSpeakerAutoEnrollMinSnrDb = 60.0;
 
     /// <summary>Default maximum output tokens per Terra response (PR #62 TPM hardening, clamped to 16..16384).</summary>
     public const int DefaultTerraMaxOutputTokens = 1024;
@@ -794,6 +812,129 @@ public static class SkydiveEnvConfig
 
     public static bool ResolveVoiceCueSoundsEnabled(Func<string, string?>? envReader = null) =>
         ResolveVoiceCueSoundsEnabledOverride(envReader) ?? true;
+
+    /// <summary>
+    /// Enables on-device speaker embedding engine (<c>SKYDIVE_SPEAKER_EMBEDDING</c>, default <c>true</c>;
+    /// degrades gracefully with <c>IsAvailable == false</c> when no backend/model files are present) (macOS PR #136).
+    /// </summary>
+    public static bool ResolveSpeakerEmbeddingEnabled(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        return ParseSpeakerEmbeddingEnabled(envReader(SpeakerEmbeddingEnvVar));
+    }
+
+    public static bool ParseSpeakerEmbeddingEnabled(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return true;
+        return raw.Trim().ToLowerInvariant() switch
+        {
+            "0" or "false" or "off" or "no" or "disabled" => false,
+            "1" or "true" or "yes" or "on" or "enabled" => true,
+            _ => true
+        };
+    }
+
+    /// <summary>
+    /// Optional explicit directory containing local speaker embedding model assets
+    /// (<c>SKYDIVE_SPEAKER_EMBEDDING_MODELS_DIR</c>) (macOS PR #136).
+    /// </summary>
+    public static string? ResolveSpeakerEmbeddingModelsDir(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(SpeakerEmbeddingModelsDirEnvVar)?.Trim();
+        return string.IsNullOrEmpty(raw) ? null : raw;
+    }
+
+    /// <summary>
+    /// High-confidence Owner cosine similarity threshold (<c>SKYDIVE_SPEAKER_OWNER_HIGH_THRESHOLD</c>,
+    /// default <c>0.62</c>, clamped to <c>[0.0, 1.0]</c>) (macOS PR #136).
+    /// </summary>
+    public static float ResolveSpeakerOwnerHighThreshold(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        return ParseSpeakerOwnerHighThreshold(envReader(SpeakerOwnerHighThresholdEnvVar));
+    }
+
+    public static float ParseSpeakerOwnerHighThreshold(string? raw)
+    {
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            float.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed) &&
+            float.IsFinite(parsed))
+        {
+            return Math.Clamp(parsed, 0.0f, 1.0f);
+        }
+        return DefaultSpeakerOwnerHighThreshold;
+    }
+
+    /// <summary>
+    /// Medium-confidence Owner cosine similarity threshold (<c>SKYDIVE_SPEAKER_OWNER_MEDIUM_THRESHOLD</c>,
+    /// default <c>0.48</c>, clamped to <c>[0.0, min(high, 0.95)]</c>) (macOS PR #136).
+    /// </summary>
+    public static float ResolveSpeakerOwnerMediumThreshold(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        float high = ResolveSpeakerOwnerHighThreshold(envReader);
+        return ParseSpeakerOwnerMediumThreshold(envReader(SpeakerOwnerMediumThresholdEnvVar), high);
+    }
+
+    public static float ParseSpeakerOwnerMediumThreshold(string? raw, float ownerHighThreshold)
+    {
+        float safeHigh = float.IsFinite(ownerHighThreshold)
+            ? Math.Clamp(ownerHighThreshold, 0.0f, 1.0f)
+            : DefaultSpeakerOwnerHighThreshold;
+        float ceiling = MathF.Min(safeHigh, MaxSpeakerOwnerMediumThreshold);
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            float.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed) &&
+            float.IsFinite(parsed))
+        {
+            return Math.Clamp(parsed, 0.0f, ceiling);
+        }
+        return MathF.Min(ceiling, DefaultSpeakerOwnerMediumThreshold);
+    }
+
+    /// <summary>
+    /// Consecutive 1.5 s sliding-window cosine threshold below which an utterance is flagged as
+    /// mixed/overlapping speech (<c>SKYDIVE_SPEAKER_OVERLAP_COSINE_THRESHOLD</c>, default <c>0.35</c>) (macOS PR #136).
+    /// </summary>
+    public static float ResolveSpeakerOverlapCosineThreshold(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        return ParseSpeakerOverlapCosineThreshold(envReader(SpeakerOverlapCosineThresholdEnvVar));
+    }
+
+    public static float ParseSpeakerOverlapCosineThreshold(string? raw)
+    {
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            float.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed) &&
+            float.IsFinite(parsed))
+        {
+            return Math.Clamp(parsed, -1.0f, 1.0f);
+        }
+        return DefaultSpeakerOverlapCosineThreshold;
+    }
+
+    /// <summary>
+    /// Minimum dynamic SNR (dB) required for silent Owner voiceprint auto-enrollment
+    /// (<c>SKYDIVE_SPEAKER_AUTO_ENROLL_MIN_SNR_DB</c>, default <c>15.0</c>).
+    /// Overrides can only tighten (raise) the <c>15.0 dB</c> hard safety floor, never weaken it (macOS PR #136).
+    /// </summary>
+    public static double ResolveSpeakerAutoEnrollMinSnrDb(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        return ParseSpeakerAutoEnrollMinSnrDb(envReader(SpeakerAutoEnrollMinSnrDbEnvVar));
+    }
+
+    public static double ParseSpeakerAutoEnrollMinSnrDb(string? raw)
+    {
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) &&
+            double.IsFinite(parsed))
+        {
+            return Math.Clamp(parsed, DefaultSpeakerAutoEnrollMinSnrDb, MaxSpeakerAutoEnrollMinSnrDb);
+        }
+        return DefaultSpeakerAutoEnrollMinSnrDb;
+    }
 
     private static bool ParseBoolDefaultTrue(string? raw)
     {
