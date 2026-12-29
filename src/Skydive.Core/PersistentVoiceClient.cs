@@ -2404,7 +2404,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
                     try
                     {
-                        await SendPreRollWithReconnectRetryAsync(reader, cmd.UtteranceId, cmd.Payload ?? [], ct).ConfigureAwait(false);
+                        await SendPreRollWithReconnectRetryAsync(reader, cmd.UtteranceId, cmd.Payload ?? [], cmd.CreatedAt, ct).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
                     {
@@ -2594,7 +2594,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
     }
 
-    private async Task SendPreRollWithReconnectRetryAsync(VoiceOutbox outbox, string utteranceId, byte[] preRoll, CancellationToken ct)
+    private async Task SendPreRollWithReconnectRetryAsync(VoiceOutbox outbox, string utteranceId, byte[] preRoll, double createdAt, CancellationToken ct)
     {
         for (int attempt = 0; attempt < 2; attempt++)
         {
@@ -2603,31 +2603,47 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     return;
 
             IVoiceSocketAdapter socket = await EnsureConnectedAsync(ct).ConfigureAwait(false);
-            long gen;
+            long gen = 0;
+            List<(string Uid, SpeechDiscardReason Reason)>? expiredDiscards = null;
+            bool expiredAfterConnect = false;
             lock (_stateLock)
             {
                 if (!outbox.OwnsStart(utteranceId) || _cancelledUtteranceIds.Contains(utteranceId) || Muted)
                     return;
-                if (!ReferenceEquals(socket, GetOpenSocketLocked()))
+                if (createdAt > 0.0 && _nowProvider() - createdAt > HandshakeTimeout.TotalSeconds)
+                {
+                    outbox.RemoveUtterance(utteranceId);
+                    RetireUploadLocked(outbox, utteranceId, SpeechDiscardReason.Disconnected, ref expiredDiscards);
+                    expiredAfterConnect = true;
+                }
+                else if (!ReferenceEquals(socket, GetOpenSocketLocked()))
                 {
                     if (attempt == 0)
                         continue;
                     throw new WebSocketException("Speech connection closed before pre-roll.");
                 }
-                gen = _socketGeneration;
-                _activeStreamingUtterance = new UtteranceContext(utteranceId, gen);
-                // PR #120 Round-2 P1: Register retrying UID on socket generation BEFORE send so BOTH
-                // ReceiveLoop and SendLoop HandleSocketClosedAsync exempt it during attempt==0 half-open recovery!
-                if (attempt == 0)
-                {
-                    _retryingPreRollUid = utteranceId;
-                    _retryingPreRollSocketGen = gen;
-                }
                 else
                 {
-                    _retryingPreRollUid = null;
-                    _retryingPreRollSocketGen = -1;
+                    gen = _socketGeneration;
+                    _activeStreamingUtterance = new UtteranceContext(utteranceId, gen);
+                    // PR #120 Round-2 P1: Register retrying UID on socket generation BEFORE send so BOTH
+                    // ReceiveLoop and SendLoop HandleSocketClosedAsync exempt it during attempt==0 half-open recovery!
+                    if (attempt == 0)
+                    {
+                        _retryingPreRollUid = utteranceId;
+                        _retryingPreRollSocketGen = gen;
+                    }
+                    else
+                    {
+                        _retryingPreRollUid = null;
+                        _retryingPreRollSocketGen = -1;
+                    }
                 }
+            }
+            if (expiredAfterConnect)
+            {
+                EmitDiscards(expiredDiscards);
+                return;
             }
 
             try
@@ -5962,6 +5978,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
             if (closedGeneration.HasValue && (_socketGeneration != closedGeneration.Value + 1 ||
                 _socket is not null || ConnectionState == VoiceConnectionState.Connecting))
                 return;
+            if (_activeOutbox is { } activeBox && state == VoiceConnectionState.Ready)
+                DiscardExpiredLocked(activeBox, _nowProvider(), HandshakeTimeout.TotalSeconds, ref startupDiscards);
             if (_activeOutbox is { Starting: true } startup &&
                 state is VoiceConnectionState.Ready or VoiceConnectionState.Hibernating)
             {
@@ -5970,10 +5988,6 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     startup.ResetIdleCapture = true;
                     ClearPreRollLocked();
                     DiscardUnsentLocked(startup, SpeechDiscardReason.Disconnected, ref startupDiscards);
-                }
-                else
-                {
-                    DiscardExpiredLocked(startup, _nowProvider(), HandshakeTimeout.TotalSeconds, ref startupDiscards);
                 }
                 startup.FinishStartup();
             }

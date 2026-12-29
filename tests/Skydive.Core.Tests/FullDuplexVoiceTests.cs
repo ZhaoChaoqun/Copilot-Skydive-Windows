@@ -1264,6 +1264,57 @@ public static class FullDuplexVoiceTests
                 "v1.52 #2 R1: slow login expires stale pre-login speech by 15s capture age and uploads only fresh post-login speech");
         }
 
+        // Issue #2 R2 P1: Dormant wake reconnect after initial startup MUST ALSO discard utterances that aged >15s
+        // while interactive re-authentication was in flight.
+        {
+            double clock = 300.0;
+            int headerCalls = 0;
+            var wakeFirstReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var dormantNow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var wakeDiscards = new ConcurrentQueue<SpeechDiscardReason>();
+            var firstSocket = new FakeVoiceSocket((s, m) => s.EnqueueServer(SessionUpdatedJson));
+            var wakeSocket = new FakeVoiceSocket((s, m) =>
+            {
+                if (m.GetProperty("type").GetString() == "session.update") s.EnqueueServer(SessionUpdatedJson);
+                if (m.GetProperty("type").GetString() == "input_audio_buffer.commit") Final(s, "fresh_wake");
+            });
+            int opens = 0;
+            using var wakeClient = new PersistentVoiceClient(
+                socketFactory: () => ++opens == 1 ? firstSocket : wakeSocket,
+                headerProvider: _ =>
+                {
+                    if (Interlocked.Increment(ref headerCalls) >= 2)
+                        clock += 20.0; // Simulate 20s interactive re-auth during dormant reconnect
+                    return ValueTask.FromResult<IReadOnlyDictionary<string, string>?>(
+                        new Dictionary<string, string> { ["Authorization"] = "Bearer fresh" });
+                },
+                turnDetector: new MarkedTurnDetector(),
+                connectOnStart: true,
+                nowProvider: () => clock);
+            wakeClient.ConnectionStateChanged += st =>
+            {
+                if (st == VoiceConnectionState.Ready) wakeFirstReady.TrySetResult();
+                if (st == VoiceConnectionState.Hibernating) dormantNow.TrySetResult();
+            };
+            wakeClient.SpeechDiscarded += (_, reason) => wakeDiscards.Enqueue(reason);
+            byte[] staleWake = Utterance(12, 47);
+            byte[] freshWake = Utterance(12, 89);
+            async IAsyncEnumerable<byte[]> DormantSlowAuth()
+            {
+                await wakeFirstReady.Task.WaitAsync(timeout);
+                firstSocket.SimulateServerIdleClose();
+                await dormantNow.Task.WaitAsync(timeout);
+                yield return staleWake;
+                await Task.Delay(60);
+                yield return freshWake;
+            }
+            await wakeClient.RunAsync(DormantSlowAuth(), CancellationToken.None).WaitAsync(timeout);
+            check(opens == 2 && wakeDiscards.SequenceEqual([SpeechDiscardReason.Disconnected]) &&
+                  wakeSocket.CommitCount == 1 &&
+                  wakeSocket.GetAllAppendedAudio().SequenceEqual(freshWake),
+                "v1.52 #2 R2: dormant reconnect slow re-auth expires stale pre-auth speech after EnsureConnectedAsync and commits only fresh speech");
+        }
+
         foreach (var scenario in new[] { "overflow", "mute", "long turn" })
         {
             bool mute = scenario == "mute";
