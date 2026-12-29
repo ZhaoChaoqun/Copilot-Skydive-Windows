@@ -92,6 +92,27 @@ public sealed partial class PersistentVoiceClient
             return (before - _bytes, chunks);
         }
 
+        public string[] RemoveExpiredUtterances(double nowSeconds, double maxAgeSeconds)
+        {
+            if (!double.IsFinite(nowSeconds) || !double.IsFinite(maxAgeSeconds) || maxAgeSeconds <= 0.0 || _pending.Count == 0)
+                return [];
+            List<string>? expired = null;
+            HashSet<string>? seen = null;
+            for (var node = _pending.First; node is not null; node = node.Next)
+            {
+                var cmd = node.Value;
+                if (cmd.CreatedAt <= 0.0 || string.IsNullOrEmpty(cmd.UtteranceId))
+                    continue;
+                if (nowSeconds - cmd.CreatedAt > maxAgeSeconds && (seen ??= new(StringComparer.Ordinal)).Add(cmd.UtteranceId))
+                    (expired ??= []).Add(cmd.UtteranceId);
+            }
+            if (expired is null)
+                return [];
+            foreach (string uid in expired)
+                RemoveUtterance(uid);
+            return [.. expired];
+        }
+
         public string[] Drain()
         {
             var ids = _pending.Select(c => c.UtteranceId).Distinct(StringComparer.Ordinal).ToArray();
@@ -203,6 +224,13 @@ public sealed partial class PersistentVoiceClient
             _activeStreamingUtterance = null;
         }
         QueueDiscardLocked(ref discards, uid, reason);
+    }
+
+    private void DiscardExpiredLocked(VoiceOutbox outbox, double nowSeconds, double maxAgeSeconds,
+        ref List<(string Uid, SpeechDiscardReason Reason)>? discards)
+    {
+        foreach (string uid in outbox.RemoveExpiredUtterances(nowSeconds, maxAgeSeconds))
+            RetireUploadLocked(outbox, uid, SpeechDiscardReason.Disconnected, ref discards);
     }
 
     private void DiscardUnsentLocked(VoiceOutbox outbox, SpeechDiscardReason reason,

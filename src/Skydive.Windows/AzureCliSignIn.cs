@@ -314,7 +314,6 @@ internal static class AzureCliSignIn
         {
             ClearCachedToken();
             _browserCredential = null;
-            TryDeleteAuthRecord();
 
             AccessToken access;
             if (InteractiveLoginOverrideForTesting is { } loginOverride)
@@ -323,6 +322,7 @@ internal static class AzureCliSignIn
             }
             else
             {
+                TryDeleteAuthRecord();
                 string? tenantId = SkydiveEnvConfig.ResolveAzureTenantId();
                 var freshCred = CreateBrowserCredential(tenantId, savedRecord: null);
                 AuthenticationRecord record = await freshCred.AuthenticateAsync(Scope, cancellation).ConfigureAwait(false);

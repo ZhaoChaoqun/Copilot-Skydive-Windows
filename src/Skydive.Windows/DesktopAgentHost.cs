@@ -348,7 +348,18 @@ public sealed class DesktopAgentHost : IDisposable
 
     public bool HasDesktopAnnotations => _session?.HasDesktopAnnotations ?? _overlay?.HasDesktopAnnotations ?? false;
 
-    public bool HasActiveWorkForStop => _session?.HasActiveWorkForStop ?? false;
+    public bool HasActiveWorkForStop
+    {
+        get
+        {
+            bool refreshPending;
+            lock (_sync)
+                refreshPending = _voiceRefreshPending;
+            return refreshPending || (_session?.HasActiveWorkForStop ?? false);
+        }
+    }
+
+    private bool _voiceRefreshPending;
 
     private bool IsAgentTurnActive =>
         _session is { HasActiveWorkForStop: true } ||
@@ -445,23 +456,39 @@ public sealed class DesktopAgentHost : IDisposable
     /// </summary>
     public async Task RefreshVoiceAfterSignInAsync()
     {
-        if (_disposed || !_voiceActive)
-            return;
-        bool preservedMuted = _voiceMuted;
-        long genBefore;
+        bool preservedMuted;
         lock (_sync)
-            genBefore = _voiceForwardingGate.CurrentGeneration;
-        await StopVoiceAsync(playCue: false, clearDesktopAnnotations: false).ConfigureAwait(false);
-        if (_disposed || _voiceActive)
-            return;
-        // Only restart if no newer Stop/EmergencyStop overtook us while tearing down.
-        if (_voiceForwardingGate.CurrentGeneration != genBefore + 1)
-            return;
-        _voiceMuted = preservedMuted;
-        await StartVoiceAsync().ConfigureAwait(false);
+        {
+            if (_disposed || !_voiceActive || _voiceRefreshPending)
+                return;
+            _voiceRefreshPending = true;
+            preservedMuted = _voiceMuted;
+        }
+        try
+        {
+            long expectedStopGen = StopVoiceCore(playCue: false, clearDesktopAnnotations: false, keepRefreshPending: true);
+            Task pendingStop;
+            lock (_sync)
+                pendingStop = _stopVoiceTask;
+            try { await pendingStop.ConfigureAwait(false); } catch { }
+            lock (_sync)
+            {
+                if (_disposed || _voiceActive || !_voiceRefreshPending)
+                    return;
+                _voiceMuted = preservedMuted;
+            }
+            await StartVoiceAsync(requiredGeneration: expectedStopGen).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_sync)
+                _voiceRefreshPending = false;
+        }
     }
 
-    public async Task StartVoiceAsync()
+    public Task StartVoiceAsync() => StartVoiceAsync(requiredGeneration: null);
+
+    private async Task StartVoiceAsync(long? requiredGeneration)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_voiceActive) return;
@@ -470,7 +497,16 @@ public sealed class DesktopAgentHost : IDisposable
             throw new AssistantException("按住说话需要桌面 Agent 模式和 Ctrl+Alt+Space。请解除快捷键冲突并重启，或改用文字。");
 
         // PR #33 Issue #28: serialize StartVoiceAsync after any pending StopVoiceAsync teardown and gate via monotonic generation.
-        long generation = _voiceForwardingGate.BeginStart();
+        long generation;
+        if (requiredGeneration is { } expectedGen)
+        {
+            if (!_voiceForwardingGate.TryBeginStartIfMatching(expectedGen, out generation))
+                return;
+        }
+        else
+        {
+            generation = _voiceForwardingGate.BeginStart();
+        }
         Task pendingStop;
         lock (_sync)
             pendingStop = _stopVoiceTask;
@@ -840,10 +876,17 @@ public sealed class DesktopAgentHost : IDisposable
 
     public Task StopVoiceAsync(bool playCue = true, bool clearDesktopAnnotations = true)
     {
+        _ = StopVoiceCore(playCue, clearDesktopAnnotations, keepRefreshPending: false);
+        lock (_sync)
+            return _stopVoiceTask;
+    }
+
+    private long StopVoiceCore(bool playCue, bool clearDesktopAnnotations, bool keepRefreshPending)
+    {
         _voiceShortcut.Reset();
         // PR #33 Issue #28 + PR #129 R5/R7 P1 #3/#4: synchronously disable audio forwarding, advance Core voice
         // generation, close voice admission, and cancel armed watchdog BEFORE stopping capture/WS or clearing annotations!
-        _voiceForwardingGate.DisableAndAdvance();
+        long disabledGen = _voiceForwardingGate.DisableAndAdvance();
         _session?.InvalidateVoiceSessionGeneration(markSessionInactive: true);
 
         PersistentVoiceClient? voice;
@@ -852,6 +895,8 @@ public sealed class DesktopAgentHost : IDisposable
         bool wasVoiceActive;
         lock (_sync)
         {
+            if (!keepRefreshPending)
+                _voiceRefreshPending = false;
             wasVoiceActive = _voiceActive || _voiceClient != null;
             voice = _voiceClient;
             cts = _voiceCts;
@@ -910,10 +955,10 @@ public sealed class DesktopAgentHost : IDisposable
         }
 
         // PR #45 + #47: clear un-acted voice fragments and allow substantive wrap-up memory consolidation.
-        try { _session?.OnVoiceSessionStopped(triggerConsolidation: !_disposed); } catch { }
+        try { _session?.OnVoiceSessionStopped(triggerConsolidation: !_disposed && !keepRefreshPending); } catch { }
 
         RaiseSnapshot("语音已关闭");
-        return stopOp;
+        return disabledGen;
     }
 
     /// <summary>
@@ -995,7 +1040,9 @@ public sealed class DesktopAgentHost : IDisposable
 
         lock (_sync)
         {
-            bool hasLiveVoice = _voiceActive || _voiceClient != null;
+            bool hadRefreshPending = _voiceRefreshPending;
+            _voiceRefreshPending = false;
+            bool hasLiveVoice = _voiceActive || _voiceClient != null || hadRefreshPending;
             bool hasNewWorkToInterrupt = _session?.HasActiveWorkForStop ?? false;
             if (_activeEmergencyStopTask is { IsCompleted: false } existing && !hasNewWorkToInterrupt && !hasLiveVoice)
             {

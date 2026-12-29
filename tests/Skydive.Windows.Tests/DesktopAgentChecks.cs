@@ -3332,6 +3332,54 @@ internal static class DesktopAgentChecks
             Check(initialDisabled && activeUnmuted && activeMuted && stoppedDisabled,
                 "v1.52 #7: TrayController Mute/Pause Listening toggle tracks active & muted state cleanly");
         }
+
+        // v1.52 R1 P1: VoiceForwardingGate atomic refresh guard rejects stale restart after emergency stop,
+        // and main Blossom HUD displays TPM rate-limit retry countdown during Thinking and clears on resume.
+        {
+            var gate = new VoiceForwardingGate();
+            long stopGen = gate.DisableAndAdvance();
+            _ = gate.DisableAndAdvance(); // Intervening emergency stop
+            bool rejectedAfterStop = !gate.TryBeginStartIfMatching(stopGen, out _);
+            long validStopGen = gate.CurrentGeneration;
+            bool acceptedWhenMatching = gate.TryBeginStartIfMatching(validStopGen, out long startedGen) && startedGen == validStopGen + 1;
+            Check(rejectedAfterStop && acceptedWhenMatching,
+                "v1.52 #2 R1: VoiceForwardingGate.TryBeginStartIfMatching rejects sign-in voice refresh after emergency stop");
+
+            var backoffHud = new HudWindow();
+            try
+            {
+                backoffHud.ApplyAgentSnapshot(new AgentHudSnapshot(
+                    State: AgentSessionState.Thinking,
+                    StatusText: "模型限流，6秒后重试 (1/3)",
+                    LiveSayText: string.Empty,
+                    LiveTranscript: string.Empty,
+                    TurnId: 1,
+                    StepCount: 1,
+                    HeldInputs: Array.Empty<string>(),
+                    VoiceActive: false,
+                    DesktopControlEnabled: true,
+                    ScreenAccessEnabled: true));
+                string shownRetry = backoffHud.StatusPillModelForTesting.TaskTitle;
+                backoffHud.ApplyAgentSnapshot(new AgentHudSnapshot(
+                    State: AgentSessionState.Thinking,
+                    StatusText: "Thinking...",
+                    LiveSayText: string.Empty,
+                    LiveTranscript: string.Empty,
+                    TurnId: 1,
+                    StepCount: 2,
+                    HeldInputs: Array.Empty<string>(),
+                    VoiceActive: false,
+                    DesktopControlEnabled: true,
+                    ScreenAccessEnabled: true));
+                string clearedRetry = backoffHud.StatusPillModelForTesting.TaskTitle;
+                Check(shownRetry == "模型限流，6秒后重试 (1/3)" && clearedRetry == string.Empty,
+                    $"v1.52 #4 R1: Blossom status pill displays TPM backoff countdown during Thinking and clears on resume (shown='{shownRetry}')");
+            }
+            finally
+            {
+                backoffHud.Close();
+            }
+        }
     }
 
     private static async Task CheckReviewHudAsync()

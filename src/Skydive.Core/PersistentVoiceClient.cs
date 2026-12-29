@@ -2231,7 +2231,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         }
 
                         EnqueueAudio(outbound, new OutboundCommand(OutboundCommandKind.StartUtterance,
-                            utteranceId, preRollPayload), seenMuteEpoch);
+                            utteranceId, preRollPayload, CreatedAt: frameNow), seenMuteEpoch);
                         break;
                     }
 
@@ -2389,6 +2389,18 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 {
                     if (IsUtteranceCancelled(cmd.UtteranceId))
                         continue;
+
+                    if (cmd.CreatedAt > 0.0 && _nowProvider() - cmd.CreatedAt > HandshakeTimeout.TotalSeconds)
+                    {
+                        List<(string Uid, SpeechDiscardReason Reason)>? staleDiscards = null;
+                        lock (_stateLock)
+                        {
+                            reader.RemoveUtterance(cmd.UtteranceId);
+                            RetireUploadLocked(reader, cmd.UtteranceId, SpeechDiscardReason.Disconnected, ref staleDiscards);
+                        }
+                        EmitDiscards(staleDiscards);
+                        continue;
+                    }
 
                     try
                     {
@@ -5959,6 +5971,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     ClearPreRollLocked();
                     DiscardUnsentLocked(startup, SpeechDiscardReason.Disconnected, ref startupDiscards);
                 }
+                else
+                {
+                    DiscardExpiredLocked(startup, _nowProvider(), HandshakeTimeout.TotalSeconds, ref startupDiscards);
+                }
                 startup.FinishStartup();
             }
             prev = Interlocked.Exchange(ref _connectionState, (int)state);
@@ -6006,7 +6022,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
         PartialASRShadowSnapshot? ShadowSnapshot = null,
         SmartTurnProbeResult? SmartTurnProbe = null,
         double? EndpointLatencyMs = null,
-        ResidualClear? Clear = null);
+        ResidualClear? Clear = null,
+        double CreatedAt = 0.0);
 
     private sealed record CommittedTurnContext(
         string UtteranceId,

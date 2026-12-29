@@ -50,6 +50,21 @@ public sealed class VoiceForwardingGate
         }
     }
 
+    public bool TryBeginStartIfMatching(long expectedGeneration, out long nextGeneration)
+    {
+        lock (_gate)
+        {
+            if (_generation != expectedGeneration)
+            {
+                nextGeneration = _generation;
+                return false;
+            }
+            _enabled = false;
+            nextGeneration = ++_generation;
+            return true;
+        }
+    }
+
     public bool EnableIfMatching(long expectedGeneration)
     {
         lock (_gate)

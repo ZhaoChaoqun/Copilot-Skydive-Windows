@@ -1222,6 +1222,48 @@ public static class FullDuplexVoiceTests
                 "v1.52 #2: connectOnStart auth failure surfaces voice_auth_failed instead of failing silently");
         }
 
+        // Issue #2 R1 P1: Slow interactive login (>15s) MUST discard stale pre-login utterances by capture age
+        // so short commands spoken before/during browser login are never replayed after login completes.
+        {
+            double clock = 100.0;
+            var authEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseAuth = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var staleDiscards = new ConcurrentQueue<SpeechDiscardReason>();
+            var slowLoginSocket = new FakeVoiceSocket((s, m) =>
+            {
+                if (m.GetProperty("type").GetString() == "session.update") s.EnqueueServer(SessionUpdatedJson);
+                if (m.GetProperty("type").GetString() == "input_audio_buffer.commit") Final(s, "fresh_after_login");
+            });
+            using var slowClient = new PersistentVoiceClient(
+                socketFactory: () => slowLoginSocket,
+                headerProvider: async ct =>
+                {
+                    authEntered.TrySetResult();
+                    await releaseAuth.Task.WaitAsync(ct);
+                    clock += 20.0; // Simulate 20s browser sign-in
+                    return new Dictionary<string, string> { ["Authorization"] = "Bearer fresh" };
+                },
+                turnDetector: new MarkedTurnDetector(),
+                connectOnStart: true,
+                nowProvider: () => clock);
+            slowClient.SpeechDiscarded += (_, reason) => staleDiscards.Enqueue(reason);
+            byte[] preLogin = Utterance(12, 41);
+            byte[] postLogin = Utterance(12, 73);
+            async IAsyncEnumerable<byte[]> SlowLoginAudio()
+            {
+                await authEntered.Task.WaitAsync(timeout);
+                yield return preLogin;
+                releaseAuth.TrySetResult();
+                await Task.Delay(60);
+                yield return postLogin;
+            }
+            await slowClient.RunAsync(SlowLoginAudio(), CancellationToken.None).WaitAsync(timeout);
+            check(staleDiscards.SequenceEqual([SpeechDiscardReason.Disconnected]) &&
+                  slowLoginSocket.CommitCount == 1 &&
+                  slowLoginSocket.GetAllAppendedAudio().SequenceEqual(postLogin),
+                "v1.52 #2 R1: slow login expires stale pre-login speech by 15s capture age and uploads only fresh post-login speech");
+        }
+
         foreach (var scenario in new[] { "overflow", "mute", "long turn" })
         {
             bool mute = scenario == "mute";

@@ -372,6 +372,13 @@ public partial class HudWindow : Window
                     _statusPillModel.BeginResponseTurn();
                 _statusPillModel.SetTaskTitle(FormatConciseWorkingLabel(snapshot.StatusText));
             }
+            else if (snapshot.State == AgentSessionState.Thinking &&
+                     snapshot.StatusText.StartsWith("模型限流", StringComparison.Ordinal))
+            {
+                if (!wasBusy)
+                    _statusPillModel.BeginResponseTurn();
+                _statusPillModel.SetTaskTitle(snapshot.StatusText);
+            }
             else
             {
                 _statusPillModel.BeginResponseTurn();

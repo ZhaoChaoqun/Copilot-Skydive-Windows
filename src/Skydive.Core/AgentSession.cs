@@ -5823,7 +5823,7 @@ public sealed partial class AgentSession : IDisposable
             return;
         int waitSec = Math.Max(1, (int)Math.Ceiling(delaySeconds));
         UpdateSnapshot(s => s.State == AgentSessionState.Thinking
-            ? s with { StatusText = $"模型速率受限，约 {waitSec} 秒后自动重试（{attempt}/{maxRetries}）…" }
+            ? s with { StatusText = $"模型限流，{waitSec}秒后重试 ({attempt}/{maxRetries})" }
             : s);
     }
 

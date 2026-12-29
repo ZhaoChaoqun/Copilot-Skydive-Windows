@@ -2809,6 +2809,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         var linkedToken = deadline.Token;
 
         bool sawRateLimitInAttempt = false;
+        double startedAt = _nowProvider();
         try
         {
             var authHeaders = await _connection.GetWebSocketAuthHeadersAsync(linkedToken).ConfigureAwait(false);
@@ -2816,7 +2817,6 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
             int rateLimitRetries = 0;
             double plannedBackoffSeconds = 0.0;
-            double startedAt = _nowProvider();
             bool emittedOutput = false;
 
             while (true)
