@@ -84,6 +84,15 @@ public sealed class DesktopOverlayProjector
         }
     }
 
+    public bool HasEphemeralDesktopInkTexts
+    {
+        get
+        {
+            try { return _overlay.HasEphemeralDesktopInkTexts; }
+            catch { return false; }
+        }
+    }
+
     public DesktopAnnotationsClearResult ClearDesktopAnnotationsPreservingCanvasesSafe()
     {
         try { return _overlay.ClearDesktopAnnotationsPreservingCanvases(); }

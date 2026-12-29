@@ -749,6 +749,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     }
 
     public string DescribeVisibleOverlays() => _canvas?.DescribeVisibleOverlays() ?? string.Empty;
+    public bool HasEphemeralDesktopInkTexts => _canvas?.HasEphemeralDesktopInkTexts ?? false;
 
     internal DesktopCanvasWindow? CanvasWindowForTesting => _canvas;
     internal AgentCursorWindow? CursorWindowForTesting => _cursor;

@@ -628,6 +628,8 @@ public interface IDesktopEnvironment
         (double X, double Y)? anchoredImagePoint,
         CancellationToken ct) =>
         ExecuteDesktopActionAsync(command, activeFrame, anchoredPixel, anchoredImagePoint, ct);
+    /// <summary>True when this environment provides a live stream thumbnail sequence (production Windows WGC).</summary>
+    bool SupportsLiveStreamThumbnails => false;
     /// <summary>
     /// Returns the latest fresh 32x20 luma thumbnail sample from the live capture stream without forcing JPEG encoding,
     /// or <c>null</c> when stream thumbnails are unavailable.
@@ -685,6 +687,8 @@ public interface IOverlayPresenter
     /// <summary>Synchronously invalidates any pending cursor UI work for prior epochs and hides both cursor overlays (PR #91).</summary>
     void DismissCursorsForEpoch(long newEpoch) { }
     string DescribeVisibleOverlays();
+    /// <summary>True when any unnamed desktop ephemeral ink text1 pill is currently visible and will be cleared on next turn start.</summary>
+    bool HasEphemeralDesktopInkTexts => false;
     void ResetInkBackground() { }
     /// <summary>
     /// Updates the overlay presenter's active coordinate space from the finalized frame (Issue #35 step 2).
@@ -1000,7 +1004,8 @@ public interface IAgentModelClient
         byte[] jpegData,
         string? frameHash = null,
         string? instructions = null,
-        CancellationToken ct = default) =>
+        CancellationToken ct = default,
+        CancellationToken hardRevocationToken = default) =>
         Task.FromResult(TerraKvWarmupOutcome.SkippedDisabled);
     /// <summary>Cancels any in-flight visual KV Prompt Cache warmup without mutating conversation state.</summary>
     void CancelVisualKvWarmup() { }

@@ -570,7 +570,9 @@ public sealed partial class AgentSession
             capturedGen = _speechStoppedWatchdogGeneration;
         }
         DiscardPendingSpeculative(reason: reason);
-        ClearPrefetchedFrame();
+        // PR #168 R1 P2 #8: PersistentVoiceClient emits SpeechDiscarded(uid, ShortBurst/FarField) followed by
+        // anonymous OnVoiceUtteranceRejected; preserve static visual KV warmup across benign VAD rejections!
+        ClearPrefetchedFrame(preserveVisualWarmup: true);
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = null;
         _transcriptFeedback.Clear();

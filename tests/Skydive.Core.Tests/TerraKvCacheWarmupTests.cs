@@ -724,6 +724,39 @@ public static class TerraKvCacheWarmupTests
             CancellationToken.None);
         var formalCancelledWarm = await warmFormalTask.WaitAsync(TimeSpan.FromSeconds(2));
 
+        // R1 P1 #1: hardRevocationToken directly cancels the outbound HTTP token even if waiter token is still live!
+        using var hardRevokeCts = new CancellationTokenSource();
+        var hardStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hardHttpCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int hardCancelledCount = 0;
+        using var clientHard = new TerraResponsesClient(
+            FakeConnection,
+            kvWarmupExecutorOverride: async (_, ct) =>
+            {
+                hardStarted.TrySetResult();
+                try
+                {
+                    await Task.Delay(5000, ct);
+                    return ("{}", 200);
+                }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Increment(ref hardCancelledCount);
+                    hardHttpCancelled.TrySetResult();
+                    throw;
+                }
+            },
+            nowProvider: () => clock.Now);
+        var hardWarmTask = clientHard.PrewarmVisualKvCacheAsync(
+            fakeJpegA,
+            instructions: dynamicInst,
+            ct: CancellationToken.None,
+            hardRevocationToken: hardRevokeCts.Token);
+        await hardStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        hardRevokeCts.Cancel();
+        var hardRevokeOutcome = await hardWarmTask.WaitAsync(TimeSpan.FromSeconds(2));
+        await hardHttpCancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
         check(out1 == TerraKvWarmupOutcome.Warmed &&
               didNotMutateWindow &&
               outDup == TerraKvWarmupOutcome.SkippedCooldown &&
@@ -733,8 +766,10 @@ public static class TerraKvCacheWarmupTests
               survivedSpeculative &&
               survivedOutcome == TerraKvWarmupOutcome.Warmed &&
               formalCancelledWarm == TerraKvWarmupOutcome.Cancelled &&
-              Volatile.Read(ref visualHttpCancelled) == 1,
-            $"v1.59 #168: visual KV warmup dedup, success-only flicker cooldown, speculative preservation, and formal-turn HTTP cancellation (out1={out1}, dup={outDup}, flk={outFlicker}, canc={outCancelled}, after={outAfterCancel}, surv={survivedSpeculative}/{survivedOutcome}, formal={formalCancelledWarm}, httpCanc={visualHttpCancelled})");
+              Volatile.Read(ref visualHttpCancelled) == 1 &&
+              hardRevokeOutcome == TerraKvWarmupOutcome.Cancelled &&
+              Volatile.Read(ref hardCancelledCount) == 1,
+            $"v1.59 #168: visual KV warmup dedup, success-only flicker cooldown, speculative preservation, formal-turn & hardRevocationToken HTTP cancellation (out1={out1}, dup={outDup}, flk={outFlicker}, canc={outCancelled}, after={outAfterCancel}, surv={survivedSpeculative}/{survivedOutcome}, formal={formalCancelledWarm}, httpCanc={visualHttpCancelled}, hard={hardRevokeOutcome}/{hardCancelledCount})");
     }
 
     // MARK: - Helpers & Deterministic Doubles

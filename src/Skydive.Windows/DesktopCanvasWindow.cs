@@ -191,6 +191,7 @@ public sealed class DesktopCanvasWindow : Window
     private nint _mouseHookHandle;
 
     private volatile string _cachedVisibleSummary = string.Empty;
+    private volatile bool _hasEphemeralDesktopInkTexts;
 
     /// <summary>
     /// Raised when the user dismisses a desktop shape or grouped shape cluster via the hover-close (`×`) button
@@ -3048,6 +3049,7 @@ public sealed class DesktopCanvasWindow : Window
     /// Thread-safe summary of currently visible overlay items for model system prompt context.
     /// </summary>
     public string DescribeVisibleOverlays() => _cachedVisibleSummary;
+    public bool HasEphemeralDesktopInkTexts => _hasEphemeralDesktopInkTexts;
 
     public static Color ParseOverlayColor(string? colorToken, Color? fallback = null) =>
         OverlayColorParser.Parse(colorToken, fallback);
@@ -4607,6 +4609,7 @@ public sealed class DesktopCanvasWindow : Window
 
     private void RebuildSummaryCacheOnUi()
     {
+        _hasEphemeralDesktopInkTexts = _labels.Any(static l => l.IsInkText && l.PersistentName is null && l.CanvasId is null);
         if (!HasAnyVisibleItems())
         {
             _cachedVisibleSummary = string.Empty;

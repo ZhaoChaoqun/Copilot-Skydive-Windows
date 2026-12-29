@@ -246,6 +246,8 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         return Actions.TypeTextAsync(text, ct, expectedTargetHwnd);
     }
 
+    public bool SupportsLiveStreamThumbnails => true;
+
     public StreamThumbnailSample? GetLatestStreamThumbnail() =>
         CaptureService.GetLatestStreamThumbnailSample(CaptureService.TargetMonitorHandle);
 

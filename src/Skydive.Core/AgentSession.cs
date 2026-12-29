@@ -1134,6 +1134,7 @@ public sealed partial class AgentSession : IDisposable
         long desktopRevision,
         long screenAccessRevision,
         long visualGeneration,
+        long onsetRevision,
         CancellationToken ct)
     {
         if (!_options.VisualKvWarmupEnabled)
@@ -1144,6 +1145,14 @@ public sealed partial class AgentSession : IDisposable
         }
         if (frame.Jpeg is not { Length: > 0 } || ct.IsCancellationRequested)
             return Task.CompletedTask;
+        // PR #168 R1 P2 #11: Ephemeral unnamed desktop ink text1 pills are cleared at formal turn start
+        // (changing both DescribeVisibleOverlays() instructions AND captured pixels); skip visual warmup cleanly.
+        if (_overlayProjector.HasEphemeralDesktopInkTexts)
+        {
+            ClearWarmedSpeechStartFrame();
+            LogSessionVisualKvWarmupSkipped("ephemeral_overlay");
+            return Task.CompletedTask;
+        }
 
         long onsetEpoch;
         bool voiceEligible;
@@ -1214,7 +1223,8 @@ public sealed partial class AgentSession : IDisposable
                 existing.CapturedAtUtc,
                 existing.OnsetPid,
                 existing.OnsetWindowHandle,
-                existing.OnsetDisplayHandle);
+                existing.OnsetDisplayHandle,
+                onsetRevision);
             LogSessionVisualKvWarmupSkipped(existing.IsWarmed ? "already_warm" : "in_flight");
             return Task.CompletedTask;
         }
@@ -1223,6 +1233,7 @@ public sealed partial class AgentSession : IDisposable
             !IsScreenAccessStillValid(screenAccessRevision) ||
             _desktop.CaptureDesktopRevision != desktopRevision ||
             _captureCoordinator.VisualWarmupGeneration != visualGeneration ||
+            !_captureCoordinator.VerifyOnsetRevisionStillCurrent(onsetRevision) ||
             TurnEpoch != onsetEpoch ||
             HasActiveTurn ||
             IsPromotingSpeculative ||
@@ -1281,13 +1292,13 @@ public sealed partial class AgentSession : IDisposable
         var warmupCts = liveRevokeCt.CanBeCanceled
             ? CancellationTokenSource.CreateLinkedTokenSource(liveRevokeCt)
             : new CancellationTokenSource();
-        if (!_captureCoordinator.TrySetInFlightVisualWarmup(warmed, visualGeneration, warmupCts))
+        CancellationToken warmupToken = warmupCts.Token;
+        if (!_captureCoordinator.TrySetInFlightVisualWarmup(warmed, visualGeneration, onsetRevision, warmupCts))
         {
             warmupCts.Dispose();
             return Task.CompletedTask;
         }
 
-        CancellationToken warmupToken = warmupCts.Token;
         _ = Task.Run(async () =>
         {
             try
@@ -1306,7 +1317,8 @@ public sealed partial class AgentSession : IDisposable
                     warmed.Frame.Jpeg,
                     warmed.FrameHash,
                     effectiveInstructions,
-                    warmupToken).ConfigureAwait(false);
+                    warmupToken,
+                    hardRevocationToken: liveRevokeCt).ConfigureAwait(false);
 
                 if (warmupToken.IsCancellationRequested ||
                     !IsScreenAccessStillValid(screenAccessRevision) ||
@@ -1367,12 +1379,33 @@ public sealed partial class AgentSession : IDisposable
         CancellationToken revocationCt,
         CancellationToken ct)
     {
+        using var captureCts = revocationCt.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(ct, revocationCt)
+            : CancellationTokenSource.CreateLinkedTokenSource(ct);
+        CancellationToken capToken = captureCts.Token;
+
+        async Task<CapturedFrame?> CaptureAuthorizedAsync(bool requireFresh)
+        {
+            if (!IsScreenAccessStillValid(expectedScreenAccessRevision))
+                return null;
+            try
+            {
+                CapturedFrame captured = requireFresh
+                    ? await _desktop.CaptureFreshVerificationFrameAsync(capToken).ConfigureAwait(false)
+                    : await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, capToken).ConfigureAwait(false);
+                return IsScreenAccessStillValid(expectedScreenAccessRevision) ? captured : null;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && !IsScreenAccessStillValid(expectedScreenAccessRevision))
+            {
+                return null;
+            }
+        }
+
         if (forceFreshCapture || invalidatedByInterruptedTurn)
         {
             if (consume)
                 _captureCoordinator.InvalidatePrewarmedFrames(preserveVisualWarmup: false);
-            CapturedFrame freshForced = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct)
-                .ConfigureAwait(false);
+            CapturedFrame? freshForced = await CaptureAuthorizedAsync(requireFresh: true).ConfigureAwait(false);
             return new ResolvedInitialVoiceFrame(freshForced, ReusedPrefetch: false, ReusedWarmedScreenshot: false, PrefetchAgeMs: 0.0);
         }
 
@@ -1406,7 +1439,24 @@ public sealed partial class AgentSession : IDisposable
                 {
                     StreamThumbnailSample? liveSample = await SampleMotionThumbnailAuthorizedAsync(
                         expectedScreenAccessRevision, revocationCt, ct).ConfigureAwait(false);
-                    if (liveSample is not null &&
+                    if (!IsScreenAccessStillValid(expectedScreenAccessRevision))
+                        return new ResolvedInitialVoiceFrame(null, ReusedPrefetch: false, ReusedWarmedScreenshot: false, PrefetchAgeMs: 0.0);
+
+                    // PR #168 R1 P1 #5: Re-verify live foreground PID/HWND/display AFTER the async WGC probe!
+                    int postProbePid = _desktop.ActiveExternalProcessId;
+                    nint postProbeWin = _desktop.ActiveExternalWindowHandle;
+                    nint postProbeDisp = _desktop.ActiveDisplayHandle;
+                    bool postProbeFocusOk = SessionCaptureCoordinator.IsPrefetchedFrameCompatible(
+                        warmed.Frame,
+                        warmed.OnsetPid,
+                        warmed.OnsetWindowHandle,
+                        warmed.OnsetDisplayHandle,
+                        postProbePid,
+                        postProbeWin,
+                        postProbeDisp);
+
+                    if (postProbeFocusOk &&
+                        liveSample is not null &&
                         (warmed.Frame.MonitorHandle == 0 || liveSample.DisplayHandle == warmed.Frame.MonitorHandle) &&
                         liveSample.Sequence == boundSeq &&
                         !_desktop.HasPendingOverlayPublish &&
@@ -1422,8 +1472,9 @@ public sealed partial class AgentSession : IDisposable
                 }
 
                 // Fail closed: capture a guaranteed fresh frame bypassing cached WGC bitmaps and verify exact pixel/JPEG SHA-256!
-                CapturedFrame freshVerify = await _desktop.CaptureFreshVerificationFrameAsync(ct).ConfigureAwait(false);
-                if (IsScreenAccessStillValid(expectedScreenAccessRevision) &&
+                CapturedFrame? freshVerify = await CaptureAuthorizedAsync(requireFresh: true).ConfigureAwait(false);
+                if (freshVerify is not null &&
+                    IsScreenAccessStillValid(expectedScreenAccessRevision) &&
                     warmed.IsWithinTtl(_clock()) &&
                     warmed.CapturedAtUtc >= _captureCoordinator.LastExternalActionAtUtc &&
                     warmed.MatchesUnchangedFrame(freshVerify))
@@ -1434,8 +1485,8 @@ public sealed partial class AgentSession : IDisposable
                 return new ResolvedInitialVoiceFrame(freshVerify, ReusedPrefetch: false, ReusedWarmedScreenshot: false, PrefetchAgeMs: 0.0);
             }
 
-            CapturedFrame freshStale = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct)
-                .ConfigureAwait(false);
+            // PR #168 R1 P1 #4: A rejected/stale candidate MUST force a fresh compositor capture (never stale WGC cache)!
+            CapturedFrame? freshStale = await CaptureAuthorizedAsync(requireFresh: true).ConfigureAwait(false);
             return new ResolvedInitialVoiceFrame(freshStale, ReusedPrefetch: false, ReusedWarmedScreenshot: false, PrefetchAgeMs: 0.0);
         }
 
@@ -1461,18 +1512,36 @@ public sealed partial class AgentSession : IDisposable
 
             if (preMetaValid)
             {
-                // PR #173 P1: When a live WGC thumbnail stream is present, strictly require exact zero-damage
-                // StreamSequence equality (never fall back to coarse 32x20 MAD). Keep TTL-validated reuse when
-                // no live stream exists (synthetic mocks without WGC stream).
+                // PR #173 P1 + R1 P1 #3/#5: On live WGC environments (SupportsLiveStreamThumbnails == true),
+                // strictly require a NON-NULL same-display exact zero-damage StreamSequence (busy lock / GDI /
+                // cleared cache / COM error MUST fail closed to a guaranteed fresh capture!).
+                // Only synthetic stubs explicitly without live stream thumbnails keep TTL-validated prefetch reuse.
                 StreamThumbnailSample? liveSample = await SampleMotionThumbnailAuthorizedAsync(
                     expectedScreenAccessRevision, revocationCt, ct).ConfigureAwait(false);
-                bool sequenceValid = liveSample is null ||
-                    (pre.StreamSequence is { } preSeq &&
-                     (pre.Frame.MonitorHandle == 0 || liveSample.DisplayHandle == pre.Frame.MonitorHandle) &&
-                     liveSample.Sequence == preSeq);
+                if (!IsScreenAccessStillValid(expectedScreenAccessRevision))
+                    return new ResolvedInitialVoiceFrame(null, ReusedPrefetch: false, ReusedWarmedScreenshot: false, PrefetchAgeMs: 0.0);
+
+                bool sequenceValid = liveSample is not null
+                    ? (pre.StreamSequence is { } preSeq &&
+                       (pre.Frame.MonitorHandle == 0 || liveSample.DisplayHandle == pre.Frame.MonitorHandle) &&
+                       liveSample.Sequence == preSeq)
+                    : !_desktop.SupportsLiveStreamThumbnails;
+
+                int postProbePid = _desktop.ActiveExternalProcessId;
+                nint postProbeWin = _desktop.ActiveExternalWindowHandle;
+                nint postProbeDisp = _desktop.ActiveDisplayHandle;
+                bool postProbeFocusOk = SessionCaptureCoordinator.IsPrefetchedFrameCompatible(
+                    pre.Frame,
+                    pre.OnsetPid,
+                    pre.OnsetWindowHandle,
+                    pre.OnsetDisplayHandle,
+                    postProbePid,
+                    postProbeWin,
+                    postProbeDisp);
 
                 double postAgeMs = (_clock() - pre.CapturedAtUtc).TotalMilliseconds;
                 if (sequenceValid &&
+                    postProbeFocusOk &&
                     postAgeMs >= 0.0 && postAgeMs < _options.PrefetchedFrameMaxAgeMs &&
                     !_desktop.HasPendingOverlayPublish &&
                     _desktop.CaptureDesktopRevision == pre.DesktopRevision &&
@@ -1482,10 +1551,12 @@ public sealed partial class AgentSession : IDisposable
                     return new ResolvedInitialVoiceFrame(pre.Frame, ReusedPrefetch: true, ReusedWarmedScreenshot: false, PrefetchAgeMs: postAgeMs);
                 }
             }
+
+            CapturedFrame? freshRejectedPre = await CaptureAuthorizedAsync(requireFresh: true).ConfigureAwait(false);
+            return new ResolvedInitialVoiceFrame(freshRejectedPre, ReusedPrefetch: false, ReusedWarmedScreenshot: false, PrefetchAgeMs: 0.0);
         }
 
-        CapturedFrame freshFallback = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct)
-            .ConfigureAwait(false);
+        CapturedFrame? freshFallback = await CaptureAuthorizedAsync(requireFresh: false).ConfigureAwait(false);
         return new ResolvedInitialVoiceFrame(freshFallback, ReusedPrefetch: false, ReusedWarmedScreenshot: false, PrefetchAgeMs: 0.0);
     }
 
@@ -2442,7 +2513,19 @@ public sealed partial class AgentSession : IDisposable
                 else
                 {
                     ClearPrefetchedFrame();
-                    activeFrame = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt).ConfigureAwait(false);
+                    using var initCapCts = initRevokeCt.CanBeCanceled
+                        ? CancellationTokenSource.CreateLinkedTokenSource(turnCt, initRevokeCt)
+                        : CancellationTokenSource.CreateLinkedTokenSource(turnCt);
+                    try
+                    {
+                        activeFrame = (forceFreshCapture || invalidatedPrewarmedFrame)
+                            ? await _desktop.CaptureFreshVerificationFrameAsync(initCapCts.Token).ConfigureAwait(false)
+                            : await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, initCapCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!turnCt.IsCancellationRequested && !IsScreenAccessStillValid(initAccessRev))
+                    {
+                        activeFrame = null;
+                    }
                 }
 
                 captureSw.Stop();
@@ -2452,7 +2535,7 @@ public sealed partial class AgentSession : IDisposable
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                if (!IsScreenAccessStillValid(initAccessRev))
+                if (!IsScreenAccessStillValid(initAccessRev) || activeFrame is null)
                 {
                     const string permMsg = "屏幕访问已关闭，已暂停验证。";
                     EmitSay(permMsg);

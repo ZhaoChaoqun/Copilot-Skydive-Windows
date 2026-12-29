@@ -167,9 +167,9 @@ public sealed class ScreenCaptureService : IDisposable
             if (sessionChanged)
                 Volatile.Write(ref _sessionStartRevision, _desktopRevision);
         }
-        // An isolated check can discover a denial while the live pool is idle. A busy
-        // reader performs the same teardown on its way out.
-        if (sessionChanged && IsCaptureBlocked?.Invoke() == true && Volatile.Read(ref _disposed) == 0 && _captureLock.Wait(0))
+        // An isolated check or manual screen-off can block capture while the live pool is idle.
+        // A busy reader performs the same teardown on its way out in ReleaseCaptureLock.
+        if (IsCaptureBlocked?.Invoke() == true && Volatile.Read(ref _disposed) == 0 && _captureLock.Wait(0))
             ReleaseCaptureLock();
     }
 
@@ -1163,24 +1163,30 @@ public sealed class ScreenCaptureService : IDisposable
 
         var pool = _framePool!;
         Direct3D11CaptureFrame? newestFrame = null;
-        try
+
+        // PR #168 R1 P1 #2: EVERY drain path that consumes newer WGC damage MUST invalidate _cachedPixels
+        // immediately before any subsequent wait/copy so cancellation can NEVER leave a stale sequence heartbeat!
+        int DrainAndInvalidateCache()
         {
-            long seqBeforeDrain = Volatile.Read(ref _arrivedSeq);
-            int drained = DrainAvailableFrames(pool, ref newestFrame);
-            if (drained > 0)
+            int count = DrainAvailableFrames(pool, ref newestFrame);
+            if (count > 0)
             {
-                // PR #168 Playbook A P1 #2: Once newer WGC damage has been drained from the pool,
-                // immediately drop _cachedPixels so an early cancellation before CopyWgcFrameLockedAsync
-                // can NEVER leave a later SampleMotionThumbnailAsync extending a stale sequence heartbeat!
                 lock (_signalLock)
                     _cachedPixels = null;
             }
+            return count;
+        }
+
+        try
+        {
+            long seqBeforeDrain = Volatile.Read(ref _arrivedSeq);
+            int drained = DrainAndInvalidateCache();
 
             if (needsReset && newestFrame is null)
             {
                 // Cold start: wait for the initial frame delivered by WGC.
                 await WaitForFrameSignalAsync(seqBeforeDrain, TimeSpan.FromMilliseconds(1500), ct).ConfigureAwait(false);
-                DrainAvailableFrames(pool, ref newestFrame);
+                _ = DrainAndInvalidateCache();
             }
             else if (requireFreshFrame)
             {
@@ -1195,7 +1201,7 @@ public sealed class ScreenCaptureService : IDisposable
                     newestFrame = null;
                     long seqAfterDrain = Volatile.Read(ref _arrivedSeq);
                     if (await WaitForFrameSignalAsync(seqAfterDrain, TimeSpan.FromMilliseconds(80), ct).ConfigureAwait(false))
-                        DrainAvailableFrames(pool, ref newestFrame);
+                        _ = DrainAndInvalidateCache();
                 }
             }
             else if (drained >= 2)
@@ -1203,14 +1209,14 @@ public sealed class ScreenCaptureService : IDisposable
                 // Pool was saturated while idle; freeing both slots lets WGC push the live compositor surface.
                 long seqAfterDrain = Volatile.Read(ref _arrivedSeq);
                 if (await WaitForFrameSignalAsync(seqAfterDrain, TimeSpan.FromMilliseconds(50), ct).ConfigureAwait(false))
-                    DrainAvailableFrames(pool, ref newestFrame);
+                    _ = DrainAndInvalidateCache();
             }
             else if (newestFrame is null)
             {
                 // Hot pool with static screen: wait briefly for any in-flight frame, else reuse cached bitmap.
                 int briefWaitMs = fastPoll ? 16 : 30;
                 if (await WaitForFrameSignalAsync(seqBeforeDrain, TimeSpan.FromMilliseconds(briefWaitMs), ct).ConfigureAwait(false))
-                    DrainAvailableFrames(pool, ref newestFrame);
+                    _ = DrainAndInvalidateCache();
             }
 
             if (newestFrame is null)

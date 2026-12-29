@@ -615,6 +615,7 @@ public sealed class SessionCaptureCoordinator
     internal bool TrySetInFlightVisualWarmup(
         WarmedSpeechStartFrame candidate,
         long expectedVisualGeneration,
+        long expectedOnsetRevision,
         CancellationTokenSource warmupCts)
     {
         CancellationTokenSource? previousVisualCts = null;
@@ -622,6 +623,7 @@ public sealed class SessionCaptureCoordinator
         lock (_prefetchGate)
         {
             if (_visualWarmupGeneration == expectedVisualGeneration &&
+                _onsetRevision == expectedOnsetRevision &&
                 candidate.CapturedAtUtc >= _lastExternalActionAtUtc)
             {
                 previousVisualCts = _visualWarmupCts;
@@ -684,11 +686,12 @@ public sealed class SessionCaptureCoordinator
         DateTimeOffset originalCapturedAtUtc,
         int onsetPid,
         nint onsetWindowHandle,
-        nint onsetDisplayHandle)
+        nint onsetDisplayHandle,
+        long expectedOnsetRevision)
     {
         lock (_prefetchGate)
         {
-            if (originalCapturedAtUtc < _lastExternalActionAtUtc)
+            if (_onsetRevision != expectedOnsetRevision || originalCapturedAtUtc < _lastExternalActionAtUtc)
                 return;
             _prefetchedFrame = new PrefetchedFrame(
                 preservedFrame,
@@ -799,7 +802,7 @@ public sealed class SessionCaptureCoordinator
         Func<(bool Enabled, long Revision, CancellationToken RevocationToken)> readScreenAccess,
         CancellationToken ct = default,
         long? onsetRevision = null,
-        Func<CapturedFrame, DateTimeOffset, StreamThumbnailSample?, StreamThumbnailSample?, int, nint, nint, long, long, long, CancellationToken, Task>? onCapturedAsync = null)
+        Func<CapturedFrame, DateTimeOffset, StreamThumbnailSample?, StreamThumbnailSample?, int, nint, nint, long, long, long, long, CancellationToken, Task>? onCapturedAsync = null)
     {
         if (ct.IsCancellationRequested)
             return;
@@ -813,13 +816,14 @@ public sealed class SessionCaptureCoordinator
 
         CancellationTokenSource linkedCts;
         CancellationTokenSource? previousCts;
+        long assignedOnsetRev;
         long capturedVisualGen;
         lock (_prefetchGate)
         {
             // A queued worker may start *after* another onset, consumption or session stop.
             if (onsetRevision is { } expected && expected != _onsetRevision)
                 return;
-            ++_onsetRevision;
+            assignedOnsetRev = ++_onsetRevision;
             capturedVisualGen = _visualWarmupGeneration;
             linkedCts = initialAccess.RevocationToken.CanBeCanceled
                 ? CancellationTokenSource.CreateLinkedTokenSource(ct, initialAccess.RevocationToken)
@@ -963,6 +967,7 @@ public sealed class SessionCaptureCoordinator
                         postDesktopRev,
                         initialAccess.Revision,
                         capturedVisualGen,
+                        assignedOnsetRev,
                         linkedCts.Token).ConfigureAwait(false);
                 }
             }

@@ -1499,6 +1499,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 LogKvWarmupSkipped("active_turn");
                 return TerraKvWarmupOutcome.SkippedActiveTurn;
             }
+            if (_visualKvWarmupTask is not null)
+            {
+                LogKvWarmupSkipped("in_flight");
+                return TerraKvWarmupOutcome.CoalescedInFlight;
+            }
 
             KvWarmupPrefixKey prefixKey = CurrentKvWarmupPrefixKeyLocked();
             if (_kvWarmupCompletedRealTurnPrefixes.Contains(prefixKey))
@@ -1532,17 +1537,18 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 targetGeneration = ++_kvWarmupGeneration;
                 waiterId = Guid.NewGuid();
                 var warmupCts = new CancellationTokenSource();
+                CancellationToken warmupToken = warmupCts.Token;
                 _kvWarmupCts = warmupCts;
                 _kvWarmupInFlightPrefix = prefixKey;
                 _kvWarmupWaiters.Clear();
                 _kvWarmupWaiters.Add(waiterId);
                 double startedAt = _nowProvider();
-                taskToAwait = Task.Run(() => PerformKvWarmupAsync(prefixKey, targetGeneration, startedAt, warmupCts.Token));
+                taskToAwait = Task.Run(() => PerformKvWarmupAsync(prefixKey, targetGeneration, startedAt, warmupToken));
                 _kvWarmupTask = taskToAwait;
             }
         }
 
-        TryCancelAndDispose(replacedCts);
+        TryCancel(replacedCts);
         if (coalesced)
             LogKvWarmupSkipped("in_flight");
 
@@ -1809,20 +1815,22 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         byte[] jpegData,
         string? frameHash = null,
         string? instructions = null,
-        CancellationToken ct = default) =>
+        CancellationToken ct = default,
+        CancellationToken hardRevocationToken = default) =>
         PrewarmVisualKvCacheAsync(
             jpegData,
             frameHash,
             instructions,
             DefaultVisualKvWarmupDedupSeconds,
             DefaultVisualKvWarmupMinIntervalSeconds,
-            ct);
+            ct,
+            hardRevocationToken);
 
     /// <summary>
     /// Runs an isolated, non-mutating visual KV Prompt Cache warmup on <c>/openai/v1/responses</c>
     /// (<c>store: false</c>, <c>stream: false</c>, <c>max_output_tokens: 16</c>) for a static speech-start
     /// screenshot sharing a byte-for-byte identical prefix through <c>input_image</c> with the next formal or
-    /// speculative user turn (macOS PR #168 + Playbook A P1 #1/#4).
+    /// speculative user turn (macOS PR #168 + Playbook A P1 #1/#4 + R1 P1 #1).
     /// </summary>
     public async Task<TerraKvWarmupOutcome> PrewarmVisualKvCacheAsync(
         byte[] jpegData,
@@ -1830,14 +1838,15 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         string? instructions,
         double dedupSeconds,
         double minIntervalSeconds,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        CancellationToken hardRevocationToken = default)
     {
         if (jpegData is not { Length: > 0 } || jpegData.Length > MaxImageBytes)
         {
             LogVisualKvWarmupSkipped("empty_image");
             return TerraKvWarmupOutcome.Failed;
         }
-        if (ct.IsCancellationRequested)
+        if (ct.IsCancellationRequested || hardRevocationToken.IsCancellationRequested)
         {
             LogVisualKvWarmupSkipped("cancelled");
             return TerraKvWarmupOutcome.Cancelled;
@@ -1855,6 +1864,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
         lock (_turnGate)
         {
+            if (hardRevocationToken.IsCancellationRequested || ct.IsCancellationRequested)
+            {
+                LogVisualKvWarmupSkipped("cancelled");
+                return TerraKvWarmupOutcome.Cancelled;
+            }
             if (_rateLimitGate.IsCoolingDown)
             {
                 LogVisualKvWarmupSkipped(TerraKvWarmupOutcome.RateLimited.ToWireReason());
@@ -1921,7 +1935,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
                 targetGeneration = ++_visualKvWarmupGeneration;
                 waiterId = Guid.NewGuid();
-                var warmupCts = new CancellationTokenSource();
+                // PR #168 R1 P1 #1: Directly link hardRevocationToken into the actual HTTP CTS so revoking
+                // screen access cancels the outbound HTTP request immediately without waiting for _turnGate!
+                var warmupCts = hardRevocationToken.CanBeCanceled
+                    ? CancellationTokenSource.CreateLinkedTokenSource(hardRevocationToken)
+                    : new CancellationTokenSource();
+                CancellationToken warmupToken = warmupCts.Token;
                 _visualKvWarmupCts = warmupCts;
                 _visualKvWarmupInFlightKey = visualKey;
                 _visualKvWarmupWaiters.Clear();
@@ -1933,24 +1952,34 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     visualKey,
                     targetGeneration,
                     startedAt,
-                    warmupCts.Token));
+                    warmupCts,
+                    warmupToken,
+                    hardRevocationToken));
                 _visualKvWarmupTask = taskToAwait;
             }
         }
 
         TryCancel(replacedVisualCts);
-        TryCancelAndDispose(textKvToCancel);
-        TryCancelAndDispose(prewarmToCancel);
+        TryCancel(textKvToCancel);
+        TryCancel(prewarmToCancel);
         if (coalesced)
             LogVisualKvWarmupSkipped("in_flight");
 
+        using var coalescedRevokeReg = coalesced && hardRevocationToken.CanBeCanceled
+            ? hardRevocationToken.Register(CancelVisualKvWarmup)
+            : default;
+        using var waiterWaitCts = hardRevocationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(ct, hardRevocationToken)
+            : CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
-            TerraKvWarmupOutcome outcome = await taskToAwait.WaitAsync(ct).ConfigureAwait(false);
+            TerraKvWarmupOutcome outcome = await taskToAwait.WaitAsync(waiterWaitCts.Token).ConfigureAwait(false);
             RemoveVisualKvWarmupWaiter(waiterId, targetGeneration, cancelIfEmpty: false);
-            return ct.IsCancellationRequested ? TerraKvWarmupOutcome.Cancelled : outcome;
+            return (ct.IsCancellationRequested || hardRevocationToken.IsCancellationRequested)
+                ? TerraKvWarmupOutcome.Cancelled
+                : outcome;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (waiterWaitCts.IsCancellationRequested)
         {
             RemoveVisualKvWarmupWaiter(waiterId, targetGeneration, cancelIfEmpty: true);
             return TerraKvWarmupOutcome.Cancelled;
@@ -1963,10 +1992,17 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         VisualKvWarmupKey visualKey,
         ulong generation,
         double startedAt,
-        CancellationToken warmupToken)
+        CancellationTokenSource ownedWarmupCts,
+        CancellationToken warmupToken,
+        CancellationToken hardRevocationToken)
     {
         try
         {
+            if (hardRevocationToken.IsCancellationRequested)
+            {
+                LogVisualKvWarmupSkipped("cancelled", startedAt);
+                return TerraKvWarmupOutcome.Cancelled;
+            }
             if (TryCheckVisualKvWarmupAbort(generation, instructions, visualKey, checkKey: false, warmupToken, out TerraKvWarmupOutcome abortEarly))
             {
                 LogVisualKvWarmupSkipped(abortEarly.ToWireReason(), startedAt);
@@ -1983,7 +2019,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             HttpClient? httpClient = null;
             lock (_turnGate)
             {
-                if (warmupToken.IsCancellationRequested)
+                if (warmupToken.IsCancellationRequested || hardRevocationToken.IsCancellationRequested)
                 {
                     LogVisualKvWarmupSkipped("cancelled", startedAt);
                     return TerraKvWarmupOutcome.Cancelled;
@@ -2013,6 +2049,13 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 bodyBytes = BuildVisualKvWarmupRequestBodyLocked(jpegData, instructions);
                 if (_kvWarmupExecutorOverride is null)
                     httpClient = EnsureHttpClientLocked();
+            }
+
+            // Re-verify immediately before network dispatch (no lock needed — atomic volatile CTS check!)
+            if (warmupToken.IsCancellationRequested || hardRevocationToken.IsCancellationRequested)
+            {
+                LogVisualKvWarmupSkipped("cancelled", startedAt);
+                return TerraKvWarmupOutcome.Cancelled;
             }
 
             using var request = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
@@ -2055,6 +2098,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
             if (statusCode is < 200 or >= 300)
             {
+                if (hardRevocationToken.IsCancellationRequested)
+                {
+                    LogVisualKvWarmupSkipped("cancelled", startedAt);
+                    return TerraKvWarmupOutcome.Cancelled;
+                }
                 if (TryCheckVisualKvWarmupAbort(generation, instructions, visualKey, checkKey: false, warmupToken, out TerraKvWarmupOutcome abortErr))
                 {
                     LogVisualKvWarmupSkipped(abortErr.ToWireReason(), startedAt);
@@ -2076,11 +2124,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
             ModelTokenUsage? usage = ParseNonStreamingUsage(responseBody);
 
-            // PR #168 Playbook A P1 #4: Re-verify generation, full key, revocation/cancellation, and active turn
-            // inside a SINGLE _turnGate critical section before committing success or arming flicker cooldown!
+            // PR #168 Playbook A P1 #4 + R1 P1 #1: Re-verify generation, full key, revocation/cancellation, and
+            // active turn inside a SINGLE _turnGate critical section before committing success or arming flicker cooldown!
             lock (_turnGate)
             {
                 if (warmupToken.IsCancellationRequested ||
+                    hardRevocationToken.IsCancellationRequested ||
                     _visualKvWarmupGeneration != generation ||
                     CurrentVisualKvWarmupKeyLocked(instructions, visualKey.FrameHash) != visualKey)
                 {
@@ -2111,7 +2160,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             });
             return TerraKvWarmupOutcome.Warmed;
         }
-        catch (OperationCanceledException) when (warmupToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (warmupToken.IsCancellationRequested || hardRevocationToken.IsCancellationRequested)
         {
             LogVisualKvWarmupSkipped("cancelled", startedAt);
             return TerraKvWarmupOutcome.Cancelled;
@@ -2135,6 +2184,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         finally
         {
             ClearVisualKvWarmupTaskIfMatching(generation);
+            try { ownedWarmupCts.Dispose(); } catch { }
         }
     }
 
@@ -2289,7 +2339,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
         lock (_turnGate)
         {
-            if (_isExplicitlyDisconnected || _disposed || _isPreparingResponse || _activeTurnCts is not null)
+            if (_isExplicitlyDisconnected || _disposed || _isPreparingResponse || _activeTurnCts is not null || _visualKvWarmupTask is not null)
                 return false;
 
             if (_prewarmHandlerOverride is null &&
@@ -2315,11 +2365,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 targetGeneration = ++_prewarmGeneration;
                 waiterId = Guid.NewGuid();
                 var prewarmCts = new CancellationTokenSource();
+                CancellationToken prewarmToken = prewarmCts.Token;
                 _prewarmCts = prewarmCts;
                 _prewarmWaiters.Clear();
                 _prewarmWaiters.Add(waiterId);
                 double startedAt = _nowProvider();
-                taskToAwait = Task.Run(() => PerformPrewarmConnectionAsync(targetGeneration, startedAt, prewarmCts.Token));
+                taskToAwait = Task.Run(() => PerformPrewarmConnectionAsync(targetGeneration, startedAt, prewarmToken));
                 _prewarmTask = taskToAwait;
             }
         }

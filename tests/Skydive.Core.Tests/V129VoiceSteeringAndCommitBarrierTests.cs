@@ -3353,8 +3353,9 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             await Task.Delay(30); // let TryPromoteInFlightVisualWarmup settle
             bool promoted1 = session.WarmedSpeechStartFrameForTesting is { IsWarmed: true, StreamSequence: 42 };
 
-            // Benign ShortBurst discard preserves static warmed visual KV frame!
+            // Benign ShortBurst double-fire (SpeechDiscarded + anonymous OnVoiceUtteranceRejected) preserves static warmed visual KV frame!
             session.OnVoiceSpeechDiscarded("u001", SpeechDiscardReason.ShortBurst);
+            session.OnVoiceUtteranceRejected("short_burst");
             bool survivedDiscard = session.WarmedSpeechStartFrameForTesting is { IsWarmed: true, StreamSequence: 42 };
 
             // Second speech_started on identical frame preserves warmed frame without firing a 2nd visual warmup!
@@ -3522,6 +3523,98 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
             check(wasWarmed && clearedOnRevoke && nonWarmedSeqStrictOk,
                 $"v1.59 #168+#173: ScreenAccess revoke clears & cancels visual warmup, and non-warmed prefetch enforces strict WGC StreamSequence equality (warmed={wasWarmed}, revClear={clearedOnRevoke}, seqStrict={nonWarmedSeqStrictOk})");
+        }
+
+        // 4. Round-1 P1/P2 Hardening:
+        //    (a) Live-stream environment returning null sample (busy lock/GDI) MUST reject non-warmed PrefetchedFrame and force CaptureFreshVerificationFrameAsync
+        //    (b) Foreground HWND drift during async SampleMotionThumbnailAsync probe rejects direct reuse and forces fresh capture
+        //    (c) OFF->ON screen-access revocation during async SampleMotionThumbnailAsync probe returns capture_permission_revoked with 0 fresh captures
+        {
+            byte[] staleJpeg = [0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9];
+            byte[] freshJpeg = [0xFF, 0xD8, 0x09, 0x0A, 0xFF, 0xD9];
+
+            // (a) SupportsLiveStream=true + null liveSample on turn start -> forced fresh verification capture!
+            int nullPhase = 0;
+            var desktopBusy = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                SupportsLiveStream = true,
+                CustomSampleMotionThumbnail = _ => ValueTask.FromResult<StreamThumbnailSample?>(
+                    Interlocked.Increment(ref nullPhase) <= 2
+                        ? new StreamThumbnailSample(12, 1, 1.0, MakeThumb(100, 100))
+                        : null),
+                CustomCaptureScreen = _ => Task.FromResult(MakeCustomFrame(staleJpeg, "px-old")),
+                CustomCaptureFreshVerification = _ => Task.FromResult(MakeCustomFrame(freshJpeg, "px-fresh", id: 2))
+            };
+            byte[]? busySent = null;
+            var modelBusy = new SteeringTestModel((req, _) => { busySent = req.Images[0].Jpeg; return Task.FromResult("done\n"); });
+            using var sessionBusy = CreateSession(modelBusy, desktopBusy, captureOnStart: true);
+            await sessionBusy.PreFetchVoiceFrameAsync();
+            _ = await sessionBusy.SubmitTurnAsync("Lock busy sample", fromVoice: true).WaitAsync(TimeSpan.FromSeconds(2));
+            bool busyNullForcesFresh = desktopBusy.FreshVerifyCaptures == 1 && busySent is not null && busySent.SequenceEqual(freshJpeg);
+
+            // (b) Same-display HWND drift during async SampleMotionThumbnailAsync probe rejects direct reuse!
+            int driftSampleCall = 0;
+            var desktopDrift = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                SupportsLiveStream = true,
+                CustomCaptureScreen = _ => Task.FromResult(MakeCustomFrame(staleJpeg, "px-win1", win: 1001)),
+                CustomCaptureFreshVerification = _ => Task.FromResult(MakeCustomFrame(freshJpeg, "px-win2", id: 2, win: 2002))
+            };
+            desktopDrift.CustomSampleMotionThumbnail = _ =>
+            {
+                int n = Interlocked.Increment(ref driftSampleCall);
+                if (n == 3) // turn.start probe -> window switched mid-probe while sequence stayed 44!
+                    desktopDrift.CurrentFocus = desktopDrift.CurrentFocus with { WindowHandle = 2002 };
+                return ValueTask.FromResult<StreamThumbnailSample?>(new StreamThumbnailSample(44, 1, 1.0, MakeThumb(100, 100)));
+            };
+            var warmDriftDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            byte[]? driftSent = null;
+            var modelDrift = new SteeringTestModel((req, _) => { driftSent = req.Images[0].Jpeg; return Task.FromResult("done\n"); })
+            {
+                OnPrewarmVisualKv = (_, _, _, _) => { warmDriftDone.TrySetResult(); return Task.FromResult(TerraKvWarmupOutcome.Warmed); }
+            };
+            using var sessionDrift = CreateSession(modelDrift, desktopDrift, captureOnStart: true);
+            sessionDrift.OnVoiceSessionStarted();
+            long? onsetDrift = sessionDrift.OnVoiceSpeechStarted("uDrift");
+            await sessionDrift.PreFetchVoiceFrameAsync(CancellationToken.None, onsetDrift);
+            await warmDriftDone.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Delay(30);
+            _ = await sessionDrift.SubmitTurnAsync("Window switched mid-probe", fromVoice: true).WaitAsync(TimeSpan.FromSeconds(2));
+            bool postProbeDriftBlocked = desktopDrift.FreshVerifyCaptures == 1 && driftSent is not null && driftSent.SequenceEqual(freshJpeg);
+
+            // (c) OFF->ON revoke during async SampleMotionThumbnailAsync probe skips full capture and ends with capture_permission_revoked!
+            int revSampleCall = 0;
+            AgentSession? sRevProbeRef = null;
+            var desktopRevProbe = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                SupportsLiveStream = true,
+                CustomCaptureScreen = _ => Task.FromResult(MakeCustomFrame(staleJpeg, "px-rev-probe"))
+            };
+            desktopRevProbe.CustomSampleMotionThumbnail = _ =>
+            {
+                int n = Interlocked.Increment(ref revSampleCall);
+                if (n == 3)
+                {
+                    sRevProbeRef!.ScreenAccessEnabled = false;
+                    sRevProbeRef!.ScreenAccessEnabled = true;
+                }
+                return ValueTask.FromResult<StreamThumbnailSample?>(new StreamThumbnailSample(55, 1, 1.0, MakeThumb(100, 100)));
+            };
+            var modelRevProbe = new SteeringTestModel((_, _) => Task.FromResult("done\n"));
+            using var sessionRevProbe = CreateSession(modelRevProbe, desktopRevProbe, captureOnStart: true);
+            sRevProbeRef = sessionRevProbe;
+            await sessionRevProbe.PreFetchVoiceFrameAsync();
+            int capsBeforeRevProbe = desktopRevProbe.Captures;
+            var repRevProbe = await sessionRevProbe.SubmitTurnAsync("Revoke during probe", fromVoice: true).WaitAsync(TimeSpan.FromSeconds(2));
+            bool revokeDuringProbeClean = repRevProbe.StopReason == "capture_permission_revoked" &&
+                                          desktopRevProbe.Captures == capsBeforeRevProbe &&
+                                          desktopRevProbe.FreshVerifyCaptures == 0;
+
+            check(busyNullForcesFresh && postProbeDriftBlocked && revokeDuringProbeClean,
+                $"v1.59 R1 P1/P2 hardening: live-stream null sample forces fresh capture, post-probe HWND drift rejects direct reuse, and OFF->ON during probe stops without full capture (busy={busyNullForcesFresh}, drift={postProbeDriftBlocked}, revProbe={revokeDuringProbeClean})");
         }
     }
 
@@ -4125,9 +4218,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             byte[] jpegData,
             string? frameHash = null,
             string? instructions = null,
-            CancellationToken ct = default) =>
+            CancellationToken ct = default,
+            CancellationToken hardRevocationToken = default) =>
             OnPrewarmVisualKv is not null
-                ? OnPrewarmVisualKv(jpegData, frameHash, instructions, ct)
+                ? OnPrewarmVisualKv(jpegData, frameHash, instructions, hardRevocationToken.CanBeCanceled ? hardRevocationToken : ct)
                 : Task.FromResult(TerraKvWarmupOutcome.SkippedDisabled);
 
         public void CancelVisualKvWarmup() => OnCancelVisualKv?.Invoke();
@@ -4245,6 +4339,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public bool PendingOverlayPublish { get; set; }
         public long DesktopRev { get; set; } = 1;
         public int FreshVerifyCaptures;
+        public bool SupportsLiveStream { get; set; }
+        public bool SupportsLiveStreamThumbnails => SupportsLiveStream;
         public StreamThumbnailSample? GetLatestStreamThumbnail() => StreamThumbSample;
         public IReadOnlyList<StreamThumbnailSample> GetRecentStreamThumbnails(nint? targetDisplayHandle = null, double maxAgeSeconds = 0.6) =>
             RecentThumbSamples;
