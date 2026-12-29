@@ -2949,38 +2949,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
         if (type == "session.updated")
         {
             TouchActivity();
-            if (ConnectionState != VoiceConnectionState.Ready)
-            {
-                ulong? manualGeneration = null;
-                if (_turnDetectionMode == AzureTurnDetectionMode.ManualCommit)
-                {
-                    lock (_stateLock)
-                    {
-                        if (IsEventGenerationStaleLocked(eventGeneration) || _activeConnectionGeneration is null ||
-                            _manualUpdateGeneration != _activeConnectionGeneration)
-                            return false;
-                        manualGeneration = _activeConnectionGeneration;
-                    }
-                }
-                SetConnectionState(VoiceConnectionState.Ready, expectedConnection: manualGeneration);
-                if (manualGeneration.HasValue)
-                {
-                    FlushManualSetup(manualGeneration);
-                    lock (_stateLock)
-                        if (_activeConnectionGeneration != manualGeneration || ConnectionState != VoiceConnectionState.Ready)
-                            return false;
-                }
-                if (Volatile.Read(ref _stopped) == 0)
-                    TranscriptionConnected?.Invoke(AzureConnection.SpeechModel, ActiveVadMode);
-                if (_outboundSenderOverride is not null)
-                {
-                    lock (_stateLock)
-                    {
-                        if (!IsLocalVadSpeakingLocked() && !_serverVadSpeechActive)
-                            ResetDirectDormancyTimerLocked();
-                    }
-                }
-            }
+            if (_turnDetectionMode == AzureTurnDetectionMode.ManualCommit)
+                ObserveManualUpdate(eventGeneration, sent: false);
+            else if (ConnectionState != VoiceConnectionState.Ready)
+                PublishSessionReady();
             return false;
         }
 
@@ -3146,7 +3118,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
             lock (_stateLock)
             {
                 if (IsEventGenerationStaleLocked(eventGeneration) ||
-                    (IsDirectManualLocked && !_pendingCommitSlots.Any(slot => slot.BoundItemId is null || slot.BoundItemId == itemId)) ||
+                    (IsDirectManualLocked && (IsStaleCommittedItemIdLocked(itemId) ||
+                        !_pendingCommitSlots.Any(slot => slot.BoundItemId is null))) ||
                     (_hybridVad is { IsDiscardingInterruptedSpeech: true } && _pendingCommitSlots.Count == 0))
                     return false;
                 CommittedTurnContext? boundContext = RecordCommittedItemIdLocked(itemId, ref evictedCts);
@@ -4817,9 +4790,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
 
         if (delayedReconnectSeconds is { } waitSec)
-            ScheduleStallReconnect(waitSec);
+            ScheduleStallReconnect(waitSec, commitGeneration);
         else if (triggerImmediateLiveReconnect)
-            ScheduleStallReconnect(0.0);
+            ScheduleStallReconnect(0.0, commitGeneration);
     }
 
     private void PrepareStallRecoveryLocked(
@@ -4983,21 +4956,23 @@ public sealed partial class PersistentVoiceClient : IDisposable
         };
     }
 
-    private void ScheduleStallReconnect(double delaySeconds)
+    private void ScheduleStallReconnect(double delaySeconds, ulong stalledGeneration)
     {
+        // A timeout callback can reconnect before scheduling as well as during the cooldown.
+        bool StillIsolatedLocked() => _connectionGeneration == stalledGeneration &&
+            _activeConnectionGeneration is null && ConnectionState == VoiceConnectionState.Connecting;
+
         CancellationTokenSource cts;
         List<CancellationTokenSource>? oldCancel = null;
-        ulong scheduledFromGen;
         lock (_stateLock)
         {
-            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _stopped) != 0)
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _stopped) != 0 || !StillIsolatedLocked())
                 return;
             CancelStallReconnectLocked(ref oldCancel);
             cts = _activeRunCts is { IsCancellationRequested: false } runCts
                 ? CancellationTokenSource.CreateLinkedTokenSource(runCts.Token)
                 : new CancellationTokenSource();
             _stallReconnectCts = cts;
-            scheduledFromGen = _connectionGeneration;
         }
         CancelAllCts(oldCancel);
 
@@ -5016,7 +4991,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     ulong updateGeneration;
                     lock (_stateLock)
                     {
-                        if (!ReferenceEquals(_stallReconnectCts, cts) || _connectionGeneration != scheduledFromGen)
+                        if (!ReferenceEquals(_stallReconnectCts, cts) || !StillIsolatedLocked())
                             return;
                         _lastStallRecoveryAt = _nowProvider();
                         Interlocked.Increment(ref _reconnectCount);
@@ -5033,7 +5008,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     // so StopAsync()/Dispose() can cancel an in-flight 10s handshake cleanly!
                     lock (_stateLock)
                     {
-                        if (!ReferenceEquals(_stallReconnectCts, cts) || _connectionGeneration != scheduledFromGen)
+                        if (!ReferenceEquals(_stallReconnectCts, cts) || !StillIsolatedLocked())
                             return;
                         if (delaySeconds > 0.0)
                         {
@@ -5858,12 +5833,35 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
     }
 
+    private void PublishSessionReady(ulong? manualGeneration = null)
+    {
+        SetConnectionState(VoiceConnectionState.Ready, expectedConnection: manualGeneration);
+        if (manualGeneration.HasValue)
+        {
+            FlushManualSetup(manualGeneration);
+            lock (_stateLock)
+                if (IsEventGenerationStaleLocked(manualGeneration) || ConnectionState != VoiceConnectionState.Ready)
+                    return;
+        }
+        if (Volatile.Read(ref _stopped) == 0)
+            TranscriptionConnected?.Invoke(AzureConnection.SpeechModel, ActiveVadMode);
+        if (_outboundSenderOverride is not null)
+        {
+            lock (_stateLock)
+                if (!IsEventGenerationStaleLocked(manualGeneration) && !IsLocalVadSpeakingLocked() && !_serverVadSpeechActive)
+                    ResetDirectDormancyTimerLocked();
+        }
+    }
+
     private void SetConnectionState(VoiceConnectionState state, long? closedGeneration = null, ulong? expectedConnection = null)
     {
         int prev;
         lock (_stateLock)
         {
             if (expectedConnection.HasValue && expectedConnection != _connectionGeneration)
+                return;
+            if (expectedConnection.HasValue && state == VoiceConnectionState.Ready &&
+                (_activeConnectionGeneration != expectedConnection || Volatile.Read(ref _stopped) != 0))
                 return;
             if (closedGeneration.HasValue && (_socketGeneration != closedGeneration.Value + 1 ||
                 _socket is not null || ConnectionState == VoiceConnectionState.Connecting))

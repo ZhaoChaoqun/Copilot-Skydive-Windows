@@ -8,7 +8,7 @@ public sealed partial class PersistentVoiceClient
     private bool _manualClipOpen;
     private bool _manualAtCapacity;
     private bool _discardManualTail;
-    private ulong? _manualUpdateGeneration;
+    private (ulong Generation, bool Sent, bool Acknowledged) _manualUpdate;
     private ManualSetupQueue? _manualSetup;
 
     // Connecting callers may reuse their arrays before session.updated. Evict complete
@@ -117,7 +117,7 @@ public sealed partial class PersistentVoiceClient
             {
                 if (_activeConnectionGeneration != generation || Volatile.Read(ref _stopped) != 0)
                     return;
-                _manualUpdateGeneration = generation;
+                _manualUpdate = (generation, false, false);
             }
             await SendRawJsonDirectAsync(BuildSessionUpdateJson(), ct, generation).ConfigureAwait(false);
         }
@@ -126,11 +126,34 @@ public sealed partial class PersistentVoiceClient
             _telemetry.RecordEvent("voice.asr_manual_reconnect_failed", 0,
                 new Dictionary<string, object?> { ["error"] = ex.GetType().Name });
             TranscriptionErrorReceived?.Invoke("manual_reconnect_failed", "语音重连失败，请重新连接。", null);
+            return;
         }
         finally
         {
             slot.Gate.TrySetResult();
         }
+        ObserveManualUpdate(generation, sent: true);
+    }
+
+    // A direct sender can synchronously deliver session.updated and still fail the write.
+    // Ready handlers may send PCM, so publish only after the reply AND release of the write slot.
+    private void ObserveManualUpdate(ulong? generation, bool sent)
+    {
+        ulong current;
+        lock (_stateLock)
+        {
+            if (_activeConnectionGeneration is not { } active || IsEventGenerationStaleLocked(generation) ||
+                _manualUpdate.Generation != active || (_manualUpdate.Sent && _manualUpdate.Acknowledged))
+                return;
+            if (sent)
+                _manualUpdate.Sent = true;
+            else
+                _manualUpdate.Acknowledged = true;
+            if (!_manualUpdate.Sent || !_manualUpdate.Acknowledged)
+                return;
+            current = active;
+        }
+        PublishSessionReady(current);
     }
 
     private Task SendManualAudioAsync(byte[]? pcm, CancellationToken ct)
@@ -156,7 +179,7 @@ public sealed partial class PersistentVoiceClient
             generation = active;
             epoch = _audioBufferClearEpoch;
             _manualClipOpen = pcm is not null;
-            if (ConnectionState == VoiceConnectionState.Connecting || _manualUpdateGeneration != active || _manualSetup is not null)
+            if (ConnectionState == VoiceConnectionState.Connecting || _manualUpdate.Generation != active || _manualSetup is not null)
                 dropped = (_manualSetup ??= new()).Enqueue(pcm);
             else
                 slot = ReserveDirectSendSlotLocked();

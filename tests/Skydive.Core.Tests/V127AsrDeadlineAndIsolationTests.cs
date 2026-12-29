@@ -30,6 +30,9 @@ public static class V127AsrDeadlineAndIsolationTests
         await TestManualWriteOrderAsync(check);
         await TestManualPcmIsolationAsync(check);
         await TestManualReconnectOwnershipAsync(check);
+        await TestManualHandshakeReentryAsync(check);
+        await TestManualRecoveryOwnershipAsync(check);
+        await TestRetiredManualAckAsync(check);
         await TestManualCommitCapacityAsync(check);
         await TestUnacknowledgedTimeoutMandatoryIsolationEvenDuringCooldownAsync(check);
         await TestLateFailureAfterTimeoutSwallowedCleanlyAsync(check);
@@ -479,6 +482,7 @@ public static class V127AsrDeadlineAndIsolationTests
         foreach (bool duringSetup in new[] { true, false })
         {
             var updated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var delivered = new ConcurrentQueue<byte>();
             int connects = 0;
             using var stream = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
@@ -490,21 +494,133 @@ public static class V127AsrDeadlineAndIsolationTests
                     if (doc.RootElement.GetProperty("type").GetString() == "session.update" && ++connects == 2)
                         updated.TrySetResult();
                 }, commitFinalTimeoutSeconds: 0.15, stallRecoveryCooldownSeconds: 0);
+            stream.TranscriptionConnected += (_, _) =>
+            {
+                if (stream.ActiveConnectionGeneration == 2) ready.TrySetResult();
+            };
             await stream.ConnectDirectAsync();
             stream.HandleServerEventJson("""{"type":"session.updated"}""");
             await stream.AppendAudioPcm16Async(valid);
             await stream.CommitAudioBufferAsync();
             await stream.AppendAudioPcm16Async(new byte[3840]);
             await updated.Task.WaitAsync(TimeSpan.FromSeconds(3));
-            if (!duringSetup) stream.HandleServerEventJson("""{"type":"session.updated"}""", 2);
+            if (!duringSetup)
+            {
+                stream.HandleServerEventJson("""{"type":"session.updated"}""", 2);
+                await ready.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            }
             await stream.AppendAudioPcm16Async(Enumerable.Repeat((byte)2, 5760).ToArray());
             await stream.CommitAudioBufferAsync();
-            if (duringSetup) stream.HandleServerEventJson("""{"type":"session.updated"}""", 2);
+            if (duringSetup)
+            {
+                stream.HandleServerEventJson("""{"type":"session.updated"}""", 2);
+                await ready.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            }
             await stream.AppendAudioPcm16Async(Enumerable.Repeat((byte)3, 4800).ToArray());
             await stream.CommitAudioBufferAsync();
             check(delivered.SequenceEqual(new byte[] { 0, 3 }) && stream.PendingAsrCommits.Count == 1,
                 $"A manual ACK timeout suppresses the entire interrupted next clip through its delimiter (setup={duringSetup})");
         }
+    }
+
+    private static async Task TestManualHandshakeReentryAsync(Action<bool, string> check)
+    {
+        foreach (bool fail in new[] { false, true })
+        {
+            Action? acknowledge = null;
+            int ready = 0, connected = 0, uploads = 0;
+            bool appendFinished = false, failed = false;
+            using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+                outboundSenderOverride: json =>
+                {
+                    if (json.Contains("session.update", StringComparison.Ordinal))
+                    {
+                        acknowledge!();
+                        if (fail) throw new WebSocketException("Write failed after synchronous acknowledgement");
+                    }
+                    else if (json.Contains("input_audio_buffer.append", StringComparison.Ordinal))
+                        uploads++;
+                });
+            acknowledge = () => client.HandleServerEventJson("""{"type":"session.updated"}""", client.CurrentConnectionGeneration);
+            client.ConnectionStateChanged += state =>
+            {
+                if (state != VoiceConnectionState.Ready) return;
+                ready++;
+                // Bound the synchronous wait so a regression cannot deadlock the test runner.
+                appendFinished = client.AppendAudioPcm16Async(new byte[4800]).Wait(TimeSpan.FromSeconds(1));
+            };
+            client.TranscriptionConnected += (_, _) => connected++;
+            try { await client.ConnectDirectAsync(); }
+            catch (WebSocketException) { failed = true; }
+            acknowledge();
+            check(fail
+                    ? failed && ready == 0 && connected == 0 && uploads == 0 && client.ActiveConnectionGeneration is null
+                    : !failed && ready == 1 && connected == 1 && appendFinished && uploads == 1,
+                $"Synchronous manual handshake publishes Ready exactly once after a successful write releases its slot (fail={fail})");
+        }
+    }
+
+    private static async Task TestManualRecoveryOwnershipAsync(Action<bool, string> check)
+    {
+        foreach (bool explicitReconnect in new[] { false, true })
+        {
+            var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var third = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Action? acknowledge = null;
+            using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+                nowProvider: () => 1, commitFinalTimeoutSeconds: 0.1, stallRecoveryCooldownSeconds: 0.1,
+                outboundSenderOverride: json =>
+                {
+                    if (json.Contains("session.update", StringComparison.Ordinal)) acknowledge!();
+                });
+            acknowledge = () => client.HandleServerEventJson("""{"type":"session.updated"}""", client.CurrentConnectionGeneration);
+            client.TranscriptionConnected += (_, _) =>
+            {
+                if (client.CurrentConnectionGeneration == 2) second.TrySetResult();
+                if (client.CurrentConnectionGeneration == 3) third.TrySetResult();
+            };
+            client.AsrCommitTimedOut += (_, _, generation, _) =>
+            {
+                if (generation == 2 && explicitReconnect)
+                    client.ConnectDirectAsync().GetAwaiter().GetResult();
+            };
+            await client.ConnectDirectAsync();
+            foreach (var next in new[] { second, third })
+            {
+                await client.AppendAudioPcm16Async(new byte[4800]);
+                await client.CommitAudioBufferAsync();
+                await next.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            }
+            if (explicitReconnect) await Task.Delay(300);
+            check(client.ActiveConnectionGeneration == 3 && client.ConnectionState == VoiceConnectionState.Ready &&
+                  client.ReconnectCount == (explicitReconnect ? 1 : 2),
+                $"Manual cooldown reconnect only replaces the generation isolated by the timeout (explicit={explicitReconnect})");
+        }
+    }
+
+    private static async Task TestRetiredManualAckAsync(Action<bool, string> check)
+    {
+        var timedOut = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finals = new List<string>();
+        using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+            outboundSenderOverride: _ => { }, commitFinalTimeoutSeconds: 0.2, stallRecoveryTimeoutThreshold: 2);
+        client.AsrCommitTimedOut += (_, _, _, _) => timedOut.TrySetResult();
+        client.CompletedTranscriptReceived += (_, text, _) => finals.Add(text);
+        await client.ConnectDirectAsync();
+        client.HandleServerEventJson("""{"type":"session.updated"}""");
+        await client.AppendAudioPcm16Async(new byte[4800]);
+        await client.CommitAudioBufferAsync();
+        const string oldAck = """{"type":"input_audio_buffer.committed","item_id":"old"}""";
+        client.HandleServerEventJson(oldAck);
+        await timedOut.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await client.AppendAudioPcm16Async(new byte[4800]);
+        await client.CommitAudioBufferAsync();
+        client.HandleServerEventJson(oldAck);
+        client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"new"}""");
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"old","transcript":"stale"}""");
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"new","transcript":"fresh"}""");
+        check(client.ActiveConnectionGeneration == 1 && client.PendingAsrCommits.Count == 0 && finals.SequenceEqual(["fresh"]),
+            "A repeated ACK for a timed-out manual clip cannot claim the next commit on the same connection");
     }
 
     private static async Task TestManualCommitCapacityAsync(Action<bool, string> check)
