@@ -2207,9 +2207,11 @@ internal static class DesktopAgentChecks
                     rejState.Generation == afterFirstT2.Generation;
 
                 // PR #127 R1 P1#1: DesktopCanvasWindow restores non-overlapping stashed formal label when streaming preview shrinks on finalize!
+                var singleLinePhys = canvas.EvaluateDesktopInkTextRectPhysicalOnUi("A", 100, 100, 12, backgroundEnabled: true, isStreaming: false);
+                double nbrY = Math.Ceiling(singleLinePhys.Bottom + 6.0);
                 _ = canvas.AddLabel(
-                    new LabelAction(100, 127, "Neighbor", Color: "white", Size: 12, Background: "black", Id: "nbr1", IsInkText: true, BackgroundEnabled: true),
-                    pictureX: 100, pictureY: 127, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 12, isStreaming: false);
+                    new LabelAction(100, nbrY, "Neighbor", Color: "white", Size: 12, Background: "black", Id: "nbr1", IsInkText: true, BackgroundEnabled: true),
+                    pictureX: 100, pictureY: nbrY, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 12, isStreaming: false);
                 _ = canvas.AddLabel(
                     new LabelAction(100, 100, "A\n", Color: "white", Size: 12, Background: "black", Id: "stream1", IsInkText: true, BackgroundEnabled: true),
                     pictureX: 100, pictureY: 100, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 12, isStreaming: true);
@@ -2353,6 +2355,89 @@ internal static class DesktopAgentChecks
             Check(zeroWhileStreaming && scheduledOnFinalize && immuneNoExtraTimers &&
                   crossDisplayExpiredClean && overwriteReplacesDeadline && stashedNeverResurrected && bottomEdgeWrapClamped,
                 $"v1.57 #167: ephemeral ink text1 auto-dismiss lifecycle, non-starving single timer, direct-cancel stash non-resurrection, and bottom-edge streaming wrap alignment (stream0={zeroWhileStreaming}, fin={scheduledOnFinalize}, imm={immuneNoExtraTimers}, xDisp={crossDisplayExpiredClean}, ow={overwriteReplacesDeadline}, noRes={stashedNeverResurrected}, edgeWrap={bottomEdgeWrapClamped})");
+
+            // 7. PR #167 R2 P1 regressions:
+            // (a) ClearByIdOnUi removing a streaming preview whose stashed ephemeral reply expired MUST retire it from InkLayerEngine too!
+            nowSec = 400.0;
+            await overlay167.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 20 140,140:ExpireUnderClearId"), frame167, ct);
+            Guid clearIdStream = Guid.NewGuid();
+            string clearIdStreamSync = InkTextRecord.FormatSyncId(clearIdStream);
+            overlay167.ProjectStreamingInkText1(clearIdStream, new PartialInkText1Preview("white", 20, 140, 140, "CoveringStream"), frame167);
+            nowSec = 407.0;
+            await overlay167.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine($"clear id {clearIdStreamSync}"), frame167, ct);
+            bool clearIdRetiresExpiredFromEngine =
+                !canvas167.GetVisibleDesktopInkLabelTexts().Contains("ExpireUnderClearId") &&
+                overlay167.InkLayer.Texts.All(t => !string.Equals(t.Text, "ExpireUnderClearId", StringComparison.Ordinal));
+
+            // (b) Long unbroken English token near bottom-right wraps identically in TextBlock.Measure & actual arranged Border without clipping below 720!
+            const string longWord = "Supercalifragilisticexpialidocious1234567890";
+            string wordId = canvas167.AddLabel(
+                new LabelAction(1098, 710, longWord, Color: "white", Size: 20, Background: "black", Id: "long_word_stream", IsInkText: true, BackgroundEnabled: true),
+                pictureX: 1098, pictureY: 710, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, desktopWidth: 1280, desktopHeight: 720, isStreaming: true);
+            var wordLayout = canvas167.GetRenderedLabelLayoutForTesting(wordId);
+            var wordActualRect = canvas167.GetArrangedLabelVisualRectPhysicalForTesting(wordId);
+            bool longWordClampedClean =
+                wordLayout is { } wl &&
+                wordActualRect is { } wa &&
+                wl.IsMultiline &&
+                wl.EstimatedRect.Bottom <= 720.0 - 11.5 &&
+                wa.Bottom <= 720.0 &&
+                Math.Abs(wa.Height - wl.EstimatedRect.Height) <= 4.0;
+
+            // (c) Mixed-DPI critical narrow width inside a platter: remaining = 68 - 32 = 36 (>= 24 raw DIP, < 48 = 24*scale) -> ShowTrailingInline MUST be false!
+            var narrowMixed = FloatingLabelLayoutResolver.ResolveLayout(
+                "Hi", rawX: 120, rawY: 100, fontSize: 20.0, backgroundEnabled: true, anchorTopLeft: true,
+                displayBounds: new OverlayRect(0, 0, 1280, 720),
+                platterRects: [new OverlayRect(100, 80, 180, 200)],
+                scaleFactor: 2.0, trailingInlineWidth: 32.0);
+            // effectiveRight = 280 - 28 = 252, clampedX = 120, padH*2 = 64 -> maxW = max(96, 68) = 96; use trailingInlineWidth = 56 -> 96 - 56 = 40 (< 48, >= 24)!
+            var narrowMixedBoundary = FloatingLabelLayoutResolver.ResolveLayout(
+                "Hi", rawX: 120, rawY: 100, fontSize: 20.0, backgroundEnabled: true, anchorTopLeft: true,
+                displayBounds: new OverlayRect(0, 0, 1280, 720),
+                platterRects: [new OverlayRect(100, 80, 180, 200)],
+                scaleFactor: 2.0, trailingInlineWidth: 56.0);
+            bool mixedDpiDotUnified =
+                narrowMixed.ShowTrailingInline &&
+                !narrowMixedBoundary.ShowTrailingInline &&
+                Math.Abs(narrowMixedBoundary.EffectiveTextWidth - narrowMixedBoundary.MaxTextWidth) < 0.01;
+
+            Check(clearIdRetiresExpiredFromEngine && longWordClampedClean && mixedDpiDotUnified,
+                $"v1.57 R2 P1s: ClearById retires expired stashed reply from InkLayerEngine, long unbroken English token clamps cleanly via TextBlock.Measure, and mixed-DPI dot visibility shares layout ShowTrailingInline (clearId={clearIdRetiresExpiredFromEngine}, longWord={longWordClampedClean}, mixedDpi={mixedDpiDotUnified})");
+
+            // 8. Grok R1 P1 regressions:
+            // (a) Same-frame 4-line 20pt card at (100,100) [bottom ~230]: picture click at (120,220) hits & dismisses,
+            //     and a second card at (100,210) detects actual WPF overlap and replaces the first card (zero orphan timer underneath)!
+            canvas167.ClearDesktopInkTexts();
+            nowSec = 500.0;
+            _ = canvas167.AddLabel(
+                new LabelAction(100, 100, "Row 1\nRow 2\nRow 3\nRow 4", Color: "white", Size: 20, Background: "black", Id: "four_line_1", IsInkText: true, BackgroundEnabled: true),
+                pictureX: 100, pictureY: 100, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, desktopWidth: 1280, desktopHeight: 720, isStreaming: false);
+            bool picClickBottomEdgeHit = canvas167.DismissDesktopInkTextAtPicture(120, 220, tolerance: 2.0) == "four_line_1";
+            _ = canvas167.AddLabel(
+                new LabelAction(100, 100, "Row 1\nRow 2\nRow 3\nRow 4", Color: "white", Size: 20, Background: "black", Id: "four_line_2", IsInkText: true, BackgroundEnabled: true),
+                pictureX: 100, pictureY: 100, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, desktopWidth: 1280, desktopHeight: 720, isStreaming: false);
+            _ = canvas167.AddLabel(
+                new LabelAction(100, 210, "OverlapBottom", Color: "white", Size: 20, Background: "black", Id: "four_line_overlap", IsInkText: true, BackgroundEnabled: true),
+                pictureX: 100, pictureY: 210, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, desktopWidth: 1280, desktopHeight: 720, isStreaming: false);
+            bool sameFrameOverlapReplaced =
+                !canvas167.GetVisibleDesktopInkLabelTexts().Contains("Row 1\nRow 2\nRow 3\nRow 4") &&
+                canvas167.GetVisibleDesktopInkLabelTexts().Contains("OverlapBottom") &&
+                canvas167.ActiveEphemeralInkDismissCountForTesting == 1;
+
+            // (b) Wide-ASCII soft wrap ("WWWWWWWW" at 20pt near right edge, ~110 DIP available): TextBlock.Measure marks
+            //     IsMultiline=true in shared layout & #151 avoidance rect so second line is covered by click & avoidance!
+            string wideWId = canvas167.AddLabel(
+                new LabelAction(1120, 100, "WWWWWWWW", Color: "white", Size: 20, Background: "black", Id: "wide_w", IsInkText: true, BackgroundEnabled: true),
+                pictureX: 1120, pictureY: 100, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, desktopWidth: 1280, desktopHeight: 720, isStreaming: false, allowImplicitCanvasAttachment: false);
+            var wideWLayout = canvas167.GetRenderedLabelLayoutForTesting(wideWId);
+            var wideWAvoid = canvas167.EvaluateDesktopInkTextRectPhysicalOnUi("WWWWWWWW", 1120, 100, 20.0, backgroundEnabled: true, isStreaming: false);
+            bool wideWSoftWrapUnified =
+                wideWLayout is { IsMultiline: true } wwl &&
+                wwl.EstimatedRect.Height > 60.0 &&
+                Math.Abs(wwl.EstimatedRect.Height - wideWAvoid.Height) < 0.5;
+
+            Check(picClickBottomEdgeHit && sameFrameOverlapReplaced && wideWSoftWrapUnified,
+                $"v1.57 Grok R1 P1s: 4-line 20pt card picture-click hit & same-frame overlap replacement + wide-ASCII soft-wrap shared layout/avoidance (picHit={picClickBottomEdgeHit}, overlap={sameFrameOverlapReplaced}, wideW={wideWSoftWrapUnified})");
         }
 
         // 25. v1.32 PR#129: Live WPF Spatial InkCluster hover-close, atomic Platter close, and ClearDesktopAnnotationsPreservingCanvases

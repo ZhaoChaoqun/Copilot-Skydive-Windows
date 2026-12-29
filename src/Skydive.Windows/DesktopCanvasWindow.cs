@@ -283,6 +283,23 @@ public sealed class DesktopCanvasWindow : Window
         return ResolveLabelLayoutPhysicalOnUi(item, m11, m22);
     });
 
+    internal OverlayRect? GetArrangedLabelVisualRectPhysicalForTesting(string labelId, FloatingLabelSource source = FloatingLabelSource.Ink) => RunOnUi(() =>
+    {
+        var item = _labels.LastOrDefault(l =>
+            l.Source == source &&
+            string.Equals(l.Id, labelId, StringComparison.OrdinalIgnoreCase));
+        if (item is null)
+            return (OverlayRect?)null;
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        var layout = ResolveLabelLayoutPhysicalOnUi(item, m11, m22);
+        var (visual, _) = BuildLabelVisual(item, precomputedLayout: layout, m11: m11, m22: m22);
+        visual.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        visual.Arrange(new Rect(new Point(0, 0), visual.DesiredSize));
+        double invX = 1.0 / Math.Max(0.25, m11);
+        double invY = 1.0 / Math.Max(0.25, m22);
+        return new OverlayRect(layout.AnchorX, layout.AnchorY, visual.ActualWidth * invX, visual.ActualHeight * invY);
+    });
+
     public bool HasActiveClickRipples => RunOnUi(() => _clickEffectLayer.HasActiveRipples);
     internal bool IsClickEffectRenderingActiveForTesting => RunOnUi(() => _clickEffectLayer.IsRenderingLoopActive);
     internal AuroraClickEffectCanvas ClickEffectCanvasForTesting => _clickEffectLayer;
@@ -638,8 +655,8 @@ public sealed class DesktopCanvasWindow : Window
             if (stashed.Count == 0)
                 _stashedFormalLabelsByStreamingId.Remove(key);
         }
-        foreach (var preview in removedLabels.Where(l => l.IsStreaming))
-            RestoreStashedFormalLabelsOnUi(preview.Id);
+        foreach (var preview in removedLabels.Where(static l => l.IsStreaming).ToArray())
+            removedLabels.AddRange(RestoreStashedFormalLabelsOnUi(preview.Id));
         return removedLabels;
     }
 
@@ -1353,14 +1370,6 @@ public sealed class DesktopCanvasWindow : Window
         // permanently so cancelling/aborting before finalization restores prior formal labels cleanly!
         if (item.IsInkText)
         {
-            static bool SameFrameSpace(LabelSceneItem a, LabelSceneItem b) =>
-                Math.Abs(a.PictureWidth - b.PictureWidth) <= 0.5 &&
-                Math.Abs(a.PictureHeight - b.PictureHeight) <= 0.5 &&
-                Math.Abs(a.DesktopLeft - b.DesktopLeft) <= 0.5 &&
-                Math.Abs(a.DesktopTop - b.DesktopTop) <= 0.5 &&
-                Math.Abs(a.DesktopWidth - b.DesktopWidth) <= 0.5 &&
-                Math.Abs(a.DesktopHeight - b.DesktopHeight) <= 0.5;
-
             var newBounds = InkTextLayout.EstimatePictureBounds(
                 item.PictureX, item.PictureY, item.Text, item.PictureFontSize, item.BackgroundEnabled, item.PictureWidth);
             OverlayRect? newPhysBoundsCache = null;
@@ -1380,9 +1389,10 @@ public sealed class DesktopCanvasWindow : Window
 
             bool IntersectsItem(LabelSceneItem candidate)
             {
-                // Same screenshot frame space keeps exact picture-space bounds contract (including direct AddLabel tests);
-                // cross-resolution / cross-ROI desktop pills compare their actual WPF physical layout rectangles!
-                if (item.CanvasId is null && !SameFrameSpace(item, candidate))
+                // PR #167 R1/R2: Desktop `ink text1` pills ALWAYS compare their actual WPF physical layout
+                // rectangles (measured via TextBlock.Measure with exact 16/7 vs 16/11 padding & trailing dot)
+                // so same-frame 4-line cards and soft-wrapped tokens never miss overlap or leak hidden timers!
+                if (item.CanvasId is null)
                 {
                     var a = newPhysBoundsCache ??= GetActualPhysicalRect(item);
                     var b = GetActualPhysicalRect(candidate);
@@ -1761,6 +1771,7 @@ public sealed class DesktopCanvasWindow : Window
         if (!double.IsFinite(picX) || !double.IsFinite(picY))
             return null;
 
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
         for (int i = _labels.Count - 1; i >= 0; i--)
         {
             var entry = _labels[i];
@@ -1772,7 +1783,17 @@ public sealed class DesktopCanvasWindow : Window
             var hitRect = InkTextLayout.EstimatePictureBounds(
                 entry.PictureX, entry.PictureY, entry.Text, entry.PictureFontSize, entry.BackgroundEnabled, entry.PictureWidth)
                 .Inflate(tolerance, tolerance);
-            if (hitRect.Contains(picX, picY))
+            bool hit = hitRect.Contains(picX, picY);
+            if (!hit && entry.PictureWidth > 0 && entry.PictureHeight > 0 && entry.DesktopWidth > 0 && entry.DesktopHeight > 0)
+            {
+                double sx = entry.DesktopWidth / entry.PictureWidth;
+                double sy = entry.DesktopHeight / entry.PictureHeight;
+                var physPt = new OverlayPoint(entry.DesktopLeft + picX * sx, entry.DesktopTop + picY * sy);
+                double tolPhys = Math.Max(0.0, tolerance) * ((sx + sy) * 0.5);
+                var layout = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22);
+                hit = layout.EstimatedRect.InsetBy(-tolPhys, -tolPhys).Contains(physPt);
+            }
+            if (hit)
             {
                 DismissLabelOnUi(entry);
                 return entry.Id;
@@ -3966,7 +3987,7 @@ public sealed class DesktopCanvasWindow : Window
         var workArea = GetActiveDisplayWorkAreaOverlayPhysicalOnUi();
         var desktopPlatters = GetVisibleDesktopPlatterRectsPhysicalOnUi();
         var measurer = BuildPhysicalTextMeasurerOnUi(
-            fontSize, fontWeight ?? FontWeights.SemiBold, backgroundEnabled, isStreaming, dpiScale, m11, m22, out double trailingPhys);
+            fontSize, fontWeight ?? ResolveTypography(null).Weight, backgroundEnabled, isStreaming, dpiScale, m11, m22, out double trailingPhys);
         return FloatingLabelLayoutResolver.ResolveLayout(
             text: text,
             rawX: rawX,
@@ -4035,8 +4056,12 @@ public sealed class DesktopCanvasWindow : Window
         double renderScale = double.IsFinite(rawRenderScale) && rawRenderScale > 0.0 ? rawRenderScale : 1.0;
         double renderedFontSize = fontSize * renderScale;
 
-        // Unified taskbar- and platter-safe MaxWidth from FloatingLabelLayoutResolver (macOS PR #109).
+        // Unified taskbar- and platter-safe MaxWidth + trailing-dot visibility from FloatingLabelLayoutResolver (PR #109 + #167 R2 P1 #3).
         double maxTextWidth = Math.Max(48.0 * renderScale, layout.MaxTextWidth * m11);
+        bool showStreamingDot = item.IsInkText && item.IsStreaming && layout.ShowTrailingInline;
+        double effectiveTextWidth = layout.EffectiveTextWidth > 0.0
+            ? Math.Max(24.0 * renderScale, layout.EffectiveTextWidth * m11)
+            : maxTextWidth;
         string displayText = item.IsStreaming && string.IsNullOrEmpty(item.Text) ? " " : item.Text;
         var textBlock = new TextBlock
         {
@@ -4046,7 +4071,7 @@ public sealed class DesktopCanvasWindow : Window
             FontWeight = fontWeight,
             Foreground = new SolidColorBrush(textColor),
             TextWrapping = TextWrapping.Wrap,
-            MaxWidth = maxTextWidth
+            MaxWidth = showStreamingDot ? effectiveTextWidth : maxTextWidth
         };
 
         FrameworkElement visual;
@@ -4092,9 +4117,11 @@ public sealed class DesktopCanvasWindow : Window
                 borderColor = Color.FromArgb(0x55, 0xFF, 0xFF, 0xFF);
             }
 
-            // PR #109 + #131 + #167: Measure actual WPF single-line and wrapped multiline text height so 1-line capsule
-            // (16/7pt) vs multiline card (16/11pt, 20pt corner cap, last-line trailing dot) match original Skydive 1:1!
-            var (singleLineTextH, _, wrappedTextH, wpfMultiline) = MeasureLabelTextMetricsOnUi(displayText, renderedFontSize, fontWeight, maxTextWidth);
+            // PR #109 + #131 + #167: Reuse layout's single-source-of-truth EffectiveTextWidth, ShowTrailingInline,
+            // and TextBlock.Measure metrics so 1-line capsule (16/7pt) vs multiline card (16/11pt, 20pt corner cap,
+            // last-line trailing dot) match layout clamping and #151 avoidance 1:1 across mixed-DPI monitors!
+            var (singleLineTextH, _, wrappedTextH, wpfMultiline) = MeasureLabelTextMetricsOnUi(
+                displayText, renderedFontSize, fontWeight, textBlock.MaxWidth);
             bool isMultiline = item.BackgroundEnabled && (layout.IsMultiline || wpfMultiline);
             var singleLinePad = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, renderedFontSize, scale: renderScale, isMultiline: false);
             var (padX, padY) = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, renderedFontSize, scale: renderScale, isMultiline: isMultiline);
@@ -4121,63 +4148,36 @@ public sealed class DesktopCanvasWindow : Window
                     singleLineTextHeight: singleLineTextH);
                 corner = pillGeom.PillCornerRadius;
 
-                if (item.IsStreaming)
+                if (showStreamingDot)
                 {
-                    var (dotDiameter, dotGap, dotBudget) = InkTextPillGeometry.ComputeStreamingDotMetrics(singleLinePillH);
-                    // v1.30 R2/R3 + v1.57 #167: Deduct trailing dot + gap from textBlock.MaxWidth; if remaining width is
-                    // too narrow (< 24 DIP, e.g. 48 DIP near screen edge), hide dot cleanly rather than overflowing!
-                    double remainingTextBudget = maxTextWidth - dotBudget;
-                    if (remainingTextBudget >= 24.0)
+                    var (dotDiameter, dotGap, _) = InkTextPillGeometry.ComputeStreamingDotMetrics(singleLinePillH);
+                    double dotBottomMargin = 0.0;
+                    VerticalAlignment dotVAlign = VerticalAlignment.Center;
+                    if (isMultiline)
                     {
-                        textBlock.MaxWidth = remainingTextBudget;
-                        var (_, _, wrappedWithDotH, wpfMultilineWithDot) = MeasureLabelTextMetricsOnUi(
-                            displayText, renderedFontSize, fontWeight, remainingTextBudget);
-                        if (!isMultiline && wpfMultilineWithDot)
-                        {
-                            isMultiline = true;
-                            (padX, padY) = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled: true, renderedFontSize, scale: renderScale, isMultiline: true);
-                        }
-                        settledPillH = Math.Max(singleLinePillH, Math.Max(layout.EstimatedHeight * m22, wrappedWithDotH + padY * 2.0));
-                        pillGeom = InkTextPillGeometry.Compute(
-                            pillFrame,
-                            settledPillWidth: settledPillW,
-                            settledPillHeight: settledPillH,
-                            singleLinePillHeight: singleLinePillH,
-                            interpolatedTextWidth: Math.Max(0.0, settledPillW - padX * 2.0),
-                            interpolatedTextHeight: Math.Max(0.0, settledPillH - padY * 2.0),
-                            horizontalPadding: padX,
-                            verticalPadding: padY,
-                            singleLineTextHeight: singleLineTextH);
-                        corner = pillGeom.PillCornerRadius;
-
-                        double dotBottomMargin = 0.0;
-                        VerticalAlignment dotVAlign = VerticalAlignment.Center;
-                        if (isMultiline)
-                        {
-                            double dotCenterFromContentBottom = Math.Max(dotDiameter * 0.5, (settledPillH - padY) - pillGeom.DotCenter.Y);
-                            dotBottomMargin = Math.Max(0.0, dotCenterFromContentBottom - dotDiameter * 0.5);
-                            dotVAlign = VerticalAlignment.Bottom;
-                        }
-
-                        var dot = new Ellipse
-                        {
-                            Width = dotDiameter,
-                            Height = dotDiameter,
-                            Fill = new SolidColorBrush(textColor),
-                            Opacity = 0.92,
-                            VerticalAlignment = dotVAlign,
-                            Margin = new Thickness(dotGap, 0, 0, dotBottomMargin),
-                            IsHitTestVisible = false
-                        };
-                        var row = new StackPanel
-                        {
-                            Orientation = Orientation.Horizontal,
-                            VerticalAlignment = isMultiline ? VerticalAlignment.Stretch : VerticalAlignment.Center
-                        };
-                        row.Children.Add(textBlock);
-                        row.Children.Add(dot);
-                        pillContent = row;
+                        double dotCenterFromContentBottom = Math.Max(dotDiameter * 0.5, (settledPillH - padY) - pillGeom.DotCenter.Y);
+                        dotBottomMargin = Math.Max(0.0, dotCenterFromContentBottom - dotDiameter * 0.5);
+                        dotVAlign = VerticalAlignment.Bottom;
                     }
+
+                    var dot = new Ellipse
+                    {
+                        Width = dotDiameter,
+                        Height = dotDiameter,
+                        Fill = new SolidColorBrush(textColor),
+                        Opacity = 0.92,
+                        VerticalAlignment = dotVAlign,
+                        Margin = new Thickness(dotGap, 0, 0, dotBottomMargin),
+                        IsHitTestVisible = false
+                    };
+                    var row = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        VerticalAlignment = isMultiline ? VerticalAlignment.Stretch : VerticalAlignment.Center
+                    };
+                    row.Children.Add(textBlock);
+                    row.Children.Add(dot);
+                    pillContent = row;
                 }
             }
             else
@@ -4212,35 +4212,35 @@ public sealed class DesktopCanvasWindow : Window
         FontWeight fontWeight,
         double maxTextWidth)
     {
-        var dpi = VisualTreeHelper.GetDpi(this);
-        double pixelsPerDip = Math.Max(1.0, dpi.PixelsPerDip);
-        var typeface = new Typeface(UiFontFamily, FontStyles.Normal, fontWeight, FontStretches.Normal);
-        var singleSample = new FormattedText(
-            "Ag汉",
-            System.Globalization.CultureInfo.CurrentUICulture,
-            FlowDirection.LeftToRight,
-            typeface,
-            renderedFontSize,
-            Brushes.White,
-            pixelsPerDip);
-        double singleH = Math.Max(renderedFontSize * 1.15, Math.Ceiling(singleSample.Height));
+        // PR #167 R2 P1 #2: Measure via an identically configured WPF TextBlock (TextWrapping = Wrap) rather than
+        // FormattedText so long unbroken English tokens wrap identically during layout clamping and final rendering!
+        var singleProbe = new TextBlock
+        {
+            Text = "Ag汉",
+            FontFamily = UiFontFamily,
+            FontSize = renderedFontSize,
+            FontWeight = fontWeight,
+            TextWrapping = TextWrapping.NoWrap
+        };
+        singleProbe.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        double singleH = Math.Max(renderedFontSize * 1.15, Math.Ceiling(singleProbe.DesiredSize.Height));
 
         if (string.IsNullOrEmpty(text))
             return (singleH, 0.0, singleH, false);
 
-        var wrappedSample = new FormattedText(
-            text,
-            System.Globalization.CultureInfo.CurrentUICulture,
-            FlowDirection.LeftToRight,
-            typeface,
-            renderedFontSize,
-            Brushes.White,
-            pixelsPerDip)
+        double safeMaxW = Math.Max(24.0, maxTextWidth);
+        var wrappedProbe = new TextBlock
         {
-            MaxTextWidth = Math.Max(24.0, maxTextWidth)
+            Text = text,
+            FontFamily = UiFontFamily,
+            FontSize = renderedFontSize,
+            FontWeight = fontWeight,
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = safeMaxW
         };
-        double wrappedW = Math.Ceiling(wrappedSample.WidthIncludingTrailingWhitespace);
-        double wrappedH = Math.Max(singleH, Math.Ceiling(wrappedSample.Height));
+        wrappedProbe.Measure(new Size(safeMaxW, double.PositiveInfinity));
+        double wrappedW = Math.Ceiling(wrappedProbe.DesiredSize.Width);
+        double wrappedH = Math.Max(singleH, Math.Ceiling(wrappedProbe.DesiredSize.Height));
         bool isMulti = text.Contains('\n') || wrappedH > singleH * 1.3;
         return (singleH, wrappedW, wrappedH, isMulti);
     }

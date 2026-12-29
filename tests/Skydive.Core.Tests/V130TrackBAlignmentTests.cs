@@ -92,12 +92,12 @@ internal static class V130TrackBAlignmentTests
 
         // 3c. Streaming preview with trailing `\n` shrinking on final Trim() restores non-overlapping stashed formal label (R1 P1#1)
         var engine = new InkLayerEngine(pictureWidth: 1280, pictureHeight: 720);
-        var neighbor = engine.CommitFormalText1(100, 127, "Existing", color: "white", size: 12);
+        var neighbor = engine.CommitFormalText1(100, 136, "Existing", color: "white", size: 12);
         var streamId = Guid.NewGuid();
-        // Streaming preview `"A\n"` has 2 lines (~34px tall), overlapping `(100, 127)` and stashing `neighbor`
+        // Streaming preview `"A\n"` has 2 lines (~54px tall with #167 16/11 padding), overlapping `(100, 136)` and stashing `neighbor`
         _ = engine.BeginOrUpdateStreamingText1(streamId, 100, 100, "A\n", color: "white", size: 12);
         bool stashedDuringPreview = !engine.Texts.Any(t => t.Id == neighbor.Id);
-        // Finalization receives trimmed `"A"` (1 line, ~19px tall) which no longer intersects `(100, 127)` -> MUST restore `neighbor`!
+        // Finalization receives trimmed `"A"` (1 line, ~30px tall) which no longer intersects `(100, 136)` -> MUST restore `neighbor`!
         _ = engine.FinalizeStreamingText1(streamId, 100, 100, "A", color: "white", size: 12);
         bool restoredAfterFinalize = engine.Texts.Any(t => t.Id == neighbor.Id) &&
                                      engine.Texts.Any(t => t.Id == streamId && t.Text == "A" && !t.IsStreaming);

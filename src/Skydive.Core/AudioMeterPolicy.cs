@@ -520,10 +520,7 @@ public static class InkTextLayout
         double pictureWidth)
     {
         double resolvedSize = Math.Max(11.0, fontSize ?? 17.0);
-        double padH = backgroundEnabled
-            ? (resolvedSize >= 48.0 ? 24.0 : (resolvedSize >= 28.0 ? 18.0 : 14.0))
-            : 0.0;
-        double padV = backgroundEnabled ? 2.0 : 0.0;
+        var (padH, _) = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled, resolvedSize, scale: 1.0, isMultiline: false);
 
         double safePicWidth = pictureWidth > 0 && double.IsFinite(pictureWidth) ? pictureWidth : 1280.0;
         double availableRight = Math.Max(48.0, safePicWidth - anchorX - 12.0);
@@ -545,10 +542,12 @@ public static class InkTextLayout
         }
 
         totalWrappedLines = Math.Max(1, totalWrappedLines);
+        bool isMultiline = logicalLines.Length > 1 || totalWrappedLines > 1;
+        var (_, padV) = FloatingLabelLayoutResolver.PillPadding(backgroundEnabled, resolvedSize, scale: 1.0, isMultiline);
 
         double minWidth = Math.Max(36.0, resolvedSize * 1.5 + padH * 2.0);
         double width = Math.Min(availableRight, Math.Max(minWidth, longestLineWidth + padH * 2.0));
-        double height = Math.Max(16.0, totalWrappedLines * (resolvedSize * 1.25) + padV * 2.0);
+        double height = Math.Max(24.0, totalWrappedLines * (resolvedSize * 1.35) + padV * 2.0);
         return new InkBoundsRect(anchorX, anchorY, width, height);
     }
 

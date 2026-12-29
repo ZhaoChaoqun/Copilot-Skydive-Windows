@@ -815,7 +815,9 @@ public readonly record struct FloatingLabelResolvedLayout(
     double EstimatedWidth,
     double EstimatedHeight,
     OverlayRect EstimatedRect,
-    bool IsMultiline = false);
+    bool IsMultiline = false,
+    double EffectiveTextWidth = 0.0,
+    bool ShowTrailingInline = false);
 
 public static class FloatingLabelLayoutResolver
 {
@@ -913,11 +915,11 @@ public static class FloatingLabelLayoutResolver
         double maxTextWidth,
         double scale)
     {
-        var (w, h, _) = EstimateBadgeSizeWithMultiline(text, fontSizeScaled, backgroundEnabled, maxTextWidth, scale);
+        var (w, h, _, _, _) = EstimateBadgeSizeWithMultiline(text, fontSizeScaled, backgroundEnabled, maxTextWidth, scale);
         return (w, h);
     }
 
-    private static (double Width, double Height, bool IsMultiline) EstimateBadgeSizeWithMultiline(
+    private static (double Width, double Height, bool IsMultiline, double TextWrapWidth, bool ShowTrailing) EstimateBadgeSizeWithMultiline(
         string? text,
         double fontSizeScaled,
         bool backgroundEnabled,
@@ -928,10 +930,9 @@ public static class FloatingLabelLayoutResolver
     {
         var (padH, _) = PillPadding(backgroundEnabled, fontSizeScaled, scale, isMultiline: false);
         double safeTextWidth = Math.Max(24.0 * scale, maxTextWidth);
-        double effectiveTrailingW = double.IsFinite(trailingInlineWidth) && trailingInlineWidth > 0.0 &&
-                                    safeTextWidth - trailingInlineWidth >= 24.0 * scale
-            ? trailingInlineWidth
-            : 0.0;
+        bool showTrailing = double.IsFinite(trailingInlineWidth) && trailingInlineWidth > 0.0 &&
+                            safeTextWidth - trailingInlineWidth >= 24.0 * scale;
+        double effectiveTrailingW = showTrailing ? trailingInlineWidth : 0.0;
         double wrapWidth = Math.Max(24.0 * scale, safeTextWidth - effectiveTrailingW);
         string raw = text ?? string.Empty;
 
@@ -946,7 +947,7 @@ public static class FloatingLabelLayoutResolver
             var (_, padVMeasured) = PillPadding(backgroundEnabled, fontSizeScaled, scale, measuredMulti);
             double estWMeasured = Math.Min(maxBoxW, Math.Max(minBoxW, safeMeasuredW + effectiveTrailingW + padH * 2.0));
             double estHMeasured = Math.Max(24.0 * scale, safeMeasuredH + padVMeasured * 2.0);
-            return (estWMeasured, estHMeasured, measuredMulti);
+            return (estWMeasured, estHMeasured, measuredMulti, wrapWidth, showTrailing);
         }
 
         string[] logicalLines = raw.Split('\n');
@@ -969,7 +970,7 @@ public static class FloatingLabelLayoutResolver
         double lineHeight = fontSizeScaled * 1.35;
         double estW = Math.Min(maxBoxW, Math.Max(minBoxW, longestLineWidth + effectiveTrailingW + padH * 2.0));
         double estH = Math.Max(24.0 * scale, totalWrappedLines * lineHeight + padV * 2.0);
-        return (estW, estH, isMultiline);
+        return (estW, estH, isMultiline, wrapWidth, showTrailing);
     }
 
     public static FloatingLabelResolvedLayout ResolveLayout(
@@ -1039,7 +1040,7 @@ public static class FloatingLabelLayoutResolver
 
         double maxW1 = ResolveMaxTextWidth(clampedX, y1, anchorTopLeft, backgroundEnabled, fontPx, safeRect, clampToDesktopInsets, platterRects, scale);
         double finalMaxW;
-        (double Width, double Height, bool IsMultiline) finalSize;
+        (double Width, double Height, bool IsMultiline, double TextWrapWidth, bool ShowTrailing) finalSize;
         double finalY;
         double eps = 0.5 * scale;
 
@@ -1086,7 +1087,9 @@ public static class FloatingLabelLayoutResolver
             estimatedRect = new OverlayRect(originX, originY, rectW, rectH);
         }
 
-        return new FloatingLabelResolvedLayout(clampedX, finalY, finalMaxW, finalSize.Width, finalSize.Height, estimatedRect, finalSize.IsMultiline);
+        return new FloatingLabelResolvedLayout(
+            clampedX, finalY, finalMaxW, finalSize.Width, finalSize.Height, estimatedRect,
+            finalSize.IsMultiline, finalSize.TextWrapWidth, finalSize.ShowTrailing);
     }
 }
 
