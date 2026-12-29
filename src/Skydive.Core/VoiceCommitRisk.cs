@@ -104,7 +104,7 @@ public static class VoiceCommitRisk
             case "shift" or "lshift" or "rshift" or "leftshift" or "rightshift":
                 flag = ModifierFlags.Shift;
                 return true;
-            case "alt" or "option" or "opt" or "menu" or "lalt" or "ralt" or "leftalt" or "rightalt" or "lmenu" or "rmenu" or "lopt" or "ropt":
+            case "alt" or "option" or "opt" or "menu" or "lalt" or "ralt" or "roption" or "leftalt" or "rightalt" or "lmenu" or "rmenu" or "lopt" or "ropt":
                 flag = ModifierFlags.Alt;
                 return true;
             case "win" or "windows" or "cmd" or "command" or "super" or "meta" or "lwin" or "rwin" or "leftwin" or "rightwin" or "lcmd" or "rcmd":

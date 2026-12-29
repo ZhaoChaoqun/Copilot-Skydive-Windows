@@ -1711,7 +1711,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 $"{navigation} may intentionally rebind within the original window; the next text and submit share the new field");
         }
 
-        foreach (string navigation in new[] { "press tab 2", "hotkey ctrl+l", "hotkey rctrl+l", "hotkey tab" })
+        foreach (string navigation in new[] { "press tab 2", "hotkey ctrl+l", "hotkey rctrl+l", "hotkey roption+d", "hotkey tab" })
         {
             var desktop = new SteeringTestDesktop { ObserverReady = true };
             var initial = new KeyboardControlIdentity(1081, 101, 8);
@@ -1729,6 +1729,51 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             await session.SubmitTurnAsync("Navigate before typing", false);
             check(pinned == initial && desktop.ExecutedTools.Count == 1,
                 $"Batch-leading {navigation} binds the initial control and cannot authorize another hosted process");
+        }
+
+        foreach (var (modifier, key, otherHost, allowed) in new[]
+        {
+            ("shift", "press tab", true, false),
+            ("rshift", "press tab", false, true),
+            ("rctrl", "hotkey l", false, true),
+            ("ctrl", "press tab", false, false)
+        })
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1081, 101, 8) };
+            var targets = new List<nint?>();
+            desktop.OnExecute = cmd =>
+            {
+                targets.Add(ExecutionPermit.CurrentGuardedFocus?.KeyboardControl?.Handle);
+                if (cmd.Action is HoldAction hold)
+                    desktop.Held = [hold.Target];
+                else if (cmd.Action is ReleaseAction)
+                    desktop.Held = [];
+                else if (cmd.RawLine == key)
+                    desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1082, otherHost ? 202 : 101, 9) };
+            };
+            var model = new SteeringTestModel((_, _) => Task.FromResult($"hold {modifier}\n{key}\nrelease\ntext Next\npress return\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            await session.SubmitTurnAsync("Navigate with a held modifier", false);
+            check(targets.SequenceEqual(allowed ? [1081, 1081, null, 1082, 1082] : [1081, 1081, null]) &&
+                  desktop.ExecutedTools[2] == "release" && desktop.HeldInputs.Count == 0,
+                $"Split {modifier} + {key} always releases and rebinds only for local field navigation (otherHost={otherHost}, posted={string.Join(',', desktop.ExecutedTools)})");
+        }
+
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1081, 101, 8) };
+            desktop.OnExecute = cmd =>
+            {
+                if (cmd.Action is not HoldAction hold) return;
+                desktop.Held = [hold.Target];
+                desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1082, 101, 8) };
+            };
+            var model = new SteeringTestModel((_, _) => Task.FromResult("hold shift\npress tab\nrelease\ntext Next\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            await session.SubmitTurnAsync("Go back one field", false);
+            check(desktop.ExecutedTools.SequenceEqual(["hold"]) && desktop.HeldInputs.Count == 0,
+                "A focus change after Shift down stops before Tab and cleans up the held modifier");
         }
 
         foreach (bool split in new[] { false, true })

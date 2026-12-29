@@ -3682,20 +3682,21 @@ public sealed partial class AgentSession : IDisposable
                             // and enforce ExecutionPermit commit barrier + live focus drift revalidation before SendInput!
                             bool isExternalOsAction = !isVirtualMove && SessionCaptureCoordinator.IsExternalOsAction(cmd.Action);
                             string cmdDesc = SessionCaptureCoordinator.FormatCompactExternalActionDescription(cmd.Action);
-                            bool keyboard = cmd.Action is TextAction or PressKeysAction or HotkeyAction ||
-                                cmd.Action is HoldAction held && !VirtualCursorSessionController.IsMouseHoldTarget(held.Target);
+                            bool keyboardHold = cmd.Action is HoldAction held && !VirtualCursorSessionController.IsMouseHoldTarget(held.Target);
+                            bool keyboard = cmd.Action is TextAction or PressKeysAction or HotkeyAction || keyboardHold;
                             bool reusingQuery = isLauncherHotkey && capturedSnapshotActive && capturedPreHotkeySnapshot?.QueryFocus is not null;
-                            bool fieldNavigation = verifiedSearchTargetHwnd == 0 && SessionCaptureCoordinator.IsFieldNavigation(cmd.Action) &&
-                                _desktop.HeldInputs.Count == 0;
+                            var heldInputs = _desktop.HeldInputs;
+                            bool fieldNavigation = verifiedSearchTargetHwnd == 0 && SessionCaptureCoordinator.IsFieldNavigation(cmd.Action, heldInputs);
+                            bool bindsField = cmd.Action is TextAction || keyboardHold || fieldNavigation;
                             LiveFocusIdentity? coupledTarget = keyboard ? typedTarget : null;
                             if (verifiedSearchTargetHwnd != 0 || reusingQuery)
                                 coupledTarget ??= queryKeyboardTarget;
-                            bool pinKeyboard = keyboard && (cmd.Action is TextAction || coupledTarget.HasValue || fieldNavigation ||
+                            bool pinKeyboard = keyboard && (bindsField || coupledTarget.HasValue ||
                                 verifiedSearchTargetHwnd != 0 || reusingQuery ||
-                                _options.EnterpriseGuardrailEnabled || VoiceCommitRisk.RequiresBarrier(cmd.Action, _desktop.HeldInputs));
+                                _options.EnterpriseGuardrailEnabled || VoiceCommitRisk.RequiresBarrier(cmd.Action, heldInputs));
                             // Bind before any permit wait, approval or UIA preflight. Retries must keep this same destination.
                             LiveFocusIdentity? preCommandFocus = TryCaptureLiveFocusSnapshot(pinKeyboard);
-                            bool checkFrameOwner = (cmd.Action is TextAction || fieldNavigation) && inputObservationStarted == true &&
+                            bool checkFrameOwner = bindsField && inputObservationStarted == true &&
                                 verifiedSearchTargetHwnd == 0 && observedWindow != 0;
 
                             bool executedAnyOsMutation = false;
@@ -4164,10 +4165,6 @@ public sealed partial class AgentSession : IDisposable
                                     preHotkeyLauncherSnapshot = null;
                                     queryKeyboardTarget = null;
                                 }
-                                else if (cmd.Action is TextAction)
-                                {
-                                    typedTarget = preCommandFocus is { IsValid: true } targetFocus ? targetFocus : null;
-                                }
                                 else if (fieldNavigation && preCommandFocus is { IsValid: true } prior)
                                 {
                                     // An intentional field change may never authorize a different application or window.
@@ -4175,6 +4172,11 @@ public sealed partial class AgentSession : IDisposable
                                         typedTarget = next;
                                     else
                                         keyboardNeedsObservation = true;
+                                }
+                                else if (cmd.Action is TextAction || keyboardHold)
+                                {
+                                    // A split chord must keep the destination from the first modifier down.
+                                    typedTarget = preCommandFocus is { IsValid: true } targetFocus ? targetFocus : null;
                                 }
                                 if (awaitingLauncherVerification && verifiedSearchTargetHwnd != 0)
                                     queryKeyboardTarget ??= preCommandFocus;

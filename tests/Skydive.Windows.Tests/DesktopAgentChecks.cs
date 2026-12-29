@@ -3016,9 +3016,16 @@ internal static class DesktopAgentChecks
                   events[before].VirtualKey == events[^1].VirtualKey && events[^1].VirtualKey != VoiceCommitRisk.VkReturn,
                 "A field switch during Ctrl+Enter suppresses Return but releases the posted modifier");
         }
+        foreach (bool shift in new[] { false, true })
         foreach (string destination in new[] { "same_owner", "other_window", "other_host" })
         {
             currentFocus = originalFocus;
+            afterPost = null;
+            if (shift)
+            {
+                using var hold = ExecutionPermit.PushCurrent(permit, permit.Revision, originalFocus);
+                await actions.HoldAsync("rshift", null, ct);
+            }
             afterPost = () => currentFocus = originalFocus with
             {
                 WindowHandle = destination == "other_window" ? 1010 : 1001,
@@ -3030,8 +3037,12 @@ internal static class DesktopAgentChecks
             try { await actions.PressKeyAsync("tab", 2, ct); }
             catch (PartiallyDispatchedOutcomeUnknownException) { partial = true; }
             bool allowed = destination == "same_owner";
-            Check(partial != allowed && events.Count - before == (allowed ? 4 : 2) && events[^1].IsKeyUp,
-                $"Repeated Tab navigates fields but never leaves the bound window or hosting process ({destination})");
+            bool taps = events.Count - before == (allowed ? 4 : 2) && events[^1].IsKeyUp;
+            if (shift)
+                await actions.ReleaseAsync(ct);
+            Check(partial != allowed && taps && actions.HeldInputs.Count == 0 &&
+                  (!shift || events[^1] is { VirtualKey: 0xA1, IsKeyUp: true }),
+                $"Repeated Tab stays in the bound window and host and releases held Shift (shift={shift}, {destination})");
         }
         afterPost = null;
         currentFocus = null;

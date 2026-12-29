@@ -134,23 +134,33 @@ public sealed class SessionCaptureCoordinator
         (press.Key.Trim().Equals("return", StringComparison.OrdinalIgnoreCase) ||
          press.Key.Trim().Equals("enter", StringComparison.OrdinalIgnoreCase));
 
-    public static bool IsFieldNavigationKey(string key) => key.Trim().ToLowerInvariant() is "tab" or "f6";
+    public static bool IsFieldNavigationKey(string key, IReadOnlyList<string> heldInputs) =>
+        heldInputs.Count switch
+        {
+            0 => key.Trim().ToLowerInvariant() is "tab" or "f6",
+            1 => IsFieldNavigationChord(heldInputs[0], key),
+            _ => false
+        };
 
-    internal static bool IsFieldNavigation(WireAction action)
+    internal static bool IsFieldNavigation(WireAction action, IReadOnlyList<string> heldInputs)
     {
         if (action is PressKeysAction press)
-            return IsFieldNavigationKey(press.Key);
+            return IsFieldNavigationKey(press.Key, heldInputs);
+        if (action is HoldAction hold)
+            return IsFieldNavigationKey(hold.Target, heldInputs);
         if (action is not HotkeyAction hotkey)
             return false;
         var parts = hotkey.Chord.Split('+', StringSplitOptions.TrimEntries);
         if (parts.Length == 1)
-            return IsFieldNavigationKey(parts[0]);
-        if (parts.Length != 2 || !VoiceCommitRisk.TryParseModifierToken(parts[0], out var modifier))
-            return false;
-        return (modifier, parts[1].ToLowerInvariant()) is (VoiceCommitRisk.ModifierFlags.Shift, "tab")
+            return IsFieldNavigationKey(parts[0], heldInputs);
+        return parts.Length == 2 && heldInputs.Count == 0 && IsFieldNavigationChord(parts[0], parts[1]);
+    }
+
+    private static bool IsFieldNavigationChord(string modifierKey, string key) =>
+        VoiceCommitRisk.TryParseModifierToken(modifierKey, out var modifier) &&
+        (modifier, key.Trim().ToLowerInvariant()) is (VoiceCommitRisk.ModifierFlags.Shift, "tab")
             or (VoiceCommitRisk.ModifierFlags.Control, "l" or "f" or "k")
             or (VoiceCommitRisk.ModifierFlags.Alt, "d");
-    }
 
     public static bool IsExternalOsAction(WireAction action) =>
         action is MoveAction or ClickAction or ScrollAction or PressKeysAction or HoldAction or ReleaseAction or TextAction or HotkeyAction;

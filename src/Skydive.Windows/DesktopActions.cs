@@ -995,11 +995,12 @@ public sealed class DesktopActions
         // PR #36: Deduplicated ~25ms/key pacing (10ms hold + 15ms settle) for rapid unmodified regular keys
         // without double-sleeping in AgentSession, while preserving full ~42ms pacing (18ms + 24ms) for
         // UI-boundary keys (return/enter, tab, escape) and modified chords.
-        PressPacingProfile pacing = PressPacingProfile.Resolve(keySpec.CanonicalName, HeldInputs);
+        var heldInputs = HeldInputs;
+        PressPacingProfile pacing = PressPacingProfile.Resolve(keySpec.CanonicalName, heldInputs);
         var keyTarget = ExecutionPermit.CurrentGuardedFocus;
         bool canNavigate = repeat > 1 && keyTarget?.KeyboardControl is not null &&
-            heldMods == VoiceCommitRisk.ModifierFlags.None && expectedForegroundHwnd == 0 &&
-            ExecutionPermit.CurrentApprovedTarget is null && SessionCaptureCoordinator.IsFieldNavigationKey(keySpec.CanonicalName);
+            expectedForegroundHwnd == 0 && ExecutionPermit.CurrentApprovedTarget is null &&
+            SessionCaptureCoordinator.IsFieldNavigationKey(keySpec.CanonicalName, heldInputs);
         int dispatchedTaps = 0;
         for (int i = 0; i < repeat; i++)
         {
