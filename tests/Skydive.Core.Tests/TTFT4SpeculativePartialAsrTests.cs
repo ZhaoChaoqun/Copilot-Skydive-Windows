@@ -32,6 +32,7 @@ public static class TTFT4SpeculativePartialAsrTests
         await TestActiveDecisionRevocationAsync(check);
         await TestDecisionStopRetiresDeferredAsync(check);
         await TestPreemptedDecisionStopAsync(check);
+        await TestDecisionUnresolvedPredecessorAsync(check);
         TestSpeculativeKillSwitchAndStrictPromotionMatcher(check);
         await TestSpeculativeHitStreamingBuffersPromotesAtomicallyAndReplaysLiveFifoAsync(check);
         await TestSpeculativeHitAlreadyCompletedBeforeFinalFinalizesImmediatelyAsync(check);
@@ -1456,6 +1457,61 @@ public static class TTFT4SpeculativePartialAsrTests
                     ? prompts.Count == 1 && prompts[0].Contains("Keep this") && !prompts[0].Contains("Old command")
                     : prompts.Count == 0),
                 $"A preempted stop retires only the prefix through its onset, regardless of Final order ({scenario})");
+        }
+    }
+
+    private static async Task TestDecisionUnresolvedPredecessorAsync(Action<bool, string> check)
+    {
+        foreach (string scenario in new[] { "new-command", "late-stop", "speech-order", "empty", "timeout" })
+        {
+            var prompts = new List<string>();
+            var telemetry = new RecordingTelemetry();
+            using var session = CreateSpeculativeSession(new CapturePromptModel(prompts), new ControllableDesktop(),
+                telemetry, decision: ActiveDecision(telemetry, () => 0));
+            session.ScreenAccessEnabled = session.DesktopControlEnabled = true;
+            session.OnVoiceSessionStarted();
+            void Speak(string id)
+            {
+                session.OnVoiceSpeechStarted(id);
+                session.OnVoiceSpeechStopped(Near, id, "");
+            }
+            Speak("a");
+            Speak("b");
+            Speak("c");
+            await session.HandleVoiceFinalTranscriptAsync("First", Near, "a");
+            if (scenario == "new-command")
+            {
+                await session.HandleVoiceFinalTranscriptAsync("", Near, "c");
+                Speak("d");
+                await session.HandleVoiceFinalTranscriptAsync("Last", Near, "d");
+            }
+            else
+            {
+                Speak("d");
+                await session.HandleVoiceFinalTranscriptAsync("Last", Near, "c");
+                await session.HandleVoiceFinalTranscriptAsync("", Near, "d");
+            }
+            bool waited = prompts.Count == 0;
+            if (scenario == "timeout")
+            {
+                session.OnVoiceAsrCommitTimedOut("b");
+                Speak("next");
+                await session.HandleVoiceFinalTranscriptAsync("Independent", Near, "next");
+            }
+            else
+            {
+                string middle = scenario switch { "speech-order" => "Second", "empty" => "", _ => "stop" };
+                await session.HandleVoiceFinalTranscriptAsync(middle, Near, "b");
+            }
+            string prompt = prompts.Count == 1 ? prompts[0] : string.Empty;
+            bool correct = scenario switch
+            {
+                "speech-order" => prompt.Contains("First | Second") && prompt.Contains("[Latest voice]: Last"),
+                "empty" => prompt.Contains("First") && prompt.Contains("[Latest voice]: Last"),
+                "timeout" => prompt.Contains("Independent") && !prompt.Contains("First") && !prompt.Contains("Last"),
+                _ => prompt.Contains("Last") && !prompt.Contains("First")
+            };
+            check(waited && correct, $"An unresolved Decision predecessor fences replay and formal merging until settled ({scenario})");
         }
     }
 

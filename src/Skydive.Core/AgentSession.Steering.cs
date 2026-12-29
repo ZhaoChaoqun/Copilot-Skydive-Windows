@@ -874,6 +874,7 @@ public sealed partial class AgentSession
         lock (_voiceStateGate)
         {
             resolvedUid = incomingUid ?? _activeVoiceTelemetryUtteranceId;
+            AbandonFailedDecisionChainLocked(resolvedUid);
             matchesForeground = resolvedUid is not null &&
                                 string.Equals(resolvedUid, _activeVoiceTelemetryUtteranceId, StringComparison.Ordinal);
             activeVoice = _voiceSessionActive;

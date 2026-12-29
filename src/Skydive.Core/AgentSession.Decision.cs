@@ -14,6 +14,24 @@ public sealed partial class AgentSession
     private DecisionOnset? _decisionOnset;
     private long _decisionAccessRevision;
 
+    private bool AwaitingDecisionPredecessorLocked => _cloudDecision is { IsActive: true } &&
+        (_preemptedUtteranceIds.Count != 0 || _pendingAnonymousPreemptedFinalCount != 0);
+
+    private void AbandonFailedDecisionChainLocked(string? uid)
+    {
+        if (!AwaitingDecisionPredecessorLocked || uid is null || !_preemptedUtteranceIds.Contains(uid))
+            return;
+        // A missing middle segment could have been a stop. Do not replay either
+        // side as a command or keep the next independent utterance waiting forever.
+        lock (_turnControlGate)
+        {
+            _cloudDecision?.Reset();
+            ResolvePreemptedUtterancesLocked();
+            _unactedVoiceBuffer.Clear();
+            _hasDeferredPreemptedVoiceFragments = false;
+        }
+    }
+
     private DecisionOnset? CaptureDecisionOnset(string? uid, bool held)
     {
         if (_cloudDecision is not { IsActive: true } || uid is null || (_options.PushToTalkEnabled && !held) ||
@@ -61,7 +79,7 @@ public sealed partial class AgentSession
         onset.AccessRevision == Volatile.Read(ref _decisionAccessRevision) &&
         _activeTurn is null && !IsPromotingSpeculative && _voiceHolds.Count == 0 &&
         ((_voiceUtteranceActive && !_awaitingVoiceUtteranceFinal) || (allowStopped && _awaitingVoiceUtteranceFinal)) &&
-        _preemptedUtteranceIds.Count == 0 && _pendingAnonymousPreemptedFinalCount == 0 &&
+        !AwaitingDecisionPredecessorLocked &&
         _activeVoiceTelemetryUtteranceId == proposal.Uid && _activeUtteranceId == proposal.Uid &&
         onset.Uid == proposal.Uid && IsVoiceCommandAdmitted(proposal.Uid) && !IsUtteranceResolved(proposal.Uid) &&
         !_cancelledUtteranceIds.Contains(proposal.Uid) &&

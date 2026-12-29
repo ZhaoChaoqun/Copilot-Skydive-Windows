@@ -550,7 +550,11 @@ public sealed class UnactedVoiceFragmentBuffer
         DateTimeOffset capturedAtUtc,
         DateTimeOffset nowUtc,
         string? utteranceId = null,
-        bool allowCompoundRedirect = false)
+        bool allowCompoundRedirect = false) =>
+        Record(rawText, capturedAtUtc, nowUtc, utteranceId, allowCompoundRedirect, speechOrder: null);
+
+    internal void Record(string rawText, DateTimeOffset capturedAtUtc, DateTimeOffset nowUtc,
+        string? utteranceId, bool allowCompoundRedirect, IReadOnlyCollection<string>? speechOrder)
     {
         PruneExpired(nowUtc);
         string trimmed = (rawText ?? string.Empty).Trim();
@@ -574,6 +578,11 @@ public sealed class UnactedVoiceFragmentBuffer
 
         string? cleanUid = string.IsNullOrWhiteSpace(utteranceId) ? null : utteranceId.Trim();
         _entries.Add(new UnactedVoiceFragment(trimmed, capturedAtUtc, cleanUid));
+        if (speechOrder is not null && _entries.Count > 1)
+        {
+            var order = speechOrder.ToArray();
+            _entries.Sort((a, b) => Array.IndexOf(order, a.UtteranceId).CompareTo(Array.IndexOf(order, b.UtteranceId)));
+        }
         _lastActivityAtUtc = nowUtc;
         if (_entries.Count > MaxFragments)
         {

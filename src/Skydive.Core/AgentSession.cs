@@ -1350,12 +1350,14 @@ public sealed partial class AgentSession : IDisposable
         {
             DateTimeOffset nowUtc = _voiceClock();
             bool hadDeferredFragments = fromVoice && HasLiveDeferredFragmentsLocked(nowUtc);
+            bool unresolvedChain = hadDeferredFragments && AwaitingDecisionPredecessorLocked;
             // PR #111 Round-1/2 P1 #1/#2 + PR #129 R1/R2 P1 #3/#5 + P2 #1:
             // Atomically verify epoch, no concurrent turn, mute, cancellation, voice entry gate, desktopClearRevision,
             // and two-phase Terra adoption inside _turnControlGate!
             if (promotedSpeculative is not null)
             {
                 bool hardRejected =
+                    unresolvedChain ||
                     externalCt.IsCancellationRequested ||
                     (entryStillValid is not null && !entryStillValid()) ||
                     _activeTurn is not null ||
@@ -1378,7 +1380,7 @@ public sealed partial class AgentSession : IDisposable
                     rejectedOnlyForClearRevision = clearOrDeferredDrifted;
                 }
             }
-            else if (externalCt.IsCancellationRequested ||
+            else if (unresolvedChain || externalCt.IsCancellationRequested ||
                      (entryStillValid is not null && !entryStillValid()) ||
                      (deferredFlushReason is not null && (!hadDeferredFragments || _activeTurn is not null || IsPromotingSpeculative)) ||
                      (expectedEpochForFallback is { } reqEpoch && TurnEpoch != reqEpoch) ||

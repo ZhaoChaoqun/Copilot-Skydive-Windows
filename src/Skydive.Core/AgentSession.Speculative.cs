@@ -481,6 +481,7 @@ public sealed partial class AgentSession
 
         lock (_voiceStateGate)
         {
+            AbandonFailedDecisionChainLocked(normalizedItemId);
             if (normalizedItemId is not null)
             {
                 if (_cancelledUtteranceIds.Contains(normalizedItemId) ||
@@ -861,6 +862,11 @@ public sealed partial class AgentSession
     /// </summary>
     private bool ConsumePreemptedOlderUtteranceMatchLocked(string? normalizedItemId)
     {
+        // An empty successor may already have left listening state. Its outstanding
+        // predecessors still own their IDs and must resolve in speech order.
+        if (_cloudDecision is { IsActive: true } && normalizedItemId is not null &&
+            _preemptedUtteranceIds.Remove(normalizedItemId))
+            return true;
         if (!_voiceUtteranceActive && !_awaitingVoiceUtteranceFinal)
             return false;
 
@@ -915,8 +921,7 @@ public sealed partial class AgentSession
             if (_disposed || !_voiceSessionActive || _voiceMuted || _voiceUtteranceActive ||
                 _awaitingVoiceUtteranceFinal || _voiceSessionGeneration != capturedVoiceGen)
                 return null;
-            if (_cloudDecision is { IsActive: true } &&
-                (_preemptedUtteranceIds.Count != 0 || _pendingAnonymousPreemptedFinalCount != 0))
+            if (AwaitingDecisionPredecessorLocked)
                 return null;
             onsetGeneration = _speechStoppedWatchdogGeneration;
             if (expectedWatchdogGeneration is { } expectedGen && onsetGeneration != expectedGen)
@@ -1230,7 +1235,7 @@ public sealed partial class AgentSession
         if (_cloudDecision is { IsActive: true })
         {
             lock (_voiceStateGate)
-                if (_preemptedUtteranceIds.Count != 0 || _pendingAnonymousPreemptedFinalCount != 0)
+                if (AwaitingDecisionPredecessorLocked)
                     return;
         }
         if (effectivePartial.Length > 0)
@@ -1463,6 +1468,7 @@ public sealed partial class AgentSession
         long capturedEpochFinalTimeout = TurnEpoch;
         lock (_voiceStateGate)
         {
+            AbandonFailedDecisionChainLocked(normUtt ?? normItem);
             if (normUtt is not null)
             {
                 RecordStoppedOrSupersededUtteranceIdLocked(normUtt);
@@ -1790,6 +1796,7 @@ public sealed partial class AgentSession
             bool belongsToActiveUtterance;
             bool activeVoice;
             bool muted;
+            ulong? emptyPredecessorGeneration = null;
             CancellationTokenSource? watchdogToCancel = null;
             lock (_voiceStateGate)
             {
@@ -1799,6 +1806,8 @@ public sealed partial class AgentSession
                 if (isPreemptedOlderEmpty)
                 {
                     belongsToActiveUtterance = false;
+                    if (_cloudDecision is { IsActive: true } && !_voiceUtteranceActive && !_awaitingVoiceUtteranceFinal)
+                        emptyPredecessorGeneration = _speechStoppedWatchdogGeneration;
                 }
                 else if (normalizedItemId is not null)
                 {
@@ -1831,6 +1840,9 @@ public sealed partial class AgentSession
                 ["preserved_newer_utterance"] = !belongsToActiveUtterance
             });
 
+            if (emptyPredecessorGeneration is { } emptyGeneration)
+                return await FlushDeferredVoiceFragmentsIfNeededAsync("decision_predecessor_empty",
+                    emptyGeneration, ct, EffectiveEntryStillValid, capturedVoiceGen).ConfigureAwait(false);
             if (!belongsToActiveUtterance)
                 return null;
 
@@ -1868,6 +1880,7 @@ public sealed partial class AgentSession
         bool cancelEarlier = decisionBrake || ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(finalPrompt);
         int discardedBuffered = 0, bufferedCount = 0;
         bool stoppedIdleChain = false;
+        ulong? settledChainGeneration = null;
         string? immutableTelemetryUid;
         CancellationTokenSource? matchedWatchdog = null;
         lock (_voiceStateGate)
@@ -1879,13 +1892,25 @@ public sealed partial class AgentSession
                 isPreemptedOlderUtterance = ConsumePreemptedOlderUtteranceMatchLocked(normalizedItemId);
                 snapshotUtteranceActive = _voiceUtteranceActive;
                 snapshotAwaitingFinal = _awaitingVoiceUtteranceFinal;
+                if (!isPreemptedOlderUtterance && !noiseOnly && !cancelEarlier && AwaitingDecisionPredecessorLocked)
+                {
+                    // Even a real successor cannot authorize an unknown predecessor.
+                    // Hold it in the same bounded buffer, after the missing segment.
+                    if (normalizedItemId is null || normalizedItemId != _activeVoiceTelemetryUtteranceId)
+                        return null;
+                    RecordPreemptedUtteranceIdLocked(normalizedItemId);
+                    _preemptedUtteranceIds.Remove(normalizedItemId);
+                    isPreemptedOlderUtterance = true;
+                    _voiceUtteranceActive = _awaitingVoiceUtteranceFinal = false;
+                    _activeUtteranceId = _activeVoiceTelemetryUtteranceId = null;
+                    _transcriptBuffer = string.Empty;
+                    matchedWatchdog = DetachSpeechStoppedWatchdogLocked();
+                }
             }
             MarkUtteranceResolved(normalizedItemId);
             if (isPreemptedOlderUtterance)
             {
                 immutableTelemetryUid = normalizedItemId;
-                if (noiseOnly)
-                    return null;
                 // Claim and buffer together so a racing stop cannot be overtaken by an
                 // older Final or by a newer empty Final attempting to flush the buffer.
                 lock (_turnControlGate)
@@ -1902,21 +1927,26 @@ public sealed partial class AgentSession
                             ? RetireThroughDecisionBrakeLocked(normalizedItemId)
                             : _unactedVoiceBuffer.ClearAndCount();
                     }
-                    else
+                    else if (!noiseOnly)
                     {
                         immutableTelemetryUid ??= _telemetry.AllocateUtteranceId();
                         DateTimeOffset now = _voiceClock();
-                        _unactedVoiceBuffer.Record(finalPrompt, now, now, immutableTelemetryUid);
+                        _unactedVoiceBuffer.Record(finalPrompt, now, now, immutableTelemetryUid, allowCompoundRedirect: false,
+                            speechOrder: _cloudDecision is { IsActive: true } ? _preemptedUtteranceOrder : null);
                         bufferedCount = _unactedVoiceBuffer.Count;
                     }
-                    _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
-                    if (!cancelEarlier && _hasDeferredPreemptedVoiceFragments && normalizedItemId is not null)
+                    if (!noiseOnly)
+                        _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
+                    if (!noiseOnly && !cancelEarlier && _hasDeferredPreemptedVoiceFragments && normalizedItemId is not null)
                     {
                         if (_cloudDecision is { IsActive: true } && utteranceMetrics?.TranscriptRepaired == true)
                             _cloudDecision.Reset();
                         else
                             _cloudDecision?.DeferFinal(normalizedItemId, finalPrompt);
                     }
+                    if (_cloudDecision is { IsActive: true } && !_voiceUtteranceActive && !_awaitingVoiceUtteranceFinal &&
+                        !AwaitingDecisionPredecessorLocked && _hasDeferredPreemptedVoiceFragments)
+                        settledChainGeneration = _speechStoppedWatchdogGeneration;
                 }
             }
             else
@@ -1982,7 +2012,7 @@ public sealed partial class AgentSession
                     });
                 }
             }
-            else
+            else if (!noiseOnly)
             {
                 DiscardPendingSpeculative(reason: "cancelled", utteranceId: immutableTelemetryUid, onlyIfMatchesUtteranceId: immutableTelemetryUid);
                 _telemetry.RecordEvent("voice.fragment_deferred_while_speaking", Snapshot.TurnId, new Dictionary<string, object?>
@@ -1993,6 +2023,9 @@ public sealed partial class AgentSession
                     ["awaiting_newer_final"] = snapshotAwaitingFinal
                 });
             }
+            if (settledChainGeneration is { } settled)
+                return await FlushDeferredVoiceFragmentsIfNeededAsync("decision_chain_settled",
+                    settled, ct, EffectiveEntryStillValid, capturedVoiceGen).ConfigureAwait(false);
             return null;
         }
 
