@@ -1633,7 +1633,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 {
                     int? owner = board is null ? ResolveDesktopOwnerPid() : null;
                     bool stroke = _inkLayer.RemoveStrokeById(id, board, owner);
-                    removed = _canvas?.ClearByIdOnUi(id, board, owner) ?? 0;
+                    removed = _canvas?.ClearByIdOnUi(id, board, owner, stroke) ?? 0;
                     if (stroke && removed == 0)
                         removed = 1;
                 }

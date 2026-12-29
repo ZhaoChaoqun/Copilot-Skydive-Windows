@@ -163,6 +163,11 @@ public static class CanvasContinuationAndVoiceWatchdogTests
         ];
         check(invalid.All(line => Parse(line) is null),
             "Invalid or unfinished item selectors never become a desktop, board or group clear");
+        check(Parse("canvas rename clear id ring") is null && Parse("canvas open clear id ring") is null &&
+              Parse("canvas rename clear id") is null && Parse("canvas open clear id ring extra") is null &&
+              Parse("clear id ring canvas open")?.Action is ClearOverlayAction { TargetId: "ring", CanvasId: "open" } &&
+              Parse("canvas rename ring \"clear\"")?.Action is CanvasAction { Operation: "rename", Id: "ring", Title: "clear" },
+            "A board named after an operation must use the unambiguous selector; never rename or open the item ID");
         string[] badJson =
         [
             """{"command":"clear","id":null}""", """{"command":"annotations.clear","id":12}""",
@@ -181,6 +186,12 @@ public static class CanvasContinuationAndVoiceWatchdogTests
               commands[1].Action == item?.Action && commands[2].Action == desktop?.Action &&
               Parse("""{"command":"clear"}""") is null && Parse("""{"command":"clear","canvas":"board"}""") is null,
             "Streaming wire preserves literal block contents and allows only targeted JSON clears, never a blanket clear");
+
+        var malformed = parser.Feed("canvas board：clear id ring\nclear id bad!：clear all\nannotations.clear id x。clear\n");
+        check(malformed is [{ Action: InvalidCommandAction }, { Action: InvalidCommandAction }, { Action: InvalidCommandAction }] &&
+              !SkydiveWireProtocol.TrySplitInlineProseAndCommand("说明。canvas board：clear id ring", out _, out _) &&
+              parser.Feed("移除圆圈。clear id ring\n") is [{ Action: ProseNarrationAction }, { Action: ClearOverlayAction { TargetId: "ring" } }],
+            "Resilient recovery does not salvage a destructive suffix of a malformed selector as a fresh command");
 
         bool Continues(string clear) => AgentSession.ShouldContinueAfterResponse(
             [SkydiveWireProtocol.ParseLine("ink pen down 10,20 id=All canvas=board_1"),

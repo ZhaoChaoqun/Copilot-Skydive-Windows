@@ -2329,7 +2329,7 @@ public sealed class DesktopCanvasWindow : Window
         return removed;
     });
 
-    internal int ClearByIdOnUi(string target, string? canvasId, int? ownerPid)
+    internal int ClearByIdOnUi(string target, string? canvasId, int? ownerPid, bool removedStroke)
     {
         bool MatchesId(string? id) => string.Equals(id, target, StringComparison.OrdinalIgnoreCase);
         bool InScope(string? board, nint? display) => canvasId is null
@@ -2339,7 +2339,7 @@ public sealed class DesktopCanvasWindow : Window
         bool MatchesShape(ShapeSceneItem s) => InScope(s.CanvasId, s.DisplayHandle) &&
             MatchesId(s.Id) && MatchesOwner(s.OwnerPid);
         int removed = _shapes.RemoveAll(MatchesShape);
-        if (removed > 0)
+        if (removed > 0 || removedStroke)
             PruneShapeHistoryOnUi(MatchesShape);
 
         var platter = _platters.Find(p => InScope(p.CanvasId, p.DisplayHandle) && MatchesId(p.Id) && MatchesOwner(p.OwnerPid));

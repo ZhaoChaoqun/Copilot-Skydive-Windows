@@ -2624,6 +2624,11 @@ internal static class DesktopAgentChecks
               overlay.InkLayer.Selection.SelectedStrokeIds.Count == 0,
             "Selective deletion removes the stroke from the active selection as well as the display");
 
+        await Draw("clear all", "box 35,45,115,100 red id survivor", "ink pen down id=trace 150,110 220,150",
+            "ink pen up", "clear shapes", "clear id trace", "undo_shape");
+        Check(canvas.GetVisibleShapeIds().SequenceEqual(["survivor"]) && overlay.InkLayer.Strokes.Count == 0,
+            "A canonical-only match prunes the cleared trace from undo history while preserving other shapes");
+
         await Draw("clear all", "platter 100,100,420,280 id left", "platter 340,100,650,280 id right",
             "label 125,130 id=one : One", "label 365,140 id=joint : Shared",
             "ink text1 id=labels 160,200:Original", "show_card title=\"Keep\" body=\"Owner A\" id=note");
@@ -2660,13 +2665,13 @@ internal static class DesktopAgentChecks
 
         await Draw("clear all", "ink text1 id=labels 200,120:Prior", "ink text1 id=keep 510,110:Keep");
         Guid editing = Guid.NewGuid();
-        var edit = namedPreview with { Id = "labels", X = 300, Y = 150 };
+        var edit = namedPreview with { Id = "labels", X = 200, Y = 120 };
         dismissed.Clear();
         bool editingStarted = overlay.ProjectStreamingInkText1(editing, edit, frame);
         await Draw("clear id labels");
         bool lateDelta = overlay.ProjectStreamingInkText1(editing, edit, frame);
         var lateFinal = await overlay.FinalizeStreamingInkText1Async(editing,
-            SkydiveWireProtocol.ParseLine("ink text1 id=labels 300,150:Final"), frame, ct);
+            SkydiveWireProtocol.ParseLine("ink text1 id=labels 200,120:Final"), frame, ct);
         Check(editingStarted && !lateDelta && lateFinal.SummaryJson.Contains("skipped") &&
               !overlay.CancelStreamingInkText1(editing) && dismissed.SequenceEqual([InkTextRecord.FormatSyncId(editing)]) &&
               canvas.GetAllInkLabelTexts().SequenceEqual(["Keep"]) && overlay.InkLayer.Texts.Count == 0,

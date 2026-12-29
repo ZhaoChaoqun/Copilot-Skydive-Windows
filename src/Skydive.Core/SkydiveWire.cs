@@ -2707,6 +2707,19 @@ public sealed class SkydiveWireProtocol : IWireProtocol
 
         var tokens = TokenizeRespectingQuotes(rest);
         string op = tokens[0].Text.ToLowerInvariant();
+        // Match the alias before positional open/rename can treat "clear" as a title and NAME as a board.
+        if (tokens.Count >= 3 && !tokens[1].WasQuoted && tokens[1].Text.Equals("clear", StringComparison.OrdinalIgnoreCase) &&
+            !tokens[2].WasQuoted && (tokens[2].Text.Equals("id", StringComparison.OrdinalIgnoreCase) ||
+                                     tokens[2].Text.StartsWith("id=", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (tokens[0].WasQuoted || op is "open" or "close" or "clear" or "focus" or "move" or "resize" or "rename" or "list")
+                throw new AssistantException("Use clear id NAME canvas CID when the canvas ID is an operation name.");
+            var (_, id, last) = ReadAttribute(tokens, 2, "canvas clear");
+            if (last != tokens.Count - 1)
+                throw new AssistantException("Expected canvas CID clear id NAME.");
+            return new WireCommand(lineIndex, line, "clear", ClearOverlayAction.ById(id, tokens[0].Text));
+        }
+
         if (op == "list")
         {
             if (tokens.Count != 1)
@@ -2862,11 +2875,6 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 throw new AssistantException("canvas resize requires finite positive width and height.");
             return new WireCommand(lineIndex, line, "canvas", new CanvasAction("resize", Id: resizeId, Width: rw, Height: rh));
         }
-
-        if (op != "open" && tokens.Count == 4 && tokens.All(t => !t.WasQuoted) &&
-            tokens[1].Text.Equals("clear", StringComparison.OrdinalIgnoreCase) &&
-            tokens[2].Text.Equals("id", StringComparison.OrdinalIgnoreCase))
-            return new WireCommand(lineIndex, line, "clear", ClearOverlayAction.ById(tokens[3].Text, tokens[0].Text));
 
         if (op != "open")
             throw new AssistantException($"Unknown canvas operation '{op}'.");
@@ -3830,8 +3838,21 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (string.IsNullOrEmpty(rawLine) || rawLine.Contains('\n') || rawLine.Contains('\r'))
             return false;
 
+        // A malformed board/clear command is never narration. Do not salvage a less-scoped suffix
+        // such as the desktop `clear id ring` in `canvas board：clear id ring`.
+        static bool StartsSelector(string value)
+        {
+            int len = 0;
+            while (len < value.Length && char.IsAsciiLetter(value[len]))
+                len++;
+            var head = value.AsSpan(0, len);
+            return head.Equals("canvas", StringComparison.OrdinalIgnoreCase) ||
+                   head.Equals("clear", StringComparison.OrdinalIgnoreCase) ||
+                   value.StartsWith("annotations.clear", StringComparison.OrdinalIgnoreCase);
+        }
+
         string trimmed = rawLine.TrimStart();
-        if (trimmed.Length == 0)
+        if (trimmed.Length == 0 || StartsSelector(trimmed))
             return false;
 
         for (int idx = 0; idx < trimmed.Length; idx++)
@@ -3890,6 +3911,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 command = parsedCmd;
                 return true;
             }
+            if (StartsSelector(commandSuffix))
+                return false;
             if (IsTextAttempt(commandSuffix) &&
                 (boundary is InlineSplitBoundary.CjkSentenceEnding or InlineSplitBoundary.AsciiSentenceTerminator ||
                  commandSuffix.TrimEnd().Equals("text", StringComparison.Ordinal) || commandSuffix.StartsWith("text\t", StringComparison.Ordinal)))
