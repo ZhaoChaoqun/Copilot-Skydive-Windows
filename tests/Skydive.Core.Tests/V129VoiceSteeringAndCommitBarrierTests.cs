@@ -2479,12 +2479,50 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             promotedSpecRevokeCancels = rep is not null && !rep.Completed &&
                                         rep.StopReason == "capture_permission_revoked" &&
                                         archive.RecordedCount == 0 &&
-                                        model.CancelledPromotedIds.Count == 1 &&
+                                        model.CancelledPromotedIds.Count >= 1 &&
                                         desktop.ExecutedTools.Count == 0;
         }
 
         check(handoffPreSendRevokeClean && recallNoReauth && promotedSpecRevokeCancels,
             $"v1.56 R4 P0/P1s: handoff pre-StreamTurnAsync revoke guard, recall_screen original-revision binding, and promoted speculative original-revision + cancel-before-CompleteTurn (handoff={handoffPreSendRevokeClean}, recall={recallNoReauth}, spec={promotedSpecRevokeCancels})");
+
+        // 9. Round-5 P1 regression: Revoking ScreenAccessEnabled (even toggled false->true) WHILE awaiting an in-flight
+        //    promoted speculative stream cancels the promoted stream by ID, drops late deltas, and NEVER executes stale commands!
+        bool inFlightPromotedSpecRevokeBlocked;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            var awaitEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var awaitRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var model = new SteeringTestModel((_, _) => Task.FromResult("done\n"))
+            {
+                EnableSpeculative = true,
+                OnAwaitPromoted = async (onDelta, ct) =>
+                {
+                    awaitEntered.TrySetResult();
+                    await awaitRelease.Task.WaitAsync(ct);
+                    onDelta("text LateStaleAfterToggle\ndone\n");
+                    return "text LateStaleAfterToggle\ndone\n";
+                }
+            };
+            using var session = CreateSession(model, desktop, captureOnStart: true, enableSpeculative: true);
+            session.OnVoiceSessionStarted();
+            session.OnVoiceSpeechStarted("uSpecInFlightRevoke");
+            session.OnVoicePartialTranscript("打开记事本", "uSpecInFlightRevoke");
+            session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecInFlightRevoke", "打开记事本");
+            await model.SpeculativeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            var turnTask = session.HandleVoiceFinalTranscriptAsync("打开记事本", new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecInFlightRevoke");
+            await awaitEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            session.ScreenAccessEnabled = false;
+            session.ScreenAccessEnabled = true;
+            awaitRelease.TrySetResult();
+            var rep = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
+            inFlightPromotedSpecRevokeBlocked = rep is not null && !rep.Completed &&
+                                                rep.StopReason == "capture_permission_revoked" &&
+                                                model.CancelledPromotedIds.Count >= 1 &&
+                                                desktop.ExecutedTools.Count == 0;
+        }
+        check(inFlightPromotedSpecRevokeBlocked,
+            $"v1.56 R5 P1: revoking ScreenAccessEnabled (even false->true) during AwaitPromotedSpeculativeResponseAsync cancels the promoted stream and blocks late stale commands (ok={inFlightPromotedSpecRevokeBlocked})");
     }
 
     private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)
@@ -3116,10 +3154,24 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             return Task.CompletedTask;
         }
 
+        public Func<Action<string>, CancellationToken, Task<string>>? OnAwaitPromoted { get; init; }
+
         public Task CancelPromotedSpeculativeResponseAsync(Guid id)
         {
             CancelledPromotedIds.Add(id);
             return Task.CompletedTask;
+        }
+
+        public async Task<ModelTurnOutcome> AwaitPromotedSpeculativeResponseAsync(
+            Guid id,
+            Action<string> onTextDelta,
+            ulong? expectedGeneration,
+            CancellationToken ct = default)
+        {
+            string text = OnAwaitPromoted is not null
+                ? await OnAwaitPromoted(onTextDelta, ct).ConfigureAwait(false)
+                : "done\n";
+            return new ModelTurnOutcome(text, $"spec-{expectedGeneration ?? 0}", "completed", CompletedCleanly: true, ResponseGeneration: expectedGeneration);
         }
 
         public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct) =>

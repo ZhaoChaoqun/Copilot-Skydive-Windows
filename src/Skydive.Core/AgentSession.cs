@@ -397,6 +397,7 @@ public sealed partial class AgentSession : IDisposable
     // PR #53: Deterministic monotonic responseGeneration tracking & promoted speculative handle scoping
     private ulong? _activeResponseGeneration;
     private Guid? _activePromotedSpeculativeId;
+    private bool _activePromotedSpeculativeHasFrame;
 
     internal ulong? ActiveResponseGenerationForTesting { get { lock (_turnControlGate) return _activeResponseGeneration; } }
 
@@ -932,9 +933,21 @@ public sealed partial class AgentSession : IDisposable
 
             if (!value)
             {
+                Guid? activePromotedToCancel = null;
+                lock (_turnControlGate)
+                {
+                    if (_activePromotedSpeculativeId is { } promId && _activePromotedSpeculativeHasFrame)
+                    {
+                        activePromotedToCancel = promId;
+                        _activePromotedSpeculativeId = null;
+                        _activePromotedSpeculativeHasFrame = false;
+                    }
+                }
                 InvalidatePendingReviewAndSteering();
                 DiscardPendingSpeculative(reason: "screen_access_changed");
                 CancelSpeculativePromotionInFlight();
+                if (activePromotedToCancel is { } cancelPromId)
+                    _ = _model.CancelPromotedSpeculativeResponseAsync(cancelPromId);
                 _captureCoordinator.InvalidatePrewarmedFrames();
             }
 
@@ -1454,6 +1467,7 @@ public sealed partial class AgentSession : IDisposable
             _activePromotedSpeculativeId = promotedSpeculative is { Snapshot.IsCompleted: false } p
                 ? p.Snapshot.Id
                 : null;
+            _activePromotedSpeculativeHasFrame = _activePromotedSpeculativeId.HasValue && promotedSpeculative?.Frame is not null;
             bool previousWasUnactedVoiceTurn = false;
 
             if (previousTurn is not null)
@@ -1745,7 +1759,10 @@ public sealed partial class AgentSession : IDisposable
             lock (_turnControlGate)
             {
                 if (_activePromotedSpeculativeId == cancelId)
+                {
                     _activePromotedSpeculativeId = null;
+                    _activePromotedSpeculativeHasFrame = false;
+                }
             }
             await _model.CancelPromotedSpeculativeResponseAsync(cancelId).ConfigureAwait(false);
         }
@@ -2866,9 +2883,15 @@ public sealed partial class AgentSession : IDisposable
                         _activeResponseGeneration = stepGeneration;
                 }
 
+                bool IsPromotedStepScreenAccessValid() =>
+                    promotedStep?.Frame is null ||
+                    (promotedStep.FrameScreenAccessRevision is { } rev && IsScreenAccessStillValid(rev));
+
                 void HandleIncomingModelDelta(string delta)
                 {
                     if (stepGeneration is { } expectedGen && !IsResponseGenerationCurrent(expectedGen))
+                        return;
+                    if (!IsPromotedStepScreenAccessValid())
                         return;
 
                     if (stepTtfbMs < 0 && !string.IsNullOrEmpty(delta))
@@ -3029,7 +3052,10 @@ public sealed partial class AgentSession : IDisposable
                             lock (_turnControlGate)
                             {
                                 if (_activePromotedSpeculativeId == snap.Id)
+                                {
                                     _activePromotedSpeculativeId = null;
+                                    _activePromotedSpeculativeHasFrame = false;
+                                }
                             }
                         }
                     }
@@ -3094,6 +3120,28 @@ public sealed partial class AgentSession : IDisposable
                             stepCt).ConfigureAwait(false);
                     }
                 }
+                catch (OperationCanceledException) when (!IsPromotedStepScreenAccessValid())
+                {
+                    lock (overlayChainGate)
+                        liveOverlayChainAborted = true;
+                    ResetStreamingPreviewState();
+                    _overlayProjector.CancelAllStreamingInkTextsSafe();
+                    await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
+                    const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                    EmitSay(permMsg);
+                    return CompleteTurn(
+                        currentTurn,
+                        completed: false,
+                        budgetExhausted: false,
+                        finalSay: permMsg,
+                        stepsExecuted: stepsExecuted,
+                        totalToolCalls: totalToolCalls,
+                        stopReason: "capture_permission_revoked",
+                        totalCaptureMs: totalCaptureMs,
+                        firstTtfbMs: firstTtfbMs,
+                        totalToolExecMs: totalToolExecMs,
+                        turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                }
                 catch (OperationCanceledException) when (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
                 {
                     await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
@@ -3102,6 +3150,29 @@ public sealed partial class AgentSession : IDisposable
 
                 modelSw.Stop();
                 lastModelRttSeconds = modelSw.Elapsed.TotalSeconds;
+
+                if (!IsPromotedStepScreenAccessValid())
+                {
+                    lock (overlayChainGate)
+                        liveOverlayChainAborted = true;
+                    ResetStreamingPreviewState();
+                    _overlayProjector.CancelAllStreamingInkTextsSafe();
+                    await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
+                    const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                    EmitSay(permMsg);
+                    return CompleteTurn(
+                        currentTurn,
+                        completed: false,
+                        budgetExhausted: false,
+                        finalSay: permMsg,
+                        stepsExecuted: stepsExecuted,
+                        totalToolCalls: totalToolCalls,
+                        stopReason: "capture_permission_revoked",
+                        totalCaptureMs: totalCaptureMs,
+                        firstTtfbMs: firstTtfbMs,
+                        totalToolExecMs: totalToolExecMs,
+                        turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                }
 
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt) ||
                     currentTurn.PhysicalInput?.FinishPicture(outcome.ResponseGeneration, outcome.CompletedCleanly || outcome.IsIncomplete) == false)
@@ -3195,6 +3266,28 @@ public sealed partial class AgentSession : IDisposable
                 {
                     await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
                     continue;
+                }
+
+                if (!IsPromotedStepScreenAccessValid())
+                {
+                    lock (overlayChainGate)
+                        liveOverlayChainAborted = true;
+                    ResetStreamingPreviewState();
+                    _overlayProjector.CancelAllStreamingInkTextsSafe();
+                    const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                    EmitSay(permMsg);
+                    return CompleteTurn(
+                        currentTurn,
+                        completed: false,
+                        budgetExhausted: false,
+                        finalSay: permMsg,
+                        stepsExecuted: stepsExecuted,
+                        totalToolCalls: totalToolCalls,
+                        stopReason: "capture_permission_revoked",
+                        totalCaptureMs: totalCaptureMs,
+                        firstTtfbMs: firstTtfbMs,
+                        totalToolExecMs: totalToolExecMs,
+                        turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                 }
 
                 bool rejectedText = parsedCommands.Any(c => c.Action is InvalidCommandAction { RejectsText: true });
@@ -6455,6 +6548,7 @@ public sealed partial class AgentSession : IDisposable
                 RecordActiveTurnTrajectoryIfNonEmpty(interrupted: false);
                 _unactedVoiceBuffer.Clear();
                 _activePromotedSpeculativeId = null;
+                _activePromotedSpeculativeHasFrame = false;
                 _focusDriftedDuringVoiceHold = false;
                 _activeTurn = null;
             }
