@@ -1773,7 +1773,20 @@ public sealed partial class AgentSession : IDisposable
                 if (physical.StopRequested)
                     inputChanged();
             }
-            uint lastKnownInputTick = _desktop.GetLastInputTick();
+            // The user may have taken over while the promoted turn waited for
+            // execution ownership. Never recapture that input as a clean baseline.
+            uint lastKnownInputTick = promotedSpeculative?.Decision?.Onset.InputTick ?? _desktop.GetLastInputTick();
+            if (promotedSpeculative?.Decision is { } decision &&
+                (inputObservationStarted == false || _desktop.HasExternalInput ||
+                 !DecisionDesktopCurrent(decision.Onset, decision.Proposal)))
+            {
+                BlockForPhysicalTakeover(currentTurn);
+                _captureCoordinator.InvalidatePrewarmedFrames();
+                _transcriptFeedback.Clear();
+                _telemetry.RecordEvent("voice.early_turn_interrupted", currentTurn.TurnId,
+                    new Dictionary<string, object?> { ["reason"] = "desktop_changed_before_replay" });
+                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+            }
 
             // Capture initial frame (or commit confirmed speculative frame / reuse fresh non-stale prefetched voice frame).
             CapturedFrame? activeFrame = null;

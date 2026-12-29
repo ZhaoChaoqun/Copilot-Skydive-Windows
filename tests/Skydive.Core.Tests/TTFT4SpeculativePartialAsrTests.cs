@@ -30,6 +30,7 @@ public static class TTFT4SpeculativePartialAsrTests
         await TestActiveDecisionPlanAsync(check);
         await TestActiveDecisionFinalAsync(check);
         await TestActiveDecisionRevocationAsync(check);
+        await TestDecisionStopRetiresDeferredAsync(check);
         TestSpeculativeKillSwitchAndStrictPromotionMatcher(check);
         await TestSpeculativeHitStreamingBuffersPromotesAtomicallyAndReplaysLiveFifoAsync(check);
         await TestSpeculativeHitAlreadyCompletedBeforeFinalFinalizesImmediatelyAsync(check);
@@ -1246,7 +1247,7 @@ public static class TTFT4SpeculativePartialAsrTests
 
     private static async Task TestActiveDecisionFinalAsync(Action<bool, string> check)
     {
-        foreach (string scenario in new[] { "additive", "correction", "stop", "control", "window", "takeover", "repaired" })
+        foreach (string scenario in new[] { "additive", "correction", "stop", "control", "window", "takeover", "repaired", "handoff", "unchanged" })
         {
             double now = 0;
             var telemetry = new RecordingTelemetry();
@@ -1256,6 +1257,11 @@ public static class TTFT4SpeculativePartialAsrTests
             using var terra = new TerraResponsesClient(FakeConnection, new DecisionHandler(async request =>
             {
                 requests.Enqueue(await request.Content!.ReadAsStringAsync());
+                if (scenario is "handoff" or "unchanged" && requests.Count == 1)
+                    return StaticSseResponse(
+                        """{"type":"response.created","response":{"id":"r_key"}}""",
+                        Delta("press a\ndone\n"),
+                        """{"type":"response.completed","response":{"id":"r_key","status":"completed"}}""");
                 return DecisionReply(requests.Count == 1 ? "early" : "formal");
             }));
             terra.SyncPictureGeometry(1056, 594, 1.5, CursorSpeedPreset.Balanced);
@@ -1285,16 +1291,21 @@ public static class TTFT4SpeculativePartialAsrTests
             }
             if (scenario == "window") desktop.ExternalHwnd++;
             if (scenario == "takeover") desktop.InputTick++;
+            if (scenario == "handoff") desktop.TakeoverOnObserve = true;
             bool revoked = scenario is not ("control" or "correction" or "stop") || !session.HasPendingSpeculativeTurnForTesting;
             session.OnVoiceSpeechStopped(Near, "live", scenario == "additive" ? partial : final);
             var result = await session.HandleVoiceFinalTranscriptAsync(final,
                 Near with { TranscriptRepaired = scenario == "repaired" }, "live").WaitAsync(TimeSpan.FromSeconds(5));
-            bool handoff = scenario == "stop"
-                ? result is null && requests.Count == 1 && terra.Window.ItemCount == 0
-                : result is { Completed: true, FinalSay: "formal" } && requests.Count == 2 &&
-                  requests.Last().Contains(final) && !requests.Last().Contains("[Live partial:");
-            check(planned && revoked && handoff && desktop.ExecutedTools.Count == 0,
-                $"Active Decision never adopts a changed or stale plan and preserves only the full Final ({scenario}, calls={requests.Count})");
+            bool handoff = scenario switch
+            {
+                "stop" => result is null && requests.Count == 1 && terra.Window.ItemCount == 0,
+                "handoff" => result is { Interrupted: true, ToolCallsExecuted: 0 } && requests.Count == 1,
+                "unchanged" => result is { Completed: true } && desktop.ExecutedTools.SequenceEqual(["press"]),
+                _ => result is { Completed: true, FinalSay: "formal" } && requests.Count == 2 &&
+                     requests.Last().Contains(final) && !requests.Last().Contains("[Live partial:")
+            };
+            check(planned && revoked && handoff && (scenario == "unchanged" || desktop.ExecutedTools.Count == 0),
+                $"Active Decision never replays a changed or stale plan ({scenario}, calls={requests.Count}, tools={string.Join(',', desktop.ExecutedTools)})");
         }
     }
 
@@ -1361,6 +1372,38 @@ public static class TTFT4SpeculativePartialAsrTests
                   (scenario is not ("unverified" or "ptt") || !scoring.Task.IsCompleted),
                 $"Active Decision rejects ineligible speech or a revoked verdict without sending the planner request ({scenario})");
         }
+    }
+
+    private static async Task TestDecisionStopRetiresDeferredAsync(Action<bool, string> check)
+    {
+        var telemetry = new RecordingTelemetry();
+        var decision = ActiveDecision(telemetry, () => 0);
+        var prompts = new List<string>();
+        using var session = CreateSpeculativeSession(new CapturePromptModel(prompts), new ControllableDesktop(),
+            telemetry, decision: decision, pushToTalk: true);
+        session.ScreenAccessEnabled = session.DesktopControlEnabled = true;
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("a", pushToTalkHeld: true);
+        session.OnVoiceSpeechStopped(Near, "a", "");
+        session.OnVoiceSpeechStarted("b", pushToTalkHeld: true);
+        session.OnVoiceSpeechStopped(Near, "b", "");
+        bool stopped = false;
+        bool DeliverStopAfterClaim()
+        {
+            // A has been retired in the UID ledger but not yet stored for replay.
+            if (!stopped && !session.IsVoiceCommandAdmitted("a"))
+            {
+                stopped = true;
+                session.HandleVoiceFinalTranscriptAsync("stop", Near, "b").GetAwaiter().GetResult();
+            }
+            return true;
+        }
+        await session.HandleVoiceFinalTranscriptAsync("Old command", Near, "a", entryStillValid: DeliverStopAfterClaim);
+        session.OnVoiceSpeechStarted("c", pushToTalkHeld: true);
+        session.OnVoiceSpeechStopped(Near, "c", "");
+        await session.HandleVoiceFinalTranscriptAsync("New command", Near, "c");
+        check(stopped && prompts.Count == 1 && prompts[0].Contains("New command") && !prompts[0].Contains("Old command"),
+            "A stop Final between an earlier fragment's claim and buffering cannot resurrect it in the next request");
     }
 
     // MARK: - Helpers
@@ -1527,6 +1570,12 @@ public static class TTFT4SpeculativePartialAsrTests
         public nint ActiveDisplayHandle => DisplayHandle;
         public IReadOnlyList<string> HeldInputs => [];
         public uint InputTick { get; set; } = 1;
+        public bool TakeoverOnObserve { get; set; }
+        public bool? TryStartInputObservation(long turnEpoch)
+        {
+            if (TakeoverOnObserve) InputTick++;
+            return null;
+        }
         public uint GetLastInputTick() => InputTick;
         public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
         public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct)

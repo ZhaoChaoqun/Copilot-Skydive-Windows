@@ -1861,6 +1861,8 @@ public sealed partial class AgentSession
         bool snapshotUtteranceActive = false;
         bool snapshotAwaitingFinal = false;
         bool noiseOnly = VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(finalPrompt, hasActiveTurn: false);
+        bool decisionBrake = _cloudDecision is { IsActive: true } && ActiveTurnBargeInGuard.IsStandaloneBrake(finalPrompt);
+        bool stoppedIdleChain = false;
         string? immutableTelemetryUid;
         CancellationTokenSource? matchedWatchdog = null;
         lock (_voiceStateGate)
@@ -1896,12 +1898,36 @@ public sealed partial class AgentSession
                     _voiceUtteranceActive = false;
                     _activeUtteranceId = null;
                     matchedWatchdog = DetachSpeechStoppedWatchdogLocked();
+                    if (decisionBrake)
+                    {
+                        lock (_turnControlGate)
+                        {
+                            // Retire the epoch while claiming the stop. An older Final may
+                            // have left the UID ledger but not yet entered the replay buffer.
+                            if (_activeTurn is null && !IsPromotingSpeculative && TurnEpoch == initialRouteEpoch)
+                            {
+                                _unactedVoiceBuffer.Clear();
+                                _hasDeferredPreemptedVoiceFragments = false;
+                                AdvanceTurnEpoch();
+                                stoppedIdleChain = true;
+                            }
+                        }
+                    }
                 }
                 _transcriptBuffer = text;
             }
         }
         TryCancel(matchedWatchdog);
         immutableTelemetryUid ??= _telemetry.AllocateUtteranceId();
+
+        if (stoppedIdleChain)
+        {
+            ReleaseVoiceHold(immutableTelemetryUid);
+            DiscardPendingSpeculative("cancelled", onlyIfMatchesUtteranceId: immutableTelemetryUid);
+            ClearPrefetchedFrame();
+            _transcriptFeedback.Clear();
+            return null;
+        }
 
         if (isPreemptedOlderUtterance)
         {
@@ -2079,20 +2105,8 @@ public sealed partial class AgentSession
             return null;
         }
 
-        if (_cloudDecision is { IsActive: true } && ActiveTurnBargeInGuard.IsStandaloneBrake(finalPrompt))
-        {
-            lock (_turnControlGate)
-            {
-                if (!EffectiveEntryStillValid() || TurnEpoch != initialRouteEpoch || _activeTurn is not null)
-                    return null;
-                _unactedVoiceBuffer.Clear();
-                _hasDeferredPreemptedVoiceFragments = false;
-            }
-            DiscardPendingSpeculative("cancelled", onlyIfMatchesUtteranceId: immutableTelemetryUid);
-            ClearPrefetchedFrame();
-            _transcriptFeedback.Clear();
+        if (decisionBrake)
             return null;
-        }
 
         // 6. TTFT-4 Final Verification Gate when a pending speculative turn exists!
         if (!HasActiveTurn && !IsPromotingSpeculative && HasPendingSpeculativeTurnForTesting)
