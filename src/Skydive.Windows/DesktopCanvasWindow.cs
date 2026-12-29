@@ -1607,14 +1607,20 @@ public sealed class DesktopCanvasWindow : Window
 
     private ShapeSceneItem DrawShapeOnUi(DrawShapeAction action, bool pushUndo, bool isPreview, int? ownerPid, string? canvasId)
     {
+        string kind = string.IsNullOrWhiteSpace(action.Kind) ? "line" : action.Kind.Trim().ToLowerInvariant();
+        var pts = action.Points is { Count: > 0 } ? new List<(double X, double Y)>(action.Points) : new List<(double X, double Y)>();
+        if (kind == "polyline" && SkydiveWireProtocol.IsVisibleFillToken(action.Fill) &&
+            !SkydiveWireProtocol.HasNonZeroPolygonArea(pts))
+        {
+            throw new AssistantException("Filled polyline requires at least 3 non-collinear points.");
+        }
+
         if (pushUndo)
             PushShapeUndoSnapshotOnUi();
 
-        string kind = string.IsNullOrWhiteSpace(action.Kind) ? "line" : action.Kind.Trim().ToLowerInvariant();
         string id = string.IsNullOrWhiteSpace(action.Id)
             ? (ShapeSceneItem.IsPenKind(kind) ? $"ink_{Guid.NewGuid().ToString("N")[..8]}" : $"shape-{_nextShapeSeq++}")
             : action.Id.Trim();
-        var pts = action.Points is { Count: > 0 } ? new List<(double X, double Y)>(action.Points) : new List<(double X, double Y)>();
 
         var item = new ShapeSceneItem(
             id,
@@ -1738,36 +1744,155 @@ public sealed class DesktopCanvasWindow : Window
         }
     }
 
+    /// <summary>
+    /// Clamps a canvas rectangle into <paramref name="bounds"/> while preserving its exact <c>(width, height)</c>
+    /// whenever it fits inside <paramref name="bounds"/> (macOS PR #149).
+    /// </summary>
+    internal static (double X, double Y, double W, double H) ClampCanvasFrame(
+        double x, double y, double w, double h, OverlayRect bounds)
+    {
+        if (!double.IsFinite(bounds.Left) || !double.IsFinite(bounds.Top) ||
+            !double.IsFinite(bounds.Width) || !double.IsFinite(bounds.Height) ||
+            bounds.Width <= 0 || bounds.Height <= 0 ||
+            !double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(w) || !double.IsFinite(h))
+        {
+            return (x, y, w, h);
+        }
+
+        double clampedW = Math.Min(Math.Max(1.0, w), bounds.Width);
+        double clampedH = Math.Min(Math.Max(1.0, h), bounds.Height);
+        double maxX = bounds.Right - clampedW;
+        double maxY = bounds.Bottom - clampedH;
+        double clampedX = Math.Min(Math.Max(x, bounds.Left), maxX);
+        double clampedY = Math.Min(Math.Max(y, bounds.Top), maxY);
+        return (clampedX, clampedY, clampedW, clampedH);
+    }
+
+    private static OverlayRect? IntersectRects(OverlayRect a, OverlayRect b)
+    {
+        double left = Math.Max(a.Left, b.Left);
+        double top = Math.Max(a.Top, b.Top);
+        double right = Math.Min(a.Right, b.Right);
+        double bottom = Math.Min(a.Bottom, b.Bottom);
+        return right > left + 1.0 && bottom > top + 1.0
+            ? new OverlayRect(left, top, right - left, bottom - top)
+            : null;
+    }
+
+    private OverlayRect ResolveCanvasClampBoundsOnUi(nint? targetDisplay, OverlayRect? frameDesktopBounds)
+    {
+        OverlayRect? workArea = null;
+        if (_activeDisplayWorkAreaOverrideForTesting is { IsValid: true } testWork)
+        {
+            workArea = new OverlayRect(testWork.Left, testWork.Top, testWork.Width, testWork.Height);
+        }
+        else if (targetDisplay is > 0 && ScreenCaptureService.TryGetMonitorWorkArea(targetDisplay.Value, out var monWork))
+        {
+            workArea = new OverlayRect(monWork.Left, monWork.Top, monWork.Width, monWork.Height);
+        }
+        else if (frameDesktopBounds is { Width: > 0, Height: > 0 } fb)
+        {
+            var primary = GetPrimaryWorkAreaPhysical();
+            if (primary.IsValid &&
+                primary.Left >= fb.Left - 1.0 && primary.Top >= fb.Top - 1.0 &&
+                primary.Right <= fb.Right + 1.0 && primary.Bottom <= fb.Bottom + 1.0)
+            {
+                workArea = new OverlayRect(primary.Left, primary.Top, primary.Width, primary.Height);
+            }
+        }
+        else
+        {
+            workArea = GetActiveDisplayWorkAreaOverlayPhysicalOnUi();
+        }
+
+        if (frameDesktopBounds is { Width: > 0, Height: > 0 } frameRect)
+        {
+            if (workArea is { Width: > 0, Height: > 0 } wa && IntersectRects(frameRect, wa) is { } clipped)
+                return clipped;
+            return frameRect;
+        }
+
+        if (workArea is { Width: > 0, Height: > 0 } fallbackWork)
+            return fallbackWork;
+
+        var primaryFallback = GetPrimaryWorkAreaPhysical();
+        return new OverlayRect(primaryFallback.Left, primaryFallback.Top, primaryFallback.Width, primaryFallback.Height);
+    }
+
     public CanvasOperationResult HandleCanvas(
         CanvasAction action,
         double? pictureX = null,
         double? pictureY = null,
         double? pictureWidth = null,
         double? pictureHeight = null,
-        Func<double, double, double, double, (double X, double Y, double W, double H)>? physicalToPictureRect = null) => RunOnUi(() =>
+        Func<double, double, double, double, (double X, double Y, double W, double H)>? physicalToPictureRect = null,
+        OverlayRect? frameDesktopBounds = null) => RunOnUi(() =>
     {
         string op = string.IsNullOrWhiteSpace(action.Operation) ? "list" : action.Operation.Trim().ToLowerInvariant();
         nint? activeDisplay = _activeDisplayHandle != 0 ? _activeDisplayHandle : null;
+
+        if (action.ExplicitId && string.IsNullOrWhiteSpace(action.Id))
+            throw new AssistantException("Canvas ID cannot be blank.");
 
         CanvasDescriptor ToDescriptor(CanvasSceneItem c) => new(
             c.Id, c.Title, c.X, c.Y, c.Width, c.Height,
             c.IsFocused, c.DisplayHandle,
             c.PictureX, c.PictureY, c.PictureWidth, c.PictureHeight);
 
-        (double PicX, double PicY, double PicW, double PicH) ResolvePictureBounds(
+        (double PicX, double PicY, double PicW, double PicH) ResolveActualPictureBounds(
             double physX, double physY, double physW, double physH,
-            double? explicitPicX, double? explicitPicY, double? explicitPicW, double? explicitPicH)
+            double? reqPhysX, double? reqPhysY, double? reqPhysW, double? reqPhysH,
+            double? reqPicX, double? reqPicY, double? reqPicW, double? reqPicH)
         {
-            if (explicitPicX.HasValue && explicitPicY.HasValue && explicitPicW.HasValue && explicitPicH.HasValue)
-                return (explicitPicX.Value, explicitPicY.Value, explicitPicW.Value, explicitPicH.Value);
-            var unmapped = physicalToPictureRect is not null
-                ? physicalToPictureRect(physX, physY, physW, physH)
-                : (physX, physY, physW, physH);
+            bool shifted = (reqPhysX.HasValue && Math.Abs(physX - reqPhysX.Value) > 0.5) ||
+                           (reqPhysY.HasValue && Math.Abs(physY - reqPhysY.Value) > 0.5) ||
+                           (reqPhysW.HasValue && Math.Abs(physW - reqPhysW.Value) > 0.5) ||
+                           (reqPhysH.HasValue && Math.Abs(physH - reqPhysH.Value) > 0.5);
+            if (!shifted && reqPicX.HasValue && reqPicY.HasValue && reqPicW.HasValue && reqPicH.HasValue)
+                return (reqPicX.Value, reqPicY.Value, reqPicW.Value, reqPicH.Value);
+            if (physicalToPictureRect is not null)
+                return physicalToPictureRect(physX, physY, physW, physH);
             return (
-                explicitPicX ?? unmapped.Item1,
-                explicitPicY ?? unmapped.Item2,
-                explicitPicW ?? unmapped.Item3,
-                explicitPicH ?? unmapped.Item4);
+                shifted ? physX : (reqPicX ?? physX),
+                shifted ? physY : (reqPicY ?? physY),
+                shifted ? physW : (reqPicW ?? physW),
+                shifted ? physH : (reqPicH ?? physH));
+        }
+
+        void TransformCanvasContentsOnUi(CanvasSceneItem target, double newX, double newY, double newW, double newH)
+        {
+            double sx = target.Width > 0 ? newW / target.Width : 1.0;
+            double sy = target.Height > 0 ? newH / target.Height : 1.0;
+            if (Math.Abs(newX - target.X) <= 1e-6 && Math.Abs(newY - target.Y) <= 1e-6 &&
+                Math.Abs(sx - 1.0) <= 1e-6 && Math.Abs(sy - 1.0) <= 1e-6)
+                return;
+
+            foreach (var s in _shapes.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
+            {
+                for (int p = 0; p < s.Points.Count; p++)
+                    s.Points[p] = (newX + (s.Points[p].X - target.X) * sx, newY + (s.Points[p].Y - target.Y) * sy);
+                s.MarkMutated();
+            }
+            for (int l = 0; l < _labels.Count; l++)
+            {
+                if (string.Equals(_labels[l].CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
+                    _labels[l] = _labels[l] with
+                    {
+                        X = newX + (_labels[l].X - target.X) * sx,
+                        Y = newY + (_labels[l].Y - target.Y) * sy
+                    };
+            }
+            for (int pl = 0; pl < _platters.Count; pl++)
+            {
+                if (string.Equals(_platters[pl].CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
+                    _platters[pl] = _platters[pl] with
+                    {
+                        X1 = newX + (_platters[pl].X1 - target.X) * sx,
+                        Y1 = newY + (_platters[pl].Y1 - target.Y) * sy,
+                        X2 = newX + (_platters[pl].X2 - target.X) * sx,
+                        Y2 = newY + (_platters[pl].Y2 - target.Y) * sy
+                    };
+            }
         }
 
         CanvasSceneItem? ResolveTargetCanvas(string? requestedId)
@@ -1798,40 +1923,60 @@ public sealed class DesktopCanvasWindow : Window
             case "create":
             case "show":
             {
-                var work = GetPrimaryWorkAreaPhysical();
-                double defaultW = Math.Max(480, Math.Round(work.Width * 0.60));
-                double defaultH = Math.Max(360, Math.Round(work.Height * 0.65));
-                double w = action.Width is > 40 && double.IsFinite(action.Width.Value) ? action.Width.Value : defaultW;
-                double h = action.Height is > 40 && double.IsFinite(action.Height.Value) ? action.Height.Value : defaultH;
-                double x = action.X.HasValue && double.IsFinite(action.X.Value)
-                    ? action.X.Value
-                    : work.Left + Math.Round((work.Width - w) / 2.0);
-                double y = action.Y.HasValue && double.IsFinite(action.Y.Value)
-                    ? action.Y.Value
-                    : work.Top + Math.Round((work.Height - h) / 2.0);
-
-                var (picX, picY, picW, picH) = ResolvePictureBounds(x, y, w, h, pictureX, pictureY, pictureWidth, pictureHeight);
-
                 string id = string.IsNullOrWhiteSpace(action.Id) ? $"canvas-{_nextCanvasSeq++}" : action.Id.Trim();
-                string title = string.IsNullOrWhiteSpace(action.Title) ? "Whiteboard" : action.Title.Trim();
+                int existingIdx = _canvases.FindIndex(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
+                CanvasSceneItem? existing = existingIdx >= 0 ? _canvases[existingIdx] : null;
+                nint? destDisplay = activeDisplay ?? existing?.DisplayHandle;
+                var clampBounds = ResolveCanvasClampBoundsOnUi(destDisplay, frameDesktopBounds);
+
+                double defaultW = Math.Max(480, Math.Round(clampBounds.Width * 0.60));
+                double defaultH = Math.Max(360, Math.Round(clampBounds.Height * 0.65));
+                double reqW = action.Width is > 40 && double.IsFinite(action.Width.Value)
+                    ? action.Width.Value
+                    : (existing?.Width ?? defaultW);
+                double reqH = action.Height is > 40 && double.IsFinite(action.Height.Value)
+                    ? action.Height.Value
+                    : (existing?.Height ?? defaultH);
+                double reqX = action.X.HasValue && double.IsFinite(action.X.Value)
+                    ? action.X.Value
+                    : (existing?.X ?? (clampBounds.Left + Math.Round((clampBounds.Width - Math.Min(reqW, clampBounds.Width)) / 2.0)));
+                double reqY = action.Y.HasValue && double.IsFinite(action.Y.Value)
+                    ? action.Y.Value
+                    : (existing?.Y ?? (clampBounds.Top + Math.Round((clampBounds.Height - Math.Min(reqH, clampBounds.Height)) / 2.0)));
+
+                var (x, y, w, h) = ClampCanvasFrame(reqX, reqY, reqW, reqH, clampBounds);
+                var (picX, picY, picW, picH) = ResolveActualPictureBounds(
+                    x, y, w, h,
+                    action.X, action.Y, action.Width, action.Height,
+                    pictureX, pictureY, pictureWidth, pictureHeight);
+
+                string title = !string.IsNullOrWhiteSpace(action.Title)
+                    ? action.Title.Trim()
+                    : (existing?.Title ?? "Whiteboard");
                 var item = new CanvasSceneItem(
                     id, title, x, y, w, h,
                     IsFocused: true,
-                    DisplayHandle: activeDisplay,
+                    DisplayHandle: destDisplay,
                     PictureX: picX,
                     PictureY: picY,
                     PictureWidth: picW,
                     PictureHeight: picH);
 
-                int existing = _canvases.FindIndex(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
-                if (existing >= 0)
-                    _canvases[existing] = item;
+                if (existing is not null)
+                {
+                    _canvases[existingIdx] = item;
+                    TransformCanvasContentsOnUi(existing, x, y, w, h);
+                }
                 else
+                {
                     _canvases.Add(item);
+                }
 
                 FocusOnly(id);
                 CommitSceneChangeOnUi();
-                return new CanvasOperationResult("open", id, GetCanvasDescriptorsOnUi(), UpdatedCanvas: ToDescriptor(item));
+                return new CanvasOperationResult("open", id, GetCanvasDescriptorsOnUi(),
+                    PreviousCanvas: existing is not null ? ToDescriptor(existing) : null,
+                    UpdatedCanvas: ToDescriptor(item));
             }
 
             case "clear":
@@ -1899,18 +2044,24 @@ public sealed class DesktopCanvasWindow : Window
                 if (target != null && action.X.HasValue && action.Y.HasValue &&
                     double.IsFinite(action.X.Value) && double.IsFinite(action.Y.Value))
                 {
-                    double dx = action.X.Value - target.X;
-                    double dy = action.Y.Value - target.Y;
                     nint? destDisplay = activeDisplay ?? target.DisplayHandle;
-                    // Recompute destination picture-space width/height via physicalToPictureRect so moving across
-                    // displays with different screenshot scale factors stays aligned with InkLayerEngine (Codex P1).
-                    var (picX, picY, picW, picH) = ResolvePictureBounds(
-                        action.X.Value, action.Y.Value, target.Width, target.Height,
-                        pictureX, pictureY, null, null);
+                    var clampBounds = ResolveCanvasClampBoundsOnUi(destDisplay, frameDesktopBounds);
+                    double reqW = action.Width is > 40 && double.IsFinite(action.Width.Value) ? action.Width.Value : target.Width;
+                    double reqH = action.Height is > 40 && double.IsFinite(action.Height.Value) ? action.Height.Value : target.Height;
+                    var (newX, newY, newW, newH) = ClampCanvasFrame(action.X.Value, action.Y.Value, reqW, reqH, clampBounds);
+                    var (picX, picY, picW, picH) = ResolveActualPictureBounds(
+                        newX, newY, newW, newH,
+                        action.X, action.Y, action.Width, action.Height,
+                        pictureX, pictureY, pictureWidth, pictureHeight);
+                    string title = !string.IsNullOrWhiteSpace(action.Title) ? action.Title.Trim() : target.Title;
                     var updated = target with
                     {
-                        X = action.X.Value,
-                        Y = action.Y.Value,
+                        Title = title,
+                        X = newX,
+                        Y = newY,
+                        Width = newW,
+                        Height = newH,
+                        IsFocused = true,
                         DisplayHandle = destDisplay,
                         PictureX = picX,
                         PictureY = picY,
@@ -1920,28 +2071,8 @@ public sealed class DesktopCanvasWindow : Window
                     int idx = _canvases.IndexOf(target);
                     if (idx >= 0)
                         _canvases[idx] = updated;
-                    foreach (var s in _shapes.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        for (int p = 0; p < s.Points.Count; p++)
-                            s.Points[p] = (s.Points[p].X + dx, s.Points[p].Y + dy);
-                        s.MarkMutated();
-                    }
-                    for (int l = 0; l < _labels.Count; l++)
-                    {
-                        if (string.Equals(_labels[l].CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
-                            _labels[l] = _labels[l] with { X = _labels[l].X + dx, Y = _labels[l].Y + dy };
-                    }
-                    for (int pl = 0; pl < _platters.Count; pl++)
-                    {
-                        if (string.Equals(_platters[pl].CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
-                            _platters[pl] = _platters[pl] with
-                            {
-                                X1 = _platters[pl].X1 + dx,
-                                Y1 = _platters[pl].Y1 + dy,
-                                X2 = _platters[pl].X2 + dx,
-                                Y2 = _platters[pl].Y2 + dy
-                            };
-                    }
+                    FocusOnly(target.Id);
+                    TransformCanvasContentsOnUi(target, newX, newY, newW, newH);
                     CommitSceneChangeOnUi();
                     return new CanvasOperationResult("move", target.Id, GetCanvasDescriptorsOnUi(), ToDescriptor(target), ToDescriptor(updated));
                 }
@@ -1955,17 +2086,25 @@ public sealed class DesktopCanvasWindow : Window
                 if (target != null && action.Width is > 40 && action.Height is > 40 &&
                     double.IsFinite(action.Width.Value) && double.IsFinite(action.Height.Value))
                 {
-                    double sx = target.Width > 0 ? action.Width.Value / target.Width : 1.0;
-                    double sy = target.Height > 0 ? action.Height.Value / target.Height : 1.0;
                     // Preserve target canvas's original display ownership on in-place resize by ID (Codex P1).
                     nint? destDisplay = target.DisplayHandle ?? activeDisplay;
-                    var (picX, picY, picW, picH) = ResolvePictureBounds(
-                        target.X, target.Y, action.Width.Value, action.Height.Value,
-                        target.PictureX, target.PictureY, pictureWidth, pictureHeight);
+                    var clampBounds = ResolveCanvasClampBoundsOnUi(destDisplay, frameDesktopBounds);
+                    double reqX = action.X.HasValue && double.IsFinite(action.X.Value) ? action.X.Value : target.X;
+                    double reqY = action.Y.HasValue && double.IsFinite(action.Y.Value) ? action.Y.Value : target.Y;
+                    var (newX, newY, newW, newH) = ClampCanvasFrame(reqX, reqY, action.Width.Value, action.Height.Value, clampBounds);
+                    var (picX, picY, picW, picH) = ResolveActualPictureBounds(
+                        newX, newY, newW, newH,
+                        action.X ?? target.X, action.Y ?? target.Y, action.Width, action.Height,
+                        pictureX ?? target.PictureX, pictureY ?? target.PictureY, pictureWidth, pictureHeight);
+                    string title = !string.IsNullOrWhiteSpace(action.Title) ? action.Title.Trim() : target.Title;
                     var updated = target with
                     {
-                        Width = action.Width.Value,
-                        Height = action.Height.Value,
+                        Title = title,
+                        X = newX,
+                        Y = newY,
+                        Width = newW,
+                        Height = newH,
+                        IsFocused = true,
                         DisplayHandle = destDisplay,
                         PictureX = picX,
                         PictureY = picY,
@@ -1975,32 +2114,8 @@ public sealed class DesktopCanvasWindow : Window
                     int idx = _canvases.IndexOf(target);
                     if (idx >= 0)
                         _canvases[idx] = updated;
-                    foreach (var s in _shapes.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        for (int p = 0; p < s.Points.Count; p++)
-                            s.Points[p] = (target.X + (s.Points[p].X - target.X) * sx, target.Y + (s.Points[p].Y - target.Y) * sy);
-                        s.MarkMutated();
-                    }
-                    for (int l = 0; l < _labels.Count; l++)
-                    {
-                        if (string.Equals(_labels[l].CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
-                            _labels[l] = _labels[l] with
-                            {
-                                X = target.X + (_labels[l].X - target.X) * sx,
-                                Y = target.Y + (_labels[l].Y - target.Y) * sy
-                            };
-                    }
-                    for (int pl = 0; pl < _platters.Count; pl++)
-                    {
-                        if (string.Equals(_platters[pl].CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
-                            _platters[pl] = _platters[pl] with
-                            {
-                                X1 = target.X + (_platters[pl].X1 - target.X) * sx,
-                                Y1 = target.Y + (_platters[pl].Y1 - target.Y) * sy,
-                                X2 = target.X + (_platters[pl].X2 - target.X) * sx,
-                                Y2 = target.Y + (_platters[pl].Y2 - target.Y) * sy
-                            };
-                    }
+                    FocusOnly(target.Id);
+                    TransformCanvasContentsOnUi(target, newX, newY, newW, newH);
                     CommitSceneChangeOnUi();
                     return new CanvasOperationResult("resize", target.Id, GetCanvasDescriptorsOnUi(), ToDescriptor(target), ToDescriptor(updated));
                 }
@@ -3167,6 +3282,19 @@ public sealed class DesktopCanvasWindow : Window
                 if (pts.Count == 1)
                     return BuildSingleDotElement(pts[0], strokeDip, strokeBrush);
 
+                if (item.Kind == "polyline" && fillBrush is not null && pts.Count >= 3)
+                {
+                    bool hasStroke = !string.IsNullOrWhiteSpace(item.Color);
+                    return new Polygon
+                    {
+                        Points = new PointCollection(pts),
+                        Stroke = hasStroke ? strokeBrush : null,
+                        StrokeThickness = hasStroke ? strokeDip : 0,
+                        StrokeLineJoin = PenLineJoin.Round,
+                        Fill = fillBrush
+                    };
+                }
+
                 return new Polyline
                 {
                     Points = new PointCollection(pts),
@@ -4019,6 +4147,7 @@ public sealed class DesktopCanvasWindow : Window
             }
 
             case "polygon":
+            case "polyline" when pts.Count >= 3 && OverlayColorParser.ResolveFillColor(shape.Kind, shape.Fill, OverlayColorParser.Parse(shape.Color)) is { A: > 0 }:
             {
                 for (int i = 0; i < pts.Count; i++)
                     segs.Add((pts[i], pts[(i + 1) % pts.Count]));

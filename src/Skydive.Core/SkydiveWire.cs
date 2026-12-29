@@ -1784,9 +1784,244 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             case "wait":
                 throw new AssistantException("Unsupported command 'wait' (removed in skydive_31; use 'sleep').");
 
+            case "canvas.list":
+                if (obj.EnumerateObject().Count() != 1)
+                    throw new AssistantException("canvas.list takes no arguments.");
+                return new WireCommand(lineIndex, json, "canvas_list", new CanvasAction("list"));
+
+            case "canvas":
+                return ParseAppActionCanvas(obj, json, lineIndex);
+
+            case "polyline":
+                return ParseAppActionPolyline(obj, json, lineIndex);
+
+            case "circle":
+                return ParseAppActionCircle(obj, json, lineIndex);
+
             default:
                 throw new AssistantException($"Unsupported appAction command '{command}'.");
         }
+    }
+
+    private static string? ParseStrictJsonCanvasId(JsonElement obj, string[] keys)
+    {
+        string? normalized = null;
+        foreach (string key in keys)
+        {
+            if (!obj.TryGetProperty(key, out var prop))
+                continue;
+            if (prop.ValueKind != JsonValueKind.String)
+                throw new AssistantException("Invalid canvas ID.");
+            string trimmed = (prop.GetString() ?? string.Empty).Trim();
+            if (!IsValidCanvasId(trimmed))
+                throw new AssistantException("Invalid canvas ID.");
+            string lower = trimmed.ToLowerInvariant();
+            if (normalized is not null && !string.Equals(normalized, lower, StringComparison.Ordinal))
+                throw new AssistantException("Conflicting canvas IDs.");
+            normalized = lower;
+        }
+        return normalized;
+    }
+
+    private static double? ReadOptionalJsonFiniteDouble(JsonElement obj, params string[] keys)
+    {
+        foreach (string key in keys)
+        {
+            if (!obj.TryGetProperty(key, out var prop) || prop.ValueKind == JsonValueKind.Null)
+                continue;
+            if (prop.ValueKind != JsonValueKind.Number || !prop.TryGetDouble(out double val) || !double.IsFinite(val))
+                throw new AssistantException($"Expected finite numeric value for '{key}'.");
+            return val;
+        }
+        return null;
+    }
+
+    private static string? ReadOptionalJsonColor(JsonElement obj, string? role, string verb, bool allowFillKeywords, params string[] keys)
+    {
+        foreach (string key in keys)
+        {
+            if (!obj.TryGetProperty(key, out var prop) || prop.ValueKind == JsonValueKind.Null)
+                continue;
+            if (prop.ValueKind != JsonValueKind.String)
+                throw new AssistantException($"Invalid color for {verb}.");
+            return RequireValidColor(prop.GetString() ?? string.Empty, role, verb, allowFillKeywords);
+        }
+        return null;
+    }
+
+    private static (double X, double Y)? ReadOptionalJsonAbsolutePoint(JsonElement obj, string key)
+    {
+        if (!obj.TryGetProperty(key, out var prop) || prop.ValueKind == JsonValueKind.Null)
+            return null;
+        if (prop.ValueKind != JsonValueKind.Object ||
+            prop.TryGetProperty("relative", out _) || prop.TryGetProperty("normalized", out _) ||
+            !prop.TryGetProperty("x", out var xp) || !prop.TryGetProperty("y", out var yp) ||
+            xp.ValueKind != JsonValueKind.Number || yp.ValueKind != JsonValueKind.Number ||
+            !xp.TryGetDouble(out double x) || !yp.TryGetDouble(out double y) ||
+            !double.IsFinite(x) || !double.IsFinite(y))
+        {
+            throw new AssistantException($"Expected absolute finite numeric point for '{key}'.");
+        }
+        return (x, y);
+    }
+
+    private static WireCommand ParseAppActionCanvas(JsonElement obj, string json, int lineIndex)
+    {
+        string op = "open";
+        foreach (string opKey in new[] { "operation", "action" })
+        {
+            if (obj.TryGetProperty(opKey, out var opProp) && opProp.ValueKind != JsonValueKind.Null)
+            {
+                if (opProp.ValueKind != JsonValueKind.String)
+                    throw new AssistantException("Invalid canvas operation.");
+                op = (opProp.GetString() ?? string.Empty).Trim().ToLowerInvariant();
+                break;
+            }
+        }
+        if (op == "list")
+            return new WireCommand(lineIndex, json, "canvas_list", new CanvasAction("list"));
+        if (op is not ("open" or "close" or "clear" or "focus" or "move" or "resize" or "rename"))
+            throw new AssistantException($"Unknown canvas operation '{op}'.");
+
+        string? canvasId = ParseStrictJsonCanvasId(obj, ["id", "canvas", "canvas_id", "canvasID"]);
+        bool explicitId = canvasId is not null;
+
+        string? title = null;
+        if (obj.TryGetProperty("title", out var titleProp) && titleProp.ValueKind != JsonValueKind.Null)
+        {
+            if (titleProp.ValueKind != JsonValueKind.String)
+                throw new AssistantException("Invalid canvas title.");
+            title = titleProp.GetString();
+        }
+        if (op == "rename")
+        {
+            if (string.IsNullOrWhiteSpace(title))
+                throw new AssistantException("canvas rename requires a non-empty title.");
+            return new WireCommand(lineIndex, json, "canvas", new CanvasAction("rename", Id: canvasId, Title: title.Trim(), ExplicitId: explicitId));
+        }
+        if (op is "close" or "clear" or "focus")
+            return new WireCommand(lineIndex, json, "canvas", new CanvasAction(op, Id: canvasId, ExplicitId: explicitId));
+
+        var originPt = ReadOptionalJsonAbsolutePoint(obj, "origin") ?? ReadOptionalJsonAbsolutePoint(obj, "point");
+        double? x1 = ReadOptionalJsonFiniteDouble(obj, "x1", "x") ?? originPt?.X;
+        double? y1 = ReadOptionalJsonFiniteDouble(obj, "y1", "y") ?? originPt?.Y;
+        double? x2 = ReadOptionalJsonFiniteDouble(obj, "x2");
+        double? y2 = ReadOptionalJsonFiniteDouble(obj, "y2");
+        double? wVal = ReadOptionalJsonFiniteDouble(obj, "width", "w");
+        double? hVal = ReadOptionalJsonFiniteDouble(obj, "height", "h");
+
+        if (wVal.HasValue != hVal.HasValue)
+            throw new AssistantException("Canvas width and height must both be provided.");
+        if (x1.HasValue != y1.HasValue || x2.HasValue != y2.HasValue)
+            throw new AssistantException("Canvas coordinates must be provided as complete x,y pairs.");
+
+        double? outX = null, outY = null, outW = null, outH = null;
+        if (op == "resize")
+        {
+            if (x1.HasValue && y1.HasValue && x2.HasValue && y2.HasValue && !wVal.HasValue)
+            {
+                if (x1.Value < 0 || y1.Value < 0 || x2.Value <= x1.Value || y2.Value <= y1.Value ||
+                    x2.Value > 1_000_000 || y2.Value > 1_000_000)
+                    throw new AssistantException("Canvas coordinates out of bounds.");
+                outX = x1.Value; outY = y1.Value; outW = x2.Value - x1.Value; outH = y2.Value - y1.Value;
+            }
+            else if (wVal.HasValue && hVal.HasValue && !x1.HasValue && !x2.HasValue)
+            {
+                if (wVal.Value <= 0 || hVal.Value <= 0 || wVal.Value > 1_000_000 || hVal.Value > 1_000_000)
+                    throw new AssistantException("canvas resize requires positive width and height.");
+                outW = wVal.Value; outH = hVal.Value;
+            }
+            else
+            {
+                throw new AssistantException("Use canvas resize with width,height or x1,y1,x2,y2 coordinates.");
+            }
+        }
+        else
+        {
+            if (x1.HasValue && y1.HasValue && x2.HasValue && y2.HasValue)
+            {
+                if (wVal.HasValue)
+                    throw new AssistantException("Ambiguous canvas coordinates: specify x1,y1,x2,y2 or x,y,width,height, not both.");
+                if (x1.Value < 0 || y1.Value < 0 || x2.Value <= x1.Value || y2.Value <= y1.Value ||
+                    x2.Value > 1_000_000 || y2.Value > 1_000_000)
+                    throw new AssistantException("Canvas coordinates out of bounds.");
+                outX = x1.Value; outY = y1.Value; outW = x2.Value - x1.Value; outH = y2.Value - y1.Value;
+            }
+            else if (x1.HasValue && y1.HasValue)
+            {
+                if (x1.Value < 0 || y1.Value < 0 || x1.Value > 1_000_000 || y1.Value > 1_000_000)
+                    throw new AssistantException("Canvas coordinates out of bounds.");
+                outX = x1.Value; outY = y1.Value;
+                if (wVal.HasValue && hVal.HasValue)
+                {
+                    if (wVal.Value <= 0 || hVal.Value <= 0 || x1.Value + wVal.Value > 1_000_000 || y1.Value + hVal.Value > 1_000_000)
+                        throw new AssistantException("Canvas dimensions out of bounds.");
+                    outW = wVal.Value; outH = hVal.Value;
+                }
+            }
+            else if (x2.HasValue || wVal.HasValue || op == "move")
+            {
+                throw new AssistantException($"Use canvas {op} with x,y or x1,y1,x2,y2 coordinates.");
+            }
+        }
+
+        return new WireCommand(lineIndex, json, "canvas",
+            new CanvasAction(op, Id: canvasId, Title: title, X: outX, Y: outY, Width: outW, Height: outH, ExplicitId: explicitId));
+    }
+
+    private static WireCommand ParseAppActionPolyline(JsonElement obj, string json, int lineIndex)
+    {
+        if (!obj.TryGetProperty("points", out var ptsProp) || ptsProp.ValueKind != JsonValueKind.Array)
+            throw new AssistantException("polyline requires a points array.");
+        var points = new List<(double X, double Y)>();
+        foreach (var el in ptsProp.EnumerateArray())
+        {
+            if (el.ValueKind != JsonValueKind.Object ||
+                !el.TryGetProperty("x", out var xp) || !el.TryGetProperty("y", out var yp) ||
+                xp.ValueKind != JsonValueKind.Number || yp.ValueKind != JsonValueKind.Number ||
+                !xp.TryGetDouble(out double px) || !yp.TryGetDouble(out double py) ||
+                !double.IsFinite(px) || !double.IsFinite(py))
+            {
+                throw new AssistantException("polyline points must be finite numeric {x, y} objects.");
+            }
+            points.Add((px, py));
+        }
+        if (points.Count < 2 || !points.Any(p => p.X != points[0].X || p.Y != points[0].Y))
+            throw new AssistantException("polyline requires at least two distinct x,y points.");
+
+        string? color = ReadOptionalJsonColor(obj, null, "polyline", allowFillKeywords: false, "color");
+        string? stroke = ReadOptionalJsonColor(obj, "stroke", "polyline", allowFillKeywords: false, "stroke", "stroke_color");
+        string? fill = ReadOptionalJsonColor(obj, "fill", "polyline", allowFillKeywords: true, "fill", "fillColor", "fill_color");
+        double strokeWidth = ReadOptionalJsonFiniteDouble(obj, "width", "w") ?? 3.0;
+        if (strokeWidth <= 0)
+            throw new AssistantException("polyline width must be positive.");
+        if (IsVisibleFillToken(fill) && !HasNonZeroPolygonArea(points))
+            throw new AssistantException("Filled polyline requires at least 3 non-collinear points.");
+
+        string? id = obj.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String ? RequireNonEmpty(idProp.GetString()!, "polyline id") : null;
+        string? canvasId = ParseStrictJsonCanvasId(obj, ["canvas", "canvas_id", "canvasID"]);
+        return new WireCommand(lineIndex, json, "draw_shape",
+            new DrawShapeAction("polyline", points, Color: stroke ?? color, Fill: fill, StrokeWidth: strokeWidth, Id: id, CanvasId: canvasId));
+    }
+
+    private static WireCommand ParseAppActionCircle(JsonElement obj, string json, int lineIndex)
+    {
+        var center = ReadOptionalJsonAbsolutePoint(obj, "point") ?? ReadOptionalJsonAbsolutePoint(obj, "center");
+        double? cx = center?.X ?? ReadOptionalJsonFiniteDouble(obj, "cx", "x");
+        double? cy = center?.Y ?? ReadOptionalJsonFiniteDouble(obj, "cy", "y");
+        double? r = ReadOptionalJsonFiniteDouble(obj, "radius", "r");
+        if (!cx.HasValue || !cy.HasValue || !r.HasValue || r.Value <= 0)
+            throw new AssistantException("circle requires finite center coordinates and positive radius.");
+        string? color = ReadOptionalJsonColor(obj, null, "circle", allowFillKeywords: false, "color");
+        string? stroke = ReadOptionalJsonColor(obj, "stroke", "circle", allowFillKeywords: false, "stroke", "stroke_color");
+        string? fill = ReadOptionalJsonColor(obj, "fill", "circle", allowFillKeywords: true, "fill", "fillColor", "fill_color");
+        double strokeWidth = ReadOptionalJsonFiniteDouble(obj, "width", "w") ?? 3.0;
+        if (strokeWidth <= 0)
+            throw new AssistantException("circle width must be positive.");
+        string? id = obj.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String ? RequireNonEmpty(idProp.GetString()!, "circle id") : null;
+        string? canvasId = ParseStrictJsonCanvasId(obj, ["canvas", "canvas_id", "canvasID"]);
+        return new WireCommand(lineIndex, json, "draw_shape",
+            new DrawShapeAction("circle", [(cx.Value, cy.Value)], Radius: r.Value, Color: stroke ?? color, Fill: fill, StrokeWidth: strokeWidth, Id: id, CanvasId: canvasId));
     }
 
     private static WriteClipboardAction ParseWriteClipboard(string rest)
@@ -2059,12 +2294,17 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 color = t;
                 continue;
             }
+            if (!t.Contains('=') && !IsKnownAttributeStart(tokens, i, ["color", "style", "size", "emphasized", "bold", "bg", "id", "canvas"]) && color is null)
+            {
+                color = RequireValidColor(t, null, "label");
+                continue;
+            }
 
             var (key, val, nextIndex) = ReadAttribute(tokens, i, "label");
             i = nextIndex;
             switch (key)
             {
-                case "color": color = RequireNonEmpty(val, "label color"); break;
+                case "color": color = RequireValidColor(val, null, "label"); break;
                 case "style": style = RequireNonEmpty(val, "label style"); break;
                 case "size": size = ParsePositiveNumber(val, "label size"); break;
                 case "emphasized":
@@ -2089,6 +2329,121 @@ public sealed class SkydiveWireProtocol : IWireProtocol
 
     private static bool IsBareColorToken(string token) =>
         SkydiveNamedColors.IsValid(token);
+
+    private static bool IsValidWireColor(string? raw, bool allowFillKeywords = false)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+        string trimmed = raw.Trim();
+        if (SkydiveNamedColors.IsValid(trimmed, allowTransparent: true))
+            return true;
+        string lower = trimmed.ToLowerInvariant();
+        if (lower is "off" or "none" or "transparent" or "clear")
+            return true;
+        if (allowFillKeywords && lower is "true" or "solid" or "auto")
+            return true;
+        if ((lower.StartsWith("rgb(", StringComparison.Ordinal) || lower.StartsWith("rgba(", StringComparison.Ordinal)) &&
+            lower.EndsWith(')'))
+        {
+            int open = lower.IndexOf('(');
+            string[] parts = lower[(open + 1)..^1].Split(',', StringSplitOptions.TrimEntries);
+            if (parts.Length is 3 or 4 &&
+                byte.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out _) &&
+                byte.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out _) &&
+                byte.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+            {
+                if (parts.Length == 3)
+                    return true;
+                if (double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double a) &&
+                    double.IsFinite(a) && a >= 0 && a <= 255)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static string RequireValidColor(string raw, string? role, string verb, bool allowFillKeywords = false)
+    {
+        string value = RequireNonEmpty(raw, role is null ? $"{verb} color" : $"{verb} {role}");
+        if (!IsValidWireColor(value, allowFillKeywords))
+        {
+            string roleSuffix = string.IsNullOrEmpty(role) ? string.Empty : $" for {role}";
+            throw new AssistantException($"Unknown color '{value}'{roleSuffix} in {verb}. Use a CSS color name or #RRGGBB.");
+        }
+        return value;
+    }
+
+    /// <summary>Returns <see langword="true"/> when a shape fill token represents a visible (non-transparent) fill.</summary>
+    public static bool IsVisibleFillToken(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+        string lower = raw.Trim().ToLowerInvariant();
+        if (lower is "none" or "transparent" or "clear" or "off")
+            return false;
+        if (lower is "true" or "solid" or "auto")
+            return true;
+        if (SkydiveNamedColors.Resolve(raw, allowTransparent: true) is { } resolved)
+            return resolved.Alpha > 0;
+        return true;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="points"/> enclose a non-zero signed polygon area
+    /// via the exact Shoelace formula (closing the last vertex to the first, requiring <c>|area| &gt; 1e-3</c>).
+    /// Rejects fewer than 3 vertices, collinear chains, and self-retracing zero-area polylines (macOS PR #149).
+    /// </summary>
+    public static bool HasNonZeroPolygonArea(IReadOnlyList<(double X, double Y)> points)
+    {
+        if (points is null || points.Count < 3)
+            return false;
+        double doubledSignedArea = 0.0;
+        for (int i = 0; i < points.Count; i++)
+        {
+            var a = points[i];
+            var b = points[(i + 1) % points.Count];
+            if (!double.IsFinite(a.X) || !double.IsFinite(a.Y) || !double.IsFinite(b.X) || !double.IsFinite(b.Y))
+                return false;
+            doubledSignedArea += a.X * b.Y - b.X * a.Y;
+        }
+        return Math.Abs(doubledSignedArea) * 0.5 > 1e-3;
+    }
+
+    private static bool IsValidCanvasId(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw) || raw.Length > 64)
+            return false;
+        foreach (char c in raw)
+        {
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-'))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool LooksLikeCoordinateToken(string tok)
+    {
+        if (!tok.Contains(','))
+            return false;
+        string[] parts = tok.Split(',');
+        if (parts.Length < 2)
+            return false;
+        foreach (string rawPart in parts)
+        {
+            string part = rawPart.Trim().ToLowerInvariant();
+            if (part.Length == 0)
+                continue;
+            if (part is "nan" or "inf" or "+inf" or "-inf" or "infinity")
+                return true;
+            if (TryParseStrictNumber(part, out _))
+                return true;
+            if (char.IsAsciiDigit(part[0]))
+                return true;
+            if ((part[0] is '+' or '-') && part.Length > 1 && (char.IsAsciiDigit(part[1]) || part[1] == '.'))
+                return true;
+        }
+        return false;
+    }
 
     private static int FindLabelColonSeparator(string rest)
     {
@@ -2291,6 +2646,11 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         {
             if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tokens[i].Text, true, ref color, ref strokeWidth, ref closed))
                 continue;
+            if (!tokens[i].WasQuoted && !tokens[i].Text.Contains('=') && !IsKnownShapeAttributeToken(tokens, i) && color is null)
+            {
+                color = RequireValidColor(tokens[i].Text, null, verb);
+                continue;
+            }
             var (key, val, nextIndex) = ReadAttribute(tokens, i, verb);
             i = nextIndex;
             ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed);
@@ -2349,6 +2709,11 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         {
             if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tokens[i].Text, true, ref color, ref strokeWidth, ref closed))
                 continue;
+            if (!tokens[i].WasQuoted && !tokens[i].Text.Contains('=') && !IsKnownShapeAttributeToken(tokens, i) && color is null)
+            {
+                color = RequireValidColor(tokens[i].Text, null, "circle");
+                continue;
+            }
             var (key, val, nextIndex) = ReadAttribute(tokens, i, "circle");
             i = nextIndex;
             ApplyShapeAttribute("circle", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed);
@@ -2400,6 +2765,11 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         {
             if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tokens[i].Text, true, ref color, ref strokeWidth, ref closed))
                 continue;
+            if (!tokens[i].WasQuoted && !tokens[i].Text.Contains('=') && !IsKnownShapeAttributeToken(tokens, i) && color is null)
+            {
+                color = RequireValidColor(tokens[i].Text, null, "arc");
+                continue;
+            }
             var (key, val, nextIndex) = ReadAttribute(tokens, i, "arc");
             i = nextIndex;
             ApplyShapeAttribute("arc", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed);
@@ -2457,6 +2827,11 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         {
             if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tokens[i].Text, true, ref color, ref strokeWidth, ref closed))
                 continue;
+            if (!tokens[i].WasQuoted && !tokens[i].Text.Contains('=') && !IsKnownShapeAttributeToken(tokens, i) && color is null)
+            {
+                color = RequireValidColor(tokens[i].Text, null, verb);
+                continue;
+            }
             var (key, val, nextIndex) = ReadAttribute(tokens, i, verb);
             i = nextIndex;
             ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed);
@@ -2496,10 +2871,21 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 ApplyShapeAttribute("polyline", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, points);
                 continue;
             }
+
+            if (!tokens[i].WasQuoted && !tok.Contains('=') && !LooksLikeCoordinateToken(tok) && color is null)
+            {
+                color = RequireValidColor(tok, null, "polyline");
+                continue;
+            }
+
+            throw new AssistantException($"Unexpected polyline token '{tok}'.");
         }
 
-        if (points.Count < 2)
-            throw new AssistantException("polyline requires at least two x,y points.");
+        if (points.Count < 2 || !points.Any(p => p.X != points[0].X || p.Y != points[0].Y))
+            throw new AssistantException("polyline requires at least two distinct x,y points.");
+
+        if (IsVisibleFillToken(fill) && !HasNonZeroPolygonArea(points))
+            throw new AssistantException("Filled polyline requires at least 3 non-collinear points.");
 
         if (closed && points.Count >= 3 && points[0] != points[^1])
             points.Add(points[0]);
@@ -2592,17 +2978,17 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         {
             case "color":
             case "stroke_color":
-                color = RequireNonEmpty(val, verb + " color");
+                color = RequireValidColor(val, null, verb);
                 break;
             case "fill":
             case "fill_color":
-                fill = RequireNonEmpty(val, verb + " fill");
+                fill = RequireValidColor(val, "fill", verb, allowFillKeywords: true);
                 break;
             case "stroke":
                 if (TryParseStrictNumber(val, out double sw) && sw > 0)
                     strokeWidth = sw;
                 else
-                    color = RequireNonEmpty(val, verb + " stroke");
+                    color = RequireValidColor(val, "stroke", verb);
                 break;
             case "w":
             case "width":
@@ -2678,7 +3064,9 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             {
                 case "tint":
                 case "color":
-                    tint = RequireNonEmpty(val, "platter tint");
+                    tint = val.Trim().ToLowerInvariant() is "dark" or "light" or "glass"
+                        ? val.Trim()
+                        : RequireValidColor(val, "tint", "platter");
                     break;
                 case "r":
                 case "radius":
@@ -2783,16 +3171,21 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (op == "move")
         {
             string? moveId = null;
-            double? mx = null;
-            double? my = null;
+            bool explicitId = false;
+            double? mx = null, my = null, mw = null, mh = null;
             var pos = new List<ParsedToken>();
             for (int i = 1; i < tokens.Count; i++)
             {
-                if (IsKnownAttributeStart(tokens, i, ["id", "x", "y"]))
+                if (!tokens[i].WasQuoted && IsKnownAttributeStart(tokens, i, ["id", "x", "y"]))
                 {
                     var (key, val, nextIndex) = ReadAttribute(tokens, i, "canvas move");
                     i = nextIndex;
-                    if (key == "id") moveId = RequireNonEmpty(val, "canvas id");
+                    if (key == "id")
+                    {
+                        moveId = RequireNonEmpty(val, "canvas id");
+                        if (!IsValidCanvasId(moveId)) throw new AssistantException("Invalid canvas ID.");
+                        explicitId = true;
+                    }
                     else if (key == "x") mx = ParseStrictNumber(val, "canvas x");
                     else my = ParseStrictNumber(val, "canvas y");
                 }
@@ -2802,15 +3195,48 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 }
             }
             int pi = 0;
-            if (moveId is null && pi < pos.Count && (pos[pi].WasQuoted || (!TryParseStrictNumber(pos[pi].Text, out _) && !pos[pi].Text.Contains(','))))
-                moveId = RequireNonEmpty(pos[pi++].Text, "canvas id");
-            if ((!mx.HasValue || !my.HasValue) && pi < pos.Count)
+            if (moveId is null && pi < pos.Count && !pos[pi].WasQuoted &&
+                !TryParseStrictNumber(pos[pi].Text, out _) && !LooksLikeCoordinateToken(pos[pi].Text) &&
+                !pos[pi].Text.Contains(',') && IsValidCanvasId(pos[pi].Text))
             {
-                if (pos.Count - pi == 1 && pos[pi].Text.Contains(','))
+                moveId = pos[pi++].Text;
+                explicitId = true;
+            }
+            else if (moveId is null && pi < pos.Count && pos[pi].WasQuoted)
+            {
+                moveId = RequireNonEmpty(pos[pi++].Text, "canvas id");
+                if (!IsValidCanvasId(moveId)) throw new AssistantException("Invalid canvas ID.");
+                explicitId = true;
+            }
+            if (pi < pos.Count)
+            {
+                if (mx.HasValue || my.HasValue)
+                    throw new AssistantException($"Duplicate canvas move argument '{pos[pi].Text}'.");
+                if (pos.Count - pi == 1 && !pos[pi].WasQuoted && pos[pi].Text.Contains(','))
                 {
-                    (double px, double py) = ParseCoordinatePair(pos[pi].Text, "canvas move");
-                    mx = px;
-                    my = py;
+                    if (pos[pi].Text.Contains('+'))
+                        throw new AssistantException($"Invalid canvas coordinates '{pos[pi].Text}'.");
+                    int commas = pos[pi].Text.Count(c => c == ',');
+                    if (commas == 3)
+                    {
+                        string[] parts = pos[pi].Text.Split(',');
+                        double x1 = ParseStrictNumber(parts[0], "canvas x1");
+                        double y1 = ParseStrictNumber(parts[1], "canvas y1");
+                        double x2 = ParseStrictNumber(parts[2], "canvas x2");
+                        double y2 = ParseStrictNumber(parts[3], "canvas y2");
+                        if (x1 < 0 || y1 < 0 || x2 <= x1 || y2 <= y1 || x2 > 1_000_000 || y2 > 1_000_000)
+                            throw new AssistantException("canvas move geometry requires non-negative x1,y1 and x2 > x1, y2 > y1.");
+                        mx = x1; my = y1; mw = x2 - x1; mh = y2 - y1;
+                    }
+                    else if (commas == 1)
+                    {
+                        (double px, double py) = ParseCoordinatePair(pos[pi].Text, "canvas move");
+                        mx = px; my = py;
+                    }
+                    else
+                    {
+                        throw new AssistantException($"Invalid canvas coordinates '{pos[pi].Text}'. Use X,Y or X1,Y1,X2,Y2.");
+                    }
                 }
                 else if (pos.Count - pi == 2)
                 {
@@ -2819,27 +3245,33 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 }
                 else
                 {
-                    throw new AssistantException("canvas move requires x,y or x y coordinates.");
+                    throw new AssistantException("Use canvas move id <ID> X,Y or X1,Y1,X2,Y2.");
                 }
             }
-            if (!mx.HasValue || !my.HasValue || !double.IsFinite(mx.Value) || !double.IsFinite(my.Value))
-                throw new AssistantException("canvas move requires finite x and y coordinates.");
-            return new WireCommand(lineIndex, line, "canvas", new CanvasAction("move", Id: moveId, X: mx, Y: my));
+            if (!mx.HasValue || !my.HasValue || !double.IsFinite(mx.Value) || !double.IsFinite(my.Value) ||
+                mx.Value < 0 || my.Value < 0 || mx.Value > 1_000_000 || my.Value > 1_000_000)
+                throw new AssistantException("canvas move requires finite non-negative x and y coordinates.");
+            return new WireCommand(lineIndex, line, "canvas", new CanvasAction("move", Id: moveId, X: mx, Y: my, Width: mw, Height: mh, ExplicitId: explicitId));
         }
 
         if (op == "resize")
         {
             string? resizeId = null;
-            double? rw = null;
-            double? rh = null;
+            bool explicitId = false;
+            double? rx = null, ry = null, rw = null, rh = null;
             var pos = new List<ParsedToken>();
             for (int i = 1; i < tokens.Count; i++)
             {
-                if (IsKnownAttributeStart(tokens, i, ["id", "w", "width", "h", "height"]))
+                if (!tokens[i].WasQuoted && IsKnownAttributeStart(tokens, i, ["id", "w", "width", "h", "height"]))
                 {
                     var (key, val, nextIndex) = ReadAttribute(tokens, i, "canvas resize");
                     i = nextIndex;
-                    if (key == "id") resizeId = RequireNonEmpty(val, "canvas id");
+                    if (key == "id")
+                    {
+                        resizeId = RequireNonEmpty(val, "canvas id");
+                        if (!IsValidCanvasId(resizeId)) throw new AssistantException("Invalid canvas ID.");
+                        explicitId = true;
+                    }
                     else if (key is "w" or "width") rw = ParsePositiveNumber(val, "canvas w");
                     else rh = ParsePositiveNumber(val, "canvas h");
                 }
@@ -2849,17 +3281,50 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 }
             }
             int pi = 0;
-            if (resizeId is null && pi < pos.Count && (pos[pi].WasQuoted || (!TryParseStrictNumber(pos[pi].Text, out _) && !pos[pi].Text.Contains(','))))
-                resizeId = RequireNonEmpty(pos[pi++].Text, "canvas id");
-            if ((!rw.HasValue || !rh.HasValue) && pi < pos.Count)
+            if (resizeId is null && pi < pos.Count && !pos[pi].WasQuoted &&
+                !TryParseStrictNumber(pos[pi].Text, out _) && !LooksLikeCoordinateToken(pos[pi].Text) &&
+                !pos[pi].Text.Contains(',') && IsValidCanvasId(pos[pi].Text))
             {
-                if (pos.Count - pi == 1 && pos[pi].Text.Contains(','))
+                resizeId = pos[pi++].Text;
+                explicitId = true;
+            }
+            else if (resizeId is null && pi < pos.Count && pos[pi].WasQuoted)
+            {
+                resizeId = RequireNonEmpty(pos[pi++].Text, "canvas id");
+                if (!IsValidCanvasId(resizeId)) throw new AssistantException("Invalid canvas ID.");
+                explicitId = true;
+            }
+            if (pi < pos.Count)
+            {
+                if (rw.HasValue || rh.HasValue)
+                    throw new AssistantException($"Duplicate canvas resize argument '{pos[pi].Text}'.");
+                if (pos.Count - pi == 1 && !pos[pi].WasQuoted && pos[pi].Text.Contains(','))
                 {
-                    (double pw, double ph) = ParseCoordinatePair(pos[pi].Text, "canvas resize");
-                    if (pw <= 0 || ph <= 0)
-                        throw new AssistantException("canvas resize requires positive width and height.");
-                    rw = pw;
-                    rh = ph;
+                    if (pos[pi].Text.Contains('+'))
+                        throw new AssistantException($"Invalid canvas coordinates '{pos[pi].Text}'.");
+                    int commas = pos[pi].Text.Count(c => c == ',');
+                    if (commas == 3)
+                    {
+                        string[] parts = pos[pi].Text.Split(',');
+                        double x1 = ParseStrictNumber(parts[0], "canvas x1");
+                        double y1 = ParseStrictNumber(parts[1], "canvas y1");
+                        double x2 = ParseStrictNumber(parts[2], "canvas x2");
+                        double y2 = ParseStrictNumber(parts[3], "canvas y2");
+                        if (x1 < 0 || y1 < 0 || x2 <= x1 || y2 <= y1 || x2 > 1_000_000 || y2 > 1_000_000)
+                            throw new AssistantException("canvas resize geometry requires non-negative x1,y1 and x2 > x1, y2 > y1.");
+                        rx = x1; ry = y1; rw = x2 - x1; rh = y2 - y1;
+                    }
+                    else if (commas == 1)
+                    {
+                        (double pw, double ph) = ParseCoordinatePair(pos[pi].Text, "canvas resize");
+                        if (pw <= 0 || ph <= 0)
+                            throw new AssistantException("canvas resize requires positive width and height.");
+                        rw = pw; rh = ph;
+                    }
+                    else
+                    {
+                        throw new AssistantException($"Invalid canvas coordinates '{pos[pi].Text}'. Use W,H or X1,Y1,X2,Y2.");
+                    }
                 }
                 else if (pos.Count - pi == 2)
                 {
@@ -2868,18 +3333,20 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 }
                 else
                 {
-                    throw new AssistantException("canvas resize requires positive w and h.");
+                    throw new AssistantException("Use canvas resize id <ID> W,H or X1,Y1,X2,Y2.");
                 }
             }
-            if (!rw.HasValue || !rh.HasValue || !double.IsFinite(rw.Value) || !double.IsFinite(rh.Value) || rw.Value <= 0 || rh.Value <= 0)
+            if (!rw.HasValue || !rh.HasValue || !double.IsFinite(rw.Value) || !double.IsFinite(rh.Value) ||
+                rw.Value <= 0 || rh.Value <= 0 || rw.Value > 1_000_000 || rh.Value > 1_000_000)
                 throw new AssistantException("canvas resize requires finite positive width and height.");
-            return new WireCommand(lineIndex, line, "canvas", new CanvasAction("resize", Id: resizeId, Width: rw, Height: rh));
+            return new WireCommand(lineIndex, line, "canvas", new CanvasAction("resize", Id: resizeId, X: rx, Y: ry, Width: rw, Height: rh, ExplicitId: explicitId));
         }
 
         if (op != "open")
             throw new AssistantException($"Unknown canvas operation '{op}'.");
 
         string? canvasId = null;
+        bool openExplicitId = false;
         string? title = null;
         double? x = null;
         double? y = null;
@@ -2889,13 +3356,17 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         var positional = new List<ParsedToken>();
         for (int i = 1; i < tokens.Count; i++)
         {
-            if (IsKnownAttributeStart(tokens, i, ["id", "title", "x", "y", "w", "width", "h", "height"]))
+            if (!tokens[i].WasQuoted && IsKnownAttributeStart(tokens, i, ["id", "title", "x", "y", "w", "width", "h", "height"]))
             {
                 var (key, val, nextIndex) = ReadAttribute(tokens, i, "canvas open");
                 i = nextIndex;
                 switch (key)
                 {
-                    case "id": canvasId = RequireNonEmpty(val, "canvas id"); break;
+                    case "id":
+                        canvasId = RequireNonEmpty(val, "canvas id");
+                        if (!IsValidCanvasId(canvasId)) throw new AssistantException("Invalid canvas ID.");
+                        openExplicitId = true;
+                        break;
                     case "title": title = val; break;
                     case "x": x = ParseStrictNumber(val, "canvas x"); break;
                     case "y": y = ParseStrictNumber(val, "canvas y"); break;
@@ -2911,27 +3382,51 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             }
         }
 
-        // Positional layout: [id [title [x y w h | x1,y1,x2,y2]]]
+        // Positional layout: [id [title [x y w h | x1,y1,x2,y2 | x,y]]]
         int pIdx = 0;
-        if (canvasId is null && pIdx < positional.Count && (positional[pIdx].WasQuoted || (!TryParseStrictNumber(positional[pIdx].Text, out _) && positional[pIdx].Text.Count(c => c == ',') != 3)))
+        if (canvasId is null && pIdx < positional.Count &&
+            (positional[pIdx].WasQuoted || (!TryParseStrictNumber(positional[pIdx].Text, out _) && !LooksLikeCoordinateToken(positional[pIdx].Text))))
+        {
             canvasId = RequireNonEmpty(positional[pIdx++].Text, "canvas id");
-        if (title is null && pIdx < positional.Count && (positional[pIdx].WasQuoted || (!TryParseStrictNumber(positional[pIdx].Text, out _) && positional[pIdx].Text.Count(c => c == ',') != 3)))
+            if (!IsValidCanvasId(canvasId)) throw new AssistantException("Invalid canvas ID.");
+            openExplicitId = true;
+        }
+        if (title is null && pIdx < positional.Count &&
+            (positional[pIdx].WasQuoted || (!TryParseStrictNumber(positional[pIdx].Text, out _) && !LooksLikeCoordinateToken(positional[pIdx].Text))))
+        {
             title = positional[pIdx++].Text;
+        }
         if (pIdx < positional.Count)
         {
-            if (positional.Count - pIdx == 1 && positional[pIdx].Text.Count(c => c == ',') == 3)
+            if (x.HasValue || y.HasValue || w.HasValue || h.HasValue)
+                throw new AssistantException($"Duplicate canvas open coordinates '{positional[pIdx].Text}'.");
+            if (positional.Count - pIdx == 1 && !positional[pIdx].WasQuoted && positional[pIdx].Text.Contains(','))
             {
-                string[] parts = positional[pIdx].Text.Split(',');
-                double x1 = ParseStrictNumber(parts[0], "canvas x1");
-                double y1 = ParseStrictNumber(parts[1], "canvas y1");
-                double x2 = ParseStrictNumber(parts[2], "canvas x2");
-                double y2 = ParseStrictNumber(parts[3], "canvas y2");
-                if (x2 <= x1 || y2 <= y1)
-                    throw new AssistantException("canvas open geometry requires x2 > x1 and y2 > y1.");
-                x = x1;
-                y = y1;
-                w = x2 - x1;
-                h = y2 - y1;
+                if (positional[pIdx].Text.Contains('+'))
+                    throw new AssistantException($"Invalid canvas coordinates '{positional[pIdx].Text}'.");
+                int commas = positional[pIdx].Text.Count(c => c == ',');
+                if (commas == 3)
+                {
+                    string[] parts = positional[pIdx].Text.Split(',');
+                    double x1 = ParseStrictNumber(parts[0], "canvas x1");
+                    double y1 = ParseStrictNumber(parts[1], "canvas y1");
+                    double x2 = ParseStrictNumber(parts[2], "canvas x2");
+                    double y2 = ParseStrictNumber(parts[3], "canvas y2");
+                    if (x1 < 0 || y1 < 0 || x2 <= x1 || y2 <= y1 || x2 > 1_000_000 || y2 > 1_000_000)
+                        throw new AssistantException("canvas open geometry requires non-negative x1,y1 and x2 > x1, y2 > y1.");
+                    x = x1; y = y1; w = x2 - x1; h = y2 - y1;
+                }
+                else if (commas == 1)
+                {
+                    (double px, double py) = ParseCoordinatePair(positional[pIdx].Text, "canvas open");
+                    if (px < 0 || py < 0 || px > 1_000_000 || py > 1_000_000)
+                        throw new AssistantException("canvas open coordinates must be finite and non-negative.");
+                    x = px; y = py;
+                }
+                else
+                {
+                    throw new AssistantException($"Invalid canvas coordinates '{positional[pIdx].Text}'. Use X,Y or X1,Y1,X2,Y2.");
+                }
             }
             else if (positional.Count - pIdx == 4)
             {
@@ -2939,14 +3434,16 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 y = ParseStrictNumber(positional[pIdx++].Text, "canvas y");
                 w = ParsePositiveNumber(positional[pIdx++].Text, "canvas w");
                 h = ParsePositiveNumber(positional[pIdx++].Text, "canvas h");
+                if (x.Value < 0 || y.Value < 0 || x.Value + w.Value > 1_000_000 || y.Value + h.Value > 1_000_000)
+                    throw new AssistantException("canvas open geometry out of bounds.");
             }
             else
             {
-                throw new AssistantException("canvas open geometry requires x y w h or x1,y1,x2,y2.");
+                throw new AssistantException("canvas open geometry requires X,Y, X1,Y1,X2,Y2, or x y w h.");
             }
         }
 
-        return new WireCommand(lineIndex, line, "canvas", new CanvasAction("open", canvasId, title, x, y, w, h));
+        return new WireCommand(lineIndex, line, "canvas", new CanvasAction("open", canvasId, title, x, y, w, h, ExplicitId: openExplicitId));
     }
 
     private static MoveShapesAction ParseMoveShapes(string rest)
@@ -4094,11 +4591,136 @@ public sealed class SkydiveWireProtocol : IWireProtocol
 
     private static string[] SplitWhitespace(string line) =>
         line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+
+    /// <summary>
+    /// Detects stray post-command EOS gibberish/artifact lines (e.g. control/U+FFFD/EOS tags, bare punctuation,
+    /// mixed non-CJK letter scripts, or unpunctuated anomalous short fragments) while preserving legitimate CJK
+    /// narration, punctuated short status sentences (e.g. <c>HTTP 404.</c>, <c>not sent.</c>), and clean
+    /// capitalized short English completions (e.g. <c>Ready</c>, <c>All set</c>, <c>Opened Teams</c>) after
+    /// non-<c>sleep</c> commands (macOS PR #149).
+    /// </summary>
+    public static bool IsLikelyStrayPostCommandGibberish(string? rawText, bool afterSleep = false)
+    {
+        string trimmed = (rawText ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+            return true;
+
+        bool hasLetterOrDigit = false;
+        int cjkCount = 0;
+        foreach (Rune rune in trimmed.EnumerateRunes())
+        {
+            int v = rune.Value;
+            if (v == 0xFFFD || v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F))
+                return true;
+            if (Rune.IsLetter(rune) || Rune.IsNumber(rune))
+                hasLetterOrDigit = true;
+            if (v is (>= 0x3040 and <= 0x30FF) or (>= 0x3400 and <= 0x4DBF) or (>= 0x4E00 and <= 0x9FFF) or (>= 0xAC00 and <= 0xD7AF))
+                cjkCount++;
+        }
+
+        string lower = trimmed.ToLowerInvariant();
+        if ((trimmed.Contains("<|", StringComparison.Ordinal) && trimmed.Contains("|>", StringComparison.Ordinal)) ||
+            lower is "</s>" or "<s>" or "[end]" or "[/inst]" or "<eos>" or "</eos>")
+            return true;
+
+        if (!hasLetterOrDigit)
+            return true;
+
+        bool hasTerminalPunctuation = false;
+        char last = trimmed[^1];
+        if (".!?。！？…".Contains(last))
+        {
+            hasTerminalPunctuation = true;
+        }
+        else if (trimmed.Length >= 2 && "\"'”’）)".Contains(last) && ".!?。！？…".Contains(trimmed[^2]))
+        {
+            hasTerminalPunctuation = true;
+        }
+
+        string[] tokens = SplitWhitespace(trimmed);
+        foreach (string tok in tokens)
+        {
+            if (HasMixedNonCjkLetterScripts(tok))
+                return true;
+        }
+
+        if (cjkCount >= 2)
+            return false;
+        if (cjkCount == 1)
+            return afterSleep && !hasTerminalPunctuation && trimmed.Length <= 2;
+
+        if (!hasTerminalPunctuation)
+        {
+            if (afterSleep)
+            {
+                if (tokens.Length <= 3 || trimmed.Length <= 16)
+                    return true;
+                if (Rune.DecodeFromUtf16(trimmed, out Rune firstRune, out _) == System.Buffers.OperationStatus.Done &&
+                    Rune.IsLower(firstRune))
+                    return true;
+            }
+            else
+            {
+                bool isShortFragment = tokens.Length <= 3 || trimmed.Length <= 16;
+                if (isShortFragment &&
+                    Rune.DecodeFromUtf16(trimmed, out Rune firstRune, out _) == System.Buffers.OperationStatus.Done &&
+                    !Rune.IsUpper(firstRune))
+                    return true;
+                if (tokens.Length <= 3 && tokens.Length > 0 && tokens[0].Length >= 4 &&
+                    tokens[0].All(static c => c is >= 'A' and <= 'Z'))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private enum NonCjkLetterScript
+    {
+        None = 0,
+        Latin = 1,
+        Cyrillic = 2,
+        Hebrew = 3,
+        Arabic = 4,
+        Greek = 5,
+        Devanagari = 6,
+        Thai = 7
+    }
+
+    private static bool HasMixedNonCjkLetterScripts(string token)
+    {
+        NonCjkLetterScript first = NonCjkLetterScript.None;
+        foreach (Rune rune in token.EnumerateRunes())
+        {
+            int v = rune.Value;
+            NonCjkLetterScript script = v switch
+            {
+                (>= 0x0041 and <= 0x005A) or (>= 0x0061 and <= 0x007A) or (>= 0x00C0 and <= 0x024F) or (>= 0x1E00 and <= 0x1EFF) => NonCjkLetterScript.Latin,
+                >= 0x0400 and <= 0x052F => NonCjkLetterScript.Cyrillic,
+                >= 0x0590 and <= 0x05FF => NonCjkLetterScript.Hebrew,
+                (>= 0x0600 and <= 0x06FF) or (>= 0x0750 and <= 0x077F) => NonCjkLetterScript.Arabic,
+                >= 0x0370 and <= 0x03FF => NonCjkLetterScript.Greek,
+                >= 0x0900 and <= 0x097F => NonCjkLetterScript.Devanagari,
+                >= 0x0E00 and <= 0x0E7F => NonCjkLetterScript.Thai,
+                _ => NonCjkLetterScript.None
+            };
+            if (script == NonCjkLetterScript.None)
+                continue;
+            if (first == NonCjkLetterScript.None)
+                first = script;
+            else if (first != script)
+                return true;
+        }
+        return false;
+    }
 }
+
+public sealed record SuppressedPostCommandMetadata(string Reason, string LastCommand, int CharCount);
 
 public sealed class SkydiveWireStreamParser(bool resilient = false, (double Width, double Height)? pictureBounds = null) : IWireStreamParser
 {
     private readonly StringBuilder _buffer = new();
+    private readonly List<SuppressedPostCommandMetadata> _suppressedEvents = [];
     private StringBuilder? _patchBuffer;
     private StringBuilder? _document;
     private bool _hasDocumentLine;
@@ -4109,12 +4731,19 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
     private bool _pendingCr;
     private bool _doneSeen;
     private bool _insideCodeFence;
+    private bool _hasEmittedCommand;
+    private string? _lastEmittedCommandName;
     private int _lineIndex;
 
     public (double Width, double Height)? PictureBounds { get; set; } = pictureBounds;
     public string PartialLine => _buffer.ToString();
     public bool InsidePatch => _patchBuffer is not null;
     public bool InsideCodeFence => _insideCodeFence;
+    public int SuppressedPostCommandCount { get { lock (_buffer) return _suppressedEvents.Count; } }
+    public IReadOnlyList<SuppressedPostCommandMetadata> SuppressedPostCommandEvents
+    {
+        get { lock (_buffer) return [.. _suppressedEvents]; }
+    }
     public bool HasPendingText
     {
         get
@@ -4142,9 +4771,19 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
             if (_rejected || _doneSeen || _document is not null || _pendingText is not null)
                 return PartialLinePreview.None;
             string partial = _buffer.ToString();
-            return LooksLikeText(partial.TrimStart()) ? PartialLinePreview.None :
-                SkydiveWireProtocol.ClassifyPartialLine(partial, pictureBoundsOverride ?? PictureBounds,
-                    insidePatch: InsidePatch, insideCodeFence: _insideCodeFence);
+            if (LooksLikeText(partial.TrimStart()))
+                return PartialLinePreview.None;
+            var preview = SkydiveWireProtocol.ClassifyPartialLine(partial, pictureBoundsOverride ?? PictureBounds,
+                insidePatch: InsidePatch, insideCodeFence: _insideCodeFence);
+            if (preview.Kind == PartialLinePreviewKind.Prose && _hasEmittedCommand)
+            {
+                if (string.Equals(_lastEmittedCommandName, "sleep", StringComparison.Ordinal) ||
+                    SkydiveWireProtocol.IsLikelyStrayPostCommandGibberish(preview.ProseText, afterSleep: false))
+                {
+                    return PartialLinePreview.None;
+                }
+            }
+            return preview;
         }
     }
 
@@ -4158,6 +4797,8 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
             _patchBuffer = null;
             _pendingCr = false;
             _insideCodeFence = false;
+            _hasEmittedCommand = false;
+            _lastEmittedCommandName = null;
             ResetText();
             if (line.Length > 0 && patch.Length > 0)
                 return $"{patch}\n{line}";
@@ -4207,8 +4848,34 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
             if (_document is not null)
                 RejectText(emitted, "Unterminated text <<END_TEXT block.");
             FlushPendingText(emitted);
+            _hasEmittedCommand = false;
+            _lastEmittedCommandName = null;
             return emitted;
         }
+    }
+
+    private void RecordEmittedCommandLocked(string toolName)
+    {
+        _hasEmittedCommand = true;
+        _lastEmittedCommandName = toolName;
+    }
+
+    private bool ShouldSuppressPostCommandProseLocked(string text)
+    {
+        if (!_hasEmittedCommand)
+            return false;
+        bool afterSleep = string.Equals(_lastEmittedCommandName, "sleep", StringComparison.Ordinal);
+        string reason;
+        if (_doneSeen)
+            reason = "after_terminal_command";
+        else if (SkydiveWireProtocol.IsLikelyStrayPostCommandGibberish(text, afterSleep))
+            reason = afterSleep ? "stray_after_sleep" : "stray_after_command";
+        else
+            return false;
+
+        if (_suppressedEvents.Count < 32)
+            _suppressedEvents.Add(new SuppressedPostCommandMetadata(reason, _lastEmittedCommandName ?? "none", text.Trim().Length));
+        return true;
     }
 
     private void ResetText()
@@ -4234,8 +4901,9 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
     {
         if (_pendingText is { } pending)
         {
+            RecordEmittedCommandLocked(pending.ToolName);
             emitted.Add(pending with { LineIndex = _lineIndex++ });
-            if (_pendingStatus is { } status)
+            if (_pendingStatus is { } status && !ShouldSuppressPostCommandProseLocked(status))
                 emitted.Add(new WireCommand(_lineIndex++, status, "prose", new ProseNarrationAction(status)));
         }
         ResetText();
@@ -4251,6 +4919,7 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
             return;
         }
         _doneSeen = command.Action is DoneAction;
+        RecordEmittedCommandLocked(command.ToolName);
         emitted.Add(command with { LineIndex = _lineIndex++ });
     }
 
@@ -4316,6 +4985,7 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
             {
                 string patchText = _patchBuffer.ToString().TrimEnd();
                 _patchBuffer = null;
+                RecordEmittedCommandLocked("apply_patch");
                 emitted.Add(new WireCommand(_lineIndex++, "*** Begin Patch ... *** End Patch", "apply_patch", new ApplyPatchAction(patchText)));
             }
             return;
@@ -4413,7 +5083,8 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
 
         if (split)
         {
-            emitted.Add(new WireCommand(_lineIndex++, prose, "prose", new ProseNarrationAction(prose)));
+            if (!ShouldSuppressPostCommandProseLocked(prose))
+                emitted.Add(new WireCommand(_lineIndex++, prose, "prose", new ProseNarrationAction(prose)));
             Accept(emitted, inline);
         }
         else if (malformed)
@@ -4421,7 +5092,7 @@ public sealed class SkydiveWireStreamParser(bool resilient = false, (double Widt
             emitted.Add(new WireCommand(_lineIndex++, cleaned, "parse_error",
                 new InvalidCommandAction(error!, SkydiveWireProtocol.BuildUsageHint(cleaned))));
         }
-        else if (cleaned.Length > 0)
+        else if (cleaned.Length > 0 && !ShouldSuppressPostCommandProseLocked(cleaned))
             emitted.Add(new WireCommand(_lineIndex++, cleaned, "prose", new ProseNarrationAction(cleaned)));
     }
 

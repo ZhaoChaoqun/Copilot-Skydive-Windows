@@ -21,6 +21,7 @@ public static class WireAndTerraTests
         TestWireVerbs(check);
         TestWireStreaming(check);
         TestDocumentText(check);
+        TestV154DslCanvasColorAndEosGuard(check);
         TestWirePolicyAndFormatting(check);
         TestCoordinateResolver(check);
         TestConversationWindow(check);
@@ -515,6 +516,98 @@ public static class WireAndTerraTests
             rejectedAfterDone = true;
         }
         check(rejectedAfterDone, "wire stream rejects commands after done");
+    }
+
+    private static void TestV154DslCanvasColorAndEosGuard(Action<bool, string> check)
+    {
+        // 1. Natural color aliases (keeping exact 148 CSS table + calibrated theme swatches) & explicit Unknown color diagnostics.
+        string[] naturalNames =
+        [
+            "peach", "apricot", "cream", "mint", "lilac", "charcoal", "burgundy", "mustard",
+            "ochre", "sage", "rust", "terracotta", "blush", "sky", "slate", "sand"
+        ];
+        bool allNaturalOk = SkydiveNamedColors.CssNamedColorNames.Count == 148 &&
+                            naturalNames.All(n => SkydiveNamedColors.Resolve(n) is not null && SkydiveNamedColors.AcceptedNames.Contains(n)) &&
+                            SkydiveNamedColors.Resolve("peach") is { Canonical: "peachpuff", Red: 255, Green: 218, Blue: 185 } &&
+                            SkydiveNamedColors.Resolve("sky") is { Canonical: "sky", Red: 0x38, Green: 0xBD, Blue: 0xF8 };
+
+        bool unknownRect = !SkydiveWireProtocol.TryParseLine("rect 10,10,80,80 color=unicorn", out _, out string? rectErr) &&
+                           rectErr?.Contains("Unknown color 'unicorn'", StringComparison.Ordinal) == true;
+        bool unknownBarePoly = !SkydiveWireProtocol.TryParseLine("polyline 10,10 20,20 10,30 unicorn", out _, out string? polyErr) &&
+                               polyErr?.Contains("Unknown color 'unicorn'", StringComparison.Ordinal) == true;
+        bool unknownLabel = !SkydiveWireProtocol.TryParseLine("label 10,10 unicorn : Hi", out _, out string? lblErr) &&
+                            lblErr?.Contains("Unknown color 'unicorn'", StringComparison.Ordinal) == true;
+        bool unknownPlatter = !SkydiveWireProtocol.TryParseLine("platter 10,10,100,100 tint=unicorn", out _, out string? platErr) &&
+                              platErr?.Contains("Unknown color 'unicorn'", StringComparison.Ordinal) == true;
+        static bool TryParseAppJson(string json, out WireCommand? cmd, out string? err)
+        {
+            try { cmd = SkydiveWireProtocol.ParseAppActionJson(json); err = null; return true; }
+            catch (AssistantException ex) { cmd = null; err = ex.Message; return false; }
+        }
+        bool unknownJsonCircle = !TryParseAppJson("""{"command":"circle","cx":50,"cy":50,"r":20,"fill":"unicorn"}""", out _, out string? circErr) &&
+                                 circErr?.Contains("Unknown color 'unicorn'", StringComparison.Ordinal) == true;
+        check(allNaturalOk && unknownRect && unknownBarePoly && unknownLabel && unknownPlatter && unknownJsonCircle,
+            "v1.54 #149: 16 natural color aliases resolve with 148 CSS intact and invalid shape/label/platter/JSON colors report Unknown color");
+
+        // 2. Filled polylines with exact Shoelace non-zero polygon area (text + JSON).
+        var validFilledPoly = SkydiveWireProtocol.ParseLine("polyline 10,10 100,10 55,90 fill=peach").Action as DrawShapeAction;
+        var validJsonPoly = SkydiveWireProtocol.ParseAppActionJson(
+            """{"command":"polyline","points":[{"x":10,"y":10},{"x":100,"y":10},{"x":55,"y":90}],"fillColor":"apricot","canvas":"notes"}""").Action as DrawShapeAction;
+        bool rejectedTwoPointFill = !SkydiveWireProtocol.TryParseLine("polyline 10,10 20,20 fill=peach", out _, out _);
+        bool rejectedCollinearFill = !SkydiveWireProtocol.TryParseLine("polyline 10,10 20,10 30,10 fill=peach", out _, out _);
+        bool rejectedRetraceFill = !SkydiveWireProtocol.TryParseLine("polyline 10,10 20,10 20,20 20,10 fill=peach", out _, out _);
+        bool rejectedJsonRetrace = !TryParseAppJson(
+            """{"command":"polyline","points":[{"x":10,"y":10},{"x":20,"y":10},{"x":20,"y":20},{"x":20,"y":10}],"fill":"peach"}""", out _, out _);
+        bool openCollinearAllowed = SkydiveWireProtocol.TryParseLine("polyline 10,10 20,10 30,10 color=peach", out _, out _);
+        check(validFilledPoly is { Kind: "polyline", Fill: "peach", Color: null } &&
+              validJsonPoly is { Kind: "polyline", Fill: "apricot", CanvasId: "notes" } &&
+              rejectedTwoPointFill && rejectedCollinearFill && rejectedRetraceFill && rejectedJsonRetrace && openCollinearAllowed,
+            "v1.54 #149: filled polyline enforces exact Shoelace non-zero area across text DSL and JSON while keeping open polylines valid");
+
+        // 3. Canvas 2-arg/4-arg open/move/resize, malformed coordinate rejection, and strict JSON canvas IDs.
+        var openOrigin = SkydiveWireProtocol.ParseLine("canvas open notes 120,240").Action as CanvasAction;
+        var move4 = SkydiveWireProtocol.ParseLine("canvas move id notes 100,120,500,420").Action as CanvasAction;
+        var resize4 = SkydiveWireProtocol.ParseLine("canvas resize id notes 50,60,450,360").Action as CanvasAction;
+        var jsonCanvasMove = SkydiveWireProtocol.ParseAppActionJson("""{"command":"canvas","operation":"move","canvas":"feedback","x":200,"y":150}""").Action as CanvasAction;
+        bool rejectBadCoords = !SkydiveWireProtocol.TryParseLine("canvas open notes 10,abc", out _, out _) &&
+                               !SkydiveWireProtocol.TryParseLine("canvas move notes +10,20", out _, out _) &&
+                               !SkydiveWireProtocol.TryParseLine("canvas move notes 10,20,30", out _, out _);
+        bool rejectBadJsonIds = !TryParseAppJson("""{"command":"canvas","operation":"move","id":null,"x":10,"y":20}""", out _, out _) &&
+                                !TryParseAppJson("""{"command":"canvas","operation":"move","canvas":"  ","x":10,"y":20}""", out _, out _) &&
+                                !TryParseAppJson("""{"command":"canvas","operation":"move","id":123,"x":10,"y":20}""", out _, out _) &&
+                                !TryParseAppJson("""{"command":"canvas","operation":"move","id":"a","canvas_id":"b","x":10,"y":20}""", out _, out _);
+        check(openOrigin is { Operation: "open", Id: "notes", X: 120, Y: 240, Width: null, Height: null } &&
+              move4 is { Operation: "move", Id: "notes", X: 100, Y: 120, Width: 400, Height: 300 } &&
+              resize4 is { Operation: "resize", Id: "notes", X: 50, Y: 60, Width: 400, Height: 300 } &&
+              jsonCanvasMove is { Operation: "move", Id: "feedback", X: 200, Y: 150, ExplicitId: true } &&
+              rejectBadCoords && rejectBadJsonIds,
+            "v1.54 #149: canvas open/move/resize support 2-arg and 4-arg geometry and reject malformed coords or null/blank/conflicting JSON IDs");
+
+        // 4. Stray post-command EOS gibberish guard (preserving CJK, punctuated status, capitalized completions, and PR #140 spill lock).
+        var p = new SkydiveWireStreamParser(resilient: true);
+        var items = new List<WireCommand>();
+        items.AddRange(p.Feed("sleep 800\n"));
+        items.AddRange(p.Feed("waswo he"));
+        bool previewHeldAfterSleep = p.GetCurrentPartialPreview().Kind == PartialLinePreviewKind.None;
+        items.AddRange(p.Feed("\nHTTP 404.\nnot sent.\nmove 100,200\nclick\n"));
+        items.AddRange(p.Feed("THOOK misava\n<|endoftext|>\nReady\nAll set\nOpened Teams\n好的，继续下一步。\n"));
+        items.AddRange(p.Finish());
+        var proseLines = items.Where(i => i.Action is ProseNarrationAction).Select(i => ((ProseNarrationAction)i.Action).Text).ToArray();
+        bool eosFilteringOk = previewHeldAfterSleep &&
+                              proseLines.SequenceEqual(["HTTP 404.", "not sent.", "Ready", "All set", "Opened Teams", "好的，继续下一步。"]) &&
+                              p.SuppressedPostCommandCount == 3 &&
+                              p.SuppressedPostCommandEvents.All(e => e.CharCount > 0 && !string.IsNullOrEmpty(e.Reason));
+
+        // Verify PR #140 multiline spill-lock STILL runs before EOS gibberish suppression!
+        var spill = new SkydiveWireStreamParser(resilient: true);
+        var spillItems = new List<WireCommand>();
+        spillItems.AddRange(spill.Feed("text Line one\nwaswo he\npress ctrl+s\n"));
+        spillItems.AddRange(spill.Finish());
+        bool pr140PriorityOk = spillItems.Any(i => i.Action is InvalidCommandAction) &&
+                               !spillItems.Any(i => i.Action is PressKeysAction);
+
+        check(eosFilteringOk && pr140PriorityOk,
+            $"v1.54 #149: EOS guard suppresses stray post-command/sleep gibberish while preserving status, Ready, CJK, and PR #140 spill lock (prose={string.Join('|', proseLines)}, suppressed={p.SuppressedPostCommandCount})");
     }
 
     private static void TestWirePolicyAndFormatting(Action<bool, string> check)

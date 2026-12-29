@@ -3380,6 +3380,89 @@ internal static class DesktopAgentChecks
                 backoffHud.Close();
             }
         }
+
+        // v1.54 (#149): Live WPF filled closed polyline (atomic non-animated Polygon, fill-only without forced stroke,
+        // direct collinear guard before undo) and HiDPI canvas 2-arg move clamping against both frame & rcWork taskbar.
+        {
+            using var v154Overlay = new OverlayPresenter();
+            v154Overlay.AnimateStrokes = true;
+            var frame2x = new CapturedFrame(
+                154, DateTimeOffset.UtcNow, CreateSolidJpeg(1280, 720, 20, 24, 30),
+                1280, 720, new PixelRect(0, 0, 2560, 1440), 101, 2001, "Notepad", "V154");
+
+            // 1. Filled polyline commits atomically (skips stroke animation), renders closed Polygon with no forced stroke, and rejects collinear direct draws without mutating undo stack.
+            var polyRes = await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("polyline 100,100 220,100 160,200 fill=peach id=tri1"), frame2x, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var win = v154Overlay.CanvasWindowForTesting!;
+            bool renderedPolygonNoStroke = win.GetShapeVisualElementForTesting("tri1") is System.Windows.Shapes.Polygon polyEl &&
+                                           polyEl.Points.Count == 3 && polyEl.Fill is not null && polyEl.Stroke is null;
+            bool directCollinearBlocked = false;
+            try
+            {
+                win.DrawShape(new DrawShapeAction("polyline", [(10, 10), (20, 10), (30, 10)], Fill: "peach"));
+            }
+            catch (AssistantException)
+            {
+                directCollinearBlocked = true;
+            }
+            Check(polyRes.Ok && renderedPolygonNoStroke && directCollinearBlocked,
+                "v1.54 #149: filled polyline skips stroke animation, renders closed Polygon fill-only, and guards direct collinear draws");
+
+            // 2. Codex exact HiDPI clamp regression: 1280x720 -> 2560x1440, 360x260 board moved to (1150,600)
+            //    clamps to (920,460) inside full frame, and (920,420) when physical rcWork height is 1360,
+            //    translating attached shape + InkLayerEngine stroke by the actual clamped delta!
+            await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("canvas open notes \"Notes\" 100,100,460,360"), frame2x, CancellationToken.None);
+            await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("rect 120,120,180,180 color=apricot canvas=notes id=box1"), frame2x, CancellationToken.None);
+            await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink pen down id=s1 canvas=notes 150,150 200,180"), frame2x, CancellationToken.None);
+            await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink pen up 200,180"), frame2x, CancellationToken.None);
+
+            // Move 1: full 2560x1440 frame -> clamped picture rect (920,460,1280,720; 360x260)
+            var moveFull = await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("canvas move id notes 1150,600"), frame2x, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            string summaryFull = v154Overlay.DescribeVisibleOverlays();
+            bool fullClampedOk = moveFull.Ok &&
+                                 summaryFull.Contains("notes [focused]:\"Notes\" (920,460,1280,720; 360x260)", StringComparison.Ordinal);
+
+            // Move 2: physical rcWork height = 1360 (80px taskbar) -> clamped picture rect (920,420,1280,680; 360x260)
+            win.ActiveDisplayWorkAreaOverrideForTesting = new PixelRect(0, 0, 2560, 1360);
+            var moveWork = await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("canvas move id notes 1150,600"), frame2x, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            string summaryWork = v154Overlay.DescribeVisibleOverlays();
+            bool workClampedOk = moveWork.Ok &&
+                                 summaryWork.Contains("notes [focused]:\"Notes\" (920,420,1280,680; 360x260)", StringComparison.Ordinal);
+
+            // Attached shape box1 started at (120,120) pic = (240,240) phys inside board (200,200) -> offset (+40,+40) phys
+            // After board moved to (920,420) pic = (1840,840) phys, box1 must sit at (1880,880) phys, and ink s1 at (970,470) pic!
+            var movedBox = win.GetShapeSnapshotsForTesting().FirstOrDefault(s => s.Id == "box1");
+            var movedStroke = v154Overlay.InkLayer.Strokes.FirstOrDefault(s => s.Id == "s1");
+            bool contentsAligned = movedBox.Points is { Count: > 0 } &&
+                                   Math.Abs(movedBox.Points[0].X - 1880.0) <= 1.5 &&
+                                   Math.Abs(movedBox.Points[0].Y - 880.0) <= 1.5 &&
+                                   movedStroke is not null &&
+                                   Math.Abs(movedStroke.Points[0].X - 970.0) <= 1.5 &&
+                                   Math.Abs(movedStroke.Points[0].Y - 470.0) <= 1.5;
+
+            // Unknown canvas ID on move must fail (not fake ok)
+            var moveMissing = await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("canvas move id missing_board 100,100"), frame2x, CancellationToken.None);
+
+            // 2-arg reopen on existing board preserves 360x260 size & title "Notes"
+            var reopenRes = await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("canvas open notes 200,150"), frame2x, CancellationToken.None);
+            string summaryReopen = v154Overlay.DescribeVisibleOverlays();
+            bool reopenPreserved = reopenRes.Ok &&
+                                   summaryReopen.Contains("notes [focused]:\"Notes\" (200,150,560,410; 360x260)", StringComparison.Ordinal);
+
+            Check(fullClampedOk && workClampedOk && contentsAligned && !moveMissing.Ok && reopenPreserved,
+                $"v1.54 #149: HiDPI canvas 2-arg move clamps to frame & rcWork taskbar, translates shapes+ink by actual delta, preserves size/title on reopen, and rejects unknown IDs (full='{summaryFull}', work='{summaryWork}')");
+        }
     }
 
     private static async Task CheckReviewHudAsync()

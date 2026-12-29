@@ -379,7 +379,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         var translated = shape with { Points = mappedPoints, Radius = mappedRadius };
         string kind = (shape.Kind ?? string.Empty).Trim().ToLowerInvariant();
 
-        bool isFreehandPath = (kind.StartsWith("pen", StringComparison.Ordinal) ||
+        bool isFilledPolyline = kind == "polyline" && SkydiveWireProtocol.IsVisibleFillToken(shape.Fill);
+        bool isFreehandPath = !isFilledPolyline &&
+                              (kind.StartsWith("pen", StringComparison.Ordinal) ||
                                kind is "polyline" or "line" or "arrow") &&
                               mappedPoints.Count >= 2;
         bool isCircle = kind == "circle" && mappedPoints.Count >= 1 && mappedRadius is > 4;
@@ -1485,6 +1487,23 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
             case CanvasAction canvas:
             {
+                string op = string.IsNullOrWhiteSpace(canvas.Operation) ? "list" : canvas.Operation.Trim().ToLowerInvariant();
+                if (map is { ImageWidth: > 0, ImageHeight: > 0 } picMap && op is "open" or "move" or "resize")
+                {
+                    if (canvas.X.HasValue && (!double.IsFinite(canvas.X.Value) || canvas.X.Value < 0 || canvas.X.Value > picMap.ImageWidth))
+                        return ToolExecutionResult.Failure("invalid_coordinates", $"Canvas X ({canvas.X.Value}) is outside picture width {picMap.ImageWidth}.");
+                    if (canvas.Y.HasValue && (!double.IsFinite(canvas.Y.Value) || canvas.Y.Value < 0 || canvas.Y.Value > picMap.ImageHeight))
+                        return ToolExecutionResult.Failure("invalid_coordinates", $"Canvas Y ({canvas.Y.Value}) is outside picture height {picMap.ImageHeight}.");
+                    if (canvas.Width.HasValue && (!double.IsFinite(canvas.Width.Value) || canvas.Width.Value <= 0 || canvas.Width.Value > picMap.ImageWidth))
+                        return ToolExecutionResult.Failure("invalid_coordinates", $"Canvas width ({canvas.Width.Value}) is outside picture width {picMap.ImageWidth}.");
+                    if (canvas.Height.HasValue && (!double.IsFinite(canvas.Height.Value) || canvas.Height.Value <= 0 || canvas.Height.Value > picMap.ImageHeight))
+                        return ToolExecutionResult.Failure("invalid_coordinates", $"Canvas height ({canvas.Height.Value}) is outside picture height {picMap.ImageHeight}.");
+                    if (canvas.X.HasValue && canvas.Width.HasValue && canvas.X.Value + canvas.Width.Value > picMap.ImageWidth + 0.5)
+                        return ToolExecutionResult.Failure("invalid_coordinates", $"Canvas right edge ({canvas.X.Value + canvas.Width.Value}) exceeds picture width {picMap.ImageWidth}.");
+                    if (canvas.Y.HasValue && canvas.Height.HasValue && canvas.Y.Value + canvas.Height.Value > picMap.ImageHeight + 0.5)
+                        return ToolExecutionResult.Failure("invalid_coordinates", $"Canvas bottom edge ({canvas.Y.Value + canvas.Height.Value}) exceeds picture height {picMap.ImageHeight}.");
+                }
+
                 double? mappedX = null;
                 double? mappedY = null;
                 if (canvas.X.HasValue && canvas.Y.HasValue)
@@ -1511,6 +1530,10 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     if (canvas.Height.HasValue) mappedH = size.Dy;
                 }
 
+                OverlayRect? frameDesktopBounds = map is { DesktopWidth: > 0, DesktopHeight: > 0 } dm
+                    ? new OverlayRect(dm.DesktopLeft, dm.DesktopTop, dm.DesktopWidth, dm.DesktopHeight)
+                    : null;
+
                 var translated = canvas with { X = mappedX, Y = mappedY, Width = mappedW, Height = mappedH };
                 var result = EnsureCanvasOnUi().HandleCanvas(
                     translated,
@@ -1518,7 +1541,15 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     pictureY: canvas.Y,
                     pictureWidth: canvas.Width,
                     pictureHeight: canvas.Height,
-                    physicalToPictureRect: (px, py, pw, ph) => UnmapPhysicalRect(px, py, pw, ph, map));
+                    physicalToPictureRect: (px, py, pw, ph) => UnmapPhysicalRect(px, py, pw, ph, map),
+                    frameDesktopBounds: frameDesktopBounds);
+
+                if ((op is "move" or "resize") && result.UpdatedCanvas is null)
+                {
+                    return ToolExecutionResult.Failure(
+                        "target_window_not_visible",
+                        $"Canvas '{canvas.Id ?? "active"}' is not open.");
+                }
 
                 if (string.Equals(result.Operation, "clear", StringComparison.OrdinalIgnoreCase) &&
                     !string.IsNullOrWhiteSpace(result.CanvasId))
@@ -1537,7 +1568,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     }
                 }
                 else if ((string.Equals(result.Operation, "move", StringComparison.OrdinalIgnoreCase) ||
-                          string.Equals(result.Operation, "resize", StringComparison.OrdinalIgnoreCase)) &&
+                          string.Equals(result.Operation, "resize", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(result.Operation, "open", StringComparison.OrdinalIgnoreCase)) &&
                          result.PreviousCanvas is { } prevCanvas &&
                          result.UpdatedCanvas is { } nextCanvas)
                 {
@@ -1551,13 +1583,20 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         nextCanvas.PictureY ?? nextCanvas.Y,
                         nextCanvas.PictureWidth ?? nextCanvas.Width,
                         nextCanvas.PictureHeight ?? nextCanvas.Height);
-                    var migOutcome = _inkLayer.MigrateCanvasInkDetailed(
-                        nextCanvas.Id,
-                        fromFrame,
-                        toFrame,
-                        nextCanvas.DisplayHandle ?? _inkLayer.ActiveDisplayHandle);
-                    if (migOutcome.DiscardedStrokeKeys.Count > 0)
-                        EnsureCanvasOnUi().RemoveShapesBySemanticKeys(migOutcome.DiscardedStrokeKeys, pushUndo: false);
+                    if (Math.Abs(fromFrame.Left - toFrame.Left) > 0.01 ||
+                        Math.Abs(fromFrame.Top - toFrame.Top) > 0.01 ||
+                        Math.Abs(fromFrame.Width - toFrame.Width) > 0.01 ||
+                        Math.Abs(fromFrame.Height - toFrame.Height) > 0.01 ||
+                        prevCanvas.DisplayHandle != nextCanvas.DisplayHandle)
+                    {
+                        var migOutcome = _inkLayer.MigrateCanvasInkDetailed(
+                            nextCanvas.Id,
+                            fromFrame,
+                            toFrame,
+                            nextCanvas.DisplayHandle ?? _inkLayer.ActiveDisplayHandle);
+                        if (migOutcome.DiscardedStrokeKeys.Count > 0)
+                            EnsureCanvasOnUi().RemoveShapesBySemanticKeys(migOutcome.DiscardedStrokeKeys, pushUndo: false);
+                    }
                 }
 
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new

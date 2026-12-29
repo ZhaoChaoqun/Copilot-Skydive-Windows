@@ -181,6 +181,30 @@ public static class SkydiveNamedColors
 
     private static readonly Dictionary<string, Components> ThemeAliases = BuildThemeAliases();
 
+    /// <summary>
+    /// High-frequency natural color aliases omitted by W3C CSS3 (kept outside <see cref="CssNamedColorNames"/>
+    /// so the 148-keyword CSS table contract remains exact; <see cref="ThemeAliases"/> takes priority).
+    /// </summary>
+    private static readonly Dictionary<string, Components> NaturalAliases = new(StringComparer.Ordinal)
+    {
+        ["peach"] = new("peachpuff", 255, 218, 185),
+        ["apricot"] = new("apricot", 251, 206, 177),
+        ["cream"] = new("cream", 255, 253, 208),
+        ["mint"] = new("mint", 152, 255, 152),
+        ["lilac"] = new("lilac", 200, 162, 200),
+        ["charcoal"] = new("charcoal", 54, 69, 79),
+        ["burgundy"] = new("burgundy", 128, 0, 32),
+        ["mustard"] = new("mustard", 255, 219, 88),
+        ["ochre"] = new("ochre", 204, 119, 34),
+        ["sage"] = new("sage", 188, 184, 138),
+        ["rust"] = new("rust", 183, 65, 14),
+        ["terracotta"] = new("terracotta", 226, 114, 91),
+        ["blush"] = new("blush", 222, 93, 131),
+        ["sky"] = new("skyblue", 135, 206, 235),
+        ["slate"] = new("slategray", 112, 128, 144),
+        ["sand"] = new("sand", 194, 178, 128)
+    };
+
     public static IReadOnlyCollection<string> CssNamedColorNames => CssByName.Keys;
 
     public static IReadOnlySet<string> AcceptedNames { get; } = BuildAcceptedNames();
@@ -222,6 +246,7 @@ public static class SkydiveNamedColors
     private static HashSet<string> BuildAcceptedNames()
     {
         var set = new HashSet<string>(CssByName.Keys, StringComparer.Ordinal);
+        set.UnionWith(NaturalAliases.Keys);
         set.UnionWith(ThemeAliases.Keys);
         return set;
     }
@@ -311,6 +336,10 @@ public static class SkydiveNamedColors
             if (ThemeAliases.TryGetValue(key, out Components theme))
             {
                 resolved = theme;
+            }
+            else if (NaturalAliases.TryGetValue(key, out Components natural))
+            {
+                resolved = natural;
             }
             else if (CssByName.TryGetValue(key, out Components css))
             {

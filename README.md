@@ -26,6 +26,11 @@
 
 ## 快速上手
 
+**v1.54 画布定位钳制、填充闭合折线、自然色诊断与命令尾随乱码守卫（#149）**：
+- **画布 2/4 参数定位与目标屏工作区钳制**：`canvas move` / `resize` / `open` 在文本 DSL 与 JSON `appAction` 中统一支持 2 参数（`X,Y` 或 `W,H`）与 4 参数对角坐标（`X1,Y1,X2,Y2`），严格校验 JSON 画布 ID（`id`/`canvas`/`canvas_id`/`canvasID` 拒绝 null/空白/非字符串/冲突值），并在保留尺寸与标题的前提下钳制至画面与目标显示器工作区（`MONITORINFO.rcWork`，避开任务栏），所有附属图形/标签/底板与笔迹统一按实际钳制后的坐标变换。
+- **填充闭合折线与自然色诊断**：`polyline` 支持 `fill` 自动闭合渲染与擦除边校验，在文本 DSL、JSON `appAction` 与绘制入口统一以 Shoelace 有符号面积（`|area| > 1e-3`）拒绝不足 3 点、共线及零面积折返折线；补齐 16 项自然色别名（保留精确 148 项 CSS 表与校准主题色），形状/标签/底板未知颜色统一抛出明确 `Unknown color '<token>'` 错误。
+- **流式命令尾随乱码守卫**：在 PR #140 多行文本溢出锁之后拦截命令/`sleep`/终结控制之后的异常控制字符、EOS 标记、混用文字与孤立乱码，同时保留中文旁白、带标点短状态句（`HTTP 404.`、`not sent.`）与非 `sleep` 后的首字母大写短完成提示（`Ready`、`All set`、`Opened Teams`），仅记录无原文的隐私安全元数据。
+
 **v1.53 语音决策时效、裁决保序与停说补救硬化**：
 - **单调时钟语音链 TTL 与裁决保序（#162）**：`CloudDecisionSidecar` 延迟前序片段改用与未执行语音缓冲一致的单调时钟过期策略（15 秒无活动 / 30 秒总上限 / 最多 4 片），并为每次决策请求分配严格递增的 `eval_seq`，防止乱序或过期裁决在取消/新语句后落盘。
 - **停说后在途裁决安全补救与双语判据（#159）**：停说后不再发起新的决策请求，但若停说前已在途的单次决策响应返回正向且当前仍在等待同一 `utterance_id` 的 Final，会在保持既有前景、焦点、权限、未撤回转写与单次投机约束的前提下补救一次隔离提前规划，不提前执行动作，不绕过审批与物理接管；同步丰富中英双语首步判据（云端默认阈值保持 0.85，未配置默认关闭、仅配部署默认 `shadow`）。
@@ -101,7 +106,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.53.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.53.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.54.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.54.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -134,6 +139,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.53.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.53.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.54.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.54.0-win-x64
 ```
