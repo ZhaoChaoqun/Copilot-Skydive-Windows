@@ -927,12 +927,26 @@ internal static class V161SpeakerEmbeddingAndProfileTests
             try { over65LazyStore.Save(); }
             catch (InvalidOperationException) { over65LazySaveBlocked = true; }
             bool over65LazyEnrollBlocked = !over65LazyStore.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BluetoothHfp);
+
+            // Codex R5 P1: Even if A previously observed Missing, then an external 65-prototype file appeared and B failed load,
+            // both A and a fresh loadFromDisk:false instance C MUST revalidate disk before writing and refuse overwrite!
+            string cachedMissingPath = Path.Combine(tempDir, "cached-missing-over65.json");
+            var missingA = new SpeakerProfileStore(cachedMissingPath, loadFromDisk: true);
+            File.WriteAllText(cachedMissingPath, BuildPrototypePayloadJson(65), utf8NoBom);
+            var failedB = new SpeakerProfileStore(cachedMissingPath, loadFromDisk: true);
+            var lazyC = new SpeakerProfileStore(cachedMissingPath, loadFromDisk: false);
+            bool cachedMissingCSaveBlocked = false;
+            try { lazyC.Save(); }
+            catch (InvalidOperationException) { cachedMissingCSaveBlocked = true; }
+            bool cachedMissingAEnrollBlocked = !missingA.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BuiltInMic);
+
             check(
                 cap64RoundTrip && raw64PositiveControlOk &&
                 over65Store.HasLoadFailure && !over65Store.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
                 !over65Store.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BluetoothHfp) && over65SaveBlocked &&
-                over65LazySaveBlocked && over65LazyEnrollBlocked && over65LazyStore.HasLoadFailure,
-                "v1.61 #136: Unified HardMaxPrototypesPerDevice (64) passes BOM-free 64 control and blocks 65-prototype overwrite across loadFromDisk:true/false");
+                over65LazySaveBlocked && over65LazyEnrollBlocked && over65LazyStore.HasLoadFailure &&
+                failedB.HasLoadFailure && cachedMissingCSaveBlocked && cachedMissingAEnrollBlocked,
+                "v1.61 #136: Unified HardMaxPrototypesPerDevice (64) passes BOM-free 64 control and blocks 65-prototype overwrite across cached Missing & loadFromDisk:false");
 
             // Simulated disk write failure & delete failure preserve disk/memory parity honestly
             fakeStorage.FailWrite = true;

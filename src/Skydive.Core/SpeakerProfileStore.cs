@@ -779,6 +779,7 @@ public sealed class SpeakerProfileStore
         public object StateLock { get; } = new();
         public ulong ProfileGeneration { get; set; }
         public ulong DiskRevision { get; set; }
+        public bool RequiresDiskRevalidation { get; set; }
         private readonly List<SharedSpaceState> _spaces = [];
 
         public SharedSpaceState GetOrCreateSpaceLocked(ISpeakerProfileFileStorage storage, string embeddingSpaceId)
@@ -1563,6 +1564,7 @@ public sealed class SpeakerProfileStore
         lock (_coordinator.StateLock)
         {
             _coordinator.DiskRevision++;
+            _coordinator.RequiresDiskRevalidation = false;
             _coordinator.MarkAllSpacesClearedLocked(_coordinator.DiskRevision);
             _localLoadFailed = false;
             lock (_clusterLock)
@@ -1582,6 +1584,7 @@ public sealed class SpeakerProfileStore
         lock (_coordinator.StateLock)
         {
             needsReload = _localLoadFailed ||
+                          _coordinator.RequiresDiskRevalidation ||
                           _space.LoadStatus is StoreLoadStatus.Unloaded or StoreLoadStatus.Failed ||
                           _space.LoadedDiskRevision != _coordinator.DiskRevision;
         }
@@ -1635,10 +1638,13 @@ public sealed class SpeakerProfileStore
         }
         catch
         {
-            // Keep failure state local to this instance so a transient lock during another instance's startup
-            // never wipes an already healthy running instance's last-committed shared snapshot.
+            // Keep read-only snapshot intact for healthy running instances while requiring disk
+            // revalidation before any instance on this path performs a future mutation.
             lock (_coordinator.StateLock)
+            {
                 _localLoadFailed = true;
+                _coordinator.RequiresDiskRevalidation = true;
+            }
             return false;
         }
 
@@ -1649,6 +1655,7 @@ public sealed class SpeakerProfileStore
                 _space.Profiles = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
                 _space.LoadStatus = StoreLoadStatus.Missing;
                 _space.LoadedDiskRevision = _coordinator.DiskRevision;
+                _coordinator.RequiresDiskRevalidation = false;
                 _localLoadFailed = false;
             }
             return true;
@@ -1657,7 +1664,10 @@ public sealed class SpeakerProfileStore
         if (rawBytes.Length == 0)
         {
             lock (_coordinator.StateLock)
+            {
                 _localLoadFailed = true;
+                _coordinator.RequiresDiskRevalidation = true;
+            }
             return false;
         }
 
@@ -1669,7 +1679,10 @@ public sealed class SpeakerProfileStore
         catch
         {
             lock (_coordinator.StateLock)
+            {
                 _localLoadFailed = true;
+                _coordinator.RequiresDiskRevalidation = true;
+            }
             return false;
         }
 
@@ -1679,7 +1692,10 @@ public sealed class SpeakerProfileStore
             payload.DeviceBuckets is null)
         {
             lock (_coordinator.StateLock)
+            {
                 _localLoadFailed = true;
+                _coordinator.RequiresDiskRevalidation = true;
+            }
             return false;
         }
 
@@ -1715,7 +1731,10 @@ public sealed class SpeakerProfileStore
                 if (validProtos.Count >= authoritativeMaxLoadedPrototypes)
                 {
                     lock (_coordinator.StateLock)
+                    {
                         _localLoadFailed = true;
+                        _coordinator.RequiresDiskRevalidation = true;
+                    }
                     return false;
                 }
 
@@ -1742,6 +1761,7 @@ public sealed class SpeakerProfileStore
             _space.Profiles = validated;
             _space.LoadStatus = StoreLoadStatus.Loaded;
             _space.LoadedDiskRevision = _coordinator.DiskRevision;
+            _coordinator.RequiresDiskRevalidation = false;
             _instanceGeneration = _coordinator.ProfileGeneration;
             _localLoadFailed = false;
         }
