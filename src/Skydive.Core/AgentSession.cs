@@ -957,6 +957,13 @@ public sealed partial class AgentSession : IDisposable
             return _screenAccessEnabled && _screenAccessRevision == expectedRevision;
     }
 
+    private bool AreOutboundImagesAuthorized(IReadOnlyList<FrameAttachment> images, long? imagesAccessRevision)
+    {
+        if (images.Count == 0)
+            return true;
+        return imagesAccessRevision is { } rev && IsScreenAccessStillValid(rev);
+    }
+
     public bool DesktopControlEnabled
     {
         get
@@ -1824,8 +1831,25 @@ public sealed partial class AgentSession : IDisposable
             {
                 // PR #53: apply speculative frame & consume peeked notices ONLY upon confirmed promotion!
                 ClearPrefetchedFrame();
-                if (promotedSpeculative.Frame is { } specFrame && TryReadScreenAccessRevision(out long specAccessRev))
+                if (promotedSpeculative.Frame is { } specFrame)
                 {
+                    if (!TryReadScreenAccessRevision(out long specAccessRev))
+                    {
+                        const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                        EmitSay(permMsg);
+                        return CompleteTurn(
+                            currentTurn,
+                            completed: false,
+                            budgetExhausted: false,
+                            finalSay: permMsg,
+                            stepsExecuted: stepsExecuted,
+                            totalToolCalls: totalToolCalls,
+                            stopReason: "capture_permission_revoked",
+                            totalCaptureMs: totalCaptureMs,
+                            firstTtfbMs: firstTtfbMs,
+                            totalToolExecMs: totalToolExecMs,
+                            turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                    }
                     activeFrame = FinalizeFrame(specFrame);
                     SyncTransportPictureGeometryIfNeeded(activeFrame);
                     int seq = _archive.RecordFrame(
@@ -1889,9 +1913,20 @@ public sealed partial class AgentSession : IDisposable
 
                 if (!IsScreenAccessStillValid(initAccessRev))
                 {
-                    activeFrame = null;
-                    nextImages.Clear();
-                    nextImagesAccessRevision = null;
+                    const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                    EmitSay(permMsg);
+                    return CompleteTurn(
+                        currentTurn,
+                        completed: false,
+                        budgetExhausted: false,
+                        finalSay: permMsg,
+                        stepsExecuted: stepsExecuted,
+                        totalToolCalls: totalToolCalls,
+                        stopReason: "capture_permission_revoked",
+                        totalCaptureMs: totalCaptureMs,
+                        firstTtfbMs: firstTtfbMs,
+                        totalToolExecMs: totalToolExecMs,
+                        turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                 }
                 else
                 {
@@ -2955,9 +2990,8 @@ public sealed partial class AgentSession : IDisposable
                     }
                     else
                     {
-                        // PR #165 R2 P0 #1: Re-verify screen access revision right before sending outbound screenshots to the model.
-                        if (request.Images.Count > 0 &&
-                            (!ScreenAccessEnabled || (nextImagesAccessRevision is { } imgRev && !IsScreenAccessStillValid(imgRev))))
+                        // PR #165 R2/R3 P0 #1: Re-verify screen access revision (and reject unversioned images) right before sending outbound screenshots to the model.
+                        if (!AreOutboundImagesAuthorized(request.Images, nextImagesAccessRevision))
                         {
                             const string permMsg = "屏幕访问已关闭，已暂停验证。";
                             EmitSay(permMsg);
@@ -3835,71 +3869,128 @@ public sealed partial class AgentSession : IDisposable
                                 StatusText = $"Sleeping {sleepMs}ms..."
                             });
 
-                            var waitSw = Stopwatch.StartNew();
-                            CapturedFrame settledFrame;
-                            bool changed;
-                            bool settled;
-                            try
+                            if (!TryReadScreenAccessRevision(out long earlyExitAccessRev))
                             {
-                                (settledFrame, changed, settled) = await _desktop.WaitForEarlyExitAsync(activeFrame, sleepMs, stepCt).ConfigureAwait(false);
-                            }
-                            catch (OperationCanceledException) when (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
-                            {
-                                yieldedToSteeringInBatch = true;
-                                steeringYieldCommandIndex = i + 1;
-                                break;
-                            }
-                            waitSw.Stop();
-                            totalCaptureMs += waitSw.ElapsedMilliseconds;
+                                sleepOutcome = await _waitController
+                                    .PerformAdaptiveSleepAsync(sleepMs, hard: false, currentTurn.Epoch, stepCt)
+                                    .ConfigureAwait(false);
+                                _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
 
-                            bool effectiveHard = sleepMs < EarlyExitWaitDetector.ActivationThresholdMs;
-                            bool earlyExited = !effectiveHard && settled && waitSw.Elapsed.TotalMilliseconds < sleepMs - 20.0;
-                            sleepOutcome = new SleepExecutionOutcome(
-                                RequestedMs: sleepMs,
-                                ActualMs: waitSw.Elapsed.TotalMilliseconds,
-                                RequestedHard: false,
-                                EffectiveHard: effectiveHard,
-                                EarlyExited: earlyExited,
-                                ExitReason: earlyExited ? SleepExitReason.EarlyExit : SleepExitReason.Completed);
-                            _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
-
-                            activeFrame = FinalizeFrame(settledFrame);
-                            SyncTransportPictureGeometryIfNeeded(activeFrame);
-                            if (changed)
-                                InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
-
-                            needsPostActionSettle = false;
-
-                            int seq = _archive.RecordFrame(
-                                activeFrame.Jpeg,
-                                activeFrame.ImageWidth,
-                                activeFrame.ImageHeight,
-                                activeFrame.ActiveApp,
-                                activeFrame.ActiveWindowTitle,
-                                "sleep",
-                                changed ? "changed" : "unchanged");
-                            _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "sleep", activeFrame.Jpeg);
-
-                            explicitAttachments.Add(new FrameAttachment(
-                                activeFrame.Jpeg,
-                                activeFrame.ImageWidth,
-                                activeFrame.ImageHeight,
-                                BuildFrameCaption(activeFrame, seq, changed, settled, clickPoint: null)));
-                            sleepCapturedFrames.Add(activeFrame);
-
-                            result = ToolExecutionResult.Success(
-                                JsonSerializer.Serialize(new
+                                if (sleepOutcome.ExitReason == SleepExitReason.Cancelled && !turnCt.IsCancellationRequested && IsSteeringYieldRequested())
                                 {
-                                    ok = true,
-                                    slept_ms = (int)Math.Round(waitSw.Elapsed.TotalMilliseconds),
-                                    requested_ms = sleepMs,
-                                    hard = false,
-                                    visual_change = changed,
-                                    settled,
-                                    early_exited = earlyExited
-                                }),
-                                visualChange: changed,
-                                explicitFrame: activeFrame);
+                                    yieldedToSteeringInBatch = true;
+                                    steeringYieldCommandIndex = i + 1;
+                                    break;
+                                }
+                                if (sleepOutcome.ExitReason == SleepExitReason.Cancelled || !IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                    return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+
+                                result = ToolExecutionResult.Success(
+                                    JsonSerializer.Serialize(new
+                                    {
+                                        ok = true,
+                                        slept_ms = (int)Math.Round(sleepOutcome.ActualMs),
+                                        requested_ms = sleepMs,
+                                        hard = false,
+                                        early_exited = sleepOutcome.EarlyExited
+                                    }),
+                                    visualChange: sleepOutcome.EarlyExited);
+                            }
+                            else
+                            {
+                                var waitSw = Stopwatch.StartNew();
+                                CapturedFrame settledFrame;
+                                bool changed;
+                                bool settled;
+                                try
+                                {
+                                    (settledFrame, changed, settled) = await _desktop.WaitForEarlyExitAsync(activeFrame, sleepMs, stepCt).ConfigureAwait(false);
+                                }
+                                catch (OperationCanceledException) when (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
+                                {
+                                    yieldedToSteeringInBatch = true;
+                                    steeringYieldCommandIndex = i + 1;
+                                    break;
+                                }
+                                waitSw.Stop();
+                                totalCaptureMs += waitSw.ElapsedMilliseconds;
+
+                                if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                    return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+
+                                bool effectiveHard = sleepMs < EarlyExitWaitDetector.ActivationThresholdMs;
+                                bool earlyExited = !effectiveHard && settled && waitSw.Elapsed.TotalMilliseconds < sleepMs - 20.0;
+                                sleepOutcome = new SleepExecutionOutcome(
+                                    RequestedMs: sleepMs,
+                                    ActualMs: waitSw.Elapsed.TotalMilliseconds,
+                                    RequestedHard: false,
+                                    EffectiveHard: effectiveHard,
+                                    EarlyExited: earlyExited,
+                                    ExitReason: earlyExited ? SleepExitReason.EarlyExit : SleepExitReason.Completed);
+                                _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
+
+                                if (IsScreenAccessStillValid(earlyExitAccessRev))
+                                {
+                                    activeFrame = FinalizeFrame(settledFrame);
+                                    SyncTransportPictureGeometryIfNeeded(activeFrame);
+                                    if (changed)
+                                        InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
+
+                                    needsPostActionSettle = false;
+
+                                    int seq = _archive.RecordFrame(
+                                        activeFrame.Jpeg,
+                                        activeFrame.ImageWidth,
+                                        activeFrame.ImageHeight,
+                                        activeFrame.ActiveApp,
+                                        activeFrame.ActiveWindowTitle,
+                                        "sleep",
+                                        changed ? "changed" : "unchanged");
+                                    _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "sleep", activeFrame.Jpeg);
+
+                                    if (explicitAttachmentsAccessRev is { } prevEarlyRev && prevEarlyRev != earlyExitAccessRev)
+                                    {
+                                        explicitAttachments.Clear();
+                                        sleepCapturedFrames.Clear();
+                                    }
+                                    explicitAttachments.Add(new FrameAttachment(
+                                        activeFrame.Jpeg,
+                                        activeFrame.ImageWidth,
+                                        activeFrame.ImageHeight,
+                                        BuildFrameCaption(activeFrame, seq, changed, settled, clickPoint: null)));
+                                    explicitAttachmentsAccessRev = earlyExitAccessRev;
+                                    sleepCapturedFrames.Add(activeFrame);
+
+                                    result = ToolExecutionResult.Success(
+                                        JsonSerializer.Serialize(new
+                                        {
+                                            ok = true,
+                                            slept_ms = (int)Math.Round(waitSw.Elapsed.TotalMilliseconds),
+                                            requested_ms = sleepMs,
+                                            hard = false,
+                                            visual_change = changed,
+                                            settled,
+                                            early_exited = earlyExited
+                                        }),
+                                        visualChange: changed,
+                                        explicitFrame: activeFrame);
+                                }
+                                else
+                                {
+                                    result = ToolExecutionResult.Success(
+                                        JsonSerializer.Serialize(new
+                                        {
+                                            ok = true,
+                                            slept_ms = (int)Math.Round(waitSw.Elapsed.TotalMilliseconds),
+                                            requested_ms = sleepMs,
+                                            hard = false,
+                                            visual_change = false,
+                                            settled = false,
+                                            early_exited = false
+                                        }),
+                                        visualChange: false);
+                                }
+                            }
                         }
                     }
                     else if (isDesktopAction)
@@ -4072,29 +4163,6 @@ public sealed partial class AgentSession : IDisposable
                                             "Repeated or multi-action quit shortcuts are blocked to avoid closing multiple windows.");
                                         break;
                                     }
-                                    if (!isLauncherHotkey && (requiresKeyboardFocus || fieldNavigation || isQuitShortcut || keyboardHold) &&
-                                        !VoiceCommitRisk.RequiresBarrier(cmd.Action, heldInputs))
-                                    {
-                                        // PR #165 R1 P1 #5: Non-commit protected keyboard inputs (e.g. plain text/paste after
-                                        // benign ShortBurst release without steering) must also observe prior voice-hold focus drift.
-                                        bool voiceHoldFocusDrifted = false;
-                                        lock (_turnControlGate)
-                                        {
-                                            if (_focusDriftedDuringVoiceHold)
-                                            {
-                                                _focusDriftedDuringVoiceHold = false;
-                                                voiceHoldFocusDrifted = true;
-                                            }
-                                        }
-                                        if (voiceHoldFocusDrifted)
-                                        {
-                                            RevokeKeyboardFocus("voice_hold_focus_drift", "not_started");
-                                            revokedFocusForCurrentCommand = true;
-                                            result = ToolExecutionResult.Failure("input.keyboard_focus_lost",
-                                                $"Blocked {cmd.ToolName} because focus changed during speech. {keyboardFocusLoss!.Value.RecoveryHint}");
-                                            break;
-                                        }
-                                    }
                                     if (keyboardFocusLoss is { } activeLoss && !isLauncherHotkey &&
                                         (requiresKeyboardFocus || fieldNavigation || (keyboard && isKeyHeld)))
                                     {
@@ -4124,9 +4192,19 @@ public sealed partial class AgentSession : IDisposable
                                             "Keyboard focus changed. The remaining commands were not sent. Inspect the fresh screen before continuing.");
                                         break;
                                     }
-                                    var (allowedToDispatch, approvedRevision) = await MayDispatchCommandAsync(
+                                    bool enforceKeyboardVoiceDrift = !isLauncherHotkey &&
+                                        (requiresKeyboardFocus || fieldNavigation || isQuitShortcut || keyboardHold);
+                                    var (allowedToDispatch, approvedRevision, voiceHoldKeyboardDrift) = await MayDispatchCommandAsync(
                                         cmd, currentTurn, stepPermit, observedRevision, preCommandFocus, stepCt, turnCt,
-                                        retryAfterBlock, isVirtualMove).ConfigureAwait(false);
+                                        retryAfterBlock, isVirtualMove, enforceKeyboardVoiceDrift: enforceKeyboardVoiceDrift).ConfigureAwait(false);
+                                    if (voiceHoldKeyboardDrift)
+                                    {
+                                        RevokeKeyboardFocus("voice_hold_focus_drift", "not_started");
+                                        revokedFocusForCurrentCommand = true;
+                                        result = ToolExecutionResult.Failure("input.keyboard_focus_lost",
+                                            $"Blocked {cmd.ToolName} because focus changed during speech. {keyboardFocusLoss!.Value.RecoveryHint}");
+                                        break;
+                                    }
                                     if (!allowedToDispatch)
                                     {
                                         if (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
@@ -4322,7 +4400,7 @@ public sealed partial class AgentSession : IDisposable
                                                 ulong? postedPrefixRevision = null;
                                                 foreach (WireCommand clearStep in clearSteps)
                                                 {
-                                                    var (stepAllowed, clearApprovedRev) = await MayDispatchCommandAsync(
+                                                    var (stepAllowed, clearApprovedRev, _) = await MayDispatchCommandAsync(
                                                         clearStep, currentTurn, stepPermit, observedRevision, preCommandFocus, stepCt, turnCt,
                                                         postedPrefixRevision: postedPrefixRevision).ConfigureAwait(false);
                                                     if (!stepAllowed)
@@ -5362,10 +5440,13 @@ public sealed partial class AgentSession : IDisposable
                 }
                 else
                 {
-                    if (settledAttachmentAccessRev is { } sRev && !IsScreenAccessStillValid(sRev))
+                    if (settledAttachment is not null && (settledAttachmentAccessRev is not { } sRev || !IsScreenAccessStillValid(sRev)))
                         settledAttachment = null;
-                    if (explicitAttachmentsAccessRev is { } eRev && !IsScreenAccessStillValid(eRev))
+                    if (explicitAttachments.Count > 0 && (explicitAttachmentsAccessRev is not { } eRev || !IsScreenAccessStillValid(eRev)))
+                    {
                         explicitAttachments.Clear();
+                        sleepCapturedFrames.Clear();
+                    }
                     if (!ScreenAccessEnabled)
                         recalledAttachments.Clear();
 
@@ -5610,6 +5691,24 @@ public sealed partial class AgentSession : IDisposable
                 UserText: summaryUserPrompt,
                 Images: nextImages,
                 IsContinuation: true);
+
+            if (!AreOutboundImagesAuthorized(summaryRequest.Images, nextImagesAccessRevision))
+            {
+                const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                EmitSay(permMsg);
+                return CompleteTurn(
+                    currentTurn,
+                    completed: false,
+                    budgetExhausted: false,
+                    finalSay: permMsg,
+                    stepsExecuted: stepsExecuted,
+                    totalToolCalls: totalToolCalls,
+                    stopReason: "capture_permission_revoked",
+                    totalCaptureMs: totalCaptureMs,
+                    firstTtfbMs: firstTtfbMs,
+                    totalToolExecMs: totalToolExecMs,
+                    turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+            }
 
             IWireStreamParser summaryParser = _wire.CreateStreamParser();
             var summarySayLines = new List<string>();

@@ -764,7 +764,7 @@ public sealed partial class AgentSession
     private static bool IsInteractiveInput(WireAction action, bool virtualOnly) =>
         !virtualOnly && action is not (ReleaseAction or ListWindowsAction or ReadClipboardAction);
 
-    private async Task<(bool Allowed, ulong ApprovedRevision)> MayDispatchCommandAsync(
+    private async Task<(bool Allowed, ulong ApprovedRevision, bool VoiceHoldKeyboardDrift)> MayDispatchCommandAsync(
         WireCommand cmd,
         TurnRunState currentTurn,
         ExecutionPermit permit,
@@ -774,10 +774,11 @@ public sealed partial class AgentSession
         CancellationToken turnCt,
         WithheldBeforeDispatchException? retry = null,
         bool virtualOnly = false,
-        ulong? postedPrefixRevision = null)
+        ulong? postedPrefixRevision = null,
+        bool enforceKeyboardVoiceDrift = false)
     {
         if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested)
-            return (false, 0);
+            return (false, 0, false);
 
         bool interactive = IsInteractiveInput(cmd.Action, virtualOnly);
         bool commit = interactive && (retry?.CommitRisk == true ||
@@ -793,20 +794,33 @@ public sealed partial class AgentSession
                     !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested ||
                     currentTurn.HardRevoked || currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending ||
                     permit.IsYielding || permit.IsRevoked)
-                    return (false, 0);
+                    return (false, 0, false);
 
                 // Read the revision before testing the gate, so even a complete block/unblock
                 // cycle during the remaining setup is detected at the final HID post.
                 ulong revision = permit.Revision;
                 if (!interactive)
-                    return (true, revision);
+                    return (true, revision, false);
                 if (permit.RequiresFreshReviewObservation(observedRevision))
                 {
                     currentTurn.InterruptReason = "input.review_required";
-                    return (false, 0);
+                    return (false, 0, false);
                 }
                 if (postedPrefixRevision is { } prefix && (prefix != revision || permit.BlocksDispatch(commit)))
-                    return (false, 0);
+                    return (false, 0, false);
+                if (!commit && enforceKeyboardVoiceDrift)
+                {
+                    // PR #165 R3 P1 #4: Verify both prior drift flag AND live active voice-hold baseline
+                    // atomically under _turnControlGate right when issuing the dispatch revision!
+                    bool keyboardDrifted = _focusDriftedDuringVoiceHold ||
+                        (_holdFocusBaseline is { } holdBase && !FocusMatches(holdBase)) ||
+                        (preSettleFocus is { } preFocus && !FocusMatches(preFocus));
+                    if (keyboardDrifted)
+                    {
+                        _focusDriftedDuringVoiceHold = false;
+                        return (false, 0, true);
+                    }
+                }
                 if (commit)
                     baseline ??= _holdFocusBaseline;
                 drifted = (commit && _focusDriftedDuringVoiceHold) ||
@@ -814,21 +828,21 @@ public sealed partial class AgentSession
                 if (commit)
                     _focusDriftedDuringVoiceHold = false;
                 if (!drifted && !permit.BlocksDispatch(commit))
-                    return (true, revision);
+                    return (true, revision, false);
             }
             if (drifted)
             {
                 AbortForFocusChangedDuringSpeech(currentTurn, cmd);
-                return (false, 0);
+                return (false, 0, false);
             }
 
             if (permit.BlocksDispatch(commit: false) && _desktop.HeldInputs.Count != 0)
             {
                 currentTurn.InterruptReason = "input.blocked_with_held_inputs";
-                return (false, 0);
+                return (false, 0, false);
             }
             if (!await permit.WaitForDispatchAsync(commit, stepCt).ConfigureAwait(false))
-                return (false, 0);
+                return (false, 0, false);
             revalidateFocus = true;
         }
     }

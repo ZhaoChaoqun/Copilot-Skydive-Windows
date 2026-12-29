@@ -2306,6 +2306,91 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         check(midCaptureRevokeClean && preSendRevokeClean && sameWindowVoiceControlDriftBlocked &&
               holdReturnPinsControl && steeringAfterQuitForcesFresh,
             $"v1.56 R2 P0/P1s: mid-capture & pre-send screen-revoke guards, same-window voice control-drift permit invalidation, hold-return target pinning, and steering post-quit CaptureAfterInputAsync (midCap={midCaptureRevokeClean}, preSend={preSendRevokeClean}, ctrlDrift={sameWindowVoiceControlDriftBlocked}, holdRet={holdReturnPinsControl}, steerFresh={steeringAfterQuitForcesFresh})");
+
+        // 7. Round-3 P0 + P1 regressions:
+        // (a) P0: Soft sleep WaitForEarlyExitAsync (no thumbnail) checks screen-access revision before/after wait!
+        bool earlyExitSleepRevokeClean;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            var archive = new SteeringTestArchive();
+            int round2Images = -1;
+            AgentSession? sessionRef = null;
+            desktop.OnWaitForEarlyExit = () =>
+            {
+                sessionRef!.ScreenAccessEnabled = false;
+                sessionRef!.ScreenAccessEnabled = true;
+            };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("sleep 100\n"),
+                (req, _) => { round2Images = req.Images.Count; return Task.FromResult("done\n"); });
+            using var session = CreateSession(model, desktop, captureOnStart: true, archive: archive);
+            sessionRef = session;
+            var rep = await session.SubmitTurnAsync("Soft sleep revoke toggle", false);
+            earlyExitSleepRevokeClean = rep.Completed && archive.RecordedCount == 1 && round2Images == 0;
+        }
+
+        // (b) P0: Budget-exhausted summary request checks screen-access revision before sending outbound nextImages!
+        bool budgetSummaryRevokeClean;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            int modelCalls = 0;
+            AgentSession? sessionRef = null;
+            var model = new SteeringTestModel(
+                (_, _) => { modelCalls++; return Task.FromResult("hold lctrl\n"); },
+                (_, _) => { modelCalls++; return Task.FromResult("say should_never_run\ndone\n"); });
+            using var session = CreateSession(model, desktop, captureOnStart: true, maxSteps: 1);
+            sessionRef = session;
+            desktop.OnExecute = cmd => { if (cmd.Action is HoldAction h) desktop.Held = [h.Target]; };
+            desktop.OnReleaseAllHeldInputs = () => sessionRef!.ScreenAccessEnabled = false;
+            var rep = await session.SubmitTurnAsync("Budget summary revoke", false);
+            budgetSummaryRevokeClean = !rep.Completed && rep.StopReason == "capture_permission_revoked" && modelCalls == 1;
+        }
+
+        // (c) P1: Revoking (even false->true) during initial turn-start capture immediately aborts with capture_permission_revoked!
+        bool initCaptureRevokeAborts;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            var archive = new SteeringTestArchive();
+            int modelCalls = 0;
+            AgentSession? sessionRef = null;
+            desktop.OnCaptureScreen = () =>
+            {
+                sessionRef!.ScreenAccessEnabled = false;
+                sessionRef!.ScreenAccessEnabled = true;
+            };
+            var model = new SteeringTestModel(
+                (_, _) => { modelCalls++; return Task.FromResult("hotkey alt+f4\n"); });
+            using var session = CreateSession(model, desktop, captureOnStart: true, archive: archive);
+            sessionRef = session;
+            var rep = await session.SubmitTurnAsync("Init capture revoke toggle", false);
+            initCaptureRevokeAborts = !rep.Completed && rep.StopReason == "capture_permission_revoked" &&
+                                      archive.RecordedCount == 0 && modelCalls == 0 && desktop.ExecutedTools.Count == 0;
+        }
+
+        // (d) P1: Active voice hold (BEFORE ShortBurst release!) blocks plain `text` on same-window control drift A->B!
+        bool activeVoiceHoldControlDriftBlocked;
+        {
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = new LiveFocusIdentity(101, 1001, 1) with { KeyboardControl = new(9201, 101, 8) };
+            var model = new SteeringTestModel(
+                async (_, ct) => { entered.TrySetResult(); await release.Task.WaitAsync(ct); return "text DuringActiveVoiceHold\n"; },
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            session.OnVoiceSessionStarted();
+            var task = session.SubmitTurnAsync("Active voice hold same-window drift", false);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            session.OnVoiceSpeechStarted("uActiveHoldDrift");
+            desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(9202, 101, 8) };
+            release.TrySetResult();
+            await task.WaitAsync(TimeSpan.FromSeconds(3));
+            session.OnVoiceSpeechDiscarded("uActiveHoldDrift", SpeechDiscardReason.ShortBurst);
+            activeVoiceHoldControlDriftBlocked = !desktop.ExecutedTools.Contains("text");
+        }
+
+        check(earlyExitSleepRevokeClean && budgetSummaryRevokeClean && initCaptureRevokeAborts && activeVoiceHoldControlDriftBlocked,
+            $"v1.56 R3 P0/P1s: WaitForEarlyExitAsync revoke guard, budget-summary revoke guard, initial-capture revoke fail-closed, and active-voice-hold same-window control-drift text block (sleep={earlyExitSleepRevokeClean}, budget={budgetSummaryRevokeClean}, init={initCaptureRevokeAborts}, activeHold={activeVoiceHoldControlDriftBlocked})");
     }
 
     private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)
@@ -2851,7 +2936,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, bool guardrail = false,
         Func<double>? clock = null, bool captureOnStart = false, JevMode mode = JevMode.Active,
-        ITelemetrySink? telemetry = null, bool ptt = false, IScreenArchive? archive = null)
+        ITelemetrySink? telemetry = null, bool ptt = false, IScreenArchive? archive = null, int maxSteps = 6)
     {
         var session = new AgentSession(
             model,
@@ -2868,7 +2953,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 EnterpriseGuardrailEnabled = guardrail,
                 JevMode = mode,
                 PushToTalkEnabled = ptt,
-                MaxStepsPerTurn = 6
+                MaxStepsPerTurn = maxSteps
             }, monotonicNowProvider: clock);
         session.ScreenAccessEnabled = true;
         session.DesktopControlEnabled = true;
@@ -2940,7 +3025,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public Func<double?>? LiveFrameTime { get; init; }
         public Func<int, double?> HandoffTime { get; init; } = _ => StreamThumbnailBuffer.MonotonicNowSeconds();
         public Action? OnInspect { get; set; }
+        public Action? OnCaptureScreen { get; set; }
         public Action? OnCaptureAfterInput { get; set; }
+        public Action? OnWaitForEarlyExit { get; set; }
+        public Action? OnReleaseAllHeldInputs { get; set; }
         public bool? TryStartInputObservation(long turnEpoch) => PhysicalInput is not null ? true : ObserverReady;
         public string ActiveAppName => "TestApp";
         public string ActiveWindowTitle => "TestWin";
@@ -2969,6 +3057,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct)
         {
             Captures++;
+            OnCaptureScreen?.Invoke();
             return Task.FromResult(MakeFrame() with { CapturedAtMonotonic = LiveFrameTime?.Invoke() });
         }
 
@@ -2977,6 +3066,12 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             int n = ++HandoffCaptures;
             OnCaptureAfterInput?.Invoke();
             return Task.FromResult(MakeFrame() with { CapturedAtMonotonic = HandoffTime(n), Jpeg = [0xff, 0xd8, (byte)n, 0xff, 0xd9] });
+        }
+
+        public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForEarlyExitAsync(CapturedFrame baseline, int waitMs, CancellationToken ct)
+        {
+            OnWaitForEarlyExit?.Invoke();
+            return Task.FromResult((MakeFrame(), true, true));
         }
 
         public Task<string> InspectFocusedUiAsync(CancellationToken ct)
@@ -3007,6 +3102,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
         public Task<int> ReleaseAllHeldInputsAsync()
         {
+            OnReleaseAllHeldInputs?.Invoke();
             int count = Held.Length;
             Held = [];
             return Task.FromResult(count);
