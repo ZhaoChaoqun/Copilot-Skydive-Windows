@@ -1585,8 +1585,7 @@ public sealed partial class AgentSession
         long capturedVoiceGen = Volatile.Read(ref _voiceSessionGeneration);
         lock (_voiceStateGate)
         {
-            if (_disposed || !_voiceSessionActive || _voiceMuted || _requireFreshDecisionOnset ||
-                _voiceSessionGeneration != capturedVoiceGen)
+            if (_disposed || !_voiceSessionActive || _voiceMuted || _voiceSessionGeneration != capturedVoiceGen)
                 return null;
         }
         bool EffectiveEntryStillValid() =>
@@ -1597,6 +1596,11 @@ public sealed partial class AgentSession
         if (SuppressPushToTalkInput(normalizedItemId, text, utteranceMetrics, final: true,
                 identityVerified: normalizedItemId is not null, EffectiveEntryStillValid))
             return null;
+        // Unheld PTT speech must settle its own hold or brake above. It never
+        // admits a command or opens the gate for a lost chain's anonymous tail.
+        lock (_voiceStateGate)
+            if (_requireFreshDecisionOnset || _voiceSessionGeneration != capturedVoiceGen)
+                return null;
         _cloudDecision?.Reset(normalizedItemId);
 
         // 0. PR #120 + PR #129 R6 P1 #2: Partial-brake revised-Final promotion (must run BEFORE cancelled/superseded filtering!).

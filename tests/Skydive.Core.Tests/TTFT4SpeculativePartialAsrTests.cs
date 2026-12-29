@@ -34,6 +34,7 @@ public static class TTFT4SpeculativePartialAsrTests
         await TestPreemptedDecisionStopAsync(check);
         await TestDecisionUnresolvedPredecessorAsync(check);
         await TestDecisionRedirectAndLossAsync(check);
+        await TestDecisionPttAfterLossAsync(check);
         TestSpeculativeKillSwitchAndStrictPromotionMatcher(check);
         await TestSpeculativeHitStreamingBuffersPromotesAtomicallyAndReplaysLiveFifoAsync(check);
         await TestSpeculativeHitAlreadyCompletedBeforeFinalFinalizesImmediatelyAsync(check);
@@ -1563,6 +1564,46 @@ public static class TTFT4SpeculativePartialAsrTests
                   !session.IsSpeechStoppedWatchdogArmedForTesting,
                 $"A missing middle segment retires the unconfirmed tail without affecting the next onset ({scenario})");
         }
+    }
+
+    private static async Task TestDecisionPttAfterLossAsync(Action<bool, string> check)
+    {
+        var telemetry = new RecordingTelemetry();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var channel = Channel.CreateUnbounded<string>();
+        using var terra = new TerraResponsesClient(FakeConnection, new StreamingStubHandler((_, ct) =>
+        {
+            entered.TrySetResult();
+            return CreateChannelSseResponse(channel.Reader, ct);
+        }));
+        var desktop = new ControllableDesktop();
+        using var session = CreateSpeculativeSession(terra, desktop, telemetry,
+            decision: ActiveDecision(telemetry, () => 0), pushToTalk: true);
+        session.ScreenAccessEnabled = session.DesktopControlEnabled = true;
+        session.OnVoiceSessionStarted();
+        foreach (string id in new[] { "a", "b", "c" })
+        {
+            session.OnVoiceSpeechStarted(id, pushToTalkHeld: true);
+            session.OnVoiceSpeechStopped(Near, id, "");
+        }
+        session.OnVoiceAsrCommitTimedOut("b");
+        var work = session.SubmitTurnAsync("Prepare a draft", fromVoice: false);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        session.OnVoiceSpeechStarted("ambient");
+        session.OnVoiceSpeechStopped(Near, "ambient");
+        await session.HandleVoiceFinalTranscriptAsync("change recipient", Near, "ambient");
+        check(session.ActiveVoiceHoldCount == 0 && session.HasActiveTurn &&
+              session.ActiveSteeringInboxForTesting?.HasSteered == false,
+            "Unheld speech after Decision loss releases its own hold without steering a new text turn");
+        session.OnVoiceSpeechStarted("brake");
+        session.OnVoiceSpeechStopped(Near, "brake");
+        await session.HandleVoiceFinalTranscriptAsync("stop", Near, "brake");
+        bool stopped = session.ActiveVoiceHoldCount == 0 && !session.HasActiveTurn;
+        if (!stopped) await session.InterruptAsync();
+        channel.Writer.TryComplete();
+        var result = await work.WaitAsync(TimeSpan.FromSeconds(3));
+        check(stopped && result.Interrupted && desktop.ExecutedTools.Count == 0,
+            "An unheld PTT Final can still stop a text turn after an abandoned Decision chain without a brake partial");
     }
 
     // MARK: - Helpers
