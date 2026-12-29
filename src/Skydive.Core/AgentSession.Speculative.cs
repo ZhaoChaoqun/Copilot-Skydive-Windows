@@ -550,19 +550,7 @@ public sealed partial class AgentSession
     {
         _cloudDecision?.Reset();
         if (HasActiveTurn)
-        {
-            string? activeVoiceUid;
-            lock (_voiceStateGate)
-            {
-                activeVoiceUid = _activeVoiceTelemetryUtteranceId;
-                _voiceUtteranceActive = false;
-            }
-            if (!string.IsNullOrEmpty(activeVoiceUid))
-                ResolveActiveTurnFollowUpSpeech(activeVoiceUid);
-            else
-                WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
             return;
-        }
 
         CancelSpeechStoppedWatchdog();
         bool activeVoice;
@@ -694,6 +682,7 @@ public sealed partial class AgentSession
         long? onsetRevision = null;
         string? assignedTelemetryUid = null;
         bool shouldHoldCommit = false;
+        long onsetVoiceGen = 0;
 
         string? incomingCleanUid = string.IsNullOrWhiteSpace(utteranceId) ? null : utteranceId.Trim();
         var decisionOnset = CaptureDecisionOnset(incomingCleanUid, pushToTalkHeld);
@@ -703,6 +692,7 @@ public sealed partial class AgentSession
         {
             if (!_voiceSessionActive || _voiceMuted || IsUtteranceResolved(incomingCleanUid))
                 return null;
+            onsetVoiceGen = _voiceSessionGeneration;
             if (_options.PushToTalkEnabled)
             {
                 if (incomingCleanUid is null)
@@ -790,12 +780,12 @@ public sealed partial class AgentSession
         {
             if (!_options.PushToTalkEnabled)
             {
-                RecordActiveTurnFollowUpSpeech(assignedTelemetryUid);
+                RecordActiveTurnFollowUpSpeech(assignedTelemetryUid, expectedVoiceGeneration: onsetVoiceGen);
                 HoldVoiceCommit(assignedTelemetryUid, timeoutSeconds: 90.0, requireVoiceSessionActive: true);
             }
             else if (pushToTalkHeld)
             {
-                RecordActiveTurnFollowUpSpeech(assignedTelemetryUid);
+                RecordActiveTurnFollowUpSpeech(assignedTelemetryUid, expectedVoiceGeneration: onsetVoiceGen);
             }
         }
 
@@ -1143,6 +1133,7 @@ public sealed partial class AgentSession
         string? duplicateUid = null;
         long stopEpoch = 0;
         string effectivePartial = string.Empty;
+        long stoppedVoiceGen = 0;
 
         lock (_voiceStateGate)
         {
@@ -1154,6 +1145,7 @@ public sealed partial class AgentSession
                     _cloudDecision?.Stop(normalizedItemId, allowSalvage: false);
                 return;
             }
+            stoppedVoiceGen = _voiceSessionGeneration;
 
             // PR #111 Round-2 entry-first deduplication (P2 #8 safe for anonymous idle stops):
             // check duplicate speech_stopped BEFORE mutating _voiceUtteranceActive / watchdog.
@@ -1259,8 +1251,7 @@ public sealed partial class AgentSession
             // PR #120 + PR #170: Refresh commit barrier deadline AND ensure active-turn follow-up speech UID is tracked!
             if (!string.IsNullOrEmpty(stoppedTelemetryUid) && (HasActiveTurn || IsPromotingSpeculative))
             {
-                if (!_options.PushToTalkEnabled || IsVoiceCommandAdmitted(stoppedTelemetryUid))
-                    RecordActiveTurnFollowUpSpeech(stoppedTelemetryUid);
+                RecordActiveTurnFollowUpSpeech(stoppedTelemetryUid, expectedVoiceGeneration: stoppedVoiceGen);
                 double holdTimeout = double.IsFinite(SpeechStoppedFinalTimeoutSeconds) && SpeechStoppedFinalTimeoutSeconds > 0.0
                     ? SpeechStoppedFinalTimeoutSeconds
                     : 35.0;
@@ -2208,7 +2199,7 @@ public sealed partial class AgentSession
                     }
                     finally
                     {
-                        ResolveActiveTurnFollowUpSpeech(normalizedItemId ?? immutableTelemetryUid);
+                        ResolveActiveTurnFollowUpSpeech(normalizedItemId ?? immutableTelemetryUid, expectedTurnEpoch: initialRouteEpoch);
                     }
                 }
             }

@@ -40,38 +40,48 @@ public sealed partial class AgentSession
         return waiter;
     }
 
-    private void RecordActiveTurnFollowUpSpeech(string? uid)
+    private void RecordActiveTurnFollowUpSpeech(string? uid, long? expectedVoiceGeneration = null, long? expectedTurnEpoch = null)
     {
         if (string.IsNullOrWhiteSpace(uid))
             return;
         string cleanUid = uid.Trim();
-        if (IsUtteranceResolved(cleanUid))
-            return;
 
         lock (_voiceStateGate)
         {
             if (!_voiceSessionActive || _voiceMuted)
+                return;
+            if (expectedVoiceGeneration is { } reqGen && _voiceSessionGeneration != reqGen)
                 return;
             lock (_turnControlGate)
             {
                 if (_disposed || _activeTurn is not { } turn || turn.HardRevoked ||
                     turn.Permit.IsRevoked || !turn.AcceptingSteering)
                     return;
+                if (expectedTurnEpoch is { } reqEpoch && turn.Epoch != reqEpoch)
+                    return;
                 if (string.Equals(cleanUid, turn.InitialVoiceUtteranceId, StringComparison.Ordinal) ||
                     turn.TimedOutFollowUpSpeechUids.Contains(cleanUid))
                     return;
+                lock (_speculativeGate)
+                {
+                    if (_voiceUtteranceLedger.Contains(cleanUid, VoiceUtteranceFlags.Resolved))
+                        return;
+                    if (_options.PushToTalkEnabled &&
+                        (_voiceUtteranceLedger.Onset(cleanUid) is not { Held: true } onset || !OwnsOnsetLocked(onset)))
+                        return;
+                }
                 turn.ActiveFollowUpSpeechUids.Add(cleanUid);
             }
         }
     }
 
-    private void ResolveActiveTurnFollowUpSpeech(string? uid)
+    private void ResolveActiveTurnFollowUpSpeech(string? uid, long? expectedTurnEpoch = null)
     {
         string? cleanUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
         TaskCompletionSource<bool>? waiterToWake = null;
         lock (_turnControlGate)
         {
-            if (_activeTurn is { } turn)
+            if (_activeTurn is { } turn && (expectedTurnEpoch is null || turn.Epoch == expectedTurnEpoch.Value))
             {
                 if (cleanUid is not null)
                     turn.ActiveFollowUpSpeechUids.Remove(cleanUid);
@@ -102,9 +112,11 @@ public sealed partial class AgentSession
         TurnRunState currentTurn,
         int completedModelTurns,
         IReadOnlyList<WireCommand> executedCommands,
+        int executedExternalOsActionCount,
         bool foregroundAppSwitched,
         bool abortedBatchOnError,
         bool hasErrorDiagnostics,
+        long expectedScreenAccessRevision,
         CancellationToken stepCt,
         CancellationToken turnCt)
     {
@@ -114,10 +126,12 @@ public sealed partial class AgentSession
 
         bool voiceActive;
         bool voiceMuted;
+        long capturedVoiceGen;
         lock (_voiceStateGate)
         {
             voiceActive = _voiceSessionActive;
             voiceMuted = _voiceMuted;
+            capturedVoiceGen = _voiceSessionGeneration;
         }
         if (!voiceActive || voiceMuted)
             return;
@@ -129,7 +143,8 @@ public sealed partial class AgentSession
                 _desktop.HeldInputs,
                 foregroundAppSwitched,
                 abortedBatchOnError,
-                hasErrorDiagnostics))
+                hasErrorDiagnostics,
+                executedExternalOsActionCount))
         {
             return;
         }
@@ -146,6 +161,9 @@ public sealed partial class AgentSession
                 currentTurn.YieldRequested ||
                 currentTurn.SteeringInbox.HasPending ||
                 currentTurn.PhysicalYield is not null ||
+                currentTurn.PhysicalInput?.Current?.Scope is PhysicalInputScope.Click or PhysicalInputScope.Keyboard ||
+                Volatile.Read(ref _voiceSessionGeneration) != capturedVoiceGen ||
+                !IsScreenAccessStillValid(expectedScreenAccessRevision) ||
                 currentTurn.ActiveFollowUpSpeechUids.Count == 0)
             {
                 return;
@@ -167,8 +185,8 @@ public sealed partial class AgentSession
         while (true)
         {
             TaskCompletionSource<bool>? waiter = null;
+            TaskCompletionSource<bool>? prevWaiter = null;
             double remainingSec;
-            bool screenAllowed = ScreenAccessEnabled;
 
             lock (_turnControlGate)
             {
@@ -177,7 +195,8 @@ public sealed partial class AgentSession
                     currentTurn.HardRevoked ||
                     currentTurn.Permit.IsRevoked ||
                     IsVoiceMutedNow ||
-                    !screenAllowed)
+                    Volatile.Read(ref _voiceSessionGeneration) != capturedVoiceGen ||
+                    !IsScreenAccessStillValid(expectedScreenAccessRevision))
                 {
                     outcome = currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending
                         ? "coalesced_into_steering"
@@ -192,6 +211,11 @@ public sealed partial class AgentSession
                 if (currentTurn.PhysicalYield is not null)
                 {
                     outcome = "physical_yield";
+                    break;
+                }
+                if (currentTurn.PhysicalInput?.Current?.Scope is PhysicalInputScope.Click or PhysicalInputScope.Keyboard)
+                {
+                    outcome = "physical_input";
                     break;
                 }
                 if (currentTurn.ActiveFollowUpSpeechUids.Count == 0)
@@ -213,11 +237,11 @@ public sealed partial class AgentSession
                 }
 
                 waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var prevWaiter = currentTurn.ContinuationSpeechHoldWaiter;
+                prevWaiter = currentTurn.ContinuationSpeechHoldWaiter;
                 currentTurn.ContinuationSpeechHoldWaiter = waiter;
-                prevWaiter?.TrySetResult(true);
             }
 
+            prevWaiter?.TrySetResult(true);
             if (waiter is null)
                 break;
 
@@ -599,10 +623,10 @@ public sealed partial class AgentSession
 
         lock (_turnControlGate)
         {
-            if (_activeTurn is { } activeForFollowUp)
+            if (wakeContinuationHold && _activeTurn is { } activeForFollowUp)
             {
                 activeForFollowUp.ActiveFollowUpSpeechUids.Remove(cleanUid);
-                if (wakeContinuationHold && activeForFollowUp.ActiveFollowUpSpeechUids.Count == 0)
+                if (activeForFollowUp.ActiveFollowUpSpeechUids.Count == 0)
                     holdWaiterToWake = DetachContinuationHoldWaiterLocked(activeForFollowUp);
             }
 

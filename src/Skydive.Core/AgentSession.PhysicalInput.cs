@@ -43,6 +43,8 @@ public sealed partial class AgentSession
             {
                 if (dismissIdleCursor && input.Current?.Scope is PhysicalInputScope.Pointer or PhysicalInputScope.Click)
                     dismiss = _desktop.CursorSession?.SuspendForUserInput(turn.Epoch);
+                if (input.Current?.Scope is PhysicalInputScope.Click or PhysicalInputScope.Keyboard)
+                    holdWaiter = DetachContinuationHoldWaiterLocked(turn);
             }
             else
             {
@@ -81,7 +83,10 @@ public sealed partial class AgentSession
         if (dismiss is { } epoch)
             _overlay.DismissCursorsForEpoch(epoch);
         if (conflict is null)
+        {
+            holdWaiter?.TrySetResult(true);
             return false;
+        }
 
         ExecutionPermit.ResumeWaiters(waiters);
         holdWaiter?.TrySetResult(true);

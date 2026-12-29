@@ -2702,14 +2702,26 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             bool sIdle2 = dSeq.Observe(250, 100, jumpedThumb, sequence: 2, displayHandle: 1);  // >=84ms -> quiet=2 (>=240ms) -> EXIT!
             bool seqSeedOk = !sFast1 && !sFast2 && !sIdle1 && sIdle2 && dSeq.LastExitTrigger == "local_jump";
 
-            // Display switch resets quiet counts!
+            // Display switch & dimension mismatch MUST rebuild baseline and clear visual latches (NO stale pre-switch exit on later quiet frames!)
             var dDisp = new EarlyExitWaitDetector(100, baseThumb, initialSequence: 1, initialDisplayHandle: 1);
             dDisp.SeedStartState(100, jumpedThumb, sequence: 2, displayHandle: 1);
             _ = dDisp.Observe(100, 100, jumpedThumb, sequence: 3, displayHandle: 1); // quiet=1
-            bool dispResetNoExit = !dDisp.Observe(260, 100, jumpedThumb, sequence: 3, displayHandle: 2); // display switched -> reset quiet=0!
+            bool dispSw1 = dDisp.Observe(260, 100, jumpedThumb, sequence: 3, displayHandle: 2); // display switched -> re-baseline & clear latches!
+            bool dispSw2 = dDisp.Observe(348, 100, jumpedThumb, sequence: 4, displayHandle: 2); // quiet on new display with NO jump on new display
+            bool dispSw3 = dDisp.Observe(436, 100, jumpedThumb, sequence: 5, displayHandle: 2); // STILL must NOT early exit!
+            bool dispResetNoExit = !dispSw1 && !dispSw2 && !dispSw3;
 
-            check(localJumpOk && preLatchGuardOk && !spinExited && !zeroExited && seqSeedOk && dispResetNoExit,
-                $"v1.58 #170: EarlyExitWaitDetector 4x4 local_jump, pre-latch fade-in guard, spinner/zero rejection, 84ms sequence dedup, SeedStartState, and display reset (local={localJumpOk}, fade={preLatchGuardOk}, spin={!spinExited}, zero={!zeroExited}, seq={seqSeedOk}, disp={dispResetNoExit})");
+            var dSize = new EarlyExitWaitDetector(100, baseThumb, initialSequence: 1, initialDisplayHandle: 1);
+            dSize.SeedStartState(100, jumpedThumb, sequence: 2, displayHandle: 1);
+            byte[] halfThumb = new byte[16 * 10];
+            Array.Fill(halfThumb, (byte)140);
+            bool sz1 = dSize.Observe(260, 100, halfThumb, sequence: 3, displayHandle: 1);
+            bool sz2 = dSize.Observe(348, 100, halfThumb, sequence: 4, displayHandle: 1);
+            bool sz3 = dSize.Observe(436, 100, halfThumb, sequence: 5, displayHandle: 1);
+            bool sizeResetNoExit = !sz1 && !sz2 && !sz3;
+
+            check(localJumpOk && preLatchGuardOk && !spinExited && !zeroExited && seqSeedOk && dispResetNoExit && sizeResetNoExit,
+                $"v1.58 #170: EarlyExitWaitDetector 4x4 local_jump, pre-latch fade-in guard, spinner/zero rejection, 84ms sequence dedup, SeedStartState, and display/size re-baseline (local={localJumpOk}, fade={preLatchGuardOk}, spin={!spinExited}, zero={!zeroExited}, seq={seqSeedOk}, disp={dispResetNoExit}, size={sizeResetNoExit})");
         }
 
         // 3. Pure eligibility gate IsEligibleForSpeechCoalesceContinuationHold (positive & negative controls)
@@ -2903,6 +2915,182 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                                    !sleepEvents[1].ContainsKey("exit_trigger");
             check(rep.Completed && firstEarlyLocal && secondNotSeeded,
                 $"v1.58 #170: one-shot PreActionSleepBaseline triggers local_jump early exit on first sleep and is consumed before second standalone sleep (count={sleepEvents.Count}, first={firstEarlyLocal}, second={secondNotSeeded})");
+        }
+
+        // 7. Round-1 P1/P2 Hardening:
+        //    (a) Screen-access revoke mid-sleep stops SampleMotionThumbnailAsync immediately & toggle OFF->ON discards stale baseline
+        //    (b) Double-callback discard + anonymous OnVoiceUtteranceRejected for utterance B never clears utterance A's active continuation hold
+        //    (c) Physical click during passive continuation hold wakes hold immediately (outcome="physical_input")
+        //    (d) Three virtual move+click pairs (6 commands, 3 external OS actions) remain eligible for round-1 continuation hold
+        {
+            // (a) Revoke mid-sleep + OFF->ON revision mismatch
+            var desktopRev = new SteeringTestDesktop { ObserverReady = true };
+            byte[] t0 = MakeThumb(100, 100);
+            byte[] t1 = MakeThumb(100, 130);
+            desktopRev.StreamThumbSample = new StreamThumbnailSample(1, 1, 0.0, t0);
+            AgentSession? sRevRef = null;
+            int samplesAtRevoke = -1;
+            var sleepEventsRev = new List<IReadOnlyDictionary<string, object?>>();
+            var telRev = new SteeringTestTelemetry
+            {
+                OnEvent = (ev, f) => { if (ev == "sleep.executed" && f is not null) sleepEventsRev.Add(f); }
+            };
+            desktopRev.OnExecute = cmd =>
+            {
+                if (cmd.Action is ClickAction)
+                    desktopRev.StreamThumbSample = new StreamThumbnailSample(2, 1, 0.1, t1);
+            };
+            desktopRev.OnSampleMotionThumbnail = n =>
+            {
+                // Sample #1 is pre-action baseline; sample #2 is start of sleep -> revoke right on sample #2!
+                if (n == 2)
+                {
+                    sRevRef!.ScreenAccessEnabled = false;
+                    samplesAtRevoke = Volatile.Read(ref desktopRev.MotionSamples);
+                }
+            };
+            var modelRev = new SteeringTestModel(
+                (_, _) => Task.FromResult("click\nsleep 550\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionRev = CreateSession(modelRev, desktopRev, captureOnStart: true, telemetry: telRev);
+            sRevRef = sessionRev;
+            _ = await sessionRev.SubmitTurnAsync("Revoke during sleep", false).WaitAsync(TimeSpan.FromSeconds(4));
+            bool stoppedSamplingAfterRevoke = samplesAtRevoke == 2 &&
+                                              Volatile.Read(ref desktopRev.MotionSamples) == 2 &&
+                                              sleepEventsRev.Count == 1 &&
+                                              sleepEventsRev[0].GetValueOrDefault("early_exited") is false;
+
+            // Toggle OFF -> ON between action and sleep MUST discard pre-revocation PreActionSleepBaseline
+            var desktopToggle = new SteeringTestDesktop { ObserverReady = true };
+            desktopToggle.StreamThumbSample = new StreamThumbnailSample(1, 1, 0.0, t0);
+            AgentSession? sTogRef = null;
+            var sleepEventsTog = new List<IReadOnlyDictionary<string, object?>>();
+            var telTog = new SteeringTestTelemetry
+            {
+                OnEvent = (ev, f) => { if (ev == "sleep.executed" && f is not null) sleepEventsTog.Add(f); }
+            };
+            desktopToggle.OnExecute = cmd =>
+            {
+                if (cmd.Action is ClickAction)
+                {
+                    desktopToggle.StreamThumbSample = new StreamThumbnailSample(2, 1, 0.1, t1);
+                    sTogRef!.ScreenAccessEnabled = false;
+                    sTogRef!.ScreenAccessEnabled = true;
+                }
+            };
+            var modelTog = new SteeringTestModel(
+                (_, _) => Task.FromResult("click\nsleep 550\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionTog = CreateSession(modelTog, desktopToggle, captureOnStart: true, telemetry: telTog);
+            sTogRef = sessionTog;
+            _ = await sessionTog.SubmitTurnAsync("Toggle screen access", false).WaitAsync(TimeSpan.FromSeconds(4));
+            bool staleBaselineDiscarded = sleepEventsTog.Count == 1 && sleepEventsTog[0].GetValueOrDefault("early_exited") is false;
+
+            // (b) Double-callback discard(B) + anonymous OnVoiceUtteranceRejected() must NOT wake/clear utterance A!
+            var desktopDbl = new SteeringTestDesktop { ObserverReady = true };
+            var telDbl = new SteeringTestTelemetry();
+            var startedDbl = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            string? outcomeDbl = null;
+            AgentSession? sDblRef = null;
+            telDbl.OnEvent = (ev, f) =>
+            {
+                if (ev == "continuation.speech_coalesce_hold_started") startedDbl.TrySetResult();
+                else if (ev == "continuation.speech_coalesce_hold_ended") outcomeDbl = f?.GetValueOrDefault("outcome") as string;
+            };
+            desktopDbl.OnExecute = cmd =>
+            {
+                if (cmd.Action is HotkeyAction)
+                {
+                    sDblRef!.OnVoiceSpeechStarted("uRealA");
+                    sDblRef!.OnVoiceSpeechStarted("uNoiseB");
+                }
+            };
+            var modelDbl = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionDbl = CreateSession(modelDbl, desktopDbl, captureOnStart: true, telemetry: telDbl);
+            sDblRef = sessionDbl;
+            sessionDbl.ContinuationSpeechHoldTimeoutMsForTesting = 1500.0;
+            sessionDbl.OnVoiceSessionStarted();
+            var taskDbl = sessionDbl.SubmitTurnAsync("Search with noise B", true);
+            await startedDbl.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            // Simulate PersistentVoiceClient double-fire for noise B:
+            sessionDbl.OnVoiceSpeechDiscarded("uNoiseB", SpeechDiscardReason.ShortBurst);
+            sessionDbl.OnVoiceUtteranceRejected("short_burst");
+            await Task.Delay(50);
+            bool stillHoldingForA = sessionDbl.IsHoldingContinuationForActiveSpeechForTesting;
+            await sessionDbl.HandleVoiceFinalTranscriptAsync("open notepad", new SpeechUtteranceMetrics(0.030, 0.018, 300, 15), "uRealA");
+            var repDbl = await taskDbl.WaitAsync(TimeSpan.FromSeconds(2));
+            bool doubleRejectSafe = repDbl.Completed && stillHoldingForA && outcomeDbl == "coalesced_into_steering";
+
+            // (c) Physical click during continuation hold wakes hold immediately (outcome="physical_input")
+            var gatePhys = new PhysicalInputGate(null, () => 1.0);
+            var desktopPhys = new SteeringTestDesktop { ObserverReady = true, PhysicalInput = gatePhys };
+            var telPhys = new SteeringTestTelemetry();
+            var startedPhys = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            string? outcomePhys = null;
+            AgentSession? sPhysRef = null;
+            telPhys.OnEvent = (ev, f) =>
+            {
+                if (ev == "continuation.speech_coalesce_hold_started") startedPhys.TrySetResult();
+                else if (ev == "continuation.speech_coalesce_hold_ended") outcomePhys = f?.GetValueOrDefault("outcome") as string;
+            };
+            desktopPhys.OnExecute = cmd => { if (cmd.Action is HotkeyAction) sPhysRef!.OnVoiceSpeechStarted("uHoldPhys"); };
+            var modelPhys = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionPhys = CreateSession(modelPhys, desktopPhys, captureOnStart: true, telemetry: telPhys);
+            sPhysRef = sessionPhys;
+            sessionPhys.ContinuationSpeechHoldTimeoutMsForTesting = 2500.0;
+            sessionPhys.OnVoiceSessionStarted();
+            var taskPhys = sessionPhys.SubmitTurnAsync("Search then click", true);
+            await startedPhys.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            gatePhys.ObserveButton(1, down: true);
+            gatePhys.ObserveButton(1, down: false);
+            var repPhys = await taskPhys.WaitAsync(TimeSpan.FromSeconds(2));
+            sessionPhys.OnVoiceSpeechDiscarded("uHoldPhys", SpeechDiscardReason.ShortBurst);
+            bool physWakeOk = repPhys.Completed && outcomePhys == "physical_input";
+
+            // (d) 3 pairs of virtual move + click (6 commands, 3 external OS actions) remain eligible for round-1 hold
+            var moveCmd = new WireCommand(0, "move 100 100", "move", new MoveAction(100, 100, false, false, false, null));
+            var clkCmd = new WireCommand(0, "click", "click", new ClickAction("left"));
+            bool virtualMoveCountOk = AdaptiveWaitController.IsEligibleForSpeechCoalesceContinuationHold(
+                completedModelTurns: 1,
+                executedCommands: [moveCmd, clkCmd, moveCmd, clkCmd, moveCmd, clkCmd],
+                wire: SkydiveWireProtocol.Default,
+                heldInputs: [],
+                foregroundAppSwitched: false,
+                abortedBatchOnError: false,
+                hasErrorDiagnostics: false,
+                executedExternalOsActionCount: 3);
+
+            // (e) PTT unheld onset during an active turn keeps safety commit hold without triggering continuation speech hold
+            var desktopPttHold = new SteeringTestDesktop { ObserverReady = true };
+            var telPttHold = new SteeringTestTelemetry();
+            int holdStartsPttHold = 0;
+            AgentSession? sPttHoldRef = null;
+            telPttHold.OnEvent = (ev, _) => { if (ev == "continuation.speech_coalesce_hold_started") holdStartsPttHold++; };
+            desktopPttHold.OnExecute = cmd =>
+            {
+                if (cmd.Action is HotkeyAction)
+                {
+                    sPttHoldRef!.OnVoiceSpeechStarted("uUnheldPtt", pushToTalkHeld: false);
+                    sPttHoldRef!.OnVoiceSpeechStopped(itemId: "uUnheldPtt");
+                }
+            };
+            var modelPttHold = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionPttHold = CreateSession(modelPttHold, desktopPttHold, captureOnStart: true, telemetry: telPttHold, ptt: true);
+            sPttHoldRef = sessionPttHold;
+            sessionPttHold.ContinuationSpeechHoldTimeoutMsForTesting = 1500.0;
+            sessionPttHold.OnVoiceSessionStarted();
+            var repPttHold = await sessionPttHold.SubmitTurnAsync("PTT unheld stop", true).WaitAsync(TimeSpan.FromSeconds(2));
+            sessionPttHold.OnVoiceSpeechDiscarded("uUnheldPtt", SpeechDiscardReason.ShortBurst);
+            bool pttUnheldStopSafe = repPttHold.Completed && holdStartsPttHold == 0;
+
+            check(stoppedSamplingAfterRevoke && staleBaselineDiscarded && doubleRejectSafe && physWakeOk && virtualMoveCountOk && pttUnheldStopSafe,
+                $"v1.58 R1 P1/P2 hardening: revoke stops sampling, OFF->ON discards baseline, anonymous reject preserves A, physical click wakes hold, virtual moves don't inflate count, and PTT unheld stop never holds continuation (rev={stoppedSamplingAfterRevoke}, tog={staleBaselineDiscarded}, dbl={doubleRejectSafe}, phys={physWakeOk}, virt={virtualMoveCountOk}, pttUnheld={pttUnheldStopSafe})");
         }
     }
 
@@ -3603,7 +3791,16 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public Action? OnWaitForEarlyExit { get; set; }
         public Action? OnReleaseAllHeldInputs { get; set; }
         public StreamThumbnailSample? StreamThumbSample { get; set; }
+        public int MotionSamples;
+        public Action<int>? OnSampleMotionThumbnail { get; set; }
         public StreamThumbnailSample? GetLatestStreamThumbnail() => StreamThumbSample;
+        public ValueTask<StreamThumbnailSample?> SampleMotionThumbnailAsync(CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            int n = Interlocked.Increment(ref MotionSamples);
+            OnSampleMotionThumbnail?.Invoke(n);
+            return ValueTask.FromResult(StreamThumbSample);
+        }
         public bool? TryStartInputObservation(long turnEpoch) => PhysicalInput is not null ? true : ObserverReady;
         public string ActiveAppName => "TestApp";
         public string ActiveWindowTitle => "TestWin";

@@ -101,7 +101,7 @@ public sealed partial class AgentSession : IDisposable
         public TaskCompletionSource<bool>? ContinuationSpeechHoldWaiter { get; set; }
     }
 
-    private readonly record struct PreActionSleepBaseline(int? Pid, StreamThumbnailSample? Sample);
+    private readonly record struct PreActionSleepBaseline(int? Pid, StreamThumbnailSample? Sample, long ScreenAccessRevision);
 
     private readonly IAgentModelClient _model;
     private readonly IWireProtocol _wire;
@@ -1397,6 +1397,7 @@ public sealed partial class AgentSession : IDisposable
         bool rejectedNonPromoted = false;
         CancellationTokenSource? retiredWatchdog = null;
         List<CancellationTokenSource>? retiredVoiceTimers = null;
+        TaskCompletionSource<bool>? previousHoldWaiter = null;
         // Publish the turn and retire the speech it replaces together, before any
         // prewarm cancellation callbacks can deliver the next onset or Final.
         lock (_voiceStateGate)
@@ -1584,11 +1585,7 @@ public sealed partial class AgentSession : IDisposable
                 StartedDesktopClearRevision = CurrentDesktopClearRevision,
                 InitialVoiceUtteranceId = fromVoice ? resolvedVoiceUid : null
             };
-            if (previousTurn?.ContinuationSpeechHoldWaiter is { } prevHoldWaiter)
-            {
-                previousTurn.ContinuationSpeechHoldWaiter = null;
-                prevHoldWaiter.TrySetResult(true);
-            }
+            previousHoldWaiter = DetachContinuationHoldWaiterLocked(previousTurn, clearFollowUpUids: true);
             if (_options.PushToTalkEnabled && _voiceHolds.Count > 0)
                 retiredVoiceTimers = TransferPushToTalkHoldsLocked(promotedSpeculative?.PromotionTaskId ?? ownedPromotionTaskId, nextEpoch);
             _focusDriftedDuringVoiceHold = false;
@@ -1596,10 +1593,19 @@ public sealed partial class AgentSession : IDisposable
             {
                 _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
                 currentTurn.Permit.Hold();
-                foreach (string heldUid in _voiceHolds.Keys)
+                lock (_speculativeGate)
                 {
-                    if (!string.Equals(heldUid, currentTurn.InitialVoiceUtteranceId, StringComparison.Ordinal))
+                    foreach (string heldUid in _voiceHolds.Keys)
+                    {
+                        if (string.Equals(heldUid, currentTurn.InitialVoiceUtteranceId, StringComparison.Ordinal))
+                            continue;
+                        if (_voiceUtteranceLedger.Contains(heldUid, VoiceUtteranceFlags.Resolved))
+                            continue;
+                        if (_options.PushToTalkEnabled &&
+                            _voiceUtteranceLedger.Onset(heldUid) is not { Held: true })
+                            continue;
                         currentTurn.ActiveFollowUpSpeechUids.Add(heldUid);
+                    }
                 }
             }
             else
@@ -1627,6 +1633,7 @@ public sealed partial class AgentSession : IDisposable
             foreach (var timer in retiredVoiceTimers)
                 TryCancel(timer);
         ExecutionPermit.ResumeWaiters(previousPermitWaiters);
+        previousHoldWaiter?.TrySetResult(true);
 
         if (rejectedNonPromoted)
         {
@@ -3376,6 +3383,7 @@ public sealed partial class AgentSession : IDisposable
                 PreActionSleepBaseline? preActionSleepBaseline = null;
                 int batchInitialFrontmostPid = 0;
                 bool observedForegroundAppSwitch = false;
+                int batchExternalOsActionsExecuted = 0;
                 int batchCommandsRun = 0;
                 // Intermediate captures (e.g. sleep) were not visible to the model that chose this batch.
                 nint observedWindow = activeFrame?.WindowHandle ?? 0;
@@ -3957,14 +3965,33 @@ public sealed partial class AgentSession : IDisposable
                             }
 
                             bool allowPreBaseline = sleepMs >= EarlyExitWaitDetector.ActivationThresholdMs;
+                            bool sleepScreenOk = TryReadScreenAccessRevision(out long sleepAccessRev);
+                            StreamThumbnailSample? authorizedPreSample = allowPreBaseline && sleepScreenOk &&
+                                consumedSleepBaseline is { Sample: not null } b && b.ScreenAccessRevision == sleepAccessRev
+                                    ? b.Sample
+                                    : null;
+                            Func<bool> sleepVisualAuth = sleepScreenOk
+                                ? () => IsScreenAccessStillValid(sleepAccessRev)
+                                : static () => false;
+                            Func<CancellationToken, ValueTask<StreamThumbnailSample?>> sleepSampleProvider = sleepScreenOk
+                                ? async token =>
+                                {
+                                    if (!IsScreenAccessStillValid(sleepAccessRev))
+                                        return null;
+                                    var sampled = await _desktop.SampleMotionThumbnailAsync(token).ConfigureAwait(false);
+                                    return IsScreenAccessStillValid(sleepAccessRev) ? sampled : null;
+                                }
+                                : static _ => ValueTask.FromResult<StreamThumbnailSample?>(null);
                             sleepOutcome = await _waitController
                                 .PerformAdaptiveSleepAsync(
                                     sleepMs,
                                     hard: false,
                                     currentTurn.Epoch,
                                     stepCt,
-                                    preActionBaselinePid: allowPreBaseline ? consumedSleepBaseline?.Pid : null,
-                                    preActionBaselineSample: allowPreBaseline && ScreenAccessEnabled ? consumedSleepBaseline?.Sample : null)
+                                    streamSampleProvider: sleepSampleProvider,
+                                    preActionBaselinePid: allowPreBaseline && sleepScreenOk ? consumedSleepBaseline?.Pid : null,
+                                    preActionBaselineSample: authorizedPreSample,
+                                    visualSamplingAuthorized: sleepVisualAuth)
                                 .ConfigureAwait(false);
                             _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
 
@@ -4041,7 +4068,13 @@ public sealed partial class AgentSession : IDisposable
                             if (!TryReadScreenAccessRevision(out long earlyExitAccessRev))
                             {
                                 sleepOutcome = await _waitController
-                                    .PerformAdaptiveSleepAsync(sleepMs, hard: false, currentTurn.Epoch, stepCt)
+                                    .PerformAdaptiveSleepAsync(
+                                        sleepMs,
+                                        hard: false,
+                                        currentTurn.Epoch,
+                                        stepCt,
+                                        streamSampleProvider: static _ => ValueTask.FromResult<StreamThumbnailSample?>(null),
+                                        visualSamplingAuthorized: static () => false)
                                     .ConfigureAwait(false);
                                 _telemetry.RecordEvent("sleep.executed", currentTurn.TurnId, sleepOutcome.ToTelemetryFields());
 
@@ -4456,6 +4489,7 @@ public sealed partial class AgentSession : IDisposable
                                     int? preActionPidForBaseline = null;
                                     if (isExternalOsAction)
                                     {
+                                        batchExternalOsActionsExecuted++;
                                         currentTurn.EffectLedger.BeginExecutingExternalAction(cmdDesc);
                                         if (!_desktop.IsForegroundSelf && _desktop.ActiveExternalProcessId is > 0 and int extPid)
                                         {
@@ -4463,8 +4497,29 @@ public sealed partial class AgentSession : IDisposable
                                             if (batchInitialFrontmostPid == 0)
                                                 batchInitialFrontmostPid = extPid;
                                         }
-                                        StreamThumbnailSample? preSample = ScreenAccessEnabled ? _desktop.GetLatestStreamThumbnail() : null;
-                                        preActionSleepBaseline = new PreActionSleepBaseline(preActionPidForBaseline, preSample);
+                                        StreamThumbnailSample? preSample = null;
+                                        long preRev = -1;
+                                        if (TryReadScreenAccessRevision(out long capturedPreRev))
+                                        {
+                                            try
+                                            {
+                                                var sampled = await _desktop.SampleMotionThumbnailAsync(stepCt).ConfigureAwait(false);
+                                                if (IsScreenAccessStillValid(capturedPreRev))
+                                                {
+                                                    preSample = sampled;
+                                                    preRev = capturedPreRev;
+                                                }
+                                            }
+                                            catch (OperationCanceledException) when (stepCt.IsCancellationRequested || turnCt.IsCancellationRequested)
+                                            {
+                                                throw;
+                                            }
+                                            catch
+                                            {
+                                                preSample = null;
+                                            }
+                                        }
+                                        preActionSleepBaseline = new PreActionSleepBaseline(preActionPidForBaseline, preSample, preRev);
                                     }
 
                                     try
@@ -5334,7 +5389,7 @@ public sealed partial class AgentSession : IDisposable
                     transitionRecheck is null &&
                     !stopErrorSelfHeal &&
                     !requiresFreshObservation &&
-                    ScreenAccessEnabled)
+                    TryReadScreenAccessRevision(out long holdScreenRev))
                 {
                     bool switchedApp = observedForegroundAppSwitch ||
                         (batchInitialFrontmostPid > 0 &&
@@ -5345,13 +5400,15 @@ public sealed partial class AgentSession : IDisposable
                         currentTurn,
                         stepsExecuted,
                         executedCommands,
+                        batchExternalOsActionsExecuted,
                         switchedApp,
                         abortedBatchOnError: anyFailed || batchTruncated,
                         hasErrorDiagnostics: lineResults.Any(static r => !r.Ok),
+                        expectedScreenAccessRevision: holdScreenRev,
                         stepCt,
                         turnCt).ConfigureAwait(false);
 
-                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || IsTurnHardRevoked(currentTurn))
                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                     TryYieldToPhysicalInput(currentTurn);
                     if (IsSteeringYieldRequested())

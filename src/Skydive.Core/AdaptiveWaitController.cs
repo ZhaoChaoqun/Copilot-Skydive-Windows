@@ -82,7 +82,7 @@ public struct EarlyExitWaitDetector
     public const double NoSwitchSteadyMotionCeiling = 14.0;
 
     private readonly int? _baselinePid;
-    private readonly byte[]? _baselineThumb;
+    private byte[]? _baselineThumb;
     private byte[]? _previousThumb;
     private long? _lastSequence;
     private nint? _lastDisplayHandle;
@@ -135,7 +135,14 @@ public struct EarlyExitWaitDetector
         {
             bool displaySwitched = displayHandle.HasValue && _lastDisplayHandle.HasValue &&
                                    displayHandle.Value != _lastDisplayHandle.Value;
-            if (!displaySwitched && _baselineThumb is not null)
+            bool sizeMismatch = _baselineThumb is not null && currentThumb.Length != _baselineThumb.Length;
+            if (displaySwitched || sizeMismatch)
+            {
+                _baselineThumb = currentThumb;
+                _macroJumpElapsedMs = null;
+                _localJumpElapsedMs = null;
+            }
+            else if (_baselineThumb is not null)
             {
                 if (_macroJumpElapsedMs is null &&
                     LumaThumbnailMetrics.ComputeMeanAbsDiff(currentThumb, _baselineThumb) >= MacroJumpThreshold)
@@ -147,6 +154,10 @@ public struct EarlyExitWaitDetector
                 {
                     _localJumpElapsedMs = 0.0;
                 }
+            }
+            else
+            {
+                _baselineThumb = currentThumb;
             }
             _previousThumb = currentThumb;
             if (sequence.HasValue)
@@ -175,12 +186,16 @@ public struct EarlyExitWaitDetector
         {
             bool displaySwitched = displayHandle.HasValue && _lastDisplayHandle.HasValue &&
                                    displayHandle.Value != _lastDisplayHandle.Value;
-            if (displaySwitched)
+            bool sizeMismatch = _baselineThumb is not null && currentThumb.Length != _baselineThumb.Length;
+            if (displaySwitched || sizeMismatch)
             {
                 _lastDisplayHandle = displayHandle;
                 _lastSequence = sequence;
                 _lastVisualSampleElapsedMs = elapsedMs;
+                _baselineThumb = currentThumb;
                 _previousThumb = currentThumb;
+                _macroJumpElapsedMs = null;
+                _localJumpElapsedMs = null;
                 _consecutiveQuietFrames = 0;
                 _consecutiveLocalQuietFrames = 0;
                 _consecutiveSteadyFrames = 0;
@@ -462,7 +477,8 @@ public sealed class AdaptiveWaitController
         IReadOnlyCollection<string>? heldInputs,
         bool foregroundAppSwitched,
         bool abortedBatchOnError,
-        bool hasErrorDiagnostics)
+        bool hasErrorDiagnostics,
+        int? executedExternalOsActionCount = null)
     {
         ArgumentNullException.ThrowIfNull(executedCommands);
         ArgumentNullException.ThrowIfNull(wire);
@@ -478,11 +494,19 @@ public sealed class AdaptiveWaitController
         if (completedModelTurns != 1)
             return false;
 
-        int externalOsCount = 0;
-        foreach (var cmd in executedCommands)
+        int externalOsCount;
+        if (executedExternalOsActionCount is { } explicitCount)
         {
-            if (SessionCaptureCoordinator.IsExternalOsAction(cmd.Action))
-                externalOsCount++;
+            externalOsCount = explicitCount;
+        }
+        else
+        {
+            externalOsCount = 0;
+            foreach (var cmd in executedCommands)
+            {
+                if (SessionCaptureCoordinator.IsExternalOsAction(cmd.Action))
+                    externalOsCount++;
+            }
         }
         return externalOsCount is >= 1 and <= 4;
     }
@@ -537,11 +561,13 @@ public sealed class AdaptiveWaitController
         Func<byte[]?>? streamThumbnailProvider = null,
         Func<CancellationToken, ValueTask<StreamThumbnailSample?>>? streamSampleProvider = null,
         int? preActionBaselinePid = null,
-        StreamThumbnailSample? preActionBaselineSample = null)
+        StreamThumbnailSample? preActionBaselineSample = null,
+        Func<bool>? visualSamplingAuthorized = null)
     {
         double reqMs = Math.Max(0.0, requestedMs);
         bool effectiveHard = hard || reqMs < EarlyExitWaitDetector.ActivationThresholdMs;
         bool IsAborted() => ct.IsCancellationRequested || _epochCoordinator.CurrentEpoch != expectedEpoch;
+        bool CanSampleVisual() => visualSamplingAuthorized is null || visualSamplingAuthorized();
 
         if (IsAborted())
         {
@@ -555,7 +581,7 @@ public sealed class AdaptiveWaitController
         }
 
         var sw = Stopwatch.StartNew();
-        if (effectiveHard)
+        if (effectiveHard || !CanSampleVisual())
         {
             bool completed = requestedMs > 0
                 ? await SleepCheckingEpochAsync(requestedMs, expectedEpoch, ct).ConfigureAwait(false)
@@ -565,7 +591,7 @@ public sealed class AdaptiveWaitController
                 RequestedMs: reqMs,
                 ActualMs: actualMs,
                 RequestedHard: hard,
-                EffectiveHard: true,
+                EffectiveHard: effectiveHard,
                 EarlyExited: false,
                 ExitReason: (completed && !IsAborted()) ? SleepExitReason.Completed : SleepExitReason.Cancelled);
         }
@@ -578,14 +604,16 @@ public sealed class AdaptiveWaitController
 
         async ValueTask<(byte[]? Thumb, long? Sequence, nint? DisplayHandle)> ResolveSampleAsync()
         {
+            if (!CanSampleVisual())
+                return (null, null, null);
             if (streamSampleProvider is not null)
             {
                 try
                 {
                     var sample = await streamSampleProvider(ct).ConfigureAwait(false);
-                    return sample is null
-                        ? (null, null, null)
-                        : (sample.Thumbnail, sample.Sequence >= 0 ? sample.Sequence : null, sample.DisplayHandle != 0 ? sample.DisplayHandle : null);
+                    if (!CanSampleVisual() || sample is null)
+                        return (null, null, null);
+                    return (sample.Thumbnail, sample.Sequence >= 0 ? sample.Sequence : null, sample.DisplayHandle != 0 ? sample.DisplayHandle : null);
                 }
                 catch (OperationCanceledException)
                 {
@@ -597,14 +625,14 @@ public sealed class AdaptiveWaitController
                 }
             }
             if (streamThumbnailProvider is not null)
-                return (streamThumbnailProvider(), null, null);
+                return CanSampleVisual() ? (streamThumbnailProvider(), null, null) : (null, null, null);
 
             try
             {
                 var sample = await _desktop.SampleMotionThumbnailAsync(ct).ConfigureAwait(false);
-                return sample is null
-                    ? (null, null, null)
-                    : (sample.Thumbnail, sample.Sequence >= 0 ? sample.Sequence : null, sample.DisplayHandle != 0 ? sample.DisplayHandle : null);
+                if (!CanSampleVisual() || sample is null)
+                    return (null, null, null);
+                return (sample.Thumbnail, sample.Sequence >= 0 ? sample.Sequence : null, sample.DisplayHandle != 0 ? sample.DisplayHandle : null);
             }
             catch (OperationCanceledException)
             {
@@ -644,6 +672,30 @@ public sealed class AdaptiveWaitController
                 ExitReason: SleepExitReason.Cancelled);
         }
 
+        if (IsAborted())
+        {
+            return new SleepExecutionOutcome(
+                RequestedMs: reqMs,
+                ActualMs: sw.Elapsed.TotalMilliseconds,
+                RequestedHard: hard,
+                EffectiveHard: false,
+                EarlyExited: false,
+                ExitReason: SleepExitReason.Cancelled);
+        }
+
+        if (!CanSampleVisual())
+        {
+            int remMs = (int)Math.Ceiling(reqMs - sw.Elapsed.TotalMilliseconds);
+            bool completedLit = remMs <= 0 || await SleepCheckingEpochAsync(remMs, expectedEpoch, ct).ConfigureAwait(false);
+            return new SleepExecutionOutcome(
+                RequestedMs: reqMs,
+                ActualMs: sw.Elapsed.TotalMilliseconds,
+                RequestedHard: hard,
+                EffectiveHard: false,
+                EarlyExited: false,
+                ExitReason: (completedLit && !IsAborted()) ? SleepExitReason.Completed : SleepExitReason.Cancelled);
+        }
+
         bool usePreSample = streamThumbnailProvider is null &&
                             preActionBaselineSample is { Thumbnail.Length: > 0 } pre &&
                             (startSample.DisplayHandle is null || pre.DisplayHandle == 0 || pre.DisplayHandle == startSample.DisplayHandle);
@@ -672,6 +724,15 @@ public sealed class AdaptiveWaitController
             if (remainingMs <= 0.5)
                 break;
 
+            if (!CanSampleVisual())
+            {
+                int remMs = Math.Max(1, (int)Math.Ceiling(remainingMs));
+                bool completedLit = await SleepCheckingEpochAsync(remMs, expectedEpoch, ct).ConfigureAwait(false);
+                if (!completedLit || IsAborted())
+                    cancelled = true;
+                break;
+            }
+
             int stepMs = Math.Max(1, Math.Min(pollMs, (int)Math.Ceiling(remainingMs)));
             bool completedStep = await SleepCheckingEpochAsync(stepMs, expectedEpoch, ct).ConfigureAwait(false);
             if (!completedStep || IsAborted())
@@ -683,6 +744,9 @@ public sealed class AdaptiveWaitController
             double nowElapsedMs = sw.Elapsed.TotalMilliseconds;
             if (nowElapsedMs >= reqMs)
                 break;
+
+            if (!CanSampleVisual())
+                continue;
 
             int? curPid = resolvePid();
             if (IsAborted())
@@ -702,7 +766,20 @@ public sealed class AdaptiveWaitController
                 break;
             }
 
-            if (detector.Observe(nowElapsedMs, curPid, curSample.Thumb, curSample.Sequence, curSample.DisplayHandle))
+            if (IsAborted())
+            {
+                cancelled = true;
+                break;
+            }
+
+            if (!CanSampleVisual())
+                continue;
+
+            double postSampleElapsedMs = sw.Elapsed.TotalMilliseconds;
+            if (postSampleElapsedMs >= reqMs)
+                break;
+
+            if (detector.Observe(postSampleElapsedMs, curPid, curSample.Thumb, curSample.Sequence, curSample.DisplayHandle))
             {
                 earlyExited = true;
                 break;
