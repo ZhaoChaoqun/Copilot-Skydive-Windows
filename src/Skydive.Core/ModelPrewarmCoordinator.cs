@@ -102,6 +102,7 @@ public sealed class ModelPrewarmCoordinator : IDisposable
     {
         CancellationTokenSource? priorCts = null;
         CancellationTokenSource nextCts;
+        CancellationToken token;
         Guid taskId;
 
         lock (_gate)
@@ -113,6 +114,7 @@ public sealed class ModelPrewarmCoordinator : IDisposable
 
             priorCts = _backgroundCts;
             nextCts = new CancellationTokenSource();
+            token = nextCts.Token;
             taskId = Guid.NewGuid();
             _backgroundCts = nextCts;
             _backgroundTaskId = taskId;
@@ -120,7 +122,6 @@ public sealed class ModelPrewarmCoordinator : IDisposable
 
         TryCancelAndDispose(priorCts);
 
-        var token = nextCts.Token;
         _ = Task.Run(async () =>
         {
             try

@@ -3506,6 +3506,28 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             bool clearedOnRevoke = session.WarmedSpeechStartFrameForTesting is null && Volatile.Read(ref cancelVisualCalls) >= 1;
             session.ScreenAccessEnabled = true;
 
+            // R2 P2 #5: Disconnected discard MUST hard-clear warmed visual KV frame (unlike benign ShortBurst/FarField)!
+            var warmDiscDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var desktopDisc = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                StreamThumbSample = new StreamThumbnailSample(75, 1, 1.0, MakeThumb(100, 100)),
+                CustomCaptureScreen = _ => Task.FromResult(MakeCustomFrame(warmedJpeg, "px-disc"))
+            };
+            var modelDisc = new SteeringTestModel((_, _) => Task.FromResult("done\n"))
+            {
+                OnPrewarmVisualKv = (_, _, _, _) => { warmDiscDone.TrySetResult(); return Task.FromResult(TerraKvWarmupOutcome.Warmed); }
+            };
+            using var sessionDisc = CreateSession(modelDisc, desktopDisc, captureOnStart: true);
+            sessionDisc.OnVoiceSessionStarted();
+            long? onsetDisc = sessionDisc.OnVoiceSpeechStarted("uDisc");
+            await sessionDisc.PreFetchVoiceFrameAsync(CancellationToken.None, onsetDisc);
+            await warmDiscDone.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Delay(30);
+            bool warmedBeforeDisc = sessionDisc.WarmedSpeechStartFrameForTesting is { IsWarmed: true };
+            sessionDisc.OnVoiceSpeechDiscarded("uDisc", SpeechDiscardReason.Disconnected);
+            bool clearedOnDisconnectDiscard = warmedBeforeDisc && sessionDisc.WarmedSpeechStartFrameForTesting is null;
+
             // #173 P1: Non-warmed PrefetchedFrame with live stream sample MUST reject reuse when StreamSequence advanced!
             var desktopPre = new SteeringTestDesktop
             {
@@ -3521,8 +3543,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             _ = await sessionPre.SubmitTurnAsync("Sequence advanced", fromVoice: true).WaitAsync(TimeSpan.FromSeconds(2));
             bool nonWarmedSeqStrictOk = desktopPre.Captures == 2; // forced fresh capture!
 
-            check(wasWarmed && clearedOnRevoke && nonWarmedSeqStrictOk,
-                $"v1.59 #168+#173: ScreenAccess revoke clears & cancels visual warmup, and non-warmed prefetch enforces strict WGC StreamSequence equality (warmed={wasWarmed}, revClear={clearedOnRevoke}, seqStrict={nonWarmedSeqStrictOk})");
+            check(wasWarmed && clearedOnRevoke && clearedOnDisconnectDiscard && nonWarmedSeqStrictOk,
+                $"v1.59 #168+#173: ScreenAccess revoke & Disconnected discard clear visual warmup, and non-warmed prefetch enforces strict WGC StreamSequence equality (warmed={wasWarmed}, revClear={clearedOnRevoke}, discClear={clearedOnDisconnectDiscard}, seqStrict={nonWarmedSeqStrictOk})");
         }
 
         // 4. Round-1 P1/P2 Hardening:

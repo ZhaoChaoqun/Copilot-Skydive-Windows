@@ -71,6 +71,7 @@ public sealed class ScreenCaptureService : IDisposable
 
     private long _nextFrameId;
     private int _disposed;
+    private int _pendingBlockedTeardown;
 
     public long JpegEncodeCount => Interlocked.Read(ref _jpegEncodeCount);
 
@@ -167,10 +168,45 @@ public sealed class ScreenCaptureService : IDisposable
             if (sessionChanged)
                 Volatile.Write(ref _sessionStartRevision, _desktopRevision);
         }
-        // An isolated check or manual screen-off can block capture while the live pool is idle.
-        // A busy reader performs the same teardown on its way out in ReleaseCaptureLock.
-        if (IsCaptureBlocked?.Invoke() == true && Volatile.Read(ref _disposed) == 0 && _captureLock.Wait(0))
-            ReleaseCaptureLock();
+        // An isolated check or manual screen-off can block capture while the live pool is idle or
+        // right after a reader passed ReleaseCaptureLock's check before calling Release().
+        if (IsCaptureBlocked?.Invoke() == true && Volatile.Read(ref _disposed) == 0)
+        {
+            if (_captureLock.Wait(0))
+            {
+                ReleaseCaptureLock();
+            }
+            else if (Interlocked.Exchange(ref _pendingBlockedTeardown, 1) == 0)
+            {
+                _ = Task.Run(async () =>
+                {
+                    bool acquired = false;
+                    try
+                    {
+                        if (Volatile.Read(ref _disposed) != 0)
+                            return;
+                        await _captureLock.WaitAsync().ConfigureAwait(false);
+                        acquired = true;
+                        Volatile.Write(ref _pendingBlockedTeardown, 0);
+                        // ReleaseCaptureLock re-checks IsCaptureBlocked under _captureLock and disposes if still blocked.
+                        ReleaseCaptureLock();
+                        acquired = false;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Disposed concurrently while waiting.
+                    }
+                    finally
+                    {
+                        if (acquired)
+                        {
+                            try { _captureLock.Release(); } catch { }
+                        }
+                        Volatile.Write(ref _pendingBlockedTeardown, 0);
+                    }
+                });
+            }
+        }
     }
 
     private void ReleaseCaptureLock()

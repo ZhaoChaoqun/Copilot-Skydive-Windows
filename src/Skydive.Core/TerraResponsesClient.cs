@@ -1406,6 +1406,20 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         TryCancel(toCancel);
     }
 
+    private void CancelVisualKvWarmupIfMatching(ulong expectedGeneration, CancellationTokenSource? expectedCts)
+    {
+        CancellationTokenSource? toCancel = null;
+        lock (_turnGate)
+        {
+            if (_visualKvWarmupGeneration == expectedGeneration &&
+                (expectedCts is null || ReferenceEquals(_visualKvWarmupCts, expectedCts)))
+            {
+                toCancel = DetachVisualKvWarmupLocked();
+            }
+        }
+        TryCancel(toCancel ?? expectedCts);
+    }
+
     public void CancelPrewarmTasks() => CancelPrewarmTasks(includeVisualWarmup: true);
 
     public void CancelTextAndConnectionPrewarms() => CancelPrewarmTasks(includeVisualWarmup: false);
@@ -1858,6 +1872,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         Guid waiterId;
         ulong targetGeneration;
         bool coalesced = false;
+        CancellationTokenSource? coalescedTargetCts = null;
         CancellationTokenSource? replacedVisualCts = null;
         CancellationTokenSource? textKvToCancel = null;
         CancellationTokenSource? prewarmToCancel = null;
@@ -1910,6 +1925,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             if (_visualKvWarmupTask is { } existing && _visualKvWarmupInFlightKey == visualKey)
             {
                 targetGeneration = _visualKvWarmupGeneration;
+                coalescedTargetCts = _visualKvWarmupCts;
                 waiterId = Guid.NewGuid();
                 _visualKvWarmupWaiters.Add(waiterId);
                 taskToAwait = existing;
@@ -1966,7 +1982,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             LogVisualKvWarmupSkipped("in_flight");
 
         using var coalescedRevokeReg = coalesced && hardRevocationToken.CanBeCanceled
-            ? hardRevocationToken.Register(CancelVisualKvWarmup)
+            ? hardRevocationToken.Register(() => CancelVisualKvWarmupIfMatching(targetGeneration, coalescedTargetCts))
             : default;
         using var waiterWaitCts = hardRevocationToken.CanBeCanceled
             ? CancellationTokenSource.CreateLinkedTokenSource(ct, hardRevocationToken)

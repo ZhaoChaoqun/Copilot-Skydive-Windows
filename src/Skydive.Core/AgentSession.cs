@@ -1149,7 +1149,7 @@ public sealed partial class AgentSession : IDisposable
         // (changing both DescribeVisibleOverlays() instructions AND captured pixels); skip visual warmup cleanly.
         if (_overlayProjector.HasEphemeralDesktopInkTexts)
         {
-            ClearWarmedSpeechStartFrame();
+            _captureCoordinator.ClearWarmedSpeechStartFrameIfMatching(visualGeneration, onsetRevision);
             LogSessionVisualKvWarmupSkipped("ephemeral_overlay");
             return Task.CompletedTask;
         }
@@ -1179,7 +1179,7 @@ public sealed partial class AgentSession : IDisposable
             maxAgeSeconds: 0.6);
         if (!WarmedSpeechStartFrame.IsDesktopStaticFromRecentThumbnails(recentSamples, _monotonicNowProvider()))
         {
-            ClearWarmedSpeechStartFrame();
+            _captureCoordinator.ClearWarmedSpeechStartFrameIfMatching(visualGeneration, onsetRevision);
             LogSessionVisualKvWarmupSkipped("screen_moving");
             return Task.CompletedTask;
         }
@@ -1192,7 +1192,7 @@ public sealed partial class AgentSession : IDisposable
         }
         else if (!IsPictureGeometryCompatibleForSpeculation(frame))
         {
-            ClearWarmedSpeechStartFrame();
+            _captureCoordinator.ClearWarmedSpeechStartFrameIfMatching(visualGeneration, onsetRevision);
             LogSessionVisualKvWarmupSkipped("geometry_changed");
             return Task.CompletedTask;
         }
@@ -1261,7 +1261,7 @@ public sealed partial class AgentSession : IDisposable
             }
             else
             {
-                ClearWarmedSpeechStartFrame();
+                _captureCoordinator.ClearWarmedSpeechStartFrameIfMatching(visualGeneration, onsetRevision);
                 LogSessionVisualKvWarmupSkipped("screen_moving");
                 return Task.CompletedTask;
             }

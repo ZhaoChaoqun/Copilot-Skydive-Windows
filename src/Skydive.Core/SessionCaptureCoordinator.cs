@@ -612,6 +612,27 @@ public sealed class SessionCaptureCoordinator
         OnVisualWarmupInvalidated?.Invoke();
     }
 
+    internal void ClearWarmedSpeechStartFrameIfMatching(long expectedVisualGeneration, long expectedOnsetRevision)
+    {
+        CancellationTokenSource? visualCts = null;
+        bool cleared = false;
+        lock (_prefetchGate)
+        {
+            if (_visualWarmupGeneration != expectedVisualGeneration || _onsetRevision != expectedOnsetRevision)
+                return;
+            _visualWarmupGeneration++;
+            _warmedSpeechStartFrame = null;
+            visualCts = _visualWarmupCts;
+            _visualWarmupCts = null;
+            cleared = true;
+        }
+        if (cleared)
+        {
+            CancelPrefetch(visualCts);
+            OnVisualWarmupInvalidated?.Invoke();
+        }
+    }
+
     internal bool TrySetInFlightVisualWarmup(
         WarmedSpeechStartFrame candidate,
         long expectedVisualGeneration,

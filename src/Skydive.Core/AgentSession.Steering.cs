@@ -1232,7 +1232,9 @@ public sealed partial class AgentSession
 
         TryCancel(watchdogToCancel);
         DiscardPendingSpeculative(reason: "cancelled");
-        ClearPrefetchedFrame(preserveVisualWarmup: true);
+        // PR #168 R2 P2 #5: Preserve static visual KV warmup ONLY on benign local VAD discards
+        // (ShortBurst / FarField); Disconnected / Muted / Interrupted discards must hard-clear!
+        ClearPrefetchedFrame(preserveVisualWarmup: reason is SpeechDiscardReason.ShortBurst or SpeechDiscardReason.FarField);
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = null;
         _transcriptFeedback.Clear();
