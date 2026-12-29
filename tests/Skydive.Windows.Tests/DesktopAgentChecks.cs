@@ -3016,22 +3016,29 @@ internal static class DesktopAgentChecks
                   events[before].VirtualKey == events[^1].VirtualKey && events[^1].VirtualKey != VoiceCommitRisk.VkReturn,
                 "A field switch during Ctrl+Enter suppresses Return but releases the posted modifier");
         }
-        foreach (bool sameWindow in new[] { true, false })
+        foreach (string destination in new[] { "same_owner", "other_window", "other_host" })
         {
             currentFocus = originalFocus;
             afterPost = () => currentFocus = originalFocus with
             {
-                WindowHandle = sameWindow ? 1001 : 1010, KeyboardControl = new(1102, 42, 7)
+                WindowHandle = destination == "other_window" ? 1010 : 1001,
+                KeyboardControl = new(1102, destination == "other_host" ? 43 : 42, 7)
             };
             int before = events.Count;
             using var scope = ExecutionPermit.PushCurrent(permit, permit.Revision, originalFocus);
             bool partial = false;
             try { await actions.PressKeyAsync("tab", 2, ct); }
             catch (PartiallyDispatchedOutcomeUnknownException) { partial = true; }
-            Check(partial != sameWindow && events.Count - before == (sameWindow ? 4 : 2) && events[^1].IsKeyUp,
-                $"Explicit repeated Tab navigates controls but never leaves the bound window (sameWindow={sameWindow})");
+            bool allowed = destination == "same_owner";
+            Check(partial != allowed && events.Count - before == (allowed ? 4 : 2) && events[^1].IsKeyUp,
+                $"Repeated Tab navigates fields but never leaves the bound window or hosting process ({destination})");
         }
         afterPost = null;
+        currentFocus = null;
+        int beforeMissing = events.Count;
+        var missing = await actions.TypeTextAsync("No destination", ct);
+        Check(missing.Code == "input.keyboard_target_changed" && events.Count == beforeMissing,
+            "Missing initial native keyboard focus is not permission to send to the top-level window");
         foreach (var lost in new LiveFocusIdentity?[] { null, originalFocus with { ProcessId = 43 }, originalFocus with { DisplayHandle = 2 },
             originalFocus with { KeyboardControl = null }, originalFocus with { KeyboardControl = new(1102, 42, 7) },
             originalFocus with { KeyboardControl = new(1101, 42, 9) }, originalFocus with { KeyboardControl = new(1101, 43, 7) } })

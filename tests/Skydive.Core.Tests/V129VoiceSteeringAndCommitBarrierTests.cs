@@ -1711,6 +1711,50 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 $"{navigation} may intentionally rebind within the original window; the next text and submit share the new field");
         }
 
+        foreach (string navigation in new[] { "press tab 2", "hotkey ctrl+l", "hotkey rctrl+l", "hotkey tab" })
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            var initial = new KeyboardControlIdentity(1081, 101, 8);
+            desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = initial };
+            KeyboardControlIdentity? pinned = null;
+            desktop.OnExecute = cmd =>
+            {
+                if (cmd.RawLine != navigation) return;
+                pinned = ExecutionPermit.CurrentGuardedFocus?.KeyboardControl;
+                desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1091, 202, 9) };
+            };
+            var model = new SteeringTestModel((_, _) => Task.FromResult($"{navigation}\ntext Next\npress return\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            await session.SubmitTurnAsync("Navigate before typing", false);
+            check(pinned == initial && desktop.ExecutedTools.Count == 1,
+                $"Batch-leading {navigation} binds the initial control and cannot authorize another hosted process");
+        }
+
+        foreach (bool split in new[] { false, true })
+        foreach (bool drift in new[] { false, true })
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true, SearchFocused = true };
+            desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1081, 101, 8) };
+            var lines = new List<string>();
+            desktop.OnExecute = cmd =>
+            {
+                lines.Add(cmd.RawLine);
+                if (drift && cmd.RawLine == "press backspace")
+                    desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1082, 101, 8) };
+            };
+            const string query = "text Notes\npress return\n";
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\n" + (split ? "" : query)),
+                (_, _) => Task.FromResult(split ? query : "done\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            await session.SubmitTurnAsync("Use the open search field", false);
+            check(lines.SequenceEqual(drift ? ["hotkey ctrl+a", "press backspace"] :
+                ["hotkey ctrl+a", "press backspace", "text Notes", "press return"]),
+                $"Reused Search keeps the same native query field beyond Backspace (split={split}, drift={drift}, posted={string.Join(',', lines)})");
+        }
+
         int prefixPosts = 0;
         var interrupted = new SteeringTestDesktop
         {

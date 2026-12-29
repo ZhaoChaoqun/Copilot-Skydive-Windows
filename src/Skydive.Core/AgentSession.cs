@@ -1883,6 +1883,7 @@ public sealed partial class AgentSession : IDisposable
             bool awaitingLauncherVerification = false;
             bool launcherVerificationUsesSnapshot = false;
             SearchLauncherWindowSnapshot? preHotkeyLauncherSnapshot = null;
+            LiveFocusIdentity? queryKeyboardTarget = null;
             // PR #80: One transition recheck budget per transition kind per user turn (at most two).
             var checkedTransitions = new HashSet<TransitionRecheckKind>();
             // PR #93: At most 1 bounded self-heal continuation per user turn when `done`/`stop` follows command/parse errors.
@@ -1988,6 +1989,7 @@ public sealed partial class AgentSession : IDisposable
                         awaitingLauncherVerification = false;
                         launcherVerificationUsesSnapshot = false;
                         preHotkeyLauncherSnapshot = null;
+                        queryKeyboardTarget = null;
                         int seq = _archive.RecordFrame(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight,
                             activeFrame.ActiveApp, activeFrame.ActiveWindowTitle, "physical_yield", "fresh");
                         _telemetry.SaveFrame(currentTurn.TurnId, step + 1, "physical_yield", activeFrame.Jpeg);
@@ -3682,13 +3684,18 @@ public sealed partial class AgentSession : IDisposable
                             string cmdDesc = SessionCaptureCoordinator.FormatCompactExternalActionDescription(cmd.Action);
                             bool keyboard = cmd.Action is TextAction or PressKeysAction or HotkeyAction ||
                                 cmd.Action is HoldAction held && !VirtualCursorSessionController.IsMouseHoldTarget(held.Target);
+                            bool reusingQuery = isLauncherHotkey && capturedSnapshotActive && capturedPreHotkeySnapshot?.QueryFocus is not null;
+                            bool fieldNavigation = verifiedSearchTargetHwnd == 0 && SessionCaptureCoordinator.IsFieldNavigation(cmd.Action) &&
+                                _desktop.HeldInputs.Count == 0;
                             LiveFocusIdentity? coupledTarget = keyboard ? typedTarget : null;
-                            bool pinKeyboard = keyboard && (cmd.Action is TextAction || coupledTarget.HasValue ||
-                                verifiedSearchTargetHwnd != 0 || capturedPreHotkeySnapshot?.QueryFocus is not null ||
+                            if (verifiedSearchTargetHwnd != 0 || reusingQuery)
+                                coupledTarget ??= queryKeyboardTarget;
+                            bool pinKeyboard = keyboard && (cmd.Action is TextAction || coupledTarget.HasValue || fieldNavigation ||
+                                verifiedSearchTargetHwnd != 0 || reusingQuery ||
                                 _options.EnterpriseGuardrailEnabled || VoiceCommitRisk.RequiresBarrier(cmd.Action, _desktop.HeldInputs));
                             // Bind before any permit wait, approval or UIA preflight. Retries must keep this same destination.
                             LiveFocusIdentity? preCommandFocus = TryCaptureLiveFocusSnapshot(pinKeyboard);
-                            bool checkFrameOwner = cmd.Action is TextAction && inputObservationStarted == true &&
+                            bool checkFrameOwner = (cmd.Action is TextAction || fieldNavigation) && inputObservationStarted == true &&
                                 verifiedSearchTargetHwnd == 0 && observedWindow != 0;
 
                             bool executedAnyOsMutation = false;
@@ -4132,6 +4139,8 @@ public sealed partial class AgentSession : IDisposable
                             {
                                 if (isLauncherHotkey)
                                 {
+                                    // Reuse cleared an existing field. A fresh launch has no verified query control yet.
+                                    queryKeyboardTarget = reusingQuery ? preCommandFocus : null;
                                     typedTarget = null;
                                     continuingQuery = false;
                                     awaitingLauncherVerification = true;
@@ -4153,13 +4162,13 @@ public sealed partial class AgentSession : IDisposable
                                     awaitingLauncherVerification = false;
                                     launcherVerificationUsesSnapshot = false;
                                     preHotkeyLauncherSnapshot = null;
+                                    queryKeyboardTarget = null;
                                 }
                                 else if (cmd.Action is TextAction)
                                 {
                                     typedTarget = preCommandFocus is { IsValid: true } targetFocus ? targetFocus : null;
                                 }
-                                else if (coupledTarget is { } prior && verifiedSearchTargetHwnd == 0 &&
-                                         _desktop.HeldInputs.Count == 0 && SessionCaptureCoordinator.IsFieldNavigation(cmd.Action))
+                                else if (fieldNavigation && preCommandFocus is { IsValid: true } prior)
                                 {
                                     // An intentional field change may never authorize a different application or window.
                                     if (TryCaptureLiveFocusSnapshot(keyboard: true) is { } next && prior.AllowsFieldNavigationTo(next))
@@ -4167,6 +4176,8 @@ public sealed partial class AgentSession : IDisposable
                                     else
                                         keyboardNeedsObservation = true;
                                 }
+                                if (awaitingLauncherVerification && verifiedSearchTargetHwnd != 0)
+                                    queryKeyboardTarget ??= preCommandFocus;
 
                                 if (cmd.Action is MoveAction)
                                 {

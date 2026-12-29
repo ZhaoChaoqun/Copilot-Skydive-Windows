@@ -559,6 +559,8 @@ public sealed class ActionGate
         nint menuOwner, nint movingWindow, uint flags)
     {
         const uint menuOrMove = 0x02 | 0x04 | 0x08 | 0x10; // GUI_INMOVESIZE and the three GUI_*MENUMODE flags
+        // A custom control may own focus through its root HWND. A null focus is not that case:
+        // Windows can ignore normal keystrokes or route system keys to the active window.
         return foreground != 0 && active == foreground && focus != 0 && root == foreground &&
                menuOwner == 0 && movingWindow == 0 && (flags & menuOrMove) == 0;
     }

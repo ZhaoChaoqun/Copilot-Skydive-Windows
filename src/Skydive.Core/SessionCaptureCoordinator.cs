@@ -136,13 +136,21 @@ public sealed class SessionCaptureCoordinator
 
     public static bool IsFieldNavigationKey(string key) => key.Trim().ToLowerInvariant() is "tab" or "f6";
 
-    internal static bool IsFieldNavigation(WireAction action) => action switch
+    internal static bool IsFieldNavigation(WireAction action)
     {
-        PressKeysAction press => IsFieldNavigationKey(press.Key),
-        HotkeyAction hotkey => hotkey.Chord.Trim().ToLowerInvariant() is
-            "shift+tab" or "ctrl+l" or "ctrl+f" or "ctrl+k" or "alt+d",
-        _ => false
-    };
+        if (action is PressKeysAction press)
+            return IsFieldNavigationKey(press.Key);
+        if (action is not HotkeyAction hotkey)
+            return false;
+        var parts = hotkey.Chord.Split('+', StringSplitOptions.TrimEntries);
+        if (parts.Length == 1)
+            return IsFieldNavigationKey(parts[0]);
+        if (parts.Length != 2 || !VoiceCommitRisk.TryParseModifierToken(parts[0], out var modifier))
+            return false;
+        return (modifier, parts[1].ToLowerInvariant()) is (VoiceCommitRisk.ModifierFlags.Shift, "tab")
+            or (VoiceCommitRisk.ModifierFlags.Control, "l" or "f" or "k")
+            or (VoiceCommitRisk.ModifierFlags.Alt, "d");
+    }
 
     public static bool IsExternalOsAction(WireAction action) =>
         action is MoveAction or ClickAction or ScrollAction or PressKeysAction or HoldAction or ReleaseAction or TextAction or HotkeyAction;
