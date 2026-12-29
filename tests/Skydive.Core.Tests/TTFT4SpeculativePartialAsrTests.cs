@@ -1879,6 +1879,92 @@ public static class TTFT4SpeculativePartialAsrTests
             check(abstainedExpired && proposals.IsEmpty,
                 "v1.53 #162/#159: in-flight predecessor expiry abstains and superseded in-flight sample is never resurrected on Stop");
         }
+
+        // 4. R1 P1 fixes: continuous audible partials renew predecessor TTL across 15s up to the 30s hard cap,
+        //    and a predecessor expiring while waiting for auth/cadence is NEVER uploaded in the Decision POST.
+        {
+            double now = 0;
+            var telemetry = new RecordingTelemetry();
+            var sentTranscripts = new ConcurrentQueue<string>();
+            var config = DecisionConfig();
+            using var sidecar = CloudDecisionSidecar.Create(FakeConnection, telemetry, () => "TestApp",
+                key => config.GetValueOrDefault(key),
+                new DecisionHandler(async req =>
+                {
+                    string body = await req.Content!.ReadAsStringAsync();
+                    sentTranscripts.Enqueue(JsonDocument.Parse(body).RootElement.GetProperty("state")
+                        .GetProperty("user_partial_transcript").GetString() ?? "");
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(PositiveDecision) };
+                }),
+                () => Volatile.Read(ref now))!;
+            sidecar.Start("a", preempted: false);
+            now = 500;
+            sidecar.Stop("a");
+            now = 800;
+            sidecar.Start("b", preempted: true);
+            now = 1000;
+            sidecar.DeferFinal("a", "Open Mail");
+            now = 10_000; // Active speech at 10s renews inactivity anchor (9s <= 15s)
+            sidecar.Partial("b", "search");
+            await sidecar.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            now = 20_000; // 19s since capture (>15s), but only 10s since activity at 10s -> MUST still keep "Open Mail"!
+            sidecar.Partial("b", "search budget");
+            await sidecar.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            now = 32_000; // 31s since capture (>30s hard cap!) -> MUST hard-expire "Open Mail" despite activity at 20s!
+            sidecar.Partial("b", "search budget report");
+            await sidecar.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            var list = sentTranscripts.ToArray();
+            bool renewalAndHardCapOk = list.Length == 3 &&
+                                       list[0].Contains("Open Mail", StringComparison.Ordinal) &&
+                                       list[1].Contains("Open Mail", StringComparison.Ordinal) &&
+                                       !list[2].Contains("Open Mail", StringComparison.Ordinal) &&
+                                       list[2].Contains("search budget report", StringComparison.Ordinal);
+
+            // Also verify pre-POST auth wait expiry never uploads the expired predecessor text and re-queues live tail.
+            var authWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseAuth = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int authCalls = 0;
+            var gatedConnection = new AzureConnection(ct =>
+            {
+                if (Interlocked.Increment(ref authCalls) == 1)
+                {
+                    authWaiting.TrySetResult();
+                    return new ValueTask<string>(releaseAuth.Task.WaitAsync(ct));
+                }
+                return ValueTask.FromResult("test-bearer-token");
+            });
+            var postTranscripts = new ConcurrentQueue<string>();
+            using var sidecar2 = CloudDecisionSidecar.Create(gatedConnection, telemetry, () => "TestApp",
+                key => config.GetValueOrDefault(key),
+                new DecisionHandler(async req =>
+                {
+                    string body = await req.Content!.ReadAsStringAsync();
+                    postTranscripts.Enqueue(JsonDocument.Parse(body).RootElement.GetProperty("state")
+                        .GetProperty("user_partial_transcript").GetString() ?? "");
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(PositiveDecision) };
+                }),
+                () => Volatile.Read(ref now))!;
+            now = 0;
+            sidecar2.Start("a", preempted: false);
+            now = 500;
+            sidecar2.Stop("a");
+            now = 800;
+            sidecar2.Start("b", preempted: true);
+            now = 1000;
+            sidecar2.DeferFinal("a", "Secret Expired Prefix");
+            now = 14_500;
+            sidecar2.Partial("b", "live tail");
+            await authWaiting.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            now = 32_000; // Crosses both 15s inactivity and 30s hard cap WHILE waiting for auth BEFORE HTTP POST!
+            releaseAuth.SetResult("test-bearer-token");
+            await sidecar2.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            var uploaded = postTranscripts.ToArray();
+            bool neverUploadedExpired = uploaded.Length == 1 &&
+                                        !uploaded[0].Contains("Secret Expired Prefix", StringComparison.Ordinal) &&
+                                        uploaded[0] == "live tail";
+            check(renewalAndHardCapOk && neverUploadedExpired,
+                $"v1.53 R1 P1: continuous activity renews across 15s up to 30s hard cap, and queued expiry never uploads stale prefix (list={list.Length}, uploaded={string.Join('|', uploaded)})");
+        }
     }
 
     // MARK: - Helpers

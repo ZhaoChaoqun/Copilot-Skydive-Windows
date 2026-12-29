@@ -232,6 +232,19 @@ public sealed class CloudDecisionSidecar : IDisposable
         }
     }
 
+    internal void NoteSpeechActivity(string? uid)
+    {
+        lock (_gate)
+        {
+            if (_chain is not { StoppedMs: null } chain || uid is null || uid != chain.Uid)
+                return;
+            double now = _nowMs();
+            PruneExpiredPredecessorsLocked(chain, now);
+            if (chain.Predecessors.Any(static p => p.CapturedMs.HasValue))
+                chain.LastPredecessorActivityMs = now;
+        }
+    }
+
     internal void Partial(string uid, string text)
     {
         lock (_gate)
@@ -244,10 +257,29 @@ public sealed class CloudDecisionSidecar : IDisposable
                 ClearLocked();
                 return;
             }
-            PruneExpiredPredecessorsLocked(chain, _nowMs());
-            chain.Partial = text.Trim();
+            double now = _nowMs();
+            PruneExpiredPredecessorsLocked(chain, now);
+            string trimmed = text.Trim();
+            if (trimmed.Length > 0 && !VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(trimmed, hasActiveTurn: false) &&
+                chain.Predecessors.Any(static p => p.CapturedMs.HasValue))
+            {
+                chain.LastPredecessorActivityMs = now;
+            }
+            chain.Partial = trimmed;
             QueueLatestLocked(chain);
         }
+    }
+
+    private static bool PredecessorsMatchLocked(Chain chain, (string Uid, string Text)[] expected)
+    {
+        if (chain.Predecessors.Count != expected.Length)
+            return false;
+        for (int i = 0; i < expected.Length; i++)
+        {
+            if (chain.Predecessors[i].Uid != expected[i].Uid || chain.Predecessors[i].Text != expected[i].Text)
+                return false;
+        }
+        return true;
     }
 
     private static void PruneExpiredPredecessorsLocked(Chain chain, double now)
@@ -447,9 +479,18 @@ public sealed class CloudDecisionSidecar : IDisposable
         {
             if (!ReferenceEquals(_latest, sample) || sample.Chain.StoppedMs.HasValue)
                 return;
+            double now = _nowMs();
+            PruneExpiredPredecessorsLocked(sample.Chain, now);
+            if (!PredecessorsMatchLocked(sample.Chain, sample.Predecessors))
+            {
+                // Predecessor expired during cadence/auth wait: never upload expired speech text; re-queue live tail only.
+                _latest = null;
+                QueueLatestLocked(sample.Chain);
+                return;
+            }
             sample.EvalSeq = ++_evalSequence;
             sample.DeltaChars = Math.Max(1, Math.Abs(sample.Text.Length - (sample.Chain.LastScored?.Length ?? 0)));
-            sample.SentMs = _lastPostMs = _nowMs();
+            sample.SentMs = _lastPostMs = now;
             sample.Chain.LastScored = sample.Text;
             _inFlight = sample;
             flight = _http.SendAsync(request, ct);
@@ -514,10 +555,7 @@ public sealed class CloudDecisionSidecar : IDisposable
             _lastDeliveredEvalSeq = sample.EvalSeq;
             double now = _nowMs();
             PruneExpiredPredecessorsLocked(sample.Chain, now);
-            bool predecessorsUnchanged = sample.Chain.Predecessors.Count == sample.Predecessors.Length;
-            for (int i = 0; predecessorsUnchanged && i < sample.Predecessors.Length; i++)
-                predecessorsUnchanged = sample.Chain.Predecessors[i].Uid == sample.Predecessors[i].Uid &&
-                                        sample.Chain.Predecessors[i].Text == sample.Predecessors[i].Text;
+            bool predecessorsUnchanged = PredecessorsMatchLocked(sample.Chain, sample.Predecessors);
             if (!predecessorsUnchanged && reason is null)
                 reason = "predecessor_expired";
             bool postStopSalvaged = sample.Chain.StoppedMs.HasValue;

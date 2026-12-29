@@ -855,6 +855,7 @@ public sealed partial class AgentSession
             if (_hasDeferredPreemptedVoiceFragments)
                 _unactedVoiceBuffer.NoteSpeechActivity(_voiceClock());
         }
+        _cloudDecision?.NoteSpeechActivity(uid);
     }
 
     /// <summary>
