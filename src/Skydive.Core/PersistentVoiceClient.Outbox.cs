@@ -34,6 +34,7 @@ public sealed partial class PersistentVoiceClient
             ? checked((int)HandshakeTimeout.TotalSeconds * SampleRate * sizeof(short))
             : PendingAudioLimit;
         public bool Starting { get; private set; } = eagerConnect;
+        public volatile bool ResetIdleCapture;
         public ResidualClear? PendingClear { get; private set; }
 
         public bool HasWork => _pending.Count != 0 || PendingClear is not null;

@@ -2097,6 +2097,14 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
             for (int offset = 0; offset < chunk.Length;)
             {
+                // Only the capture thread owns frameScratch and the detector. Keep
+                // tracking a discarded phrase to silence rather than admit its suffix.
+                if (!inUtterance && outbound.ResetIdleCapture)
+                {
+                    frameFilled = 0;
+                    _turnDetector.Reset();
+                    outbound.ResetIdleCapture = false;
+                }
                 int take = Math.Min(FrameBytes20ms - frameFilled, chunk.Length - offset);
                 Buffer.BlockCopy(chunk, offset, frameScratch, frameFilled, take);
                 frameFilled += take;
@@ -2128,7 +2136,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     Buffer.BlockCopy(frameScratch, 0, frameCopy, 0, FrameBytes20ms);
                     lock (_stateLock)
                     {
-                        if (Muted || seenMuteEpoch != _muteEpoch)
+                        if (Muted || seenMuteEpoch != _muteEpoch || outbound.ResetIdleCapture)
                             break;
                         if (_preRoll.Count >= PreRollFrameCount)
                             _preRoll.Dequeue();
@@ -2179,7 +2187,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         byte[] preRollPayload;
                         lock (_stateLock)
                         {
-                            if (Muted || seenMuteEpoch != _muteEpoch || Volatile.Read(ref _stopped) != 0)
+                            if (Muted || seenMuteEpoch != _muteEpoch || outbound.ResetIdleCapture || Volatile.Read(ref _stopped) != 0)
                                 break;
                             preRollPayload = DrainPreRollLocked();
                             _currentAudioUtteranceId = utteranceId;
@@ -5914,7 +5922,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 state is VoiceConnectionState.Ready or VoiceConnectionState.Hibernating)
             {
                 if (state == VoiceConnectionState.Hibernating)
+                {
+                    startup.ResetIdleCapture = true;
+                    ClearPreRollLocked();
                     DiscardUnsentLocked(startup, SpeechDiscardReason.Disconnected, ref startupDiscards);
+                }
                 startup.FinishStartup();
             }
             prev = Interlocked.Exchange(ref _connectionState, (int)state);

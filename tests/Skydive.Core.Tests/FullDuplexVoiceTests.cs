@@ -1131,8 +1131,9 @@ public static class FullDuplexVoiceTests
                 $"Cold start preserves all pre-roll and live speech through Ready and one owned Final (uploaded={uploaded.Length}, discarded={discards.Count})");
         }
 
-        foreach (string condition in new[] { "maximum", "overflow", "failed", "mute", "stop" })
+        foreach (string condition in new[] { "maximum", "overflow", "failed", "partial frame", "mid-speech", "mute", "stop" })
         {
+            bool failedSetup = condition is "failed" or "partial frame" or "mid-speech";
             var initial = new FakeVoiceSocket((s, m) =>
             {
                 if (m.GetProperty("type").GetString() == "session.update") s.EnqueueServer(SessionUpdatedJson);
@@ -1147,14 +1148,17 @@ public static class FullDuplexVoiceTests
             var discarded = new ConcurrentQueue<SpeechDiscardReason>();
             var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var client = new PersistentVoiceClient(() => ++opens == 1 ? initial : retry,
-                turnDetector: new MarkedTurnDetector(), connectOnStart: true);
+                turnDetector: condition == "mid-speech" ? new AcousticTurnDetector() : new MarkedTurnDetector(), connectOnStart: true);
             client.ConnectionStateChanged += state =>
             {
                 if (state == VoiceConnectionState.Hibernating) failed.TrySetResult();
             };
             client.SpeechDiscarded += (_, reason) => discarded.Enqueue(reason);
-            byte[] first = Utterance(condition switch { "maximum" => 750, "overflow" => 751, "failed" => 45, _ => 300 }, 25);
-            byte[] fresh = Utterance(12, 83);
+            byte[] first = condition == "mid-speech" ? Speech40msChunks(10).SelectMany(x => x).ToArray() :
+                Utterance(condition switch { "maximum" => 750, "overflow" => 751, "failed" => 45, _ => 300 }, 25);
+            byte[] fresh = condition == "mid-speech"
+                ? Speech40msChunks(10).SelectMany(x => x).Concat(new byte[35 * PersistentVoiceClient.FrameBytes20ms]).ToArray()
+                : Utterance(12, 83);
             async IAsyncEnumerable<byte[]> DuringSetup()
             {
                 yield return first;
@@ -1164,13 +1168,16 @@ public static class FullDuplexVoiceTests
                     yield break;
                 }
                 if (condition == "mute") { client.Muted = true; client.Muted = false; }
-                if (condition == "failed")
+                if (failedSetup)
                 {
+                    if (condition == "failed") yield return new byte[PersistentVoiceClient.FrameBytes20ms];
+                    if (condition == "partial frame") yield return new byte[PersistentVoiceClient.FrameBytes20ms / 2];
                     initial.EnqueueServer("""{"type":"session.closed"}""");
                     await failed.Task.WaitAsync(timeout);
+                    if (condition == "mid-speech") yield return fresh;
                 }
                 if (condition != "maximum") yield return fresh;
-                if (condition != "failed") initial.EnqueueServer("""{"type":"session.created"}""");
+                if (!failedSetup) initial.EnqueueServer("""{"type":"session.created"}""");
             }
             await client.RunAsync(DuringSetup(), CancellationToken.None).WaitAsync(timeout);
             byte[] expected = condition switch { "stop" => [], "maximum" => first, _ => fresh };
