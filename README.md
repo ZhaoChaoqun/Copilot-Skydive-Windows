@@ -26,6 +26,10 @@
 
 ## 快速上手
 
+**v1.43 本机权限检查**：任务和语音结束后，右键顶部悬浮条，选择「权限与设备 → 本机检查」。桌面 Agent 模式下会用 Windows Graphics Capture 获取并立即丢弃一帧，不保存、不上传；仅对话模式不截屏。检查只确认是否找到默认麦克风，不录音、不登录，也不会启动云端服务。真正的录音权限在开启语音时验证，没有麦克风也可以打字。
+
+如果 Windows 明确拒绝截图，Skydive 会停止当前桌面任务和语音，不改用其他方式截图。可从同一菜单打开 Windows 截图或麦克风隐私设置。恢复截图权限后，请在桌面 Agent 模式下重新做本机检查，成功后手动发起新任务；旧任务不会自动重放。暂时取不到画面不等于拒绝权限，也不能解除之前的拒绝状态。
+
 **v1.42 任务中补充语音**：执行任务时，先说「然后帮我」，紧接着说「发给小林」，Skydive 会把两段最终转写合成一条指令。第一段就会打断旧步骤，只在话没说完时等待，从第一段起最多 650 毫秒、最多 3 段。完整指令不用等；「停」「别发」立即制动，「别发，改给小林」则保留改口后的指令。静音或断开语音会取消等待中的内容，语音合并不能代替操作审批。
 
 `SKYDIVE_JEV_MODE` 默认为 `active`。设为 `shadow` 只记录合并判断、不等待，设为 `off` 关闭合并。此开关只控制本地语音补充，不会启用云端决策或根据临时转写提前操作桌面。
@@ -59,7 +63,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.42.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.42.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.43.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.43.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -92,6 +96,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.42.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.42.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.43.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.43.0-win-x64
 ```

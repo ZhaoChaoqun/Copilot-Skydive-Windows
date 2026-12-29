@@ -24,6 +24,7 @@ public sealed class DesktopAgentHost : IDisposable
     private readonly VoiceForwardingGate _voiceForwardingGate = new();
     private readonly VoicePartialTranscriptTracker _partialTranscriptTracker = new();
     private readonly VoiceCueSoundPlayer _voiceCuePlayer = new();
+    private readonly LocalAccessCheck _accessCheck = new(ScreenCaptureService.VerifyLiveAccessAsync, AudioCaptureEngine.RequireInputDevice);
     private readonly QAAudioFixtureConfiguration? _qaConfig;
     private readonly QAAudioFixtureSource? _qaAudioSource;
     private readonly QASandboxPolicy? _qaSandboxPolicy;
@@ -112,8 +113,41 @@ public sealed class DesktopAgentHost : IDisposable
 
     private void InvalidateDesktopFrames()
     {
+        _accessCheck.Invalidate();
         _desktop?.CaptureService.InvalidateDesktopFrames();
         _session?.CaptureCoordinator.Reset();
+        _lastNarrationBackdropRef = null;
+    }
+
+    internal bool ScreenAccessDenied => _accessCheck.ScreenDenied;
+    internal void CancelAccessCheck() => _accessCheck.Invalidate();
+
+    internal async Task<string?> CheckLocalAccessAsync()
+    {
+        if (_disposed || _qaConfig is not null)
+            return null;
+        if (IsBusy || HasActiveWorkForStop)
+            return "请在当前任务和语音结束后再做本机检查。";
+        string? result = await _accessCheck.RunAsync(_screenAccessEnabled, _targetMonitorHandle);
+        if (result is not null && ScreenAccessDenied)
+            InvalidateDesktopFrames();
+        return result;
+    }
+
+    private void OnCaptureAccessDenied()
+    {
+        if (_disposed)
+            return;
+        _accessCheck.Invalidate(denied: true);
+        _ = StopForUnavailableSessionAsync();
+        DispatchError(LocalAccessCheck.ScreenDeniedMessage);
+    }
+
+    private void RequireDesktopAccess()
+    {
+        CancelAccessCheck();
+        if (_screenAccessEnabled && ScreenAccessDenied)
+            throw new AssistantException(LocalAccessCheck.ScreenDeniedMessage);
     }
 
     private async Task StopForUnavailableSessionAsync()
@@ -152,6 +186,7 @@ public sealed class DesktopAgentHost : IDisposable
         get => _desktopAgentMode;
         set
         {
+            CancelAccessCheck();
             _desktopAgentMode = value;
             _screenAccessEnabled = value;
             _desktopControlEnabled = value;
@@ -222,6 +257,7 @@ public sealed class DesktopAgentHost : IDisposable
         get => _targetMonitorHandle;
         set
         {
+            CancelAccessCheck();
             _targetMonitorHandle = value == 0 ? null : value;
             if (_desktop != null)
                 _desktop.TargetMonitorHandle = _targetMonitorHandle;
@@ -322,7 +358,7 @@ public sealed class DesktopAgentHost : IDisposable
             var sw = Stopwatch.StartNew();
             try
             {
-                if (_disposed || !ActionGate.HasInteractiveDesktop())
+                if (_disposed || !ActionGate.HasInteractiveDesktop() || (_screenAccessEnabled && ScreenAccessDenied))
                     return;
                 EnsureSession();
                 var httpWarm = _prewarmCoordinator!.PrewarmResponsesConnectionAsync();
@@ -351,6 +387,7 @@ public sealed class DesktopAgentHost : IDisposable
     public async Task<AgentTurnReport> SubmitTextAsync(string prompt, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        RequireDesktopAccess();
         if (!ActionGate.HasInteractiveDesktop())
             throw new AssistantException("请解锁 Windows 桌面后再提交任务。");
         var session = EnsureSession();
@@ -387,6 +424,7 @@ public sealed class DesktopAgentHost : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_voiceActive) return;
+        RequireDesktopAccess();
 
         // PR #33 Issue #28: serialize StartVoiceAsync after any pending StopVoiceAsync teardown and gate via monotonic generation.
         long generation = _voiceForwardingGate.BeginStart();
@@ -397,6 +435,7 @@ public sealed class DesktopAgentHost : IDisposable
         if (_disposed || !_voiceForwardingGate.IsCurrent(generation))
             return;
 
+        RequireDesktopAccess();
         if (!ActionGate.HasInteractiveDesktop())
             throw new AssistantException("请解锁 Windows 桌面后再开启语音。");
         if (_qaAudioSource is null)
@@ -875,6 +914,7 @@ public sealed class DesktopAgentHost : IDisposable
 
     public Task EmergencyStopAsync(string reason = "user_emergency_stop")
     {
+        CancelAccessCheck();
         // PR #129 R5 P1 #4/#5:
         // 1) Synchronously freeze voice forwarding AND invalidate Core voice session generation immediately;
         // 2) Atomically claim BOTH the live voice client AND the active session turn inside _sync (BeginEmergencyInterruptSynchronously
@@ -1051,6 +1091,7 @@ public sealed class DesktopAgentHost : IDisposable
 
     public void ResetConversation()
     {
+        CancelAccessCheck();
         InterruptNarration(NarrationInterruptReason.ClearCommand);
         _partialTranscriptTracker.Reset(clearSpeechActive: true);
         _prewarmCoordinator?.CancelAllPrewarmTasks();
@@ -1159,7 +1200,12 @@ public sealed class DesktopAgentHost : IDisposable
                 sink,
                 enabled: _qaConfig is null && MemoryConsolidator.ResolveEnabledFromEnvironment(),
                 rateLimitGate: _model.RateLimitGate);
-            _desktop ??= new DesktopEnvironmentAdapter(_dispatcher);
+            if (_desktop is null)
+            {
+                _desktop = new DesktopEnvironmentAdapter(_dispatcher);
+                _desktop.CaptureService.IsCaptureBlocked = () => ScreenAccessDenied;
+                _desktop.CaptureService.AccessDenied += OnCaptureAccessDenied;
+            }
             _desktop.OwnInput.HotKeys = _registeredHotKeys;
             if (_qaSandboxPolicy is not null)
             {
@@ -1395,6 +1441,9 @@ public sealed class DesktopAgentHost : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        CancelAccessCheck();
+        if (_desktop is not null)
+            _desktop.CaptureService.AccessDenied -= OnCaptureAccessDenied;
         SystemEvents.SessionSwitch -= OnSessionSwitch;
         _voiceForwardingGate.DisableAndAdvance();
 

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -72,6 +73,17 @@ public sealed class ScreenCaptureService : IDisposable
 
     public long JpegEncodeCount => Interlocked.Read(ref _jpegEncodeCount);
 
+    internal event Action? AccessDenied;
+    internal Func<bool>? IsCaptureBlocked { get; set; }
+
+    internal static bool IsAccessDenied(Exception error) =>
+        error is UnauthorizedAccessException or System.Security.SecurityException or
+            Win32Exception { NativeErrorCode: 5 or 1260 } ||
+        IsDeniedHResult(error.HResult);
+
+    private static bool IsDeniedHResult(int hr) =>
+        unchecked((uint)hr) is 0x80070005 or 0x800704EC or 0x887A002B;
+
     public StreamThumbnailSample? GetLatestStreamThumbnailSample(nint? targetMonitorHandle = null, double maxAgeSeconds = 2.0) =>
         _thumbnailBuffer.GetLatestSample(targetMonitorHandle, maxAgeSeconds: maxAgeSeconds);
 
@@ -82,10 +94,12 @@ public sealed class ScreenCaptureService : IDisposable
         if (!_captureLock.Wait(0, ct))
             return null;
         Direct3D11CaptureFrame? frame = null;
+        long revision = Volatile.Read(ref _desktopRevision);
+        Exception denial;
         try
         {
-            long revision = Volatile.Read(ref _desktopRevision);
-            if (_framePool is not { } pool || _sessionClosed || _poolRevision != revision || !ActionGate.HasInteractiveDesktop())
+            if (_framePool is not { } pool || _sessionClosed || _poolRevision != revision ||
+                IsCaptureBlocked?.Invoke() == true || !ActionGate.HasInteractiveDesktop())
                 return null;
             var target = ResolveCaptureTarget();
             if (target.IsMonitor != _activeTargetIsMonitor || target.TargetHandle != _activeTargetHandle ||
@@ -120,6 +134,11 @@ public sealed class ScreenCaptureService : IDisposable
                 return _thumbnailBuffer.RecordFrame(luma, pixels.CapturedAt);
             }
         }
+        catch (Exception ex) when (IsAccessDenied(ex))
+        {
+            RejectCaptureLocked(revision);
+            denial = ex;
+        }
         catch (COMException)
         {
             DisposeSessionLocked();
@@ -128,19 +147,58 @@ public sealed class ScreenCaptureService : IDisposable
         finally
         {
             frame?.Dispose();
-            _captureLock.Release();
+            ReleaseCaptureLock();
         }
+        throw ReportDenial(denial, ct);
     }
 
     internal void InvalidateDesktopFrames()
     {
         // Do not block a session switch on WGC or the UI thread. The next capture reopens the pool.
         lock (_signalLock)
+            InvalidateDesktopFramesLocked();
+        // An isolated check can discover a denial while the live pool is idle. A busy
+        // reader performs the same teardown on its way out.
+        if (IsCaptureBlocked?.Invoke() == true && Volatile.Read(ref _disposed) == 0 && _captureLock.Wait(0))
+            ReleaseCaptureLock();
+    }
+
+    private void ReleaseCaptureLock()
+    {
+        try
         {
-            Interlocked.Increment(ref _desktopRevision);
-            _cachedPixels = null;
-            _thumbnailBuffer.Reset();
+            if (_framePool is not null && IsCaptureBlocked?.Invoke() == true)
+                DisposeSessionLocked();
         }
+        finally { _captureLock.Release(); }
+    }
+
+    private void InvalidateDesktopFramesLocked()
+    {
+        Interlocked.Increment(ref _desktopRevision);
+        _cachedPixels = null;
+        _thumbnailBuffer.Reset();
+        _frameReadyTcs?.TrySetCanceled();
+        _frameReadyTcs = null;
+    }
+
+    private void RejectCaptureLocked(long revision)
+    {
+        lock (_signalLock)
+        {
+            // An expiring motion-sample budget does not turn a real denial into a timeout.
+            VerifyDesktopRevision(revision, CancellationToken.None);
+            InvalidateDesktopFramesLocked();
+        }
+        DisposeSessionLocked();
+    }
+
+    private UnauthorizedAccessException ReportDenial(Exception denial, CancellationToken ct)
+    {
+        // Stopping a turn can itself cancel a capture. Never enter the host under the capture lock.
+        AccessDenied?.Invoke();
+        ct.ThrowIfCancellationRequested();
+        return new UnauthorizedAccessException(LocalAccessCheck.ScreenDeniedMessage, denial);
     }
 
     public static double ComputeMaxBlockMad(byte[] a, byte[] b) =>
@@ -392,6 +450,15 @@ public sealed class ScreenCaptureService : IDisposable
     {
         var raw = await CaptureRawFrameAsync(fastPoll: false, ct, forceFresh: true).ConfigureAwait(false);
         return await BuildCapturedFrameAsync(raw, highDetail: false, null, encodeJpeg: true, ct).ConfigureAwait(false);
+    }
+
+    internal static async Task VerifyLiveAccessAsync(nint? monitor, CancellationToken ct)
+    {
+        using var tracker = new ExternalAppTracker();
+        using var capture = new ScreenCaptureService(appTracker: tracker) { TargetMonitorHandle = monitor };
+        var raw = await capture.CaptureRawFrameAsync(false, ct, forceFresh: true, probeOnly: true).ConfigureAwait(false);
+        Array.Clear(raw.Bgra);
+        capture.VerifyDesktopRevision(raw.DesktopRevision, ct);
     }
 
     internal async Task<CapturedFrame> BuildFrameFromRawBgraAsync(
@@ -830,9 +897,12 @@ public sealed class ScreenCaptureService : IDisposable
         ct.ThrowIfCancellationRequested();
         if (revision != Volatile.Read(ref _desktopRevision))
             throw new InvalidOperationException("The Windows session changed during capture.");
+        if (IsCaptureBlocked?.Invoke() == true)
+            throw new InvalidOperationException(LocalAccessCheck.ScreenDeniedMessage);
     }
 
-    private async Task<RawCaptureResult> CaptureRawFrameAsync(bool fastPoll, CancellationToken ct, bool forceFresh = false)
+    private async Task<RawCaptureResult> CaptureRawFrameAsync(bool fastPoll, CancellationToken ct,
+        bool forceFresh = false, bool probeOnly = false)
     {
         long revision = Volatile.Read(ref _desktopRevision);
         double started = StreamThumbnailBuffer.MonotonicNowSeconds();
@@ -850,6 +920,7 @@ public sealed class ScreenCaptureService : IDisposable
             catch { /* Best-effort overlay flush */ }
         }
 
+        Exception denial;
         await _captureLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -864,74 +935,103 @@ public sealed class ScreenCaptureService : IDisposable
             }
 
             var target = ResolveCaptureTarget();
-            TimedPixels? pixels = null;
+            if (probeOnly && TargetMonitorHandle is { } pinned && pinned != target.MonitorHandle)
+                throw new InvalidOperationException("The selected display is no longer available.");
 
-            if (GraphicsCaptureSession.IsSupported())
+            void CheckTarget()
             {
-                try
-                {
-                    pixels = await CaptureViaWgcPoolLockedAsync(target, fastPoll, requireFreshFrame, Volatile.Read(ref seqAfterRender), ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch
-                {
-                    // Tear down potentially unhealthy WGC pool and fall through to GDI fallback.
-                    DisposeSessionLocked();
-                    _d3dDevice?.Dispose();
-                    _d3dDevice = null;
-                }
-            }
-
-            VerifyDesktopRevision(revision, ct);
-            if (!ActionGate.HasInteractiveDesktop())
-                throw new InvalidOperationException("The Windows desktop became unavailable during capture.");
-
-            // WGC SystemRelativeTime and Stopwatch both use QPC. Never re-stamp old pooled
-            // pixels at encode time or accept a frame already in flight before the handoff.
-            if (forceFresh)
-            {
-                ct.ThrowIfCancellationRequested();
+                VerifyDesktopRevision(revision, ct);
+                if (!ActionGate.HasInteractiveDesktop())
+                    throw new InvalidOperationException("The Windows desktop became unavailable during capture.");
                 var liveTarget = ResolveCaptureTarget();
                 if (liveTarget.TargetHandle != target.TargetHandle || liveTarget.IsMonitor != target.IsMonitor ||
                     liveTarget.DesktopBounds != target.DesktopBounds)
-                    throw new HandoffCaptureUnavailableException("The capture target changed during user handoff.");
+                    throw new HandoffCaptureUnavailableException("The capture target changed during capture.");
                 target = liveTarget;
             }
-            if (pixels is null || (forceFresh && pixels.Value.CapturedAt < started))
+
+            TimedPixels ReadFallback()
             {
+                CheckTarget();
                 var live = CaptureViaGdiFallback(target, forceFresh);
-                pixels = new TimedPixels(live.Bgra, live.Width, live.Height, started);
+                return new TimedPixels(live.Bgra, live.Width, live.Height, started);
             }
-            byte[] luma = ComputeLumaThumbnail(pixels.Value.Bgra, pixels.Value.Width, pixels.Value.Height);
+
+            var pixels = await ReadPixelsLockedAsync(
+                GraphicsCaptureSession.IsSupported()
+                    ? () => CaptureViaWgcPoolLockedAsync(target, fastPoll, requireFreshFrame, Volatile.Read(ref seqAfterRender), ct)
+                    : null,
+                probeOnly ? null : ReadFallback, forceFresh ? started : null, ct).ConfigureAwait(false);
+            if (forceFresh)
+                CheckTarget();
+            else if (!ActionGate.HasInteractiveDesktop())
+                throw new InvalidOperationException("The Windows desktop became unavailable during capture.");
+
+            byte[] luma = probeOnly ? [] : ComputeLumaThumbnail(pixels.Bgra, pixels.Width, pixels.Height);
             lock (_signalLock)
             {
                 VerifyDesktopRevision(revision, ct);
-                bool reused = _cachedPixels is { } last && ReferenceEquals(last.Bgra, pixels.Value.Bgra);
-                if (_session is not null)
-                    _cachedPixels = pixels;
-                if (!_thumbnailBuffer.IsRunning || _thumbnailBuffer.DisplayHandle != target.MonitorHandle)
-                    _thumbnailBuffer.Start(target.MonitorHandle, excludedSelf: true);
-                if (!reused)
-                    _thumbnailBuffer.RecordFrame(luma, pixels.Value.CapturedAt);
+                if (!probeOnly)
+                {
+                    bool reused = _cachedPixels is { } last && ReferenceEquals(last.Bgra, pixels.Bgra);
+                    if (_session is not null)
+                        _cachedPixels = pixels;
+                    if (!_thumbnailBuffer.IsRunning || _thumbnailBuffer.DisplayHandle != target.MonitorHandle)
+                        _thumbnailBuffer.Start(target.MonitorHandle, excludedSelf: true);
+                    if (!reused)
+                        _thumbnailBuffer.RecordFrame(luma, pixels.CapturedAt);
+                }
             }
 
             return new RawCaptureResult(
-                pixels.Value.Bgra,
-                pixels.Value.Width,
-                pixels.Value.Height,
+                pixels.Bgra,
+                pixels.Width,
+                pixels.Height,
                 luma,
                 target,
                 DateTimeOffset.UtcNow,
-                Math.Min(started, pixels.Value.CapturedAt),
+                Math.Min(started, pixels.CapturedAt),
                 revision);
+        }
+        catch (Exception ex) when (IsAccessDenied(ex))
+        {
+            RejectCaptureLocked(revision);
+            denial = ex;
         }
         finally
         {
-            _captureLock.Release();
+            ReleaseCaptureLock();
         }
+        throw ReportDenial(denial, ct);
+    }
+
+    internal async Task<TimedPixels> ReadPixelsLockedAsync(Func<Task<TimedPixels?>>? readWgc,
+        Func<TimedPixels>? fallback, double? freshAfter, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (readWgc is not null)
+        {
+            try
+            {
+                var pixels = await readWgc().ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                // WGC SystemRelativeTime and the input fence both use QPC. Never re-stamp a stale bitmap.
+                if (pixels is { Width: > 0, Height: > 0 } frame &&
+                    frame.Bgra.LongLength == (long)frame.Width * frame.Height * 4 &&
+                    (freshAfter is null || frame.CapturedAt >= freshAfter.Value))
+                    return frame;
+            }
+            catch (Exception ex) when (!IsAccessDenied(ex) &&
+                ex is COMException or InvalidOperationException or NotSupportedException or Win32Exception or TimeoutException)
+            {
+                DisposeSessionLocked();
+                _d3dDevice?.Dispose();
+                _d3dDevice = null;
+            }
+        }
+        ct.ThrowIfCancellationRequested();
+        // A permission check needs positive WGC evidence, not a compatibility screenshot.
+        return fallback?.Invoke() ?? throw new InvalidOperationException("No fresh Windows Graphics Capture frame.");
     }
 
     private CaptureTargetInfo ResolveCaptureTarget()
@@ -1125,13 +1225,13 @@ public sealed class ScreenCaptureService : IDisposable
         if (size.Width <= 0 || size.Height <= 0)
             throw new InvalidOperationException("WGC capture item reported invalid dimensions.");
 
-        var pool = Direct3D11CaptureFramePool.CreateFreeThreaded(
+        var pool = _framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
             _d3dDevice,
             DirectXPixelFormat.B8G8R8A8UIntNormalized,
             2,
             size);
 
-        var session = pool.CreateCaptureSession(item);
+        var session = _session = pool.CreateCaptureSession(item);
         session.IsCursorCaptureEnabled = false;
         try
         {
@@ -1144,8 +1244,6 @@ public sealed class ScreenCaptureService : IDisposable
 
         _sessionClosed = false;
         _activeItem = item;
-        _framePool = pool;
-        _session = session;
         _activeTargetHandle = target.TargetHandle;
         _activeTargetIsMonitor = target.IsMonitor;
         _poolSize = size;
@@ -1183,6 +1281,7 @@ public sealed class ScreenCaptureService : IDisposable
 
         lock (_signalLock)
         {
+            _cachedPixels = null;
             _frameReadyTcs?.TrySetCanceled();
             _frameReadyTcs = null;
         }
@@ -1192,6 +1291,8 @@ public sealed class ScreenCaptureService : IDisposable
     {
         lock (_signalLock)
         {
+            if (sender != _framePool || _sessionClosed)
+                return;
             _arrivedSeq++;
             _frameReadyTcs?.TrySetResult();
             _frameReadyTcs = null;
@@ -1200,11 +1301,12 @@ public sealed class ScreenCaptureService : IDisposable
 
     private void OnCaptureItemClosed(GraphicsCaptureItem sender, object args)
     {
-        _sessionClosed = true;
         lock (_signalLock)
         {
-            _frameReadyTcs?.TrySetCanceled();
-            _frameReadyTcs = null;
+            if (sender != _activeItem)
+                return;
+            _sessionClosed = true;
+            InvalidateDesktopFramesLocked();
         }
     }
 
@@ -1280,7 +1382,7 @@ public sealed class ScreenCaptureService : IDisposable
 
         nint screenDc = GetDC(0);
         if (screenDc == 0)
-            throw new InvalidOperationException("Failed to acquire screen DC for GDI fallback.");
+            throw GdiCaptureError("Failed to acquire screen DC for GDI fallback.");
 
         nint memDc = 0;
         nint bitmap = 0;
@@ -1297,19 +1399,9 @@ public sealed class ScreenCaptureService : IDisposable
 
             oldObj = SelectObject(memDc, bitmap);
 
-            bool captured = false;
-            if (!target.IsMonitor && target.WindowHandle != 0)
-            {
-                captured = PrintWindow(target.WindowHandle, memDc, PW_RENDERFULLCONTENT);
-                if (!captured && forceFresh)
-                    throw new HandoffCaptureUnavailableException("Unable to refresh the restricted capture window.");
-            }
-
-            if (!captured)
-            {
-                if (!BitBlt(memDc, 0, 0, width, height, screenDc, bounds.Left, bounds.Top, SRCCOPY))
-                    throw new InvalidOperationException("BitBlt failed during GDI screen capture.");
-            }
+            CopyFallbackPixels(target.IsMonitor, forceFresh,
+                () => target.WindowHandle != 0 && PrintWindow(target.WindowHandle, memDc, PW_RENDERFULLCONTENT),
+                () => BitBlt(memDc, 0, 0, width, height, screenDc, bounds.Left, bounds.Top, SRCCOPY));
 
             var bmi = new BITMAPINFO
             {
@@ -1326,8 +1418,8 @@ public sealed class ScreenCaptureService : IDisposable
 
             var bgra = new byte[width * height * 4];
             int scanLines = GetDIBits(memDc, bitmap, 0, (uint)height, bgra, ref bmi, DIB_RGB_COLORS);
-            if (scanLines == 0)
-                throw new InvalidOperationException("GetDIBits failed during GDI screen capture.");
+            if (scanLines != height)
+                throw GdiCaptureError("GDI did not return a complete frame.");
 
             return (bgra, width, height);
         }
@@ -1338,6 +1430,22 @@ public sealed class ScreenCaptureService : IDisposable
             if (memDc != 0) _ = DeleteDC(memDc);
             _ = ReleaseDC(0, screenDc);
         }
+    }
+
+    internal static void CopyFallbackPixels(bool isMonitor, bool forceFresh, Func<bool> printWindow, Func<bool> copyScreen)
+    {
+        if (isMonitor ? copyScreen() : printWindow())
+            return;
+        throw GdiCaptureError(isMonitor ? "BitBlt failed during GDI screen capture." :
+            "The restricted capture window did not supply a frame.", !isMonitor && forceFresh);
+    }
+
+    private static Exception GdiCaptureError(string message, bool handoff = false)
+    {
+        int error = Marshal.GetLastPInvokeError();
+        if (error is 5 or 1260)
+            return new Win32Exception(error);
+        return handoff ? new HandoffCaptureUnavailableException(message) : new InvalidOperationException(message);
     }
 
     private async Task<CapturedFrame> BuildCapturedFrameAsync(
@@ -1583,6 +1691,8 @@ public sealed class ScreenCaptureService : IDisposable
 
         if (hr < 0)
         {
+            if (IsDeniedHResult(hr))
+                Marshal.ThrowExceptionForHR(hr);
             hr = D3D11CreateDevice(
                 0,
                 D3D_DRIVER_TYPE_WARP,
@@ -1709,13 +1819,13 @@ public sealed class ScreenCaptureService : IDisposable
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern bool GetMonitorInfoW(nint hMonitor, ref MONITORINFO lpmi);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern nint GetDC(nint hwnd);
 
     [DllImport("user32.dll")]
     private static extern int ReleaseDC(nint hwnd, nint hdc);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern bool PrintWindow(nint hwnd, nint hdcBlt, uint nFlags);
 
     [DllImport("gdi32.dll")]
@@ -1733,7 +1843,7 @@ public sealed class ScreenCaptureService : IDisposable
     [DllImport("gdi32.dll")]
     private static extern bool DeleteObject(nint ho);
 
-    [DllImport("gdi32.dll")]
+    [DllImport("gdi32.dll", SetLastError = true)]
     private static extern bool BitBlt(
         nint hdcDest,
         int x,
@@ -1745,7 +1855,7 @@ public sealed class ScreenCaptureService : IDisposable
         int y1,
         uint rop);
 
-    [DllImport("gdi32.dll")]
+    [DllImport("gdi32.dll", SetLastError = true)]
     private static extern int GetDIBits(
         nint hdc,
         nint hbm,

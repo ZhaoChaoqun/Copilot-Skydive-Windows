@@ -125,6 +125,7 @@ public partial class HudWindow : Window
         {
             if (WindowState == WindowState.Minimized)
             {
+                _agentHost?.CancelAccessCheck();
                 Assistant.StopVoice();
                 if (_agentHost is { VoiceActive: true })
                     _ = _agentHost.StopVoiceAsync(clearDesktopAnnotations: false);
@@ -137,6 +138,11 @@ public partial class HudWindow : Window
         {
             var qaConfig = QAAudioFixtureConfiguration.Resolve();
             _agentHost = new DesktopAgentHost(Dispatcher, qaConfig: qaConfig);
+            IsVisibleChanged += (_, _) =>
+            {
+                if (!IsVisible)
+                    _agentHost.CancelAccessCheck();
+            };
             _agentHost.ComposerBoundsProvider = GetPhysicalBounds;
             _agentHost.SnapshotChanged += OnAgentSnapshotChanged;
             _agentHost.TranscriptFeedbackChanged += feedback => Dispatcher.InvokeAsync(() => ApplyTranscriptFeedback(feedback));
@@ -1357,6 +1363,11 @@ public partial class HudWindow : Window
 
         if (UseDesktopAgent)
         {
+            if (_agentHost!.ScreenAccessDenied)
+            {
+                ShowMessage(LocalAccessCheck.ScreenDeniedMessage);
+                return;
+            }
             string prompt = Draft.Text.Trim();
             double sourceWidth = Editor.ActualWidth > 0 ? Editor.ActualWidth : Editor.Width;
             Draft.Clear();
@@ -1372,11 +1383,11 @@ public partial class HudWindow : Window
                 else if (!string.IsNullOrWhiteSpace(report.FinalSay))
                     ShowAgentMessage(report.FinalSay, isError: false);
                 else if (report.Interrupted)
-                    ShowAgentMessage("已停止当前任务。", isError: false);
+                    ShowStoppedTask();
             }
             catch (OperationCanceledException)
             {
-                ShowAgentMessage("已停止当前任务。", isError: false);
+                ShowStoppedTask();
             }
             catch (Exception error)
             {
@@ -1393,6 +1404,7 @@ public partial class HudWindow : Window
 
     private async Task HandleStopAsync()
     {
+        _agentHost?.CancelAccessCheck();
         if (_agentHost != null && (_agentBusy || _agentHost.HasActiveWorkForStop || _agentHost.VoiceActive))
             await _agentHost.EmergencyStopAsync();
         if (Assistant.StopButton.IsEnabled || Assistant.VoiceActive)
@@ -1402,6 +1414,7 @@ public partial class HudWindow : Window
 
     private async void Collapse(object sender, RoutedEventArgs e)
     {
+        _agentHost?.CancelAccessCheck();
         if (Assistant.StopButton.IsEnabled || _agentBusy || _agentHost is { VoiceActive: true })
             await HandleStopAsync();
         ShowMessage("");
@@ -1536,6 +1549,48 @@ public partial class HudWindow : Window
             SetAgentMode(item.IsChecked);
     }
 
+    private void ShowStoppedTask()
+    {
+        bool denied = _agentHost?.ScreenAccessDenied == true;
+        ShowAgentMessage(denied ? LocalAccessCheck.ScreenDeniedMessage : "已停止当前任务。", isError: denied);
+    }
+
+    private async void CheckLocalAccess(object sender, RoutedEventArgs e)
+    {
+        if (_agentHost is null)
+            return;
+        string? result = await _agentHost.CheckLocalAccessAsync();
+        if (result is not null && IsVisible)
+            ShowMessage(result);
+    }
+
+    private async void OpenScreenSettings(object sender, RoutedEventArgs e) =>
+        await OpenPrivacySettingsAsync("ms-settings:privacy-graphicscaptureprogrammatic");
+
+    private async void OpenMicrophoneSettings(object sender, RoutedEventArgs e) =>
+        await OpenPrivacySettingsAsync("ms-settings:privacy-microphone");
+
+    private async Task OpenPrivacySettingsAsync(string uri)
+    {
+        if (_agentHost is { IsBusy: true } or { HasActiveWorkForStop: true })
+        {
+            ShowMessage("请先结束当前任务和语音，再打开 Windows 隐私设置。");
+            return;
+        }
+        _agentHost?.CancelAccessCheck();
+        try
+        {
+            if (await global::Windows.System.Launcher.LaunchUriAsync(new Uri(uri)))
+                return;
+        }
+        catch (Exception ex) when (ex is COMException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            ShowMessage($"无法打开 Windows 隐私设置（0x{ex.HResult:X8}）。请在“设置 → 隐私和安全性”中查看。");
+            return;
+        }
+        ShowMessage("无法打开 Windows 隐私设置，请在“设置 → 隐私和安全性”中查看。");
+    }
+
     private void ToggleVoiceCuesFromContext(object sender, RoutedEventArgs e)
     {
         if (sender is MenuItem item && _agentHost != null)
@@ -1562,6 +1617,8 @@ public partial class HudWindow : Window
                 ctxItem.IsChecked = voiceCues;
                 ctxItem.IsEnabled = _agentHost != null;
             }
+            else if (ctxItem.Name == "CtxAccess")
+                ctxItem.IsEnabled = _agentHost is { QaAudioSource: null };
         }
     }
 

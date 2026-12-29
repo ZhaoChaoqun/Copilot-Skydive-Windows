@@ -23,6 +23,13 @@
                       IsChecked="True" Click="ToggleAgentModeFromContext" />
             <MenuItem x:Name="CtxVoiceCues" Header="语音启停提示音" IsCheckable="True"
                       IsChecked="True" Click="ToggleVoiceCuesFromContext" />
+            <MenuItem x:Name="CtxAccess" Header="权限与设备">
+                <MenuItem Header="本机检查（截取一帧，不录音）" Click="CheckLocalAccess"
+                          ToolTip="检查当前显示器和默认输入设备，不保存或上传画面。" />
+                <Separator />
+                <MenuItem Header="Windows 截图隐私设置" Click="OpenScreenSettings" />
+                <MenuItem Header="Windows 麦克风隐私设置" Click="OpenMicrophoneSettings" />
+            </MenuItem>
             <MenuItem Header="清除桌面标注" Click="ClearOverlays" />
             <MenuItem Header="历史记录与长期记忆" Click="OpenMemoryNotes" />
             <MenuItem Header="打开日志与回放" Click="OpenLogs" />

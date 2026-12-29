@@ -483,6 +483,7 @@ internal static class DesktopAgentChecks
             host.OverlayCapturable = true;
             Check(host.OverlayCapturable, "DesktopAgentHost.OverlayCapturable toggles back to true cleanly");
         }
+        await CheckLocalAccessAsync(ct);
 
         // 11. Pure Floating Scheme B1 Crystal Orb in Desktop Agent mode + Top Card error-only gating + Segoe UI Emoji font stack (v1.12)
         using (var narrationFontCheck = new NarrationCapsuleWindow())
@@ -2891,6 +2892,118 @@ internal static class DesktopAgentChecks
               bounds.Top > pointer.Y && bounds.Top - pointer.Y < 16 * ScreenCaptureService.GetMonitorDpiScaleForPoint(pointer) &&
               ringBounds.Left <= point.X && ringBounds.Right > point.X && ringBounds.Top <= point.Y && ringBounds.Bottom > point.Y,
             "Reviewed clicks put the pill within reach, not under the pointer, and keep the target ring at the actual action");
+    }
+
+    private static async Task CheckLocalAccessAsync(CancellationToken ct)
+    {
+        using var tracker = new ExternalAppTracker();
+        using var capture = new ScreenCaptureService(appTracker: tracker);
+        var fresh = new ScreenCaptureService.TimedPixels(new byte[16], 2, 2, 10);
+        int fallbackCount = 0;
+        ScreenCaptureService.TimedPixels Fallback()
+        {
+            fallbackCount++;
+            return fresh;
+        }
+        foreach (Exception denial in new Exception[]
+        {
+            new UnauthorizedAccessException(), new COMException("denied", unchecked((int)0x80070005)),
+            new System.ComponentModel.Win32Exception(1260)
+        })
+        {
+            bool denied = false;
+            try { await capture.ReadPixelsLockedAsync(() => throw denial, Fallback, null, ct); }
+            catch (Exception ex) when (ReferenceEquals(ex, denial)) { denied = true; }
+            Check(denied && fallbackCount == 0, $"Capture denial {denial.HResult:X8} is never retried via GDI");
+        }
+
+        var unavailable = await capture.ReadPixelsLockedAsync(
+            () => throw new COMException("device lost", unchecked((int)0x887A0005)), Fallback, null, ct);
+        var stale = await capture.ReadPixelsLockedAsync(
+            () => Task.FromResult<ScreenCaptureService.TimedPixels?>(fresh with { CapturedAt = 9 }), Fallback, 10, ct);
+        Check(fallbackCount == 2 && unavailable == fresh && stale == fresh,
+            "Ordinary WGC device loss and pre-handoff frames still use a live fallback");
+        foreach (var sample in new ScreenCaptureService.TimedPixels?[]
+                 { null, fresh with { CapturedAt = 9 }, fresh with { Bgra = [0] }, fresh })
+        {
+            bool verified = false;
+            try
+            {
+                await capture.ReadPixelsLockedAsync(() => Task.FromResult(sample), null, 10, ct);
+                verified = true;
+            }
+            catch (InvalidOperationException) { }
+            Check(verified == (sample == fresh) && capture.JpegEncodeCount == 0 &&
+                  capture.GetLatestStreamThumbnailSample() is null,
+                "Only a complete fresh native frame can verify access, without producing a JPEG or a published thumbnail");
+        }
+
+        foreach (bool handoff in new[] { false, true })
+        {
+            bool widened = false, failed = false;
+            try
+            {
+                ScreenCaptureService.CopyFallbackPixels(false, handoff,
+                    () => { Marshal.SetLastPInvokeError(0); return false; }, () => widened = true);
+            }
+            catch (HandoffCaptureUnavailableException) when (handoff) { failed = true; }
+            catch (InvalidOperationException) when (!handoff) { failed = true; }
+            Check(failed && !widened, $"Failed restricted PrintWindow cannot capture another window (handoff={handoff})");
+        }
+
+        int reads = 0, micChecks = 0;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var check = new LocalAccessCheck(async (monitor, _) =>
+        {
+            reads++;
+            if (monitor == 1)
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(ct);
+            }
+            if (monitor == 2)
+                throw new UnauthorizedAccessException();
+            if (monitor == 3)
+                throw new InvalidOperationException("unavailable");
+        }, () =>
+        {
+            micChecks++;
+            throw AudioCaptureEngine.DeviceError(unchecked((int)0x80070490));
+        });
+        string? textOnly = await check.RunAsync(false, null);
+        Check(reads == 0 && micChecks == 1 && textOnly!.Contains("输入文字") && textOnly.Contains("找不到默认麦克风"),
+            "Conversation-only readiness never asks for a screenshot or makes text depend on a microphone");
+        var late = check.RunAsync(true, 1);
+        await entered.Task.WaitAsync(ct);
+        string? refusal = await check.RunAsync(true, 2);
+        release.TrySetResult();
+        Check(await late is null && check.ScreenDenied && refusal!.Contains("拒绝截图") && micChecks == 2,
+            "A newer explicit denial defeats a late non-cancellable success and skips the stale device check");
+        string? temporary = await check.RunAsync(true, 3);
+        Check(temporary!.Contains("暂时无法验证") && check.ScreenDenied,
+            "A temporary outage never clears an earlier capture denial");
+        capture.IsCaptureBlocked = () => check.ScreenDenied;
+        capture.TargetWindowHandle = -1;
+        bool blocked = false;
+        try { await capture.CaptureAfterInputAsync(ct); }
+        catch (InvalidOperationException ex) when (ex.Message == LocalAccessCheck.ScreenDeniedMessage)
+        {
+            blocked = true;
+        }
+        Check(blocked && capture.JpegEncodeCount == 0, "A blocked handoff cannot read a target or request GDI");
+        string? recovery = await check.RunAsync(true, 4);
+        Check(!check.ScreenDenied && recovery!.Contains("未保存或上传") && recovery.Contains("找不到默认麦克风") &&
+              reads == 4 && micChecks == 4, "Manual positive verification recovers desktop readiness without replay or a microphone");
+
+        entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var revoked = check.RunAsync(true, 1);
+        await entered.Task.WaitAsync(ct);
+        check.Invalidate(denied: true);
+        release.TrySetResult();
+        Check(await revoked is null && check.ScreenDenied && micChecks == 4,
+            "A revocation while probing cannot publish a stale success or continue to the next device");
     }
 
     private static void Check(bool condition, string name)
