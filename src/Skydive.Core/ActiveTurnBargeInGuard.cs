@@ -654,6 +654,14 @@ public sealed class UnactedVoiceFragmentBuffer
 
     public string? PopLatest(DateTimeOffset nowUtc) => PopLatestFragment(nowUtc)?.Text;
 
+    internal int RetainNewerFragments(IReadOnlyCollection<string> newer)
+    {
+        int removed = _entries.RemoveAll(entry => entry.UtteranceId is null || !newer.Contains(entry.UtteranceId));
+        if (IsEmpty)
+            _lastActivityAtUtc = null;
+        return removed;
+    }
+
     public void Clear()
     {
         _entries.Clear();

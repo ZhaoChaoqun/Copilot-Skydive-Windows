@@ -127,6 +127,24 @@ public sealed partial class AgentSession
         }
     }
 
+    // Order is established by speech onset, not by the order in which Finals arrive.
+    // Keep successors even when one of them has already reached the replay buffer.
+    private int RetireThroughDecisionBrakeLocked(string? uid)
+    {
+        if (uid is null || !_preemptedUtteranceOrder.Contains(uid))
+            ResolvePreemptedUtterancesLocked();
+        else
+        {
+            while (_preemptedUtteranceOrder.TryDequeue(out var prior))
+            {
+                _preemptedUtteranceIds.Remove(prior);
+                MarkUtteranceResolved(prior);
+                if (prior == uid) break;
+            }
+        }
+        return _unactedVoiceBuffer.RetainNewerFragments(_preemptedUtteranceOrder);
+    }
+
     private void DiscardChangedDecision(string? uid, string? text, bool verified)
     {
         if (_cloudDecision is not { IsActive: true })

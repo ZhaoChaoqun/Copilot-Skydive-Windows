@@ -31,6 +31,7 @@ public static class TTFT4SpeculativePartialAsrTests
         await TestActiveDecisionFinalAsync(check);
         await TestActiveDecisionRevocationAsync(check);
         await TestDecisionStopRetiresDeferredAsync(check);
+        await TestPreemptedDecisionStopAsync(check);
         TestSpeculativeKillSwitchAndStrictPromotionMatcher(check);
         await TestSpeculativeHitStreamingBuffersPromotesAtomicallyAndReplaysLiveFifoAsync(check);
         await TestSpeculativeHitAlreadyCompletedBeforeFinalFinalizesImmediatelyAsync(check);
@@ -1404,6 +1405,58 @@ public static class TTFT4SpeculativePartialAsrTests
         await session.HandleVoiceFinalTranscriptAsync("New command", Near, "c");
         check(stopped && prompts.Count == 1 && prompts[0].Contains("New command") && !prompts[0].Contains("Old command"),
             "A stop Final between an earlier fragment's claim and buffering cannot resurrect it in the next request");
+    }
+
+    private static async Task TestPreemptedDecisionStopAsync(Action<bool, string> check)
+    {
+        foreach (string scenario in new[] { "late", "claimed", "newer", "waiting" })
+        {
+            var prompts = new List<string>();
+            var telemetry = new RecordingTelemetry();
+            using var session = CreateSpeculativeSession(new CapturePromptModel(prompts), new ControllableDesktop(),
+                telemetry, decision: ActiveDecision(telemetry, () => 0), pushToTalk: scenario == "claimed");
+            session.ScreenAccessEnabled = session.DesktopControlEnabled = true;
+            session.OnVoiceSessionStarted();
+            void Speak(string id)
+            {
+                session.OnVoiceSpeechStarted(id, pushToTalkHeld: true);
+                session.OnVoiceSpeechStopped(Near, id, "");
+            }
+            Speak("a");
+            Speak("b");
+            Speak("c");
+            if (scenario == "waiting")
+            {
+                await session.HandleVoiceFinalTranscriptAsync("Old command", Near, "a");
+                await session.HandleVoiceFinalTranscriptAsync("", Near, "c");
+                await session.HandleVoiceFinalTranscriptAsync("stop", Near, "b");
+                check(prompts.Count == 0 && !session.HasDeferredPreemptedVoiceFragmentsForTesting,
+                    "An empty successor cannot replay a partial chain before the intervening stop Final arrives");
+                continue;
+            }
+            if (scenario == "newer")
+            {
+                Speak("d");
+                await session.HandleVoiceFinalTranscriptAsync("Keep this", Near, "c");
+            }
+            bool stopped = false;
+            bool DeliverStop()
+            {
+                if (!stopped && (scenario != "claimed" || !session.IsVoiceCommandAdmitted("a")))
+                {
+                    stopped = true;
+                    session.HandleVoiceFinalTranscriptAsync("stop", Near, "b").GetAwaiter().GetResult();
+                }
+                return true;
+            }
+            DeliverStop();
+            await session.HandleVoiceFinalTranscriptAsync("Old command", Near, "a", entryStillValid: DeliverStop);
+            await session.HandleVoiceFinalTranscriptAsync("", Near, scenario == "newer" ? "d" : "c");
+            check(stopped && (scenario == "newer"
+                    ? prompts.Count == 1 && prompts[0].Contains("Keep this") && !prompts[0].Contains("Old command")
+                    : prompts.Count == 0),
+                $"A preempted stop retires only the prefix through its onset, regardless of Final order ({scenario})");
+        }
     }
 
     // MARK: - Helpers

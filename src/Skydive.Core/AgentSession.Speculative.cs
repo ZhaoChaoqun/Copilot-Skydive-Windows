@@ -915,6 +915,9 @@ public sealed partial class AgentSession
             if (_disposed || !_voiceSessionActive || _voiceMuted || _voiceUtteranceActive ||
                 _awaitingVoiceUtteranceFinal || _voiceSessionGeneration != capturedVoiceGen)
                 return null;
+            if (_cloudDecision is { IsActive: true } &&
+                (_preemptedUtteranceIds.Count != 0 || _pendingAnonymousPreemptedFinalCount != 0))
+                return null;
             onsetGeneration = _speechStoppedWatchdogGeneration;
             if (expectedWatchdogGeneration is { } expectedGen && onsetGeneration != expectedGen)
                 return null;
@@ -1862,6 +1865,8 @@ public sealed partial class AgentSession
         bool snapshotAwaitingFinal = false;
         bool noiseOnly = VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(finalPrompt, hasActiveTurn: false);
         bool decisionBrake = _cloudDecision is { IsActive: true } && ActiveTurnBargeInGuard.IsStandaloneBrake(finalPrompt);
+        bool cancelEarlier = decisionBrake || ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(finalPrompt);
+        int discardedBuffered = 0, bufferedCount = 0;
         bool stoppedIdleChain = false;
         string? immutableTelemetryUid;
         CancellationTokenSource? matchedWatchdog = null;
@@ -1879,6 +1884,40 @@ public sealed partial class AgentSession
             if (isPreemptedOlderUtterance)
             {
                 immutableTelemetryUid = normalizedItemId;
+                if (noiseOnly)
+                    return null;
+                // Claim and buffer together so a racing stop cannot be overtaken by an
+                // older Final or by a newer empty Final attempting to flush the buffer.
+                lock (_turnControlGate)
+                {
+                    if (!EffectiveEntryStillValid() || TurnEpoch != initialRouteEpoch)
+                        return null;
+                    if (_cloudDecision is { IsActive: true } && normalizedItemId is not null &&
+                        !_preemptedUtteranceOrder.Contains(normalizedItemId))
+                        return null;
+                    if (cancelEarlier)
+                    {
+                        _cloudDecision?.Reset();
+                        discardedBuffered = decisionBrake
+                            ? RetireThroughDecisionBrakeLocked(normalizedItemId)
+                            : _unactedVoiceBuffer.ClearAndCount();
+                    }
+                    else
+                    {
+                        immutableTelemetryUid ??= _telemetry.AllocateUtteranceId();
+                        DateTimeOffset now = _voiceClock();
+                        _unactedVoiceBuffer.Record(finalPrompt, now, now, immutableTelemetryUid);
+                        bufferedCount = _unactedVoiceBuffer.Count;
+                    }
+                    _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
+                    if (!cancelEarlier && _hasDeferredPreemptedVoiceFragments && normalizedItemId is not null)
+                    {
+                        if (_cloudDecision is { IsActive: true } && utteranceMetrics?.TranscriptRepaired == true)
+                            _cloudDecision.Reset();
+                        else
+                            _cloudDecision?.DeferFinal(normalizedItemId, finalPrompt);
+                    }
+                }
             }
             else
             {
@@ -1931,19 +1970,8 @@ public sealed partial class AgentSession
 
         if (isPreemptedOlderUtterance)
         {
-            if (noiseOnly)
-                return null;
-            if (ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(finalPrompt))
+            if (cancelEarlier)
             {
-                int discardedBuffered;
-                lock (_turnControlGate)
-                {
-                    if (!EffectiveEntryStillValid() || TurnEpoch != initialRouteEpoch)
-                        return null;
-                    _cloudDecision?.Reset();
-                    discardedBuffered = _unactedVoiceBuffer.ClearAndCount();
-                    _hasDeferredPreemptedVoiceFragments = false;
-                }
                 if (discardedBuffered > 0)
                 {
                     _telemetry.RecordEvent("voice.unacted_discarded", Snapshot.TurnId, new Dictionary<string, object?>
@@ -1956,25 +1984,6 @@ public sealed partial class AgentSession
             }
             else
             {
-                int bufferedCount;
-                lock (_turnControlGate)
-                {
-                    // PR #129 R6: Re-verify voice generation & TurnEpoch before buffering preempted fragments so a
-                    // stale Final from an ended session can NEVER pollute a newer session's unacted voice buffer!
-                    if (!EffectiveEntryStillValid() || TurnEpoch != initialRouteEpoch)
-                        return null;
-                    DateTimeOffset now = _voiceClock();
-                    _unactedVoiceBuffer.Record(finalPrompt, now, now, immutableTelemetryUid);
-                    bufferedCount = _unactedVoiceBuffer.Count;
-                    _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
-                    if (_hasDeferredPreemptedVoiceFragments && normalizedItemId is not null)
-                    {
-                        if (_cloudDecision is { IsActive: true } && utteranceMetrics?.TranscriptRepaired == true)
-                            _cloudDecision.Reset();
-                        else
-                            _cloudDecision?.DeferFinal(normalizedItemId, finalPrompt);
-                    }
-                }
                 DiscardPendingSpeculative(reason: "cancelled", utteranceId: immutableTelemetryUid, onlyIfMatchesUtteranceId: immutableTelemetryUid);
                 _telemetry.RecordEvent("voice.fragment_deferred_while_speaking", Snapshot.TurnId, new Dictionary<string, object?>
                 {
