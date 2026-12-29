@@ -3979,7 +3979,15 @@ public sealed partial class AgentSession : IDisposable
 
                 void RevokeKeyboardFocus(string reason, KeyboardDeliveryState deliveryState)
                 {
-                    keyboardFocusLoss = new KeyboardFocusLoss(reason, deliveryState);
+                    // PR #173 R1 P2 #6: Never downgrade an unresolved PartiallyDelivered / SubmissionUncertain /
+                    // Submitted severity to NotStarted on a later failed retry!
+                    KeyboardDeliveryState effectiveDelivery =
+                        keyboardFocusLoss is { } existingLoss &&
+                        !existingLoss.Delivery.AllowsSearchRecovery() &&
+                        deliveryState.AllowsSearchRecovery()
+                            ? existingLoss.Delivery
+                            : deliveryState;
+                    keyboardFocusLoss = new KeyboardFocusLoss(reason, effectiveDelivery);
                     var priorSearch = turnOpenedSearch;
                     keyboardTarget = null;
                     pendingSubmitTarget = null;
@@ -3991,10 +3999,10 @@ public sealed partial class AgentSession : IDisposable
                     requiresFreshObservation = true;
                     needsPostActionSettle = ScreenAccessEnabled;
                     // PR #173 Red Line: Retain cross-round ResultReady recovery candidate ONLY when
-                    // reason == search_not_query_ready, delivery is strictly NotStarted/FullyDelivered
+                    // reason == search_not_query_ready, effectiveDelivery is strictly NotStarted/FullyDelivered
                     // (NEVER PartiallyDelivered / SubmissionUncertain / Submitted), and a complete query was delivered!
                     if (string.Equals(reason, "search_not_query_ready", StringComparison.Ordinal) &&
-                        deliveryState.AllowsSearchRecovery() &&
+                        effectiveDelivery.AllowsSearchRecovery() &&
                         priorSearch is { DeliveredQueryText: true, WindowHandle: not 0 } &&
                         priorSearch.TurnEpoch == currentTurn.Epoch)
                     {
@@ -4008,7 +4016,7 @@ public sealed partial class AgentSession : IDisposable
                     {
                         ["step"] = step + 1,
                         ["reason"] = reason,
-                        ["delivery_state"] = deliveryState.ToWireTag()
+                        ["delivery_state"] = effectiveDelivery.ToWireTag()
                     });
                 }
                 (string ActionName, DesktopPixel? ScreenPixel, (double X, double Y)? ImagePoint)? lastPointerAction = null;
@@ -4111,64 +4119,94 @@ public sealed partial class AgentSession : IDisposable
                     // Escape passes through pending verification to dismiss a failed Search without authorizing trailing text/submit.
                     nint verifiedSearchTargetHwnd = 0;
                     SearchOverlayState verifiedSearchState = SearchOverlayState.Closed;
+                    long? requiredSearchFocusGeneration = null;
                     if (awaitingLauncherVerification &&
-                        !SessionCaptureCoordinator.IsEscapeKeyPress(cmd.Action) &&
-                        SessionCaptureCoordinator.IsLauncherGuardedFollowUp(cmd.Action, continuingQuery))
+                        !SessionCaptureCoordinator.IsEscapeKeyPress(cmd.Action))
                     {
-                        IReadOnlyList<string> liveHeldForSearch = _desktop.HeldInputs;
-                        SearchReadinessRequirement searchReq = SessionCaptureCoordinator.RequiredSearchReadiness(cmd.Action, liveHeldForSearch);
-                        nint? sameTurnContinuityHwnd =
-                            turnOpenedSearch is { DeliveredQueryText: true, WindowHandle: not 0 } activeSearch &&
-                            activeSearch.TurnEpoch == currentTurn.Epoch &&
-                            _desktop.FocusGeneration == activeSearch.VerifiedFocusGeneration
-                                ? activeSearch.WindowHandle
-                                : null;
-                        SearchLauncherVerificationResult searchRes = await _captureCoordinator
-                            .VerifySearchLauncherDetailedAsync(
-                                _waitController,
-                                currentTurn.Epoch,
-                                turnCt,
-                                usePreHotkeySnapshot: launcherVerificationUsesSnapshot,
-                                preHotkeySnapshot: preHotkeyLauncherSnapshot,
-                                requireQueryFocus: inputObservationStarted == true,
-                                requirement: searchReq,
-                                sameTurnQueryDeliveredWindowHandle: sameTurnContinuityHwnd)
-                            .ConfigureAwait(false);
-                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
-                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-
-                        // PR #173: ALWAYS replace preHotkeyLauncherSnapshot with the freshly acquired snapshot
-                        // (never merge stale QueryFocus onto a newer ActionOnly snapshot!).
-                        if (searchRes.LatestSnapshot is not null)
-                            preHotkeyLauncherSnapshot = searchRes.LatestSnapshot;
-
-                        verifiedSearchState = searchRes.State;
-                        verifiedSearchTargetHwnd = searchRes.TargetWindowHandle;
-                        if (searchRes.Visible == false)
+                        bool shouldVerifySearch = SessionCaptureCoordinator.IsLauncherGuardedFollowUp(cmd.Action, continuingQuery);
+                        // PR #173 R1 P1 #1 (Codex + Grok): Under continuingQuery, arrow keys may bypass Search ONLY
+                        // when live Search is confirmed Closed (newly opened app is active); while Search is still visible
+                        // (including when an external app stole foreground!), arrows MUST pass full 4-state verification!
+                        if (!shouldVerifySearch && continuingQuery && SessionCaptureCoordinator.IsArrowKeyPress(cmd.Action))
                         {
-                            int skippedCount = parsedCommands.Count - i;
-                            anyFailed = true;
-                            batchTruncated = true;
-                            RevokeKeyboardFocus("search_not_query_ready", KeyboardDeliveryState.NotStarted);
-                            _telemetry.RecordEvent("search_launcher.focus_verification_failed", currentTurn.TurnId, new Dictionary<string, object?>
+                            var (liveActive, liveSnap) = _desktop.CaptureSearchLauncherSnapshot();
+                            if (liveActive)
                             {
-                                ["step"] = step + 1,
-                                ["aborted_command"] = cmd.ToolName,
-                                ["skipped_commands"] = skippedCount,
-                                ["search_state"] = searchRes.State.ToWireTag()
-                            });
-                            var launcherErr = ToolExecutionResult.Failure(
-                                "launcher.focus_verification_failed",
-                                SessionCaptureCoordinator.SearchLauncherVerificationFailureDiagnostic);
-                            lineResults.Add(new WireLineResult(cmd.RawLine, cmd.ToolName, false, launcherErr.SummaryJson));
-                            break;
+                                // Fail closed on transient enumeration failure (liveSnap == null); disarm ONLY when
+                                // live enumeration succeeded and confirmed Search is no longer visible on screen.
+                                if (liveSnap is not null && !liveSnap.IsVisible)
+                                {
+                                    awaitingLauncherVerification = false;
+                                    launcherVerificationUsesSnapshot = false;
+                                    preHotkeyLauncherSnapshot = null;
+                                    turnOpenedSearch = null;
+                                    queryKeyboardTarget = null;
+                                    continuingQuery = false;
+                                }
+                                else
+                                {
+                                    shouldVerifySearch = true;
+                                }
+                            }
                         }
-                        if (searchRes.Visible == true &&
-                            keyboardFocusLoss is { } priorLoss &&
-                            priorLoss.Delivery.AllowsSearchRecovery() &&
-                            (verifiedSearchTargetHwnd != 0 || inputObservationStarted != true))
+
+                        if (shouldVerifySearch)
                         {
-                            keyboardFocusLoss = null;
+                            IReadOnlyList<string> liveHeldForSearch = _desktop.HeldInputs;
+                            SearchReadinessRequirement searchReq = SessionCaptureCoordinator.RequiredSearchReadiness(cmd.Action, liveHeldForSearch);
+                            nint? sameTurnContinuityHwnd =
+                                turnOpenedSearch is { DeliveredQueryText: true, WindowHandle: not 0 } activeSearch &&
+                                activeSearch.TurnEpoch == currentTurn.Epoch &&
+                                _desktop.FocusGeneration == activeSearch.VerifiedFocusGeneration
+                                    ? activeSearch.WindowHandle
+                                    : null;
+                            SearchLauncherVerificationResult searchRes = await _captureCoordinator
+                                .VerifySearchLauncherDetailedAsync(
+                                    _waitController,
+                                    currentTurn.Epoch,
+                                    turnCt,
+                                    usePreHotkeySnapshot: launcherVerificationUsesSnapshot,
+                                    preHotkeySnapshot: preHotkeyLauncherSnapshot,
+                                    requireQueryFocus: inputObservationStarted == true,
+                                    requirement: searchReq,
+                                    sameTurnQueryDeliveredWindowHandle: sameTurnContinuityHwnd)
+                                .ConfigureAwait(false);
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+
+                            // PR #173: ALWAYS replace preHotkeyLauncherSnapshot with the freshly acquired snapshot
+                            // (never merge stale QueryFocus onto a newer ActionOnly snapshot!).
+                            if (searchRes.LatestSnapshot is not null)
+                                preHotkeyLauncherSnapshot = searchRes.LatestSnapshot;
+
+                            verifiedSearchState = searchRes.State;
+                            verifiedSearchTargetHwnd = searchRes.TargetWindowHandle;
+                            if (searchRes.Visible == false)
+                            {
+                                int skippedCount = parsedCommands.Count - i;
+                                anyFailed = true;
+                                batchTruncated = true;
+                                RevokeKeyboardFocus("search_not_query_ready", KeyboardDeliveryState.NotStarted);
+                                _telemetry.RecordEvent("search_launcher.focus_verification_failed", currentTurn.TurnId, new Dictionary<string, object?>
+                                {
+                                    ["step"] = step + 1,
+                                    ["aborted_command"] = cmd.ToolName,
+                                    ["skipped_commands"] = skippedCount,
+                                    ["search_state"] = searchRes.State.ToWireTag()
+                                });
+                                var launcherErr = ToolExecutionResult.Failure(
+                                    "launcher.focus_verification_failed",
+                                    SessionCaptureCoordinator.SearchLauncherVerificationFailureDiagnostic);
+                                lineResults.Add(new WireLineResult(cmd.RawLine, cmd.ToolName, false, launcherErr.SummaryJson));
+                                break;
+                            }
+                            if (searchRes.Visible == true &&
+                                keyboardFocusLoss is { } priorLoss &&
+                                priorLoss.Delivery.AllowsSearchRecovery() &&
+                                (verifiedSearchTargetHwnd != 0 || inputObservationStarted != true))
+                            {
+                                keyboardFocusLoss = null;
+                            }
                         }
                     }
 
@@ -4977,6 +5015,7 @@ public sealed partial class AgentSession : IDisposable
                             bool isSearchSubmitOrSelection = SessionCaptureCoordinator.IsSearchSubmitOrSelectionKey(cmd.Action, heldInputs);
                             bool isSearchSelectionOnly = SessionCaptureCoordinator.IsSearchSelectionOnlyKey(cmd.Action, heldInputs);
                             bool isSearchQueryEditing = SessionCaptureCoordinator.IsSearchQueryEditingCommand(cmd.Action, heldInputs);
+                            bool isKeyboardSelectionOrNav = SessionCaptureCoordinator.IsKeyboardSelectionOrNavigationKey(cmd.Action);
                             bool fieldNavigation = verifiedSearchTargetHwnd == 0 && SessionCaptureCoordinator.IsFieldNavigation(cmd.Action, heldInputs);
                             bool requiresKeyboardFocus = SessionCaptureCoordinator.RequiresKeyboardFocus(cmd.Action, heldInputs);
                             bool isQuitShortcut = SessionCaptureCoordinator.IsQuitShortcut(cmd.Action, heldInputs, out bool quitMultiOrRepeat);
@@ -5007,8 +5046,12 @@ public sealed partial class AgentSession : IDisposable
                                     {
                                         if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                        // PR #173 R1 P1 #3: Re-verify original FocusGeneration BEFORE and AFTER every re-probe!
+                                        if (_desktop.FocusGeneration != healCandidate.VerifiedFocusGeneration)
+                                            break;
                                         var (healActive, healSnap) = _desktop.CaptureSearchLauncherSnapshot();
-                                        if (!healActive || healSnap is null || healSnap.ExternalEditableFocusDetected)
+                                        if (!healActive || healSnap is null || healSnap.ExternalEditableFocusDetected ||
+                                            _desktop.FocusGeneration != healCandidate.VerifiedFocusGeneration)
                                             break;
                                         SearchOverlayState healState = SessionCaptureCoordinator.ClassifySearchOverlay(
                                             healSnap, sameTurnQueryDeliveredWindowHandle: healCandidate.WindowHandle);
@@ -5023,10 +5066,15 @@ public sealed partial class AgentSession : IDisposable
                                                 (healCandidate.DisplayHandle == 0 || lf.DisplayHandle == healCandidate.DisplayHandle);
                                             if (healHwnd == healCandidate.WindowHandle &&
                                                 healSnap.IsFullSizeSearchPanel(healCandidate.WindowHandle) &&
+                                                _desktop.FocusGeneration == healCandidate.VerifiedFocusGeneration &&
                                                 (inputObservationStarted != true || liveFgMatches))
                                             {
                                                 verifiedSearchTargetHwnd = healCandidate.WindowHandle;
                                                 verifiedSearchState = healState;
+                                                requiredSearchFocusGeneration = healCandidate.VerifiedFocusGeneration;
+                                                // PR #173 R1 P2 #7: Recompute fieldNavigation after self-heal so a self-healed
+                                                // Tab stays inside Search selection instead of falling into external fieldNavigation!
+                                                fieldNavigation = false;
                                                 keyboardFocusLoss = null;
                                                 revokedSearchRecoveryCandidate = null;
                                                 turnOpenedSearch = healCandidate;
@@ -5050,6 +5098,8 @@ public sealed partial class AgentSession : IDisposable
                                             SessionCaptureCoordinator.SearchCommitReprobeIntervalMs, currentTurn.Epoch, turnCt).ConfigureAwait(false);
                                         if (!sleptHeal)
                                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                        if (_desktop.FocusGeneration != healCandidate.VerifiedFocusGeneration)
+                                            break;
                                     }
                                 }
                                 if (!healed)
@@ -5095,7 +5145,7 @@ public sealed partial class AgentSession : IDisposable
                                         break;
                                     }
                                     if (keyboardFocusLoss is { } activeLoss && !isLauncherHotkey &&
-                                        (requiresKeyboardFocus || fieldNavigation || isSearchQueryEditing || isSearchSubmitOrSelection || (keyboard && isKeyHeld)))
+                                        (requiresKeyboardFocus || fieldNavigation || isSearchQueryEditing || isSearchSubmitOrSelection || isKeyboardSelectionOrNav || (keyboard && isKeyHeld)))
                                     {
                                         requiresFreshObservation = true;
                                         needsPostActionSettle = ScreenAccessEnabled;
@@ -5112,9 +5162,25 @@ public sealed partial class AgentSession : IDisposable
                                             $"Blocked {cmd.ToolName} until keyboard focus is re-established. {activeLoss.RecoveryHint}");
                                         break;
                                     }
-                                    bool allowSameSearchResultShift = verifiedSearchState == SearchOverlayState.ResultReady &&
+                                    if (requiredSearchFocusGeneration is { } reqFocusGen && _desktop.FocusGeneration != reqFocusGen)
+                                    {
+                                        RevokeKeyboardFocus("focus_drift", KeyboardDeliveryState.NotStarted);
+                                        revokedFocusForCurrentCommand = true;
+                                        result = ToolExecutionResult.Failure("input.keyboard_target_changed",
+                                            "Windows Search focus drifted before dispatch. Inspect the fresh screen before continuing.");
+                                        break;
+                                    }
+                                    // PR #173 R1 P1 #4: Allow controlled child-control transition (e.g. SearchBox -> ResultsList)
+                                    // inside the SAME verified Search top-level panel strictly for unmodified submit/selection keys
+                                    // after a complete query was delivered on this turn with unchanged FocusGeneration!
+                                    bool allowSameSearchResultShift =
                                         verifiedSearchTargetHwnd != 0 &&
-                                        isSearchSubmitOrSelection;
+                                        isSearchSubmitOrSelection &&
+                                        (verifiedSearchState == SearchOverlayState.ResultReady ||
+                                         (verifiedSearchState == SearchOverlayState.QueryReady &&
+                                          turnOpenedSearch is { DeliveredQueryText: true } deliveredSearch &&
+                                          deliveredSearch.WindowHandle == verifiedSearchTargetHwnd &&
+                                          _desktop.FocusGeneration == deliveredSearch.VerifiedFocusGeneration));
                                     if ((pinKeyboard && inputObservationStarted == true && preCommandFocus is not { IsValid: true }) ||
                                         (checkFrameOwner && preCommandFocus?.WindowHandle != observedWindow) ||
                                         (coupledTarget is { } original && (preCommandFocus is not { IsValid: true } live ||
@@ -5262,6 +5328,14 @@ public sealed partial class AgentSession : IDisposable
                                     }
                                     if (!IsPromotedStepScreenAccessValid())
                                         return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
+                                    if (requiredSearchFocusGeneration is { } finalReqGen && _desktop.FocusGeneration != finalReqGen)
+                                    {
+                                        RevokeKeyboardFocus("focus_drift", KeyboardDeliveryState.NotStarted);
+                                        revokedFocusForCurrentCommand = true;
+                                        result = ToolExecutionResult.Failure("input.keyboard_target_changed",
+                                            "Windows Search focus drifted before dispatch. Inspect the fresh screen before continuing.");
+                                        break;
+                                    }
                                     if (!DesktopControlEnabled || (_options.RequireScreenAccessForDesktop && !ScreenAccessEnabled))
                                     {
                                         result = ToolExecutionResult.Failure("permission.denied", "Desktop control permission was revoked before dispatch.");
@@ -5792,11 +5866,11 @@ public sealed partial class AgentSession : IDisposable
                                 if (awaitingLauncherVerification && verifiedSearchTargetHwnd != 0)
                                 {
                                     queryKeyboardTarget ??= preCommandFocus;
-                                    if (isSearchSelectionOnly && turnOpenedSearch is { } existingSearch)
+                                    if (isSearchSelectionOnly && turnOpenedSearch is { } existingSearch &&
+                                        _desktop.FocusGeneration != existingSearch.VerifiedFocusGeneration)
                                     {
-                                        // PR #173: Selection-only navigation (up/down/tab) inside verified Search preserves
-                                        // turn-owned Search state and updates VerifiedFocusGeneration without clearing query delivery.
-                                        turnOpenedSearch = existingSearch with { VerifiedFocusGeneration = _desktop.FocusGeneration };
+                                        // PR #173 R1 P1 #3: Never refresh VerifiedFocusGeneration from a drifted selection!
+                                        turnOpenedSearch = null;
                                     }
                                 }
 

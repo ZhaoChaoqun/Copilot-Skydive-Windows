@@ -3880,6 +3880,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             g1.ObserveScroll();
             bool rScroll = g1.Current?.Reason == "mouse_scroll";
 
+            // PR #173 R1 P2 #8: Narrower pointer movement MUST NOT overwrite broader Click scope's mouse_scroll reason!
+            g1.ObserveMovement(20.0);
+            bool broaderReasonKept = g1.Current?.Scope == PhysicalInputScope.Click && g1.Current?.Reason == "mouse_scroll";
+
             var g2 = new PhysicalInputGate(null, () => t);
             g2.ObserveKey(0xA2, down: true, modifier: true); // bare LCtrl -> no fence yet
             bool bareNoFence = g2.Current is null;
@@ -3899,13 +3903,13 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             t += 1.0;
             bool waitZeroAfterReset = g3.WaitMilliseconds() == 0;
 
-            // End-to-end input.physical_yield telemetry carries non-empty `reason`
+            // End-to-end input.physical_yield telemetry carries non-empty `reason` AND completes real handoff cleanly!
             var gTel = new PhysicalInputGate(new PhysicalQuietPeriods(10, 10, 10));
             var desktopTel = new SteeringTestDesktop
             {
                 ObserverReady = true,
                 PhysicalInput = gTel,
-                HandoffTime = _ => StreamThumbnailBuffer.MonotonicNowSeconds() + 0.05
+                HandoffTime = _ => StreamThumbnailBuffer.MonotonicNowSeconds()
             };
             string? yieldReason = null;
             var tel = new SteeringTestTelemetry
@@ -3920,11 +3924,231 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 (_, _) => { gTel.ObserveKey(0x41, down: true, modifier: false); gTel.ObserveKey(0x41, down: false, modifier: false); return Task.FromResult("press b\n"); },
                 (_, _) => Task.FromResult("done\n"));
             using var sessionTel = CreateSession(modelTel, desktopTel, captureOnStart: true, telemetry: tel);
-            _ = await sessionTel.SubmitTurnAsync("Yield reason telemetry", false).WaitAsync(TimeSpan.FromSeconds(3));
-            bool telReasonOk = yieldReason == "key_down";
+            var repTel = await sessionTel.SubmitTurnAsync("Yield reason telemetry", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool telReasonOk = repTel.Completed && desktopTel.HandoffCaptures >= 1 &&
+                               desktopTel.ExecutedTools.Count == 0 && yieldReason == "key_down";
 
-            check(rMotion && rScroll && bareNoFence && rMod && rReconcile && resetPreservedFence && waitZeroAfterReset && telReasonOk,
-                $"v1.60 #173: PhysicalInputGate reason tracking, ResetActiveInputs preserving fence/stop, and input.physical_yield reason telemetry (mot={rMotion}, scr={rScroll}, bare={bareNoFence}, mod={rMod}, rec={rReconcile}, rst={resetPreservedFence}/{waitZeroAfterReset}, tel={yieldReason})");
+            check(rMotion && rScroll && broaderReasonKept && bareNoFence && rMod && rReconcile && resetPreservedFence && waitZeroAfterReset && telReasonOk,
+                $"v1.60 #173: PhysicalInputGate reason tracking (broader scope preserved), ResetActiveInputs preserving fence/stop, and verified physical handoff reason telemetry (mot={rMotion}, scr={rScroll}, broad={broaderReasonKept}, bare={bareNoFence}, mod={rMod}, rec={rReconcile}, rst={resetPreservedFence}/{waitZeroAfterReset}, tel={yieldReason}/{repTel.Completed}/{desktopTel.HandoffCaptures})");
+        }
+
+        // 6. Round-1 P1/P2 Hardening:
+        //    (a) continuingQuery arrow key while Search is still visible & external app stole focus -> BLOCKED (0 keys leaked!)
+        //    (b) Repeated `press down 2` after search_not_query_ready -> BLOCKED (not self-healed AND withheld by keyboardFocusLoss!)
+        //    (c) Cold Win+S launch where probe 1 sees ExternalEditableFocusDetected (Notepad still foreground) & probe 2 sees QueryReady -> succeeds within poll budget!
+        //    (d) FocusGeneration drift mid-reprobe (between ActionOnly probe 1 and ResultReady probe 2) -> REJECTED!
+        //    (e) Self-healed `press tab` keeps Search ownership (subsequent `press return` still targets Search HWND 9001!)
+        //    (f) Failed `hotkey search` after PartiallyDelivered preserves PartiallyDelivered (never downgrades to NotStarted!)
+        {
+            const nint searchHwnd = 9001;
+            var searchFocusQuery = new LiveFocusIdentity(777, searchHwnd, 1) { KeyboardControl = new(1111, 777, 1) };
+            var searchFocusList = new LiveFocusIdentity(777, searchHwnd, 1) { KeyboardControl = new(2222, 777, 1) };
+            var snapEmpty = SearchLauncherWindowSnapshot.Empty;
+            var snapQuery = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(), new HashSet<nint>([searchHwnd]),
+                QueryFocus: new SearchLauncherQueryFocus(searchHwnd),
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>([searchHwnd]));
+            var snapActionOnly = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(), new HashSet<nint>([searchHwnd]),
+                QueryFocus: null, ResultReadyWindowHandle: null,
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>());
+            var snapResult = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(), new HashSet<nint>([searchHwnd]),
+                QueryFocus: null, ResultReadyWindowHandle: searchHwnd,
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>([searchHwnd]));
+
+            // (a) continuingQuery `press down` while Search is still visible & Notepad stole focus -> BLOCKED!
+            int roundA = 0;
+            int probeA = 0;
+            int downSentA = 0;
+            var desktopA = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusQuery,
+                FocusGen = 30
+            };
+            desktopA.CustomSearchSnapshot = () =>
+            {
+                int n = Interlocked.Increment(ref probeA);
+                if (roundA == 1)
+                    return n == 1 ? (true, snapEmpty) : (true, snapQuery);
+                // Round 2: Search is STILL visible in background while Notepad owns foreground!
+                return (true, snapActionOnly with { ExternalEditableFocusDetected = true });
+            };
+            desktopA.OnExecute = cmd => { if (cmd.Action is PressKeysAction { Key: "down" }) downSentA++; };
+            var modelA = new SteeringTestModel(
+                (_, _) => { roundA = 1; return Task.FromResult("hotkey search\ntext Calc\n"); },
+                (_, _) => { roundA = 2; return Task.FromResult("press down\n"); },
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionA = CreateSession(modelA, desktopA, captureOnStart: true);
+            _ = await sessionA.SubmitTurnAsync("Continuing query external steal", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool continuingArrowBlocked = downSentA == 0;
+
+            // (b) Repeated `press down 2` after search_not_query_ready -> BLOCKED!
+            int roundB = 0;
+            int probeB = 0;
+            int down2Sent = 0;
+            var desktopB = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusQuery,
+                FocusGen = 31
+            };
+            desktopB.CustomSearchSnapshot = () =>
+            {
+                int n = Interlocked.Increment(ref probeB);
+                if (roundB == 1)
+                    return n == 1 ? (true, snapEmpty) : (n == 2 ? (true, snapQuery) : (true, snapActionOnly));
+                return (true, snapResult);
+            };
+            desktopB.OnExecute = cmd => { if (cmd.Action is PressKeysAction { Key: "down" }) down2Sent++; };
+            var modelB = new SteeringTestModel(
+                (_, _) => { roundB = 1; return Task.FromResult("hotkey search\ntext Calc\ntext Fail\n"); },
+                (_, _) => { roundB = 2; return Task.FromResult("press down 2\n"); },
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionB = CreateSession(modelB, desktopB, captureOnStart: true);
+            _ = await sessionB.SubmitTurnAsync("Repeated down after loss", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool repeatedArrowBlocked = down2Sent == 0;
+
+            // (c) Cold Win+S launch: probe 1 sees ExternalEditableFocusDetected (Notepad still foreground), probe 2 sees QueryReady -> succeeds!
+            int probeC = 0;
+            bool textTypedCold = false;
+            var desktopC = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusQuery,
+                FocusGen = 32
+            };
+            desktopC.CustomSearchSnapshot = () =>
+            {
+                int n = Interlocked.Increment(ref probeC);
+                if (n == 1) return (true, snapEmpty with { ExternalEditableFocusDetected = true }); // pre-hotkey (Notepad)
+                if (n == 2) return (true, snapEmpty with { ExternalEditableFocusDetected = true }); // attempt 0 (Notepad still foreground!)
+                return (true, snapQuery);                                                            // attempt 1 (SearchHost activated!)
+            };
+            desktopC.OnExecuteFocusedKey = (cmd, hwnd) =>
+            {
+                if (cmd.Action is TextAction && hwnd == searchHwnd) textTypedCold = true;
+                return ToolExecutionResult.Success("{\"ok\":true}");
+            };
+            var modelC = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\ntext Notepad\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionC = CreateSession(modelC, desktopC, captureOnStart: true);
+            var repC = await sessionC.SubmitTurnAsync("Cold Win+S async activation", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool coldPollSucceeded = repC.Completed && textTypedCold;
+
+            // (d) FocusGeneration drift mid-reprobe (during sleep between ActionOnly probe 1 and ResultReady probe 2) -> REJECTED!
+            int roundD = 0;
+            int probeD = 0;
+            int r2ProbeD = 0;
+            int returnSentD = 0;
+            var desktopD = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusQuery,
+                FocusGen = 40
+            };
+            desktopD.CustomSearchSnapshot = () =>
+            {
+                int n = Interlocked.Increment(ref probeD);
+                if (roundD == 1)
+                    return n == 1 ? (true, snapEmpty) : (n == 2 ? (true, snapQuery) : (true, snapActionOnly));
+                if (roundD == 2)
+                {
+                    if (Interlocked.Increment(ref r2ProbeD) == 1)
+                    {
+                        // Simulate A -> External -> A focus bounce during the 20ms re-probe window!
+                        desktopD.FocusGen = 42;
+                        return (true, snapActionOnly);
+                    }
+                    desktopD.CurrentFocus = searchFocusList;
+                    return (true, snapResult);
+                }
+                return (true, snapResult);
+            };
+            desktopD.OnExecute = cmd => { if (cmd.Action is PressKeysAction { Key: "return" }) returnSentD++; };
+            var modelD = new SteeringTestModel(
+                (_, _) => { roundD = 1; return Task.FromResult("hotkey search\ntext Notes\ntext Fail\n"); },
+                (_, _) => { roundD = 2; return Task.FromResult("press return\n"); },
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionD = CreateSession(modelD, desktopD, captureOnStart: true);
+            _ = await sessionD.SubmitTurnAsync("Mid-reprobe focus bounce", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool midReprobeDriftBlocked = returnSentD == 0;
+
+            // (e) Self-healed `press tab` keeps Search ownership so subsequent `press return` targets Search HWND 9001!
+            int roundE = 0;
+            int probeE = 0;
+            var targetsE = new List<string>();
+            var desktopE = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusQuery,
+                FocusGen = 50
+            };
+            desktopE.CustomSearchSnapshot = () =>
+            {
+                int n = Interlocked.Increment(ref probeE);
+                if (roundE == 1)
+                    return n == 1 ? (true, snapEmpty) : (n == 2 ? (true, snapQuery) : (true, snapActionOnly));
+                desktopE.CurrentFocus = searchFocusList;
+                return (true, snapResult);
+            };
+            desktopE.OnExecuteFocusedKey = (cmd, hwnd) =>
+            {
+                targetsE.Add($"{cmd.RawLine}@{hwnd}");
+                return ToolExecutionResult.Success("{\"ok\":true}");
+            };
+            var modelE = new SteeringTestModel(
+                (_, _) => { roundE = 1; return Task.FromResult("hotkey search\ntext Calc\ntext Fail\n"); },
+                (_, _) => { roundE = 2; return Task.FromResult("press tab\npress return\n"); },
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionE = CreateSession(modelE, desktopE, captureOnStart: true);
+            var repE = await sessionE.SubmitTurnAsync("Self-heal tab then return", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool tabHealPreservedSearch = repE.Completed &&
+                                          targetsE.SequenceEqual(["text Calc@9001", "press tab@9001", "press return@9001"]);
+
+            // (f) Failed `hotkey search` after PartiallyDelivered preserves PartiallyDelivered (never downgrades to NotStarted!)
+            string? secondRevokeDelivery = null;
+            var telF = new SteeringTestTelemetry
+            {
+                OnEvent = (ev, f) =>
+                {
+                    if (ev == "keyboard.target_guard_blocked" && f is not null &&
+                        f.GetValueOrDefault("reason") as string == "search_not_query_ready")
+                    {
+                        secondRevokeDelivery = f.GetValueOrDefault("delivery_state") as string;
+                    }
+                }
+            };
+            var desktopF = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = new LiveFocusIdentity(100, 1001, 1) { KeyboardControl = new(1111, 100, 1) },
+                CustomSearchSnapshot = () => (true, snapEmpty)
+            };
+            desktopF.OnExecute = cmd =>
+            {
+                if (cmd.Action is TextAction)
+                    throw new PartiallyDispatchedOutcomeUnknownException("partial delivery test");
+            };
+            var modelF = new SteeringTestModel(
+                (_, _) => Task.FromResult("text HalfSent\n"),
+                (_, _) => Task.FromResult("hotkey search\ntext Retry\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionF = CreateSession(modelF, desktopF, captureOnStart: true, telemetry: telF);
+            _ = await sessionF.SubmitTurnAsync("No partial downgrade", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool partialPreserved = secondRevokeDelivery == "partially_delivered";
+
+            check(continuingArrowBlocked && repeatedArrowBlocked && coldPollSucceeded &&
+                  midReprobeDriftBlocked && tabHealPreservedSearch && partialPreserved,
+                $"v1.60 R1 P1/P2 hardening: continuingQuery external arrow blocked, repeated arrow blocked, cold Win+S polls through Notepad focus, mid-reprobe gen drift blocked, self-healed tab preserves Search, and partial delivery never downgrades (cont={continuingArrowBlocked}, rep={repeatedArrowBlocked}, cold={coldPollSucceeded}, midDrift={midReprobeDriftBlocked}, tab={tabHealPreservedSearch}, part={partialPreserved}/{secondRevokeDelivery})");
         }
     }
 

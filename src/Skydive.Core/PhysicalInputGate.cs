@@ -297,7 +297,12 @@ public sealed class PhysicalInputGate
                     Since = old.Since,
                     Scope = old.Scope > newer.Scope ? old.Scope : newer.Scope,
                     ResumeAfter = Math.Max(old.ResumeAfter, newer.ResumeAfter),
-                    Reason = !string.IsNullOrEmpty(newer.Reason) ? newer.Reason : old.Reason
+                    // PR #173 R1 P2 #8: Preserve the reason of the broader conflicting scope.
+                    Reason = old.Scope > newer.Scope
+                        ? (!string.IsNullOrEmpty(old.Reason) ? old.Reason : newer.Reason)
+                        : (newer.Scope > old.Scope
+                            ? (!string.IsNullOrEmpty(newer.Reason) ? newer.Reason : old.Reason)
+                            : (!string.IsNullOrEmpty(newer.Reason) ? newer.Reason : old.Reason))
                 };
             }
             return true;
@@ -307,8 +312,11 @@ public sealed class PhysicalInputGate
     private void AdvanceLocked(PhysicalInputScope scope, double now, string reason)
     {
         var previous = _fence;
-        var merged = previous is not null && previous.Scope > scope ? previous.Scope : scope;
-        string mergedReason = !string.IsNullOrEmpty(reason) ? reason : (previous?.Reason ?? string.Empty);
+        bool keptBroaderPrevious = previous is not null && previous.Scope > scope;
+        var merged = keptBroaderPrevious ? previous!.Scope : scope;
+        string mergedReason = keptBroaderPrevious
+            ? (!string.IsNullOrEmpty(previous!.Reason) ? previous.Reason : reason)
+            : (!string.IsNullOrEmpty(reason) ? reason : (previous?.Reason ?? string.Empty));
         _fence = new(++_revision, merged, previous?.Since ?? now, now,
             Math.Max(previous?.ResumeAfter ?? now, now + _quiet.Seconds(scope)), mergedReason);
         Notify();

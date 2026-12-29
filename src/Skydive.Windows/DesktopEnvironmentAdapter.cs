@@ -954,19 +954,44 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         nint fgHwnd = GetForegroundWindow();
         nint fgRoot = fgHwnd != 0 ? GetAncestor(fgHwnd, GA_ROOT) : 0;
         SearchLauncherQueryFocus? queryFocus = null;
+        nint? resultReadyWindowHandle = null;
 
         // PR #173 External Editable Focus Red Line: whenever live Win32 foreground belongs to a DIFFERENT
         // (non-Search, non-Skydive) external application, set ExternalEditableFocusDetected = true so stale
         // or background Search panels NEVER classify as QueryReady or ResultReady (0% WeChat/app leakage).
         bool externalEditableFocusDetected = false;
-        if (fgHwnd != 0 &&
-            GetWindowThreadProcessId(fgHwnd, out int fgPid) != 0 &&
-            fgPid > 0 &&
-            fgPid != Environment.ProcessId)
+        uint fgThreadId = 0;
+        if (fgHwnd != 0)
         {
-            string fgProc = ExternalAppTracker.ResolveProcessName(fgPid);
-            if (!WindowsSearchLauncherProcessNames.Contains(fgProc))
-                externalEditableFocusDetected = true;
+            fgThreadId = GetWindowThreadProcessId(fgHwnd, out int fgPid);
+            if (fgThreadId != 0 && fgPid > 0 && fgPid != Environment.ProcessId)
+            {
+                string fgProc = ExternalAppTracker.ResolveProcessName(fgPid);
+                if (!WindowsSearchLauncherProcessNames.Contains(fgProc))
+                    externalEditableFocusDetected = true;
+            }
+        }
+
+        // PR #173 R1 P1 #4: Require positive Win32 keyboard route via ActionGate.TryCaptureKeyboardControl
+        // for live SearchHost focus classification (unknown/menu/null-focus falls back to ActionOnly),
+        // and classify known list-control classes as ResultReadyWindowHandle instead of QueryFocus.
+        bool hasValidSearchKeyboardRoute = false;
+        bool focusedControlIsResultList = false;
+        if (!externalEditableFocusDetected && fgHwnd != 0 && fgThreadId != 0 &&
+            ActionGate.TryCaptureKeyboardControl(fgHwnd, fgThreadId, out KeyboardControlIdentity kbdCtrl))
+        {
+            hasValidSearchKeyboardRoute = true;
+            var clsBuf = new System.Text.StringBuilder(64);
+            if (GetClassNameW(kbdCtrl.Handle, clsBuf, clsBuf.Capacity) > 0)
+            {
+                string ctrlClass = clsBuf.ToString();
+                if (ctrlClass.Equals("SysListView32", StringComparison.OrdinalIgnoreCase) ||
+                    ctrlClass.Equals("ListBox", StringComparison.OrdinalIgnoreCase) ||
+                    ctrlClass.Contains("ListView", StringComparison.OrdinalIgnoreCase))
+                {
+                    focusedControlIsResultList = true;
+                }
+            }
         }
 
         bool ok = EnumWindows((hwnd, _) =>
@@ -979,18 +1004,24 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
                 else
                     overlay.Add(match.Handle);
 
-                if (bounds.Width >= SearchLauncherWindowSnapshot.MinFullSizePanelWidth &&
-                    bounds.Height >= SearchLauncherWindowSnapshot.MinFullSizePanelHeight)
-                {
+                bool isFullSize = bounds.Width >= SearchLauncherWindowSnapshot.MinFullSizePanelWidth &&
+                                  bounds.Height >= SearchLauncherWindowSnapshot.MinFullSizePanelHeight;
+                if (isFullSize)
                     fullSizePanels.Add(match.Handle);
-                }
 
                 if (!externalEditableFocusDetected &&
-                    queryFocus is null &&
+                    hasValidSearchKeyboardRoute &&
                     IsDedicatedSearchQueryProcess(procName) &&
                     IsForegroundMatchForSearchLauncher(match.Handle, fgHwnd, fgRoot))
                 {
-                    queryFocus = new SearchLauncherQueryFocus(match.Handle);
+                    if (focusedControlIsResultList && isFullSize)
+                    {
+                        resultReadyWindowHandle ??= match.Handle;
+                    }
+                    else if (!focusedControlIsResultList && queryFocus is null)
+                    {
+                        queryFocus = new SearchLauncherQueryFocus(match.Handle);
+                    }
                 }
             }
             return true;
@@ -1003,7 +1034,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
             classic,
             overlay,
             queryFocus,
-            ResultReadyWindowHandle: null,
+            ResultReadyWindowHandle: resultReadyWindowHandle,
             FullSizeSearchPanelWindowHandles: fullSizePanels,
             ExternalEditableFocusDetected: externalEditableFocusDetected);
     }
@@ -1052,6 +1083,9 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetAncestor(nint hwnd, uint gaFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(nint hwnd, System.Text.StringBuilder className, int maxCount);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool IsWindowVisible(nint hwnd);

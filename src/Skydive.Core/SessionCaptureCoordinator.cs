@@ -486,6 +486,31 @@ public sealed class SessionCaptureCoordinator
     /// eligible for <see cref="SearchReadinessRequirement.QueryOrResultReady"/> (macOS PR #173).
     /// Rejects modified chords (<c>ctrl+enter</c>, <c>shift+tab</c>), <c>hold</c>, and repeated presses (<c>repeat &gt; 1</c>).
     /// </summary>
+    /// <summary>
+    /// Any keyboard navigation/selection/submit key (including repeated or modified presses and non-mouse holds)
+    /// that must remain withheld while <c>keyboardFocusLoss</c> is active — strictly broader than
+    /// <see cref="IsSearchSubmitOrSelectionKey"/> which gates ResultReady/self-heal eligibility (PR #173 R1 P1 #2).
+    /// </summary>
+    public static bool IsKeyboardSelectionOrNavigationKey(WireAction action) => action switch
+    {
+        PressKeysAction press => (press.Key ?? string.Empty).Trim().ToLowerInvariant() is
+            "return" or "enter" or "up" or "up_arrow" or "arrow_up" or "arrowup"
+            or "down" or "down_arrow" or "arrow_down" or "arrowdown"
+            or "left" or "left_arrow" or "arrow_left" or "arrowleft"
+            or "right" or "right_arrow" or "arrow_right" or "arrowright"
+            or "tab" or "home" or "end" or "pageup" or "page_up" or "pagedown" or "page_down" or "space",
+        HoldAction hold => !VirtualCursorSessionController.IsMouseHoldTarget(hold.Target),
+        _ => false
+    };
+
+    public static bool IsArrowKeyPress(WireAction action) =>
+        action is PressKeysAction press &&
+        (press.Key ?? string.Empty).Trim().ToLowerInvariant() is
+            "up" or "up_arrow" or "arrow_up" or "arrowup"
+            or "down" or "down_arrow" or "arrow_down" or "arrowdown"
+            or "left" or "left_arrow" or "arrow_left" or "arrowleft"
+            or "right" or "right_arrow" or "arrow_right" or "arrow_right" or "arrowright";
+
     public static bool IsSearchSubmitOrSelectionKey(WireAction action, IReadOnlyList<string> heldInputs)
     {
         if (action is not PressKeysAction press || press.Repeat != 1 || HasAnyHeldModifier(heldInputs))
@@ -1604,43 +1629,52 @@ public sealed class SessionCaptureCoordinator
 
                     latestState = ClassifySearchOverlay(current, sameTurnQueryDeliveredWindowHandle);
                     if (current.ExternalEditableFocusDetected)
-                        return new SearchLauncherVerificationResult(false, latestState, null, 0, current);
-
-                    SearchLauncherWindowSnapshot? effectivePre = preHotkeySnapshot is not null
-                        ? new SearchLauncherWindowSnapshot(preHotkeySnapshot.ClassicWindowHandles, remainingPreOverlay!)
-                        : null;
-
-                    if (latestState == SearchOverlayState.QueryReady &&
-                        IsSearchLauncherVisibleAfterHotkey(effectivePre, current))
                     {
-                        nint targetHwnd = current.QueryFocus?.WindowHandle ?? 0;
-                        if (!requireQueryFocus || targetHwnd != 0)
-                        {
-                            return new SearchLauncherVerificationResult(
-                                true, SearchOverlayState.QueryReady, current.QueryFocus, targetHwnd, current);
-                        }
+                        // PR #173 R1 P1 #5: On a cold Win+S launch, the original foreground app (e.g. Notepad)
+                        // may remain foreground for 50-150ms while SearchHost activates asynchronously.
+                        // NEVER authorize dispatch while ExternalEditableFocusDetected is true, but allow the
+                        // bounded startup poll budget to continue until Search takes focus or timeout expires!
+                        if (attempt >= maxIntervals)
+                            return new SearchLauncherVerificationResult(false, latestState, null, 0, current);
                     }
-                    else if (latestState == SearchOverlayState.ResultReady &&
-                             requirement == SearchReadinessRequirement.QueryOrResultReady)
+                    else
                     {
-                        nint targetHwnd = ResolveSearchTargetWindowHandle(current, SearchOverlayState.ResultReady, sameTurnQueryDeliveredWindowHandle);
-                        if (targetHwnd != 0 &&
-                            (effectivePre is not null || sameTurnQueryDeliveredWindowHandle == targetHwnd))
+                        SearchLauncherWindowSnapshot? effectivePre = preHotkeySnapshot is not null
+                            ? new SearchLauncherWindowSnapshot(preHotkeySnapshot.ClassicWindowHandles, remainingPreOverlay!)
+                            : null;
+
+                        if (latestState == SearchOverlayState.QueryReady &&
+                            IsSearchLauncherVisibleAfterHotkey(effectivePre, current))
                         {
-                            return new SearchLauncherVerificationResult(
-                                true, SearchOverlayState.ResultReady, QueryFocus: null, TargetWindowHandle: targetHwnd, LatestSnapshot: current);
+                            nint targetHwnd = current.QueryFocus?.WindowHandle ?? 0;
+                            if (!requireQueryFocus || targetHwnd != 0)
+                            {
+                                return new SearchLauncherVerificationResult(
+                                    true, SearchOverlayState.QueryReady, current.QueryFocus, targetHwnd, current);
+                            }
                         }
-                    }
-                    else if (!requireQueryFocus &&
-                             latestState != SearchOverlayState.Closed &&
-                             requirement == SearchReadinessRequirement.QueryReady &&
-                             current.QueryFocus is null &&
-                             current.ResultReadyWindowHandle is null &&
-                             IsSearchLauncherVisibleAfterHotkey(effectivePre, current))
-                    {
-                        // Preserve legacy non-input-observed classic/new-overlay visibility check when QueryFocus wasn't required.
-                        return new SearchLauncherVerificationResult(
-                            true, latestState, current.QueryFocus, 0, current);
+                        else if (latestState == SearchOverlayState.ResultReady &&
+                                 requirement == SearchReadinessRequirement.QueryOrResultReady)
+                        {
+                            nint targetHwnd = ResolveSearchTargetWindowHandle(current, SearchOverlayState.ResultReady, sameTurnQueryDeliveredWindowHandle);
+                            if (targetHwnd != 0 &&
+                                (effectivePre is not null || sameTurnQueryDeliveredWindowHandle == targetHwnd))
+                            {
+                                return new SearchLauncherVerificationResult(
+                                    true, SearchOverlayState.ResultReady, QueryFocus: null, TargetWindowHandle: targetHwnd, LatestSnapshot: current);
+                            }
+                        }
+                        else if (!requireQueryFocus &&
+                                 latestState != SearchOverlayState.Closed &&
+                                 requirement == SearchReadinessRequirement.QueryReady &&
+                                 current.QueryFocus is null &&
+                                 current.ResultReadyWindowHandle is null &&
+                                 IsSearchLauncherVisibleAfterHotkey(effectivePre, current))
+                        {
+                            // Preserve legacy non-input-observed classic/new-overlay visibility check when QueryFocus wasn't required.
+                            return new SearchLauncherVerificationResult(
+                                true, latestState, current.QueryFocus, 0, current);
+                        }
                     }
                 }
 
