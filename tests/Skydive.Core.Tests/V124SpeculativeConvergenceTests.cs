@@ -32,6 +32,7 @@ public static class V124SpeculativeConvergenceTests
         await TestRound1P0ConfigChangeLiveFailureAndReplayBlockRegressionsAsync(check);
         await TestRound1P1FocusBounceCommitErrorAndAuthoritativeEmptyPartialAsync(check);
         await TestRound2LiveFailedOutcomeMuteAbortAndRetractedPartialSnapshotAsync(check);
+        await TestPushToTalkBrakeDuringPromotionAsync(check);
     }
 
     private static void TestNineCaseStrictDiffKindAndEmptyNullReturn(Action<bool, string> check)
@@ -619,11 +620,52 @@ public static class V124SpeculativeConvergenceTests
 
     // MARK: - Helpers
 
+    private static async Task TestPushToTalkBrakeDuringPromotionAsync(Action<bool, string> check)
+    {
+        int requests = 0;
+        using var terra = new TerraResponsesClient(FakeConnection, new StubHandler((_, _) =>
+            Interlocked.Increment(ref requests) == 1 ? StaticSse("ptt_1", "press return\n") : StaticSse("ptt_2", "done\n")));
+        var desktop = new TestDesktop();
+        AgentSession? owner = null;
+        var model = new PromoteMutatingWrapper(terra, () => owner!.OnVoiceSpeechStarted("stop"));
+        using var session = CreateSession(model, desktop, new RecordingTelemetry(), pushToTalk: true);
+        owner = session;
+        var near = new SpeechUtteranceMetrics(0.06, 0.03, 350, 15);
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("request", true);
+        session.OnVoicePartialTranscript("发送这封邮件", "request", near, identityVerified: true);
+        session.OnVoiceSpeechStopped(near, "request", "发送这封邮件");
+        await WaitUntilAsync(() => Volatile.Read(ref requests) == 1);
+        var work = session.HandleVoiceFinalTranscriptAsync("发送这封邮件", near, "request");
+        await WaitUntilAsync(() => session.ActiveExecutionPermitForTesting?.IsHeld == true || work.IsCompleted);
+        bool blocked = model.ConfirmCalled && session.ActiveVoiceHoldCount == 1;
+        await session.HandleVoiceFinalTranscriptAsync("别发", near, "stop");
+        var result = await work.WaitAsync(TimeSpan.FromSeconds(3));
+        check(blocked && result is { Interrupted: true } && desktop.ExecutedTools.Count == 0,
+            $"A PTT brake starting during promotion stops only its adopted turn before Return (held={blocked}, actions={desktop.ExecutedTools.Count})");
+
+        using var secondTerra = new TerraResponsesClient(FakeConnection, new StubHandler((_, _) => StaticSse("ptt_done", "done\n")));
+        AgentSession? secondOwner = null;
+        var natural = new PromoteMutatingWrapper(secondTerra, () => secondOwner!.OnVoiceSpeechStarted("next", true));
+        using var next = CreateSession(natural, new TestDesktop(), new RecordingTelemetry(), pushToTalk: true);
+        secondOwner = next;
+        next.OnVoiceSessionStarted();
+        next.OnVoiceSpeechStarted("question", true);
+        next.OnVoicePartialTranscript("打开日历", "question", near, identityVerified: true);
+        next.OnVoiceSpeechStopped(near, "question", "打开日历");
+        await WaitUntilAsync(() => next.HasPendingSpeculativeTurnForTesting);
+        var done = await next.HandleVoiceFinalTranscriptAsync("打开日历", near, "question");
+        var followUp = await next.HandleVoiceFinalTranscriptAsync("查看明天的日程", near, "next");
+        check(natural.ConfirmCalled && done is { Completed: true } && followUp is { Completed: true } &&
+              next.ActiveVoiceHoldCount == 0, "Held speech beginning during promotion survives natural completion of that exact turn");
+    }
+
     private static AgentSession CreateSession(
         IAgentModelClient model,
         IDesktopEnvironment desktop,
         ITelemetrySink telemetry,
-        Func<DateTimeOffset>? clock = null) =>
+        Func<DateTimeOffset>? clock = null,
+        bool pushToTalk = false) =>
         new(
             model,
             SkydiveWireProtocol.Default,
@@ -635,6 +677,7 @@ public static class V124SpeculativeConvergenceTests
             new AgentSessionOptions
             {
                 EnableInterCommandPacing = false,
+                PushToTalkEnabled = pushToTalk,
                 SpeculativePartialAsrEnabled = true,
                 VadMinUtterancePeakRms = 0.015
             }, clock: clock);

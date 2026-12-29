@@ -1321,6 +1321,7 @@ public sealed partial class AgentSession : IDisposable
         bool rejectedOnlyForClearRevision = false;
         bool rejectedNonPromoted = false;
         CancellationTokenSource? retiredWatchdog = null;
+        List<CancellationTokenSource>? retiredVoiceTimers = null;
         // Publish the turn and retire the speech it replaces together, before any
         // prewarm cancellation callbacks can deliver the next onset or Final.
         lock (_voiceStateGate)
@@ -1497,6 +1498,8 @@ public sealed partial class AgentSession : IDisposable
             {
                 StartedDesktopClearRevision = CurrentDesktopClearRevision
             };
+            if (_options.PushToTalkEnabled && _voiceHolds.Count > 0)
+                retiredVoiceTimers = TransferPushToTalkHoldsLocked(promotedSpeculative?.PromotionTaskId ?? ownedPromotionTaskId, nextEpoch);
             _focusDriftedDuringVoiceHold = false;
             if (_voiceHolds.Count > 0)
             {
@@ -1524,6 +1527,9 @@ public sealed partial class AgentSession : IDisposable
             }
         }
         TryCancel(retiredWatchdog);
+        if (retiredVoiceTimers is not null)
+            foreach (var timer in retiredVoiceTimers)
+                TryCancel(timer);
         ExecutionPermit.ResumeWaiters(previousPermitWaiters);
 
         if (rejectedNonPromoted)

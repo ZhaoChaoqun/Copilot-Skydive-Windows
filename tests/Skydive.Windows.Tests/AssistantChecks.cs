@@ -88,6 +88,11 @@ internal static class AssistantChecks
         try
         {
             Check(logins == 0 && recordings == 0 && handler.Bodies.Count == 0, "Launch does not sign in or listen");
+            pane.RequiresPushToTalk = true;
+            await pane.ToggleVoiceAsync().WaitAsync(limit);
+            Check(!pane.VoiceActive && recordings == 0 && logins == 0 && pane.Status.Text.Contains("按住说话"),
+                "The full panel never falls back to automatic voice submission when PTT is required");
+            pane.RequiresPushToTalk = false;
             pane.Question.Text = "text-only";
             await pane.SendAsync().WaitAsync(limit);
             Check(logins == 1 && recordings == 0 && pane.History.Items.Count == 1 &&

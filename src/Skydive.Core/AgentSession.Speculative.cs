@@ -18,7 +18,12 @@ public sealed partial class AgentSession
         OnsetBound = 1 << 5
     }
 
-    private readonly record struct PushToTalkOnset(bool Held, long Epoch);
+    private sealed class PushToTalkOnset(bool held, long epoch, ulong? promotionId)
+    {
+        public bool Held { get; } = held;
+        public long Epoch { get; set; } = epoch;
+        public ulong? PromotionId { get; set; } = promotionId;
+    }
 
     private sealed class VoiceUtteranceLedger
     {
@@ -581,8 +586,37 @@ public sealed partial class AgentSession
     {
         if (!_options.PushToTalkEnabled)
             return true;
+        lock (_turnControlGate)
         lock (_speculativeGate)
-            return _voiceUtteranceLedger.Onset(uid)?.Held == true;
+            return _voiceUtteranceLedger.Onset(uid) is { Held: true } onset && OwnsOnsetLocked(onset);
+    }
+
+    // A promotion can become an adopted turn between speech onset and the brake.
+    // Only that exact promotion (including its formal fallback) may inherit the hold.
+    private bool OwnsOnsetLocked(PushToTalkOnset onset) =>
+        onset.PromotionId is { } id ? IsSpeculativePromotionTaskCurrent(id) : TurnEpoch == onset.Epoch;
+
+    private List<CancellationTokenSource>? TransferPushToTalkHoldsLocked(ulong? adopting, long nextEpoch)
+    {
+        List<CancellationTokenSource>? timers = null;
+        lock (_speculativeGate)
+        {
+            foreach (var (uid, timer) in _voiceHolds)
+            {
+                if (_voiceUtteranceLedger.Onset(uid) is not { } onset)
+                    continue;
+                if (adopting.HasValue && onset.PromotionId == adopting)
+                {
+                    onset.Epoch = nextEpoch;
+                    onset.PromotionId = null;
+                    continue;
+                }
+                _voiceUtteranceLedger.Insert(uid, VoiceUtteranceFlags.Resolved);
+                _voiceHolds.Remove(uid);
+                (timers ??= []).Add(timer);
+            }
+        }
+        return timers;
     }
 
     // An unheld utterance may only stop the turn it actually interrupted. Never put a
@@ -607,25 +641,23 @@ public sealed partial class AgentSession
         }
         if (onset is null)
             return true;
-        if (onset.Value.Held)
+        if (onset.Held && (IsVoiceCommandAdmitted(uid) ||
+            (final && MatchPartialBrake(uid, uid, consume: false))))
             return false;
 
         bool brake = CreateVoiceRouter().Policy.AllowsBasePeak(metrics?.PeakRms) &&
             (ActiveTurnBargeInGuard.IsStandaloneBrake(text) || VoiceRouter.ClassifySteering(text) == SteeringFragment.Redirect);
         if (!final && !brake)
             return true;
-        MarkUtteranceResolved(uid);
-        if (brake && RevokePermitAndDetachBrakingHold(uid,
+        long? brakingEpoch = brake ? RevokePermitAndDetachBrakingHold(uid,
                 () => Volatile.Read(ref _voiceSessionGeneration) == generation && !IsVoiceMutedNow &&
-                      (entryStillValid is null || entryStillValid()) && (_activeTurn is not null || IsPromotingSpeculative),
-                onset.Value.Epoch) is { } epoch)
-        {
+                      (entryStillValid is null || entryStillValid()) && OwnsOnsetLocked(onset) &&
+                      (_activeTurn is not null || IsPromotingSpeculative)) : null;
+        MarkUtteranceResolved(uid);
+        if (brakingEpoch is { } epoch)
             _ = InterruptInternalAsync("voice_ptt_brake", discardSpeechHolds: false, expectedTurnEpoch: epoch);
-        }
         else
-        {
             ReleaseVoiceHold(uid);
-        }
         return true;
     }
 
@@ -648,19 +680,20 @@ public sealed partial class AgentSession
             {
                 if (incomingCleanUid is null)
                     return null;
+                lock (_turnControlGate)
                 lock (_speculativeGate)
                 {
+                    ulong? promotion = _activeTurn is null && _isPromotingSpeculative ? _speculativePromotionTaskId : null;
                     if (!_voiceUtteranceLedger.Insert(incomingCleanUid, VoiceUtteranceFlags.OnsetBound,
-                            new PushToTalkOnset(pushToTalkHeld, TurnEpoch)))
+                            new PushToTalkOnset(pushToTalkHeld, TurnEpoch, promotion)))
                         return null;
                 }
+                // Publish the hold before releasing the same voice lock used for turn adoption.
+                // Even an unheld utterance may be an urgent brake.
+                if (HasActiveTurn || IsPromotingSpeculative)
+                    HoldVoiceCommit(incomingCleanUid, 90, requireVoiceSessionActive: true);
                 if (!pushToTalkHeld)
-                {
-                    // Keep Windows' commit barrier until this speech is known not to be a brake.
-                    if (HasActiveTurn || IsPromotingSpeculative)
-                        HoldVoiceCommit(incomingCleanUid, 90, requireVoiceSessionActive: true);
                     return null;
-                }
             }
             _hasAnonymousPartialBrake = false;
             watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
@@ -720,7 +753,7 @@ public sealed partial class AgentSession
             }
         }
 
-        if (shouldHoldCommit && !string.IsNullOrEmpty(assignedTelemetryUid))
+        if (shouldHoldCommit && !_options.PushToTalkEnabled && !string.IsNullOrEmpty(assignedTelemetryUid))
             HoldVoiceCommit(assignedTelemetryUid, timeoutSeconds: 90.0, requireVoiceSessionActive: true);
 
         if (!string.IsNullOrEmpty(assignedTelemetryUid))
@@ -1168,9 +1201,11 @@ public sealed partial class AgentSession
         });
 
         // PR #111 Round-1 P1 #6: Explicit empty string "" is authoritative empty (retracted partial) — ONLY null falls back!
-        string effectivePartial = !_options.PushToTalkEnabled && authoritativePartial is not null
+        string effectivePartial = authoritativePartial is not null
             ? authoritativePartial.Trim()
             : currentPartial.Trim();
+        if (_options.PushToTalkEnabled && !string.Equals(effectivePartial, currentPartial.Trim(), StringComparison.Ordinal))
+            effectivePartial = string.Empty;
         _transcriptFeedback.ShowTranscribing(effectivePartial.Length > 0 ? effectivePartial : currentPartial);
         ArmSpeechStoppedWatchdog();
 

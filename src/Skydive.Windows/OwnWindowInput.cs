@@ -18,17 +18,21 @@ internal sealed class OwnWindowInput
     {
         int mask = key switch
         {
-            0x11 or 0xa2 or 0xa3 => 1,
-            0x12 or 0xa4 or 0xa5 => 2,
-            (int)GlobalHotKeyManager.VkSpace => 4,
+            0x11 => 1,
+            0x12 => 2,
+            0xa2 => 4,
+            0xa3 => 8,
+            0xa4 => 16,
+            0xa5 => 32,
+            (int)GlobalHotKeyManager.VkSpace => 64,
             _ => 0
         };
         if (mask == 0)
             return;
-        if (injected && !up)
-            Interlocked.Or(ref _injectedVoiceKeys, mask);
-        else
+        if (up)
             Interlocked.And(ref _injectedVoiceKeys, ~mask);
+        else if (injected)
+            Interlocked.Or(ref _injectedVoiceKeys, mask);
     }
 
     internal bool OwnsCtrlAltShortcut(int key) => HotKeys is { } active && key switch

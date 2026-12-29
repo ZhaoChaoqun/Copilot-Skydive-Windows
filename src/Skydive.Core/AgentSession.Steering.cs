@@ -551,8 +551,11 @@ public sealed partial class AgentSession
         // PR #120 Round-1 P0 #1 + P1 #4 + PR #129 R6 P1 #2: Synchronously revoke permit FIRST to capture the exact
         // brakingEpoch of turn A, then bind brakingEpoch onto PendingPartialBrake so a late revised Final can NEVER
         // steer or preempt a replacement turn B that started afterward!
-        long? brakingEpoch = RevokePermitAndDetachBrakingHold(normUid);
-        RecordPartialBrake(normUid, normItem, brakingEpoch ?? TurnEpoch);
+        long? brakingEpoch = RevokePermitAndDetachBrakingHold(normUid,
+            _options.PushToTalkEnabled ? () => IsVoiceCommandAdmitted(normUid) : null);
+        if (brakingEpoch is null)
+            return;
+        RecordPartialBrake(normUid, normItem, brakingEpoch.Value);
 
         _telemetry.RecordEvent("voice.partial_brake", Snapshot.TurnId, new Dictionary<string, object?>
         {

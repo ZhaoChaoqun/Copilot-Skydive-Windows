@@ -1050,6 +1050,28 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 "Only an onset-held approval bound to the visible review releases its one action");
         }
 
+        var oldEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replacement = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var turns = new SteeringTestModel(
+            async (_, ct) => { oldEntered.SetResult(); await Task.Delay(Timeout.Infinite, ct); return "done\n"; },
+            async (_, ct) => { replacement.SetResult(); await finish.Task.WaitAsync(ct); return "done\n"; });
+        using (var session = CreateSession(turns, new SteeringTestDesktop(), ptt: true))
+        {
+            session.OnVoiceSessionStarted();
+            var prior = session.SubmitTurnAsync("first draft", false);
+            await oldEntered.Task.WaitAsync(timeout);
+            session.OnVoiceSpeechStarted("prior-held", true);
+            var current = session.SubmitTurnAsync("second draft", false);
+            await replacement.Task.WaitAsync(timeout);
+            bool retired = !session.IsVoiceCommandAdmitted("prior-held") && session.ActiveVoiceHoldCount == 0;
+            session.OnVoicePartialTranscript("停", "prior-held", near, identityVerified: true);
+            await session.HandleVoiceFinalTranscriptAsync("别发", near, "prior-held");
+            finish.SetResult();
+            check(retired && (await prior.WaitAsync(timeout)).Interrupted && (await current.WaitAsync(timeout)).Completed,
+                "An onset held on the previous task cannot brake or steer a replacement task");
+        }
+
         foreach (bool partial in new[] { false, true })
         {
             var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

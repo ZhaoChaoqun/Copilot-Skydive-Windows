@@ -116,6 +116,8 @@ internal static class DesktopAgentChecks
             "A released key grants no new onset; repeating the voice shortcut never toggles off a PTT session");
         var keys = new OwnWindowInput();
         keys.ObserveVoiceShortcutKey(0xa2, up: false, injected: true);
+        keys.ObserveVoiceShortcutKey(0xa3, up: false, injected: false);
+        keys.ObserveVoiceShortcutKey(0xa3, up: true, injected: false);
         keys.ObserveVoiceShortcutKey(0x20, up: false, injected: false);
         bool blockedChord = !gesture.HeldAtOnset(keys.InjectedVoiceKeyDown);
         keys.ObserveVoiceShortcutKey(0xa2, up: true, injected: true);
