@@ -742,23 +742,34 @@ public sealed partial class PersistentVoiceClient : IDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ct.ThrowIfCancellationRequested();
+        bool manual = _turnDetectionMode == AzureTurnDetectionMode.ManualCommit;
+        if (manual && (_outboundSenderOverride is null || IsRunning))
+            throw new InvalidOperationException("Manual direct input requires a dedicated, caller-supplied transcription sender.");
         Interlocked.Exchange(ref _stopped, 0);
 
+        ulong generation;
         List<CancellationTokenSource>? toCancel = null;
         List<(string Uid, SpeechDiscardReason Reason)>? connectDiscards = null;
         lock (_stateLock)
         {
             ClearCommitTrackingStateLocked(ref toCancel, ref connectDiscards, SpeechDiscardReason.Disconnected);
             CancelStallReconnectLocked(ref toCancel);
-            _ = AllocateConnectionGenerationLocked();
+            generation = AllocateConnectionGenerationLocked();
             _serverVadSpeechActive = false;
             _turnDetector.Reset();
+            if (manual)
+                CancelDirectDormancyTimerLocked();
         }
+        if (manual)
+            SetConnectionState(VoiceConnectionState.Connecting, expectedConnection: generation);
         CancelAllCts(toCancel);
         EmitDiscards(connectDiscards);
 
-        SetConnectionState(VoiceConnectionState.Connecting);
+        if (!manual)
+            SetConnectionState(VoiceConnectionState.Connecting);
         Interlocked.Increment(ref _connectCount);
+        if (manual)
+            return SendManualSessionUpdateAsync(generation, recovery: false, ct);
         string sessionUpdateJson = BuildSessionUpdateJson();
         _outboundSenderOverride?.Invoke(sessionUpdateJson);
         TouchActivity();
@@ -2945,7 +2956,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 {
                     lock (_stateLock)
                     {
-                        if (IsEventGenerationStaleLocked(eventGeneration) || _activeConnectionGeneration is null)
+                        if (IsEventGenerationStaleLocked(eventGeneration) || _activeConnectionGeneration is null ||
+                            _manualUpdateGeneration != _activeConnectionGeneration)
                             return false;
                         manualGeneration = _activeConnectionGeneration;
                     }
@@ -3134,7 +3146,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
             lock (_stateLock)
             {
                 if (IsEventGenerationStaleLocked(eventGeneration) ||
-                    ((IsDirectManualLocked || _hybridVad is { IsDiscardingInterruptedSpeech: true }) && _pendingCommitSlots.Count == 0))
+                    (IsDirectManualLocked && !_pendingCommitSlots.Any(slot => slot.BoundItemId is null || slot.BoundItemId == itemId)) ||
+                    (_hybridVad is { IsDiscardingInterruptedSpeech: true } && _pendingCommitSlots.Count == 0))
                     return false;
                 CommittedTurnContext? boundContext = RecordCommittedItemIdLocked(itemId, ref evictedCts);
 
@@ -3216,7 +3229,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 return false;
             if (IsDirectManualLocked)
             {
-                if (type == TranscriptPrefix + "completed" &&
+                if (type is TranscriptPrefix + "completed" or TranscriptPrefix + "failed" or TranscriptPrefix + "cancelled" &&
                     (eventItemId is null || !_pendingCommitSlots.Any(slot => slot.BoundItemId == eventItemId)))
                     return false;
                 if (_pendingCommitSlots.Count == 0 &&
@@ -4666,7 +4679,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         Task? receiveTaskToWait = null;
         double? delayedReconnectSeconds = null;
         bool triggerImmediateLiveReconnect = false;
-        bool sendDirectSessionUpdate = false;
+        ulong? directUpdateGeneration = null;
 
         lock (_stateLock)
         {
@@ -4753,7 +4766,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     out receiveTaskToWait,
                     out delayedReconnectSeconds,
                     out triggerImmediateLiveReconnect,
-                    out sendDirectSessionUpdate);
+                    out directUpdateGeneration);
             }
         }
 
@@ -4795,8 +4808,13 @@ public sealed partial class PersistentVoiceClient : IDisposable
             }, CancellationToken.None);
         }
 
-        if (sendDirectSessionUpdate && _outboundSenderOverride is not null && Volatile.Read(ref _stopped) == 0)
-            _outboundSenderOverride(BuildSessionUpdateJson());
+        if (directUpdateGeneration is { } updateGeneration && _outboundSenderOverride is not null && Volatile.Read(ref _stopped) == 0)
+        {
+            if (_turnDetectionMode == AzureTurnDetectionMode.ManualCommit)
+                _ = SendManualSessionUpdateAsync(updateGeneration, recovery: true, CancellationToken.None);
+            else
+                _outboundSenderOverride(BuildSessionUpdateJson());
+        }
 
         if (delayedReconnectSeconds is { } waitSec)
             ScheduleStallReconnect(waitSec);
@@ -4817,7 +4835,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         out Task? receiveTaskToWait,
         out double? delayedReconnectSeconds,
         out bool triggerImmediateLiveReconnect,
-        out bool sendDirectSessionUpdate)
+        out ulong? directUpdateGeneration)
     {
         recoveryFields = null;
         socketToClose = null;
@@ -4825,7 +4843,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         receiveTaskToWait = null;
         delayedReconnectSeconds = null;
         triggerImmediateLiveReconnect = false;
-        sendDirectSessionUpdate = false;
+        directUpdateGeneration = null;
 
         // PR #114 Round-1 P1 #4: Mandatory generation isolation on unacknowledged timeout NEVER returns early
         // just because a previous delayed reconnect CTS is still armed!
@@ -4849,7 +4867,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         int timeoutsBeforeRecovery = _consecutiveCommitTimeouts;
 
         CancelDirectDormancyTimerLocked();
-        ResetManualAudioLocked();
+        ResetManualAudioLocked(recovering: true);
         _serverVadSpeechActive = false;
         _activeConnectionGeneration = null;
         socketToClose = _socket;
@@ -4946,7 +4964,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             nextGen = AllocateConnectionGenerationLocked();
             SetConnectionState(VoiceConnectionState.Connecting);
-            sendDirectSessionUpdate = true;
+            directUpdateGeneration = nextGen;
         }
         else
         {
@@ -4995,17 +5013,18 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
                 if (_outboundSenderOverride is not null)
                 {
-                    bool shouldSend = false;
+                    ulong updateGeneration;
                     lock (_stateLock)
                     {
                         if (!ReferenceEquals(_stallReconnectCts, cts) || _connectionGeneration != scheduledFromGen)
                             return;
                         _lastStallRecoveryAt = _nowProvider();
                         Interlocked.Increment(ref _reconnectCount);
-                        _ = AllocateConnectionGenerationLocked();
-                        shouldSend = true;
+                        updateGeneration = AllocateConnectionGenerationLocked();
                     }
-                    if (shouldSend)
+                    if (_turnDetectionMode == AzureTurnDetectionMode.ManualCommit)
+                        await SendManualSessionUpdateAsync(updateGeneration, recovery: true, token).ConfigureAwait(false);
+                    else
                         _outboundSenderOverride(BuildSessionUpdateJson());
                 }
                 else

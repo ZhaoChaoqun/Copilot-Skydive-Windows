@@ -5,7 +5,10 @@ public sealed partial class PersistentVoiceClient
     private byte[]? _manualPrefix;
     private int _manualPrefixBytes;
     private bool _manualAudioSent;
+    private bool _manualClipOpen;
+    private bool _manualAtCapacity;
     private bool _discardManualTail;
+    private ulong? _manualUpdateGeneration;
     private ManualSetupQueue? _manualSetup;
 
     // Connecting callers may reuse their arrays before session.updated. Evict complete
@@ -55,10 +58,13 @@ public sealed partial class PersistentVoiceClient
         }
     }
 
-    private void ResetManualAudioLocked()
+    private void ResetManualAudioLocked(bool recovering = false)
     {
         ResetManualClipLocked();
-        _discardManualTail = false;
+        // The next PCM during automatic recovery is still part of the interrupted
+        // clip, even when its first write was queued behind another commit.
+        _discardManualTail = recovering && (_manualClipOpen || _discardManualTail);
+        _manualClipOpen = false;
         _manualSetup = null;
     }
 
@@ -68,6 +74,7 @@ public sealed partial class PersistentVoiceClient
             Array.Clear(_manualPrefix, 0, _manualPrefixBytes);
         _manualPrefixBytes = 0;
         _manualAudioSent = false;
+        _manualAtCapacity = false;
     }
 
     private byte[]? StageManualAudioLocked(byte[] pcm)
@@ -94,6 +101,38 @@ public sealed partial class PersistentVoiceClient
     private bool IsDirectManualLocked => _turnDetectionMode == AzureTurnDetectionMode.ManualCommit &&
         _activeOutbox is null && _connectionGeneration != 0;
 
+    private async Task SendManualSessionUpdateAsync(ulong generation, bool recovery, CancellationToken ct)
+    {
+        (Task Previous, TaskCompletionSource Gate) slot;
+        lock (_stateLock)
+        {
+            if (_activeConnectionGeneration != generation || Volatile.Read(ref _stopped) != 0)
+                return;
+            slot = ReserveDirectSendSlotLocked();
+        }
+        try
+        {
+            await slot.Previous.ConfigureAwait(false);
+            lock (_stateLock)
+            {
+                if (_activeConnectionGeneration != generation || Volatile.Read(ref _stopped) != 0)
+                    return;
+                _manualUpdateGeneration = generation;
+            }
+            await SendRawJsonDirectAsync(BuildSessionUpdateJson(), ct, generation).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (recovery && (IsDirectTransportFailure(ex) || ex is InvalidOperationException or TimeoutException))
+        {
+            _telemetry.RecordEvent("voice.asr_manual_reconnect_failed", 0,
+                new Dictionary<string, object?> { ["error"] = ex.GetType().Name });
+            TranscriptionErrorReceived?.Invoke("manual_reconnect_failed", "语音重连失败，请重新连接。", null);
+        }
+        finally
+        {
+            slot.Gate.TrySetResult();
+        }
+    }
+
     private Task SendManualAudioAsync(byte[]? pcm, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -104,16 +143,21 @@ public sealed partial class PersistentVoiceClient
         {
             if (Muted || Volatile.Read(ref _stopped) != 0)
                 return Task.CompletedTask;
+            if (_discardManualTail)
+            {
+                if (pcm is null)
+                    _discardManualTail = _manualClipOpen = false;
+                return Task.CompletedTask;
+            }
             if (_activeOutbox is not null || _activeConnectionGeneration is not { } active ||
                 ConnectionState is not (VoiceConnectionState.Connecting or VoiceConnectionState.Ready) ||
                 (_outboundSenderOverride is null && GetOpenSocketLocked() is null))
                 throw new InvalidOperationException("Manual audio requires a direct transcription connection.");
             generation = active;
             epoch = _audioBufferClearEpoch;
-            if (ConnectionState == VoiceConnectionState.Connecting || _manualSetup is not null)
+            _manualClipOpen = pcm is not null;
+            if (ConnectionState == VoiceConnectionState.Connecting || _manualUpdateGeneration != active || _manualSetup is not null)
                 dropped = (_manualSetup ??= new()).Enqueue(pcm);
-            else if (_discardManualTail)
-                _discardManualTail = pcm is not null;
             else
                 slot = ReserveDirectSendSlotLocked();
         }
@@ -186,6 +230,13 @@ public sealed partial class PersistentVoiceClient
                 {
                     if (!OwnsBufferLocked())
                         return;
+                    // There is only one manual writer. Refuse the entire next clip locally
+                    // before its first append rather than evicting an unacknowledged commit.
+                    if (_manualAtCapacity || (!_manualAudioSent && _pendingCommitSlots.Count >= MaxTrackedCommittedItemIds))
+                    {
+                        _manualAtCapacity = true;
+                        return;
+                    }
                     CancelDirectDormancyTimerLocked();
                     double startRms = _hybridVad?.Configuration.EffectiveStartRms ?? HybridVadConfiguration.Default.EffectiveStartRms;
                     if (HybridVoiceActivityDetector.ComputeEnergy(packet).Rms >= startRms)
@@ -210,7 +261,7 @@ public sealed partial class PersistentVoiceClient
             }
 
             int buffered;
-            bool qualified;
+            bool qualified, atCapacity;
             PartialASRShadowSnapshot snapshot;
             string? itemId;
             lock (_stateLock)
@@ -218,12 +269,20 @@ public sealed partial class PersistentVoiceClient
                 if (!OwnsBufferLocked())
                     return;
                 qualified = _manualAudioSent;
+                atCapacity = _manualAtCapacity;
                 buffered = _manualPrefixBytes;
                 ResetManualClipLocked();
                 _activeShadow.CheckPartialStability(now, _activeShadow.WallSilenceMs(now));
                 itemId = _activeShadow.LatestItemId;
                 snapshot = _activeShadow.MakePreCommitSnapshotAndReset();
                 ResetDirectDormancyTimerLocked();
+            }
+            if (atCapacity)
+            {
+                _telemetry.RecordEvent("voice.asr_manual_commit_limit", 0,
+                    new Dictionary<string, object?> { ["max_pending"] = MaxTrackedCommittedItemIds });
+                TranscriptionErrorReceived?.Invoke("manual_commit_limit", "等待识别结果的语音过多，本段未上传。", null);
+                return;
             }
             if (!qualified)
             {
