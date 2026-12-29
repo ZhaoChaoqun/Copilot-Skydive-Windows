@@ -758,16 +758,17 @@ public sealed class SpeakerProfileStore
 
     private enum StoreLoadStatus
     {
-        Missing = 0,
-        Loaded = 1,
-        Failed = 2
+        Unloaded = 0,
+        Missing = 1,
+        Loaded = 2,
+        Failed = 3
     }
 
     private sealed class SharedSpaceState
     {
         public required ISpeakerProfileFileStorage Storage { get; init; }
         public required string EmbeddingSpaceId { get; init; }
-        public StoreLoadStatus LoadStatus { get; set; } = StoreLoadStatus.Missing;
+        public StoreLoadStatus LoadStatus { get; set; } = StoreLoadStatus.Unloaded;
         public ulong LoadedDiskRevision { get; set; }
         public Dictionary<string, DeviceProfileState> Profiles { get; set; } = new(StringComparer.Ordinal);
     }
@@ -1581,7 +1582,7 @@ public sealed class SpeakerProfileStore
         lock (_coordinator.StateLock)
         {
             needsReload = _localLoadFailed ||
-                          _space.LoadStatus == StoreLoadStatus.Failed ||
+                          _space.LoadStatus is StoreLoadStatus.Unloaded or StoreLoadStatus.Failed ||
                           _space.LoadedDiskRevision != _coordinator.DiskRevision;
         }
 
@@ -1591,7 +1592,7 @@ public sealed class SpeakerProfileStore
         lock (_coordinator.StateLock)
         {
             currentGeneration = _coordinator.ProfileGeneration;
-            if (_localLoadFailed || _space.LoadStatus == StoreLoadStatus.Failed)
+            if (_localLoadFailed || _space.LoadStatus is StoreLoadStatus.Unloaded or StoreLoadStatus.Failed)
             {
                 snapshot = new Dictionary<string, DeviceProfileState>(StringComparer.Ordinal);
                 return false;

@@ -889,27 +889,50 @@ internal static class V161SpeakerEmbeddingAndProfileTests
                 cap64Reloaded.GetOwnerPrototypes(AudioDeviceBucket.BuiltInMic).Count == 64 &&
                 !cap64Reloaded.HasLoadFailure;
 
-            // External oversized JSON with 65 valid prototypes MUST fail closed rather than silently dropping #65!
-            string over65Path = Path.Combine(tempDir, "over65.json");
-            var sb65 = new StringBuilder();
-            sb65.Append("{\"schemaVersion\":1,\"embeddingSpaceId\":\"").Append(SpeakerEmbeddingMath.EmbeddingSpaceId)
-                .Append("\",\"updatedAt\":1,\"deviceBuckets\":{\"built_in_mic\":{\"bucketKey\":\"built_in_mic\",\"prototypes\":[");
-            for (int k = 0; k < 65; k++)
+            // External JSON constructed with BOM-free UTF-8: 64-prototype positive control loads cleanly,
+            // while 65-prototype file fails closed on BOTH loadFromDisk:true AND a second loadFromDisk:false instance!
+            static string BuildPrototypePayloadJson(int count)
             {
-                if (k > 0) sb65.Append(',');
-                float[] v = MakeUnitEmbedding(k);
-                sb65.Append("{\"embedding\":").Append(JsonSerializer.Serialize(v)).Append(",\"sampleCount\":1,\"qualityScore\":1,\"updatedAt\":1}");
+                var sb = new StringBuilder();
+                sb.Append("{\"schemaVersion\":1,\"embeddingSpaceId\":\"").Append(SpeakerEmbeddingMath.EmbeddingSpaceId)
+                  .Append("\",\"updatedAt\":1,\"deviceBuckets\":{\"built_in_mic\":{\"bucketKey\":\"built_in_mic\",\"prototypes\":[");
+                for (int k = 0; k < count; k++)
+                {
+                    if (k > 0) sb.Append(',');
+                    float[] v = MakeUnitEmbedding(k);
+                    sb.Append("{\"embedding\":").Append(JsonSerializer.Serialize(v)).Append(",\"sampleCount\":1,\"qualityScore\":1,\"updatedAt\":1}");
+                }
+                sb.Append("]}}}");
+                return sb.ToString();
             }
-            sb65.Append("]}}}");
-            File.WriteAllText(over65Path, sb65.ToString(), Encoding.UTF8);
+
+            var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            string ok64JsonPath = Path.Combine(tempDir, "ok64-raw.json");
+            File.WriteAllText(ok64JsonPath, BuildPrototypePayloadJson(64), utf8NoBom);
+            var ok64RawStore = new SpeakerProfileStore(ok64JsonPath, loadFromDisk: true);
+            bool raw64PositiveControlOk =
+                !ok64RawStore.HasLoadFailure &&
+                ok64RawStore.GetOwnerPrototypes(AudioDeviceBucket.BuiltInMic).Count == 64;
+
+            string over65Path = Path.Combine(tempDir, "over65.json");
+            File.WriteAllText(over65Path, BuildPrototypePayloadJson(65), utf8NoBom);
             var over65Store = new SpeakerProfileStore(over65Path, loadFromDisk: true);
             bool over65SaveBlocked = false;
             try { over65Store.Save(); }
             catch (InvalidOperationException) { over65SaveBlocked = true; }
+
+            // Codex R4 P1: A second loadFromDisk:false instance on the same path MUST verify disk first and refuse to overwrite over65Path!
+            var over65LazyStore = new SpeakerProfileStore(over65Path, loadFromDisk: false);
+            bool over65LazySaveBlocked = false;
+            try { over65LazyStore.Save(); }
+            catch (InvalidOperationException) { over65LazySaveBlocked = true; }
+            bool over65LazyEnrollBlocked = !over65LazyStore.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BluetoothHfp);
             check(
-                cap64RoundTrip && over65Store.HasLoadFailure && !over65Store.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
-                !over65Store.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BluetoothHfp) && over65SaveBlocked,
-                "v1.61 #136: Unified HardMaxPrototypesPerDevice (64) round-trips cleanly and 65-prototype external files fail closed without silent truncation");
+                cap64RoundTrip && raw64PositiveControlOk &&
+                over65Store.HasLoadFailure && !over65Store.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
+                !over65Store.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BluetoothHfp) && over65SaveBlocked &&
+                over65LazySaveBlocked && over65LazyEnrollBlocked && over65LazyStore.HasLoadFailure,
+                "v1.61 #136: Unified HardMaxPrototypesPerDevice (64) passes BOM-free 64 control and blocks 65-prototype overwrite across loadFromDisk:true/false");
 
             // Simulated disk write failure & delete failure preserve disk/memory parity honestly
             fakeStorage.FailWrite = true;
