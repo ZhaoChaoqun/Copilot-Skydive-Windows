@@ -1892,7 +1892,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var runToken = runCts.Token;
 
-        var outbound = new VoiceOutbox(_stateLock);
+        var outbound = new VoiceOutbox(_stateLock, _connectOnStart && !IsHybridPredictorLiveMode);
 
         lock (_stateLock)
         {
@@ -2727,6 +2727,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 Interlocked.Increment(ref _connectCount);
 
                 await PerformHandshakeAsync(socket, hToken).ConfigureAwait(false);
+                hToken.ThrowIfCancellationRequested();
             }
             catch
             {
@@ -5898,6 +5899,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private void SetConnectionState(VoiceConnectionState state, long? closedGeneration = null, ulong? expectedConnection = null)
     {
         int prev;
+        List<(string Uid, SpeechDiscardReason Reason)>? startupDiscards = null;
         lock (_stateLock)
         {
             if (expectedConnection.HasValue && expectedConnection != _connectionGeneration)
@@ -5908,8 +5910,16 @@ public sealed partial class PersistentVoiceClient : IDisposable
             if (closedGeneration.HasValue && (_socketGeneration != closedGeneration.Value + 1 ||
                 _socket is not null || ConnectionState == VoiceConnectionState.Connecting))
                 return;
+            if (_activeOutbox is { Starting: true } startup &&
+                state is VoiceConnectionState.Ready or VoiceConnectionState.Hibernating)
+            {
+                if (state == VoiceConnectionState.Hibernating)
+                    DiscardUnsentLocked(startup, SpeechDiscardReason.Disconnected, ref startupDiscards);
+                startup.FinishStartup();
+            }
             prev = Interlocked.Exchange(ref _connectionState, (int)state);
         }
+        EmitDiscards(startupDiscards);
         if (prev != (int)state)
         {
             ConnectionStateChanged?.Invoke(state);

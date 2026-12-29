@@ -19,7 +19,7 @@ public sealed partial class PersistentVoiceClient
 
     // One reader, one capture producer. Only the wake-up is coalescible, never audio or control records.
     // All queue mutations share _stateLock with mute, connection ownership and the commit ledger.
-    private sealed class VoiceOutbox(object stateLock)
+    private sealed class VoiceOutbox(object stateLock, bool eagerConnect)
     {
         private readonly Channel<byte> _wake = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
         {
@@ -28,6 +28,12 @@ public sealed partial class PersistentVoiceClient
         });
         private readonly LinkedList<OutboundCommand> _pending = new();
         private int _bytes;
+        // Eager authentication and the first handshake run concurrently with capture.
+        // Bound this one-time reserve by the handshake deadline, including pre-roll.
+        private int _byteLimit = eagerConnect
+            ? checked((int)HandshakeTimeout.TotalSeconds * SampleRate * sizeof(short))
+            : PendingAudioLimit;
+        public bool Starting { get; private set; } = eagerConnect;
         public ResidualClear? PendingClear { get; private set; }
 
         public bool HasWork => _pending.Count != 0 || PendingClear is not null;
@@ -48,7 +54,15 @@ public sealed partial class PersistentVoiceClient
             PendingClear = null;
         }
 
-        public string? OldestOverBudget => _bytes > PendingAudioLimit
+        public void FinishStartup()
+        {
+            Starting = false;
+            // Keep only the backlog that actually arrived. Reclaim this headroom
+            // on dequeue, not at Ready, when the first append is still in flight.
+            _byteLimit = Math.Min(_byteLimit, _bytes + PendingAudioLimit);
+        }
+
+        public string? OldestOverBudget => _bytes > _byteLimit
             ? _pending.First(c => c.Payload is { Length: > 0 }).UtteranceId
             : null;
 
@@ -82,12 +96,17 @@ public sealed partial class PersistentVoiceClient
             var ids = _pending.Select(c => c.UtteranceId).Distinct(StringComparer.Ordinal).ToArray();
             _pending.Clear();
             _bytes = 0;
+            if (!Starting)
+                _byteLimit = PendingAudioLimit;
             return ids;
         }
 
         private void Remove(LinkedListNode<OutboundCommand> node)
         {
-            _bytes -= node.Value.Payload?.Length ?? 0;
+            int removed = node.Value.Payload?.Length ?? 0;
+            _bytes -= removed;
+            if (!Starting)
+                _byteLimit = Math.Max(PendingAudioLimit, _byteLimit - removed);
             _pending.Remove(node);
         }
 

@@ -43,6 +43,7 @@ public static class TTFT4SpeculativePartialAsrTests
         await TestSimultaneousTextMismatchAndWindowSwitchForcesFreshFallbackCaptureAsync(check);
         await TestGeometryChangeAndDisplayTransitionSkipWithZeroLiveMutationAsync(check);
         await TestEndToEnd160msStablePartialThroughPersistentVoiceClientAsync(check);
+        await TestColdStartVoiceActionAsync(check);
         await TestItemIdCancellationHygieneLockedActiveUtteranceIdAndLateEmptyProtectionAsync(check);
         await TestHygiene2EmptyAsrCompletedClearsTranscribingHudBackToListeningEndToEndAsync(check);
         await TestHygiene3ResponseIncompleteDiscardsHalfLineAndRedactsPreviewAsync(check);
@@ -497,6 +498,54 @@ public static class TTFT4SpeculativePartialAsrTests
 
         check(geomSkipped && transitionSkipped,
             "TTFT-4: geometry_changed & display_transition skip speculation read-only with zero live instruction/frame mutation");
+    }
+
+    private static async Task TestColdStartVoiceActionAsync(Action<bool, string> check)
+    {
+        var desktop = new ControllableDesktop();
+        var telemetry = new RecordingTelemetry();
+        int requests = 0;
+        using var model = new TerraResponsesClient(FakeConnection, new StreamingStubHandler((_, _) =>
+            Interlocked.Increment(ref requests) == 1
+                ? StaticSseResponse(
+                    """{"type":"response.created","response":{"id":"cold"}}""",
+                    Delta("press a\ndone\n"),
+                    """{"type":"response.completed","response":{"id":"cold","status":"completed"}}""")
+                : DecisionReply("ok")));
+        using var session = CreateSpeculativeSession(model, desktop, telemetry);
+        session.ScreenAccessEnabled = session.DesktopControlEnabled = true;
+        session.OnVoiceSessionStarted();
+        var socket = new FullDuplexVoiceTests.FakeVoiceSocket((s, m) =>
+        {
+            if (m.GetProperty("type").GetString() == "session.update")
+                s.EnqueueServer(FullDuplexVoiceTests.SessionUpdatedJson);
+        }, autoCreated: false);
+        using var voice = new PersistentVoiceClient(() => socket, connectOnStart: true, telemetry: telemetry);
+        Task<AgentTurnReport?>? turn = null;
+        voice.SpeechStarted += id => session.OnVoiceSpeechStarted(id);
+        voice.SpeechStoppedWithContext += (id, partial, _, metrics, _) =>
+        {
+            session.OnVoiceSpeechStopped(metrics, id, partial);
+            socket.EnqueueServer("""{"type":"input_audio_buffer.committed","item_id":"one"}""");
+            socket.EnqueueServer("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"one","transcript":"press a"}""");
+        };
+        voice.CompletedTranscriptReceived += (item, text, metrics) =>
+        {
+            if (voice.ResolveUtteranceIdForCompletedItem(item, requireBound: true) is { } uid)
+                turn = session.HandleVoiceFinalTranscriptAsync(text, metrics, uid);
+        };
+        async IAsyncEnumerable<byte[]> Audio()
+        {
+            yield return MakeSinePcm16(5200, 0.08);
+            yield return MakeSinePcm16(700, 0);
+            await Task.Yield();
+            socket.EnqueueServer("""{"type":"session.created"}""");
+        }
+        await voice.RunAsync(Audio(), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        var report = turn is null ? null : await turn.WaitAsync(TimeSpan.FromSeconds(5));
+        check(socket.CommitCount == 1 && report is { Completed: true } && desktop.ExecutedTools.SequenceEqual(["press"]) &&
+              telemetry.Events.Count(e => e.Type == "turn.start") == 1,
+            "A complete command spoken before first Ready reaches one bound Final and one simulated desktop action");
     }
 
     // MARK: - 8. End-to-End 160ms Stable Partial Through PersistentVoiceClient

@@ -10,7 +10,7 @@ namespace Skydive.Core.Tests;
 
 public static class FullDuplexVoiceTests
 {
-    private const string SessionUpdatedJson = """
+    internal const string SessionUpdatedJson = """
         {"type":"session.updated","session":{"type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"azure-streaming-asr"},"turn_detection":null}}}}
         """;
 
@@ -1092,6 +1092,95 @@ public static class FullDuplexVoiceTests
         }
 
         var timeout = TimeSpan.FromSeconds(5);
+        // Reproduce a cold microphone start: 25 pre-roll frames, then 108 uploads
+        // queued before Ready. More speech arrives while the first write is blocked.
+        var firstReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cold = new FakeVoiceSocket((s, m) =>
+        {
+            if (m.GetProperty("type").GetString() == "session.update") s.EnqueueServer(SessionUpdatedJson);
+            if (m.GetProperty("type").GetString() == "input_audio_buffer.commit") Final(s, "first");
+        }, autoCreated: false) { AppendGate = releaseWrite.Task };
+        using (var client = new PersistentVoiceClient(() => cold, connectOnStart: true,
+            turnOptions: new AcousticTurnOptions { OnsetWindowFrames = 11, OnsetRequiredVoicedFrames = 7, MinSpeechMs = 140 }))
+        {
+            var starts = new ConcurrentQueue<string>();
+            var finals = new ConcurrentQueue<VoiceTranscriptEvent>();
+            var discards = new ConcurrentQueue<SpeechDiscardReason>();
+            client.SpeechStarted += starts.Enqueue;
+            client.SpeechDiscarded += (_, reason) => discards.Enqueue(reason);
+            client.TranscriptReceived += e => { if (e.IsFinal) finals.Enqueue(e); };
+            client.TranscriptionConnected += (_, _) => firstReady.TrySetResult();
+            var prefix = Silence40msChunks(8).Append(MakeQuietMarker40msChunk(0x47))
+                .Concat(Speech40msChunks(111)).Append(Make20msSpeechFrame()).SelectMany(x => x).ToArray();
+            var tail = Speech40msChunks(12).Concat(Silence40msChunks(17))
+                .Append(new byte[PersistentVoiceClient.FrameBytes20ms]).SelectMany(x => x).ToArray();
+            async IAsyncEnumerable<byte[]> ColdStart()
+            {
+                yield return prefix;
+                cold.EnqueueServer("""{"type":"session.created"}""");
+                await firstReady.Task.WaitAsync(timeout);
+                yield return tail;
+                releaseWrite.TrySetResult();
+            }
+            await client.RunAsync(ColdStart(), CancellationToken.None).WaitAsync(timeout);
+            var uploaded = cold.GetAllAppendedAudio();
+            check(prefix.Length == 231360 && uploaded.SequenceEqual(prefix.Concat(tail)) &&
+                  cold.CommitCount == 1 && discards.IsEmpty && starts.Count == 1 &&
+                  finals.Count == 1 && finals.Single().UtteranceId == starts.Single(),
+                $"Cold start preserves all pre-roll and live speech through Ready and one owned Final (uploaded={uploaded.Length}, discarded={discards.Count})");
+        }
+
+        foreach (string condition in new[] { "maximum", "overflow", "failed", "mute", "stop" })
+        {
+            var initial = new FakeVoiceSocket((s, m) =>
+            {
+                if (m.GetProperty("type").GetString() == "session.update") s.EnqueueServer(SessionUpdatedJson);
+                if (m.GetProperty("type").GetString() == "input_audio_buffer.commit") Final(s, "valid");
+            }, autoCreated: false);
+            var retry = new FakeVoiceSocket((s, m) =>
+            {
+                if (m.GetProperty("type").GetString() == "session.update") s.EnqueueServer(SessionUpdatedJson);
+                if (m.GetProperty("type").GetString() == "input_audio_buffer.commit") Final(s, $"retry{s.CommitCount}");
+            });
+            int opens = 0;
+            var discarded = new ConcurrentQueue<SpeechDiscardReason>();
+            var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var client = new PersistentVoiceClient(() => ++opens == 1 ? initial : retry,
+                turnDetector: new MarkedTurnDetector(), connectOnStart: true);
+            client.ConnectionStateChanged += state =>
+            {
+                if (state == VoiceConnectionState.Hibernating) failed.TrySetResult();
+            };
+            client.SpeechDiscarded += (_, reason) => discarded.Enqueue(reason);
+            byte[] first = Utterance(condition switch { "maximum" => 750, "overflow" => 751, "failed" => 45, _ => 300 }, 25);
+            byte[] fresh = Utterance(12, 83);
+            async IAsyncEnumerable<byte[]> DuringSetup()
+            {
+                yield return first;
+                if (condition == "stop")
+                {
+                    await client.StopAsync();
+                    yield break;
+                }
+                if (condition == "mute") { client.Muted = true; client.Muted = false; }
+                if (condition == "failed")
+                {
+                    initial.EnqueueServer("""{"type":"session.closed"}""");
+                    await failed.Task.WaitAsync(timeout);
+                }
+                if (condition != "maximum") yield return fresh;
+                if (condition != "failed") initial.EnqueueServer("""{"type":"session.created"}""");
+            }
+            await client.RunAsync(DuringSetup(), CancellationToken.None).WaitAsync(timeout);
+            byte[] expected = condition switch { "stop" => [], "maximum" => first, _ => fresh };
+            bool retired = condition == "maximum" ? discarded.IsEmpty :
+                discarded.SequenceEqual([condition is "stop" or "mute" ? SpeechDiscardReason.Cleared : SpeechDiscardReason.Disconnected]);
+            check(retired && initial.GetAllAppendedAudio().Concat(retry.GetAllAppendedAudio()).SequenceEqual(expected) &&
+                  initial.CommitCount + retry.CommitCount == (condition == "stop" ? 0 : 1),
+                $"Cold setup {condition} keeps only intact eligible commands, with no stale replay (commits={initial.CommitCount + retry.CommitCount})");
+        }
+
         foreach (var scenario in new[] { "overflow", "mute", "long turn" })
         {
             bool mute = scenario == "mute";
@@ -1463,7 +1552,7 @@ public static class FullDuplexVoiceTests
         return haystack.AsSpan().IndexOf(needle) >= 0;
     }
 
-    private sealed class FakeVoiceSocket : IVoiceSocketAdapter
+    internal sealed class FakeVoiceSocket : IVoiceSocketAdapter
     {
         private readonly Channel<string?> _incoming = Channel.CreateUnbounded<string?>();
         private readonly List<JsonElement> _sent = [];

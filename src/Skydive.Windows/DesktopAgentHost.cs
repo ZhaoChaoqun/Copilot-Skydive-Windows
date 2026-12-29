@@ -604,6 +604,8 @@ public sealed class DesktopAgentHost : IDisposable
                 return;
             _partialTranscriptTracker.Reset(clearSpeechActive: false);
             session.OnVoiceSpeechDiscarded(utteranceId, reason);
+            if (reason == SpeechDiscardReason.Disconnected && !voice.Muted && CanForwardSpeech())
+                DispatchError("语音连接中断或等待过久，本句未完成识别。请稍后完整重说。");
         };
 
         void ForwardPartial(string text, string? itemId, SpeechUtteranceMetrics? metrics, VoiceTranscriptEventKind kind)

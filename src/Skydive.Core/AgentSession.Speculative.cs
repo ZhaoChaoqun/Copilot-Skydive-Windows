@@ -806,10 +806,11 @@ public sealed partial class AgentSession
         }
     }
 
-    private void ResolvePreemptedUtterancesLocked()
+    private void ResolvePreemptedUtterancesLocked(List<string>? retired = null)
     {
         foreach (string uid in _preemptedUtteranceIds)
-            MarkUtteranceResolved(uid);
+            if (MarkUtteranceResolved(uid))
+                retired?.Add(uid);
         _preemptedUtteranceIds.Clear();
         _preemptedUtteranceOrder.Clear();
         _pendingAnonymousPreemptedFinalCount = 0;
@@ -1891,6 +1892,7 @@ public sealed partial class AgentSession
         bool cancelEarlier = decisionBrake || decisionRedirect || explicitCancel;
         int discardedBuffered = 0, bufferedCount = 0;
         bool stoppedIdleChain = false;
+        List<string>? retiredPredecessors = null;
         ulong? settledChainGeneration = null;
         string? immutableTelemetryUid;
         CancellationTokenSource? matchedWatchdog = null;
@@ -1900,6 +1902,9 @@ public sealed partial class AgentSession
                 return null;
             if (!HasActiveTurn && !IsPromotingSpeculative)
             {
+                if (!noiseOnly && normalizedItemId is not null && _preemptedUtteranceIds.Count != 0 &&
+                    (_preemptedUtteranceIds.Contains(normalizedItemId) || MatchesForegroundUtteranceLocked(normalizedItemId, null)))
+                    retiredPredecessors = [];
                 isPreemptedOlderUtterance = ConsumePreemptedOlderUtteranceMatchLocked(normalizedItemId);
                 snapshotUtteranceActive = _voiceUtteranceActive;
                 snapshotAwaitingFinal = _awaitingVoiceUtteranceFinal;
@@ -1918,7 +1923,8 @@ public sealed partial class AgentSession
                     matchedWatchdog = DetachSpeechStoppedWatchdogLocked();
                 }
             }
-            MarkUtteranceResolved(normalizedItemId);
+            if (normalizedItemId is not null && !MarkUtteranceResolved(normalizedItemId))
+                return null;
             if (isPreemptedOlderUtterance)
             {
                 immutableTelemetryUid = normalizedItemId;
@@ -1935,7 +1941,7 @@ public sealed partial class AgentSession
                     {
                         _cloudDecision?.Reset();
                         discardedBuffered = decisionBrake || decisionRedirect
-                            ? RetireThroughDecisionBrakeLocked(normalizedItemId)
+                            ? RetireThroughDecisionBrakeLocked(normalizedItemId, retiredPredecessors)
                             : _unactedVoiceBuffer.ClearAndCount();
                     }
                     // A compound redirect replaces the cancelled prefix. The full
@@ -1975,7 +1981,7 @@ public sealed partial class AgentSession
                     // Only a real successor supersedes outstanding speech. A cough or
                     // punctuation-only Final can arrive before the previous actual words.
                     if (!noiseOnly)
-                        ResolvePreemptedUtterancesLocked();
+                        ResolvePreemptedUtterancesLocked(retiredPredecessors);
                     _awaitingVoiceUtteranceFinal = false;
                     _voiceUtteranceActive = false;
                     _activeUtteranceId = null;
@@ -2003,6 +2009,11 @@ public sealed partial class AgentSession
             }
         }
         TryCancel(matchedWatchdog);
+        // A barge-in can outlive its original turn. Only settle the IDs that
+        // this idle Final actually retired, never an unrelated speaker's hold.
+        if (retiredPredecessors is not null)
+            foreach (string uid in retiredPredecessors)
+                ReleaseVoiceHold(uid);
         immutableTelemetryUid ??= _telemetry.AllocateUtteranceId();
 
         if (stoppedIdleChain)
@@ -2016,6 +2027,7 @@ public sealed partial class AgentSession
 
         if (isPreemptedOlderUtterance)
         {
+            ReleaseVoiceHold(normalizedItemId);
             if (cancelEarlier)
             {
                 if (discardedBuffered > 0)

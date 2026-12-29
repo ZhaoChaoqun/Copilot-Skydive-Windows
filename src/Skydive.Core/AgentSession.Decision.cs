@@ -154,16 +154,17 @@ public sealed partial class AgentSession
 
     // Order is established by speech onset, not by the order in which Finals arrive.
     // Keep successors even when one of them has already reached the replay buffer.
-    private int RetireThroughDecisionBrakeLocked(string? uid)
+    private int RetireThroughDecisionBrakeLocked(string? uid, List<string>? retired)
     {
         if (uid is null || !_preemptedUtteranceOrder.Contains(uid))
-            ResolvePreemptedUtterancesLocked();
+            ResolvePreemptedUtterancesLocked(retired);
         else
         {
             while (_preemptedUtteranceOrder.TryDequeue(out var prior))
             {
-                _preemptedUtteranceIds.Remove(prior);
-                MarkUtteranceResolved(prior);
+                bool outstanding = _preemptedUtteranceIds.Remove(prior);
+                if (MarkUtteranceResolved(prior) && outstanding)
+                    retired?.Add(prior);
                 if (prior == uid) break;
             }
         }

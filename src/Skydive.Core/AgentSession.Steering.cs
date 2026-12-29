@@ -152,13 +152,13 @@ public sealed partial class AgentSession
         }, CancellationToken.None);
     }
 
-    private void MarkUtteranceResolved(string? uid)
+    private bool MarkUtteranceResolved(string? uid)
     {
         if (string.IsNullOrWhiteSpace(uid))
-            return;
+            return false;
         string clean = uid.Trim();
         lock (_speculativeGate)
-            _voiceUtteranceLedger.Insert(clean, VoiceUtteranceFlags.Resolved);
+            return _voiceUtteranceLedger.Insert(clean, VoiceUtteranceFlags.Resolved);
     }
 
     private bool IsUtteranceResolved(string? uid)

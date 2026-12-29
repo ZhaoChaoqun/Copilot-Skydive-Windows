@@ -37,6 +37,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await TestPushToTalkAsync(check);
         await TestPersistentVoiceClientTypedDiscardAndPartialMetricsAsync(check);
         await TestG1HoldAndBenignShortBurstReleaseAsync(check);
+        await TestOverlappingSpeechAfterTurnCompletionAsync(check);
         await TestG2FailClosedOnServerErrorAndCommitFailedAsync(check);
         await TestG3CooperativeSteeringYieldAndEffectLedgerAsync(check);
         await TestSteeringFragmentsAsync(check);
@@ -1222,6 +1223,69 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         var report = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
         check(heldBeforeDiscard && report.Completed && desktop.ExecutedTools.Contains("press"),
             $"v1.29 PR#120 G1: SpeechStarted holds commit-risk Return and benign ShortBurst discard releases it cleanly (held={heldBeforeDiscard}, tools={string.Join(',', desktop.ExecutedTools)})");
+    }
+
+    private static async Task TestOverlappingSpeechAfterTurnCompletionAsync(Action<bool, string> check)
+    {
+        foreach (string scenario in new[] { "click", "independent", "focus", "noise", "reverse" })
+        {
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var requested = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var desktop = new SteeringTestDesktop();
+            var model = new SteeringTestModel(
+                async (_, ct) =>
+                {
+                    entered.SetResult();
+                    await finish.Task.WaitAsync(ct);
+                    return "done\n";
+                },
+                (req, _) =>
+                {
+                    requested.SetResult(req.UserText);
+                    return Task.FromResult(scenario == "click" ? "move 100,100\nclick\n" : "press return\n");
+                });
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            session.OnVoiceSessionStarted();
+            var timeout = TimeSpan.FromSeconds(3);
+            var old = session.SubmitTurnAsync("Previous task", fromVoice: false);
+            await entered.Task.WaitAsync(timeout);
+            bool independent = scenario is "independent" or "focus";
+            if (independent)
+                session.OnVoiceSpeechStarted("other");
+            session.OnVoiceSpeechStarted("a");
+            finish.SetResult();
+            var prior = await old.WaitAsync(timeout);
+            session.OnVoiceSpeechStopped(itemId: "a");
+            session.OnVoiceSpeechStarted("b");
+            bool held = prior.Completed && session.ActiveVoiceHoldCount == (independent ? 2 : 1);
+            if (scenario != "reverse")
+                await session.HandleVoiceFinalTranscriptAsync(scenario == "noise" ? "..." : "Choose the item", itemId: "a");
+            bool noEarlyAction = !requested.Task.IsCompleted && desktop.ExecutedTools.Count == 0;
+            session.OnVoiceSpeechStopped(itemId: "b");
+            using var deadline = new CancellationTokenSource(timeout);
+            var next = session.HandleVoiceFinalTranscriptAsync("Confirm selection", itemId: "b", ct: deadline.Token);
+            if (scenario == "reverse")
+                await session.HandleVoiceFinalTranscriptAsync("Choose the item", itemId: "a", ct: deadline.Token);
+            string prompt = await requested.Task.WaitAsync(timeout);
+            int remaining = session.ActiveVoiceHoldCount;
+            bool scoped = remaining == (independent ? 1 : 0);
+            if (independent)
+            {
+                scoped &= session.ActiveExecutionPermitForTesting?.BlocksDispatch(commit: true) == true &&
+                          desktop.ExecutedTools.Count == 0;
+                if (scenario == "focus")
+                    desktop.CurrentFocus = new LiveFocusIdentity(202, 2002, 1);
+                session.OnVoiceSpeechDiscarded("other", SpeechDiscardReason.ShortBurst);
+            }
+            var report = await next.WaitAsync(timeout + timeout);
+            bool correctAction = scenario == "focus"
+                ? report is { Completed: false } && desktop.ExecutedTools.Count == 0
+                : report is { Completed: true } && desktop.ExecutedTools.Count(t => t is "press" or "click") == 1;
+            check(held && noEarlyAction && scoped && correctAction && session.ActiveVoiceHoldCount == 0 &&
+                  prompt.Contains("Confirm selection") && prompt.Contains("Choose the item") == (scenario is not ("noise" or "reverse")),
+                $"A Final spanning turn completion cannot wedge a successor or release another UID ({scenario}, holds={remaining}, tools={string.Join(',', desktop.ExecutedTools)})");
+        }
     }
 
     private static async Task TestG2FailClosedOnServerErrorAndCommitFailedAsync(Action<bool, string> check)
