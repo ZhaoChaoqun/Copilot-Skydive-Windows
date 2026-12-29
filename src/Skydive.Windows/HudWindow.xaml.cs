@@ -222,16 +222,38 @@ public partial class HudWindow : Window
             desktopAgentModeEnabled: _agentHost.DesktopAgentMode,
             overlayCapturable: _agentHost.OverlayCapturable,
             clickEffectStyle: _agentHost.ClickEffectStyle,
-            voiceCueSoundsEnabled: _agentHost.VoiceCueSoundsEnabled);
+            voiceCueSoundsEnabled: _agentHost.VoiceCueSoundsEnabled,
+            voiceInteractionMode: _agentHost.VoiceInteractionMode);
+        _tray.ActiveCallSuggestionProvider = () => _agentHost.DetectActiveCallSuggestion();
         _voiceHotkeyLabel = string.IsNullOrWhiteSpace(report.VoiceToggle.ActiveCombo)
             ? "Ctrl+Alt+Space"
             : report.VoiceToggle.ActiveCombo;
         _tray.UpdateHotKeyLabels(report.VoiceToggle.ActiveCombo, report.TextCompose.ActiveCombo, _agentHost.PushToTalkEnabled);
         if (_agentHost.PushToTalkEnabled)
             Mic.ToolTip = "开启语音识别，按住 Ctrl+Alt+Space 开口发指令。松开不关闭麦克风，仍可喊停。";
+        _agentHost.VoiceInteractionModeChanged += mode => Dispatcher.InvokeAsync(() =>
+        {
+            bool ptt = mode == VoiceInteractionMode.PushToTalk;
+            Assistant.RequiresPushToTalk = ptt;
+            _tray?.SetVoiceInteractionMode(mode);
+            _tray?.UpdateHotKeyLabels(report.VoiceToggle.ActiveCombo, report.TextCompose.ActiveCombo, ptt);
+            Mic.ToolTip = ptt
+                ? $"开启语音识别，按住 {_voiceHotkeyLabel} 开口发指令。松开不关闭麦克风，仍可喊停。"
+                : mode == VoiceInteractionMode.MeetingAssist
+                    ? "会议助手模式：仅响应唤醒词（Skydive/帮我）或明确桌面指令。"
+                    : $"开启或关闭语音监听（{_voiceHotkeyLabel}）。";
+        });
         _tray.ToggleHudRequested += () => Dispatcher.InvokeAsync(ToggleHudWithFlight);
         _tray.VoiceToggleRequested += () => Dispatcher.InvokeAsync(async () => await HandleSpeakAsync());
         _tray.VoiceMuteToggled += muted => Dispatcher.InvokeAsync(() => SetVoiceMuted(muted));
+        _tray.VoiceInteractionModeSelected += mode => Dispatcher.InvokeAsync(async () =>
+        {
+            bool switched = await _agentHost.SetVoiceInteractionModeAsync(mode);
+            if (!switched)
+                _tray?.SetVoiceInteractionMode(_agentHost.VoiceInteractionMode);
+        });
+        _tray.ClearSpeakerProfilesRequested += () => Dispatcher.InvokeAsync(async () =>
+            await _agentHost.ClearSpeakerProfilesAsync());
         _tray.QuickComposeRequested += () => Dispatcher.InvokeAsync(() =>
         {
             _agentHost.RememberExternalForeground();

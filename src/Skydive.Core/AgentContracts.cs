@@ -311,7 +311,8 @@ public sealed record ModelTurnRequest(
     string UserText,
     IReadOnlyList<FrameAttachment> Images,
     bool IsContinuation = false,
-    string? ReasoningEffort = null);
+    string? ReasoningEffort = null,
+    Func<string?>? EphemeralUserContextProvider = null);
 
 public sealed record ModelTurnOutcome(
     string FullText,
@@ -1074,7 +1075,8 @@ public interface IWireProtocol
         IReadOnlyList<string>? memoryUpdateNotices = null,
         string? interruptedDrawingSummary = null,
         string? userClearedAnnotationsNotice = null,
-        string? reviewSummary = null) => string.Empty;
+        string? reviewSummary = null,
+        string? voiceAdmissionHeader = null) => string.Empty;
     string FormatWireResults(
         IReadOnlyList<WireLineResult> results,
         bool hasScreenshot,

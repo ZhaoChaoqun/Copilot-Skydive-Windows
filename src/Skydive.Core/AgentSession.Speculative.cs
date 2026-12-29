@@ -446,6 +446,7 @@ public sealed partial class AgentSession
     {
         _ = reason;
         InvalidateVoiceSessionGeneration(markSessionInactive: true);
+        ResetVoiceAdmissionState(resetSessionClusters: true);
         ClearAllPartialBrakes(markResolved: true);
         ReleaseVoiceHolds(discard: true);
         CancelSpeechStoppedWatchdog();
@@ -768,22 +769,30 @@ public sealed partial class AgentSession
                 bool preemptedPriorUtterance = preemptedAwaitingFinal || _voiceUtteranceActive;
                 if (_cloudDecision is not null)
                 {
-                    lock (_turnControlGate)
+                    if (IsActiveSpeakerAdmissionEnabled)
                     {
-                        bool idle = _activeTurn is null && !IsPromotingSpeculative;
-                        // Serialize admission with both permission setters. A revocation drops the
-                        // exact sample that the worker rechecks under its own lock at POST time.
-                        lock (_snapshotGate)
+                        _decisionOnset = null;
+                        _cloudDecision.Reset();
+                    }
+                    else
+                    {
+                        lock (_turnControlGate)
                         {
-                            if (preemptedPriorUtterance && decisionOnset is not null &&
-                                (_decisionOnset is not { } prior || (prior with { Uid = decisionOnset.Uid }) != decisionOnset))
-                                decisionOnset = null;
-                            _decisionOnset = decisionOnset;
-                            if (idle && _screenAccessEnabled && _desktopControlEnabled &&
-                                (!_cloudDecision.IsActive || decisionOnset is not null))
-                                _cloudDecision.Start(incomingCleanUid, preemptedPriorUtterance);
-                            else
-                                _cloudDecision.Reset();
+                            bool idle = _activeTurn is null && !IsPromotingSpeculative;
+                            // Serialize admission with both permission setters. A revocation drops the
+                            // exact sample that the worker rechecks under its own lock at POST time.
+                            lock (_snapshotGate)
+                            {
+                                if (preemptedPriorUtterance && decisionOnset is not null &&
+                                    (_decisionOnset is not { } prior || (prior with { Uid = decisionOnset.Uid }) != decisionOnset))
+                                    decisionOnset = null;
+                                _decisionOnset = decisionOnset;
+                                if (idle && _screenAccessEnabled && _desktopControlEnabled &&
+                                    (!_cloudDecision.IsActive || decisionOnset is not null))
+                                    _cloudDecision.Start(incomingCleanUid, preemptedPriorUtterance);
+                                else
+                                    _cloudDecision.Reset();
+                            }
                         }
                     }
                 }
@@ -819,6 +828,8 @@ public sealed partial class AgentSession
                 ["utterance_id"] = assignedTelemetryUid,
                 ["has_active_turn"] = shouldHoldCommit
             });
+            if (SpeakerAdmissionMode != SpeakerAdmissionRuntimeMode.Off)
+                _speakerAudioTap.MarkSpeechStarted(assignedTelemetryUid);
         }
 
         TryCancel(watchdogToCancel);
@@ -1050,7 +1061,7 @@ public sealed partial class AgentSession
 
             _transcriptBuffer = text ?? string.Empty;
             NoteAdmittedPartialLocked(text, normalizedItemId, utteranceMetrics, identityVerified);
-            if (_cloudDecision is not null && _voiceUtteranceActive && !_awaitingVoiceUtteranceFinal)
+            if (!IsActiveSpeakerAdmissionEnabled && _cloudDecision is not null && _voiceUtteranceActive && !_awaitingVoiceUtteranceFinal)
             {
                 if (!identityVerified || normalizedItemId is null || !ScreenAccessEnabled || !DesktopControlEnabled)
                     _cloudDecision.Reset();
@@ -1258,7 +1269,7 @@ public sealed partial class AgentSession
                         effectivePartial = string.Empty;
                     if (shouldTransition && authoritativePartial is not null)
                         _transcriptBuffer = effectivePartial;
-                    if (normalizedItemId is null)
+                    if (IsActiveSpeakerAdmissionEnabled || normalizedItemId is null)
                         _cloudDecision?.Reset();
                     else
                         _cloudDecision?.Stop(normalizedItemId, allowSalvage: shouldTransition && effectivePartial.Length > 0);
@@ -1296,6 +1307,11 @@ public sealed partial class AgentSession
                 ["utterance_id"] = stoppedTelemetryUid,
                 ["has_active_turn"] = !shouldTransition
             });
+            if (SpeakerAdmissionMode != SpeakerAdmissionRuntimeMode.Off)
+            {
+                int? voicedMs = utteranceMetrics is { } sm ? (int)Math.Round(sm.SpeechDurationMs) : null;
+                _speakerAudioTap.MarkSpeechStopped(stoppedTelemetryUid, voicedMs);
+            }
         }
 
         if (!shouldTransition)
@@ -1685,10 +1701,76 @@ public sealed partial class AgentSession
             return null;
         // Unheld PTT speech must settle its own hold or brake above. It never
         // admits a command or opens the gate for a lost chain's anonymous tail.
+        bool pttHeldAtOnset = false;
+        bool alreadyResolvedForAdmission = false;
         lock (_voiceStateGate)
+        {
             if (_requireFreshDecisionOnset || _voiceSessionGeneration != capturedVoiceGen)
                 return null;
+            pttHeldAtOnset = _voiceUtteranceLedger.Onset(normalizedItemId)?.Held == true;
+            alreadyResolvedForAdmission = normalizedItemId is not null && IsUtteranceResolved(normalizedItemId);
+        }
         _cloudDecision?.Reset(normalizedItemId);
+
+        // PR #139: Evaluate Soft-Tag-Only voice admission & addressee gating ONCE per non-empty Final
+        // BEFORE partial-brake promotion, deferred fragment buffering, Review, Steering, or submission.
+        string trimmedForAdmission = text.Trim();
+        if (trimmedForAdmission.Length > 0 && !alreadyResolvedForAdmission)
+        {
+            VoiceAdmissionEvaluationOutcome admission = EvaluateVoiceAdmissionForFinal(
+                trimmedForAdmission,
+                utteranceMetrics,
+                normalizedItemId,
+                pttHeldAtOnset);
+            if (!admission.ShouldProceed)
+            {
+                bool matchesForeground = false;
+                bool activeVoiceNow = false;
+                bool mutedNow = false;
+                CancellationTokenSource? suppressedWatchdog = null;
+                lock (_voiceStateGate)
+                {
+                    if (normalizedItemId is not null)
+                    {
+                        MarkUtteranceResolved(normalizedItemId);
+                        _preemptedUtteranceIds.Remove(normalizedItemId);
+                    }
+                    matchesForeground = normalizedItemId is null ||
+                                        string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal) ||
+                                        string.Equals(_activeVoiceTelemetryUtteranceId, normalizedItemId, StringComparison.Ordinal);
+                    if (matchesForeground)
+                    {
+                        _voiceUtteranceActive = false;
+                        _awaitingVoiceUtteranceFinal = false;
+                        _activeUtteranceId = null;
+                        _activeVoiceTelemetryUtteranceId = null;
+                        _transcriptBuffer = string.Empty;
+                        suppressedWatchdog = DetachSpeechStoppedWatchdogLocked();
+                    }
+                    activeVoiceNow = _voiceSessionActive;
+                    mutedNow = _voiceMuted;
+                }
+                TryCancel(suppressedWatchdog);
+                ReleaseVoiceHold(normalizedItemId);
+                DiscardPendingSpeculative(
+                    reason: "voice_admission_suppressed",
+                    utteranceId: normalizedItemId,
+                    onlyIfMatchesUtteranceId: normalizedItemId);
+                if (matchesForeground && !HasActiveTurn && !IsPromotingSpeculative)
+                {
+                    ClearPrefetchedFrame(preserveVisualWarmup: true);
+                    _transcriptFeedback.Clear();
+                    UpdateSnapshot(s => s with
+                    {
+                        State = activeVoiceNow ? AgentSessionState.Listening : AgentSessionState.Idle,
+                        StatusText = activeVoiceNow ? (mutedNow ? "已静音" : "正在聆听…") : "Ready",
+                        LiveTranscript = string.Empty,
+                        VoiceActive = activeVoiceNow
+                    });
+                }
+                return null;
+            }
+        }
 
         // 0. PR #120 + PR #129 R6 P1 #2: Partial-brake revised-Final promotion (must run BEFORE cancelled/superseded filtering!).
         // Bind the exact brakedTurnEpoch stored on PendingPartialBrake when turn A was braked (never re-sampling a
@@ -2615,7 +2697,8 @@ public sealed partial class AgentSession
         string? utteranceId,
         long stopEpoch)
     {
-        if (!_options.SpeculativePartialAsrEnabled ||
+        if (IsActiveSpeakerAdmissionEnabled ||
+            !_options.SpeculativePartialAsrEnabled ||
             !_model.SupportsSpeculativeResponses ||
             HasActiveTurn ||
             IsPromotingSpeculative ||

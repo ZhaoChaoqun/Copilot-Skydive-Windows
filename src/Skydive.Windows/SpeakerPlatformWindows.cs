@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -621,4 +622,114 @@ public sealed class WindowsPrivateSpeakerProfileStorage : ISpeakerProfileFileSto
         return identity.User
             ?? throw new UnauthorizedAccessException("Unable to resolve current Windows user SID.");
     }
+}
+
+/// <summary>
+/// On-demand, zero-polling Windows process &amp; visible top-level window snapshot collector for
+/// <see cref="ActiveCallHintDetector"/> (macOS PR #139). Excludes Skydive's own process, hidden,
+/// minimized, and DWM-cloaked windows, and never logs raw window titles or participant names.
+/// </summary>
+public static class WindowsActiveCallHintSnapshotCollector
+{
+    private const int GwlExStyle = -20;
+    private const int WsExToolWindow = 0x00000080;
+    private const int DwmwaCloaked = 14;
+
+    public static ActiveCallEnvironmentSnapshot CollectLiveSnapshot()
+    {
+        try
+        {
+            int ownPid = Environment.ProcessId;
+            var runningNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pidToName = new Dictionary<int, string>();
+
+            Process[] processes;
+            try { processes = Process.GetProcesses(); }
+            catch { return ActiveCallEnvironmentSnapshot.Empty; }
+
+            for (int i = 0; i < processes.Length; i++)
+            {
+                using Process proc = processes[i];
+                try
+                {
+                    if (proc.Id == ownPid || proc.Id <= 0)
+                        continue;
+                    string name = proc.ProcessName;
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        runningNames.Add(name);
+                        pidToName[proc.Id] = name;
+                    }
+                }
+                catch
+                {
+                    // Skip inaccessible / exited processes without escalating permissions.
+                }
+            }
+
+            var windows = new List<ActiveCallWindowSummary>();
+            nint shell = GetShellWindow();
+            _ = EnumWindows((hwnd, _) =>
+            {
+                if (hwnd == 0 || hwnd == shell || !IsWindowVisible(hwnd) || IsIconic(hwnd))
+                    return true;
+                if ((GetWindowLongW(hwnd, GwlExStyle) & WsExToolWindow) != 0)
+                    return true;
+                if (DwmGetWindowAttribute(hwnd, DwmwaCloaked, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+                    return true;
+                if (GetWindowThreadProcessId(hwnd, out int pid) == 0 || pid <= 0 || pid == ownPid)
+                    return true;
+                if (!pidToName.TryGetValue(pid, out string? procName) || string.IsNullOrWhiteSpace(procName))
+                    return true;
+
+                int len = GetWindowTextLengthW(hwnd);
+                if (len <= 0 || len > 512)
+                    return true;
+
+                var sb = new System.Text.StringBuilder(len + 1);
+                if (GetWindowTextW(hwnd, sb, sb.Capacity) > 0)
+                {
+                    string title = sb.ToString().Trim();
+                    if (title.Length > 0)
+                        windows.Add(new ActiveCallWindowSummary(procName, title, IsMinimized: false));
+                }
+                return true;
+            }, 0);
+
+            return new ActiveCallEnvironmentSnapshot(runningNames, windows, HasActiveCommunicationsAudioElsewhere: false);
+        }
+        catch
+        {
+            return ActiveCallEnvironmentSnapshot.Empty;
+        }
+    }
+
+    private delegate bool EnumWindowsProc(nint hwnd, nint lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, nint lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetShellWindow();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextLengthW(nint hwnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(nint hwnd, System.Text.StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowLongW(nint hwnd, int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint hwnd, out int processId);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(nint hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 }

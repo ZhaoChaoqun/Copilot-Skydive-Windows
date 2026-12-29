@@ -65,6 +65,7 @@ public sealed class AudioCaptureEngine
 
     private readonly object _deviceStateGate = new();
     private AudioDeviceBucket _activeDeviceBucket = AudioDeviceBucket.Unknown;
+    private ulong _activeRouteEpoch;
 
     public string? ActiveDeviceName { get; private set; }
     public AudioDeviceBucket ActiveDeviceBucket
@@ -72,7 +73,21 @@ public sealed class AudioCaptureEngine
         get { lock (_deviceStateGate) return _activeDeviceBucket; }
         private set { lock (_deviceStateGate) _activeDeviceBucket = value; }
     }
+    /// <summary>
+    /// Monotonic route epoch incremented on every successful <c>StartRecording()</c> open/hot-plug reopen,
+    /// enabling <see cref="VoiceSpeakerAudioTap"/> to isolate cross-route utterances even across identical bucket kinds.
+    /// </summary>
+    public ulong ActiveRouteEpoch
+    {
+        get { lock (_deviceStateGate) return _activeRouteEpoch; }
+    }
     public string? NativeFormatSummary { get; private set; }
+
+    /// <summary>
+    /// Optional non-blocking synchronous tap invoked once per 40 ms 24 kHz mono PCM16 chunk alongside ASR uplink
+    /// with the exact <c>(chunk, routeEpoch, deviceBucket)</c> captured for that open endpoint.
+    /// </summary>
+    public Action<ReadOnlyMemory<byte>, ulong, AudioDeviceBucket>? PcmChunkTap { get; set; }
 
     /// <summary>Raised once per 40ms chunk with normalized (Rms, Peak) in [0.0, 1.0] for HUD orb reactivity.</summary>
     public event Action<double, double>? LevelChanged;
@@ -119,7 +134,12 @@ public sealed class AudioCaptureEngine
         if (_chunkSourceOverride is not null)
         {
             ActiveDeviceName = "QA Audio Fixture Source";
-            ActiveDeviceBucket = AudioDeviceBucket.Unknown;
+            ulong qaEpoch;
+            lock (_deviceStateGate)
+            {
+                _activeDeviceBucket = AudioDeviceBucket.Unknown;
+                qaEpoch = ++_activeRouteEpoch;
+            }
             NativeFormatSummary = $"{TargetSampleRate}Hz 1ch 16-bit PCM (QA Fixture)";
             float overrideSmoothed = 0f;
             try
@@ -131,6 +151,7 @@ public sealed class AudioCaptureEngine
                     overrideSmoothed = StepSmoothedVisualLevel(overrideSmoothed, (float)rms);
                     double peakOut = Math.Min(1.0, peak * 1.4);
                     LevelChanged?.Invoke(overrideSmoothed, peakOut);
+                    PcmChunkTap?.Invoke(chunk, qaEpoch, AudioDeviceBucket.Unknown);
                     yield return chunk;
                 }
             }
@@ -270,11 +291,16 @@ public sealed class AudioCaptureEngine
             };
 
             bool startFailedHotPlug = false;
+            ulong sessionRouteEpoch = 0;
             try
             {
                 ct.ThrowIfCancellationRequested();
                 capture.StartRecording();
-                ActiveDeviceBucket = resolvedBucket;
+                lock (_deviceStateGate)
+                {
+                    _activeDeviceBucket = resolvedBucket;
+                    sessionRouteEpoch = ++_activeRouteEpoch;
+                }
             }
             catch (COMException ex) when (unchecked((uint)ex.HResult) == AudclntEDeviceInvalidated &&
                                           hotPlugRetries < MaxHotPlugRetries && !ct.IsCancellationRequested)
@@ -329,6 +355,7 @@ public sealed class AudioCaptureEngine
                         smoothedVisualLevel = StepSmoothedVisualLevel(smoothedVisualLevel, (float)rms);
                         double peakOut = Math.Min(1.0, peak * 1.4);
                         LevelChanged?.Invoke(smoothedVisualLevel, peakOut);
+                        PcmChunkTap?.Invoke(chunk, sessionRouteEpoch, resolvedBucket);
                         yield return chunk;
                     }
                 }

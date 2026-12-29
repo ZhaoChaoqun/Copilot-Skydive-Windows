@@ -61,6 +61,11 @@ public static class SkydiveEnvConfig
     public const string SpeakerOwnerMediumThresholdEnvVar = "SKYDIVE_SPEAKER_OWNER_MEDIUM_THRESHOLD";
     public const string SpeakerOverlapCosineThresholdEnvVar = "SKYDIVE_SPEAKER_OVERLAP_COSINE_THRESHOLD";
     public const string SpeakerAutoEnrollMinSnrDbEnvVar = "SKYDIVE_SPEAKER_AUTO_ENROLL_MIN_SNR_DB";
+    public const string SpeakerAdmissionModeEnvVar = "SKYDIVE_SPEAKER_ADMISSION_MODE";
+    public const string DualRailDiarizationEnabledEnvVar = "SKYDIVE_DUAL_RAIL_DIARIZATION_ENABLED";
+    public const string DualRailModelEnvVar = "SKYDIVE_DUAL_RAIL_MODEL";
+    public const string DualRailEndpointEnvVar = "SKYDIVE_DUAL_RAIL_ENDPOINT";
+    public const string DualRailKeywordsEnvVar = "SKYDIVE_DUAL_RAIL_KEYWORDS";
 
     /// <summary>Default high-confidence Owner cosine similarity threshold (macOS PR #136).</summary>
     public const float DefaultSpeakerOwnerHighThreshold = 0.62f;
@@ -789,9 +794,58 @@ public static class SkydiveEnvConfig
             _ => JevMode.Active
         };
 
+    public static VoiceInteractionMode ResolveVoiceInteractionMode(Func<string, string?>? envReader = null) =>
+        VoiceInteractionModeExtensions.Parse((envReader ?? GetValue)(VoiceInteractionModeEnvVar));
+
     public static bool ResolvePushToTalkEnabled(Func<string, string?>? envReader = null) =>
-        (envReader ?? GetValue)(VoiceInteractionModeEnvVar)?.Trim().ToLowerInvariant() is
-            "push_to_talk" or "push-to-talk" or "pushtotalk" or "ptt";
+        ResolveVoiceInteractionMode(envReader) == VoiceInteractionMode.PushToTalk;
+
+    /// <summary>
+    /// Runtime mode for speaker verification &amp; addressee admission
+    /// (<c>SKYDIVE_SPEAKER_ADMISSION_MODE</c>: <c>shadow</c> | <c>active</c> | <c>off</c>, default <c>shadow</c>) (macOS PR #139).
+    /// </summary>
+    public static SpeakerAdmissionRuntimeMode ResolveSpeakerAdmissionMode(Func<string, string?>? envReader = null) =>
+        SpeakerAdmissionRuntimeModeExtensions.Parse((envReader ?? GetValue)(SpeakerAdmissionModeEnvVar));
+
+    /// <summary>
+    /// Opt-in selective Dual-Rail cloud diarization (<c>SKYDIVE_DUAL_RAIL_DIARIZATION_ENABLED</c>, default <c>false</c>) (macOS PR #139).
+    /// </summary>
+    public static bool ResolveDualRailDiarizationEnabled(Func<string, string?>? envReader = null) =>
+        ParseBoolDefaultFalse((envReader ?? GetValue)(DualRailDiarizationEnabledEnvVar));
+
+    /// <summary>
+    /// Standalone Voice Live diarization model selector (<c>SKYDIVE_DUAL_RAIL_MODEL</c>, default <c>mai-transcribe-2</c>) (macOS PR #139).
+    /// </summary>
+    public static string ResolveDualRailModel(Func<string, string?>? envReader = null)
+    {
+        string? raw = (envReader ?? GetValue)(DualRailModelEnvVar)?.Trim();
+        return string.IsNullOrEmpty(raw) ? DualRailDiarizationConfiguration.DefaultModel : raw;
+    }
+
+    /// <summary>
+    /// Optional regional endpoint override for Dual-Rail cloud diarization (<c>SKYDIVE_DUAL_RAIL_ENDPOINT</c>),
+    /// falling back to <c>AZURE_OPENAI_ENDPOINT</c> when unset (macOS PR #139).
+    /// </summary>
+    public static string? ResolveDualRailEndpoint(Func<string, string?>? envReader = null)
+    {
+        string? raw = (envReader ?? GetValue)(DualRailEndpointEnvVar)?.Trim();
+        return string.IsNullOrEmpty(raw) ? null : raw;
+    }
+
+    /// <summary>
+    /// Optional comma-, semicolon-, or newline-delimited biasing keywords for Dual-Rail diarization
+    /// (<c>SKYDIVE_DUAL_RAIL_KEYWORDS</c>) (macOS PR #139).
+    /// </summary>
+    public static IReadOnlyList<string> ResolveDualRailKeywords(Func<string, string?>? envReader = null)
+    {
+        string? raw = (envReader ?? GetValue)(DualRailKeywordsEnvVar);
+        if (string.IsNullOrWhiteSpace(raw))
+            return [];
+        return raw.Split([',', '\n', '\r', ';'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(static s => s.Trim())
+            .Where(static s => s.Length > 0)
+            .ToArray();
+    }
 
     /// <summary>
     /// Explicit environment override for <c>SKYDIVE_VOICE_CUES</c>, or <c>null</c> when unset/invalid (PR #57).

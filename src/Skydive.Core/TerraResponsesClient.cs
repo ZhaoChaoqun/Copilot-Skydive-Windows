@@ -326,6 +326,55 @@ public sealed class TerraConversationWindow
         ChainInvalidated = false;
     }
 
+    /// <summary>
+    /// Appends ephemeral single-send context (such as volatile 15s <c>[Recent ambient]</c> lines) onto the
+    /// latest user message in a cloned wire snapshot so ambient non-owner text never enters persisted
+    /// conversation history or replay windows while preserving uncaptioned leading <c>input_image</c> order.
+    /// </summary>
+    public void AppendEphemeralContextToLatestUserTurn(string ephemeralContext)
+    {
+        if (string.IsNullOrWhiteSpace(ephemeralContext) || _items.Count == 0)
+            return;
+
+        MessageItem last = _items[^1];
+        if (!string.Equals(last.Role, "user", StringComparison.Ordinal))
+            return;
+
+        string trimmed = ephemeralContext.Trim();
+        var updatedParts = new List<ContentPart>(last.Parts.Count + 1);
+        bool inserted = false;
+        for (int i = last.Parts.Count - 1; i >= 0; i--)
+        {
+            if (last.Parts[i] is TextPart tp)
+            {
+                for (int j = 0; j < last.Parts.Count; j++)
+                {
+                    if (j == i)
+                    {
+                        string merged = string.IsNullOrEmpty(tp.Text)
+                            ? trimmed
+                            : $"{trimmed}\n\n{tp.Text}";
+                        updatedParts.Add(new TextPart(merged));
+                    }
+                    else
+                    {
+                        updatedParts.Add(last.Parts[j]);
+                    }
+                }
+                inserted = true;
+                break;
+            }
+        }
+
+        if (!inserted)
+        {
+            updatedParts.AddRange(last.Parts);
+            updatedParts.Add(new TextPart(trimmed));
+        }
+
+        _items[^1] = new MessageItem(last.Role, updatedParts, last.IsContinuation);
+    }
+
     public bool RollbackIncompleteTurn() => RollbackIncompleteTurnWithStats().RolledBack;
 
     /// <summary>
@@ -2968,7 +3017,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         KvWarmupPrefixKey turnPrefixKey,
         out ModelTokenUsage? usageToLog,
         out int retainedImages,
-        out TerraConversationWindow.TurnRollbackStats rollbackStats)
+        out TerraConversationWindow.TurnRollbackStats rollbackStats,
+        bool storeDisabledForTurn = false)
     {
         usageToLog = null;
         retainedImages = 0;
@@ -2978,7 +3028,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         {
             _window.CommitAssistantTurn(
                 outcome.FullText,
-                _options.EnableChaining ? outcome.ResponseId : null);
+                _options.EnableChaining && !storeDisabledForTurn ? outcome.ResponseId : null);
+            if (storeDisabledForTurn)
+                _window.InvalidateChain();
             _completedRealTurnInConversation = true;
             RecordCompletedRealTurnPrefixLocked(turnPrefixKey);
             UpdateLastConnectionActivityLocked(_nowProvider());
@@ -4057,9 +4109,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 token.ThrowIfCancellationRequested();
 
                 bool useDeltaChain;
+                bool sentWithEphemeralContext = false;
                 byte[] body;
                 KvWarmupPrefixKey turnPrefixKey;
                 HttpClient? httpClient = null;
+                string? ephemeralContext = request.EphemeralUserContextProvider?.Invoke();
                 lock (_turnGate)
                 {
                     useDeltaChain = _options.EnableChaining &&
@@ -4072,7 +4126,25 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         ? _currentInstructions
                         : request.Instructions;
                     turnPrefixKey = BuildPrefixKey(effectiveInstructions, _window.PromptCacheKey, reasoningEffort);
-                    body = BuildRequestBodyLocked(effectiveInstructions, useDeltaChain, reasoningEffort);
+                    if (!string.IsNullOrWhiteSpace(ephemeralContext))
+                    {
+                        // PR #139 privacy isolation: send volatile 15s [Recent ambient] ONLY on the wire via a
+                        // cloned snapshot with store=false so ambient non-owner chatter never persists in
+                        // _window replay history or Azure server-side previous_response_id state.
+                        sentWithEphemeralContext = true;
+                        TerraConversationWindow ephemeralWindow = _window.CloneSnapshot();
+                        ephemeralWindow.AppendEphemeralContextToLatestUserTurn(ephemeralContext);
+                        body = BuildRequestBodyForWindow(
+                            ephemeralWindow,
+                            effectiveInstructions,
+                            useDeltaChain,
+                            reasoningEffort,
+                            storeOverride: false);
+                    }
+                    else
+                    {
+                        body = BuildRequestBodyLocked(effectiveInstructions, useDeltaChain, reasoningEffort);
+                    }
                     if (_streamExecutorOverride is null)
                         httpClient = EnsureHttpClientLocked();
                 }
@@ -4190,7 +4262,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                                 {
                                     if (_activeStreamGeneration != streamGeneration)
                                         throw new OperationCanceledException(token);
-                                    CommitTerminalOutcomeLocked(outcome, turnPrefixKey, out usageToLog, out retainedImages, out rollbackStats);
+                                    CommitTerminalOutcomeLocked(outcome, turnPrefixKey, out usageToLog, out retainedImages, out rollbackStats, storeDisabledForTurn: sentWithEphemeralContext);
                                 }
 
                                 EmitRollbackTelemetry(rollbackStats);

@@ -50,8 +50,13 @@ public sealed class TrayController : IDisposable
     private readonly Dictionary<Skydive.Core.ClickEffectStyle, MenuItem> _clickEffectItems = new();
     private readonly MenuItem _clickEffectMenuItem;
     private readonly MenuItem _previewClickEffectMenuItem;
+    private readonly Dictionary<Skydive.Core.VoiceInteractionMode, MenuItem> _voiceModeItems = new();
+    private readonly MenuItem _voiceModeMenuItem;
+    private readonly MenuItem _activeCallHintMenuItem;
+    private readonly MenuItem _clearSpeakerProfilesMenuItem;
 
     private Skydive.Core.ClickEffectStyle _clickEffectStyle = Skydive.Core.ClickEffectStyle.Aurora;
+    private Skydive.Core.VoiceInteractionMode _voiceInteractionMode = Skydive.Core.VoiceInteractionMode.Personal;
     private nint? _selectedMonitorHandle;
     private nint _hIcon;
     private bool _ownsIcon;
@@ -65,6 +70,9 @@ public sealed class TrayController : IDisposable
     public event Action? ToggleHudRequested;
     public event Action? VoiceToggleRequested;
     public event Action<bool>? VoiceMuteToggled;
+    public event Action<Skydive.Core.VoiceInteractionMode>? VoiceInteractionModeSelected;
+    public event Action? ClearSpeakerProfilesRequested;
+    public Func<Skydive.Core.ActiveCallHint?>? ActiveCallSuggestionProvider { get; set; }
     public event Action? QuickComposeRequested;
     public event Action<bool>? DesktopAgentModeToggled;
     public event Action<bool>? OverlayCapturableToggled;
@@ -86,7 +94,8 @@ public sealed class TrayController : IDisposable
         bool desktopAgentModeEnabled = false,
         bool? overlayCapturable = null,
         Skydive.Core.ClickEffectStyle? clickEffectStyle = null,
-        bool? voiceCueSoundsEnabled = null)
+        bool? voiceCueSoundsEnabled = null,
+        Skydive.Core.VoiceInteractionMode? voiceInteractionMode = null)
     {
         if (ownerWindow != null)
         {
@@ -117,6 +126,34 @@ public sealed class TrayController : IDisposable
             IsEnabled = false
         };
         _muteVoiceMenuItem.Click += (_, _) => VoiceMuteToggled?.Invoke(_muteVoiceMenuItem.IsChecked);
+
+        _voiceInteractionMode = voiceInteractionMode ?? Skydive.Core.SkydiveEnvConfig.ResolveVoiceInteractionMode();
+        _voiceModeMenuItem = new MenuItem { Header = "语音模式" };
+        foreach (var mode in Skydive.Core.VoiceInteractionModeExtensions.AllModes)
+        {
+            var captured = mode;
+            var modeItem = new MenuItem
+            {
+                Header = Skydive.Core.VoiceInteractionModeExtensions.GetMenuTitle(mode),
+                IsCheckable = true,
+                IsChecked = _voiceInteractionMode == mode
+            };
+            modeItem.Click += (_, _) => SelectVoiceInteractionMode(captured);
+            _voiceModeItems[mode] = modeItem;
+            _voiceModeMenuItem.Items.Add(modeItem);
+        }
+        _voiceModeMenuItem.Items.Add(new Separator());
+        _activeCallHintMenuItem = new MenuItem
+        {
+            Header = string.Empty,
+            IsEnabled = false,
+            Visibility = Visibility.Collapsed
+        };
+        _voiceModeMenuItem.Items.Add(_activeCallHintMenuItem);
+        _clearSpeakerProfilesMenuItem = new MenuItem { Header = "清除本机声纹" };
+        _clearSpeakerProfilesMenuItem.Click += (_, _) => ClearSpeakerProfilesRequested?.Invoke();
+        _voiceModeMenuItem.Items.Add(_clearSpeakerProfilesMenuItem);
+        _voiceModeMenuItem.SubmenuOpened += (_, _) => RefreshActiveCallSuggestionOnUi();
 
         _composeMenuItem = new MenuItem { Header = "快速提问 (Ctrl+Alt+K)" };
         _composeMenuItem.Click += (_, _) => QuickComposeRequested?.Invoke();
@@ -210,6 +247,7 @@ public sealed class TrayController : IDisposable
         };
         _contextMenu.Items.Add(_voiceMenuItem);
         _contextMenu.Items.Add(_muteVoiceMenuItem);
+        _contextMenu.Items.Add(_voiceModeMenuItem);
         _contextMenu.Items.Add(_composeMenuItem);
         _contextMenu.Items.Add(new Separator());
         _contextMenu.Items.Add(_agentModeMenuItem);
@@ -355,6 +393,65 @@ public sealed class TrayController : IDisposable
             if (_previewClickEffectMenuItem.IsEnabled)
                 PreviewClickEffectRequested?.Invoke();
         });
+
+    public void SetVoiceInteractionMode(Skydive.Core.VoiceInteractionMode mode)
+    {
+        _voiceInteractionMode = mode;
+        RunOnUi(() =>
+        {
+            foreach (var (key, item) in _voiceModeItems)
+                item.IsChecked = key == mode;
+            if (mode != Skydive.Core.VoiceInteractionMode.Personal)
+            {
+                _activeCallHintMenuItem.Visibility = Visibility.Collapsed;
+                _activeCallHintMenuItem.Header = string.Empty;
+            }
+        });
+    }
+
+    internal bool IsVoiceInteractionModeCheckedForTesting(Skydive.Core.VoiceInteractionMode mode) =>
+        RunOnUi(() => _voiceModeItems.TryGetValue(mode, out var item) && item.IsChecked);
+
+    internal void SelectVoiceInteractionModeForTesting(Skydive.Core.VoiceInteractionMode mode) =>
+        RunOnUi(() => SelectVoiceInteractionMode(mode));
+
+    internal void TriggerClearSpeakerProfilesForTesting() =>
+        RunOnUi(() => ClearSpeakerProfilesRequested?.Invoke());
+
+    internal string? RefreshAndGetActiveCallHintHeaderForTesting() =>
+        RunOnUi(() =>
+        {
+            RefreshActiveCallSuggestionOnUi();
+            return _activeCallHintMenuItem.Visibility == Visibility.Visible
+                ? _activeCallHintMenuItem.Header as string
+                : null;
+        });
+
+    private void SelectVoiceInteractionMode(Skydive.Core.VoiceInteractionMode mode)
+    {
+        SetVoiceInteractionMode(mode);
+        VoiceInteractionModeSelected?.Invoke(mode);
+    }
+
+    private void RefreshActiveCallSuggestionOnUi()
+    {
+        if (_disposed)
+            return;
+        Skydive.Core.ActiveCallHint? hint = null;
+        try { hint = ActiveCallSuggestionProvider?.Invoke(); }
+        catch { hint = null; }
+
+        if (hint is not null && !hint.AutoSwitch)
+        {
+            _activeCallHintMenuItem.Header = $"检测到 {hint.AppName} 通话 · 建议手动切至会议助手";
+            _activeCallHintMenuItem.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _activeCallHintMenuItem.Header = string.Empty;
+            _activeCallHintMenuItem.Visibility = Visibility.Collapsed;
+        }
+    }
 
     private void SelectClickEffectStyle(Skydive.Core.ClickEffectStyle style)
     {

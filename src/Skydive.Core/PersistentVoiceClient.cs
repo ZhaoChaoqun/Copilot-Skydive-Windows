@@ -446,6 +446,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
     public event Action<bool>? DormancyChanged;
     public event Action<VoiceTranscriptEvent>? TranscriptReceived;
     public event Action<string>? SpeechStarted;
+    /// <summary>
+    /// Fires synchronously on the local VAD worker the instant local speech closes (before WebSocket commit lag),
+    /// allowing <see cref="VoiceSpeakerAudioTap"/> to freeze utterance PCM cleanly without cross-utterance bleed.
+    /// </summary>
+    public event Action<string, int?>? LocalSpeechEnded;
     public event Action<double?, SpeechUtteranceMetrics?, SmartTurnProbeResult?>? SpeechStopped;
     /// <summary>
     /// Atomic context-carrying variant of <see cref="SpeechStopped"/> delivering frozen
@@ -2332,6 +2337,12 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             _localAudioLoopSpeaking = false;
                             _localAudioLoopTrailingSilenceMs = 0.0;
                         }
+
+                        int? localVoicedMs = decision.UtteranceMetrics is { } localM
+                            ? (int)Math.Round(localM.SpeechDurationMs)
+                            : null;
+                        if (Volatile.Read(ref _stopped) == 0 && !Muted && !ct.IsCancellationRequested)
+                            LocalSpeechEnded?.Invoke(finishedId, localVoicedMs);
 
                         EnqueueAudio(outbound,
                             new OutboundCommand(

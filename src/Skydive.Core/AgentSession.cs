@@ -33,6 +33,12 @@ public sealed class AgentSessionOptions
     public bool SpeculativePartialAsrEnabled { get; set; } = SkydiveEnvConfig.ResolveSpeculativePartialAsrEnabled();
     public JevMode JevMode { get; set; } = SkydiveEnvConfig.ResolveJevMode();
     public bool PushToTalkEnabled { get; set; }
+    /// <summary>Default voice interaction mode (`SKYDIVE_VOICE_INTERACTION_MODE`, macOS PR #139).</summary>
+    public VoiceInteractionMode VoiceInteractionMode { get; set; } = SkydiveEnvConfig.ResolveVoiceInteractionMode();
+    /// <summary>Runtime speaker admission enforcement (`SKYDIVE_SPEAKER_ADMISSION_MODE`: off|shadow|active, default shadow, macOS PR #139).</summary>
+    public SpeakerAdmissionRuntimeMode SpeakerAdmissionMode { get; set; } = SkydiveEnvConfig.ResolveSpeakerAdmissionMode();
+    /// <summary>Opt-in selective Dual-Rail cloud diarization (`SKYDIVE_DUAL_RAIL_DIARIZATION_ENABLED`, default false, macOS PR #139).</summary>
+    public bool DualRailDiarizationEnabled { get; set; } = SkydiveEnvConfig.ResolveDualRailDiarizationEnabled();
     /// <summary>Whether telemetry events may include short raw text previews (false redacts `discarded_preview` as `&lt;redacted:N&gt;`, PR #53).</summary>
     public bool KeepTelemetryText { get; set; } = true;
     /// <summary>Near-field utterance peak linear RMS floor for voice/speculative gating (PR #39 / #53).</summary>
@@ -435,7 +441,14 @@ public sealed partial class AgentSession : IDisposable
         MemoryConsolidator? memoryConsolidator = null,
         string? userCustomInstructions = null,
         Func<double>? monotonicNowProvider = null,
-        CloudDecisionSidecar? cloudDecision = null)
+        CloudDecisionSidecar? cloudDecision = null,
+        SpeakerEmbeddingEngine? speakerEmbeddingEngine = null,
+        SpeakerProfileStore? speakerProfileStore = null,
+        VoiceAdmissionPolicy? voiceAdmissionPolicy = null,
+        RecentAmbientBuffer? recentAmbientBuffer = null,
+        VoiceSpeakerAudioTap? speakerAudioTap = null,
+        DualRailDiarizationClient? dualRailDiarizationClient = null,
+        ActiveCallHintDetector? activeCallHintDetector = null)
     {
         _model = model ?? throw new ArgumentNullException(nameof(model));
         _wire = wire ?? throw new ArgumentNullException(nameof(wire));
@@ -451,6 +464,47 @@ public sealed partial class AgentSession : IDisposable
         _options = options ?? new AgentSessionOptions();
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _monotonicNowProvider = monotonicNowProvider ?? DefaultMonotonicSeconds;
+        // Preserve compatibility with callers setting only PushToTalkEnabled = true.
+        if (_options.PushToTalkEnabled && _options.VoiceInteractionMode != VoiceInteractionMode.PushToTalk)
+            _options.VoiceInteractionMode = VoiceInteractionMode.PushToTalk;
+        else if (_options.VoiceInteractionMode == VoiceInteractionMode.PushToTalk)
+            _options.PushToTalkEnabled = true;
+        _voiceInteractionMode = _options.VoiceInteractionMode;
+        _speakerAdmissionMode = _options.SpeakerAdmissionMode;
+        _speakerEmbeddingEngine = speakerEmbeddingEngine ?? new SpeakerEmbeddingEngine(UnavailableSpeakerEmbeddingBackend.Instance);
+        _speakerProfileStore = speakerProfileStore ?? new SpeakerProfileStore(
+            Path.Combine(Path.GetTempPath(), $"skydive-speaker-profiles-session-{Guid.NewGuid():N}.json"),
+            SpeakerProfileStore.Configuration.FromEnv(),
+            loadFromDisk: false);
+        _voiceAdmissionPolicy = voiceAdmissionPolicy ?? new VoiceAdmissionPolicy();
+        _recentAmbientBuffer = recentAmbientBuffer ?? new RecentAmbientBuffer(nowProvider: _monotonicNowProvider);
+        _activeCallHintDetector = activeCallHintDetector ?? new ActiveCallHintDetector();
+        if (speakerAudioTap is not null)
+        {
+            _speakerAudioTap = speakerAudioTap;
+            _ownsSpeakerTap = false;
+        }
+        else
+        {
+            _speakerAudioTap = new VoiceSpeakerAudioTap(
+                _speakerEmbeddingEngine,
+                _speakerProfileStore,
+                dualRailEnabled: _options.DualRailDiarizationEnabled,
+                nowProvider: _monotonicNowProvider);
+            _ownsSpeakerTap = true;
+        }
+        if (dualRailDiarizationClient is not null)
+        {
+            _dualRailClient = dualRailDiarizationClient;
+            _ownsDualRailClient = false;
+        }
+        else
+        {
+            _dualRailClient = new DualRailDiarizationClient(
+                new DualRailDiarizationConfiguration(enabled: _options.DualRailDiarizationEnabled),
+                telemetry: _telemetry);
+            _ownsDualRailClient = true;
+        }
         var voiceOrigin = DateTimeOffset.UtcNow;
         long timestamp = Stopwatch.GetTimestamp();
         _voiceClock = clock ?? (() => voiceOrigin + Stopwatch.GetElapsedTime(timestamp));
@@ -637,6 +691,7 @@ public sealed partial class AgentSession : IDisposable
         WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
 
         bool hadActive = HasActiveTurn;
+        ResetVoiceAdmissionState(resetSessionClusters: true);
         DiscardPendingSpeculative(reason: "cancelled");
         ResetSpeculativeMismatchBackoff();
         CancelSpeculativePromotionInFlight();
@@ -3028,6 +3083,10 @@ public sealed partial class AgentSession : IDisposable
                 IReadOnlyList<string> memoryUpdateNotices = ConsumeMemoryUpdateNotices();
                 ExecutionPermit stepPermit = currentTurn.Permit;
                 var (reviewSummary, observedRevision) = stepPermit.ObserveReviewForStep();
+                (string? stepVoiceAdmissionHeader, Func<string?>? stepEphemeralAmbientProvider) =
+                    step == 0 && !isContinuation && fromVoice
+                        ? PrepareVoiceAdmissionForTurn(consume: true)
+                        : (null, null);
                 string turnHeader = _wire.BuildTurnHeader(
                     _clock(),
                     _sessionClock.Elapsed.TotalSeconds,
@@ -3044,7 +3103,8 @@ public sealed partial class AgentSession : IDisposable
                     memoryUpdateNotices: memoryUpdateNotices,
                     interruptedDrawingSummary: stepInterruptedDrawing,
                     userClearedAnnotationsNotice: stepUserClearedNotice,
-                    reviewSummary: reviewSummary);
+                    reviewSummary: reviewSummary,
+                    voiceAdmissionHeader: stepVoiceAdmissionHeader);
                 string? stepInitialFrameSummary = step == 0 && !isContinuation ? initialFrameSummaryForStep0 : null;
                 initialFrameSummaryForStep0 = null;
                 string headerWithFrame = string.IsNullOrWhiteSpace(stepInitialFrameSummary)
@@ -3060,7 +3120,8 @@ public sealed partial class AgentSession : IDisposable
                     Instructions: instructions,
                     UserText: framedUserText,
                     Images: nextImages,
-                    IsContinuation: isContinuation);
+                    IsContinuation: isContinuation,
+                    EphemeralUserContextProvider: stepEphemeralAmbientProvider);
 
                 IWireStreamParser parser = _wire.CreateResilientStreamParser();
                 (double Width, double Height)? stepPictureBounds = activeFrame is { ImageWidth: > 0, ImageHeight: > 0 }
@@ -7507,6 +7568,7 @@ public sealed partial class AgentSession : IDisposable
         ClearVisualProgressState();
         ResetTurnLatencyMilestones();
         ResetCancelledUtteranceTracking();
+        ResetVoiceAdmissionState(resetSessionClusters: true);
         lock (_voiceStateGate)
         {
             _awaitingVoiceUtteranceFinal = false;
@@ -7577,6 +7639,12 @@ public sealed partial class AgentSession : IDisposable
         _disposed = true;
         _model.RateLimitRetryScheduled -= OnModelRateLimitRetryScheduled;
         _cloudDecision?.Dispose();
+        ResetVoiceAdmissionState(resetSessionClusters: true);
+        if (_ownsSpeakerTap)
+            _speakerAudioTap.Dispose();
+        if (_ownsDualRailClient)
+            _dualRailClient.Dispose();
+        _clearProfilesGate.Dispose();
         _overlay.PersistentVisualMutated -= OnOverlayPersistentVisualMutated;
         // PR #45: shutdown / dispose must NOT spawn background consolidation.
         CancelMemoryConsolidation(clearBufferedTrajectories: false);

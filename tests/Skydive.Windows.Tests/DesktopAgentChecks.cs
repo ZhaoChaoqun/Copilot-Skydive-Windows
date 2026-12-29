@@ -2657,6 +2657,69 @@ internal static class DesktopAgentChecks
         await RunAnswerCardChecksAsync(ct);
         await RunMixedDrawingCloseChecksAsync(ct);
         await RunV161SpeakerStorageAndWasapiChecksAsync(ct);
+        await RunV162TrayVoiceModesAndTapChecksAsync(ct);
+    }
+
+    private static async Task RunV162TrayVoiceModesAndTapChecksAsync(CancellationToken ct)
+    {
+        // 1. Live non-polling WindowsActiveCallHintSnapshotCollector smoke check (never throws, never includes own process)
+        ActiveCallEnvironmentSnapshot snap = WindowsActiveCallHintSnapshotCollector.CollectLiveSnapshot();
+        Check(snap is not null && snap.VisibleWindows is not null,
+            "v1.62 #139: WindowsActiveCallHintSnapshotCollector collects live snapshot safely without polling or throwing");
+
+        // 2. TrayController Voice Mode submenu (Personal/MeetingAssist/PushToTalk), non-forcing call hint, and ClearSpeakerProfiles trigger
+        using (var tray = new TrayController(voiceInteractionMode: VoiceInteractionMode.Personal))
+        {
+            VoiceInteractionMode? picked = null;
+            int clearTriggered = 0;
+            tray.VoiceInteractionModeSelected += m => picked = m;
+            tray.ClearSpeakerProfilesRequested += () => clearTriggered++;
+            tray.ActiveCallSuggestionProvider = () => new ActiveCallHint("Microsoft Teams", "ms-teams", "active_call_window");
+
+            bool initPersonal = tray.IsVoiceInteractionModeCheckedForTesting(VoiceInteractionMode.Personal) &&
+                                !tray.IsVoiceInteractionModeCheckedForTesting(VoiceInteractionMode.MeetingAssist) &&
+                                !tray.IsVoiceInteractionModeCheckedForTesting(VoiceInteractionMode.PushToTalk);
+            string? personalHint = tray.RefreshAndGetActiveCallHintHeaderForTesting();
+
+            tray.SelectVoiceInteractionModeForTesting(VoiceInteractionMode.MeetingAssist);
+            bool switchedMeeting = picked == VoiceInteractionMode.MeetingAssist &&
+                                   tray.IsVoiceInteractionModeCheckedForTesting(VoiceInteractionMode.MeetingAssist) &&
+                                   !tray.IsVoiceInteractionModeCheckedForTesting(VoiceInteractionMode.Personal);
+
+            tray.TriggerClearSpeakerProfilesForTesting();
+
+            Check(
+                initPersonal &&
+                (personalHint?.Contains("Microsoft Teams", StringComparison.Ordinal) ?? false) &&
+                switchedMeeting &&
+                clearTriggered == 1,
+                "v1.62 #139: TrayController voice mode submenu syncs modes, shows non-forcing call suggestion, and triggers voiceprint reset");
+        }
+
+        // 3. AudioCaptureEngine QA fixture PcmChunkTap delivers chunks with monotonic ActiveRouteEpoch
+        var tapped = new List<(int Bytes, ulong Epoch, AudioDeviceBucket Bucket)>();
+        static async IAsyncEnumerable<byte[]> OneFixtureChunk([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token)
+        {
+            await Task.Yield();
+            token.ThrowIfCancellationRequested();
+            yield return new byte[AudioCaptureEngine.ChunkBytes];
+        }
+        var engine = new AudioCaptureEngine(OneFixtureChunk)
+        {
+            PcmChunkTap = (chunk, epoch, bucket) => tapped.Add((chunk.Length, epoch, bucket))
+        };
+        await foreach (byte[] _ in engine.Capture40msChunksAsync(ct)) { }
+        ulong epoch1 = engine.ActiveRouteEpoch;
+        await foreach (byte[] _ in engine.Capture40msChunksAsync(ct)) { }
+        ulong epoch2 = engine.ActiveRouteEpoch;
+
+        Check(
+            tapped.Count == 2 &&
+            tapped[0].Bytes == AudioCaptureEngine.ChunkBytes &&
+            tapped[0].Epoch == epoch1 &&
+            tapped[1].Epoch == epoch2 &&
+            epoch2 == epoch1 + 1,
+            "v1.62 #139: AudioCaptureEngine.PcmChunkTap delivers chunks with strictly monotonic ActiveRouteEpoch across reopens");
     }
 
     private static async Task RunV161SpeakerStorageAndWasapiChecksAsync(CancellationToken ct)

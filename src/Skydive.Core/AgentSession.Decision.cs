@@ -41,7 +41,8 @@ public sealed partial class AgentSession
 
     private DecisionOnset? CaptureDecisionOnset(string? uid, bool held)
     {
-        if (_cloudDecision is not { IsActive: true } || uid is null || (_options.PushToTalkEnabled && !held) ||
+        if (IsActiveSpeakerAdmissionEnabled ||
+            _cloudDecision is not { IsActive: true } || uid is null || (_options.PushToTalkEnabled && !held) ||
             !_options.SpeculativePartialAsrEnabled || !_model.SupportsSpeculativeResponses ||
             !ScreenAccessEnabled || !DesktopControlEnabled || HasActiveTurn || IsPromotingSpeculative)
             return null;

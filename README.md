@@ -26,6 +26,12 @@
 
 ## 快速上手
 
+**v1.62 软标记说话人准入策略、三模式切换、15s 内存环境缓冲与可选双轨云端说话人分离（#139）**：
+- **默认 `shadow` 观察与 Soft-Tag-Only 准入策略**：新增 `SKYDIVE_SPEAKER_ADMISSION_MODE`（`off` / `shadow` 默认 / `active`）与 `SKYDIVE_VOICE_INTERACTION_MODE`（`personal` 默认 / `meeting_assist` / `push_to_talk`）；默认 `shadow` 纯观察仅记录无原始音频、无非机主原文的 `voice.speaker_shadow` 结构化遥测（不丢句、不注入 Tier-2、不写声纹文件）。显式开启 `active` 后启用 `VoiceAdmissionPolicy`（急停短语恒定 `BrakeBypass`；`Personal` 模式下未校准/短句 `<1000ms`/低置信/混说永不硬丢；`MeetingAssist` 仅放行显式唤醒词或明确桌面指令；`Active` 下关闭 Final 前文本投机与 CloudDecision partial 外发），并在真实消费 `BuildTurnHeader` 时注入 `[Voice admission]` 及经克隆窗口 `store: false` 单次发送的 15s 内存 `[Recent ambient]`（绝不写入 `VFSMemoryStore` 或服务端响应链，保持 Tier-1 静态提示词 KV 缓存稳定）。
+- **非阻塞 24kHz PCM 旁路与热插拔路由隔离**：`VoiceSpeakerAudioTap` 通过有界 `Channel` 非阻塞旁路接收 40ms 24kHz PCM，结合 `AudioCaptureEngine.ActiveRouteEpoch` 与 `PersistentVoiceClient.LocalSpeechEnded` 精准冻结每句音频、起声即捕获 `ProfileGenerationAtOnset`；句中发生 WASAPI 热插拔换代或队列溢出时自动重置近场底噪并禁止错误评分/注册/双轨上传。
+- **托盘三模式受控切换、无轮询会议提示与单飞清除声纹**：系统托盘新增「语音模式」（个人模式 / 会议助手 / 按键说话，动态切换走受控重启并保留 v1.44 按键说话独立门控与热键冲突校验；展开菜单时按需触发非强迫的 `ActiveCallHintDetector` 会议提示，`AutoSwitch` 恒为 `false`）及「清除本机声纹」（单飞离 UI 线程执行 `ClearAllProfilesAsync` 并同步清空环境缓冲/旁路/取消双轨，诚实反馈成败）。
+- **可选双轨云端说话人分离**：新增纯 BCL `DualRailDiarizationClient`（`SKYDIVE_DUAL_RAIL_DIARIZATION_ENABLED` 默认 `false`，支持 `SKYDIVE_DUAL_RAIL_MODEL` / `SKYDIVE_DUAL_RAIL_ENDPOINT` / `SKYDIVE_DUAL_RAIL_KEYWORDS`），复用 `IVoiceSocketAdapter` 单飞运行，严格遵守 `DualRailTriggerPolicy`、`CrossRequestSpeakerTracking == false` 隐私豁免及 4 类服务端错误码会话级自动降级。
+
 **v1.61 本地说话人嵌入基础设施、动态近场估算与 WASAPI 分设备声纹库（#136 + #143）**：
 - **纯 .NET 10 声纹数学与 Kaldi int16 缩放（#143）**：新增 `SpeakerEmbeddingMath`（支持非零偏移 `ReadOnlySpan<byte>` PCM16 解码与奇尾截断、精确 3:2 24kHz→16kHz 线性重采样、`BuildPreprocessorWaveform16k` 严格按 `* 32768.0` 缩放 CAM++ v2 预处理器输入而不影响 ASR/近场计算、逐频带 80-bin FBank 均值归一化、双精度 L2/余弦与嵌入均值）及可注入 `ISpeakerEmbeddingBackend`（无模型时默认 `UnavailableSpeakerEmbeddingBackend` 安全退化 `IsAvailable == false`，保持 `Skydive.Core` 零 NuGet 依赖，线上语音行为零变更）。
 - **动态近场估算与长句滑窗混说检测**：新增 `AcousticProximityEstimator`（非语音环境底噪双速 EMA `0.20/0.04`、动态有声 SNR 与直达混响比代理 `DrrProxyDb`，输出 `Near`/`Mid`/`Far`/`Unknown`）与 `SpeakerEmbeddingEngine`（`>=2000ms` 激活 1.5s/0.75s/0.35s 尾窗滑窗混说检测，失败窗不跨空比较、`HasCompleteWindowCoverage` 与真实 VAD `HasVerifiedVoicedDuration` 严格门控，后台串行异步队列隔离音频采集）。
