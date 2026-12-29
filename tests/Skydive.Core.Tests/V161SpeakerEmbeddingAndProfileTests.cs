@@ -940,13 +940,27 @@ internal static class V161SpeakerEmbeddingAndProfileTests
             catch (InvalidOperationException) { cachedMissingCSaveBlocked = true; }
             bool cachedMissingAEnrollBlocked = !missingA.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BuiltInMic);
 
+            // Codex R6 P1: Successful load in space Y MUST NOT clear space X's pending disk revalidation flag!
+            string crossSpacePath = Path.Combine(tempDir, "cross-space-reval.json");
+            var spaceXA = new SpeakerProfileStore(crossSpacePath, new SpeakerProfileStore.Configuration(embeddingSpaceId: "space_x"), loadFromDisk: true);
+            string spaceYJson = BuildPrototypePayloadJson(1).Replace(SpeakerEmbeddingMath.EmbeddingSpaceId, "space_y", StringComparison.Ordinal);
+            File.WriteAllText(crossSpacePath, spaceYJson, utf8NoBom);
+            var spaceXB = new SpeakerProfileStore(crossSpacePath, new SpeakerProfileStore.Configuration(embeddingSpaceId: "space_x"), loadFromDisk: true);
+            var spaceYC = new SpeakerProfileStore(crossSpacePath, new SpeakerProfileStore.Configuration(embeddingSpaceId: "space_y"), loadFromDisk: true);
+            bool spaceXASaveBlockedAfterYLoad = false;
+            try { spaceXA.Save(); }
+            catch (InvalidOperationException) { spaceXASaveBlockedAfterYLoad = true; }
+            bool spaceYFilePreserved = File.ReadAllText(crossSpacePath, utf8NoBom).Contains("space_y", StringComparison.Ordinal);
+
             check(
                 cap64RoundTrip && raw64PositiveControlOk &&
                 over65Store.HasLoadFailure && !over65Store.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
                 !over65Store.EnrollOwnerPrototype(ownerA, AudioDeviceBucket.BluetoothHfp) && over65SaveBlocked &&
                 over65LazySaveBlocked && over65LazyEnrollBlocked && over65LazyStore.HasLoadFailure &&
-                failedB.HasLoadFailure && cachedMissingCSaveBlocked && cachedMissingAEnrollBlocked,
-                "v1.61 #136: Unified HardMaxPrototypesPerDevice (64) passes BOM-free 64 control and blocks 65-prototype overwrite across cached Missing & loadFromDisk:false");
+                failedB.HasLoadFailure && cachedMissingCSaveBlocked && cachedMissingAEnrollBlocked &&
+                spaceXB.HasLoadFailure && !spaceYC.HasLoadFailure && spaceYC.IsCalibrated(AudioDeviceBucket.BuiltInMic) &&
+                spaceXASaveBlockedAfterYLoad && spaceYFilePreserved,
+                "v1.61 #136: Per-space disk revalidation blocks cross-space Save() overwrite and 65-prototype external files fail closed");
 
             // Simulated disk write failure & delete failure preserve disk/memory parity honestly
             fakeStorage.FailWrite = true;
