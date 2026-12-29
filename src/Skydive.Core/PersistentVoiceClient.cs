@@ -2184,23 +2184,38 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     {
                         TouchActivity();
                         string utteranceId = _telemetry.AllocateUtteranceId();
-                        byte[] preRollPayload;
+                        byte[]? preRollPayload = null;
+                        List<(string Uid, SpeechDiscardReason Reason)>? lostOnset = null;
                         lock (_stateLock)
                         {
-                            if (Muted || seenMuteEpoch != _muteEpoch || outbound.ResetIdleCapture || Volatile.Read(ref _stopped) != 0)
+                            if (Muted || seenMuteEpoch != _muteEpoch || Volatile.Read(ref _stopped) != 0)
                                 break;
-                            preRollPayload = DrainPreRollLocked();
-                            _currentAudioUtteranceId = utteranceId;
-                            _localAudioLoopSpeaking = true;
-                            _localAudioLoopTrailingSilenceMs = 0.0;
-                            _localAudioLoopUtteranceMetrics = decision.UtteranceMetrics;
-                            _activeShadow.Reset();
-                            _activeShadow.RecordVoicedFrame(frameNow);
+                            if (outbound.ResetIdleCapture)
+                            {
+                                // The handshake failed inside ProcessFrame. Track the
+                                // phrase locally to its end, but never give it an upload.
+                                QueueDiscardLocked(ref lostOnset, utteranceId, SpeechDiscardReason.Disconnected);
+                            }
+                            else
+                            {
+                                preRollPayload = DrainPreRollLocked();
+                                _currentAudioUtteranceId = utteranceId;
+                                _localAudioLoopSpeaking = true;
+                                _localAudioLoopTrailingSilenceMs = 0.0;
+                                _localAudioLoopUtteranceMetrics = decision.UtteranceMetrics;
+                                _activeShadow.Reset();
+                                _activeShadow.RecordVoicedFrame(frameNow);
+                            }
                         }
 
                         inUtterance = true;
                         activeUtteranceId = utteranceId;
                         uploadFilled = 0;
+                        if (preRollPayload is null)
+                        {
+                            EmitDiscards(lostOnset);
+                            break;
+                        }
 
                         // Fire barge-in / screenshot pre-fetch signal IMMEDIATELY before any network I/O.
                         if (Volatile.Read(ref _stopped) == 0 && !Muted && !ct.IsCancellationRequested)

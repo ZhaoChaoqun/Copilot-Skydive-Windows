@@ -1131,9 +1131,10 @@ public static class FullDuplexVoiceTests
                 $"Cold start preserves all pre-roll and live speech through Ready and one owned Final (uploaded={uploaded.Length}, discarded={discards.Count})");
         }
 
-        foreach (string condition in new[] { "maximum", "overflow", "failed", "partial frame", "mid-speech", "mute", "stop" })
+        foreach (string condition in new[] { "maximum", "overflow", "failed", "partial frame", "onset", "mid-speech", "mute", "stop" })
         {
-            bool failedSetup = condition is "failed" or "partial frame" or "mid-speech";
+            bool speaking = condition is "onset" or "mid-speech";
+            bool failedSetup = speaking || condition is "failed" or "partial frame";
             var initial = new FakeVoiceSocket((s, m) =>
             {
                 if (m.GetProperty("type").GetString() == "session.update") s.EnqueueServer(SessionUpdatedJson);
@@ -1147,16 +1148,26 @@ public static class FullDuplexVoiceTests
             int opens = 0;
             var discarded = new ConcurrentQueue<SpeechDiscardReason>();
             var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            IAcousticTurnDetector detector = condition switch
+            {
+                "onset" => new OnFirstOnsetDetector(() =>
+                {
+                    initial.EnqueueServer("""{"type":"session.closed"}""");
+                    failed.Task.WaitAsync(timeout).GetAwaiter().GetResult();
+                }),
+                "mid-speech" => new AcousticTurnDetector(),
+                _ => new MarkedTurnDetector()
+            };
             using var client = new PersistentVoiceClient(() => ++opens == 1 ? initial : retry,
-                turnDetector: condition == "mid-speech" ? new AcousticTurnDetector() : new MarkedTurnDetector(), connectOnStart: true);
+                turnDetector: detector, connectOnStart: true);
             client.ConnectionStateChanged += state =>
             {
                 if (state == VoiceConnectionState.Hibernating) failed.TrySetResult();
             };
             client.SpeechDiscarded += (_, reason) => discarded.Enqueue(reason);
-            byte[] first = condition == "mid-speech" ? Speech40msChunks(10).SelectMany(x => x).ToArray() :
+            byte[] first = speaking ? Speech40msChunks(10).SelectMany(x => x).ToArray() :
                 Utterance(condition switch { "maximum" => 750, "overflow" => 751, "failed" => 45, _ => 300 }, 25);
-            byte[] fresh = condition == "mid-speech"
+            byte[] fresh = speaking
                 ? Speech40msChunks(10).SelectMany(x => x).Concat(new byte[35 * PersistentVoiceClient.FrameBytes20ms]).ToArray()
                 : Utterance(12, 83);
             async IAsyncEnumerable<byte[]> DuringSetup()
@@ -1172,9 +1183,9 @@ public static class FullDuplexVoiceTests
                 {
                     if (condition == "failed") yield return new byte[PersistentVoiceClient.FrameBytes20ms];
                     if (condition == "partial frame") yield return new byte[PersistentVoiceClient.FrameBytes20ms / 2];
-                    initial.EnqueueServer("""{"type":"session.closed"}""");
+                    if (condition != "onset") initial.EnqueueServer("""{"type":"session.closed"}""");
                     await failed.Task.WaitAsync(timeout);
-                    if (condition == "mid-speech") yield return fresh;
+                    if (speaking) yield return fresh;
                 }
                 if (condition != "maximum") yield return fresh;
                 if (!failedSetup) initial.EnqueueServer("""{"type":"session.created"}""");
@@ -1401,6 +1412,24 @@ public static class FullDuplexVoiceTests
         check(posted.CommitCount == 1 && committedFinals.Single().Text == "posted" &&
               posted.SentSnapshot.All(m => m.GetProperty("type").GetString() != "input_audio_buffer.clear"),
             "A mute after the commit has reached the socket does not clear or steal its pending Final");
+    }
+
+    private sealed class OnFirstOnsetDetector(Action onFirstOnset) : IAcousticTurnDetector
+    {
+        private readonly AcousticTurnDetector _detector = new();
+        private bool _fired;
+
+        public void Reset() => _detector.Reset();
+        public AcousticFrameDecision ProcessFrame(ReadOnlySpan<byte> frame)
+        {
+            var decision = _detector.ProcessFrame(frame);
+            if (!_fired && decision.State == AcousticState.SpeechStarted)
+            {
+                _fired = true;
+                onFirstOnset();
+            }
+            return decision;
+        }
     }
 
     private sealed class MarkedTurnDetector : IAcousticTurnDetector
