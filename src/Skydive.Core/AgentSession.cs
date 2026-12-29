@@ -4126,6 +4126,7 @@ public sealed partial class AgentSession : IDisposable
                     nint verifiedSearchTargetHwnd = 0;
                     SearchOverlayState verifiedSearchState = SearchOverlayState.Closed;
                     long? requiredSearchFocusGeneration = null;
+                    KeyboardControlIdentity? requiredSearchControl = null;
                     if (awaitingLauncherVerification &&
                         !SessionCaptureCoordinator.IsEscapeKeyPress(cmd.Action))
                     {
@@ -4180,6 +4181,7 @@ public sealed partial class AgentSession : IDisposable
 
                             verifiedSearchState = searchRes.State;
                             verifiedSearchTargetHwnd = searchRes.TargetWindowHandle;
+                            requiredSearchControl = searchRes.VerifiedControl;
                             if (searchRes.Visible == true && verifiedSearchTargetHwnd != 0)
                             {
                                 // PR #173 R3 P1 #2: Establish bound panel HWND + FocusGeneration immediately on the
@@ -5086,14 +5088,18 @@ public sealed partial class AgentSession : IDisposable
                                                 lf.WindowHandle == healCandidate.WindowHandle &&
                                                 (healCandidate.ProcessId <= 0 || lf.ProcessId == healCandidate.ProcessId) &&
                                                 (healCandidate.DisplayHandle == 0 || lf.DisplayHandle == healCandidate.DisplayHandle);
+                                            bool controlMatches = healSnap.VerifiedControl is not { } healCtrl ||
+                                                (liveHealFocus is { IsValid: true } lfc && lfc.KeyboardControl == healCtrl);
                                             if (healHwnd == healCandidate.WindowHandle &&
                                                 healSnap.IsFullSizeSearchPanel(healCandidate.WindowHandle) &&
                                                 _desktop.FocusGeneration == healCandidate.VerifiedFocusGeneration &&
+                                                controlMatches &&
                                                 (inputObservationStarted != true || liveFgMatches))
                                             {
                                                 verifiedSearchTargetHwnd = healCandidate.WindowHandle;
                                                 verifiedSearchState = healState;
                                                 requiredSearchFocusGeneration = healCandidate.VerifiedFocusGeneration;
+                                                requiredSearchControl = healSnap.VerifiedControl;
                                                 // PR #173 R1 P2 #7: Recompute fieldNavigation after self-heal so a self-healed
                                                 // Tab stays inside Search selection instead of falling into external fieldNavigation!
                                                 fieldNavigation = false;
@@ -5190,6 +5196,15 @@ public sealed partial class AgentSession : IDisposable
                                         revokedFocusForCurrentCommand = true;
                                         result = ToolExecutionResult.Failure("input.keyboard_target_changed",
                                             "Windows Search focus drifted before dispatch. Inspect the fresh screen before continuing.");
+                                        break;
+                                    }
+                                    if (requiredSearchControl is { } reqCtrl &&
+                                        (preCommandFocus is not { IsValid: true } preCtrlFocus || preCtrlFocus.KeyboardControl != reqCtrl))
+                                    {
+                                        RevokeKeyboardFocus("focus_drift", KeyboardDeliveryState.NotStarted);
+                                        revokedFocusForCurrentCommand = true;
+                                        result = ToolExecutionResult.Failure("input.keyboard_target_changed",
+                                            "Windows Search focused control changed before dispatch. Inspect the fresh screen before continuing.");
                                         break;
                                     }
                                     // PR #173 R2 P1 #4: Allow controlled child-control transition (e.g. SearchBox -> ResultsList)
@@ -5352,6 +5367,16 @@ public sealed partial class AgentSession : IDisposable
                                         revokedFocusForCurrentCommand = true;
                                         result = ToolExecutionResult.Failure("input.keyboard_target_changed",
                                             "Windows Search focus drifted before dispatch. Inspect the fresh screen before continuing.");
+                                        break;
+                                    }
+                                    if (requiredSearchControl is { } finalReqCtrl &&
+                                        (TryCaptureLiveFocusSnapshot(keyboard: true) is not { IsValid: true } finalCtrlFocus ||
+                                         finalCtrlFocus.KeyboardControl != finalReqCtrl))
+                                    {
+                                        RevokeKeyboardFocus("focus_drift", KeyboardDeliveryState.NotStarted);
+                                        revokedFocusForCurrentCommand = true;
+                                        result = ToolExecutionResult.Failure("input.keyboard_target_changed",
+                                            "Windows Search focused control changed before dispatch. Inspect the fresh screen before continuing.");
                                         break;
                                     }
                                     if (!DesktopControlEnabled || (_options.RequireScreenAccessForDesktop && !ScreenAccessEnabled))
@@ -5855,15 +5880,15 @@ public sealed partial class AgentSession : IDisposable
                                 }
                                 else if (cmd.Action is HotkeyAction || SessionCaptureCoordinator.IsEscapeKeyPress(cmd.Action))
                                 {
-                                    // PR #173 R3 P1 #2: In-Search query-editing hotkeys (e.g. ctrl+a/v/x/z inside
-                                    // verified Search) keep the bound Search panel HWND & VerifiedFocusGeneration intact
-                                    // (only clearing DeliveredQueryText on destructive selection/cut until fresh text lands);
-                                    // external hotkeys and Escape retire Search ownership and recovery candidates cleanly,
-                                    // WITHOUT disarming awaitingLauncherVerification on Escape (PR #80).
-                                    if (verifiedSearchTargetHwnd != 0 && isSearchQueryEditing && cmd.Action is HotkeyAction)
+                                    // PR #173 R3/R4 P1 #2: ANY hotkey dispatched inside a verified Search window
+                                    // (e.g. ctrl+a/v/x/z, shift+down, ctrl+home) retains bound panel HWND & original
+                                    // VerifiedFocusGeneration (clearing DeliveredQueryText only on query-editing hotkeys);
+                                    // external hotkeys and Escape retire Search ownership cleanly without disarming
+                                    // awaitingLauncherVerification on Escape (PR #80).
+                                    if (verifiedSearchTargetHwnd != 0 && cmd.Action is HotkeyAction)
                                     {
                                         revokedSearchRecoveryCandidate = null;
-                                        if (turnOpenedSearch is { } keptSearch)
+                                        if (isSearchQueryEditing && turnOpenedSearch is { } keptSearch)
                                             turnOpenedSearch = keptSearch with { DeliveredQueryText = false };
                                     }
                                     else
@@ -5883,24 +5908,32 @@ public sealed partial class AgentSession : IDisposable
                                         if (verifiedSearchTargetHwnd != 0 &&
                                             !string.IsNullOrWhiteSpace(deliveredText.Literal))
                                         {
-                                            turnOpenedSearch = new TurnOpenedSearchState(
-                                                currentTurn.Epoch,
-                                                verifiedSearchTargetHwnd,
-                                                preCommandFocus?.ProcessId ?? 0,
-                                                preCommandFocus?.DisplayHandle ?? 0,
-                                                DeliveredQueryText: true,
-                                                VerifiedFocusGeneration: _desktop.FocusGeneration);
+                                            // PR #173 R4 P1 #1: NEVER overwrite the first-verified FocusGeneration with
+                                            // post-dispatch _desktop.FocusGeneration — preserve original VerifiedFocusGeneration
+                                            // so an A->B->A drift during text dispatch is caught immediately below!
+                                            turnOpenedSearch = turnOpenedSearch is { } existingBound &&
+                                                existingBound.TurnEpoch == currentTurn.Epoch &&
+                                                existingBound.WindowHandle == verifiedSearchTargetHwnd
+                                                ? existingBound with { DeliveredQueryText = true }
+                                                : new TurnOpenedSearchState(
+                                                    currentTurn.Epoch,
+                                                    verifiedSearchTargetHwnd,
+                                                    preCommandFocus?.ProcessId ?? 0,
+                                                    preCommandFocus?.DisplayHandle ?? 0,
+                                                    DeliveredQueryText: true,
+                                                    VerifiedFocusGeneration: requiredSearchFocusGeneration ?? _desktop.FocusGeneration);
                                         }
                                     }
                                 }
                                 if (awaitingLauncherVerification && verifiedSearchTargetHwnd != 0)
                                 {
                                     queryKeyboardTarget ??= preCommandFocus;
-                                    if (isSearchSelectionOnly && turnOpenedSearch is { } existingSearch &&
+                                    if (turnOpenedSearch is { } existingSearch &&
                                         _desktop.FocusGeneration != existingSearch.VerifiedFocusGeneration)
                                     {
-                                        // PR #173 R2/R3 P1 #3: Focus drifted during selection navigation -> revoke keyboard
-                                        // focus AND explicitly truncate this batch so no trailing click/press can run!
+                                        // PR #173 R4 P1 #1/#2: Uniform post-dispatch FocusGeneration drift check across
+                                        // EVERY verified-Search command (text, hotkeys like shift+down, arrows, tab):
+                                        // revoke keyboard focus AND truncate the batch immediately!
                                         RevokeKeyboardFocus("focus_drift", KeyboardDeliveryState.NotStarted);
                                         anyFailed = true;
                                         selectionFocusDrifted = true;

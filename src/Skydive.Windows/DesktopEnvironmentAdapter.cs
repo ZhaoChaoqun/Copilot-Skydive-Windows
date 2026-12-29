@@ -1002,6 +1002,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         bool focusedControlIsQueryInput = false;
         bool focusedControlIsResultList = false;
         bool nonResultControlFocusDetected = false;
+        KeyboardControlIdentity? verifiedSearchControl = null;
         if (!externalEditableFocusDetected && fgHwnd != 0 && fgThreadId != 0 &&
             ActionGate.TryCaptureKeyboardControl(fgHwnd, fgThreadId, out KeyboardControlIdentity kbdCtrl))
         {
@@ -1010,11 +1011,19 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
             {
                 string ctrlClass = clsBuf.ToString();
                 if (IsKnownSearchResultListControlClass(ctrlClass))
+                {
                     focusedControlIsResultList = true;
+                    verifiedSearchControl = kbdCtrl;
+                }
                 else if (IsKnownSearchQueryInputControlClass(ctrlClass))
+                {
                     focusedControlIsQueryInput = true;
+                    verifiedSearchControl = kbdCtrl;
+                }
                 else
+                {
                     nonResultControlFocusDetected = true;
+                }
             }
             else
             {
@@ -1064,7 +1073,8 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
             ResultReadyWindowHandle: resultReadyWindowHandle,
             FullSizeSearchPanelWindowHandles: fullSizePanels,
             ExternalEditableFocusDetected: externalEditableFocusDetected,
-            NonResultControlFocusDetected: nonResultControlFocusDetected);
+            NonResultControlFocusDetected: nonResultControlFocusDetected,
+            VerifiedControl: (queryFocus is not null || resultReadyWindowHandle is not null) ? verifiedSearchControl : null);
     }
 
     /// <summary>

@@ -255,7 +255,8 @@ public sealed record SearchLauncherWindowSnapshot(
     nint? ResultReadyWindowHandle = null,
     IReadOnlySet<nint>? FullSizeSearchPanelWindowHandles = null,
     bool ExternalEditableFocusDetected = false,
-    bool NonResultControlFocusDetected = false)
+    bool NonResultControlFocusDetected = false,
+    KeyboardControlIdentity? VerifiedControl = null)
 {
     public const int MinFullSizePanelWidth = 360;
     public const int MinFullSizePanelHeight = 260;
@@ -279,7 +280,8 @@ public sealed record SearchLauncherVerificationResult(
     SearchOverlayState State,
     SearchLauncherQueryFocus? QueryFocus,
     nint TargetWindowHandle,
-    SearchLauncherWindowSnapshot? LatestSnapshot);
+    SearchLauncherWindowSnapshot? LatestSnapshot,
+    KeyboardControlIdentity? VerifiedControl = null);
 
 /// <summary>
 /// Focused coordinator for frame capture, atomic Issue #35 display-switch synchronization,
@@ -1625,7 +1627,7 @@ public sealed class SessionCaptureCoordinator
                         {
                             nint targetHwnd = reuseCurrent.QueryFocus?.WindowHandle ?? effectiveBoundHwnd;
                             return new SearchLauncherVerificationResult(
-                                true, SearchOverlayState.QueryReady, reuseCurrent.QueryFocus, targetHwnd, reuseCurrent);
+                                true, SearchOverlayState.QueryReady, reuseCurrent.QueryFocus, targetHwnd, reuseCurrent, reuseCurrent.VerifiedControl);
                         }
                     }
 
@@ -1639,7 +1641,7 @@ public sealed class SessionCaptureCoordinator
                         if (hwndMatches)
                         {
                             return new SearchLauncherVerificationResult(
-                                true, SearchOverlayState.ResultReady, QueryFocus: null, TargetWindowHandle: resultHwnd, LatestSnapshot: reuseCurrent);
+                                true, SearchOverlayState.ResultReady, QueryFocus: null, TargetWindowHandle: resultHwnd, LatestSnapshot: reuseCurrent, VerifiedControl: reuseCurrent.VerifiedControl);
                         }
                     }
 
@@ -1700,7 +1702,7 @@ public sealed class SessionCaptureCoordinator
                             if (!requireQueryFocus || targetHwnd != 0)
                             {
                                 return new SearchLauncherVerificationResult(
-                                    true, SearchOverlayState.QueryReady, current.QueryFocus, targetHwnd, current);
+                                    true, SearchOverlayState.QueryReady, current.QueryFocus, targetHwnd, current, current.VerifiedControl);
                             }
                         }
                         else if (latestState == SearchOverlayState.ResultReady &&
@@ -1711,7 +1713,7 @@ public sealed class SessionCaptureCoordinator
                                 (effectivePre is not null || sameTurnQueryDeliveredWindowHandle == targetHwnd))
                             {
                                 return new SearchLauncherVerificationResult(
-                                    true, SearchOverlayState.ResultReady, QueryFocus: null, TargetWindowHandle: targetHwnd, LatestSnapshot: current);
+                                    true, SearchOverlayState.ResultReady, QueryFocus: null, TargetWindowHandle: targetHwnd, LatestSnapshot: current, VerifiedControl: current.VerifiedControl);
                             }
                         }
                         else if (!requireQueryFocus &&

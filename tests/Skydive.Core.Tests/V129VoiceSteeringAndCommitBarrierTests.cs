@@ -4300,6 +4300,95 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
             check(buttonBeatsContinuity && coldDriftTruncatedClick && ctrlAKeptBindingAndBlockedReturn,
                 $"v1.60 R3 P1 hardening: NonResultControlFocusDetected beats continuity, cold ResultReady selection drift truncates trailing click, and in-Search ctrl+a retains FocusGeneration binding (btn={buttonBeatsContinuity}, trunc={coldDriftTruncatedClick}, ctrlA={ctrlAKeptBindingAndBlockedReturn})");
+
+            // 9. Round-4 P1 Hardening:
+            //    (a) A->B->A FocusGeneration drift DURING `text Calc` does NOT overwrite original VerifiedFocusGeneration and truncates trailing `press return`!
+            //    (b) In-Search `hotkey shift+down` retains Search binding and catches FocusGeneration drift immediately!
+            //    (c) VerifiedControl probe mismatch (probe saw ListBox 2222, then same-panel Button 3333 took focus before preCommandFocus) blocks `press return`!
+            int probeK = 0;
+            var executedK = new List<string>();
+            var desktopK = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusQuery,
+                FocusGen = 100
+            };
+            desktopK.CustomSearchSnapshot = () =>
+                Interlocked.Increment(ref probeK) == 1 ? (true, snapEmpty) : (true, snapQuery);
+            desktopK.OnExecuteFocusedKey = (cmd, _) =>
+            {
+                executedK.Add(cmd.RawLine);
+                if (cmd.Action is TextAction)
+                    desktopK.FocusGen = 102; // A->B->A focus bounce DURING text dispatch!
+                return ToolExecutionResult.Success("{\"ok\":true}");
+            };
+            var modelK = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\ntext Calc\npress return\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionK = CreateSession(modelK, desktopK, captureOnStart: true);
+            _ = await sessionK.SubmitTurnAsync("Drift during text dispatch", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool textDriftBlockedReturn = executedK.SequenceEqual(["text Calc"]);
+
+            int probeL = 0;
+            var executedL = new List<string>();
+            var desktopL = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusQuery,
+                FocusGen = 110
+            };
+            desktopL.CustomSearchSnapshot = () =>
+                Interlocked.Increment(ref probeL) == 1 ? (true, snapEmpty) : (true, snapQuery);
+            desktopL.OnExecuteFocusedKey = (cmd, _) =>
+            {
+                executedL.Add(cmd.RawLine);
+                if (cmd.RawLine == "hotkey shift+down")
+                    desktopL.FocusGen = 112;
+                return ToolExecutionResult.Success("{\"ok\":true}");
+            };
+            var modelL = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\ntext Calc\nhotkey shift+down\npress return\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionL = CreateSession(modelL, desktopL, captureOnStart: true);
+            _ = await sessionL.SubmitTurnAsync("In-Search shift+down drift", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool shiftDownDriftBlockedReturn = executedL.SequenceEqual(["text Calc", "hotkey shift+down"]);
+
+            int probeM = 0;
+            var executedM = new List<string>();
+            var searchFocusButton = new LiveFocusIdentity(777, searchHwnd, 1) { KeyboardControl = new(3333, 777, 1) };
+            var snapResultWithListCtrl = snapResult with { VerifiedControl = new KeyboardControlIdentity(2222, 777, 1) };
+            var desktopM = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusQuery,
+                FocusGen = 120
+            };
+            desktopM.CustomSearchSnapshot = () =>
+            {
+                int n = Interlocked.Increment(ref probeM);
+                if (n == 1) return (true, snapEmpty);
+                if (n == 2) return (true, snapQuery);
+                // Probe observes ListBox (2222), then Button (3333) steals same-panel child focus before preCommandFocus!
+                desktopM.CurrentFocus = searchFocusButton;
+                return (true, snapResultWithListCtrl);
+            };
+            desktopM.OnExecuteFocusedKey = (cmd, _) =>
+            {
+                executedM.Add(cmd.RawLine);
+                return ToolExecutionResult.Success("{\"ok\":true}");
+            };
+            var modelM = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\ntext Calc\npress return\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionM = CreateSession(modelM, desktopM, captureOnStart: true);
+            _ = await sessionM.SubmitTurnAsync("Same-panel Button steals focus after ResultReady probe", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool verifiedControlMismatchBlocked = executedM.SequenceEqual(["text Calc"]);
+
+            check(textDriftBlockedReturn && shiftDownDriftBlockedReturn && verifiedControlMismatchBlocked,
+                $"v1.60 R4 P1 hardening: text-dispatch FocusGeneration drift truncates Return, shift+down keeps binding & catches drift, and VerifiedControl mismatch blocks same-panel Button activation (textDrift={textDriftBlockedReturn}, shiftDown={shiftDownDriftBlockedReturn}, ctrlMismatch={verifiedControlMismatchBlocked})");
         }
     }
 
