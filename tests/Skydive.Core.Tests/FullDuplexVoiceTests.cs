@@ -21,8 +21,8 @@ public static class FullDuplexVoiceTests
         await RunPersistentVoiceClientTestsAsync(check);
         await RunWakeBufferChecksAsync(check);
         await RunInterruptedHybridCaptureChecksAsync(check);
-        await RunQueuedHandshakeLossCheckAsync(check, capped: false);
-        await RunQueuedHandshakeLossCheckAsync(check, capped: true);
+        foreach (string scenario in new[] { "normal", "consecutive cuts", "pending onset", "pre-roll" })
+            await RunQueuedHandshakeLossCheckAsync(check, scenario);
     }
 
     private static void RunPcmResamplerTests(Action<bool, string> check)
@@ -1030,7 +1030,7 @@ public static class FullDuplexVoiceTests
         }
     }
 
-    private static async Task RunQueuedHandshakeLossCheckAsync(Action<bool, string> check, bool capped)
+    private static async Task RunQueuedHandshakeLossCheckAsync(Action<bool, string> check, string scenario)
     {
         var first = new FakeVoiceSocket((_, _) => throw new WebSocketException("Wake failed"), autoCreated: false);
         var next = new FakeVoiceSocket((s, m) =>
@@ -1041,28 +1041,37 @@ public static class FullDuplexVoiceTests
         int opens = 0;
         var starts = new List<string>();
         var discards = new ConcurrentQueue<string?>();
-        using var client = new PersistentVoiceClient(new HybridVadConfiguration
-            { MinOnsetFrames = 1, SilenceDurationMs = 160, MaxTurnSeconds = capped ? 0.4 : 30, PreRollChunks = 0 },
-            socketFactory: () => ++opens == 1 ? first : next);
+        bool clipped = scenario == "consecutive cuts";
+        bool preRoll = scenario is "pending onset" or "pre-roll";
+        var configuration = preRoll
+            ? new HybridVadConfiguration { MaxTurnSeconds = 0.4 }
+            : new HybridVadConfiguration { MinOnsetFrames = 1, SilenceDurationMs = 160, MaxTurnSeconds = clipped ? 0.4 : 30, PreRollChunks = 0 };
+        using var client = new PersistentVoiceClient(configuration, socketFactory: () => ++opens == 1 ? first : next);
         client.SpeechStarted += starts.Add;
         client.SpeechDiscarded += (uid, _) => discards.Enqueue(uid);
-        byte[] quiet = new byte[8 * PersistentVoiceClient.FrameBytes20ms];
+        byte[] quiet = new byte[configuration.SilenceDurationMs / 20 * PersistentVoiceClient.FrameBytes20ms];
         byte[] fresh = MakePcm16Tone(24_000, 3840, 700, 8000);
-        var opening = client.AppendAudioPcm16Async(MakePcm16Tone(24_000, 4800, 300, 4000));
+        byte[] prefix = MakePcm16Tone(24_000, 4800, 300, 4000);
+        if (preRoll)
+            await client.AppendAudioPcm16Async(prefix);
+        var opening = client.AppendAudioPcm16Async(prefix);
+        int split = scenario == "pre-roll" ? quiet.Length / 2 : 0;
         var queued = Task.WhenAll(
             client.AppendAudioPcm16Async(MakePcm16Tone(24_000, 4800, 500, 6000)),
-            capped ? client.AppendAudioPcm16Async(MakePcm16Tone(24_000, 9600, 550, 6000)) : Task.CompletedTask,
-            client.AppendAudioPcm16Async(quiet),
-            client.AppendAudioPcm16Async(fresh),
+            clipped ? client.AppendAudioPcm16Async(MakePcm16Tone(24_000, 9600, 550, 6000)) : Task.CompletedTask,
+            client.AppendAudioPcm16Async(quiet[..split]),
+            client.AppendAudioPcm16Async(quiet[split..]),
+            client.AppendAudioPcm16Async(fresh[..(fresh.Length / 2)]),
+            client.AppendAudioPcm16Async(fresh[(fresh.Length / 2)..]),
             client.AppendAudioPcm16Async(quiet));
         first.EnqueueServer("""{"type":"session.created"}""");
         bool failed = false;
         try { await opening.WaitAsync(TimeSpan.FromSeconds(3)); }
         catch (WebSocketException) { failed = true; }
         await queued.WaitAsync(TimeSpan.FromSeconds(3));
-        check(failed && starts.Count == (capped ? 3 : 2) && discards.SequenceEqual(starts.SkipLast(1)) && opens == 2 &&
+        check(failed && starts.Count == (clipped ? 3 : 2) && discards.SequenceEqual(starts.SkipLast(1)) && opens == 2 &&
               next.CommitCount == 1 && next.GetAllAppendedAudio().SequenceEqual(fresh.Concat(quiet)),
-            $"A failed wake drops all adjacent clipped segments but keeps a queued fresh phrase (capped={capped}, commits={next.CommitCount}, discards={discards.Count})");
+            $"A failed wake drops only the interrupted PCM and keeps a queued fresh phrase ({scenario}, commits={next.CommitCount}, bytes={next.GetAllAppendedAudio().Length})");
     }
 
     private static async Task RunWakeBufferChecksAsync(Action<bool, string> check)

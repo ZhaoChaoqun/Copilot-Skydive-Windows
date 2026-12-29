@@ -550,15 +550,22 @@ public sealed class HybridVoiceActivityDetector
             if (_cutSpeechSilenceMs is { } elapsed)
             {
                 double quietMs = continuesSpeech ? 0 : elapsed + chunkDurationMs;
-                _cutSpeechSilenceMs = !continuesSpeech && quietMs + 1e-6 >= quietBoundaryMs ? null : quietMs;
-                if (_discardInterruptedSpeech)
+                bool boundary = !continuesSpeech && quietMs + 1e-6 >= quietBoundaryMs;
+                if (boundary)
                 {
-                    // Never let the discarded tail enter pre-roll, prediction or a new turn.
-                    if (!_cutSpeechSilenceMs.HasValue)
-                        Reset();
+                    // The cold handshake may still be pending. A sub-onset tail from the
+                    // clipped phrase must not enter a later upload through either queue.
+                    ResetActiveTurnStateLocked();
+                    _preRoll.Clear();
+                    ResetNeuralDetectorIfDirtyLocked();
+                    _cutSpeechSilenceMs = null;
+                    _discardInterruptedSpeech = false;
+                }
+                else
+                    _cutSpeechSilenceMs = quietMs;
+                if (boundary || _discardInterruptedSpeech)
                     return new HybridVadDecision(rms, dbfs, crestFactor, continuesSpeech, false, false, false,
                         false, false, Array.Empty<byte[]>(), SpeechProbability: speechProb);
-                }
             }
             int activeMinSpeechMs = (neuralEval.HasValue || bypassedByPreGate)
                 ? Math.Max(0, Configuration.NeuralMinSpeechMs)
