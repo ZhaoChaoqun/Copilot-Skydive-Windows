@@ -2591,6 +2591,48 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
         check(preAwaitMissingIdHandledCleanly && postModelTurnTelemetryRevokeBlocked,
             $"v1.56 R6 P1s: pre-await promoted revoke missing-ID handled cleanly without extra epoch advance, and model.turn-telemetry toggle blocks stale promoted batch (preAwait={preAwaitMissingIdHandledCleanly}, postTel={postModelTurnTelemetryRevokeBlocked})");
+
+        // 11. Round-7 P1 regressions:
+        // (a) Streamed overlay cancelled by promoted screen-access revoke returns capture_permission_revoked without advancing extra epoch!
+        bool streamedOverlayRevokeClean;
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            var overlayGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var overlayStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var overlay = new SteeringTestOverlay
+            {
+                OnApplyOverlay = async (cmd, ct) =>
+                {
+                    overlayStarted.TrySetResult();
+                    await overlayGate.Task.WaitAsync(ct);
+                }
+            };
+            var model = new SteeringTestModel((_, _) => Task.FromResult("done\n"))
+            {
+                EnableSpeculative = true,
+                PromotedBufferedDeltas = ["pen 100,100 200,200\npen 300,300 400,400\ndone\n"],
+                PromotedIsCompleted = true
+            };
+            using var session = CreateSession(model, desktop, captureOnStart: true, overlay: overlay, enableSpeculative: true);
+            long epochBefore = session.TurnEpoch;
+            session.OnVoiceSessionStarted();
+            session.OnVoiceSpeechStarted("uOverlayRevoke");
+            session.OnVoicePartialTranscript("画一条线", "uOverlayRevoke");
+            session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uOverlayRevoke", "画一条线");
+            await model.SpeculativeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            var turnTask = session.HandleVoiceFinalTranscriptAsync("画一条线", new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uOverlayRevoke");
+            await overlayStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            // Revoke & re-enable while overlay #1 is running so queued overlay #2 cancels via !IsPromotedStepScreenAccessValid()!
+            session.ScreenAccessEnabled = false;
+            session.ScreenAccessEnabled = true;
+            overlayGate.TrySetResult();
+            var rep = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
+            streamedOverlayRevokeClean = rep is not null && !rep.Completed &&
+                                         rep.StopReason == "capture_permission_revoked" &&
+                                         session.TurnEpoch == epochBefore + 1;
+        }
+        check(streamedOverlayRevokeClean,
+            $"v1.56 R7 P1: streamed overlay cancelled by promoted screen-access revoke exits cleanly without extra epoch advance (ok={streamedOverlayRevokeClean})");
     }
 
     private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)
@@ -3137,13 +3179,13 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, bool guardrail = false,
         Func<double>? clock = null, bool captureOnStart = false, JevMode mode = JevMode.Active,
         ITelemetrySink? telemetry = null, bool ptt = false, IScreenArchive? archive = null, int maxSteps = 6,
-        bool enableSpeculative = false)
+        bool enableSpeculative = false, IOverlayPresenter? overlay = null)
     {
         var session = new AgentSession(
             model,
             SkydiveWireProtocol.Default,
             desktop,
-            new SteeringTestOverlay(),
+            overlay ?? new SteeringTestOverlay(),
             telemetry ?? new SteeringTestTelemetry(),
             archive ?? new SteeringTestArchive(),
             new SteeringTestMemory(),
@@ -3181,6 +3223,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         private ulong _gen;
         public Func<ulong?, CancellationToken, Task>? AfterDelta { get; init; }
         public bool EnableSpeculative { get; init; }
+        public IReadOnlyList<string> PromotedBufferedDeltas { get; init; } = ["text StaleSpec\ndone\n"];
+        public bool PromotedIsCompleted { get; init; }
         public TaskCompletionSource<Guid> SpeculativeStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public List<Guid> CancelledPromotedIds { get; } = [];
         public List<Guid> AbortedPromotedIds { get; } = [];
@@ -3206,9 +3250,9 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             Task.FromResult(SpeculativePromotionResult.Success(new SpeculativePromotionSnapshot(
                 Id: id,
                 ReceivedResponseCreated: true,
-                BufferedDeltas: ["text StaleSpec\ndone\n"],
+                BufferedDeltas: PromotedBufferedDeltas,
                 FullAssistantTextIfNoDeltas: null,
-                IsCompleted: false,
+                IsCompleted: PromotedIsCompleted,
                 IsIncomplete: false,
                 ResponseId: "spec-resp",
                 Usage: null,
@@ -3371,8 +3415,13 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
     private sealed class SteeringTestOverlay : IOverlayPresenter
     {
-        public Task<ToolExecutionResult> ApplyOverlayAsync(WireCommand command, CapturedFrame? activeFrame, CancellationToken ct) =>
-            Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}"));
+        public Func<WireCommand, CancellationToken, Task>? OnApplyOverlay { get; init; }
+        public async Task<ToolExecutionResult> ApplyOverlayAsync(WireCommand command, CapturedFrame? activeFrame, CancellationToken ct)
+        {
+            if (OnApplyOverlay is not null)
+                await OnApplyOverlay(command, ct).ConfigureAwait(false);
+            return ToolExecutionResult.Success("{\"ok\":true}");
+        }
         public Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct) => Task.CompletedTask;
         public Task HideAgentCursorAsync(CancellationToken ct) => Task.CompletedTask;
         public string DescribeVisibleOverlays() => "none";

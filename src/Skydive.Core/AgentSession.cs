@@ -3634,6 +3634,10 @@ public sealed partial class AgentSession : IDisposable
                             {
                                 result = await preStarted!.ConfigureAwait(false);
                             }
+                            catch (OperationCanceledException) when (!IsPromotedStepScreenAccessValid())
+                            {
+                                return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
+                            }
                             catch (OperationCanceledException) when (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
                             {
                                 yieldedToSteeringInBatch = true;
@@ -4483,6 +4487,12 @@ public sealed partial class AgentSession : IDisposable
                                                     if (newlyPinnedAnchor is { } anchorPx)
                                                         await _overlay.ShowUserCursorAnchorAsync(anchorPx, pointerDismissEpoch, turnCt).ConfigureAwait(false);
 
+                                                    if (!IsPromotedStepScreenAccessValid())
+                                                    {
+                                                        currentTurn.EffectLedger.EndExecutingExternalAction();
+                                                        return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
+                                                    }
+
                                                     if (!cursorSession.IsAuthorized(currentTurn.Epoch, pointerDismissEpoch) || !IsCurrentTurn(currentTurn.Epoch, turnCt))
                                                     {
                                                         result = ToolExecutionResult.Failure(
@@ -4549,9 +4559,15 @@ public sealed partial class AgentSession : IDisposable
                                                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                                     }
 
-                                                    // PR #120 Round-2 P1 + PR #165 R6 P1 #2: Re-verify permissions, speculative revision, physical takeover, and input tick on each Search clearStep!
+                                                    // PR #120 Round-2 P1 + PR #165 R6/R7 P1: Re-verify permissions, speculative revision, physical takeover, and input tick on each Search clearStep!
                                                     if (!IsPromotedStepScreenAccessValid())
+                                                    {
+                                                        if (executedAnyOsMutation)
+                                                            currentTurn.EffectLedger.ConvertExecutingExternalToUnknownIfActive();
+                                                        else
+                                                            currentTurn.EffectLedger.EndExecutingExternalAction();
                                                         return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
+                                                    }
                                                     if (!DesktopControlEnabled || (_options.RequireScreenAccessForDesktop && !ScreenAccessEnabled))
                                                     {
                                                         clearFailure = ToolExecutionResult.Failure("permission.denied", "Desktop control permission was revoked before Search clear step.");
@@ -4565,6 +4581,14 @@ public sealed partial class AgentSession : IDisposable
                                                     }
 
                                                     var (_, liveSnap) = _desktop.CaptureSearchLauncherSnapshot();
+                                                    if (!IsPromotedStepScreenAccessValid())
+                                                    {
+                                                        if (executedAnyOsMutation)
+                                                            currentTurn.EffectLedger.ConvertExecutingExternalToUnknownIfActive();
+                                                        else
+                                                            currentTurn.EffectLedger.EndExecutingExternalAction();
+                                                        return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
+                                                    }
                                                     if (liveSnap?.QueryFocus != reuseFocus)
                                                     {
                                                         clearFailure = ToolExecutionResult.Failure(
