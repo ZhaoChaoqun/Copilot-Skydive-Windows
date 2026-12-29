@@ -21,7 +21,8 @@ public static class FullDuplexVoiceTests
         await RunPersistentVoiceClientTestsAsync(check);
         await RunWakeBufferChecksAsync(check);
         await RunInterruptedHybridCaptureChecksAsync(check);
-        await RunQueuedHandshakeLossCheckAsync(check);
+        await RunQueuedHandshakeLossCheckAsync(check, capped: false);
+        await RunQueuedHandshakeLossCheckAsync(check, capped: true);
     }
 
     private static void RunPcmResamplerTests(Action<bool, string> check)
@@ -1029,7 +1030,7 @@ public static class FullDuplexVoiceTests
         }
     }
 
-    private static async Task RunQueuedHandshakeLossCheckAsync(Action<bool, string> check)
+    private static async Task RunQueuedHandshakeLossCheckAsync(Action<bool, string> check, bool capped)
     {
         var first = new FakeVoiceSocket((_, _) => throw new WebSocketException("Wake failed"), autoCreated: false);
         var next = new FakeVoiceSocket((s, m) =>
@@ -1040,15 +1041,17 @@ public static class FullDuplexVoiceTests
         int opens = 0;
         var starts = new List<string>();
         var discards = new ConcurrentQueue<string?>();
-        using var client = new PersistentVoiceClient(new HybridVadConfiguration { MinOnsetFrames = 1, SilenceDurationMs = 160 },
+        using var client = new PersistentVoiceClient(new HybridVadConfiguration
+            { MinOnsetFrames = 1, SilenceDurationMs = 160, MaxTurnSeconds = capped ? 0.4 : 30, PreRollChunks = 0 },
             socketFactory: () => ++opens == 1 ? first : next);
         client.SpeechStarted += starts.Add;
         client.SpeechDiscarded += (uid, _) => discards.Enqueue(uid);
         byte[] quiet = new byte[8 * PersistentVoiceClient.FrameBytes20ms];
         byte[] fresh = MakePcm16Tone(24_000, 3840, 700, 8000);
-        var opening = client.AppendAudioPcm16Async(MakePcm16Tone(24_000, 3840, 300, 4000));
+        var opening = client.AppendAudioPcm16Async(MakePcm16Tone(24_000, 4800, 300, 4000));
         var queued = Task.WhenAll(
-            client.AppendAudioPcm16Async(MakePcm16Tone(24_000, 3840, 500, 6000)),
+            client.AppendAudioPcm16Async(MakePcm16Tone(24_000, 4800, 500, 6000)),
+            capped ? client.AppendAudioPcm16Async(MakePcm16Tone(24_000, 9600, 550, 6000)) : Task.CompletedTask,
             client.AppendAudioPcm16Async(quiet),
             client.AppendAudioPcm16Async(fresh),
             client.AppendAudioPcm16Async(quiet));
@@ -1057,9 +1060,9 @@ public static class FullDuplexVoiceTests
         try { await opening.WaitAsync(TimeSpan.FromSeconds(3)); }
         catch (WebSocketException) { failed = true; }
         await queued.WaitAsync(TimeSpan.FromSeconds(3));
-        check(failed && starts.Count == 2 && discards.SequenceEqual([starts[0]]) && opens == 2 &&
+        check(failed && starts.Count == (capped ? 3 : 2) && discards.SequenceEqual(starts.SkipLast(1)) && opens == 2 &&
               next.CommitCount == 1 && next.GetAllAppendedAudio().SequenceEqual(fresh.Concat(quiet)),
-            $"A failed cold wake invalidates only that phrase even when both endpoints were already queued (commits={next.CommitCount}, discards={discards.Count})");
+            $"A failed wake drops all adjacent clipped segments but keeps a queued fresh phrase (capped={capped}, commits={next.CommitCount}, discards={discards.Count})");
     }
 
     private static async Task RunWakeBufferChecksAsync(Action<bool, string> check)

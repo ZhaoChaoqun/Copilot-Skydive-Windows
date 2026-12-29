@@ -412,6 +412,7 @@ public sealed class HybridVoiceActivityDetector
 
     public bool IsSpeaking { get { lock (_gate) return _isSpeaking; } }
     public bool IsTentativeCommitActive { get { lock (_gate) return _tentativeCommitActive; } }
+    internal bool HasUnfinishedSpeech { get { lock (_gate) return _isSpeaking || _cutSpeechSilenceMs.HasValue; } }
     internal bool IsDiscardingInterruptedSpeech { get { lock (_gate) return _discardInterruptedSpeech; } }
     public double SpeechDurationMs { get { lock (_gate) return _speechDurationMs; } }
     public double TrailingSilenceMs { get { lock (_gate) return _trailingSilenceMs; } }

@@ -35,7 +35,8 @@ internal static class V131TentativeAsrCommitTests
         await TestFailClosedTimeoutAndServerErrorOnTentativeAndContinuationAsync(check);
         await TestLiveRunAsyncWebSocketWithSmartTurnPredictorAsync(check);
         await TestInterruptedCaptureAsync(check);
-        await TestOlderTimeoutDuringCaptureAsync(check);
+        await TestTimeoutDuringCaptureAsync(check, capped: false);
+        await TestTimeoutDuringCaptureAsync(check, capped: true);
         await TestEndToEndAgentSessionWithSpeculativePartialAsrAsync(check);
         await TestPaired10x50LatencyJitterGateAsync(check);
         await TestRound1ConcurrencyAndOwnershipRegressionsAsync(check);
@@ -711,7 +712,7 @@ internal static class V131TentativeAsrCommitTests
         }
     }
 
-    private static async Task TestOlderTimeoutDuringCaptureAsync(Action<bool, string> check)
+    private static async Task TestTimeoutDuringCaptureAsync(Action<bool, string> check, bool capped)
     {
         var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var starts = new List<string>();
@@ -730,23 +731,29 @@ internal static class V131TentativeAsrCommitTests
         await client.ConnectDirectAsync();
         client.HandleServerEventJson("""{"type":"session.updated"}""");
         byte[] speech = MakePcm(160, 0.12);
-        await client.AppendAudioPcm16Async(speech);
-        await client.CommitAudioBufferAsync(); // A will time out without an ACK while B is speaking.
-        await client.AppendAudioPcm16Async(speech);
+        if (capped)
+            await client.AppendAudioPcm16Async(MakePcm(400, 0.12));
+        else
+        {
+            await client.AppendAudioPcm16Async(speech);
+            await client.CommitAudioBufferAsync(); // A will time out without an ACK while B is speaking.
+            await client.AppendAudioPcm16Async(speech);
+        }
         await recovered.Task.WaitAsync(TimeSpan.FromSeconds(3));
         client.HandleServerEventJson("""{"type":"session.updated"}""");
         int beforeTail = appends;
         for (int i = 0; i < 5; i++)
             await client.AppendAudioPcm16Async(speech);
         await client.AppendAudioPcm16Async(new byte[PersistentVoiceClient.FrameBytes20ms * 10]);
-        bool isolated = appends == beforeTail && commits == 1 && starts.Count == 2 &&
-                        discarded.SequenceEqual([(starts[1], SpeechDiscardReason.Disconnected)]);
+        int interruptedStarts = capped ? 1 : 2;
+        bool isolated = appends == beforeTail && commits == 1 && starts.Count == interruptedStarts &&
+                        (capped ? discarded.IsEmpty : discarded.SequenceEqual([(starts[1], SpeechDiscardReason.Disconnected)]));
         await client.AppendAudioPcm16Async(speech);
         await client.CommitAudioBufferAsync();
         client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"after_stall"}""");
         client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"after_stall","transcript":"ok"}""");
-        check(isolated && commits == 2 && starts.Count == 3 && client.PendingCommitSlotCountForTesting == 0,
-            "An older timeout retires uncommitted B; even a maximum-turn boundary cannot admit its tail without silence");
+        check(isolated && commits == 2 && starts.Count == interruptedStarts + 1 && client.PendingCommitSlotCountForTesting == 0,
+            $"A timeout cannot admit an interrupted tail without silence, even over the duration limit (capped={capped}, commits={commits})");
     }
 
     private static async Task TestEndToEndAgentSessionWithSpeculativePartialAsrAsync(Action<bool, string> check)

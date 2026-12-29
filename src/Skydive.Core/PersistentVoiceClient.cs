@@ -231,12 +231,14 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private readonly Queue<string> _utteranceAliasOrder = new();
     // Several frames can have their VAD decision queued behind the same cold handshake.
     // They keep this owner even if the detector has already ended the phrase or started another.
-    private sealed class DirectCapture(string uid)
+    private sealed class DirectCapture(string uid, DirectCapture? clippedPrefix = null)
     {
         public string Uid { get; } = uid;
+        public DirectCapture Phrase => clippedPrefix ?? this;
         public bool WakeFailed { get; set; }
     }
     private DirectCapture? _activeDirectCapture;
+    private DirectCapture? _clippedPrefix;
     private string? _lastCommittedItemId;
     private bool _serverVadSpeechActive;
     private bool _localAudioLoopSpeaking;
@@ -771,6 +773,13 @@ public sealed partial class PersistentVoiceClient : IDisposable
         return (previous, gate);
     }
 
+    private void FailUnsentCaptureLocked(DirectCapture capture, ref List<(string Uid, SpeechDiscardReason Reason)>? lost)
+    {
+        // The cold handshake never published a socket, so these segment tokens were only preallocated.
+        _continuationChains.RemoveAll(c => c.TelemetryUtteranceId == capture.Uid);
+        QueueDiscardLocked(ref lost, capture.Uid, SpeechDiscardReason.Disconnected);
+    }
+
     /// <summary>
     /// Feeds a 24 kHz mono PCM16 audio chunk directly through the configured VAD + Partial ASR Shadow pipeline
     /// (aligned 1:1 with macOS <c>AzureTranscriptionClient.appendAudioPCM16</c>).
@@ -816,12 +825,15 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     startClearEpoch = _audioBufferClearEpoch;
                     startConnectionGen = _connectionGeneration;
                     neededWakeConnect = _outboundSenderOverride is null && GetOpenSocketLocked() is null;
+                    if (!vad.HasUnfinishedSpeech)
+                        _clippedPrefix = null;
                     decision = vad.Process(pcmData);
                     if (decision.DidStartSpeech)
                     {
                         startedUtteranceId = _telemetry.AllocateUtteranceId();
                         CancelDirectDormancyTimerLocked();
-                        _activeDirectCapture = new(startedUtteranceId);
+                        _activeDirectCapture = new(startedUtteranceId, _clippedPrefix);
+                        _clippedPrefix = null;
                     }
                     capture = _activeDirectCapture;
                     currentTelemetryUid = capture?.Uid;
@@ -907,7 +919,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     }
 
                     if (decision.ShouldCommit || decision.ShouldClearBuffer || decision.DidEndSpeech)
+                    {
+                        // Duration cuts get distinct UIDs but share the same loss boundary until silence.
+                        _clippedPrefix = vad.HasUnfinishedSpeech ? capture?.Phrase : null;
                         _activeDirectCapture = null;
+                    }
 
                     if (!orphanedPromotionDropped &&
                         (decision.ChunksToSend.Count > 0 ||
@@ -964,8 +980,17 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
                     if (sendSlot is { } slot)
                         await slot.Previous.ConfigureAwait(false);
-                    if (capture is { WakeFailed: true })
+                    if (capture is { Phrase.WakeFailed: true })
+                    {
+                        if (decision.DidStartSpeech)
+                        {
+                            List<(string Uid, SpeechDiscardReason Reason)>? lost = null;
+                            lock (_stateLock)
+                                FailUnsentCaptureLocked(capture, ref lost);
+                            EmitDiscards(lost);
+                        }
                         return;
+                    }
 
                     // PR #125 R1 P1 #3 + R2 P1 #5/#6: On live cold-start or hibernation wake, legitimately adopt the newly opened
                     // connectionGeneration ONLY after re-verifying clearEpoch (skipped for already-frozen Finalized continuation tails!)
@@ -999,14 +1024,14 @@ public sealed partial class PersistentVoiceClient : IDisposable
                                     if (capture is not null && _socket is null && _connectionGeneration == startConnectionGen &&
                                         _audioBufferClearEpoch == startClearEpoch)
                                     {
-                                        capture.WakeFailed = true;
-                                        _continuationChains.RemoveAll(c => c.TelemetryUtteranceId == capture.Uid);
-                                        QueueDiscardLocked(ref lost, capture.Uid, SpeechDiscardReason.Disconnected);
-                                        if (_activeDirectCapture is null || _activeDirectCapture == capture)
+                                        capture.Phrase.WakeFailed = true;
+                                        FailUnsentCaptureLocked(capture, ref lost);
+                                        if ((_activeDirectCapture?.Phrase ?? _clippedPrefix) == capture.Phrase)
                                         {
                                             vad.ResetAfterTransportLoss();
                                             _activeShadow.Reset();
                                             _activeDirectCapture = null;
+                                            _clippedPrefix = null;
                                         }
                                     }
                                 }
@@ -1403,7 +1428,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 LogSmartTurnShadowTelemetry(manualShadowTelemetry, "manual_commit", capture?.Uid);
 
             await sendSlot.Previous.ConfigureAwait(false);
-            if (capture is { WakeFailed: true })
+            if (capture is { Phrase.WakeFailed: true })
                 return;
             if (manualPromotion is { } promo)
             {
@@ -4822,7 +4847,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
         // A's timeout can sever B before B has a single commit slot. Only the interrupted
         // direct capture needs a discard here; the chain loop owns any tentative segments.
-        if (_turnDetectionMode == AzureTurnDetectionMode.ClientEnergyVad && _hybridVad is { IsSpeaking: true } vad)
+        if (_turnDetectionMode == AzureTurnDetectionMode.ClientEnergyVad && _hybridVad is { HasUnfinishedSpeech: true } vad)
         {
             unchecked { _audioBufferClearEpoch++; }
             if (FindActiveContinuationChainIndexLocked() < 0)
