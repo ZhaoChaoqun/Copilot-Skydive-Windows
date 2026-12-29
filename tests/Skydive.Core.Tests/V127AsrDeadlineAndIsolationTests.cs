@@ -34,6 +34,7 @@ public static class V127AsrDeadlineAndIsolationTests
         await TestManualNotificationReentryAsync(check);
         await TestManualInlineReceiptsAsync(check);
         await TestManualInlineSettlementAsync(check);
+        await TestManualInlineTransportLossAsync(check);
         await TestQueuedManualDeadlineAsync(check);
         await TestManualRecoveryOwnershipAsync(check);
         await TestRetiredManualAckAsync(check);
@@ -708,6 +709,36 @@ public static class V127AsrDeadlineAndIsolationTests
         await client.AppendAudioPcm16Async(new byte[4800]);
         check(settled && !timedOut.Task.IsCompleted && finals == 1,
             "An on-time inline Final immediately cancels its own deadline even while the next write is blocked");
+    }
+
+    private static async Task TestManualInlineTransportLossAsync(Action<bool, string> check)
+    {
+        Action? onAppend = null;
+        using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+            outboundSenderOverride: json =>
+            {
+                if (json.Contains("input_audio_buffer.append", StringComparison.Ordinal)) onAppend?.Invoke();
+            });
+        var retired = new List<string?>();
+        int finals = 0;
+        client.SpeechDiscarded += (id, _) => retired.Add(id);
+        client.CompletedTranscriptReceived += (_, _, _) => finals++;
+        await client.ConnectDirectAsync();
+        client.HandleServerEventJson("""{"type":"session.updated"}""");
+        await client.AppendAudioPcm16Async(new byte[4800]);
+        await client.CommitAudioBufferAsync();
+        string first = client.PendingAsrCommits.Single().UtteranceId;
+        client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"a"}""");
+        onAppend = () =>
+        {
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"a","transcript":"late"}""");
+            throw new WebSocketException("Next write lost");
+        };
+        try { await client.AppendAudioPcm16Async(new byte[4800]); }
+        catch (WebSocketException) { }
+        check(client.ActiveConnectionGeneration is null && client.PendingAsrCommits.Count == 0 &&
+              finals == 0 && retired.SequenceEqual([first]),
+            "A settled inline Final is discarded exactly once if a later write fails before notification");
     }
 
     private static async Task TestQueuedManualDeadlineAsync(Action<bool, string> check)

@@ -19,30 +19,42 @@ public sealed partial class PersistentVoiceClient
         public ulong Epoch { get; } = epoch;
         public TaskCompletionSource Gate { get; } = gate;
         public Action? AfterSend;
-        public List<Action>? Notifications;
+        public List<(Action Notify, string? TerminalUid)>? Notifications;
 
-        public void Defer(Action notify) => (Notifications ??= []).Add(notify);
+        public void Defer(Action notify, string? terminalUid = null) => (Notifications ??= []).Add((notify, terminalUid));
     }
 
-    private void PublishManualBatch(ManualBatch batch, ulong generation)
+    private void FinishManualBatch(ManualBatch batch, ulong generation, bool sent)
     {
         batch.Gate.TrySetResult();
-        batch.AfterSend?.Invoke();
+        if (sent)
+            batch.AfterSend?.Invoke();
         if (batch.Notifications is null) return;
-        foreach (var notify in batch.Notifications)
+        foreach (var (notify, terminalUid) in batch.Notifications)
         {
-            lock (_stateLock)
-                if (_activeConnectionGeneration != generation || Volatile.Read(ref _stopped) != 0) return;
-            notify();
+            if (sent && ActiveConnectionGeneration == generation && Volatile.Read(ref _stopped) == 0)
+                notify();
+            // Ingress already retired this slot, so disconnect cleanup cannot discard it.
+            else if (terminalUid is not null && Volatile.Read(ref _disposed) == 0)
+                SpeechDiscarded?.Invoke(terminalUid, Volatile.Read(ref _stopped) == 0
+                    ? SpeechDiscardReason.Disconnected : SpeechDiscardReason.Cleared);
         }
     }
 
     private async Task SendDirectControlAsync(string json, CancellationToken ct, ulong generation, TaskCompletionSource gate)
     {
         var batch = _turnDetectionMode == AzureTurnDetectionMode.ManualCommit ? new ManualBatch(0, gate) : null;
-        await SendRawJsonDirectAsync(json, ct, generation, batch).ConfigureAwait(false);
-        if (batch is not null)
-            PublishManualBatch(batch, generation);
+        bool sent = false;
+        try
+        {
+            await SendRawJsonDirectAsync(json, ct, generation, batch).ConfigureAwait(false);
+            sent = true;
+        }
+        finally
+        {
+            if (batch is not null)
+                FinishManualBatch(batch, generation, sent);
+        }
     }
 
     // Connecting callers may reuse their arrays before session.updated. Evict complete
@@ -267,6 +279,7 @@ public sealed partial class PersistentVoiceClient
         ulong generation, ulong epoch, byte[]? pcm, CancellationToken ct, List<byte[]?>? pending = null)
     {
         var batch = new ManualBatch(epoch, slot.Gate);
+        bool sent = false;
         try
         {
             await slot.Previous.ConfigureAwait(false);
@@ -280,6 +293,7 @@ public sealed partial class PersistentVoiceClient
             else
                 foreach (var packet in pending)
                     await WriteAsync(packet).ConfigureAwait(false);
+            sent = true;
         }
         catch (Exception ex) when (pending is not null && (IsDirectTransportFailure(ex) || ex is InvalidOperationException or TimeoutException))
         {
@@ -288,9 +302,8 @@ public sealed partial class PersistentVoiceClient
         }
         finally
         {
-            slot.Gate.TrySetResult();
+            FinishManualBatch(batch, generation, sent);
         }
-        PublishManualBatch(batch, generation);
 
         bool OwnsBufferLocked() => _activeConnectionGeneration == generation && _audioBufferClearEpoch == epoch &&
             !Muted && Volatile.Read(ref _stopped) == 0;

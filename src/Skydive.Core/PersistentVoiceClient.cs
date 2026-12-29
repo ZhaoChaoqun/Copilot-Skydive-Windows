@@ -3094,7 +3094,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 }
                 CancelAllCts(toCancel);
                 if (inline is null) PublishCommitError();
-                else inline.Defer(PublishCommitError);
+                else inline.Defer(PublishCommitError, failedUtteranceId);
                 return false;
 
                 void PublishCommitError()
@@ -3187,6 +3187,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         bool shouldIsolateTaintedDormancy = false;
 
         bool skippedStaleTranscript = false;
+        string? manualTerminalUid = null;
         lock (_stateLock)
         {
             if (Volatile.Read(ref _stopped) != 0)
@@ -3218,9 +3219,13 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 return false;
             if (IsDirectManualLocked)
             {
-                if (type is TranscriptPrefix + "completed" or TranscriptPrefix + "failed" or TranscriptPrefix + "cancelled" &&
-                    (eventItemId is null || !_pendingCommitSlots.Any(slot => slot.BoundItemId == eventItemId)))
-                    return false;
+                if (type is TranscriptPrefix + "completed" or TranscriptPrefix + "failed" or TranscriptPrefix + "cancelled")
+                {
+                    if (eventItemId is null ||
+                        _pendingCommitSlots.FirstOrDefault(slot => slot.BoundItemId == eventItemId) is not { } owned)
+                        return false;
+                    manualTerminalUid = owned.Context.UtteranceId;
+                }
                 if (_pendingCommitSlots.Count == 0 &&
                     (!_manualAudioSent || type is not (TranscriptPrefix + "delta" or TranscriptPrefix + "intermediate")))
                     return false;
@@ -3712,7 +3717,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         if (staleDropTelemetry is not null)
             _telemetry.RecordEvent("voice.asr_stale_final_dropped", 0, staleDropTelemetry);
         if (inline is null) PublishTranscript();
-        else inline.Defer(PublishTranscript);
+        else inline.Defer(PublishTranscript, manualTerminalUid);
         return false;
 
         void PublishTranscript()
