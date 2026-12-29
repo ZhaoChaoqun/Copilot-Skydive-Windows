@@ -33,6 +33,7 @@ public static class TTFT4SpeculativePartialAsrTests
         await TestDecisionStopRetiresDeferredAsync(check);
         await TestPreemptedDecisionStopAsync(check);
         await TestDecisionUnresolvedPredecessorAsync(check);
+        await TestDecisionRedirectAndLossAsync(check);
         TestSpeculativeKillSwitchAndStrictPromotionMatcher(check);
         await TestSpeculativeHitStreamingBuffersPromotesAtomicallyAndReplaysLiveFifoAsync(check);
         await TestSpeculativeHitAlreadyCompletedBeforeFinalFinalizesImmediatelyAsync(check);
@@ -1512,6 +1513,55 @@ public static class TTFT4SpeculativePartialAsrTests
                 _ => prompt.Contains("Last") && !prompt.Contains("First")
             };
             check(waited && correct, $"An unresolved Decision predecessor fences replay and formal merging until settled ({scenario})");
+        }
+    }
+
+    private static async Task TestDecisionRedirectAndLossAsync(Action<bool, string> check)
+    {
+        foreach (string scenario in new[] { "redirect-first", "redirect-late", "timeout", "error", "discard", "anonymous" })
+        {
+            var prompts = new List<string>();
+            var telemetry = new RecordingTelemetry();
+            using var session = CreateSpeculativeSession(new CapturePromptModel(prompts), new ControllableDesktop(),
+                telemetry, decision: ActiveDecision(telemetry, () => 0));
+            session.ScreenAccessEnabled = session.DesktopControlEnabled = true;
+            session.OnVoiceSessionStarted();
+            void Speak(string id)
+            {
+                session.OnVoiceSpeechStarted(id);
+                session.OnVoiceSpeechStopped(Near, id, "");
+            }
+            Speak("a");
+            Speak("b");
+            Speak("c");
+            if (scenario.StartsWith("redirect", StringComparison.Ordinal))
+            {
+                if (scenario == "redirect-late")
+                    await session.HandleVoiceFinalTranscriptAsync("保留附件", Near, "c");
+                await session.HandleVoiceFinalTranscriptAsync("别发，改存草稿", Near, "b");
+                await session.HandleVoiceFinalTranscriptAsync("发送邮件", Near, "a");
+                if (scenario == "redirect-first")
+                    await session.HandleVoiceFinalTranscriptAsync("保留附件", Near, "c");
+                check(prompts.Count == 1 && prompts[0].Contains("别发，改存草稿") && prompts[0].Contains("保留附件") &&
+                      !prompts[0].Contains("发送邮件"),
+                    $"Decision retains a compound correction and later words, not the cancelled prefix ({scenario})");
+                continue;
+            }
+
+            await session.HandleVoiceFinalTranscriptAsync("Only simulate", Near, "a");
+            switch (scenario)
+            {
+                case "anonymous":
+                case "timeout": session.OnVoiceAsrCommitTimedOut("b"); break;
+                case "error": session.OnVoiceTranscriptionError("unavailable", "b"); break;
+                case "discard": session.OnVoiceSpeechDiscarded("b", SpeechDiscardReason.Disconnected); break;
+            }
+            await session.HandleVoiceFinalTranscriptAsync("Send the email", Near, scenario == "anonymous" ? null : "c");
+            Speak("d");
+            await session.HandleVoiceFinalTranscriptAsync("Independent", Near, "d");
+            check(prompts.Count == 1 && prompts[0].Contains("Independent") && !prompts[0].Contains("Send the email") &&
+                  !session.IsSpeechStoppedWatchdogArmedForTesting,
+                $"A missing middle segment retires the unconfirmed tail without affecting the next onset ({scenario})");
         }
     }
 

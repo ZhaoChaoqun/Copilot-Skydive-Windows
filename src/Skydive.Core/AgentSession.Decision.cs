@@ -12,6 +12,7 @@ public sealed partial class AgentSession
     private sealed record DecisionPlan(DecisionOnset Onset, CloudDecisionSidecar.Proposal Proposal, string Prompt);
 
     private DecisionOnset? _decisionOnset;
+    private bool _requireFreshDecisionOnset;
     private long _decisionAccessRevision;
 
     private bool AwaitingDecisionPredecessorLocked => _cloudDecision is { IsActive: true } &&
@@ -26,10 +27,16 @@ public sealed partial class AgentSession
         lock (_turnControlGate)
         {
             _cloudDecision?.Reset();
-            ResolvePreemptedUtterancesLocked();
+            _decisionOnset = null;
+            // The dropped suffix may still arrive without an item ID.
+            _requireFreshDecisionOnset = true;
+            RetirePendingSpeechLocked();
             _unactedVoiceBuffer.Clear();
             _hasDeferredPreemptedVoiceFragments = false;
         }
+        TryCancel(DetachSpeechStoppedWatchdogLocked());
+        ClearPrefetchedFrame();
+        _transcriptFeedback.Clear();
     }
 
     private DecisionOnset? CaptureDecisionOnset(string? uid, bool held)

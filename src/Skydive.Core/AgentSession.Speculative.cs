@@ -136,6 +136,7 @@ public sealed partial class AgentSession
     {
         Interlocked.Increment(ref _voiceSessionGeneration);
         _decisionOnset = null;
+        _requireFreshDecisionOnset = false;
         if (_options.PushToTalkEnabled)
         {
             lock (_speculativeGate)
@@ -703,6 +704,7 @@ public sealed partial class AgentSession
                 if (!pushToTalkHeld)
                     return null;
             }
+            _requireFreshDecisionOnset = false;
             _hasAnonymousPartialBrake = false;
             watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
             assignedTelemetryUid = incomingCleanUid ?? _telemetry.AllocateUtteranceId();
@@ -1113,7 +1115,7 @@ public sealed partial class AgentSession
 
         lock (_voiceStateGate)
         {
-            if (!_voiceSessionActive || _voiceMuted)
+            if (!_voiceSessionActive || _voiceMuted || _requireFreshDecisionOnset)
                 return;
 
             // PR #111 Round-2 entry-first deduplication (P2 #8 safe for anonymous idle stops):
@@ -1583,7 +1585,8 @@ public sealed partial class AgentSession
         long capturedVoiceGen = Volatile.Read(ref _voiceSessionGeneration);
         lock (_voiceStateGate)
         {
-            if (_disposed || !_voiceSessionActive || _voiceMuted || _voiceSessionGeneration != capturedVoiceGen)
+            if (_disposed || !_voiceSessionActive || _voiceMuted || _requireFreshDecisionOnset ||
+                _voiceSessionGeneration != capturedVoiceGen)
                 return null;
         }
         bool EffectiveEntryStillValid() =>
@@ -1877,7 +1880,11 @@ public sealed partial class AgentSession
         bool snapshotAwaitingFinal = false;
         bool noiseOnly = VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(finalPrompt, hasActiveTurn: false);
         bool decisionBrake = _cloudDecision is { IsActive: true } && ActiveTurnBargeInGuard.IsStandaloneBrake(finalPrompt);
-        bool cancelEarlier = decisionBrake || ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(finalPrompt);
+        bool explicitCancel = ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(finalPrompt);
+        bool decisionRedirect = _cloudDecision is { IsActive: true } && !decisionBrake &&
+            (explicitCancel || VoiceRouter.ClassifySteering(finalPrompt) == SteeringFragment.Redirect ||
+             PartialASRShadowEvaluator.IsCorrectionTail(finalPrompt));
+        bool cancelEarlier = decisionBrake || decisionRedirect || explicitCancel;
         int discardedBuffered = 0, bufferedCount = 0;
         bool stoppedIdleChain = false;
         ulong? settledChainGeneration = null;
@@ -1885,7 +1892,7 @@ public sealed partial class AgentSession
         CancellationTokenSource? matchedWatchdog = null;
         lock (_voiceStateGate)
         {
-            if (!EffectiveEntryStillValid() || IsUtteranceResolved(normalizedItemId))
+            if (!EffectiveEntryStillValid() || _requireFreshDecisionOnset || IsUtteranceResolved(normalizedItemId))
                 return null;
             if (!HasActiveTurn && !IsPromotingSpeculative)
             {
@@ -1923,15 +1930,17 @@ public sealed partial class AgentSession
                     if (cancelEarlier)
                     {
                         _cloudDecision?.Reset();
-                        discardedBuffered = decisionBrake
+                        discardedBuffered = decisionBrake || decisionRedirect
                             ? RetireThroughDecisionBrakeLocked(normalizedItemId)
                             : _unactedVoiceBuffer.ClearAndCount();
                     }
-                    else if (!noiseOnly)
+                    // A compound redirect replaces the cancelled prefix. The full
+                    // correction, including its negation, precedes any newer words.
+                    if (!noiseOnly && (!cancelEarlier || decisionRedirect))
                     {
                         immutableTelemetryUid ??= _telemetry.AllocateUtteranceId();
                         DateTimeOffset now = _voiceClock();
-                        _unactedVoiceBuffer.Record(finalPrompt, now, now, immutableTelemetryUid, allowCompoundRedirect: false,
+                        _unactedVoiceBuffer.Record(finalPrompt, now, now, immutableTelemetryUid, allowCompoundRedirect: decisionRedirect,
                             speechOrder: _cloudDecision is { IsActive: true } ? _preemptedUtteranceOrder : null);
                         bufferedCount = _unactedVoiceBuffer.Count;
                     }
@@ -1967,7 +1976,7 @@ public sealed partial class AgentSession
                     _voiceUtteranceActive = false;
                     _activeUtteranceId = null;
                     matchedWatchdog = DetachSpeechStoppedWatchdogLocked();
-                    if (decisionBrake)
+                    if (decisionBrake || decisionRedirect)
                     {
                         lock (_turnControlGate)
                         {
@@ -1977,8 +1986,11 @@ public sealed partial class AgentSession
                             {
                                 _unactedVoiceBuffer.Clear();
                                 _hasDeferredPreemptedVoiceFragments = false;
-                                AdvanceTurnEpoch();
-                                stoppedIdleChain = true;
+                                if (decisionBrake)
+                                {
+                                    AdvanceTurnEpoch();
+                                    stoppedIdleChain = true;
+                                }
                             }
                         }
                     }
