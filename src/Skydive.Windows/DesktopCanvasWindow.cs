@@ -283,6 +283,33 @@ public sealed class DesktopCanvasWindow : Window
         return ResolveLabelLayoutPhysicalOnUi(item, m11, m22);
     });
 
+    internal (double EffectiveDipWidth, double MeasuredBottomPhys, double ArrangedBottomPhys) InspectMixedDpiStreamingWidthParityForTesting(
+        string text, double fontSize, double rawX, double rawY, double m11, double m22, double? targetDpiScaleOverride = null) => RunOnUi(() =>
+    {
+        double? prev = ActiveMonitorDpiScaleOverrideForTesting;
+        if (targetDpiScaleOverride.HasValue)
+            ActiveMonitorDpiScaleOverrideForTesting = targetDpiScaleOverride;
+        try
+        {
+            var item = new LabelSceneItem(
+                "probe_mixed", rawX, rawY, text, Color: "white", Style: null, Size: fontSize, Emphasized: false,
+                Background: "black", CanvasId: null, IsInkText: true, BackgroundEnabled: true, AttachedAppPid: null,
+                PictureX: rawX, PictureY: rawY, PictureWidth: 1280, PictureHeight: 720, PictureFontSize: fontSize,
+                DesktopLeft: 0, DesktopTop: 0, DesktopWidth: 1280, DesktopHeight: 720, DisplayHandle: null, IsStreaming: true);
+            var layout = ResolveLabelLayoutPhysicalOnUi(item, m11, m22);
+            var (visual, _) = BuildLabelVisual(item, precomputedLayout: layout, m11: m11, m22: m22);
+            visual.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            visual.Arrange(new Rect(new Point(0, 0), visual.DesiredSize));
+            double effDip = layout.EffectiveTextWidth * m11;
+            double arrangedBottomPhys = layout.AnchorY + visual.ActualHeight / Math.Max(0.25, m22);
+            return (effDip, layout.EstimatedRect.Bottom, arrangedBottomPhys);
+        }
+        finally
+        {
+            ActiveMonitorDpiScaleOverrideForTesting = prev;
+        }
+    });
+
     internal OverlayRect? GetArrangedLabelVisualRectPhysicalForTesting(string labelId, FloatingLabelSource source = FloatingLabelSource.Ink) => RunOnUi(() =>
     {
         var item = _labels.LastOrDefault(l =>
@@ -1033,8 +1060,12 @@ public sealed class DesktopCanvasWindow : Window
         return GetActiveMonitorDpiScaleOnUi(displayHandle, m11, m22);
     }
 
-    private static double GetActiveMonitorDpiScaleOnUi(nint displayHandle, double fallbackM11, double fallbackM22)
+    internal double? ActiveMonitorDpiScaleOverrideForTesting { get; set; }
+
+    private double GetActiveMonitorDpiScaleOnUi(nint displayHandle, double fallbackM11, double fallbackM22)
     {
+        if (ActiveMonitorDpiScaleOverrideForTesting is { } forced && double.IsFinite(forced) && forced >= 0.75)
+            return forced;
         if (ScreenCaptureService.TryGetMonitorDpiScaleExact(displayHandle) is { } monitorScale &&
             double.IsFinite(monitorScale) && monitorScale >= 0.75)
         {
@@ -1780,11 +1811,8 @@ public sealed class DesktopCanvasWindow : Window
             if (!InkTextLayout.IsAttachmentVisible(entry.AttachedAppPid, _activeExternalAppPid))
                 continue;
 
-            var hitRect = InkTextLayout.EstimatePictureBounds(
-                entry.PictureX, entry.PictureY, entry.Text, entry.PictureFontSize, entry.BackgroundEnabled, entry.PictureWidth)
-                .Inflate(tolerance, tolerance);
-            bool hit = hitRect.Contains(picX, picY);
-            if (!hit && entry.PictureWidth > 0 && entry.PictureHeight > 0 && entry.DesktopWidth > 0 && entry.DesktopHeight > 0)
+            bool hit;
+            if (entry.PictureWidth > 0 && entry.PictureHeight > 0 && entry.DesktopWidth > 0 && entry.DesktopHeight > 0)
             {
                 double sx = entry.DesktopWidth / entry.PictureWidth;
                 double sy = entry.DesktopHeight / entry.PictureHeight;
@@ -1792,6 +1820,13 @@ public sealed class DesktopCanvasWindow : Window
                 double tolPhys = Math.Max(0.0, tolerance) * ((sx + sy) * 0.5);
                 var layout = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22);
                 hit = layout.EstimatedRect.InsetBy(-tolPhys, -tolPhys).Contains(physPt);
+            }
+            else
+            {
+                var hitRect = InkTextLayout.EstimatePictureBounds(
+                    entry.PictureX, entry.PictureY, entry.Text, entry.PictureFontSize, entry.BackgroundEnabled, entry.PictureWidth)
+                    .Inflate(tolerance, tolerance);
+                hit = hitRect.Contains(picX, picY);
             }
             if (hit)
             {
@@ -3919,7 +3954,7 @@ public sealed class DesktopCanvasWindow : Window
         return (rawText, wrapWidthPhys) =>
         {
             string display = reserveStreamingDot && string.IsNullOrEmpty(rawText) ? " " : rawText;
-            double wrapWidthDip = Math.Max(24.0, wrapWidthPhys * m11);
+            double wrapWidthDip = Math.Max(1.0, wrapWidthPhys * m11);
             var (_, wrappedWDip, wrappedHDip, isMulti) = MeasureLabelTextMetricsOnUi(display, renderedFontSize, fontWeight, wrapWidthDip);
             return (wrappedWDip * invScaleX, wrappedHDip * invScaleY, isMulti);
         };
@@ -4056,11 +4091,11 @@ public sealed class DesktopCanvasWindow : Window
         double renderScale = double.IsFinite(rawRenderScale) && rawRenderScale > 0.0 ? rawRenderScale : 1.0;
         double renderedFontSize = fontSize * renderScale;
 
-        // Unified taskbar- and platter-safe MaxWidth + trailing-dot visibility from FloatingLabelLayoutResolver (PR #109 + #167 R2 P1 #3).
-        double maxTextWidth = Math.Max(48.0 * renderScale, layout.MaxTextWidth * m11);
+        // Unified taskbar- and platter-safe MaxWidth + trailing-dot visibility from FloatingLabelLayoutResolver (PR #109 + #167 R2/R3 P1).
+        double maxTextWidth = Math.Max(1.0, layout.MaxTextWidth * m11);
         bool showStreamingDot = item.IsInkText && item.IsStreaming && layout.ShowTrailingInline;
         double effectiveTextWidth = layout.EffectiveTextWidth > 0.0
-            ? Math.Max(24.0 * renderScale, layout.EffectiveTextWidth * m11)
+            ? Math.Max(1.0, layout.EffectiveTextWidth * m11)
             : maxTextWidth;
         string displayText = item.IsStreaming && string.IsNullOrEmpty(item.Text) ? " " : item.Text;
         var textBlock = new TextBlock
@@ -4228,7 +4263,7 @@ public sealed class DesktopCanvasWindow : Window
         if (string.IsNullOrEmpty(text))
             return (singleH, 0.0, singleH, false);
 
-        double safeMaxW = Math.Max(24.0, maxTextWidth);
+        double safeMaxW = Math.Max(1.0, maxTextWidth);
         var wrappedProbe = new TextBlock
         {
             Text = text,

@@ -1220,13 +1220,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         {
             if (_canvas is not { } canvas)
                 return false;
-            string? dismissedId = canvas.DismissDesktopInkTextAtPicture(resolvedPicX, resolvedPicY, tolerance);
-            if (dismissedId is null && map is not null)
+            // PR #167 R3 P1 #3: Prefer actual mapped physical WPF hit-testing whenever a ScreenshotMap is present
+            // so wide heuristic picture estimates (e.g. narrow glyph runs like "iii...") never steal clicks from neighbors!
+            if (map is not null)
             {
                 var phys = MapPoint(imageX, imageY, map);
-                dismissedId = canvas.DismissDesktopInkTextAtPhysical(phys.X, phys.Y, tolerance);
+                return canvas.DismissDesktopInkTextAtPhysical(phys.X, phys.Y, tolerance) is not null;
             }
-            return dismissedId is not null;
+            return canvas.DismissDesktopInkTextAtPicture(resolvedPicX, resolvedPicY, tolerance) is not null;
         }
 
         return _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);

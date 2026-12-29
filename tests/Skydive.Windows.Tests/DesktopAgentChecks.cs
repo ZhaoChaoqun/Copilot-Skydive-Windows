@@ -2438,6 +2438,37 @@ internal static class DesktopAgentChecks
 
             Check(picClickBottomEdgeHit && sameFrameOverlapReplaced && wideWSoftWrapUnified,
                 $"v1.57 Grok R1 P1s: 4-line 20pt card picture-click hit & same-frame overlap replacement + wide-ASCII soft-wrap shared layout/avoidance (picHit={picClickBottomEdgeHit}, overlap={sameFrameOverlapReplaced}, wideW={wideWSoftWrapUnified})");
+
+            // 9. Codex R3 P1 regressions:
+            // (a) Same-frame narrow-glyph pill B (30x 'i' at 100,100) NEVER falsely evicts non-overlapping neighbor A (at 415,100)
+            //     in EITHER DesktopCanvasWindow OR InkLayerEngine, and picture-click at (430,115) dismisses A (not B)!
+            overlay167.ClearDesktopInkTexts();
+            string narrowB = new string('i', 30);
+            await overlay167.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 20 415,100:A"), frame167, ct);
+            await overlay167.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine($"ink text1 white 20 100,100:{narrowB}"), frame167, ct);
+            bool bothAliveBeforeClick =
+                canvas167.GetVisibleDesktopInkLabelTexts().Contains("A") &&
+                canvas167.GetVisibleDesktopInkLabelTexts().Contains(narrowB) &&
+                overlay167.InkLayer.Texts.Any(t => t.Text == "A") &&
+                overlay167.InkLayer.Texts.Any(t => t.Text == narrowB);
+            bool clickHitsAOnly = overlay167.TryDismissDesktopInkTextAt(430, 115, frame167, tolerance: 8.0);
+            bool aDismissedBKept =
+                bothAliveBeforeClick && clickHitsAOnly &&
+                !canvas167.GetVisibleDesktopInkLabelTexts().Contains("A") &&
+                canvas167.GetVisibleDesktopInkLabelTexts().Contains(narrowB) &&
+                overlay167.InkLayer.Texts.All(t => t.Text != "A") &&
+                overlay167.InkLayer.Texts.Any(t => t.Text == narrowB);
+
+            // (b) Mixed-DPI sub-24-DIP measurement (300% HWND -> m11=1/3 on 100% target monitor) preserves exact sub-24 DIP width (~19.37 DIP)!
+            var sub24 = canvas167.InspectMixedDpiStreamingWidthParityForTesting(
+                "一二三四五六", fontSize: 32.0, rawX: 1120, rawY: 710, m11: 1.0 / 3.0, m22: 1.0 / 3.0, targetDpiScaleOverride: 1.0);
+            bool mixedDpiSub24Parity =
+                sub24.EffectiveDipWidth < 24.0 &&
+                Math.Abs(sub24.MeasuredBottomPhys - sub24.ArrangedBottomPhys) <= 8.0 &&
+                sub24.ArrangedBottomPhys <= 720.0;
+
+            Check(aDismissedBKept && mixedDpiSub24Parity,
+                $"v1.57 R3 P1s: same-frame PhysicalBounds parity in InkLayerEngine + physical-first picture click on narrow-glyph neighbor + mixed-DPI sub-24 DIP parity (narrowNeighbor={aDismissedBKept}, sub24={mixedDpiSub24Parity}, effDip={sub24.EffectiveDipWidth:F2}, estB={sub24.MeasuredBottomPhys:F1}, actB={sub24.ArrangedBottomPhys:F1})");
         }
 
         // 25. v1.32 PR#129: Live WPF Spatial InkCluster hover-close, atomic Platter close, and ClearDesktopAnnotationsPreservingCanvases

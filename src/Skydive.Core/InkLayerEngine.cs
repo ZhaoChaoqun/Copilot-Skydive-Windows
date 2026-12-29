@@ -27,8 +27,6 @@ public sealed record InkTextRecord(
     internal bool OverlapsInScope(InkTextRecord other, double pictureWidth)
     {
         if (CanvasId is null && other.CanvasId is null &&
-            FrameSpaceKey is not null && other.FrameSpaceKey is not null &&
-            !string.Equals(FrameSpaceKey, other.FrameSpaceKey, StringComparison.Ordinal) &&
             PhysicalBounds is { Width: > 0, Height: > 0 } a &&
             other.PhysicalBounds is { Width: > 0, Height: > 0 } b)
         {
