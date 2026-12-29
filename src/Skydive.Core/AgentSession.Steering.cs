@@ -1208,8 +1208,8 @@ public sealed partial class AgentSession
             return;
 
         bool wasIdle;
-        long capturedOnsetRev = 0;
-        long capturedVisualGen = 0;
+        CancellationTokenSource? discardedPrefetchCts = null;
+        CancellationTokenSource? discardedVisualCts = null;
         lock (_voiceStateGate)
         {
             if (!string.Equals(_activeVoiceTelemetryUtteranceId, resolvedUid, StringComparison.Ordinal))
@@ -1221,8 +1221,13 @@ public sealed partial class AgentSession
             {
                 watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
                 capturedGen = _speechStoppedWatchdogGeneration;
-                capturedOnsetRev = _captureCoordinator.OnsetRevision;
-                capturedVisualGen = _captureCoordinator.VisualWarmupGeneration;
+                // PR #168 R4 P2: Atomically advance onset/visual revisions and detach CTS inside
+                // _voiceStateGate -> _prefetchGate (same lock order as OnVoiceSpeechStarted) so neither
+                // a queued same-onset PreFetchVoiceFrameAsync nor a newer onset can race past discard!
+                _captureCoordinator.DetachPrewarmedFrames(
+                    preserveVisualWarmup: reason is SpeechDiscardReason.ShortBurst or SpeechDiscardReason.FarField,
+                    out discardedPrefetchCts,
+                    out discardedVisualCts);
                 _awaitingVoiceUtteranceFinal = false;
                 _activeUtteranceId = null;
                 _transcriptBuffer = string.Empty;
@@ -1236,13 +1241,8 @@ public sealed partial class AgentSession
 
         TryCancel(watchdogToCancel);
         DiscardPendingSpeculative(reason: "cancelled");
-        // PR #168 R2 P2 #5 + R3 P2 #3: Scope discard invalidation to the exact (onsetRev, visualGen) captured under
-        // _voiceStateGate (cancelling only detached CTS) so a newer onset cannot be clobbered, while preserving static
-        // visual warmup ONLY for benign ShortBurst / FarField discards!
-        _captureCoordinator.InvalidatePrewarmedFramesIfMatching(
-            capturedOnsetRev,
-            capturedVisualGen,
-            preserveVisualWarmup: reason is SpeechDiscardReason.ShortBurst or SpeechDiscardReason.FarField);
+        SessionCaptureCoordinator.CancelDetachedPrefetch(discardedPrefetchCts);
+        SessionCaptureCoordinator.CancelDetachedPrefetch(discardedVisualCts);
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = null;
         _transcriptFeedback.Clear();

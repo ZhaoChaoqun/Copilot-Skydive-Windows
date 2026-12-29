@@ -630,22 +630,19 @@ public sealed class SessionCaptureCoordinator
         CancelPrefetch(visualCts);
     }
 
-    internal void InvalidatePrewarmedFramesIfMatching(
-        long expectedOnsetRevision,
-        long expectedVisualGeneration,
-        bool preserveVisualWarmup)
+    internal void DetachPrewarmedFrames(
+        bool preserveVisualWarmup,
+        out CancellationTokenSource? prefetchCts,
+        out CancellationTokenSource? visualCts)
     {
-        CancellationTokenSource? prefetchCts = null;
-        CancellationTokenSource? visualCts = null;
+        visualCts = null;
         lock (_prefetchGate)
         {
-            if (_onsetRevision != expectedOnsetRevision)
-                return;
             _onsetRevision++;
             _prefetchedFrame = null;
             prefetchCts = _speechOnsetPrefetchCts;
             _speechOnsetPrefetchCts = null;
-            if (!preserveVisualWarmup && _visualWarmupGeneration == expectedVisualGeneration)
+            if (!preserveVisualWarmup)
             {
                 _visualWarmupGeneration++;
                 _warmedSpeechStartFrame = null;
@@ -653,9 +650,9 @@ public sealed class SessionCaptureCoordinator
                 _visualWarmupCts = null;
             }
         }
-        CancelPrefetch(prefetchCts);
-        CancelPrefetch(visualCts);
     }
+
+    internal static void CancelDetachedPrefetch(CancellationTokenSource? source) => CancelPrefetch(source);
 
     internal bool TrySetInFlightVisualWarmup(
         WarmedSpeechStartFrame candidate,
