@@ -35,6 +35,7 @@ public static class TTFT4SpeculativePartialAsrTests
         await TestDecisionUnresolvedPredecessorAsync(check);
         await TestDecisionRedirectAndLossAsync(check);
         await TestDecisionPttAfterLossAsync(check);
+        await TestDecisionMonotonicTtlOrderedSeqAndPostStopSalvageAsync(check);
         TestSpeculativeKillSwitchAndStrictPromotionMatcher(check);
         await TestSpeculativeHitStreamingBuffersPromotesAtomicallyAndReplaysLiveFifoAsync(check);
         await TestSpeculativeHitAlreadyCompletedBeforeFinalFinalizesImmediatelyAsync(check);
@@ -1653,6 +1654,231 @@ public static class TTFT4SpeculativePartialAsrTests
         var result = await work.WaitAsync(TimeSpan.FromSeconds(3));
         check(stopped && result.Interrupted && desktop.ExecutedTools.Count == 0,
             "An unheld PTT Final can still stop a text turn after an abandoned Decision chain without a brake partial");
+    }
+
+    private static async Task TestDecisionMonotonicTtlOrderedSeqAndPostStopSalvageAsync(Action<bool, string> check)
+    {
+        // 1. #162 + #159: Monotonic 15s predecessor inactivity TTL prunes expired deferred clauses before Decision POST,
+        //    bilingual first-step criteria are included while default threshold stays 0.85, and eval_seq is strictly monotonic.
+        {
+            double now = 0;
+            var telemetry = new RecordingTelemetry();
+            var payloads = new ConcurrentQueue<string>();
+            var config = DecisionConfig();
+            using var sidecar = CloudDecisionSidecar.Create(FakeConnection, telemetry, () => "TestApp",
+                key => config.GetValueOrDefault(key),
+                new DecisionHandler(async req =>
+                {
+                    payloads.Enqueue(await req.Content!.ReadAsStringAsync());
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(PositiveDecision) };
+                }),
+                () => Volatile.Read(ref now))!;
+            sidecar.Start("a", preempted: false);
+            now = 600;
+            sidecar.Stop("a");
+            now = 900;
+            sidecar.Start("b", preempted: true);
+            now = 1000;
+            sidecar.DeferFinal("a", "Open Mail");
+            now = 17_000; // >15s inactivity since predecessor "a" was recorded at 1000ms
+            sidecar.Partial("b", "search budget");
+            await sidecar.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            now = 17_500;
+            sidecar.Partial("b", "search budget report");
+            await sidecar.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+
+            var sentBodies = payloads.ToArray();
+            var seqs = telemetry.Events
+                .Where(e => e.Type == "voice.cloud_decision_tick")
+                .Select(e => Convert.ToInt64(e.Fields["eval_seq"]))
+                .ToArray();
+            string firstTranscript = sentBodies.Length > 0
+                ? JsonDocument.Parse(sentBodies[0]).RootElement.GetProperty("state").GetProperty("user_partial_transcript").GetString() ?? ""
+                : "";
+            string firstInstructions = sentBodies.Length > 0
+                ? JsonDocument.Parse(sentBodies[0]).RootElement.GetProperty("questions").GetProperty("can_start_now").GetProperty("instructions").GetString() ?? ""
+                : "";
+            bool ttlAndSeqOk = sentBodies.Length == 2 &&
+                               !firstTranscript.Contains("Open Mail", StringComparison.Ordinal) &&
+                               firstTranscript.Contains("search budget", StringComparison.Ordinal) &&
+                               firstInstructions.Contains("首步明确即可", StringComparison.Ordinal) &&
+                               seqs.SequenceEqual([1L, 2L]);
+            check(ttlAndSeqOk,
+                $"v1.53 #162/#159: monotonic 15s predecessor TTL prunes stale clause, includes bilingual criteria, and emits monotonic eval_seq (posts={sentBodies.Length}, seqs={string.Join(',', seqs)})");
+        }
+
+        // 2. #159 Post-stop in-flight verdict salvage:
+        //    - "salvage": in-flight Decision verdict sent BEFORE SpeechStopped returns AFTER SpeechStopped (while deferred prefix
+        //      suppressed speech_stopped speculation) -> launches ONE isolated speculative turn (post_stop_salvaged=true) and adopts on matching Final.
+        //    - "retracted": explicit empty authoritativePartial "" on SpeechStopped rejects late positive Decision verdict (0 model calls).
+        //    - "already_speculated": speech_stopped already launched a speculative turn -> late Decision verdict never launches a 2nd bet.
+        //    - "missing_final": salvaged turn discarded on speech_stopped watchdog timeout without adopting "b".
+        foreach (string scenario in new[] { "salvage", "retracted", "already_speculated", "missing_final" })
+        {
+            double now = 0;
+            var telemetry = new RecordingTelemetry();
+            var desktop = new ControllableDesktop();
+            var postStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releasePost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var decision = ActiveDecision(telemetry, () => Volatile.Read(ref now), async _ =>
+            {
+                postStarted.TrySetResult();
+                await releasePost.Task;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(PositiveDecision) };
+            });
+            var modelPrompts = new ConcurrentQueue<string>();
+            int modelCalls = 0;
+            using var terra = new TerraResponsesClient(FakeConnection, new DecisionHandler(async req =>
+            {
+                int call = Interlocked.Increment(ref modelCalls);
+                modelPrompts.Enqueue(await req.Content!.ReadAsStringAsync());
+                if (scenario == "salvage" && call == 1)
+                {
+                    return StaticSseResponse(
+                        """{"type":"response.created","response":{"id":"r_salvage"}}""",
+                        Delta("press a\ndone\n"),
+                        """{"type":"response.completed","response":{"id":"r_salvage","status":"completed"}}""");
+                }
+                return DecisionReply(call == 1 ? "first" : "done");
+            }));
+            terra.SyncPictureGeometry(1056, 594, 1.5, CursorSpeedPreset.Balanced);
+            using var session = CreateSpeculativeSession(terra, desktop, telemetry, decision: decision);
+            session.DesktopControlEnabled = session.ScreenAccessEnabled = true;
+            if (scenario == "missing_final")
+                session.SpeechStoppedFinalTimeoutSeconds = 0.08;
+            session.OnVoiceSessionStarted();
+
+            if (scenario is "salvage" or "missing_final")
+            {
+                // Deferred prefix "a" suppresses SpeechStopped MaybeLaunchSpeculativeInference so ONLY the salvaged Decision verdict can speculate.
+                session.OnVoiceSpeechStarted("a");
+                now = 500;
+                session.OnVoiceSpeechStopped(Near, "a", "");
+                now = 700;
+                session.OnVoiceSpeechStarted("b");
+                await session.HandleVoiceFinalTranscriptAsync("Open Notes", Near, "a");
+            }
+            else
+            {
+                session.OnVoiceSpeechStarted("b");
+            }
+
+            now = 1400;
+            session.OnVoicePartialTranscript("type hello", "b", Near, identityVerified: true);
+            await postStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            // Stop speech BEFORE Decision HTTP response arrives!
+            now = 1600;
+            string? stopPartial = scenario == "retracted" ? "" : "type hello";
+            session.OnVoiceSpeechStopped(Near, "b", stopPartial);
+            if (scenario == "already_speculated")
+                await WaitUntilAsync(() => Volatile.Read(ref modelCalls) == 1);
+
+            // Now release the in-flight Decision verdict AFTER SpeechStopped!
+            releasePost.SetResult();
+            await decision.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+
+            if (scenario == "salvage")
+            {
+                await WaitUntilAsync(() => Volatile.Read(ref modelCalls) == 1);
+                bool salvagedPreFinal = session.HasPendingSpeculativeTurnForTesting &&
+                                        session.IsSpeechStoppedWatchdogArmedForTesting &&
+                                        desktop.ExecutedTools.Count == 0 &&
+                                        telemetry.Events.Any(e => e.Type == "voice.early_turn_planning" &&
+                                                                  Equals(e.Fields["post_stop_salvaged"], true));
+                var report = await session.HandleVoiceFinalTranscriptAsync("type hello", Near, "b").WaitAsync(TimeSpan.FromSeconds(5));
+                check(salvagedPreFinal && report is { Completed: true } &&
+                      desktop.ExecutedTools.SequenceEqual(["press"]) &&
+                      telemetry.Events.Any(e => e.Type == "speculative.outcome" &&
+                                                Equals(e.Fields["hit"], true) &&
+                                                Equals(e.Fields["trigger_source"], "cloud_decision")),
+                    $"v1.53 #159 ({scenario}): post-stop in-flight verdict salvages 1 isolated plan, keeps watchdog armed, and adopts on matching Final");
+            }
+            else if (scenario == "retracted")
+            {
+                await Task.Delay(60);
+                check(Volatile.Read(ref modelCalls) == 0 && !session.HasPendingSpeculativeTurnForTesting &&
+                      desktop.ExecutedTools.Count == 0,
+                    "v1.53 #159 (retracted): empty authoritativePartial on SpeechStopped blocks post-stop Decision salvage");
+            }
+            else if (scenario == "already_speculated")
+            {
+                await Task.Delay(60);
+                var report = await session.HandleVoiceFinalTranscriptAsync("type hello", Near, "b").WaitAsync(TimeSpan.FromSeconds(5));
+                check(report is { Completed: true, FinalSay: "first" } && Volatile.Read(ref modelCalls) == 1 &&
+                      !telemetry.Events.Any(e => e.Type == "voice.early_turn_planning"),
+                    "v1.53 #159 (already_speculated): post-stop Decision verdict never launches a second bet when SpeechStopped already speculated");
+            }
+            else
+            {
+                await WaitUntilAsync(() => Volatile.Read(ref modelCalls) >= 1);
+                await WaitUntilAsync(() => !session.HasPendingSpeculativeTurnForTesting && !session.IsSpeechStoppedWatchdogArmedForTesting);
+                await WaitUntilAsync(() => !session.HasActiveTurn);
+                bool cancelledSalvage = telemetry.Events.Any(e => e.Type == "speculative.outcome" &&
+                                                                  Equals(e.Fields["hit"], false) &&
+                                                                  Equals(e.Fields["reason"], "cancelled") &&
+                                                                  Equals(e.Fields["trigger_source"], "cloud_decision"));
+                // Watchdog discards "b"'s salvaged plan (never adopting "type hello") and may only flush deferred "a" ("Open Notes").
+                bool noUnconfirmedB = !modelPrompts.Skip(1).Any(p => p.Contains("type hello", StringComparison.Ordinal));
+                check(cancelledSalvage && noUnconfirmedB && desktop.ExecutedTools.Count == 0,
+                    "v1.53 #159 (missing_final): watchdog timeout cancels salvaged post-stop plan without adopting unconfirmed clause");
+            }
+        }
+
+        // 3. In-flight predecessor expiry + superseded-partial-before-stop must never emit a stale Proposal.
+        {
+            double now = 0;
+            var telemetry = new RecordingTelemetry();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var proposals = new ConcurrentQueue<CloudDecisionSidecar.Proposal>();
+            using var sidecar = ActiveDecision(telemetry, () => Volatile.Read(ref now), async _ =>
+            {
+                started.TrySetResult();
+                await release.Task;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(PositiveDecision) };
+            });
+            sidecar.PlanSuggested += proposals.Enqueue;
+            sidecar.Start("a", preempted: false);
+            now = 500;
+            sidecar.Stop("a");
+            now = 700;
+            sidecar.Start("b", preempted: true);
+            now = 800;
+            sidecar.DeferFinal("a", "Open Notes");
+            now = 1400;
+            sidecar.Partial("b", "type hello");
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            now = 17_000; // "a" expires while HTTP POST for "Open Notes type hello" is still in flight
+            release.SetResult();
+            await sidecar.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            bool abstainedExpired = proposals.IsEmpty &&
+                                    telemetry.Events.Any(e => e.Type == "voice.cloud_decision_tick" &&
+                                                              Equals(e.Fields["abstain_reason"], "predecessor_expired"));
+
+            // Also verify a newer partial before Stop prevents resurrecting an older in-flight sample.
+            var started2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var sidecar2 = ActiveDecision(telemetry, () => Volatile.Read(ref now), async _ =>
+            {
+                started2.TrySetResult();
+                await release2.Task;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(PositiveDecision) };
+            });
+            sidecar2.PlanSuggested += proposals.Enqueue;
+            now = 0;
+            sidecar2.Start("c", preempted: false);
+            now = 1300;
+            sidecar2.Partial("c", "open app");
+            await started2.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            now = 1400;
+            sidecar2.Partial("c", "open app and search"); // supersedes in-flight "open app"
+            sidecar2.Stop("c");
+            release2.SetResult();
+            await sidecar2.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            check(abstainedExpired && proposals.IsEmpty,
+                "v1.53 #162/#159: in-flight predecessor expiry abstains and superseded in-flight sample is never resurrected on Stop");
+        }
     }
 
     // MARK: - Helpers

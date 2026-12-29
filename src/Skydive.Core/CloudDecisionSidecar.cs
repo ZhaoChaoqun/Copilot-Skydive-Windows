@@ -12,6 +12,8 @@ namespace Skydive.Core;
 public sealed class CloudDecisionSidecar : IDisposable
 {
     private const string Path = "/providers/microsoft/v1/systemone";
+    private const double PredecessorInactivityTtlMs = UnactedVoiceFragmentBuffer.DefaultMaxWindowSeconds * 1000.0;
+    private const double PredecessorMaxRetentionMs = 2.0 * PredecessorInactivityTtlMs;
     private static readonly Regex Words = new("[A-Za-z0-9]+", RegexOptions.NonBacktracking);
     private readonly object _gate = new();
     private readonly AzureConnection _connection;
@@ -25,12 +27,17 @@ public sealed class CloudDecisionSidecar : IDisposable
     private readonly double _threshold;
     private readonly CancellationTokenSource _shutdown = new();
     private long _sequence;
+    private long _evalSequence;
+    private long _lastDeliveredEvalSeq;
     private Chain? _chain;
     private Sample? _latest;
     private Sample? _pending;
+    private Sample? _inFlight;
     private double _lastPostMs = double.NegativeInfinity;
     private bool _draining, _disposed;
     private Task _drain = Task.CompletedTask;
+
+    private sealed record Predecessor(string Uid, string? Text, double? CapturedMs);
 
     private sealed class Chain(long id, string uid, double startMs)
     {
@@ -38,21 +45,24 @@ public sealed class CloudDecisionSidecar : IDisposable
         public double StartMs { get; } = startMs;
         public string Uid { get; set; } = uid;
         public double? StoppedMs { get; set; }
-        public List<(string Uid, string? Text)> Predecessors { get; } = [];
+        public double? LastPredecessorActivityMs { get; set; }
+        public List<Predecessor> Predecessors { get; } = [];
         public string Partial { get; set; } = string.Empty;
         public string? LastScored { get; set; }
         public bool Claimed { get; set; }
     }
 
-    private sealed record Sample(Chain Chain, string Text, double ElapsedMs)
+    private sealed record Sample(Chain Chain, string Uid, string Partial, (string Uid, string Text)[] Predecessors, string Text, double ElapsedMs)
     {
+        public long EvalSeq { get; set; }
         public double? SentMs { get; set; }
         public int DeltaChars { get; set; }
         public Proposal? Proposal { get; set; }
     }
 
     internal sealed record Proposal(long ChainId, string Uid, string Partial,
-        (string Uid, string Text)[] Predecessors, string App, double ElapsedMs);
+        (string Uid, string Text)[] Predecessors, string App, double ElapsedMs,
+        long EvalSeq = 0, bool SalvagedPostStop = false);
 
     internal bool IsActive { get; }
     internal event Action<Proposal>? PlanSuggested;
@@ -163,10 +173,12 @@ public sealed class CloudDecisionSidecar : IDisposable
             }
             // Do not score a headless trailing clause while a superseded Final is unbound.
             if (previous?.StoppedMs is not { } stopped || now - stopped is < 0 or > 1200 ||
-                previous.Predecessors.Count >= UnactedVoiceFragmentBuffer.DefaultMaxFragments ||
                 uid == previous.Uid || previous.Predecessors.Any(p => p.Uid == uid))
                 return;
-            previous.Predecessors.Add((previous.Uid, null));
+            PruneExpiredPredecessorsLocked(previous, now);
+            if (previous.Predecessors.Count >= UnactedVoiceFragmentBuffer.DefaultMaxFragments)
+                return;
+            previous.Predecessors.Add(new Predecessor(previous.Uid, null, null));
             previous.Uid = uid;
             previous.Partial = string.Empty;
             previous.StoppedMs = null;
@@ -174,15 +186,26 @@ public sealed class CloudDecisionSidecar : IDisposable
         }
     }
 
-    internal void Stop(string? uid)
+    internal void Stop(string? uid, bool allowSalvage = true)
     {
         lock (_gate)
         {
             if (_chain is not { } chain || uid != chain.Uid)
                 return;
             chain.StoppedMs ??= _nowMs();
-            chain.Partial = string.Empty;
-            _latest = _pending = null;
+            // Never launch a new Decision HTTP request after SpeechStopped; only allow a single
+            // already-in-flight verdict that is STILL the latest sample (not superseded or retracted) to finish (#159).
+            _pending = null;
+            if (allowSalvage && _inFlight is { } active && ReferenceEquals(_latest, active) &&
+                ReferenceEquals(active.Chain, chain) && active.Uid == uid)
+            {
+                _latest = active;
+            }
+            else
+            {
+                chain.Partial = string.Empty;
+                _latest = null;
+            }
         }
     }
 
@@ -192,6 +215,8 @@ public sealed class CloudDecisionSidecar : IDisposable
         {
             if (_chain is not { } chain)
                 return;
+            double now = _nowMs();
+            PruneExpiredPredecessorsLocked(chain, now);
             int index = chain.Predecessors.FindIndex(p => p.Uid == uid);
             if (index < 0 || chain.Predecessors[index].Text is not null)
                 return;
@@ -200,7 +225,9 @@ public sealed class CloudDecisionSidecar : IDisposable
                 ClearLocked();
                 return;
             }
-            chain.Predecessors[index] = (uid, text);
+            chain.Predecessors[index] = new Predecessor(uid, text, now);
+            chain.LastPredecessorActivityMs = now;
+            PruneExpiredPredecessorsLocked(chain, now);
             QueueLatestLocked(chain);
         }
     }
@@ -217,14 +244,56 @@ public sealed class CloudDecisionSidecar : IDisposable
                 ClearLocked();
                 return;
             }
+            PruneExpiredPredecessorsLocked(chain, _nowMs());
             chain.Partial = text.Trim();
             QueueLatestLocked(chain);
         }
     }
 
+    private static void PruneExpiredPredecessorsLocked(Chain chain, double now)
+    {
+        if (chain.Predecessors.Count == 0)
+        {
+            chain.LastPredecessorActivityMs = null;
+            return;
+        }
+        double? latestResolved = null;
+        foreach (var p in chain.Predecessors)
+        {
+            if (p.CapturedMs is { } c && (latestResolved is null || c > latestResolved.Value))
+                latestResolved = c;
+        }
+        if (latestResolved is null)
+        {
+            chain.LastPredecessorActivityMs = null;
+            return;
+        }
+        double anchor = chain.LastPredecessorActivityMs is { } last ? Math.Max(last, latestResolved.Value) : latestResolved.Value;
+        if (now < anchor || now - anchor > PredecessorInactivityTtlMs)
+        {
+            chain.Predecessors.RemoveAll(static p => p.CapturedMs.HasValue);
+            chain.LastPredecessorActivityMs = null;
+        }
+        else
+        {
+            chain.Predecessors.RemoveAll(p => p.CapturedMs is { } c && (now < c || now - c > PredecessorMaxRetentionMs));
+            if (!chain.Predecessors.Any(static p => p.CapturedMs.HasValue))
+                chain.LastPredecessorActivityMs = null;
+        }
+        while (chain.Predecessors.Count > UnactedVoiceFragmentBuffer.DefaultMaxFragments)
+        {
+            int oldestResolved = chain.Predecessors.FindIndex(static p => p.CapturedMs.HasValue);
+            if (oldestResolved < 0)
+                break;
+            chain.Predecessors.RemoveAt(oldestResolved);
+        }
+    }
+
     private void QueueLatestLocked(Chain chain)
     {
-        double elapsed = _nowMs() - chain.StartMs;
+        double now = _nowMs();
+        PruneExpiredPredecessorsLocked(chain, now);
+        double elapsed = now - chain.StartMs;
         if (chain.Claimed || chain.StoppedMs.HasValue || chain.Partial.Length == 0 || elapsed < _minElapsedMs ||
             chain.Predecessors.Any(p => p.Text is null))
         {
@@ -242,7 +311,10 @@ public sealed class CloudDecisionSidecar : IDisposable
         }
         if (_latest?.Text == text)
             return;
-        _latest = _pending = new Sample(chain, text, elapsed);
+        var predecessors = chain.Predecessors.Count == 0
+            ? Array.Empty<(string Uid, string Text)>()
+            : chain.Predecessors.Select(static p => (p.Uid, p.Text!)).ToArray();
+        _latest = _pending = new Sample(chain, chain.Uid, chain.Partial, predecessors, text, elapsed);
         if (!_draining)
         {
             _draining = true;
@@ -257,9 +329,18 @@ public sealed class CloudDecisionSidecar : IDisposable
         lock (_gate)
         {
             if (!IsActive || _disposed || !ReferenceEquals(_latest?.Proposal, proposal) ||
-                _chain is not { Claimed: false, StoppedMs: null } chain ||
-                chain.Id != proposal.ChainId || chain.Uid != proposal.Uid || chain.Partial != proposal.Partial)
+                _chain is not { Claimed: false } chain ||
+                chain.Id != proposal.ChainId || chain.Uid != proposal.Uid)
                 return false;
+            if (chain.StoppedMs is null)
+            {
+                if (proposal.SalvagedPostStop || chain.Partial != proposal.Partial)
+                    return false;
+            }
+            else if (!proposal.SalvagedPostStop || _latest?.Partial != proposal.Partial)
+            {
+                return false;
+            }
             chain.Claimed = true;
             _latest = _pending = null;
             return true;
@@ -345,8 +426,12 @@ public sealed class CloudDecisionSidecar : IDisposable
                 can_start_now = new
                 {
                     type = "noul",
-                    instructions = "Is a first desktop step already clear and safe to plan from this partial utterance?",
-                    criteria = new { @true = "An action and its target are concrete.", @false = "Filler, incomplete words or an unclear target." }
+                    instructions = "Can a desktop assistant safely start one concrete leading step in user_partial_transcript now? Judge the first step, not whether the sentence is complete. 首步明确即可，不必等整句说完。",
+                    criteria = new
+                    {
+                        @true = "Action and target are clear: open an app/page, find a contact/file or search a stated query. 打开 Teams 然后…、去 Chrome 搜一下…、打开微信找… (open the app only), 帮我开一局 2048… (open the game).",
+                        @false = "Filler, bare lead-in or incomplete target (呃、帮我、打开、然后、打开微…、open the…). Never guess a missing target or query."
+                    }
                 },
                 is_cancel_or_correction = new
                 {
@@ -360,44 +445,57 @@ public sealed class CloudDecisionSidecar : IDisposable
         Task<HttpResponseMessage> flight;
         lock (_gate)
         {
-            if (!ReferenceEquals(_latest, sample))
+            if (!ReferenceEquals(_latest, sample) || sample.Chain.StoppedMs.HasValue)
                 return;
+            sample.EvalSeq = ++_evalSequence;
             sample.DeltaChars = Math.Max(1, Math.Abs(sample.Text.Length - (sample.Chain.LastScored?.Length ?? 0)));
             sample.SentMs = _lastPostMs = _nowMs();
             sample.Chain.LastScored = sample.Text;
+            _inFlight = sample;
             flight = _http.SendAsync(request, ct);
         }
-        HttpResponseMessage reply;
         try
         {
-            reply = await flight.WaitAsync(TimeSpan.FromMilliseconds(_timeoutMs)).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            Record(sample, "timeout");
-            // A timed-out response cannot contribute a verdict. Drain it before the next POST.
-            try { using var late = await flight.ConfigureAwait(false); }
-            catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or IOException) { }
-            return;
-        }
-        using (reply)
-        {
-            if (reply.StatusCode != HttpStatusCode.OK)
+            HttpResponseMessage reply;
+            try
             {
-                Record(sample, (int)reply.StatusCode is >= 300 and < 400 ? "redirect_rejected" : $"http_{(int)reply.StatusCode}");
+                reply = await flight.WaitAsync(TimeSpan.FromMilliseconds(_timeoutMs)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                Record(sample, "timeout");
+                // A timed-out response cannot contribute a verdict. Drain it before releasing _inFlight or sending the next POST.
+                try { using var late = await flight.ConfigureAwait(false); }
+                catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or IOException) { }
                 return;
             }
-            byte[] bytes = await reply.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-            if (!TryReadScores(bytes, out double start, out double cancel))
-                Record(sample, "malformed_response");
-            else
+            using (reply)
             {
-                lock (_gate)
-                    if (!ReferenceEquals(_latest, sample)) return;
-                if (_foreground() == app)
-                    Record(sample, null, start, cancel, app);
+                if (reply.StatusCode != HttpStatusCode.OK)
+                {
+                    Record(sample, (int)reply.StatusCode is >= 300 and < 400 ? "redirect_rejected" : $"http_{(int)reply.StatusCode}");
+                    return;
+                }
+                byte[] bytes = await reply.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+                if (!TryReadScores(bytes, out double start, out double cancel))
+                    Record(sample, "malformed_response");
                 else
-                    Record(sample, "desktop_changed");
+                {
+                    lock (_gate)
+                        if (!ReferenceEquals(_latest, sample)) return;
+                    if (_foreground() == app)
+                        Record(sample, null, start, cancel, app);
+                    else
+                        Record(sample, "desktop_changed");
+                }
+            }
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_inFlight, sample))
+                    _inFlight = null;
             }
         }
     }
@@ -409,21 +507,37 @@ public sealed class CloudDecisionSidecar : IDisposable
         {
             if (!ReferenceEquals(sample, _latest))
                 return;
+            if (sample.EvalSeq == 0)
+                sample.EvalSeq = ++_evalSequence;
+            if (sample.EvalSeq <= _lastDeliveredEvalSeq)
+                return;
+            _lastDeliveredEvalSeq = sample.EvalSeq;
+            double now = _nowMs();
+            PruneExpiredPredecessorsLocked(sample.Chain, now);
+            bool predecessorsUnchanged = sample.Chain.Predecessors.Count == sample.Predecessors.Length;
+            for (int i = 0; predecessorsUnchanged && i < sample.Predecessors.Length; i++)
+                predecessorsUnchanged = sample.Chain.Predecessors[i].Uid == sample.Predecessors[i].Uid &&
+                                        sample.Chain.Predecessors[i].Text == sample.Predecessors[i].Text;
+            if (!predecessorsUnchanged && reason is null)
+                reason = "predecessor_expired";
+            bool postStopSalvaged = sample.Chain.StoppedMs.HasValue;
             bool positive = reason is null && start >= _threshold && cancel <= 0.15;
             string outcome = reason is not null ? "abstain" : cancel >= 0.85 ? "cancel_or_correction" :
                 !positive ? "hold" : IsActive ? "plan_eligible" : "shadow_would_dispatch";
-            if (IsActive && positive && app is not null && !sample.Chain.Claimed)
+            if (IsActive && positive && app is not null && !sample.Chain.Claimed && predecessorsUnchanged)
             {
                 var chain = sample.Chain;
-                proposal = sample.Proposal = new Proposal(chain.Id, chain.Uid, chain.Partial,
-                    [.. chain.Predecessors.Select(p => (p.Uid, p.Text!))], app, sample.ElapsedMs);
+                proposal = sample.Proposal = new Proposal(chain.Id, sample.Uid, sample.Partial,
+                    sample.Predecessors, app, sample.ElapsedMs, sample.EvalSeq, postStopSalvaged);
             }
             _telemetry.RecordEvent("voice.cloud_decision_tick", 0, new Dictionary<string, object?>
             {
-                ["chain_id"] = $"chain_{sample.Chain.Id}", ["mode"] = IsActive ? "active" : "shadow", ["outcome"] = outcome,
-                ["would_dispatch"] = positive, ["elapsed_ms"] = Math.Round(sample.ElapsedMs, 1),
+                ["chain_id"] = $"chain_{sample.Chain.Id}", ["eval_seq"] = sample.EvalSeq,
+                ["mode"] = IsActive ? "active" : "shadow", ["outcome"] = outcome,
+                ["would_dispatch"] = positive, ["post_stop_salvaged"] = postStopSalvaged,
+                ["elapsed_ms"] = Math.Round(sample.ElapsedMs, 1),
                 ["delta_chars"] = sample.DeltaChars,
-                ["latency_ms"] = sample.SentMs is { } sent ? Math.Round(Math.Max(0, _nowMs() - sent), 1) : null,
+                ["latency_ms"] = sample.SentMs is { } sent ? Math.Round(Math.Max(0, now - sent), 1) : null,
                 ["can_start_now"] = start, ["is_cancel_or_correction"] = cancel, ["abstain_reason"] = reason
             });
         }

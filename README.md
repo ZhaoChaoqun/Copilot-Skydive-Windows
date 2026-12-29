@@ -26,6 +26,10 @@
 
 ## 快速上手
 
+**v1.53 语音决策时效、裁决保序与停说补救硬化**：
+- **单调时钟语音链 TTL 与裁决保序（#162）**：`CloudDecisionSidecar` 延迟前序片段改用与未执行语音缓冲一致的单调时钟过期策略（15 秒无活动 / 30 秒总上限 / 最多 4 片），并为每次决策请求分配严格递增的 `eval_seq`，防止乱序或过期裁决在取消/新语句后落盘。
+- **停说后在途裁决安全补救与双语判据（#159）**：停说后不再发起新的决策请求，但若停说前已在途的单次决策响应返回正向且当前仍在等待同一 `utterance_id` 的 Final，会在保持既有前景、焦点、权限、未撤回转写与单次投机约束的前提下补救一次隔离提前规划，不提前执行动作，不绕过审批与物理接管；同步丰富中英双语首步判据（云端默认阈值保持 0.85，未配置默认关闭、仅配部署默认 `shadow`）。
+
 **v1.52 中文输入、限流恢复与登录体验修复**：
 - **Qt 应用中文输入兼容（#5）**：向微信（`Weixin.exe`/`WeChat.exe`）与 Telegram 等 Qt5/Qt6 窗口输入单行文字时，改由焦点窗口直接投递 `WM_CHAR`（非阻塞、不读写剪贴板），绕开 Windows 中文 TSF 输入法在全角标点后吞掉 `VK_PACKET` 抬起事件导致的标点重复与吞字问题；记事本、浏览器、终端及受保护多行文档路径不变。
 - **监听中随时弹出登录（#2）**：后台模型预热改用已缓存凭据、不再阻塞或触发交互登录；语音连接先完成鉴权再开始 15 秒 WebSocket 握手计时，并在鉴权失败时直接提示；显式“登录 / 切换微软账号”（现已同时提供托盘与悬浮球右键菜单入口）会立即抢占后台等待锁并在登录成功后自动刷新当前语音连接；401/403 后跳过重复的本地 CLI 令牌循环。
@@ -97,7 +101,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.52.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.52.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.53.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.53.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -130,6 +134,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.52.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.52.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.53.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.53.0-win-x64
 ```

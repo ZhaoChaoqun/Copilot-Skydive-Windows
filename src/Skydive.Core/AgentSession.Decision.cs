@@ -107,7 +107,7 @@ public sealed partial class AgentSession
         lock (_voiceStateGate)
         lock (_turnControlGate)
         {
-            if (!OwnsDecisionSpeechLocked(onset, proposal, allowStopped: false))
+            if (!OwnsDecisionSpeechLocked(onset, proposal, allowStopped: proposal.SalvagedPostStop))
                 return;
             var prompt = proposal.Predecessors.Length == 0 ? proposal.Partial :
                 _unactedVoiceBuffer.ComposePromptWithLineage(proposal.Partial, proposal.Uid, _voiceClock()).Prompt;
@@ -133,7 +133,9 @@ public sealed partial class AgentSession
         }
         _telemetry.RecordEvent("voice.early_turn_planning", Snapshot.TurnId, new Dictionary<string, object?>
         {
-            ["chain_id"] = $"chain_{proposal.ChainId}", ["elapsed_ms"] = Math.Round(proposal.ElapsedMs, 1),
+            ["chain_id"] = $"chain_{proposal.ChainId}", ["eval_seq"] = proposal.EvalSeq,
+            ["post_stop_salvaged"] = proposal.SalvagedPostStop,
+            ["elapsed_ms"] = Math.Round(proposal.ElapsedMs, 1),
             ["partial_chars"] = proposal.Partial.Length, ["prior_count"] = proposal.Predecessors.Length
         });
     }

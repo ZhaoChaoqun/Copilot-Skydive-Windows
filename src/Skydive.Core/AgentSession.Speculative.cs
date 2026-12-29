@@ -1097,13 +1097,13 @@ public sealed partial class AgentSession
                 HoldVoiceCommit(normalizedItemId, SpeechStoppedFinalTimeoutSeconds, requireVoiceSessionActive: true);
             return;
         }
-        if (normalizedItemId is null)
-            _cloudDecision?.Reset();
-        else
-            _cloudDecision?.Stop(normalizedItemId);
         if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false) ||
             (normalizedItemId is not null && IsUtteranceResolved(normalizedItemId)))
         {
+            if (normalizedItemId is null)
+                _cloudDecision?.Reset();
+            else
+                _cloudDecision?.Stop(normalizedItemId, allowSalvage: false);
             return;
         }
 
@@ -1113,11 +1113,18 @@ public sealed partial class AgentSession
         bool shouldLogDuplicateSkip = false;
         string? duplicateUid = null;
         long stopEpoch = 0;
+        string effectivePartial = string.Empty;
 
         lock (_voiceStateGate)
         {
             if (!_voiceSessionActive || _voiceMuted || _requireFreshDecisionOnset)
+            {
+                if (normalizedItemId is null)
+                    _cloudDecision?.Reset();
+                else
+                    _cloudDecision?.Stop(normalizedItemId, allowSalvage: false);
                 return;
+            }
 
             // PR #111 Round-2 entry-first deduplication (P2 #8 safe for anonymous idle stops):
             // check duplicate speech_stopped BEFORE mutating _voiceUtteranceActive / watchdog.
@@ -1130,7 +1137,13 @@ public sealed partial class AgentSession
                 lock (_speculativeGate)
                 {
                     if (_voiceUtteranceLedger.Contains(duplicateCandidateUid, VoiceUtteranceFlags.Resolved))
+                    {
+                        if (normalizedItemId is null)
+                            _cloudDecision?.Reset();
+                        else
+                            _cloudDecision?.Stop(normalizedItemId, allowSalvage: false);
                         return;
+                    }
                     isDuplicateUtterance = _voiceUtteranceLedger.Contains(duplicateCandidateUid, VoiceUtteranceFlags.Stopped);
                 }
                 if (isDuplicateUtterance)
@@ -1180,6 +1193,18 @@ public sealed partial class AgentSession
                             _voiceUtteranceLedger.Insert(stoppedTelemetryUid, VoiceUtteranceFlags.Stopped);
                     }
                     currentPartial = _transcriptBuffer;
+                    // PR #111 Round-1 P1 #6: Explicit empty string "" is authoritative empty (retracted partial) — ONLY null falls back!
+                    effectivePartial = authoritativePartial is not null
+                        ? authoritativePartial.Trim()
+                        : currentPartial.Trim();
+                    if (_options.PushToTalkEnabled && !string.Equals(effectivePartial, currentPartial.Trim(), StringComparison.Ordinal))
+                        effectivePartial = string.Empty;
+                    if (shouldTransition && authoritativePartial is not null)
+                        _transcriptBuffer = effectivePartial;
+                    if (normalizedItemId is null)
+                        _cloudDecision?.Reset();
+                    else
+                        _cloudDecision?.Stop(normalizedItemId, allowSalvage: shouldTransition && effectivePartial.Length > 0);
                 }
             }
         }
@@ -1225,12 +1250,6 @@ public sealed partial class AgentSession
             VoiceActive = true
         });
 
-        // PR #111 Round-1 P1 #6: Explicit empty string "" is authoritative empty (retracted partial) — ONLY null falls back!
-        string effectivePartial = authoritativePartial is not null
-            ? authoritativePartial.Trim()
-            : currentPartial.Trim();
-        if (_options.PushToTalkEnabled && !string.Equals(effectivePartial, currentPartial.Trim(), StringComparison.Ordinal))
-            effectivePartial = string.Empty;
         DiscardChangedDecision(stoppedTelemetryUid, effectivePartial, normalizedItemId is not null);
         _transcriptFeedback.ShowTranscribing(effectivePartial.Length > 0 ? effectivePartial : currentPartial);
         ArmSpeechStoppedWatchdog();
@@ -2655,12 +2674,16 @@ public sealed partial class AgentSession
     {
         lock (_speculativeGate)
         {
-            if (pending.Decision is { } plan &&
-                (_pendingSpeculativeTurn is not null || _isPromotingSpeculative ||
-                 _voiceUtteranceLedger.Contains(pending.UtteranceId,
-                     VoiceUtteranceFlags.Speculated | VoiceUtteranceFlags.Resolved | VoiceUtteranceFlags.Stopped) ||
-                 _cloudDecision?.TryClaim(plan.Proposal) != true))
-                return false;
+            if (pending.Decision is { } plan)
+            {
+                VoiceUtteranceFlags forbidden = plan.Proposal.SalvagedPostStop
+                    ? (VoiceUtteranceFlags.Speculated | VoiceUtteranceFlags.Resolved)
+                    : (VoiceUtteranceFlags.Speculated | VoiceUtteranceFlags.Resolved | VoiceUtteranceFlags.Stopped);
+                if (_pendingSpeculativeTurn is not null || _isPromotingSpeculative ||
+                    _voiceUtteranceLedger.Contains(pending.UtteranceId, forbidden) ||
+                    _cloudDecision?.TryClaim(plan.Proposal) != true)
+                    return false;
+            }
             if (!string.IsNullOrEmpty(pending.UtteranceId) &&
                 !_voiceUtteranceLedger.Insert(pending.UtteranceId, VoiceUtteranceFlags.Speculated))
                 return false;
