@@ -1222,10 +1222,17 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 return false;
             // PR #167 R3 P1 #3: Prefer actual mapped physical WPF hit-testing whenever a ScreenshotMap is present
             // so wide heuristic picture estimates (e.g. narrow glyph runs like "iii...") never steal clicks from neighbors!
-            if (map is not null)
+            if (map is { } m)
             {
                 var phys = MapPoint(imageX, imageY, map);
-                return canvas.DismissDesktopInkTextAtPhysical(phys.X, phys.Y, tolerance) is not null;
+                double tolPhys = Math.Max(0.0, tolerance);
+                if (m.ImageWidth > 0 && m.ImageHeight > 0 && m.DesktopWidth > 0 && m.DesktopHeight > 0)
+                {
+                    double sx = m.DesktopWidth / m.ImageWidth;
+                    double sy = m.DesktopHeight / m.ImageHeight;
+                    tolPhys *= (sx + sy) * 0.5;
+                }
+                return canvas.DismissDesktopInkTextAtPhysical(phys.X, phys.Y, tolPhys, toleranceIsPhysical: true) is not null;
             }
             return canvas.DismissDesktopInkTextAtPicture(resolvedPicX, resolvedPicY, tolerance) is not null;
         }

@@ -1803,6 +1803,7 @@ public sealed class DesktopCanvasWindow : Window
             return null;
 
         var (m11, m22) = GetDeviceToDipScaleOnUi();
+        LabelSceneItem? toleranceMatch = null;
         for (int i = _labels.Count - 1; i >= 0; i--)
         {
             var entry = _labels[i];
@@ -1811,28 +1812,38 @@ public sealed class DesktopCanvasWindow : Window
             if (!InkTextLayout.IsAttachmentVisible(entry.AttachedAppPid, _activeExternalAppPid))
                 continue;
 
-            bool hit;
+            bool exactHit;
+            bool tolHit;
             if (entry.PictureWidth > 0 && entry.PictureHeight > 0 && entry.DesktopWidth > 0 && entry.DesktopHeight > 0)
             {
                 double sx = entry.DesktopWidth / entry.PictureWidth;
                 double sy = entry.DesktopHeight / entry.PictureHeight;
                 var physPt = new OverlayPoint(entry.DesktopLeft + picX * sx, entry.DesktopTop + picY * sy);
                 double tolPhys = Math.Max(0.0, tolerance) * ((sx + sy) * 0.5);
-                var layout = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22);
-                hit = layout.EstimatedRect.InsetBy(-tolPhys, -tolPhys).Contains(physPt);
+                var rect = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22).EstimatedRect;
+                exactHit = rect.Contains(physPt);
+                tolHit = !exactHit && tolPhys > 0.0 && rect.InsetBy(-tolPhys, -tolPhys).Contains(physPt);
             }
             else
             {
-                var hitRect = InkTextLayout.EstimatePictureBounds(
-                    entry.PictureX, entry.PictureY, entry.Text, entry.PictureFontSize, entry.BackgroundEnabled, entry.PictureWidth)
-                    .Inflate(tolerance, tolerance);
-                hit = hitRect.Contains(picX, picY);
+                var baseRect = InkTextLayout.EstimatePictureBounds(
+                    entry.PictureX, entry.PictureY, entry.Text, entry.PictureFontSize, entry.BackgroundEnabled, entry.PictureWidth);
+                exactHit = baseRect.Contains(picX, picY);
+                tolHit = !exactHit && tolerance > 0.0 && baseRect.Inflate(tolerance, tolerance).Contains(picX, picY);
             }
-            if (hit)
+            if (exactHit)
             {
                 DismissLabelOnUi(entry);
                 return entry.Id;
             }
+            if (toleranceMatch is null && tolHit)
+                toleranceMatch = entry;
+        }
+
+        if (toleranceMatch is not null)
+        {
+            DismissLabelOnUi(toleranceMatch);
+            return toleranceMatch.Id;
         }
 
         return null;
@@ -1843,30 +1854,44 @@ public sealed class DesktopCanvasWindow : Window
     /// uses the unified taskbar-clamped <see cref="FloatingLabelLayoutResolver"/> physical rect (aligned with PR #109)
     /// so rendered pill bounds and click-to-dismiss hit testing never disagree near the taskbar or platters.
     /// </summary>
-    public string? DismissDesktopInkTextAtPhysical(double physX, double physY, double tolerancePic = 8.0) => RunOnUi(() =>
+    public string? DismissDesktopInkTextAtPhysical(
+        double physX,
+        double physY,
+        double tolerancePic = 8.0,
+        bool toleranceIsPhysical = false) => RunOnUi(() =>
     {
         if (!double.IsFinite(physX) || !double.IsFinite(physY))
             return null;
 
         var (m11, m22) = GetDeviceToDipScaleOnUi();
-        double avg = (m11 + m22) * 0.5;
-        double dpiScale = avg > 0 ? 1.0 / avg : 1.0;
-        double tolPhys = Math.Max(0.0, tolerancePic) * dpiScale;
+        double targetDpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
+        double tolPhys = toleranceIsPhysical
+            ? Math.Max(0.0, tolerancePic)
+            : Math.Max(0.0, tolerancePic) * targetDpiScale;
         var clickPt = new OverlayPoint(physX, physY);
 
         var visibleLabels = GetReconciledVisibleLabelsOnUi();
+        LabelSceneItem? toleranceMatch = null;
         for (int i = visibleLabels.Count - 1; i >= 0; i--)
         {
             var entry = visibleLabels[i];
             if (!entry.IsInkText || !string.IsNullOrWhiteSpace(entry.CanvasId))
                 continue;
 
-            var layout = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22);
-            if (layout.EstimatedRect.InsetBy(-tolPhys, -tolPhys).Contains(clickPt))
+            var rect = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22).EstimatedRect;
+            if (rect.Contains(clickPt))
             {
                 DismissLabelOnUi(entry);
                 return entry.Id;
             }
+            if (toleranceMatch is null && tolPhys > 0.0 && rect.InsetBy(-tolPhys, -tolPhys).Contains(clickPt))
+                toleranceMatch = entry;
+        }
+
+        if (toleranceMatch is not null)
+        {
+            DismissLabelOnUi(toleranceMatch);
+            return toleranceMatch.Id;
         }
 
         return null;

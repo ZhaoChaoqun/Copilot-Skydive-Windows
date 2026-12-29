@@ -2469,6 +2469,31 @@ internal static class DesktopAgentChecks
 
             Check(aDismissedBKept && mixedDpiSub24Parity,
                 $"v1.57 R3 P1s: same-frame PhysicalBounds parity in InkLayerEngine + physical-first picture click on narrow-glyph neighbor + mixed-DPI sub-24 DIP parity (narrowNeighbor={aDismissedBKept}, sub24={mixedDpiSub24Parity}, effDip={sub24.EffectiveDipWidth:F2}, estB={sub24.MeasuredBottomPhys:F1}, actB={sub24.ArrangedBottomPhys:F1})");
+
+            // 10. Codex R4 P1 regression: Exact containment takes priority over neighbor tolerance inflation AND
+            //     screenshot-mapped picture clicks scale tolerance strictly by Desktop/Image ratio (never HWND DPI)!
+            overlay167.ClearAll();
+            canvas167.ActiveDisplayBoundsPhysical = new PixelRect(0, 0, 1280, 720);
+            canvas167.ActiveDisplayWorkAreaOverrideForTesting = new PixelRect(0, 0, 1280, 720);
+            canvas167.ActiveMonitorDpiScaleOverrideForTesting = 1.0;
+            try
+            {
+                await overlay167.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 20 100,100 id pin_a:PillA"), frame167, ct);
+                await overlay167.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 20 100,147 id pin_b:PillB"), frame167, ct);
+                // Click inside PillA at (120, 126) — 21px above PillB; MUST dismiss PillA and preserve PillB even with 8px pic tolerance!
+                bool exactHitDismissedA = overlay167.TryDismissDesktopInkTextAt(120, 126, frame167, tolerance: 8.0);
+                var afterExact = canvas167.GetVisibleDesktopInkLabelTexts();
+                bool exactPriorityPreservesB = exactHitDismissedA && !afterExact.Contains("PillA") && afterExact.Contains("PillB");
+                // Click at (120, 126) AGAIN (21px above PillB, > 8px screenshot-mapped tolerance): MUST NOT dismiss PillB!
+                bool outsideToleranceMissesB = !overlay167.TryDismissDesktopInkTextAt(120, 126, frame167, tolerance: 8.0) &&
+                                               canvas167.GetVisibleDesktopInkLabelTexts().Contains("PillB");
+                Check(exactPriorityPreservesB && outsideToleranceMissesB,
+                    $"v1.57 R4 P1: exact containment precedes tolerance and screenshot-mapped tolerance never inflates by HWND DPI (exactA={exactPriorityPreservesB}, missB={outsideToleranceMissesB})");
+            }
+            finally
+            {
+                canvas167.ActiveMonitorDpiScaleOverrideForTesting = null;
+            }
         }
 
         // 25. v1.32 PR#129: Live WPF Spatial InkCluster hover-close, atomic Platter close, and ClearDesktopAnnotationsPreservingCanvases
