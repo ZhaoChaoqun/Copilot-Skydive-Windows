@@ -1003,22 +1003,28 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         bool focusedControlIsResultList = false;
         bool nonResultControlFocusDetected = false;
         KeyboardControlIdentity? verifiedSearchControl = null;
-        if (!externalEditableFocusDetected && fgHwnd != 0 && fgThreadId != 0 &&
-            ActionGate.TryCaptureKeyboardControl(fgHwnd, fgThreadId, out KeyboardControlIdentity kbdCtrl))
+        if (!externalEditableFocusDetected && fgHwnd != 0 && fgThreadId != 0)
         {
-            var clsBuf = new System.Text.StringBuilder(64);
-            if (GetClassNameW(kbdCtrl.Handle, clsBuf, clsBuf.Capacity) > 0)
+            if (ActionGate.TryCaptureKeyboardControl(fgHwnd, fgThreadId, out KeyboardControlIdentity kbdCtrl))
             {
-                string ctrlClass = clsBuf.ToString();
-                if (IsKnownSearchResultListControlClass(ctrlClass))
+                var clsBuf = new System.Text.StringBuilder(64);
+                if (GetClassNameW(kbdCtrl.Handle, clsBuf, clsBuf.Capacity) > 0)
                 {
-                    focusedControlIsResultList = true;
-                    verifiedSearchControl = kbdCtrl;
-                }
-                else if (IsKnownSearchQueryInputControlClass(ctrlClass))
-                {
-                    focusedControlIsQueryInput = true;
-                    verifiedSearchControl = kbdCtrl;
+                    string ctrlClass = clsBuf.ToString();
+                    if (IsKnownSearchResultListControlClass(ctrlClass))
+                    {
+                        focusedControlIsResultList = true;
+                        verifiedSearchControl = kbdCtrl;
+                    }
+                    else if (IsKnownSearchQueryInputControlClass(ctrlClass))
+                    {
+                        focusedControlIsQueryInput = true;
+                        verifiedSearchControl = kbdCtrl;
+                    }
+                    else
+                    {
+                        nonResultControlFocusDetected = true;
+                    }
                 }
                 else
                 {
@@ -1027,8 +1033,14 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
             }
             else
             {
+                // PR #173 R5 P1: Missing/untrusted Win32 keyboard route (transient null focus, menu mode,
+                // moving/disabled/password) MUST block same-turn continuity promotion until a valid control is verified!
                 nonResultControlFocusDetected = true;
             }
+        }
+        else if (!externalEditableFocusDetected)
+        {
+            nonResultControlFocusDetected = true;
         }
 
         bool ok = EnumWindows((hwnd, _) =>
