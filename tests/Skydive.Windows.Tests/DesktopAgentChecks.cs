@@ -2923,6 +2923,16 @@ internal static class DesktopAgentChecks
             () => Task.FromResult<ScreenCaptureService.TimedPixels?>(fresh with { CapturedAt = 9 }), Fallback, 10, ct);
         Check(fallbackCount == 2 && unavailable == fresh && stale == fresh,
             "Ordinary WGC device loss and pre-handoff frames still use a live fallback");
+        int notifications = 0;
+        capture.AccessDenied += () => notifications++;
+        long started = capture.DesktopRevision;
+        var accessError = new COMException("denied", unchecked((int)0x80070005));
+        capture.InvalidateDesktopFrames(sessionChanged: false);
+        var closed = capture.ReportDenial(accessError, started, ct);
+        capture.InvalidateDesktopFrames();
+        var oldDesktop = capture.ReportDenial(accessError, started, ct);
+        Check(closed is UnauthorizedAccessException && oldDesktop is InvalidOperationException && notifications == 1,
+            "A source closing before WGC denial still notifies the host; a previous Windows session cannot stop its successor");
         foreach (var sample in new ScreenCaptureService.TimedPixels?[]
                  { null, fresh with { CapturedAt = 9 }, fresh with { Bgra = [0] }, fresh })
         {
@@ -3004,6 +3014,25 @@ internal static class DesktopAgentChecks
         release.TrySetResult();
         Check(await revoked is null && check.ScreenDenied && micChecks == 4,
             "A revocation while probing cannot publish a stale success or continue to the next device");
+
+        var deviceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waitForDevice = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slowDevice = new LocalAccessCheck((_, _) => throw new UnauthorizedAccessException(), () =>
+        {
+            deviceStarted.SetResult();
+            waitForDevice.Task.Wait(ct);
+        });
+        var pendingDenial = slowDevice.RunAsync(true, null);
+        await deviceStarted.Task.WaitAsync(ct);
+        bool deniedImmediately = slowDevice.ScreenDenied;
+        slowDevice.Invalidate();
+        waitForDevice.SetResult();
+        bool keptDenial = await pendingDenial is null && slowDevice.ScreenDenied;
+
+        var removed = new LocalAccessCheck((_, _) => throw new ArgumentException("display removed"), () => { });
+        bool handled = (await removed.RunAsync(true, null))!.Contains("暂时无法验证");
+        Check(deniedImmediately && keptDenial && handled && !removed.ScreenDenied,
+            $"Slow device enumeration cannot erase a denial; unplug is an outage (immediate={deniedImmediately}, retained={keptDenial}, handled={handled})");
     }
 
     private static void Check(bool condition, string name)

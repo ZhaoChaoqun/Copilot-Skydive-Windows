@@ -114,6 +114,11 @@ public sealed class DesktopAgentHost : IDisposable
     private void InvalidateDesktopFrames()
     {
         _accessCheck.Invalidate();
+        ClearDesktopFrames();
+    }
+
+    private void ClearDesktopFrames()
+    {
         _desktop?.CaptureService.InvalidateDesktopFrames();
         _session?.CaptureCoordinator.Reset();
         _lastNarrationBackdropRef = null;
@@ -129,8 +134,8 @@ public sealed class DesktopAgentHost : IDisposable
         if (IsBusy || HasActiveWorkForStop)
             return "请在当前任务和语音结束后再做本机检查。";
         string? result = await _accessCheck.RunAsync(_screenAccessEnabled, _targetMonitorHandle);
-        if (result is not null && ScreenAccessDenied)
-            InvalidateDesktopFrames();
+        if (!_disposed && ScreenAccessDenied)
+            ClearDesktopFrames();
         return result;
     }
 

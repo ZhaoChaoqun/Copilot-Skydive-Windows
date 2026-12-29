@@ -65,6 +65,7 @@ public sealed class ScreenCaptureService : IDisposable
     private TimedPixels? _cachedPixels;
     private readonly StreamThumbnailBuffer _thumbnailBuffer = new(capacity: 8);
     private long _desktopRevision;
+    private long _sessionStartRevision;
     private long _poolRevision;
     private long _jpegEncodeCount;
 
@@ -75,6 +76,7 @@ public sealed class ScreenCaptureService : IDisposable
 
     internal event Action? AccessDenied;
     internal Func<bool>? IsCaptureBlocked { get; set; }
+    internal long DesktopRevision => Volatile.Read(ref _desktopRevision);
 
     internal static bool IsAccessDenied(Exception error) =>
         error is UnauthorizedAccessException or System.Security.SecurityException or
@@ -94,7 +96,7 @@ public sealed class ScreenCaptureService : IDisposable
         if (!_captureLock.Wait(0, ct))
             return null;
         Direct3D11CaptureFrame? frame = null;
-        long revision = Volatile.Read(ref _desktopRevision);
+        long revision = DesktopRevision;
         Exception denial;
         try
         {
@@ -136,7 +138,7 @@ public sealed class ScreenCaptureService : IDisposable
         }
         catch (Exception ex) when (IsAccessDenied(ex))
         {
-            RejectCaptureLocked(revision);
+            RejectCaptureLocked();
             denial = ex;
         }
         catch (COMException)
@@ -149,17 +151,21 @@ public sealed class ScreenCaptureService : IDisposable
             frame?.Dispose();
             ReleaseCaptureLock();
         }
-        throw ReportDenial(denial, ct);
+        throw ReportDenial(denial, revision, ct);
     }
 
-    internal void InvalidateDesktopFrames()
+    internal void InvalidateDesktopFrames(bool sessionChanged = true)
     {
         // Do not block a session switch on WGC or the UI thread. The next capture reopens the pool.
         lock (_signalLock)
+        {
             InvalidateDesktopFramesLocked();
+            if (sessionChanged)
+                Volatile.Write(ref _sessionStartRevision, _desktopRevision);
+        }
         // An isolated check can discover a denial while the live pool is idle. A busy
         // reader performs the same teardown on its way out.
-        if (IsCaptureBlocked?.Invoke() == true && Volatile.Read(ref _disposed) == 0 && _captureLock.Wait(0))
+        if (sessionChanged && IsCaptureBlocked?.Invoke() == true && Volatile.Read(ref _disposed) == 0 && _captureLock.Wait(0))
             ReleaseCaptureLock();
     }
 
@@ -182,19 +188,18 @@ public sealed class ScreenCaptureService : IDisposable
         _frameReadyTcs = null;
     }
 
-    private void RejectCaptureLocked(long revision)
+    private void RejectCaptureLocked()
     {
-        lock (_signalLock)
-        {
-            // An expiring motion-sample budget does not turn a real denial into a timeout.
-            VerifyDesktopRevision(revision, CancellationToken.None);
-            InvalidateDesktopFramesLocked();
-        }
+        InvalidateDesktopFrames(sessionChanged: false);
         DisposeSessionLocked();
     }
 
-    private UnauthorizedAccessException ReportDenial(Exception denial, CancellationToken ct)
+    internal Exception ReportDenial(Exception denial, long revision, CancellationToken ct)
     {
+        // A concurrent Closed event retires pixels, not an explicit denial. Only a new
+        // Windows session may supersede the old session's error.
+        if (revision < Volatile.Read(ref _sessionStartRevision))
+            return new InvalidOperationException("The Windows session changed during capture.", denial);
         // Stopping a turn can itself cancel a capture. Never enter the host under the capture lock.
         AccessDenied?.Invoke();
         ct.ThrowIfCancellationRequested();
@@ -475,7 +480,7 @@ public sealed class ScreenCaptureService : IDisposable
         byte[] luma = ComputeLumaThumbnail(bgra, width, height);
         var target = new CaptureTargetInfo(true, monitorHandle, monitorHandle, 0, desktopBounds, "Synthetic", "Frame");
         var raw = new RawCaptureResult(bgra, width, height, luma, target, DateTimeOffset.UtcNow, StreamThumbnailBuffer.MonotonicNowSeconds(),
-            Volatile.Read(ref _desktopRevision));
+            DesktopRevision);
         return await BuildCapturedFrameAsync(raw, highDetail, roiOnFullImage, encodeJpeg, ct).ConfigureAwait(false);
     }
 
@@ -895,7 +900,7 @@ public sealed class ScreenCaptureService : IDisposable
     private void VerifyDesktopRevision(long revision, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (revision != Volatile.Read(ref _desktopRevision))
+        if (revision != DesktopRevision)
             throw new InvalidOperationException("The Windows session changed during capture.");
         if (IsCaptureBlocked?.Invoke() == true)
             throw new InvalidOperationException(LocalAccessCheck.ScreenDeniedMessage);
@@ -904,7 +909,7 @@ public sealed class ScreenCaptureService : IDisposable
     private async Task<RawCaptureResult> CaptureRawFrameAsync(bool fastPoll, CancellationToken ct,
         bool forceFresh = false, bool probeOnly = false)
     {
-        long revision = Volatile.Read(ref _desktopRevision);
+        long revision = DesktopRevision;
         double started = StreamThumbnailBuffer.MonotonicNowSeconds();
         long seqAfterRender = Volatile.Read(ref _arrivedSeq);
         bool requireFreshFrame = forceFresh;
@@ -995,14 +1000,14 @@ public sealed class ScreenCaptureService : IDisposable
         }
         catch (Exception ex) when (IsAccessDenied(ex))
         {
-            RejectCaptureLocked(revision);
+            RejectCaptureLocked();
             denial = ex;
         }
         finally
         {
             ReleaseCaptureLock();
         }
-        throw ReportDenial(denial, ct);
+        throw ReportDenial(denial, revision, ct);
     }
 
     internal async Task<TimedPixels> ReadPixelsLockedAsync(Func<Task<TimedPixels?>>? readWgc,

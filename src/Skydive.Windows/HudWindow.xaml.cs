@@ -1559,9 +1559,17 @@ public partial class HudWindow : Window
     {
         if (_agentHost is null)
             return;
-        string? result = await _agentHost.CheckLocalAccessAsync();
-        if (result is not null && IsVisible)
-            ShowMessage(result);
+        try
+        {
+            string? result = await _agentHost.CheckLocalAccessAsync();
+            if (result is not null && IsVisible)
+                ShowMessage(result);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or COMException or Win32Exception or
+            UnauthorizedAccessException or NotSupportedException or OperationCanceledException)
+        {
+            ShowMessage($"本机检查未完成（0x{ex.HResult:X8}）。请检查显示器和输入设备后重试。");
+        }
     }
 
     private async void OpenScreenSettings(object sender, RoutedEventArgs e) =>
