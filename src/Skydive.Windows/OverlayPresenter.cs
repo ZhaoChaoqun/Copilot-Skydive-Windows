@@ -1822,12 +1822,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         double dpiScale = ResolveDesktopDpiScaleOnUi(canvas);
         double fontPt = ResolveInkTextFontSizePtOnUi(rawSize, hasExplicitPixelSize, map, dpiScale);
         var physPt = MapPoint(picX, picY, map, alreadyNormalized: true);
-        OverlayRect? frameDesktopBounds = map is { DesktopWidth: > 0, DesktopHeight: > 0 } dm
-            ? new OverlayRect(dm.DesktopLeft, dm.DesktopTop, dm.DesktopWidth, dm.DesktopHeight)
-            : null;
-        var safePhys = canvas.ResolveSafeDesktopBoundsPhysicalOnUi(frameDesktopBounds);
-        var displayPhys = frameDesktopBounds ?? safePhys;
-        return canvas.EvaluateDesktopInkTextRectPhysicalOnUi(text, physPt.X, physPt.Y, fontPt, backgroundEnabled, displayPhys, safePhys);
+        return canvas.EvaluateDesktopInkTextRectPhysicalOnUi(text, physPt.X, physPt.Y, fontPt, backgroundEnabled);
     }
 
     private (double X, double Y) NormalizePictureCoordinates(double rawX, double rawY, ScreenshotMap? map)
@@ -1923,7 +1918,6 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             ? new OverlayRect(dm.DesktopLeft, dm.DesktopTop, dm.DesktopWidth, dm.DesktopHeight)
             : null;
         var safePhys = canvas.ResolveSafeDesktopBoundsPhysicalOnUi(frameDesktopBounds);
-        var displayPhys = frameDesktopBounds ?? safePhys;
         double dpiScale = ResolveDesktopDpiScaleOnUi(canvas);
         double resolvedFontPt = ResolveInkTextFontSizePtOnUi(size, hasExplicitPixelSize, map, dpiScale);
         string probeText = string.IsNullOrWhiteSpace(text) ? "…" : text;
@@ -1933,7 +1927,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         {
             var candPhys = MapPoint(candPicX, candPicY, map, alreadyNormalized: true);
             var actualPhys = canvas.EvaluateDesktopInkTextRectPhysicalOnUi(
-                probeText, candPhys.X, candPhys.Y, resolvedFontPt, backgroundEnabled: true, displayPhys, safePhys);
+                probeText, candPhys.X, candPhys.Y, resolvedFontPt, backgroundEnabled: true);
             var unmapped = UnmapPhysicalRect(actualPhys.Left, actualPhys.Top, actualPhys.Width, actualPhys.Height, map);
             return new OverlayRect(unmapped.X, unmapped.Y, unmapped.W, unmapped.H);
         }

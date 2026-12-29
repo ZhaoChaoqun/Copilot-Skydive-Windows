@@ -3598,6 +3598,8 @@ internal static class DesktopAgentChecks
             var frame1x = new CapturedFrame(
                 158, DateTimeOffset.UtcNow, CreateSolidJpeg(1280, 720, 20, 24, 30),
                 1280, 720, new PixelRect(0, 0, 1280, 720), 304, 3002, "Notepad", "R1Edge");
+            r1Overlay.UpdateCoordinateSpace(frame1x);
+            r1Overlay.EnsureCanvasForTesting().ActiveDisplayWorkAreaOverrideForTesting = new PixelRect(0, 0, 1280, 720);
             await r1Overlay.ApplyOverlayAsync(
                 SkydiveWireProtocol.ParseLine("platter 200,10,1170,700 id tall_right"), frame1x, CancellationToken.None);
             var edgeRes = await r1Overlay.ApplyOverlayAsync(
@@ -3665,6 +3667,8 @@ internal static class DesktopAgentChecks
             var frameR2 = new CapturedFrame(
                 161, DateTimeOffset.UtcNow, CreateSolidJpeg(1280, 720, 20, 24, 30),
                 1280, 720, new PixelRect(0, 0, 1280, 720), 306, 3004, "Notepad", "R2");
+            r2Overlay.UpdateCoordinateSpace(frameR2);
+            r2Overlay.EnsureCanvasForTesting().ActiveDisplayWorkAreaOverrideForTesting = new PixelRect(0, 0, 1280, 720);
             await r2Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 200,10,1170,700 id r2_card"), frameR2, CancellationToken.None);
             await r2Overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 1220,200:OK"), frameR2, CancellationToken.None);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
@@ -3729,6 +3733,26 @@ internal static class DesktopAgentChecks
 
             Check(r3NoDoubleNorm && r3WrapClearOfLowCard && r3ActualPhysNoFalseEvict,
                 $"v1.55 R3 P1s: tiny fractional coords normalize once, candidate-X wrap checks secondary cards, and cross-res uses actual WPF physical bounds (noDbl={r3NoDoubleNorm}, wrapClear={r3WrapClearOfLowCard}, actualPhys={r3ActualPhysNoFalseEvict})");
+
+            // R4 P1 regression: zoomed ROI (0,0,640,480) inside 1920x1080 display uses real display bounds (NOT ROI edge)
+            // for physical overlap bounds so (620,200):A in ROI stays at X=620 in BOTH stores and is NOT falsely evicted by (480,200):B in full frame!
+            using var roiOverlay = new OverlayPresenter();
+            roiOverlay.SetActiveDisplay(308);
+            roiOverlay.SetActiveExternalAppPid(4506);
+            var fullMon = new CapturedFrame(164, DateTimeOffset.UtcNow, CreateSolidJpeg(1920, 1080, 20, 24, 30),
+                1920, 1080, new PixelRect(0, 0, 1920, 1080), 308, 3006, "Notepad", "FullMon");
+            var roiFrame = new CapturedFrame(165, DateTimeOffset.UtcNow, CreateSolidJpeg(640, 480, 20, 24, 30),
+                640, 480, new PixelRect(0, 0, 640, 480), 308, 3006, "Notepad", "ZoomRoi", IsZoomed: true,
+                ZoomRegionInFullImage: new PixelRect(0, 0, 640, 480), FullImageWidth: 1920, FullImageHeight: 1080);
+            roiOverlay.UpdateCoordinateSpace(fullMon);
+            roiOverlay.EnsureCanvasForTesting().ActiveDisplayWorkAreaOverrideForTesting = new PixelRect(0, 0, 1920, 1080);
+            await roiOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 12 620,200:A"), roiFrame, CancellationToken.None);
+            await roiOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 12 480,200:B"), fullMon, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var roiWin = roiOverlay.CanvasWindowForTesting!;
+            bool r4RoiSyncedBoth = roiOverlay.InkLayer.Texts.Count == 2 && roiWin.GetVisibleLabelIds().Count == 2;
+            Check(r4RoiSyncedBoth,
+                $"v1.55 R4 P1: zoomed ROI uses real display bounds for physical overlap so InkLayerEngine and WPF stay 100% synced (engine={roiOverlay.InkLayer.Texts.Count}, wpf={roiWin.GetVisibleLabelIds().Count})");
         }
     }
 

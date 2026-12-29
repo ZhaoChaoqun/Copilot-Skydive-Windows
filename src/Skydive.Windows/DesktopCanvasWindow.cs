@@ -1872,27 +1872,12 @@ public sealed class DesktopCanvasWindow : Window
         double rawPhysX,
         double rawPhysY,
         double resolvedFontSize,
-        bool backgroundEnabled,
-        OverlayRect displayBoundsPhysical,
-        OverlayRect safeBoundsPhysical) => RunOnUi(() =>
+        bool backgroundEnabled) => RunOnUi(() =>
     {
         var dpi = VisualTreeHelper.GetDpi(this);
         double m11 = 1.0 / Math.Max(0.25, dpi.DpiScaleX);
         double m22 = 1.0 / Math.Max(0.25, dpi.DpiScaleY);
-        double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
-        return FloatingLabelLayoutResolver.ResolveLayout(
-            text: text,
-            rawX: rawPhysX,
-            rawY: rawPhysY,
-            fontSize: resolvedFontSize,
-            backgroundEnabled: backgroundEnabled,
-            anchorTopLeft: true,
-            displayBounds: displayBoundsPhysical,
-            workAreaBounds: safeBoundsPhysical,
-            clampToDesktopInsets: true,
-            topInset: 0.0,
-            platterRects: null,
-            scaleFactor: dpiScale).EstimatedRect;
+        return EvaluateDesktopLabelLayoutPhysicalOnUi(text, rawPhysX, rawPhysY, resolvedFontSize, backgroundEnabled, m11, m22).EstimatedRect;
     });
 
     internal (double RightReservePhys, double EdgeInsetPhys) GetDesktopInkTextInsetsPhysicalOnUi(OverlayRect safeBoundsPhysical) => RunOnUi(() =>
@@ -1902,7 +1887,9 @@ public sealed class DesktopCanvasWindow : Window
         double m22 = 1.0 / Math.Max(0.25, dpi.DpiScaleY);
         double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
         double leftMargin = 12.0 * dpiScale;
-        double rightReserve = Math.Min(160.0 * dpiScale, Math.Max(48.0 * dpiScale, safeBoundsPhysical.Width - leftMargin * 2.0));
+        var displaySafe = GetActiveDisplayWorkAreaOverlayPhysicalOnUi() ?? GetActiveDisplayOverlayBoundsPhysicalOnUi();
+        double refWidth = displaySafe.Width > 0 ? displaySafe.Width : safeBoundsPhysical.Width;
+        double rightReserve = Math.Min(160.0 * dpiScale, Math.Max(48.0 * dpiScale, refWidth - leftMargin * 2.0));
         return (rightReserve, leftMargin);
     });
 
@@ -3682,15 +3669,28 @@ public sealed class DesktopCanvasWindow : Window
             }
         }
 
+        return EvaluateDesktopLabelLayoutPhysicalOnUi(item.Text, item.X, item.Y, fontSize, item.BackgroundEnabled, m11, m22);
+    }
+
+    private FloatingLabelResolvedLayout EvaluateDesktopLabelLayoutPhysicalOnUi(
+        string text,
+        double rawX,
+        double rawY,
+        double fontSize,
+        bool backgroundEnabled,
+        double m11,
+        double m22)
+    {
+        double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
         var displayBounds = GetActiveDisplayOverlayBoundsPhysicalOnUi();
         var workArea = GetActiveDisplayWorkAreaOverlayPhysicalOnUi();
         var desktopPlatters = GetVisibleDesktopPlatterRectsPhysicalOnUi();
         return FloatingLabelLayoutResolver.ResolveLayout(
-            text: item.Text,
-            rawX: item.X,
-            rawY: item.Y,
+            text: text,
+            rawX: rawX,
+            rawY: rawY,
             fontSize: fontSize,
-            backgroundEnabled: item.BackgroundEnabled,
+            backgroundEnabled: backgroundEnabled,
             anchorTopLeft: true,
             displayBounds: displayBounds,
             workAreaBounds: workArea,
