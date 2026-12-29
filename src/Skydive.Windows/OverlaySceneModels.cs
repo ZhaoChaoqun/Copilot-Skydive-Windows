@@ -66,6 +66,8 @@ public static class OverlayColorParser
         if (string.IsNullOrEmpty(fill))
             return null;
         var color = Parse(token, stroke);
+        if (color.A == 0)
+            return null;
         return color.A == 255 && kind == "fill" ? Color.FromArgb(0x66, color.R, color.G, color.B) : color;
     }
 

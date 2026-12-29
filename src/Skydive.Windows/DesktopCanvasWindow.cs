@@ -1790,17 +1790,7 @@ public sealed class DesktopCanvasWindow : Window
         {
             workArea = new OverlayRect(monWork.Left, monWork.Top, monWork.Width, monWork.Height);
         }
-        else if (frameDesktopBounds is { Width: > 0, Height: > 0 } fb)
-        {
-            var primary = GetPrimaryWorkAreaPhysical();
-            if (primary.IsValid &&
-                primary.Left >= fb.Left - 1.0 && primary.Top >= fb.Top - 1.0 &&
-                primary.Right <= fb.Right + 1.0 && primary.Bottom <= fb.Bottom + 1.0)
-            {
-                workArea = new OverlayRect(primary.Left, primary.Top, primary.Width, primary.Height);
-            }
-        }
-        else
+        else if (frameDesktopBounds is null)
         {
             workArea = GetActiveDisplayWorkAreaOverlayPhysicalOnUi();
         }
@@ -1859,13 +1849,32 @@ public sealed class DesktopCanvasWindow : Window
                 shifted ? physH : (reqPicH ?? physH));
         }
 
-        void TransformCanvasContentsOnUi(CanvasSceneItem target, double newX, double newY, double newW, double newH)
+        void TransformCanvasContentsOnUi(
+            CanvasSceneItem target,
+            double newX, double newY, double newW, double newH,
+            double newPicX, double newPicY, double newPicW, double newPicH)
         {
             double sx = target.Width > 0 ? newW / target.Width : 1.0;
             double sy = target.Height > 0 ? newH / target.Height : 1.0;
+            double oldPicX = target.PictureX ?? target.X;
+            double oldPicY = target.PictureY ?? target.Y;
+            double oldPicW = target.PictureWidth ?? target.Width;
+            double oldPicH = target.PictureHeight ?? target.Height;
+            double psx = oldPicW > 0 ? newPicW / oldPicW : sx;
+            double psy = oldPicH > 0 ? newPicH / oldPicH : sy;
             if (Math.Abs(newX - target.X) <= 1e-6 && Math.Abs(newY - target.Y) <= 1e-6 &&
-                Math.Abs(sx - 1.0) <= 1e-6 && Math.Abs(sy - 1.0) <= 1e-6)
+                Math.Abs(sx - 1.0) <= 1e-6 && Math.Abs(sy - 1.0) <= 1e-6 &&
+                Math.Abs(newPicX - oldPicX) <= 1e-6 && Math.Abs(newPicY - oldPicY) <= 1e-6 &&
+                Math.Abs(psx - 1.0) <= 1e-6 && Math.Abs(psy - 1.0) <= 1e-6)
                 return;
+
+            LabelSceneItem TransformLabel(LabelSceneItem lbl) => lbl with
+            {
+                X = newX + (lbl.X - target.X) * sx,
+                Y = newY + (lbl.Y - target.Y) * sy,
+                PictureX = newPicX + (lbl.PictureX - oldPicX) * psx,
+                PictureY = newPicY + (lbl.PictureY - oldPicY) * psy
+            };
 
             foreach (var s in _shapes.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
             {
@@ -1876,11 +1885,15 @@ public sealed class DesktopCanvasWindow : Window
             for (int l = 0; l < _labels.Count; l++)
             {
                 if (string.Equals(_labels[l].CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
-                    _labels[l] = _labels[l] with
-                    {
-                        X = newX + (_labels[l].X - target.X) * sx,
-                        Y = newY + (_labels[l].Y - target.Y) * sy
-                    };
+                    _labels[l] = TransformLabel(_labels[l]);
+            }
+            foreach (var stashedList in _stashedFormalLabelsByStreamingId.Values)
+            {
+                for (int l = 0; l < stashedList.Count; l++)
+                {
+                    if (string.Equals(stashedList[l].CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
+                        stashedList[l] = TransformLabel(stashedList[l]);
+                }
             }
             for (int pl = 0; pl < _platters.Count; pl++)
             {
@@ -1965,7 +1978,7 @@ public sealed class DesktopCanvasWindow : Window
                 if (existing is not null)
                 {
                     _canvases[existingIdx] = item;
-                    TransformCanvasContentsOnUi(existing, x, y, w, h);
+                    TransformCanvasContentsOnUi(existing, x, y, w, h, picX, picY, picW, picH);
                 }
                 else
                 {
@@ -2072,7 +2085,7 @@ public sealed class DesktopCanvasWindow : Window
                     if (idx >= 0)
                         _canvases[idx] = updated;
                     FocusOnly(target.Id);
-                    TransformCanvasContentsOnUi(target, newX, newY, newW, newH);
+                    TransformCanvasContentsOnUi(target, newX, newY, newW, newH, picX, picY, picW, picH);
                     CommitSceneChangeOnUi();
                     return new CanvasOperationResult("move", target.Id, GetCanvasDescriptorsOnUi(), ToDescriptor(target), ToDescriptor(updated));
                 }
@@ -2086,16 +2099,54 @@ public sealed class DesktopCanvasWindow : Window
                 if (target != null && action.Width is > 40 && action.Height is > 40 &&
                     double.IsFinite(action.Width.Value) && double.IsFinite(action.Height.Value))
                 {
-                    // Preserve target canvas's original display ownership on in-place resize by ID (Codex P1).
-                    nint? destDisplay = target.DisplayHandle ?? activeDisplay;
-                    var clampBounds = ResolveCanvasClampBoundsOnUi(destDisplay, frameDesktopBounds);
-                    double reqX = action.X.HasValue && double.IsFinite(action.X.Value) ? action.X.Value : target.X;
-                    double reqY = action.Y.HasValue && double.IsFinite(action.Y.Value) ? action.Y.Value : target.Y;
-                    var (newX, newY, newW, newH) = ClampCanvasFrame(reqX, reqY, action.Width.Value, action.Height.Value, clampBounds);
-                    var (picX, picY, picW, picH) = ResolveActualPictureBounds(
-                        newX, newY, newW, newH,
-                        action.X ?? target.X, action.Y ?? target.Y, action.Width, action.Height,
-                        pictureX ?? target.PictureX, pictureY ?? target.PictureY, pictureWidth, pictureHeight);
+                    bool hasExplicitOrigin = action.X.HasValue && action.Y.HasValue &&
+                                             double.IsFinite(action.X.Value) && double.IsFinite(action.Y.Value);
+                    bool crossDisplayInPlace = !hasExplicitOrigin &&
+                                               ((target.DisplayHandle is > 0 && activeDisplay is > 0 && target.DisplayHandle != activeDisplay) ||
+                                                (frameDesktopBounds is { Width: > 0, Height: > 0 } fb &&
+                                                 (target.X + target.Width <= fb.Left + 1.0 || target.X >= fb.Right - 1.0 ||
+                                                  target.Y + target.Height <= fb.Top + 1.0 || target.Y >= fb.Bottom - 1.0)));
+                    nint? destDisplay = hasExplicitOrigin
+                        ? (activeDisplay ?? target.DisplayHandle)
+                        : (target.DisplayHandle ?? activeDisplay);
+
+                    double newX, newY, newW, newH, picX, picY, picW, picH;
+                    if (crossDisplayInPlace)
+                    {
+                        // Keep an in-place cross-display resize strictly inside the target board's own display
+                        // coordinate space & work area (never clamping against or unmapping through another display's frame).
+                        double aScaleX = target.PictureWidth is > 0 ? target.Width / target.PictureWidth.Value : 1.0;
+                        double aScaleY = target.PictureHeight is > 0 ? target.Height / target.PictureHeight.Value : 1.0;
+                        double reqW = pictureWidth is > 0 ? pictureWidth.Value * aScaleX : action.Width.Value;
+                        double reqH = pictureHeight is > 0 ? pictureHeight.Value * aScaleY : action.Height.Value;
+                        if (target.DisplayHandle is > 0 && ScreenCaptureService.TryGetMonitorWorkArea(target.DisplayHandle.Value, out var targetWork))
+                        {
+                            (newX, newY, newW, newH) = ClampCanvasFrame(target.X, target.Y, reqW, reqH,
+                                new OverlayRect(targetWork.Left, targetWork.Top, targetWork.Width, targetWork.Height));
+                        }
+                        else
+                        {
+                            (newX, newY, newW, newH) = (target.X, target.Y, reqW, reqH);
+                        }
+                        double basePicX = target.PictureX ?? (target.X / aScaleX);
+                        double basePicY = target.PictureY ?? (target.Y / aScaleY);
+                        picX = basePicX + (newX - target.X) / aScaleX;
+                        picY = basePicY + (newY - target.Y) / aScaleY;
+                        picW = newW / aScaleX;
+                        picH = newH / aScaleY;
+                    }
+                    else
+                    {
+                        var clampBounds = ResolveCanvasClampBoundsOnUi(destDisplay, frameDesktopBounds);
+                        double reqX = hasExplicitOrigin ? action.X!.Value : target.X;
+                        double reqY = hasExplicitOrigin ? action.Y!.Value : target.Y;
+                        (newX, newY, newW, newH) = ClampCanvasFrame(reqX, reqY, action.Width.Value, action.Height.Value, clampBounds);
+                        (picX, picY, picW, picH) = ResolveActualPictureBounds(
+                            newX, newY, newW, newH,
+                            action.X ?? target.X, action.Y ?? target.Y, action.Width, action.Height,
+                            pictureX ?? target.PictureX, pictureY ?? target.PictureY, pictureWidth, pictureHeight);
+                    }
+
                     string title = !string.IsNullOrWhiteSpace(action.Title) ? action.Title.Trim() : target.Title;
                     var updated = target with
                     {
@@ -2115,7 +2166,7 @@ public sealed class DesktopCanvasWindow : Window
                     if (idx >= 0)
                         _canvases[idx] = updated;
                     FocusOnly(target.Id);
-                    TransformCanvasContentsOnUi(target, newX, newY, newW, newH);
+                    TransformCanvasContentsOnUi(target, newX, newY, newW, newH, picX, picY, picW, picH);
                     CommitSceneChangeOnUi();
                     return new CanvasOperationResult("resize", target.Id, GetCanvasDescriptorsOnUi(), ToDescriptor(target), ToDescriptor(updated));
                 }

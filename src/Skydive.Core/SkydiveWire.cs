@@ -2385,6 +2385,17 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             return true;
         if (SkydiveNamedColors.Resolve(raw, allowTransparent: true) is { } resolved)
             return resolved.Alpha > 0;
+        if (lower.StartsWith("rgba(", StringComparison.Ordinal) && lower.EndsWith(')'))
+        {
+            int open = lower.IndexOf('(');
+            string[] parts = lower[(open + 1)..^1].Split(',', StringSplitOptions.TrimEntries);
+            if (parts.Length == 4 &&
+                double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double a) &&
+                double.IsFinite(a))
+            {
+                return a > 0.0;
+            }
+        }
         return true;
     }
 
@@ -2428,6 +2439,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string[] parts = tok.Split(',');
         if (parts.Length < 2)
             return false;
+        if (parts.Length is 2 or 4 && parts.All(static p => p.Trim().Length > 0))
+            return true;
         foreach (string rawPart in parts)
         {
             string part = rawPart.Trim().ToLowerInvariant();
@@ -2437,7 +2450,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 return true;
             if (TryParseStrictNumber(part, out _))
                 return true;
-            if (char.IsAsciiDigit(part[0]))
+            if (part.Any(char.IsAsciiDigit))
                 return true;
             if ((part[0] is '+' or '-') && part.Length > 1 && (char.IsAsciiDigit(part[1]) || part[1] == '.'))
                 return true;
@@ -3385,14 +3398,14 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         // Positional layout: [id [title [x y w h | x1,y1,x2,y2 | x,y]]]
         int pIdx = 0;
         if (canvasId is null && pIdx < positional.Count &&
-            (positional[pIdx].WasQuoted || (!TryParseStrictNumber(positional[pIdx].Text, out _) && !LooksLikeCoordinateToken(positional[pIdx].Text))))
+            (positional[pIdx].WasQuoted || (!TryParseStrictNumber(positional[pIdx].Text, out _) && !positional[pIdx].Text.Contains(','))))
         {
             canvasId = RequireNonEmpty(positional[pIdx++].Text, "canvas id");
             if (!IsValidCanvasId(canvasId)) throw new AssistantException("Invalid canvas ID.");
             openExplicitId = true;
         }
         if (title is null && pIdx < positional.Count &&
-            (positional[pIdx].WasQuoted || (!TryParseStrictNumber(positional[pIdx].Text, out _) && !LooksLikeCoordinateToken(positional[pIdx].Text))))
+            (positional[pIdx].WasQuoted || (!TryParseStrictNumber(positional[pIdx].Text, out _) && !positional[pIdx].Text.Contains(','))))
         {
             title = positional[pIdx++].Text;
         }

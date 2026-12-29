@@ -598,7 +598,7 @@ public static class WireAndTerraTests
                               p.SuppressedPostCommandCount == 3 &&
                               p.SuppressedPostCommandEvents.All(e => e.CharCount > 0 && !string.IsNullOrEmpty(e.Reason));
 
-        // Verify PR #140 multiline spill-lock STILL runs before EOS gibberish suppression!
+        // Verify PR #140 multiline spill-lock STILL runs before EOS gibberish suppression AND rejects placeholder CSV coords!
         var spill = new SkydiveWireStreamParser(resilient: true);
         var spillItems = new List<WireCommand>();
         spillItems.AddRange(spill.Feed("text Line one\nwaswo he\npress ctrl+s\n"));
@@ -606,8 +606,19 @@ public static class WireAndTerraTests
         bool pr140PriorityOk = spillItems.Any(i => i.Action is InvalidCommandAction) &&
                                !spillItems.Any(i => i.Action is PressKeysAction);
 
-        check(eosFilteringOk && pr140PriorityOk,
-            $"v1.54 #149: EOS guard suppresses stray post-command/sleep gibberish while preserving status, Ready, CJK, and PR #140 spill lock (prose={string.Join('|', proseLines)}, suppressed={p.SuppressedPostCommandCount})");
+        var placeholderSpill = new SkydiveWireStreamParser(resilient: true);
+        var phItems = new List<WireCommand>();
+        phItems.AddRange(placeholderSpill.Feed("text # Heading\ncanvas open notes X1,Y1,X2,Y2\npress ctrl+s\n"));
+        phItems.AddRange(placeholderSpill.Finish());
+        bool placeholderBlockedSave = phItems.Any(i => i.Action is InvalidCommandAction) &&
+                                      !phItems.Any(i => i.Action is PressKeysAction) &&
+                                      !phItems.Any(i => i.Action is CanvasAction);
+        bool zeroAlphaRgbaNotVisible = !SkydiveWireProtocol.IsVisibleFillToken("#FF000000") &&
+                                       !SkydiveWireProtocol.IsVisibleFillToken("rgba(255,0,0,0)") &&
+                                       SkydiveWireProtocol.IsVisibleFillToken("rgba(255,0,0,0.5)");
+
+        check(eosFilteringOk && pr140PriorityOk && placeholderBlockedSave && zeroAlphaRgbaNotVisible,
+            $"v1.54 #149: EOS guard suppresses stray post-command/sleep gibberish while preserving status, Ready, CJK, PR #140 spill lock (including placeholder CSV), and zero-alpha fill parity (prose={string.Join('|', proseLines)}, suppressed={p.SuppressedPostCommandCount})");
     }
 
     private static void TestWirePolicyAndFormatting(Action<bool, string> check)

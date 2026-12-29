@@ -3389,6 +3389,7 @@ internal static class DesktopAgentChecks
             var frame2x = new CapturedFrame(
                 154, DateTimeOffset.UtcNow, CreateSolidJpeg(1280, 720, 20, 24, 30),
                 1280, 720, new PixelRect(0, 0, 2560, 1440), 101, 2001, "Notepad", "V154");
+            v154Overlay.SetActiveDisplay(101);
 
             // 1. Filled polyline commits atomically (skips stroke animation), renders closed Polygon with no forced stroke, and rejects collinear direct draws without mutating undo stack.
             var polyRes = await v154Overlay.ApplyOverlayAsync(
@@ -3460,8 +3461,44 @@ internal static class DesktopAgentChecks
             bool reopenPreserved = reopenRes.Ok &&
                                    summaryReopen.Contains("notes [focused]:\"Notes\" (200,150,560,410; 360x260)", StringComparison.Ordinal);
 
-            Check(fullClampedOk && workClampedOk && contentsAligned && !moveMissing.Ok && reopenPreserved,
-                $"v1.54 #149: HiDPI canvas 2-arg move clamps to frame & rcWork taskbar, translates shapes+ink by actual delta, preserves size/title on reopen, and rejects unknown IDs (full='{summaryFull}', work='{summaryWork}')");
+            // R1 P1 regressions:
+            // (a) Zero-alpha fill (#FF000000 / rgba(255,0,0,0)) keeps open Polyline with visible stroke (never invisible fill-only Polygon).
+            await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("polyline 50,50 90,50 70,90 fill=#FF000000 id=zero_alpha"), frame2x, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            bool zeroAlphaVisiblePolyline = win.GetShapeVisualElementForTesting("zero_alpha") is System.Windows.Shapes.Polyline zPoly &&
+                                            zPoly.Stroke is not null && zPoly.Fill is null;
+
+            // (b) Reopen/move migrates label PictureX/PictureY so adding a new label at the old spot does NOT delete the moved label.
+            await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink text1 white 18 240,190 id=lbl_moved canvas=notes:MovedNote"), frame2x, CancellationToken.None);
+            await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("canvas open notes 600,200"), frame2x, CancellationToken.None);
+            await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink text1 white 18 240,190 id=lbl_oldspot canvas=notes:OldSpotNote"), frame2x, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var labelIds = win.GetVisibleLabelIds();
+            bool movedLabelSurvived = labelIds.Contains("lbl_moved") && labelIds.Contains("lbl_oldspot");
+
+            // (c) Cross-display in-place 2-arg resize keeps Display A board on Display A (never teleports into Display B's frame!).
+            win.ActiveDisplayWorkAreaOverrideForTesting = null;
+            v154Overlay.SetActiveDisplay(202);
+            var frameB = new CapturedFrame(
+                155, DateTimeOffset.UtcNow, CreateSolidJpeg(1280, 720, 20, 24, 30),
+                1280, 720, new PixelRect(2560, 0, 1920, 1080), 202, 2002, "Notepad", "DisplayB");
+            var crossResize = await v154Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("canvas resize id notes 400,300"), frameB, CancellationToken.None);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var resizedDesc = win.HandleCanvas(new CanvasAction("list")).Canvases.FirstOrDefault(c => c.Id == "notes");
+            bool stayedOnDisplayA = crossResize.Ok && resizedDesc is not null &&
+                                    resizedDesc.DisplayHandle == 101 &&
+                                    Math.Abs(resizedDesc.X - 1200.0) <= 1.5 &&
+                                    Math.Abs((resizedDesc.PictureX ?? -1) - 600.0) <= 1.5 &&
+                                    Math.Abs((resizedDesc.PictureWidth ?? -1) - 400.0) <= 1.5;
+
+            Check(fullClampedOk && workClampedOk && contentsAligned && !moveMissing.Ok && reopenPreserved &&
+                  zeroAlphaVisiblePolyline && movedLabelSurvived && stayedOnDisplayA,
+                $"v1.54 #149: HiDPI canvas 2-arg move clamps to frame & rcWork taskbar, translates shapes+ink+label picture coords, preserves size/title on reopen, keeps cross-display resize on owner display, and preserves zero-alpha stroke (zeroAlpha={zeroAlphaVisiblePolyline}, movedLabel={movedLabelSurvived}, stayA={stayedOnDisplayA})");
         }
     }
 
