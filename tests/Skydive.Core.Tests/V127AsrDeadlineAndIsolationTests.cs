@@ -31,6 +31,7 @@ public static class V127AsrDeadlineAndIsolationTests
         await TestManualPcmIsolationAsync(check);
         await TestManualReconnectOwnershipAsync(check);
         await TestManualHandshakeReentryAsync(check);
+        await TestManualNotificationReentryAsync(check);
         await TestManualRecoveryOwnershipAsync(check);
         await TestRetiredManualAckAsync(check);
         await TestManualCommitCapacityAsync(check);
@@ -557,6 +558,67 @@ public static class V127AsrDeadlineAndIsolationTests
                     ? failed && ready == 0 && connected == 0 && uploads == 0 && client.ActiveConnectionGeneration is null
                     : !failed && ready == 1 && connected == 1 && appendFinished && uploads == 1,
                 $"Synchronous manual handshake publishes Ready exactly once after a successful write releases its slot (fail={fail})");
+        }
+    }
+
+    private static async Task TestManualNotificationReentryAsync(Action<bool, string> check)
+    {
+        foreach (string callback in new[] { "disconnect", "discard", "recovery", "stopped" })
+        {
+            int updates = 0, appends = 0;
+            var reentered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task? next = null;
+            Action? acknowledge = null;
+            using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+                outboundSenderOverride: json =>
+                {
+                    if (json.Contains("session.update", StringComparison.Ordinal))
+                    {
+                        updates++;
+                        acknowledge!();
+                        if ((callback == "disconnect" && updates == 1) || (callback == "recovery" && updates == 2))
+                            throw new WebSocketException("Failed update");
+                    }
+                    if (json.Contains("input_audio_buffer.append", StringComparison.Ordinal)) appends++;
+                    if (callback == "discard" && json.Contains("input_audio_buffer.commit", StringComparison.Ordinal))
+                        throw new WebSocketException("Failed commit");
+                }, commitFinalTimeoutSeconds: callback == "recovery" ? 0.1 : 0);
+            acknowledge = () => client.HandleServerEventJson("""{"type":"session.updated"}""", client.CurrentConnectionGeneration);
+            void WaitForWrite(Task write)
+            {
+                next = write;
+                reentered.TrySetResult(write.Wait(TimeSpan.FromSeconds(1)));
+            }
+            client.ConnectionStateChanged += state =>
+            {
+                if (callback == "disconnect" && state == VoiceConnectionState.Disconnected && next is null)
+                    WaitForWrite(client.ConnectDirectAsync());
+            };
+            client.SpeechDiscarded += (_, _) => { if (callback == "discard") WaitForWrite(client.ConnectDirectAsync()); };
+            client.TranscriptionErrorReceived += (code, _, _) =>
+            {
+                if (callback == "recovery" && code == "manual_reconnect_failed") WaitForWrite(client.ConnectDirectAsync());
+            };
+            client.SpeechStopped += (_, _, _) =>
+            {
+                if (callback == "stopped")
+                    WaitForWrite(client.AppendAudioPcm16Async(new byte[4800]));
+            };
+            try
+            {
+                await client.ConnectDirectAsync();
+                if (callback != "disconnect")
+                {
+                    await client.AppendAudioPcm16Async(new byte[4800]);
+                    await client.CommitAudioBufferAsync();
+                }
+            }
+            catch (WebSocketException) when (callback is "disconnect" or "discard") { }
+            bool completedInsideCallback = await reentered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await next!.WaitAsync(TimeSpan.FromSeconds(3));
+            check(completedInsideCallback && client.ConnectionState == VoiceConnectionState.Ready &&
+                  (callback == "stopped" ? appends == 2 : updates == (callback == "recovery" ? 3 : 2)),
+                $"Manual {callback} notification allows a synchronous next write after freeing the sender");
         }
     }
 

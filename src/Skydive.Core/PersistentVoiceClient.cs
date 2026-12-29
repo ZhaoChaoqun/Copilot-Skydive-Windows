@@ -1572,7 +1572,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 lock (_stateLock)
                     if (_connectionGeneration != clearGeneration)
                         return;
-                await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct, clearGeneration).ConfigureAwait(false);
+                await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct, clearGeneration, slot.Gate).ConfigureAwait(false);
             }
         }
         finally
@@ -4072,7 +4072,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     lock (_stateLock)
                         sameGen = _connectionGeneration == muteClearGen && Volatile.Read(ref _stopped) == 0;
                     if (sameGen)
-                        await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", CancellationToken.None, muteClearGen).ConfigureAwait(false);
+                        await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", CancellationToken.None, muteClearGen, clearSlot.Gate).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (IsDirectTransportFailure(ex))
                 {
@@ -5449,7 +5449,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private static bool IsDirectTransportFailure(Exception ex) =>
         ex is WebSocketException or IOException or ObjectDisposedException or OperationCanceledException;
 
-    private async Task SendRawJsonDirectAsync(string json, CancellationToken ct, ulong? expectedGeneration = null)
+    private async Task SendRawJsonDirectAsync(string json, CancellationToken ct, ulong? expectedGeneration = null,
+        TaskCompletionSource? manualGate = null)
     {
         if (_outboundSenderOverride is not null)
         {
@@ -5458,6 +5459,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 _outboundSenderOverride(json);
                 return;
             }
+            ArgumentNullException.ThrowIfNull(manualGate);
             lock (_stateLock)
                 if (_activeConnectionGeneration != manualGeneration || Volatile.Read(ref _stopped) != 0)
                     throw new InvalidOperationException("The manual transcription connection changed before dispatch.");
@@ -5471,7 +5473,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             finally
             {
                 if (!sent)
-                    IsolateManualSender(manualGeneration);
+                    IsolateManualSender(manualGeneration, manualGate);
             }
             return;
         }
@@ -5507,14 +5509,15 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
     }
 
-    private Task SendAudioAppendDirectAsync(byte[] pcmBytes, CancellationToken ct, ulong? expectedGeneration = null)
+    private Task SendAudioAppendDirectAsync(byte[] pcmBytes, CancellationToken ct, ulong? expectedGeneration = null,
+        TaskCompletionSource? manualGate = null)
     {
         string json = JsonSerializer.Serialize(new
         {
             type = "input_audio_buffer.append",
             audio = Convert.ToBase64String(pcmBytes)
         });
-        return SendRawJsonDirectAsync(json, ct, expectedGeneration);
+        return SendRawJsonDirectAsync(json, ct, expectedGeneration, manualGate);
     }
 
     private async Task SendCommitDirectAsync(
@@ -5526,7 +5529,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         CancellationToken ct,
         ulong expectedGeneration,
         string? explicitUtteranceId = null,
-        ulong? manualEpoch = null)
+        ManualBatch? manual = null)
     {
         Guid token = Guid.NewGuid();
         double commitAt = _nowProvider();
@@ -5537,7 +5540,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         lock (_stateLock)
         {
             if (_connectionGeneration != expectedGeneration ||
-                (manualEpoch.HasValue && (_audioBufferClearEpoch != manualEpoch || _activeConnectionGeneration != expectedGeneration)))
+                (manual is not null && (_audioBufferClearEpoch != manual.Epoch || _activeConnectionGeneration != expectedGeneration)))
                 return;
             // PR #113 Round-1 P1 #2: NEVER re-read _activeDirectCapture here (all callers freeze & release
             // their UID before await so a concurrent next utterance's UID can never be stolen!).
@@ -5551,7 +5554,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 new CommittedTurnContext(utteranceId, metrics, snapshot),
                 preboundItemId: null,
                 commitAt,
-                commitReason: manualEpoch.HasValue ? "manual" : smartTurnProbe?.Decision ?? "direct",
+                commitReason: manual is not null ? "manual" : smartTurnProbe?.Decision ?? "direct",
                 ref evictedCts);
             _lastSpeechStoppedItemId = utteranceId;
             StoreStoppedPartialLocked(utteranceId, stoppedPartial);
@@ -5565,7 +5568,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             double sendTimeoutSec = _commitFinalTimeoutSeconds > 0.0 ? _commitFinalTimeoutSeconds : 10.0;
             using var commitSendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             commitSendCts.CancelAfter(TimeSpan.FromSeconds(sendTimeoutSec));
-            await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.commit"}""", commitSendCts.Token, expectedGeneration).ConfigureAwait(false);
+            await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.commit"}""", commitSendCts.Token, expectedGeneration, manual?.Gate).ConfigureAwait(false);
         }
         catch
         {
@@ -5577,25 +5580,33 @@ public sealed partial class PersistentVoiceClient : IDisposable
             throw;
         }
 
-        if (manualEpoch.HasValue)
-        {
-            lock (_stateLock)
-                if (_activeConnectionGeneration != expectedGeneration)
-                    return;
-        }
-        if (Volatile.Read(ref _stopped) == 0)
-        {
-            if (metrics is not null)
-            {
-                LogUtteranceMetrics(metrics, endpointLatencyMs, smartTurnProbe, utteranceId);
-                UtteranceMetricsCommitted?.Invoke(metrics);
-            }
-            SpeechStoppedWithContext?.Invoke(utteranceId, stoppedPartial, endpointLatencyMs, metrics, smartTurnProbe);
-            SpeechStopped?.Invoke(endpointLatencyMs, metrics, smartTurnProbe);
-        }
+        if (manual is not null)
+            manual.AfterSend += PublishCommit;
+        else
+            PublishCommit();
 
-        lock (_stateLock)
-            StartPendingCommitSlotDeadlineLocked(token);
+        void PublishCommit()
+        {
+            if (manual is not null)
+            {
+                lock (_stateLock)
+                    if (_activeConnectionGeneration != expectedGeneration)
+                        return;
+            }
+            if (Volatile.Read(ref _stopped) == 0)
+            {
+                if (metrics is not null)
+                {
+                    LogUtteranceMetrics(metrics, endpointLatencyMs, smartTurnProbe, utteranceId);
+                    UtteranceMetricsCommitted?.Invoke(metrics);
+                }
+                SpeechStoppedWithContext?.Invoke(utteranceId, stoppedPartial, endpointLatencyMs, metrics, smartTurnProbe);
+                SpeechStopped?.Invoke(endpointLatencyMs, metrics, smartTurnProbe);
+            }
+
+            lock (_stateLock)
+                StartPendingCommitSlotDeadlineLocked(token);
+        }
     }
 
     private string BuildSessionUpdateJson()

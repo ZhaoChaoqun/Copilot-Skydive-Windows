@@ -11,6 +11,15 @@ public sealed partial class PersistentVoiceClient
     private (ulong Generation, bool Sent, bool Acknowledged) _manualUpdate;
     private ManualSetupQueue? _manualSetup;
 
+    // A setup flush owns one FIFO slot for all queued packets. Notify listeners only
+    // after releasing it: a listener can synchronously submit the next utterance.
+    private sealed class ManualBatch(ulong epoch, TaskCompletionSource gate)
+    {
+        public ulong Epoch { get; } = epoch;
+        public TaskCompletionSource Gate { get; } = gate;
+        public Action? AfterSend;
+    }
+
     // Connecting callers may reuse their arrays before session.updated. Evict complete
     // phrases, or discard an oversized open phrase through its next commit (null).
     private sealed class ManualSetupQueue
@@ -119,13 +128,11 @@ public sealed partial class PersistentVoiceClient
                     return;
                 _manualUpdate = (generation, false, false);
             }
-            await SendRawJsonDirectAsync(BuildSessionUpdateJson(), ct, generation).ConfigureAwait(false);
+            await SendRawJsonDirectAsync(BuildSessionUpdateJson(), ct, generation, slot.Gate).ConfigureAwait(false);
         }
         catch (Exception ex) when (recovery && (IsDirectTransportFailure(ex) || ex is InvalidOperationException or TimeoutException))
         {
-            _telemetry.RecordEvent("voice.asr_manual_reconnect_failed", 0,
-                new Dictionary<string, object?> { ["error"] = ex.GetType().Name });
-            TranscriptionErrorReceived?.Invoke("manual_reconnect_failed", "语音重连失败，请重新连接。", null);
+            ReportManualFailure(generation, "manual_reconnect_failed", "语音重连失败，请重新连接。", ex);
             return;
         }
         finally
@@ -213,12 +220,13 @@ public sealed partial class PersistentVoiceClient
     private async Task SendManualBatchAsync((Task Previous, TaskCompletionSource Gate) slot,
         ulong generation, ulong epoch, byte[]? pcm, CancellationToken ct, ManualSetupQueue? pending = null)
     {
+        var batch = new ManualBatch(epoch, slot.Gate);
         try
         {
             await slot.Previous.ConfigureAwait(false);
             if (ct.IsCancellationRequested)
             {
-                IsolateManualSender(generation, epoch);
+                IsolateManualSender(generation, slot.Gate, epoch);
                 ct.ThrowIfCancellationRequested();
             }
             if (pending is null)
@@ -229,14 +237,14 @@ public sealed partial class PersistentVoiceClient
         }
         catch (Exception ex) when (pending is not null && (IsDirectTransportFailure(ex) || ex is InvalidOperationException or TimeoutException))
         {
-            _telemetry.RecordEvent("voice.asr_manual_flush_failed", 0,
-                new Dictionary<string, object?> { ["error"] = ex.GetType().Name });
-            TranscriptionErrorReceived?.Invoke("manual_flush_failed", "语音连接中断，待提交的音频已丢弃。", null);
+            ReportManualFailure(generation, "manual_flush_failed", "语音连接中断，待提交的音频已丢弃。", ex);
+            return;
         }
         finally
         {
             slot.Gate.TrySetResult();
         }
+        batch.AfterSend?.Invoke();
 
         bool OwnsBufferLocked() => _activeConnectionGeneration == generation && _audioBufferClearEpoch == epoch &&
             !Muted && Volatile.Read(ref _stopped) == 0;
@@ -271,7 +279,7 @@ public sealed partial class PersistentVoiceClient
                 }
                 if (payload is null)
                     return;
-                await SendAudioAppendDirectAsync(payload, ct, generation).ConfigureAwait(false);
+                await SendAudioAppendDirectAsync(payload, ct, generation, slot.Gate).ConfigureAwait(false);
                 lock (_stateLock)
                 {
                     if (!OwnsBufferLocked())
@@ -279,7 +287,12 @@ public sealed partial class PersistentVoiceClient
                     _manualAudioSent = true;
                 }
                 if (stable is { } st)
-                    StablePartialReceived?.Invoke(st.Text, st.ItemId, st.Metrics);
+                    batch.AfterSend += () =>
+                    {
+                        lock (_stateLock)
+                            if (!OwnsBufferLocked()) return;
+                        StablePartialReceived?.Invoke(st.Text, st.ItemId, st.Metrics);
+                    };
                 return;
             }
 
@@ -304,7 +317,8 @@ public sealed partial class PersistentVoiceClient
             {
                 _telemetry.RecordEvent("voice.asr_manual_commit_limit", 0,
                     new Dictionary<string, object?> { ["max_pending"] = MaxTrackedCommittedItemIds });
-                TranscriptionErrorReceived?.Invoke("manual_commit_limit", "等待识别结果的语音过多，本段未上传。", null);
+                batch.AfterSend += () => TranscriptionErrorReceived?.Invoke(
+                    "manual_commit_limit", "等待识别结果的语音过多，本段未上传。", null);
                 return;
             }
             if (!qualified)
@@ -315,12 +329,20 @@ public sealed partial class PersistentVoiceClient
                 });
                 return;
             }
-            await SendCommitDirectAsync(null, snapshot, null, null, itemId, ct, generation, manualEpoch: epoch)
+            await SendCommitDirectAsync(null, snapshot, null, null, itemId, ct, generation, manual: batch)
                 .ConfigureAwait(false);
         }
     }
 
-    private void IsolateManualSender(ulong generation, ulong? epoch = null)
+    private void ReportManualFailure(ulong generation, string code, string message, Exception error)
+    {
+        lock (_stateLock)
+            if (_connectionGeneration != generation || Volatile.Read(ref _stopped) != 0) return;
+        _telemetry.RecordEvent($"voice.asr_{code}", 0, new Dictionary<string, object?> { ["error"] = error.GetType().Name });
+        TranscriptionErrorReceived?.Invoke(code, message, null);
+    }
+
+    private void IsolateManualSender(ulong generation, TaskCompletionSource sendGate, ulong? epoch = null)
     {
         List<CancellationTokenSource>? cancels = null;
         List<(string Uid, SpeechDiscardReason Reason)>? discards = null;
@@ -331,8 +353,10 @@ public sealed partial class PersistentVoiceClient
             _activeConnectionGeneration = null;
             FailInFlightUtterancesLocked(ref cancels, ref discards, SpeechDiscardReason.Disconnected);
         }
-        SetConnectionState(VoiceConnectionState.Disconnected, expectedConnection: generation);
+        // First invalidate queued writes, then release their predecessor before any reconnect callback.
+        sendGate.TrySetResult();
         CancelAllCts(cancels);
+        SetConnectionState(VoiceConnectionState.Disconnected, expectedConnection: generation);
         EmitDiscards(discards);
     }
 }
