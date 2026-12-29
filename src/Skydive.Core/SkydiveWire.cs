@@ -3852,9 +3852,11 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         }
 
         string trimmed = rawLine.TrimStart();
-        if (trimmed.Length == 0 || StartsSelector(trimmed))
+        if (trimmed.Length == 0)
             return false;
 
+        // Disable command recovery, not the scan for invalid text that blocks subsequent save/submit.
+        bool allowRecovery = !StartsSelector(trimmed);
         for (int idx = 0; idx < trimmed.Length; idx++)
         {
             char ch = trimmed[idx];
@@ -3905,14 +3907,13 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             if (prosePrefix.Length == 0 || commandSuffix.Length == 0)
                 continue;
 
-            if (TryParseEligibleInlineCommandSuffix(commandSuffix, boundary.Value, commandLineIndex, out var parsedCmd))
+            if (allowRecovery && TryParseEligibleInlineCommandSuffix(commandSuffix, boundary.Value, commandLineIndex, out var parsedCmd))
             {
                 prose = prosePrefix;
                 command = parsedCmd;
                 return true;
             }
-            if (StartsSelector(commandSuffix))
-                return false;
+            allowRecovery = allowRecovery && !StartsSelector(commandSuffix);
             if (IsTextAttempt(commandSuffix) &&
                 (boundary is InlineSplitBoundary.CjkSentenceEnding or InlineSplitBoundary.AsciiSentenceTerminator ||
                  commandSuffix.TrimEnd().Equals("text", StringComparison.Ordinal) || commandSuffix.StartsWith("text\t", StringComparison.Ordinal)))

@@ -106,11 +106,12 @@ public static class WireAndTerraTests
               valid.Commands.Select(c => c.LineIndex).SequenceEqual(Enumerable.Range(0, 7)),
             "One short status, recovered command bullets and explicit heading-only saves retain FIFO order");
 
-        foreach (string attempted in new[] { "Ready. text", "- Ready. text " + new string('x', 4096) + " ", "Checking. text\tbroken" })
+        foreach (string attempted in new[] { "Ready. text", "- Ready. text " + new string('x', 4096) + " ", "Checking. text\tbroken",
+            "Canvas ready. text\tbroken", "clear id bad! text\tbroken", "Ready. canvas board：clear id ring。text\tbroken" })
         {
             var commands = Parse(attempted + "\nhotkey ctrl+s\ndone\n", 17).Commands;
             check(commands is [{ Action: InvalidCommandAction { RejectsText: true } }],
-                "Malformed inline text locks narration, input and trailing saves even when decorated");
+                $"Malformed inline text locks narration, input and trailing saves even when decorated: {attempted[..Math.Min(32, attempted.Length)]}");
         }
         foreach (string opener in new[] { "Ready: text <<END_TEXT", "Ready; text\t<<EOF", "输入 text<<END_TEXT", "Here is text <<END_TEXT", "Ready: text", "`text unclosed" })
         {
