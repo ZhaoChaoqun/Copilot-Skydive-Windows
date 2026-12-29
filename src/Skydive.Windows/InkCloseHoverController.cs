@@ -13,7 +13,7 @@ using WpfPath = System.Windows.Shapes.Path;
 namespace Skydive.Windows;
 
 /// <summary>
-/// Manages the lightweight 24x24 DIP non-activating interactive hover-close (`×`) satellite window for desktop
+/// Manages the lightweight 24x24 DIP non-activating interactive hover-close (`×`) button for desktop
 /// shapes / shape groups, ink pen strokes, and floating labels (aligned 1:1 with macOS PR #40 `InkCloseHoverController`).
 /// Zero idle CPU: polling timer runs ONLY while visible desktop shapes or labels exist on the overlay canvas.
 /// Unidirectional SSOT: clicking `×` resolves canonical IDs and invokes <see cref="ShapeGroupDismissed"/> or
@@ -37,12 +37,12 @@ internal sealed class InkCloseHoverController : IDisposable
 
     private InkCloseButtonWindow? _buttonWindow;
     private InkCloseTarget? _currentTarget;
+    private InkCloseHitTester.ShapeIndex? _shapeIndex;
     private bool _capturable = TransientEffectsOverlayWindow.ResolveTransientCapturable();
     private bool _isButtonHovered;
     private bool _disposed;
 
-    public event Action<IReadOnlySet<string>>? ShapeGroupDismissed;
-    public event Action<IReadOnlySet<string>, nint?>? ShapeGroupDismissedWithDisplay;
+    public event Action<InkCloseTarget>? ShapeGroupDismissed;
     public event Action<string>? LabelDismissed;
     public event Action<string, FloatingLabelSource?>? LabelDismissedWithSource;
     public event Action<string, FloatingLabelSource?, nint?>? LabelDismissedWithSourceAndDisplay;
@@ -105,6 +105,7 @@ internal sealed class InkCloseHoverController : IDisposable
         else
         {
             _hoverPollTimer.Stop();
+            _shapeIndex = null;
             HideImmediately();
         }
     }
@@ -142,19 +143,8 @@ internal sealed class InkCloseHoverController : IDisposable
             case InkCloseTargetKind.ShapeGroup:
             case InkCloseTargetKind.InkCluster:
             {
-                var canonicalIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string id in target.CanonicalIds)
-                {
-                    if (!string.IsNullOrWhiteSpace(id))
-                        canonicalIds.Add(id.Trim());
-                }
-                if (canonicalIds.Count > 0)
-                {
-                    if (ShapeGroupDismissedWithDisplay is { } dispHandler)
-                        dispHandler(canonicalIds, target.DisplayHandle);
-                    else
-                        ShapeGroupDismissed?.Invoke(canonicalIds);
-                }
+                if (InkCloseHitTester.IsLiveShapeTarget(target, _getShapes(), Math.Max(1.0, _getDpiScale())))
+                    ShapeGroupDismissed?.Invoke(target);
                 break;
             }
             case InkCloseTargetKind.Label:
@@ -227,7 +217,8 @@ internal sealed class InkCloseHoverController : IDisposable
             workAreaBounds: workArea,
             platterBounds: platters,
             platters: platterDescriptors,
-            activeTarget: activeTarget);
+            activeTarget: activeTarget,
+            shapeIndex: _shapeIndex ??= new());
 
         if (hit is not null)
         {
@@ -241,7 +232,7 @@ internal sealed class InkCloseHoverController : IDisposable
         }
     }
 
-    private void ShowButtonForTarget(InkCloseTarget target, OverlayRect displayBoundsPhys, OverlayRect? workAreaPhys, double dpiScale)
+    internal void ShowButtonForTarget(InkCloseTarget target, OverlayRect displayBoundsPhys, OverlayRect? workAreaPhys, double dpiScale)
     {
         if (_buttonWindow is null)
         {
@@ -256,7 +247,7 @@ internal sealed class InkCloseHoverController : IDisposable
         _buttonWindow.UpdateTooltip(target.Tooltip);
 
         var centerPhys = InkCloseHitTester.CloseButtonCenter(target.Bounds, displayBoundsPhys, scaleFactor: dpiScale, workAreaBounds: workAreaPhys);
-        int sizePx = Math.Max(16, (int)Math.Round(InkCloseHitTester.CloseButtonSize * dpiScale));
+        int sizePx = (int)Math.Round(InkCloseHitTester.ClosePanelSize * dpiScale);
         int leftPx = (int)Math.Round(centerPhys.X - sizePx * 0.5);
         int topPx = (int)Math.Round(centerPhys.Y - sizePx * 0.5);
 
@@ -323,6 +314,7 @@ internal sealed class InkCloseHoverController : IDisposable
         private bool _hwndConfigured;
         private bool _capturable = ScreenCaptureService.DefaultOverlayCapturable;
         private nint _hwnd;
+        private OverlayRect _buttonBounds;
 
         public InkCloseButtonWindow(Action<bool> onHoverChanged, Action onDismissClick)
         {
@@ -334,8 +326,8 @@ internal sealed class InkCloseHoverController : IDisposable
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
-            Width = InkCloseHitTester.CloseButtonSize;
-            Height = InkCloseHitTester.CloseButtonSize;
+            Width = InkCloseHitTester.ClosePanelSize;
+            Height = InkCloseHitTester.ClosePanelSize;
             WindowStartupLocation = WindowStartupLocation.Manual;
             Cursor = Cursors.Hand;
             ToolTip = "擦除此图形";
@@ -377,20 +369,29 @@ internal sealed class InkCloseHoverController : IDisposable
                 Child = _xMark
             };
 
-            Content = _circle;
-            MouseEnter += (_, _) =>
+            var button = new Grid
+            {
+                Width = InkCloseHitTester.CloseButtonSize,
+                Height = InkCloseHitTester.CloseButtonSize,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = Brushes.Transparent,
+                Children = { _circle }
+            };
+            Content = button;
+            button.MouseEnter += (_, _) =>
             {
                 _hovered = true;
                 RefreshStyle();
                 onHoverChanged(true);
             };
-            MouseLeave += (_, _) =>
+            button.MouseLeave += (_, _) =>
             {
                 _hovered = false;
                 RefreshStyle();
                 onHoverChanged(false);
             };
-            MouseLeftButtonDown += (_, e) =>
+            button.MouseLeftButtonDown += (_, e) =>
             {
                 e.Handled = true;
                 onDismissClick();
@@ -414,6 +415,9 @@ internal sealed class InkCloseHoverController : IDisposable
 
         public void ShowNonActivatingAtPhysical(int leftPx, int topPx, int sizePx, double dpiScale)
         {
+            double buttonPx = InkCloseHitTester.CloseButtonSize * dpiScale;
+            double inset = (sizePx - buttonPx) * 0.5;
+            _buttonBounds = new OverlayRect(leftPx + inset, topPx + inset, buttonPx, buttonPx);
             var hwnd = new WindowInteropHelper(this).EnsureHandle();
             Volatile.Write(ref _hwnd, hwnd);
             if (!_hwndConfigured)
@@ -484,8 +488,18 @@ internal sealed class InkCloseHoverController : IDisposable
             _scale.ScaleY = _hovered ? 1.08 : 1.0;
         }
 
-        private static nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
+        private nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
         {
+            // The shadow needs transparent padding, but it must not intercept application clicks.
+            if (msg == WM_NCHITTEST)
+            {
+                var point = new OverlayPoint(unchecked((short)(long)lParam), unchecked((short)((long)lParam >> 16)));
+                if (!_buttonBounds.Contains(point))
+                {
+                    handled = true;
+                    return new nint(-1); // HTTRANSPARENT
+                }
+            }
             if (msg == WM_MOUSEACTIVATE)
             {
                 handled = true;
@@ -498,6 +512,7 @@ internal sealed class InkCloseHoverController : IDisposable
     private const int GWL_EXSTYLE = -20;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
     private const int WS_EX_NOACTIVATE = 0x08000000;
+    private const int WM_NCHITTEST = 0x0084;
     private const int WM_MOUSEACTIVATE = 0x0021;
     private static readonly nint MA_NOACTIVATE = new(3);
     private static readonly nint HWND_TOPMOST = new(-1);

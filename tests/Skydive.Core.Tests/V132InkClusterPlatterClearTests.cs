@@ -79,6 +79,51 @@ internal static class V132InkClusterPlatterClearTests
               onStrokeHit is { Kind: InkCloseTargetKind.InkCluster } &&
               onStrokeHit.CanonicalIds.Count == 2,
             "v1.32 PR#129: Hovering empty corner of L-shaped InkCluster returns null while hovering actual stroke hits the full cluster");
+
+        var box = new InkCloseShapeDescriptor("frame", null, new OverlayRect(10, 10, 90, 90), DisplayHandle: 1);
+        var named = new InkCloseShapeDescriptor("leaf", null, new OverlayRect(136, 50, 4, 4), DisplayHandle: 1,
+            IsPenStroke: true, Points: [new(136, 50)]);
+        var far = box with { Id = "tail", ScreenBounds = new OverlayRect(172, 10, 90, 90) };
+        var mixed = InkCloseHitTester.ClusterInkStrokes([box, named, far, s1 with { Group = "explicit" },
+            named with { Id = "ink_text_preview" }]);
+        check(mixed is [{ StrokeIds: ["frame", "leaf", "tail"] }] &&
+              InkCloseHitTester.HitTest(new(55, 55), [box, named, far], [], display)
+                  is { Kind: InkCloseTargetKind.InkCluster, CanonicalIds.Count: 3 },
+            "An explicitly named pen bridges two boxes at the inclusive 36 DIP gap without absorbing groups or text IDs");
+        var outside = named with { ScreenBounds = new(172.1, 50, 4, 4), Points = [new(172.1, 50)] };
+        check(InkCloseHitTester.ClusterInkStrokes([box, outside], 2).Count == 2 &&
+              InkCloseHitTester.ClusterInkStrokes([box, outside with { ScreenBounds = new(172, 50, 4, 4), Points = [new(172, 50)] }], 2).Count == 1,
+            "Mixed geometry measures the gap in screen pixels with the DIP scale applied once");
+        var explicitOne = box with { Group = "tree" };
+        var explicitTwo = far with { Group = "Tree", DisplayHandle = 2 };
+        check(InkCloseHitTester.HitTest(new(40, 50), [explicitOne, explicitTwo], [], display)
+                is { Kind: InkCloseTargetKind.ShapeGroup, CanonicalIds: ["frame"], DisplayHandle: 1 },
+            "An explicit group never collects a matching group name from another display");
+        var ring = new InkCloseShapeDescriptor("rim", null, new(200, 200, 400, 400), 1, Geometry: InkCloseGeometry.Circle);
+        var inside = ring with { Id = "inside", ScreenBounds = new(370, 370, 60, 60) };
+        var disk = inside with { IsFilled = true };
+        check(InkCloseHitTester.ClusterInkStrokes([ring, inside, disk]).Count == 2 &&
+              InkCloseHitTester.ClusterInkStrokes([ring with { IsFilled = true }, inside, disk]).Count == 1 &&
+              InkCloseHitTester.HitTest(new(208, 208), [ring], [], display) is null &&
+              InkCloseHitTester.HitTest(new(400, 400), [ring], [], display)?.Key == "id:rim",
+            "Ring interiors and bounding-box corners do not join drawings, while the disk itself remains hoverable");
+        var sameIdOtherPid = ring with { OwnerPid = 42 };
+        check(InkCloseHitTester.ClusterInkStrokes([ring, sameIdOtherPid, inside with { OwnerPid = 41 }]).Count == 3 &&
+              InkCloseHitTester.HitTest(new(400, 400), [ring, sameIdOtherPid], [], display)
+                  is { OwnerPid: 42, CanonicalIds.Count: 1 } &&
+              InkCloseHitTester.HitTest(new(40, 50), [explicitOne, explicitTwo with { DisplayHandle = 1, OwnerPid = 42 }], [], display)
+                  is { OwnerPid: null, CanonicalIds: ["frame"] },
+            "An unbound shape is not a wildcard owner for spatial or explicit groups, including same-ID overlays");
+
+        var index = new InkCloseHitTester.ShapeIndex();
+        var nearby = named with { ScreenBounds = new(155, 50, 4, 4), Points = [new(155, 50)] };
+        var cluster = InkCloseHitTester.HitTest(new(55, 55), [box, nearby], [], display, 2, shapeIndex: index)!;
+        check(cluster.CanonicalIds.Count == 2 &&
+              InkCloseHitTester.HitTest(new(55, 55), [box, nearby], [], display, 1, shapeIndex: index)?.CanonicalIds.Count == 1 &&
+              InkCloseHitTester.HitTest(new(55, 55), [box, named], [], display, 1, shapeIndex: index)?.CanonicalIds.Count == 2 &&
+              InkCloseHitTester.IsLiveShapeTarget(cluster, [box, nearby], 2) &&
+              !InkCloseHitTester.IsLiveShapeTarget(cluster, [box, nearby with { }], 2),
+            "A reused hover index follows DPI and scene changes; identical replacement does not inherit an old click");
     }
 
     private static void TestHitTestPriorityActiveTargetAndEdgeInset(Action<bool, string> check)
@@ -135,7 +180,7 @@ internal static class V132InkClusterPlatterClearTests
             "v1.32 PR#129: Priority-0 activeTarget pins visible closeRect against higher z-order strokes and drops cleanly when stale");
 
         // 4. R1 P2 #1 & #2: Unshown virtual closeRect NEVER phantom-hits when activeTarget is null,
-        //    non-pen vector shape named "ink_box" is excluded from spatial InkCluster, and box interior hits full ScreenBounds!
+        //    a lone vector named "ink_box" still has a ShapeGroup target and its full interior remains hoverable.
         // Probe inside closeRect (radius 18pt from baseCloseCenter) yet strictly outside 16pt stroke hover slop!
         var farInsideCloseRect = new OverlayPoint(baseCloseCenter.X + 14.0, baseCloseCenter.Y - 14.0);
         var activeHitsOuterClose = InkCloseHitTester.HitTest(farInsideCloseRect, [baseStroke], [], display, activeTarget: baseHit);
@@ -154,7 +199,7 @@ internal static class V132InkClusterPlatterClearTests
         check(activeHitsOuterClose is { Kind: InkCloseTargetKind.InkCluster } &&
               phantomClusterHit is null &&
               phantomPlatterHit is null &&
-              boxClusterCheck.Count == 0 &&
+              boxClusterCheck is [{ StrokeIds: ["ink_box"] }] &&
               boxOffDiagonalHit is { Kind: InkCloseTargetKind.ShapeGroup, Key: "id:ink_box" },
             "v1.32 PR#129 R1: Unshown closeRect never phantom-hits without activeTarget; non-pen 'ink_box' stays ShapeGroup and hits full interior bounds");
     }

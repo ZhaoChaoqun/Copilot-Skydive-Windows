@@ -1322,21 +1322,32 @@ public sealed class InkLayerEngine
             {
                 if (canvasId is null && display != _activeDisplayHandle)
                     continue;
-                if (state.Strokes.RemoveAll(Matches) > 0)
-                {
-                    removed = true;
-                    if (state.SelectionRect is { } rect && !state.Strokes.Any(s =>
-                            string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase) && RectsIntersect(s.BoundingRect, rect)))
-                        state.SelectedStrokeIds.Remove(id);
-                }
-                if (state.ActiveStroke is { } active && Matches(active))
-                {
-                    state.DiscardActiveStroke();
-                    removed = true;
-                }
+                removed |= RemoveMatchingStrokes(state, Matches);
             }
             return removed;
         }
+    }
+
+    public void DismissDesktopStrokes(nint display, int? ownerPid, IReadOnlySet<string> ids)
+    {
+        lock (_gate)
+        {
+            if (_statesByDisplay.TryGetValue(display, out var state))
+                RemoveMatchingStrokes(state, stroke => stroke.CanvasId is null &&
+                    stroke.OwnerPid == ownerPid && ids.Contains(stroke.Id));
+        }
+    }
+
+    private static bool RemoveMatchingStrokes(DisplayInkState state, Predicate<InkStrokeRecord> matches)
+    {
+        bool removed = state.Strokes.RemoveAll(matches) > 0;
+        if (removed && state.SelectedStrokeIds.Count > 0 && state.SelectionRect is { } rect)
+            state.SelectedStrokeIds.IntersectWith(state.Strokes
+                .Where(s => RectsIntersect(s.BoundingRect, rect)).Select(s => s.Id));
+        if (state.ActiveStroke is not { } active || !matches(active))
+            return removed;
+        state.DiscardActiveStroke();
+        return true;
     }
 
     public bool RemoveStrokesById(IReadOnlySet<string> ids, nint? displayHandle = null, bool desktopOnly = false, bool exactDisplayMatch = false)

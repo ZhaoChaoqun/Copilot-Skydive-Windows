@@ -182,6 +182,7 @@ public sealed class DesktopCanvasWindow : Window
     public event Action<string>? StreamingInkTextDismissed;
     internal event Action<nint?, string?, IReadOnlySet<Guid>>? InkTextsRemoved;
     internal event Action<nint, IReadOnlySet<string>>? DesktopStrokesRemoved;
+    internal event Action<nint, int?, IReadOnlySet<string>>? DesktopStrokesDismissed;
 
     /// <summary>
     /// Active captured display handle used to scope desktop shapes, labels, and platters per display
@@ -196,6 +197,7 @@ public sealed class DesktopCanvasWindow : Window
             {
                 if (_activeDisplayHandle == value)
                     return;
+                _inkCloseController.HideImmediately();
                 _activeDisplayHandle = value;
                 _activeDisplayBoundsPhys = value != 0 && ScreenCaptureService.TryGetMonitorBounds(value, out var b) ? b : null;
                 CommitSceneChangeOnUi();
@@ -885,9 +887,12 @@ public sealed class DesktopCanvasWindow : Window
             {
                 if (_activeExternalAppPid == normalized)
                     return;
+                _inkCloseController.HideImmediately();
                 _activeExternalAppPid = normalized;
                 if (_labels.Any(static l => l.IsInkText && string.IsNullOrWhiteSpace(l.CanvasId)))
                     CommitSceneChangeOnUi();
+                else
+                    SyncHoverMonitorOnUi();
             });
         }
     }
@@ -946,7 +951,6 @@ public sealed class DesktopCanvasWindow : Window
             getVisibleDesktopPlattersPhysical: GetVisibleDesktopPlatterRectsPhysicalOnUi,
             getVisibleDesktopPlatterDescriptorsPhysical: GetVisibleDesktopPlatterDescriptorsOnUi);
         _inkCloseController.ShapeGroupDismissed += OnInkCloseShapeGroupDismissedOnUi;
-        _inkCloseController.ShapeGroupDismissedWithDisplay += OnInkCloseShapeGroupDismissedWithDisplayOnUi;
         _inkCloseController.LabelDismissed += OnInkCloseLabelDismissedOnUi;
         _inkCloseController.LabelDismissedWithSource += OnInkCloseLabelDismissedWithSourceOnUi;
         _inkCloseController.LabelDismissedWithSourceAndDisplay += OnInkCloseLabelDismissedWithSourceAndDisplayOnUi;
@@ -984,17 +988,18 @@ public sealed class DesktopCanvasWindow : Window
         return avg > 0 ? 1.0 / avg : 1.0;
     }
 
-    private void OnInkCloseShapeGroupDismissedOnUi(IReadOnlySet<string> canonicalIds) =>
-        OnInkCloseShapeGroupDismissedWithDisplayOnUi(canonicalIds, null);
-
-    private void OnInkCloseShapeGroupDismissedWithDisplayOnUi(IReadOnlySet<string> canonicalIds, nint? displayHandle)
+    private void OnInkCloseShapeGroupDismissedOnUi(InkCloseTarget target)
     {
-        if (ShapeGroupDismissedWithDisplay is { } dispHandler)
-            dispHandler(canonicalIds, displayHandle);
-        else if (ShapeGroupDismissed is { } handler)
-            handler(canonicalIds);
-        else
-            RemoveShapeGroup(canonicalIds, desktopOnly: true, displayHandle: displayHandle);
+        var ids = target.CanonicalIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        bool Matches(ShapeSceneItem s) => s.CanvasId is null && s.DisplayHandle == target.DisplayHandle &&
+            s.OwnerPid == target.OwnerPid && ids.Contains(s.Id);
+        if (_shapes.RemoveAll(Matches) == 0)
+            return;
+        PruneShapeHistoryOnUi(Matches);
+        DesktopStrokesDismissed?.Invoke(target.DisplayHandle ?? 0, target.OwnerPid, ids);
+        CommitSceneChangeOnUi();
+        ShapeGroupDismissedWithDisplay?.Invoke(ids, target.DisplayHandle);
+        ShapeGroupDismissed?.Invoke(ids);
     }
 
     private void OnInkCloseLabelDismissedOnUi(string labelId) =>
@@ -1058,10 +1063,13 @@ public sealed class DesktopCanvasWindow : Window
     {
         double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle);
         return GetReconciledVisibleShapesOnUi()
-            .Where(static s => string.IsNullOrWhiteSpace(s.CanvasId))
+            .Where(CanDismissShape)
             .Select(s => s.ToCloseDescriptor(dpiScale))
             .ToArray();
     }
+
+    private bool CanDismissShape(ShapeSceneItem s) => s.CanvasId is null && (s.DisplayHandle ?? 0) == _activeDisplayHandle &&
+        (s.OwnerPid is null || s.OwnerPid == _activeExternalAppPid);
 
     private IReadOnlyList<InkCloseLabelDescriptor> GetVisibleDesktopLabelDescriptorsOnUi() =>
         GetReconciledVisibleLabelsOnUi()
@@ -2407,15 +2415,20 @@ public sealed class DesktopCanvasWindow : Window
         !string.IsNullOrWhiteSpace(label.CanvasId) ||
         InkTextLayout.IsAttachmentVisible(label.AttachedAppPid, _activeExternalAppPid);
 
+    private void SyncHoverMonitorOnUi()
+    {
+        bool hasHoverCloseTargets =
+            _shapes.Any(CanDismissShape) ||
+            _labels.Any(l => string.IsNullOrWhiteSpace(l.CanvasId) && IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)) ||
+            _platters.Any(p => string.IsNullOrWhiteSpace(p.CanvasId) && IsPlatterVisibleForActiveDisplay(p));
+        _inkCloseController.SyncMonitor(hasHoverCloseTargets);
+    }
+
     private void CommitSceneChangeOnUi(bool persistentChanged = true)
     {
         RebuildSummaryCacheOnUi();
         UpdateLeftClickHookOnUi();
-        bool hasHoverCloseTargets =
-            _shapes.Any(s => string.IsNullOrWhiteSpace(s.CanvasId) && IsShapeVisibleForActiveDisplay(s)) ||
-            _labels.Any(l => string.IsNullOrWhiteSpace(l.CanvasId) && IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)) ||
-            _platters.Any(p => string.IsNullOrWhiteSpace(p.CanvasId) && IsPlatterVisibleForActiveDisplay(p));
-        _inkCloseController.SyncMonitor(hasHoverCloseTargets);
+        SyncHoverMonitorOnUi();
 
         bool wasVisible = IsVisible;
         bool hasPersistent = HasPersistentVisibleItems();
@@ -2916,7 +2929,8 @@ public sealed class DesktopCanvasWindow : Window
 
         Color strokeColor = ParseOverlayColor(item.Color);
         Brush strokeBrush = new SolidColorBrush(strokeColor);
-        Brush? fillBrush = ResolveFillBrush(item.Kind, item.Fill, strokeColor);
+        Brush? fillBrush = OverlayColorParser.ResolveFillColor(item.Kind, item.Fill, strokeColor) is { } fill
+            ? new SolidColorBrush(fill) : null;
         double strokeDip = Math.Clamp(item.StrokeWidth, 1.0, 48.0);
 
         var pts = new List<Point>(item.Points.Count);
@@ -3203,28 +3217,6 @@ public sealed class DesktopCanvasWindow : Window
         Canvas.SetLeft(dot, center.X - d * 0.5);
         Canvas.SetTop(dot, center.Y - d * 0.5);
         return dot;
-    }
-
-    private static Brush? ResolveFillBrush(string kind, string? fillToken, Color strokeColor)
-    {
-        if (!string.IsNullOrWhiteSpace(fillToken))
-        {
-            string trimmed = fillToken.Trim().ToLowerInvariant();
-            if (trimmed is "none" or "transparent" or "off")
-                return null;
-            if (trimmed is "true" or "solid" or "auto")
-                return new SolidColorBrush(Color.FromArgb(0x55, strokeColor.R, strokeColor.G, strokeColor.B));
-
-            var fillColor = ParseOverlayColor(fillToken, strokeColor);
-            if (fillColor.A == 255 && kind == "fill")
-                fillColor = Color.FromArgb(0x66, fillColor.R, fillColor.G, fillColor.B);
-            return new SolidColorBrush(fillColor);
-        }
-
-        if (kind == "fill")
-            return new SolidColorBrush(Color.FromArgb(0x55, strokeColor.R, strokeColor.G, strokeColor.B));
-
-        return null;
     }
 
     private void RenderHighlight(HighlightSceneItem item, double m11, double m22)
@@ -4037,21 +4029,9 @@ public sealed class DesktopCanvasWindow : Window
 
             case "arc":
             {
-                double cx = pts[0].X;
-                double cy = pts[0].Y;
-                double r = shape.Radius is > 0
-                    ? shape.Radius.Value
-                    : (pts.Count >= 2 ? Hypot(pts[1].X - cx, pts[1].Y - cy) : 40.0);
-                double start = (shape.StartAngle ?? 0.0) * Math.PI / 180.0;
-                double end = (shape.EndAngle ?? 180.0) * Math.PI / 180.0;
-                const int steps = 24;
-                for (int i = 0; i < steps; i++)
-                {
-                    double a0 = start + (end - start) * i / steps;
-                    double a1 = start + (end - start) * (i + 1) / steps;
-                    segs.Add(((cx + r * Math.Cos(a0), cy + r * Math.Sin(a0)),
-                              (cx + r * Math.Cos(a1), cy + r * Math.Sin(a1))));
-                }
+                var arc = shape.SampleArc();
+                for (int i = 1; i < arc.Length; i++)
+                    segs.Add(((arc[i - 1].X, arc[i - 1].Y), (arc[i].X, arc[i].Y)));
                 break;
             }
 

@@ -892,9 +892,10 @@ internal static class DesktopAgentChecks
         {
             overlay.UpdateCoordinateSpace(frame1);
             overlay.SetActiveDisplay(101);
-            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 100,100,340,260 red w=3 id target_box"), frame1, ct);
+            // Keep the standalone probes farther than the mixed drawing gap even on a high-DPI display.
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 100,100,300,190 red w=3 id target_box"), frame1, ct);
             await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("circle 800,400 70 cyan w=3 id keep_circle"), frame1, ct);
-            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen red 5 120,300 260,360 320,400"), frame1, ct);
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen red 5 120,390 260,450 320,490"), frame1, ct);
             await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen2 blue 4 700,500 840,560"), frame1, ct);
             await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("rect 440,240,560,320 purple id ink_box"), frame1, ct);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
@@ -904,6 +905,7 @@ internal static class DesktopAgentChecks
                 "PR40 #34: InkCloseHoverController activates hover polling while desktop shapes are visible");
 
             var descriptors = canvas.GetVisibleDesktopShapeDescriptorsForTesting();
+            double hoverScale = VisualTreeHelper.GetDpi(canvas).DpiScaleX;
             var targetBoxDesc = descriptors.First(d => d.Id == "target_box");
             var penDescs = descriptors.Where(d => d.Id.StartsWith("ink_", StringComparison.Ordinal) && d.Id != "ink_box").ToList();
             Check(penDescs.Count == 2,
@@ -912,7 +914,7 @@ internal static class DesktopAgentChecks
             // Dismiss target_box via hover-close hit-test & DismissInkCloseTargetForTesting
             var boxHit = InkCloseHitTester.HitTest(
                 new OverlayPoint(targetBoxDesc.ScreenBounds.MidX, targetBoxDesc.ScreenBounds.MidY),
-                descriptors, [], OverlayRect.FromPixelRect(display1Rect));
+                descriptors, [], OverlayRect.FromPixelRect(display1Rect), hoverScale);
             Check(boxHit is { Kind: InkCloseTargetKind.ShapeGroup, Key: "id:target_box" },
                 "PR40 #34: InkCloseHitTester resolves target_box to .ShapeGroup with canonical ID");
             canvas.DismissInkCloseTargetForTesting(boxHit!);
@@ -921,7 +923,7 @@ internal static class DesktopAgentChecks
             var firstPen = penDescs[0];
             var penHit = InkCloseHitTester.HitTest(
                 new OverlayPoint(firstPen.ScreenBounds.MidX, firstPen.ScreenBounds.MidY),
-                canvas.GetVisibleDesktopShapeDescriptorsForTesting(), [], OverlayRect.FromPixelRect(display1Rect));
+                canvas.GetVisibleDesktopShapeDescriptorsForTesting(), [], OverlayRect.FromPixelRect(display1Rect), hoverScale);
             Check(penHit is { Kind: InkCloseTargetKind.InkCluster } && penHit.CanonicalIds.Contains(firstPen.Id),
                 "PR40/PR129: InkCloseHitTester resolves ungrouped desktop ink pen stroke to spatial InkCluster");
             canvas.DismissInkCloseTargetForTesting(penHit!);
@@ -955,7 +957,7 @@ internal static class DesktopAgentChecks
             var grpBox = grpDescs.First(d => d.Id == "group_box");
             var grpHit = InkCloseHitTester.HitTest(
                 new OverlayPoint(grpBox.ScreenBounds.MidX, grpBox.ScreenBounds.MidY),
-                grpDescs, [], OverlayRect.FromPixelRect(display1Rect));
+                grpDescs, [], OverlayRect.FromPixelRect(display1Rect), hoverScale);
             Check(grpHit is { Kind: InkCloseTargetKind.ShapeGroup, Key: "group:diagram_cluster" } &&
                   grpHit.CanonicalIds.Count == 2 &&
                   grpHit.CanonicalIds.Contains("group_box") &&
@@ -2375,6 +2377,130 @@ internal static class DesktopAgentChecks
         }
 
         await RunAnswerCardChecksAsync(ct);
+        await RunMixedDrawingCloseChecksAsync(ct);
+    }
+
+    private static async Task RunMixedDrawingCloseChecksAsync(CancellationToken ct)
+    {
+        using var overlay = new OverlayPresenter(Dispatcher.CurrentDispatcher) { AnimateStrokes = false };
+        var frame = new CapturedFrame(147, DateTimeOffset.UtcNow, CreateSyntheticJpeg(1280, 720), 1280, 720,
+            new PixelRect(0, 0, 1280, 720), 101, 0, "TestApp", "TestWin", false);
+        var display = OverlayRect.FromPixelRect(frame.DesktopBounds);
+        void Switch(nint monitor, int pid)
+        {
+            frame = frame with { MonitorHandle = monitor };
+            overlay.UpdateCoordinateSpace(frame);
+            overlay.SetActiveDisplay(monitor);
+            overlay.SetActiveExternalAppPid(pid);
+        }
+        async Task Draw(params string[] lines)
+        {
+            foreach (string line in lines)
+            {
+                var result = await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine(line), frame, ct);
+                if (!result.Ok)
+                    throw new InvalidOperationException($"{line}: {result.SummaryJson}");
+            }
+        }
+
+        Switch(202, 7101);
+        await Draw("ink pen down id=leaf 140,180 220,185", "ink pen up");
+        Switch(101, 7202);
+        await Draw("circle 610,205 28 cyan id foreign");
+        Switch(101, 7101);
+        await Draw("canvas open id=board 850 380 320 220", "ink pen down id=leaf canvas=board 900,450 1010,490",
+            "ink pen up", "circle 100,165 24 orange id sun", "box 520,120,730,370 blue id pinned group explicit",
+            "circle 610,205 23 yellow fill=yellow id hub", "circle 610,162 24 pink fill=pink id top",
+            "circle 650,192 23 pink fill=pink", "circle 638,234 24 pink fill=pink",
+            "circle 582,234 24 pink fill=pink", "circle 570,192 23 pink fill=pink",
+            "line 610,252,610,455 green id stem", "ink pen down id=leaf 610,315 548,286 558,318 606,335",
+            "ink pen up", "ink pen down id=live 612,362 679,350 657,381 611,385");
+        var canvas = overlay.CanvasWindowForTesting!;
+        InkCloseTarget? Hit(double x, double y) => InkCloseHitTester.HitTest(new(x, y),
+            canvas.GetVisibleDesktopShapeDescriptorsForTesting(), [], display, VisualTreeHelper.GetDpi(canvas).DpiScaleX);
+        var petal = Hit(610, 162);
+        var stem = Hit(610, 405);
+        var leaf = Hit(548, 286);
+        Check(petal is { Kind: InkCloseTargetKind.InkCluster, CanonicalIds.Count: 9 } &&
+              petal.CanonicalIds.SequenceEqual(stem!.CanonicalIds) && petal.CanonicalIds.SequenceEqual(leaf!.CanonicalIds) &&
+              !petal.CanonicalIds.Any(id => id is "foreign" or "pinned") &&
+              Hit(100, 165) is { Kind: InkCloseTargetKind.ShapeGroup, Key: "id:sun" },
+            "Petal, stem and leaf resolve to the same nine-element drawing; other owners, groups, boards and the sun stay separate");
+        var controller = canvas.InkCloseControllerForTesting;
+        double scale = VisualTreeHelper.GetDpi(canvas).DpiScaleX;
+        controller.ShowButtonForTarget(petal!, display, null, scale);
+        var panel = controller.CloseWindowForTesting!;
+        var hwnd = new WindowInteropHelper(panel).Handle;
+        var center = InkCloseHitTester.CloseButtonCenter(petal!.Bounds, display, scale);
+        nint HitChrome(double offsetDip) => SendMessageW(hwnd, 0x0084, 0,
+            ((int)Math.Round(center.Y) << 16) | ((int)Math.Round(center.X + offsetDip * scale) & 0xffff));
+        Check(!panel.ShowActivated && panel.AllowsTransparency && panel.Background is SolidColorBrush { Color.A: 0 } &&
+              panel.Width == 48 && panel.Height == 48 && panel.Content is System.Windows.Controls.Grid { Width: 24, Height: 24 } &&
+              (GetWindowLongW(hwnd, -20) & 0x08000000) != 0 && HitChrome(0) == 1 && HitChrome(18) == -1,
+            "Transparent nonactivating shadow padding leaves the 24 DIP close control clickable but passes through its margin");
+        long before = canvas.PersistentVisualRevisionForTesting;
+        canvas.DismissInkCloseTargetForTesting(petal!);
+        Check(canvas.PersistentVisualRevisionForTesting == before + 1 && !overlay.HasActiveInkTool &&
+              overlay.InkLayer.Strokes is [{ Id: "leaf", CanvasId: "board" }] &&
+              canvas.GetShapeIdsForDisplay(101).Order().SequenceEqual(["foreign", "pinned", "sun"]),
+            "One hover close retires the drawing and live pen in one scene revision without touching a same-ID board stroke");
+        var late = await new DesktopOverlayProjector(overlay).ExecuteOverlaySafeAsync(
+            SkydiveWireProtocol.ParseLine("ink pen up"), frame, ct);
+        Switch(202, 7101);
+        bool secondIntact = overlay.InkLayer.Strokes is [{ Id: "leaf", CanvasId: null }] && canvas.GetShapeIdsForDisplay(202).Contains("leaf");
+        Switch(101, 7101);
+        await Draw("undo_shape");
+        Check(!late.Ok && secondIntact && !canvas.GetShapeIdsForDisplay(101).Intersect(petal!.CanonicalIds).Any(),
+            "Neither late pen up, a round trip to the other monitor nor undo resurrects a dismissed mixed drawing");
+
+        await Draw("clear all", "line 100,100,500,500 cyan id diag", "circle 120,455 25 red id corner",
+            "arc 810,260 150 0 180 green id lower", "ink pen down id=gap 805,110 825,110", "ink pen up");
+        Check(Hit(175, 405) is null && Hit(300, 300) is { CanonicalIds: ["diag"] } &&
+              Hit(810, 260) is null && Hit(810, 410) is { CanonicalIds: ["lower"] } &&
+              Hit(805, 110) is { CanonicalIds: ["gap"] },
+            "Empty diagonal corners, an arc's interior and its missing half neither hit nor join a drawing");
+
+        await Draw("clear all", "circle 320,330 190 cyan id ring", "ink pen down id=dot 320,330", "ink pen up",
+            "rect 700,100,1150,570 green id frame", "line 900,315,955,325 red id center");
+        Check(Hit(320, 330) is { CanonicalIds: ["dot"] } && Hit(400, 330) is { CanonicalIds: ["ring"] } &&
+              Hit(805, 315) is { CanonicalIds: ["frame"] } && Hit(915, 315) is { CanonicalIds: ["center"] },
+            "Hollow shapes still hover inside but do not swallow unrelated marks far from their rims");
+        await Draw("circle 320,330 190 cyan fill=cyan id ring", "rect 700,100,1150,570 green fill=green id frame");
+        Check(Hit(320, 330) is { Kind: InkCloseTargetKind.InkCluster, CanonicalIds.Count: 2 } &&
+              Hit(915, 315) is { Kind: InkCloseTargetKind.InkCluster, CanonicalIds.Count: 2 },
+            "Filled disks and rectangles join marks within their painted interiors");
+
+        await Draw("clear all", "line 150,220,230,220 blue id edge", "ink pen down id=point 233,220", "ink pen up");
+        var original = Hit(185, 220)!;
+        await Draw("line 150,220,230,220 blue id edge");
+        canvas.DismissInkCloseTargetForTesting(original);
+        Check(canvas.GetVisibleShapeIds().Count == 2 && overlay.InkLayer.Strokes.Count == 1,
+            "A stale button cannot delete a same-ID replacement, even with identical geometry");
+        var priorPair = Hit(185, 220)!;
+        await Draw("circle 260,220 18 green id growth");
+        canvas.DismissInkCloseTargetForTesting(priorPair);
+        Check(canvas.GetVisibleShapeIds().Count == 3, "Membership growth invalidates an old close request rather than partially deleting");
+        var grown = Hit(185, 220)!;
+        await Draw("clear id edge");
+        canvas.DismissInkCloseTargetForTesting(grown);
+        Check(canvas.GetVisibleShapeIds().Order().SequenceEqual(["growth", "point"]),
+            "Literal clear stays single-item and invalidates a stale mixed dismissal");
+        var pair = Hit(233, 220)!;
+        Switch(101, 7202);
+        canvas.DismissInkCloseTargetForTesting(pair);
+        Check(canvas.GetVisibleShapeIds().Count == 2 && !canvas.InkCloseControllerForTesting.IsHoverTimerRunningForTesting,
+            "Owner changes reject pending clicks and stop polling when no target is eligible");
+        Switch(101, 7101);
+        var live = Hit(233, 220)!;
+        Switch(202, 7101);
+        await Draw("circle 260,220 18 green id growth");
+        canvas.DismissInkCloseTargetForTesting(live);
+        Check(canvas.GetShapeIdsForDisplay(101).Count == 2 && canvas.GetShapeIdsForDisplay(202).SequenceEqual(["growth"]),
+            "A stale click after display switch is a no-op on both screens");
+        Switch(101, 7101);
+        canvas.DismissInkCloseTargetForTesting(Hit(233, 220)!);
+        Check(!overlay.HasCommittedInkStrokes && !canvas.InkCloseControllerForTesting.IsHoverTimerRunningForTesting,
+            "The last live drawing closes both stores and stops the hover monitor");
     }
 
     private static async Task RunAnswerCardChecksAsync(CancellationToken ct)
@@ -2743,6 +2869,9 @@ internal static class DesktopAgentChecks
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern int GetWindowLongW(nint hwnd, int index);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint SendMessageW(nint hwnd, int message, nint wParam, nint lParam);
 
     private static byte[] CreateSyntheticJpeg(int width, int height) =>
         CreateSolidJpeg(width, height, r: 250, g: 245, b: 240);

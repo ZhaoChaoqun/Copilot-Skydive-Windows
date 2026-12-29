@@ -1857,8 +1857,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 ActiveDisplayHandle = _activeDisplayHandle,
                 ActiveDisplayBoundsPhysical = _activeDisplayBoundsPhys
             };
-            canvas.ShapeGroupDismissed += OnCanvasShapeGroupDismissed;
-            canvas.ShapeGroupDismissedWithDisplay += OnCanvasShapeGroupDismissedWithDisplay;
+            canvas.DesktopStrokesDismissed += _inkLayer.DismissDesktopStrokes;
+            canvas.ShapeGroupDismissed += ids => ShapeGroupDismissed?.Invoke(ids);
             canvas.LabelDismissed += OnCanvasLabelDismissed;
             canvas.LabelDismissedWithSource += OnCanvasLabelDismissedWithSource;
             canvas.LabelDismissedWithSourceAndDisplay += OnCanvasLabelDismissedWithSourceAndDisplay;
@@ -1878,17 +1878,6 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (RemovePlatterAndContainedLabels(platterId, displayHandle, exactDisplayMatch: true))
             SyncOverlayState();
         PlatterDismissed?.Invoke(platterId, displayHandle);
-    }
-
-    private void OnCanvasShapeGroupDismissed(IReadOnlySet<string> shapeIds) =>
-        OnCanvasShapeGroupDismissedWithDisplay(shapeIds, null);
-
-    private void OnCanvasShapeGroupDismissedWithDisplay(IReadOnlySet<string> shapeIds, nint? displayHandle)
-    {
-        if (ShapeGroupDismissed is { } handler)
-            handler(shapeIds);
-        else if (RemoveShapeGroup(shapeIds, desktopOnly: true, displayHandle: displayHandle, exactDisplayMatch: true))
-            SyncOverlayState();
     }
 
     private void OnCanvasLabelDismissed(string labelId) =>

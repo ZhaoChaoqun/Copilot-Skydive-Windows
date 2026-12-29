@@ -56,6 +56,19 @@ public static class OverlayColorParser
 {
     public static readonly Color DefaultAccentColor = Color.FromRgb(0x38, 0xBD, 0xF8);
 
+    internal static Color? ResolveFillColor(string kind, string? token, Color stroke)
+    {
+        var fill = token?.Trim().ToLowerInvariant();
+        if (fill is "none" or "transparent" or "off")
+            return null;
+        if (fill is "true" or "solid" or "auto" || (kind == "fill" && string.IsNullOrEmpty(fill)))
+            return Color.FromArgb(0x55, stroke.R, stroke.G, stroke.B);
+        if (string.IsNullOrEmpty(fill))
+            return null;
+        var color = Parse(token, stroke);
+        return color.A == 255 && kind == "fill" ? Color.FromArgb(0x66, color.R, color.G, color.B) : color;
+    }
+
     public static Color Parse(string? colorToken, Color? fallback = null)
     {
         Color defaultColor = fallback ?? DefaultAccentColor;
@@ -260,8 +273,14 @@ internal sealed class ShapeSceneItem(
     public nint? DisplayHandle { get; } = displayHandle;
     public int? OwnerPid { get; } = ownerPid;
     public long Revision { get; private set; } = 1;
+    private InkCloseShapeDescriptor? _closeDescriptor;
+    private double _closeScale;
 
-    public void MarkMutated() => Revision++;
+    public void MarkMutated()
+    {
+        Revision++;
+        _closeDescriptor = null;
+    }
 
     public DrawnShapeSemanticKey SemanticKey =>
         DrawnShapeSemanticKey.Create(Id, CanvasId, DisplayHandle);
@@ -302,6 +321,9 @@ internal sealed class ShapeSceneItem(
             if (p.Y > maxY) maxY = p.Y;
         }
 
+        if (Kind is "rect" or "box" or "rectangle" or "fill")
+            return new OverlayRect(minX, minY, maxX - minX, maxY - minY);
+
         double pad = Math.Max(4.0, StrokeWidth * 0.5);
         return new OverlayRect(
             minX - pad,
@@ -313,22 +335,41 @@ internal sealed class ShapeSceneItem(
     public InkCloseShapeDescriptor ToCloseDescriptor(double dpiScale = 1.0)
     {
         double scale = double.IsFinite(dpiScale) && dpiScale > 0.0 ? dpiScale : 1.0;
-        // Only pen strokes carry polyline points for exact segment clustering & hover distance
-        // (rectangles/circles/ellipses use ScreenBounds so diagonals/centers never cause false misses).
-        OverlayPoint[]? poly = IsPenStroke && Points.Count > 0 ? new OverlayPoint[Points.Count] : null;
-        if (poly is not null)
+        if (_closeDescriptor is { } cached && cached.Group == Group && _closeScale == scale)
+            return cached;
+
+        InkCloseGeometry geometry = Kind switch
         {
-            for (int i = 0; i < Points.Count; i++)
-                poly[i] = new OverlayPoint(Points[i].X, Points[i].Y);
+            "circle" or "ellipse" or "oval" when Radius is > 0 => InkCloseGeometry.Circle,
+            "arc" when Math.Abs((EndAngle ?? 180) - (StartAngle ?? 0)) >= 359.99 => InkCloseGeometry.Circle,
+            "rect" or "box" or "rectangle" or "fill" => InkCloseGeometry.Rectangle,
+            _ => InkCloseGeometry.Path
+        };
+        OverlayPoint[]? path = null;
+        if (geometry == InkCloseGeometry.Path)
+            path = Kind == "arc" ? SampleArc() : Points.Select(p => new OverlayPoint(p.X, p.Y)).ToArray();
+        bool filled = geometry != InkCloseGeometry.Path &&
+            OverlayColorParser.ResolveFillColor(Kind, Fill, OverlayColorParser.Parse(Color)) is { A: > 0 };
+        _closeScale = scale;
+        return _closeDescriptor = new InkCloseShapeDescriptor(Id, Group, ComputeScreenBounds(scale), DisplayHandle,
+            IsPenStroke, path, Math.Clamp(StrokeWidth, 1, 48) * scale, geometry, filled, OwnerPid);
+    }
+
+    public OverlayPoint[] SampleArc()
+    {
+        var (cx, cy) = Points[0];
+        double r = Radius is > 0 ? Radius.Value :
+            Points.Count >= 2 ? double.Hypot(Points[1].X - cx, Points[1].Y - cy) : 40.0;
+        double start = (StartAngle ?? 0.0) * Math.PI / 180.0;
+        double end = (EndAngle ?? 180.0) * Math.PI / 180.0;
+        const int steps = 24;
+        var points = new OverlayPoint[steps + 1];
+        for (int i = 0; i <= steps; i++)
+        {
+            var (sin, cos) = Math.SinCos(start + (end - start) * i / steps);
+            points[i] = new(cx + r * cos, cy + r * sin);
         }
-        return new InkCloseShapeDescriptor(
-            Id,
-            Group,
-            ComputeScreenBounds(scale),
-            DisplayHandle,
-            IsPenStroke: IsPenStroke,
-            Points: poly,
-            StrokeWidth: Math.Max(1.0, StrokeWidth * scale));
+        return points;
     }
 
     public ShapeSceneItem Clone() => CloneWithId(Id);
