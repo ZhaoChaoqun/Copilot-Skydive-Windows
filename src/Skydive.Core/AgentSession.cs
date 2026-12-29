@@ -4180,8 +4180,28 @@ public sealed partial class AgentSession : IDisposable
 
                             verifiedSearchState = searchRes.State;
                             verifiedSearchTargetHwnd = searchRes.TargetWindowHandle;
-                            if (currentBoundSearch is not null && searchRes.Visible == true)
-                                requiredSearchFocusGeneration = currentBoundSearch.VerifiedFocusGeneration;
+                            if (searchRes.Visible == true && verifiedSearchTargetHwnd != 0)
+                            {
+                                // PR #173 R3 P1 #2: Establish bound panel HWND + FocusGeneration immediately on the
+                                // FIRST verified Search command (even without prior text, e.g. hotkey search -> down -> return),
+                                // keeping DeliveredQueryText strictly separate for cross-round self-heal eligibility!
+                                if (currentBoundSearch is null)
+                                {
+                                    LiveFocusIdentity? bindFocus = TryCaptureLiveFocusSnapshot(keyboard: false);
+                                    turnOpenedSearch = new TurnOpenedSearchState(
+                                        currentTurn.Epoch,
+                                        verifiedSearchTargetHwnd,
+                                        bindFocus?.ProcessId ?? 0,
+                                        bindFocus?.DisplayHandle ?? 0,
+                                        DeliveredQueryText: false,
+                                        VerifiedFocusGeneration: _desktop.FocusGeneration);
+                                    requiredSearchFocusGeneration = turnOpenedSearch.VerifiedFocusGeneration;
+                                }
+                                else
+                                {
+                                    requiredSearchFocusGeneration = currentBoundSearch.VerifiedFocusGeneration;
+                                }
+                            }
                             if (searchRes.Visible == false)
                             {
                                 int skippedCount = parsedCommands.Count - i;
@@ -4249,6 +4269,7 @@ public sealed partial class AgentSession : IDisposable
                     ToolExecutionResult result;
                     bool isDesktopAction = IsDesktopAction(cmd.Action);
                     bool sealedBatchOnQuit = false;
+                    bool selectionFocusDrifted = false;
 
                     if (cmd.Action is InvalidCommandAction invalidCmd)
                     {
@@ -5834,10 +5855,22 @@ public sealed partial class AgentSession : IDisposable
                                 }
                                 else if (cmd.Action is HotkeyAction || SessionCaptureCoordinator.IsEscapeKeyPress(cmd.Action))
                                 {
-                                    // Non-search hotkeys & Escape retire Search ownership and recovery candidates cleanly,
-                                    // WITHOUT disarming awaitingLauncherVerification on Escape (PR #80: trailing text stays guarded!).
-                                    turnOpenedSearch = null;
-                                    revokedSearchRecoveryCandidate = null;
+                                    // PR #173 R3 P1 #2: In-Search query-editing hotkeys (e.g. ctrl+a/v/x/z inside
+                                    // verified Search) keep the bound Search panel HWND & VerifiedFocusGeneration intact
+                                    // (only clearing DeliveredQueryText on destructive selection/cut until fresh text lands);
+                                    // external hotkeys and Escape retire Search ownership and recovery candidates cleanly,
+                                    // WITHOUT disarming awaitingLauncherVerification on Escape (PR #80).
+                                    if (verifiedSearchTargetHwnd != 0 && isSearchQueryEditing && cmd.Action is HotkeyAction)
+                                    {
+                                        revokedSearchRecoveryCandidate = null;
+                                        if (turnOpenedSearch is { } keptSearch)
+                                            turnOpenedSearch = keptSearch with { DeliveredQueryText = false };
+                                    }
+                                    else
+                                    {
+                                        turnOpenedSearch = null;
+                                        revokedSearchRecoveryCandidate = null;
+                                    }
                                 }
                                 else if (cmd.Action is TextAction textAct || keyboardHold)
                                 {
@@ -5866,11 +5899,11 @@ public sealed partial class AgentSession : IDisposable
                                     if (isSearchSelectionOnly && turnOpenedSearch is { } existingSearch &&
                                         _desktop.FocusGeneration != existingSearch.VerifiedFocusGeneration)
                                     {
-                                        // PR #173 R2 P1 #3: Focus drifted during selection navigation -> revoke keyboard
-                                        // focus immediately (never leave awaitingLauncherVerification unbound for trailing Return!).
+                                        // PR #173 R2/R3 P1 #3: Focus drifted during selection navigation -> revoke keyboard
+                                        // focus AND explicitly truncate this batch so no trailing click/press can run!
                                         RevokeKeyboardFocus("focus_drift", KeyboardDeliveryState.NotStarted);
                                         anyFailed = true;
-                                        batchTruncated = true;
+                                        selectionFocusDrifted = true;
                                     }
                                 }
 
@@ -5997,7 +6030,7 @@ public sealed partial class AgentSession : IDisposable
                         ["mutates_desktop"] = result.MutatesDesktop
                     });
 
-                    if (sealedBatchOnQuit)
+                    if (sealedBatchOnQuit || selectionFocusDrifted)
                     {
                         batchTruncated = true;
                         RecordCancelledCommands(currentTurn.EffectLedger, parsedCommands, i + 1);

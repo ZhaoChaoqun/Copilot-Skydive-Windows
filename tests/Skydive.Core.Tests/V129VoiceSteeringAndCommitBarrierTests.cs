@@ -4224,6 +4224,82 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
             check(arrowKeepsTrailingGuard && aliasesAndHotkeysGuarded && boundResultDriftBlocked,
                 $"v1.60 R2 P1/P2 hardening: continuingQuery arrow preserves trailing edit guard, hotkey/alias selection keys withheld, and bound ResultReady enforces FocusGeneration (trail={arrowKeepsTrailingGuard}, alias={aliasesAndHotkeysGuarded}, boundDrift={boundResultDriftBlocked})");
+
+            // 8. Round-3 P1 Hardening:
+            //    (a) NonResultControlFocusDetected (e.g. Button inside Search panel) beats same-turn continuity inference -> ActionOnly!
+            //    (b) Cold `hotkey search -> press down -> [drift] -> press return` AND `hotkey search -> text Calc -> hotkey ctrl+a -> [drift] -> press return` keep FocusGeneration binding and block Return!
+            //    (c) Selection focus drift truncates the batch immediately (trailing `click` MUST NOT run!)
+            var buttonFocusFullPanel = new SearchLauncherWindowSnapshot(
+                new HashSet<nint>(), new HashSet<nint>([searchHwnd]),
+                QueryFocus: null, ResultReadyWindowHandle: null,
+                FullSizeSearchPanelWindowHandles: new HashSet<nint>([searchHwnd]),
+                ExternalEditableFocusDetected: false,
+                NonResultControlFocusDetected: true);
+            bool buttonBeatsContinuity =
+                SessionCaptureCoordinator.ClassifySearchOverlay(buttonFocusFullPanel, sameTurnQueryDeliveredWindowHandle: searchHwnd) == SearchOverlayState.ActionOnly &&
+                SessionCaptureCoordinator.ResolveSearchTargetWindowHandle(buttonFocusFullPanel, SearchOverlayState.ResultReady, sameTurnQueryDeliveredWindowHandle: searchHwnd) == 0;
+
+            // (b1) Cold hotkey search -> press down -> [drift] -> click (also verifies (c) real batch truncation!)
+            int probeI = 0;
+            var executedI = new List<string>();
+            var desktopI = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusList,
+                FocusGen = 80
+            };
+            desktopI.CustomSearchSnapshot = () =>
+                Interlocked.Increment(ref probeI) == 1 ? (true, snapEmpty) : (true, snapResult);
+            desktopI.OnExecute = cmd => executedI.Add(cmd.RawLine);
+            desktopI.OnExecuteFocusedKey = (cmd, _) =>
+            {
+                executedI.Add(cmd.RawLine);
+                if (cmd.RawLine == "press down")
+                    desktopI.FocusGen = 82; // drift during cold ResultReady selection!
+                return ToolExecutionResult.Success("{\"ok\":true}");
+            };
+            var modelI = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\npress down\nclick\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionI = CreateSession(modelI, desktopI, captureOnStart: true);
+            _ = await sessionI.SubmitTurnAsync("Cold ResultReady drift truncates trailing click", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool coldDriftTruncatedClick = executedI.SequenceEqual(["hotkey search", "press down"]);
+
+            // (b2) `hotkey search -> text Calc -> hotkey ctrl+a -> [drift] -> press return` retains FocusGeneration binding across ctrl+a!
+            int probeJ = 0;
+            var executedJ = new List<string>();
+            var desktopJ = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                PhysicalInput = new PhysicalInputGate(null, () => 1.0),
+                CurrentFocus = searchFocusQuery,
+                FocusGen = 90
+            };
+            desktopJ.CustomSearchSnapshot = () =>
+            {
+                int n = Interlocked.Increment(ref probeJ);
+                if (n == 1) return (true, snapEmpty);
+                if (n <= 3) return (true, snapQuery);
+                desktopJ.CurrentFocus = searchFocusList;
+                return (true, snapResult);
+            };
+            desktopJ.OnExecuteFocusedKey = (cmd, _) =>
+            {
+                executedJ.Add(cmd.RawLine);
+                if (cmd.RawLine == "hotkey ctrl+a")
+                    desktopJ.FocusGen = 92; // drift right after in-Search ctrl+a!
+                return ToolExecutionResult.Success("{\"ok\":true}");
+            };
+            var modelJ = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey search\ntext Calc\nhotkey ctrl+a\npress return\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var sessionJ = CreateSession(modelJ, desktopJ, captureOnStart: true);
+            _ = await sessionJ.SubmitTurnAsync("In-Search ctrl+a keeps FocusGeneration binding", false).WaitAsync(TimeSpan.FromSeconds(3));
+            bool ctrlAKeptBindingAndBlockedReturn = executedJ.SequenceEqual(["text Calc", "hotkey ctrl+a"]);
+
+            check(buttonBeatsContinuity && coldDriftTruncatedClick && ctrlAKeptBindingAndBlockedReturn,
+                $"v1.60 R3 P1 hardening: NonResultControlFocusDetected beats continuity, cold ResultReady selection drift truncates trailing click, and in-Search ctrl+a retains FocusGeneration binding (btn={buttonBeatsContinuity}, trunc={coldDriftTruncatedClick}, ctrlA={ctrlAKeptBindingAndBlockedReturn})");
         }
     }
 

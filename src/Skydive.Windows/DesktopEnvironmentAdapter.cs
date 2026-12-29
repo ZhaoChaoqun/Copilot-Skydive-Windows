@@ -1001,6 +1001,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         // classes such as Button or ToolbarWindow32 strictly downgrade to ActionOnly!).
         bool focusedControlIsQueryInput = false;
         bool focusedControlIsResultList = false;
+        bool nonResultControlFocusDetected = false;
         if (!externalEditableFocusDetected && fgHwnd != 0 && fgThreadId != 0 &&
             ActionGate.TryCaptureKeyboardControl(fgHwnd, fgThreadId, out KeyboardControlIdentity kbdCtrl))
         {
@@ -1012,6 +1013,12 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
                     focusedControlIsResultList = true;
                 else if (IsKnownSearchQueryInputControlClass(ctrlClass))
                     focusedControlIsQueryInput = true;
+                else
+                    nonResultControlFocusDetected = true;
+            }
+            else
+            {
+                nonResultControlFocusDetected = true;
             }
         }
 
@@ -1056,7 +1063,8 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
             queryFocus,
             ResultReadyWindowHandle: resultReadyWindowHandle,
             FullSizeSearchPanelWindowHandles: fullSizePanels,
-            ExternalEditableFocusDetected: externalEditableFocusDetected);
+            ExternalEditableFocusDetected: externalEditableFocusDetected,
+            NonResultControlFocusDetected: nonResultControlFocusDetected);
     }
 
     /// <summary>

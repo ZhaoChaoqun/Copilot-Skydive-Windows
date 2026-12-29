@@ -254,7 +254,8 @@ public sealed record SearchLauncherWindowSnapshot(
     SearchLauncherQueryFocus? QueryFocus = null,
     nint? ResultReadyWindowHandle = null,
     IReadOnlySet<nint>? FullSizeSearchPanelWindowHandles = null,
-    bool ExternalEditableFocusDetected = false)
+    bool ExternalEditableFocusDetected = false,
+    bool NonResultControlFocusDetected = false)
 {
     public const int MinFullSizePanelWidth = 360;
     public const int MinFullSizePanelHeight = 260;
@@ -428,9 +429,11 @@ public sealed class SessionCaptureCoordinator
             return SearchOverlayState.ResultReady;
         }
 
-        // Same-turn continuity signal (b): requires explicit full-size panel confirmation AND exact visible HWND match
-        // (never treats a bare OverlayWindowHandles entry without FullSizeSearchPanelWindowHandles as ResultReady).
-        if (sameTurnQueryDeliveredWindowHandle is { } contHwnd &&
+        // Same-turn continuity signal (b): requires explicit full-size panel confirmation, exact visible HWND match,
+        // AND no positive non-result control focus (e.g. Button / ToolbarWindow32 inside the Search panel ALWAYS
+        // beats continuity inference and downgrades to ActionOnly, PR #173 R3 P1 #1!).
+        if (!snapshot.NonResultControlFocusDetected &&
+            sameTurnQueryDeliveredWindowHandle is { } contHwnd &&
             contHwnd != 0 &&
             snapshot.FullSizeSearchPanelWindowHandles is { } fullPanels &&
             fullPanels.Contains(contHwnd) &&
@@ -459,7 +462,8 @@ public sealed class SessionCaptureCoordinator
         {
             if (snapshot.ResultReadyWindowHandle is { } rr && rr != 0 && snapshot.IsFullSizeSearchPanel(rr))
                 return rr;
-            if (sameTurnQueryDeliveredWindowHandle is { } cont &&
+            if (!snapshot.NonResultControlFocusDetected &&
+                sameTurnQueryDeliveredWindowHandle is { } cont &&
                 cont != 0 &&
                 snapshot.FullSizeSearchPanelWindowHandles is { } fullPanels &&
                 fullPanels.Contains(cont) &&
