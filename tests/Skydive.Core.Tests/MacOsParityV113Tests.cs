@@ -311,6 +311,59 @@ public static class MacOsParityV113Tests
               InkTextLayout.IsAttachmentVisible(4101, null),
             "PR25 InkTextLayout.IsAttachmentVisible scopes desktop pills to attached PID while preserving unbound & headless visibility");
 
+        // v1.55 (#151): Pure deterministic ResolvePlatterAvoidingText1Anchor solver across all 6 candidate stages + streaming stability.
+        {
+            var safe = new OverlayRect(8, 8, 1264, 704);
+            var card = new OverlayRect(200, 150, 400, 180); // Bottom = 330
+
+            // 1. Non-overlapping anchor stays untouched.
+            var clearPt = InkTextLayout.ResolvePlatterAvoidingText1Anchor(new(700, 200), 120, 32, [card], safePictureRect: safe);
+            bool untouched = Math.Abs(clearPt.X - 700) < 0.01 && Math.Abs(clearPt.Y - 200) < 0.01;
+
+            // 2. Overlapping anchor shifts below card (330 + 12 = 342).
+            var belowPt = InkTextLayout.ResolvePlatterAvoidingText1Anchor(new(240, 200), 120, 32, [card], safePictureRect: safe);
+            bool belowOk = Math.Abs(belowPt.X - 240) < 0.01 && Math.Abs(belowPt.Y - 342) < 0.01;
+
+            // 3. Second pill steps cleanly below first relocated pill (342 + 32 + 12 = 386).
+            var pill1Rect = new OverlayRect(belowPt.X, belowPt.Y, 120, 32);
+            var stackPt = InkTextLayout.ResolvePlatterAvoidingText1Anchor(new(240, 200), 120, 32, [card],
+                additionalObstacleRects: [pill1Rect], safePictureRect: safe);
+            bool stackOk = Math.Abs(stackPt.X - 240) < 0.01 && Math.Abs(stackPt.Y - 386) < 0.01;
+
+            // 4. Bottom-edge card (blocked by taskbar rcWork) flips above card (540 - 12 - 32 = 496).
+            var lowCard = new OverlayRect(200, 540, 400, 160);
+            var abovePt = InkTextLayout.ResolvePlatterAvoidingText1Anchor(new(240, 580), 120, 32, [lowCard], safePictureRect: safe);
+            bool aboveOk = Math.Abs(abovePt.X - 240) < 0.01 && Math.Abs(abovePt.Y - 496) < 0.01;
+
+            // 5. Full-height platter falls back to right (600 + 12 = 612), or left when right is full.
+            var tallCard = new OverlayRect(200, 10, 400, 690);
+            var rightPt = InkTextLayout.ResolvePlatterAvoidingText1Anchor(new(240, 200), 120, 32, [tallCard], safePictureRect: safe);
+            var rightEdgeCard = new OverlayRect(860, 10, 400, 690);
+            var leftPt = InkTextLayout.ResolvePlatterAvoidingText1Anchor(new(900, 200), 120, 32, [rightEdgeCard], safePictureRect: safe);
+            bool sideOk = Math.Abs(rightPt.X - 612) < 0.01 && Math.Abs(leftPt.X - (860 - 12 - 120)) < 0.01;
+
+            // 6. Full-width tall platter with bottom band occupied -> horizontal sibling slot sits side-by-side!
+            var wideTallCard = new OverlayRect(12, 50, 1256, 610); // Bottom = 660, bottomRowY = 672 (<= 712-32=680), topRowY = 8
+            var occupiedBottom = new OverlayRect(240, 672, 120, 32);
+            var siblingPt = InkTextLayout.ResolvePlatterAvoidingText1Anchor(new(240, 200), 120, 32, [wideTallCard],
+                additionalObstacleRects: [occupiedBottom], safePictureRect: safe);
+            bool siblingOk = Math.Abs(siblingPt.Y - 672) < 0.01 && Math.Abs(siblingPt.X - (360 + 12)) < 0.01;
+
+            // 7. Streaming preferredExistingAnchor stays locked on same side while growing from 2 chars to full sentence!
+            var growPt = InkTextLayout.ResolvePlatterAvoidingText1Anchor(new(240, 200), 260, 36, [card],
+                preferredExistingAnchor: new OverlayPoint(240, 342), safePictureRect: safe);
+            bool streamStableOk = Math.Abs(growPt.X - 240) < 0.01 && Math.Abs(growPt.Y - 342) < 0.01;
+
+            // 8. Forbidden floating canvas below platter pushes pill past canvas (or above platter), never inside canvas!
+            var canvasBelow = new OverlayRect(180, 336, 460, 370);
+            var avoidCanvasPt = InkTextLayout.ResolvePlatterAvoidingText1Anchor(new(240, 200), 120, 32, [card],
+                safePictureRect: safe, forbiddenCanvasRects: [canvasBelow]);
+            bool avoidCanvasOk = avoidCanvasPt.Y + 32 <= card.Top - 10; // Flipped cleanly above card instead of entering canvasBelow!
+
+            check(untouched && belowOk && stackOk && aboveOk && sideOk && siblingOk && streamStableOk && avoidCanvasOk,
+                $"v1.55 #151: InkTextLayout.ResolvePlatterAvoidingText1Anchor handles below/stack/above/side/horizontal-sibling/streaming-lock/canvas-exclusion (untouched={untouched}, below={belowOk}, stack={stackOk}, above={aboveOk}, side={sideOk}, sibling={siblingOk}, stream={streamStableOk}, canvas={avoidCanvasOk})");
+        }
+
         // AgentSession calls ClearDesktopInkTexts on new text/voice turns and TryDismissDesktopInkTextAt on plain left click
         var desktop = new SimpleFakeDesktop();
         var overlay = new SimpleFakeOverlay();

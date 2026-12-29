@@ -26,6 +26,10 @@
 
 ## 快速上手
 
+**v1.55 临时桌面 `ink text1` 胶囊智能避让答案卡底板（#151）**：
+- **纯确定性避让求解器**：在 `Skydive.Core` `InkTextLayout.ResolvePlatterAvoidingText1Anchor` 实现与 macOS `#151` 对齐的多级避让（优先答案卡下方、触及任务栏 `MONITORINFO.rcWork` 时翻至上方、满高卡片退至右/左侧、垂直/侧边受限时在底/顶行探测水平相邻槽、最后按底板与障碍最小重叠兜底），自动绕开已提交的临时胶囊与浮动画布，避免多个回复胶囊叠压或误附着至白板。
+- **三路径统一同步与流式稳态**：流式预览、流式终稿与非流式直出 `ink text1` 在写入 `InkLayerEngine`、`DesktopCanvasWindow` 和背景对比度采样前统一求解锚点；生长中的流式胶囊保持同侧稳定不抖动，仅对匿名桌面临时胶囊生效（不影响普通 `label`、具名 `ink text1 id=...`、浮动画布或不同应用 PID 的标注）。
+
 **v1.54 画布定位钳制、填充闭合折线、自然色诊断与命令尾随乱码守卫（#149）**：
 - **画布 2/4 参数定位与目标屏工作区钳制**：`canvas move` / `resize` / `open` 在文本 DSL 与 JSON `appAction` 中统一支持 2 参数（`X,Y` 或 `W,H`）与 4 参数对角坐标（`X1,Y1,X2,Y2`），严格校验 JSON 画布 ID（`id`/`canvas`/`canvas_id`/`canvasID` 拒绝 null/空白/非字符串/冲突值），并在保留尺寸与标题的前提下钳制至画面与目标显示器工作区（`MONITORINFO.rcWork`，避开任务栏），所有附属图形/标签/底板与笔迹统一按实际钳制后的坐标变换。
 - **填充闭合折线与自然色诊断**：`polyline` 支持 `fill` 自动闭合渲染与擦除边校验，在文本 DSL、JSON `appAction` 与绘制入口统一以 Shoelace 有符号面积（`|area| > 1e-3`）拒绝不足 3 点、共线及零面积折返折线；补齐 16 项自然色别名（保留精确 148 项 CSS 表与校准主题色），形状/标签/底板未知颜色统一抛出明确 `Unknown color '<token>'` 错误。
@@ -106,7 +110,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.54.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.54.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.55.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.55.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -139,6 +143,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.54.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.54.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.55.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.55.0-win-x64
 ```

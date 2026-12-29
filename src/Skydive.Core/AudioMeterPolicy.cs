@@ -263,6 +263,218 @@ public readonly record struct InkBoundsRect(double X, double Y, double Width, do
 /// </summary>
 public static class InkTextLayout
 {
+    public const double DefaultInkPlatterAvoidanceGapPx = 12.0;
+
+    /// <summary>
+    /// Pure deterministic placement resolver that shifts an ephemeral desktop <c>ink text1</c> pill cleanly
+    /// below (or above / right / left / horizontal sibling slot / min-overlap fallback) overlapping active
+    /// desktop answer-card platters, already-committed ephemeral pills, and floating canvases, clamped inside
+    /// <paramref name="safePictureRect"/> (<c>MONITORINFO.rcWork</c> in picture coordinates) and picture bounds
+    /// (aligned 1:1 with macOS PR #151 <c>resolvePlatterAvoidingText1Anchor</c>).
+    /// When <paramref name="preferredExistingAnchor"/> is supplied for a growing in-flight streaming pill,
+    /// preserves its current side and anchor while it remains overlap-free and inside <paramref name="safePictureRect"/>.
+    /// </summary>
+    public static OverlayPoint ResolvePlatterAvoidingText1Anchor(
+        OverlayPoint requestedAnchor,
+        double pillWidth,
+        double pillHeight,
+        IReadOnlyList<OverlayRect> platterRects,
+        IReadOnlyList<OverlayRect>? additionalObstacleRects = null,
+        OverlayPoint? preferredExistingAnchor = null,
+        OverlayRect? safePictureRect = null,
+        double pictureWidth = 1280.0,
+        double pictureHeight = 720.0,
+        double gap = DefaultInkPlatterAvoidanceGapPx,
+        IReadOnlyList<OverlayRect>? forbiddenCanvasRects = null)
+    {
+        if (platterRects is null || platterRects.Count == 0 ||
+            !double.IsFinite(requestedAnchor.X) || !double.IsFinite(requestedAnchor.Y) ||
+            !double.IsFinite(pictureWidth) || !double.IsFinite(pictureHeight) ||
+            pictureWidth <= 0 || pictureHeight <= 0)
+        {
+            return requestedAnchor;
+        }
+
+        var safeRect = safePictureRect is { Width: > 0, Height: > 0 } sr
+            ? sr
+            : new OverlayRect(0, 0, pictureWidth, pictureHeight);
+        double w = Math.Max(24.0, Math.Min(double.IsFinite(pillWidth) ? pillWidth : 24.0, Math.Max(24.0, safeRect.Width)));
+        double h = Math.Max(16.0, Math.Min(double.IsFinite(pillHeight) ? pillHeight : 16.0, Math.Max(16.0, safeRect.Height)));
+        var initialRect = new OverlayRect(requestedAnchor.X, requestedAnchor.Y, w, h);
+        const double pad = 2.0;
+
+        static bool IntersectsPadded(OverlayRect a, OverlayRect b, double padding) =>
+            a.Left < b.Right + padding && a.Right > b.Left - padding &&
+            a.Top < b.Bottom + padding && a.Bottom > b.Top - padding;
+
+        var initialCollisions = new List<OverlayRect>();
+        foreach (var p in platterRects)
+        {
+            if (IntersectsPadded(initialRect, p, pad))
+                initialCollisions.Add(p);
+        }
+        if (initialCollisions.Count == 0)
+            return requestedAnchor;
+
+        int extraCount = (additionalObstacleRects?.Count ?? 0) + (forbiddenCanvasRects?.Count ?? 0);
+        var allObstacles = new List<OverlayRect>(platterRects.Count + extraCount);
+        allObstacles.AddRange(platterRects);
+        if (additionalObstacleRects is not null)
+            allObstacles.AddRange(additionalObstacleRects);
+        if (forbiddenCanvasRects is not null)
+            allObstacles.AddRange(forbiddenCanvasRects);
+
+        List<OverlayRect> OverlappingObstacles(OverlayRect rect)
+        {
+            var hits = new List<OverlayRect>();
+            foreach (var o in allObstacles)
+            {
+                if (IntersectsPadded(rect, o, pad))
+                    hits.Add(o);
+            }
+            return hits;
+        }
+
+        double minSafeX = Math.Max(0.0, safeRect.Left);
+        double maxSafeX = Math.Max(minSafeX, Math.Min(pictureWidth, safeRect.Right) - w);
+        double minSafeY = Math.Max(0.0, safeRect.Top);
+        double maxSafeY = Math.Max(minSafeY, Math.Min(pictureHeight, safeRect.Bottom) - h);
+        double clampedX = Math.Min(Math.Max(requestedAnchor.X, minSafeX), maxSafeX);
+        double clampedY = Math.Min(Math.Max(requestedAnchor.Y, minSafeY), maxSafeY);
+
+        OverlayPoint ClampPoint(double x, double y) =>
+            new(Math.Min(Math.Max(x, 0.0), pictureWidth), Math.Min(Math.Max(y, 0.0), pictureHeight));
+
+        if (preferredExistingAnchor is { } existing &&
+            double.IsFinite(existing.X) && double.IsFinite(existing.Y) &&
+            existing.X >= minSafeX - 0.5 && existing.X <= maxSafeX + 0.5 &&
+            existing.Y >= minSafeY - 0.5 && existing.Y <= maxSafeY + 0.5)
+        {
+            var existingRect = new OverlayRect(existing.X, existing.Y, w, h);
+            if (OverlappingObstacles(existingRect).Count == 0)
+                return ClampPoint(existing.X, existing.Y);
+        }
+
+        double unionLeft = initialCollisions[0].Left;
+        double unionTop = initialCollisions[0].Top;
+        double unionRight = initialCollisions[0].Right;
+        double unionBottom = initialCollisions[0].Bottom;
+        for (int i = 1; i < initialCollisions.Count; i++)
+        {
+            unionLeft = Math.Min(unionLeft, initialCollisions[i].Left);
+            unionTop = Math.Min(unionTop, initialCollisions[i].Top);
+            unionRight = Math.Max(unionRight, initialCollisions[i].Right);
+            unionBottom = Math.Max(unionBottom, initialCollisions[i].Bottom);
+        }
+        int maxSteps = Math.Max(1, allObstacles.Count + 1);
+
+        // 1. Below the active answer card cluster (stepping past prior relocated pills / canvases).
+        double belowY = unionBottom + gap;
+        for (int step = 0; step < maxSteps && belowY <= maxSafeY; step++)
+        {
+            var hits = OverlappingObstacles(new OverlayRect(clampedX, belowY, w, h));
+            if (hits.Count == 0)
+                return ClampPoint(clampedX, belowY);
+            double nextMaxY = hits.Max(static r => r.Bottom);
+            if (nextMaxY + gap > belowY)
+                belowY = nextMaxY + gap;
+            else
+                break;
+        }
+
+        // 2. Above the answer card cluster when below overflows safePictureRect / taskbar.
+        double aboveY = unionTop - gap - h;
+        for (int step = 0; step < maxSteps && aboveY >= minSafeY; step++)
+        {
+            var hits = OverlappingObstacles(new OverlayRect(clampedX, aboveY, w, h));
+            if (hits.Count == 0)
+                return ClampPoint(clampedX, aboveY);
+            double nextMinY = hits.Min(static r => r.Top);
+            if (nextMinY - gap - h < aboveY)
+                aboveY = nextMinY - gap - h;
+            else
+                break;
+        }
+
+        // 3. Right or left of a tall platter when space exists inside safePictureRect.
+        double rightX = unionRight + gap;
+        if (rightX <= maxSafeX && OverlappingObstacles(new OverlayRect(rightX, clampedY, w, h)).Count == 0)
+            return ClampPoint(rightX, clampedY);
+
+        double leftX = unionLeft - gap - w;
+        if (leftX >= minSafeX && OverlappingObstacles(new OverlayRect(leftX, clampedY, w, h)).Count == 0)
+            return ClampPoint(leftX, clampedY);
+
+        // 4. Probe horizontal sibling slots along bottom / top rows around colliding obstacles.
+        OverlayPoint? FirstFreeHorizontalSlot(double rowY)
+        {
+            var initialHits = OverlappingObstacles(new OverlayRect(clampedX, rowY, w, h));
+            if (initialHits.Count == 0)
+                return new OverlayPoint(clampedX, rowY);
+
+            double candidateRight = initialHits.Max(static r => r.Right) + gap;
+            for (int step = 0; step < maxSteps && candidateRight <= maxSafeX; step++)
+            {
+                var hits = OverlappingObstacles(new OverlayRect(candidateRight, rowY, w, h));
+                if (hits.Count == 0)
+                    return new OverlayPoint(candidateRight, rowY);
+                double nextRight = hits.Max(static r => r.Right) + gap;
+                if (nextRight <= candidateRight)
+                    break;
+                candidateRight = nextRight;
+            }
+
+            double candidateLeft = initialHits.Min(static r => r.Left) - gap - w;
+            for (int step = 0; step < maxSteps && candidateLeft >= minSafeX; step++)
+            {
+                var hits = OverlappingObstacles(new OverlayRect(candidateLeft, rowY, w, h));
+                if (hits.Count == 0)
+                    return new OverlayPoint(candidateLeft, rowY);
+                double nextLeft = hits.Min(static r => r.Left) - gap - w;
+                if (nextLeft >= candidateLeft)
+                    break;
+                candidateLeft = nextLeft;
+            }
+
+            return null;
+        }
+
+        double bottomRowY = unionBottom + gap <= maxSafeY ? unionBottom + gap : maxSafeY;
+        double topRowY = unionTop - gap - h >= minSafeY ? unionTop - gap - h : minSafeY;
+        if (FirstFreeHorizontalSlot(bottomRowY) is { } bottomSlot)
+            return ClampPoint(bottomSlot.X, bottomSlot.Y);
+        if (FirstFreeHorizontalSlot(topRowY) is { } topSlot)
+            return ClampPoint(topSlot.X, topSlot.Y);
+
+        // 5. Last resort: pick bottom vs top minimizing overlap against platters (+ forbidden canvases), then all obstacles.
+        double OverlapScore(double ox, double oy, IEnumerable<OverlayRect> rects)
+        {
+            double total = 0.0;
+            double rRight = ox + w;
+            double rBottom = oy + h;
+            foreach (var r in rects)
+            {
+                double iw = Math.Min(rRight, r.Right) - Math.Max(ox, r.Left);
+                double ih = Math.Min(rBottom, r.Bottom) - Math.Max(oy, r.Top);
+                if (iw > 0 && ih > 0)
+                    total += iw * ih;
+            }
+            return total;
+        }
+
+        var primaryObstacles = forbiddenCanvasRects is { Count: > 0 }
+            ? platterRects.Concat(forbiddenCanvasRects)
+            : (IEnumerable<OverlayRect>)platterRects;
+        double bottomPrimary = OverlapScore(clampedX, bottomRowY, primaryObstacles);
+        double topPrimary = OverlapScore(clampedX, topRowY, primaryObstacles);
+        if (Math.Abs(bottomPrimary - topPrimary) > 0.5)
+            return ClampPoint(clampedX, bottomPrimary < topPrimary ? bottomRowY : topRowY);
+
+        double bottomAll = OverlapScore(clampedX, bottomRowY, allObstacles);
+        double topAll = OverlapScore(clampedX, topRowY, allObstacles);
+        return ClampPoint(clampedX, bottomAll <= topAll ? bottomRowY : topRowY);
+    }
+
     public static InkBoundsRect EstimatePictureBounds(
         double anchorX,
         double anchorY,

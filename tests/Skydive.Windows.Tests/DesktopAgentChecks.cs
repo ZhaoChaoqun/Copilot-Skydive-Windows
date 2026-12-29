@@ -2241,10 +2241,10 @@ internal static class DesktopAgentChecks
 
             // 25a. Atomic platter hover-close removes platter + contained desktop label + contained ink text1,
             //      while preserving standalone label AND label protected by a surviving overlapping platter!
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 140,210:Ink in A"), frame129, ct);
             await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 100,100,420,280 id card_a"), frame129, ct);
             await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 320,100,620,280 id card_b"), frame129, ct);
             await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("label 140,140 id=lbl_a : Inside A only"), frame129, ct);
-            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 140,210:Ink in A"), frame129, ct);
             await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("label 350,140 id=lbl_shared : Shared A+B"), frame129, ct);
             await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("label 700,140 id=lbl_free : Standalone"), frame129, ct);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
@@ -2312,13 +2312,13 @@ internal static class DesktopAgentChecks
 
             // 25c. R1 P1 #7 & #9: Closing a platter that contains a streaming preview displacing a stashed formal label
             //      removes BOTH and ensures neither CancelStreamingInkText1 nor a late FinalizeStreamingInkText1Async resurrects them!
-            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 100,400,460,580 id card_stash"), frame129, ct);
             await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 16 140,450:Stashed Formal"), frame129, ct);
             Guid streamStashId = Guid.NewGuid();
             bool projected = overlay129.ProjectStreamingInkText1(
                 streamStashId,
                 new PartialInkText1Preview("white", 16, 140, 450, "Streaming over stashed"),
                 frame129);
+            await overlay129.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("platter 100,400,460,580 id card_stash"), frame129, ct);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
 
             bool closedStashPlatter = overlay129.RemovePlatterAndContainedLabels("card_stash", 101);
@@ -2605,7 +2605,6 @@ internal static class DesktopAgentChecks
               !canvas.GetVisiblePlatterIds().Contains("card_a") && canvas.GetVisibleLabelIds().Contains("joint"),
             "Explicit ID takeover and overlapping cards are pruned together without deleting shared labels");
 
-        await Draw("platter 100,390,480,590 id old");
         var priorId = Guid.NewGuid();
         var partialId = Guid.NewGuid();
         var preview = new PartialInkText1Preview("white", 16, 150, 440, "Prior");
@@ -2615,6 +2614,7 @@ internal static class DesktopAgentChecks
         bool started = overlay.ProjectStreamingInkText1(priorId, preview, frame);
         var committed = await overlay.FinalizeStreamingInkText1Async(priorId, final, frame, ct);
         bool stashed = overlay.ProjectStreamingInkText1(partialId, preview with { Text = "Partial" }, frame);
+        await Draw("platter 100,390,480,590 id old");
         await Draw("platter 100,390,490,600 id new");
         bool latePreview = overlay.ProjectStreamingInkText1(partialId, preview, frame);
         var late = await overlay.FinalizeStreamingInkText1Async(partialId, final, frame, ct);
@@ -3515,6 +3515,80 @@ internal static class DesktopAgentChecks
             Check(fullClampedOk && workClampedOk && contentsAligned && !moveMissing.Ok && reopenPreserved &&
                   zeroAlphaVisiblePolyline && movedLabelSurvived && stayedOnDisplayA && crossScaleThresholdOk,
                 $"v1.54 #149: HiDPI canvas 2-arg move clamps to frame & rcWork taskbar, translates shapes+ink+unnamed label picture coords, preserves size/title on reopen, validates+clamps cross-display resize on owner display scale, and preserves zero-alpha stroke (zeroAlpha={zeroAlphaVisiblePolyline}, movedLabel={movedLabelSurvived}, stayA={stayedOnDisplayA}, crossScale={crossScaleThresholdOk})");
+        }
+
+        // v1.55 (#151): Live WPF ephemeral desktop `ink text1` platter avoidance across all 3 paths
+        // (direct non-streaming, streaming preview growth, streaming finalize), multi-pill stacking,
+        // taskbar flip-above, floating-canvas exclusion, and strict exclusion of regular labels & named pills.
+        {
+            using var v155Overlay = new OverlayPresenter();
+            v155Overlay.SetActiveDisplay(303);
+            v155Overlay.SetActiveExternalAppPid(4501);
+            var frame155 = new CapturedFrame(
+                157, DateTimeOffset.UtcNow, CreateSolidJpeg(1280, 720, 20, 24, 30),
+                1280, 720, new PixelRect(0, 0, 1280, 720), 303, 3001, "Notepad", "V155");
+
+            await v155Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("platter 200,150,600,330 id card1"), frame155, CancellationToken.None);
+            // Regular label and persistent named ink text1 MUST remain inside the platter (no relocation).
+            await v155Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("label 240,190 id=card_lbl : Card body"), frame155, CancellationToken.None);
+            await v155Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink text1 white 16 240,230 id=pinned_note : Pinned inside"), frame155, CancellationToken.None);
+
+            // Direct non-streaming ephemeral desktop ink text1 overlapping card1 shifts cleanly below (Y = 342) and syncs InkLayer!
+            await v155Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink text1 white 16 240,200:First reply"), frame155, CancellationToken.None);
+            // Second ephemeral desktop ink text1 at same requested coords stacks cleanly below first pill!
+            await v155Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink text1 white 16 240,200:Second reply"), frame155, CancellationToken.None);
+
+            // Streaming ephemeral ink text1 growing from 2 chars -> long sentence -> Final stays stable below second pill (no side flip)!
+            Guid sid = Guid.NewGuid();
+            bool s1 = v155Overlay.ProjectStreamingInkText1(sid, new PartialInkText1Preview("white", 16, 240, 200, "OK"), frame155);
+            double streamY1 = v155Overlay.InkLayer.Texts.First(t => t.Id == sid).AnchorY;
+            bool s2 = v155Overlay.ProjectStreamingInkText1(sid, new PartialInkText1Preview("white", 16, 240, 200, "OK, opening contacts and filtering now"), frame155);
+            double streamY2 = v155Overlay.InkLayer.Texts.First(t => t.Id == sid).AnchorY;
+            var finRes = await v155Overlay.FinalizeStreamingInkText1Async(
+                sid, SkydiveWireProtocol.ParseLine("ink text1 white 16 240,200:OK, opening contacts and filtering now"), frame155, CancellationToken.None);
+            double finalY = v155Overlay.InkLayer.Texts.First(t => t.Id == sid).AnchorY;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var win155 = v155Overlay.CanvasWindowForTesting!;
+            var deskLabels = win155.GetVisibleDesktopLabelDescriptorsForTesting();
+            var regularLbl = deskLabels.FirstOrDefault(l => l.Id == "card_lbl");
+            var pinnedLbl = deskLabels.FirstOrDefault(l => l.Id == "pinned_note");
+            var inkTexts = v155Overlay.InkLayer.Texts.OrderBy(t => t.AnchorY).ToArray();
+            bool stackedBelowCard = inkTexts.Length == 3 &&
+                                    inkTexts[0].AnchorY >= 340.0 &&
+                                    inkTexts[1].AnchorY > inkTexts[0].AnchorY + 20.0 &&
+                                    inkTexts[2].AnchorY > inkTexts[1].AnchorY + 20.0 &&
+                                    s1 && s2 && finRes.Ok &&
+                                    Math.Abs(streamY1 - streamY2) <= 0.5 &&
+                                    Math.Abs(streamY2 - finalY) <= 0.5 &&
+                                    regularLbl is not null && regularLbl.AnchorY < 250.0 &&
+                                    pinnedLbl is not null && pinnedLbl.AnchorY < 280.0;
+
+            // Cross-app PID isolation: platter owned by PID 4501 must NOT relocate PID 9999's ephemeral pill!
+            v155Overlay.SetActiveExternalAppPid(9999);
+            await v155Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink text1 white 16 240,200:Other app pill"), frame155, CancellationToken.None);
+            var otherAppText = v155Overlay.InkLayer.Texts.FirstOrDefault(t => t.Text == "Other app pill");
+            bool crossPidIsolated = otherAppText is not null && Math.Abs(otherAppText.AnchorY - 200.0) <= 0.5;
+
+            // Floating canvas below platter + taskbar bottom edge flips pill cleanly ABOVE platter without attaching to canvas!
+            v155Overlay.SetActiveExternalAppPid(4501);
+            await v155Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("canvas open blocker \"Blocker\" 180,335,640,700"), frame155, CancellationToken.None);
+            await v155Overlay.ApplyOverlayAsync(
+                SkydiveWireProtocol.ParseLine("ink text1 white 16 240,200:Above card pill"), frame155, CancellationToken.None);
+            var aboveText = v155Overlay.InkLayer.Texts.FirstOrDefault(t => t.Text == "Above card pill");
+            bool flippedAboveAndDesktop = aboveText is not null &&
+                                          aboveText.CanvasId is null &&
+                                          aboveText.AnchorY < 150.0;
+
+            Check(stackedBelowCard && crossPidIsolated && flippedAboveAndDesktop,
+                $"v1.55 #151: live WPF ephemeral ink text1 avoids active platters across direct/streaming/finalize paths, stacks without collision, isolates PIDs, preserves regular/named labels, and avoids floating canvases (stacked={stackedBelowCard}, crossPid={crossPidIsolated}, above={flippedAboveAndDesktop})");
         }
     }
 

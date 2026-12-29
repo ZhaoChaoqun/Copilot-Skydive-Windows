@@ -879,13 +879,25 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 return false;
 
             int? ownerPid = prior is not null ? prior.OwnerPid : isDesktopScoped ? ResolveDesktopOwnerPid() : null;
+            string canonicalId = InkTextRecord.FormatSyncId(streamingId);
+            double resolvedX = preview.X;
+            double resolvedY = preview.Y;
+            if (isDesktopScoped && string.IsNullOrWhiteSpace(preview.Id))
+            {
+                var preferred = prior is not null ? new OverlayPoint(prior.AnchorX, prior.AnchorY) : (OverlayPoint?)null;
+                (resolvedX, resolvedY, _) = ResolveEphemeralDesktopInkText1AnchorOnUi(
+                    canvas, preview.X, preview.Y, preview.Text, preview.Size, ownerPid, map, preferred, canonicalId);
+            }
+            bool anchorRelocated = prior is not null &&
+                                   Math.Sqrt(Math.Pow(resolvedX - prior.AnchorX, 2) + Math.Pow(resolvedY - prior.AnchorY, 2)) > 0.5;
+
             InkTextRecord entry;
             try
             {
                 entry = _inkLayer.BeginOrUpdateStreamingText1(
                     id: streamingId,
-                    x: preview.X,
-                    y: preview.Y,
+                    x: resolvedX,
+                    y: resolvedY,
                     text: preview.Text,
                     color: preview.Color,
                     size: preview.Size,
@@ -900,10 +912,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             }
             _streamingClearEpochById[streamingId] = currentClearEpoch;
 
-            string canonicalId = InkTextRecord.FormatSyncId(streamingId);
             var syntheticAction = new LabelAction(
-                X: preview.X,
-                Y: preview.Y,
+                X: resolvedX,
+                Y: resolvedY,
                 Text: preview.Text,
                 Color: preview.Color,
                 Style: null,
@@ -917,7 +928,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 BackgroundEnabled: !string.Equals(preview.Background, "off", StringComparison.OrdinalIgnoreCase),
                 ExplicitBackground: !string.IsNullOrWhiteSpace(preview.Background) && !string.Equals(preview.Background, "off", StringComparison.OrdinalIgnoreCase));
 
-            ApplyLabelOnUi(syntheticAction, map, activeFrame, entry);
+            ApplyLabelOnUi(syntheticAction, map, activeFrame, entry, skipAnchorAvoidance: true, anchorRelocated: anchorRelocated);
             return true;
         }
 
@@ -971,18 +982,29 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             // If this streaming preview was already dismissed or cancelled (e.g. via platter close, hover ×,
             // CancelStreamingInkText1, or desktop clear-all) before Final ran, it is no longer an active streaming
             // entry in InkLayerEngine — NEVER resurrect it!
-            if (!_inkLayer.Texts.Any(t => t.Id == streamingId && t.IsStreaming))
+            var liveStream = _inkLayer.Texts.FirstOrDefault(t => t.Id == streamingId && t.IsStreaming);
+            if (liveStream is null)
             {
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "ink_text1", id = canonicalId, skipped = "dismissed_by_user" }));
             }
+
+            double resolvedX = label.X;
+            double resolvedY = label.Y;
+            if (isDesktopScoped && string.IsNullOrWhiteSpace(liveStream.PersistentName))
+            {
+                (resolvedX, resolvedY, _) = ResolveEphemeralDesktopInkText1AnchorOnUi(
+                    canvas, label.X, label.Y, label.Text, label.Size, liveStream.OwnerPid, map,
+                    new OverlayPoint(liveStream.AnchorX, liveStream.AnchorY), canonicalId);
+            }
+            bool anchorRelocated = Math.Sqrt(Math.Pow(resolvedX - liveStream.AnchorX, 2) + Math.Pow(resolvedY - liveStream.AnchorY, 2)) > 0.5;
 
             InkTextRecord committed;
             try
             {
                 committed = _inkLayer.FinalizeStreamingText1(
                     id: streamingId,
-                    x: label.X,
-                    y: label.Y,
+                    x: resolvedX,
+                    y: resolvedY,
                     text: label.Text,
                     color: label.Color,
                     size: label.Size,
@@ -995,8 +1017,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 return ToolExecutionResult.Failure("ink_text1.finalize_failed", ex.Message);
             }
 
-            var finalizedLabel = label with { Id = canonicalId, CanvasId = effectiveCanvasId };
-            return ApplyLabelOnUi(finalizedLabel, map, activeFrame, committed);
+            var finalizedLabel = label with { X = resolvedX, Y = resolvedY, Id = canonicalId, CanvasId = effectiveCanvasId };
+            return ApplyLabelOnUi(finalizedLabel, map, activeFrame, committed, skipAnchorAvoidance: true, anchorRelocated: anchorRelocated);
         }, ct).ConfigureAwait(false);
     }
 
@@ -1762,11 +1784,100 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         }
     }
 
+    private (double X, double Y, bool Relocated) ResolveEphemeralDesktopInkText1AnchorOnUi(
+        DesktopCanvasWindow canvas,
+        double rawX,
+        double rawY,
+        string text,
+        double? size,
+        int? ownerPid,
+        ScreenshotMap? map,
+        OverlayPoint? preferredExistingAnchor,
+        string? excludeLabelId)
+    {
+        double picW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : _inkLayer.PictureSize.Width;
+        double picH = map is { ImageHeight: > 0 } pmh ? pmh.ImageHeight : _inkLayer.PictureSize.Height;
+        if (picW <= 0 || picH <= 0 || !double.IsFinite(rawX) || !double.IsFinite(rawY))
+            return (rawX, rawY, false);
+
+        double reqX = (rawX >= 0 && rawX <= 1 && (rawX is > 0 and < 1)) ? rawX * picW : rawX;
+        double reqY = (rawY >= 0 && rawY <= 1 && (rawY is > 0 and < 1)) ? rawY * picH : rawY;
+        if (reqX < 0 || reqY < 0 || reqX > picW || reqY > picH)
+            return (rawX, rawY, false);
+
+        var physPlatters = canvas.GetActiveDesktopPlatterRectsPhysicalOnUi(ownerPid);
+        if (physPlatters.Count == 0)
+            return (rawX, rawY, false);
+
+        var platterPicRects = new List<OverlayRect>(physPlatters.Count);
+        foreach (var r in physPlatters)
+        {
+            var u = UnmapPhysicalRect(r.Left, r.Top, r.Width, r.Height, map);
+            if (u.W > 0 && u.H > 0)
+                platterPicRects.Add(new OverlayRect(u.X, u.Y, u.W, u.H));
+        }
+        if (platterPicRects.Count == 0)
+            return (rawX, rawY, false);
+
+        var physCanvases = canvas.GetActiveDisplayCanvasRectsPhysicalOnUi();
+        List<OverlayRect>? canvasPicRects = null;
+        if (physCanvases.Count > 0)
+        {
+            canvasPicRects = new List<OverlayRect>(physCanvases.Count);
+            foreach (var c in physCanvases)
+            {
+                var u = UnmapPhysicalRect(c.Left, c.Top, c.Width, c.Height, map);
+                if (u.W > 0 && u.H > 0)
+                    canvasPicRects.Add(new OverlayRect(u.X, u.Y, u.W, u.H));
+            }
+        }
+
+        var otherEphemeralRects = canvas.GetCommittedEphemeralDesktopInkTextRectsPictureOnUi(ownerPid, excludeLabelId);
+
+        OverlayRect? frameDesktopBounds = map is { DesktopWidth: > 0, DesktopHeight: > 0 } dm
+            ? new OverlayRect(dm.DesktopLeft, dm.DesktopTop, dm.DesktopWidth, dm.DesktopHeight)
+            : null;
+        var safePhys = canvas.ResolveSafeDesktopBoundsPhysicalOnUi(frameDesktopBounds);
+        var safeUnmapped = UnmapPhysicalRect(safePhys.Left, safePhys.Top, safePhys.Width, safePhys.Height, map);
+        const double margin = 8.0;
+        double safeMinX = Math.Clamp(safeUnmapped.X + margin, 0.0, picW);
+        double safeMinY = Math.Clamp(safeUnmapped.Y + margin, 0.0, picH);
+        double safeMaxX = Math.Clamp(safeUnmapped.X + safeUnmapped.W - margin, safeMinX, picW);
+        double safeMaxY = Math.Clamp(safeUnmapped.Y + safeUnmapped.H - margin, safeMinY, picH);
+        var safePicRect = (safeMaxX - safeMinX >= 48.0 && safeMaxY - safeMinY >= 24.0)
+            ? new OverlayRect(safeMinX, safeMinY, safeMaxX - safeMinX, safeMaxY - safeMinY)
+            : new OverlayRect(margin, margin, Math.Max(1.0, picW - margin * 2.0), Math.Max(1.0, picH - margin * 2.0));
+
+        string probeText = string.IsNullOrWhiteSpace(text) ? "…" : text;
+        var est = InkTextLayout.EstimatePictureBounds(reqX, reqY, probeText, size, backgroundEnabled: true, picW);
+        double resolvedFont = Math.Max(11.0, size ?? 17.0);
+        double pillW = Math.Max(est.Width, resolvedFont * 3.0);
+        double pillH = Math.Max(est.Height, resolvedFont * 1.35 + 4.0);
+
+        var adjusted = InkTextLayout.ResolvePlatterAvoidingText1Anchor(
+            new OverlayPoint(reqX, reqY),
+            pillW,
+            pillH,
+            platterPicRects,
+            additionalObstacleRects: otherEphemeralRects,
+            preferredExistingAnchor: preferredExistingAnchor,
+            safePictureRect: safePicRect,
+            pictureWidth: picW,
+            pictureHeight: picH,
+            gap: InkTextLayout.DefaultInkPlatterAvoidanceGapPx,
+            forbiddenCanvasRects: canvasPicRects);
+
+        bool relocated = Math.Sqrt(Math.Pow(adjusted.X - reqX, 2) + Math.Pow(adjusted.Y - reqY, 2)) > 0.5;
+        return relocated ? (adjusted.X, adjusted.Y, true) : (rawX, rawY, false);
+    }
+
     private ToolExecutionResult ApplyLabelOnUi(
         LabelAction label,
         ScreenshotMap? map,
         CapturedFrame? activeFrame,
-        InkTextRecord? stream = null)
+        InkTextRecord? stream = null,
+        bool skipAnchorAvoidance = false,
+        bool anchorRelocated = false)
     {
         var canvas = EnsureCanvasOnUi();
         var dpi = VisualTreeHelper.GetDpi(canvas);
@@ -1787,6 +1898,52 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         bool isStreaming = stream?.IsStreaming == true;
         string? persistentName = !label.IsInkText ? null : stream is null ? label.Id : stream.PersistentName;
 
+        double effectiveRawX = label.X;
+        double effectiveRawY = label.Y;
+        string? effectiveLabelId = label.Id;
+        Guid? effectiveInkId = stream?.Id;
+
+        if (label.IsInkText && stream is null)
+        {
+            if (!skipAnchorAvoidance && !targetCanvasPresent && string.IsNullOrWhiteSpace(persistentName))
+            {
+                (effectiveRawX, effectiveRawY, bool moved) = ResolveEphemeralDesktopInkText1AnchorOnUi(
+                    canvas, label.X, label.Y, label.Text, label.Size, attachedPid, map,
+                    preferredExistingAnchor: null, excludeLabelId: null);
+                if (moved)
+                {
+                    pos = MapPoint(effectiveRawX, effectiveRawY, map);
+                    anchorRelocated = true;
+                }
+            }
+
+            // Keep direct non-streaming desktop `ink text1` synchronized in InkLayerEngine so subsequent
+            // avoidance, clear, and platter-close operations see identical state across both stores.
+            if (!targetCanvasPresent && string.IsNullOrWhiteSpace(persistentName))
+            {
+                try
+                {
+                    var formal = _inkLayer.CommitFormalText1(
+                        x: effectiveRawX,
+                        y: effectiveRawY,
+                        text: label.Text,
+                        color: label.Color,
+                        size: label.Size,
+                        explicitCanvasId: null,
+                        explicitBackground: label.Background,
+                        ownerPid: attachedPid,
+                        persistentName: null);
+                    effectiveInkId = formal.Id;
+                    if (string.IsNullOrWhiteSpace(effectiveLabelId))
+                        effectiveLabelId = formal.SyncId;
+                }
+                catch (AssistantException)
+                {
+                    // Preserve existing permissive behavior for out-of-range synthetic test coordinates.
+                }
+            }
+        }
+
         double? resolvedSize = label.Size;
         if (label.HasExplicitPixelSize && label.Size is { } rawPxSize && map is { ImageWidth: > 0, DesktopWidth: > 0 } m)
         {
@@ -1800,8 +1957,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
         double picW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : 1280.0;
         double picH = map is { ImageHeight: > 0 } pmh ? pmh.ImageHeight : 720.0;
-        double picX = (label.X >= 0 && label.X <= 1 && (label.X is > 0 and < 1)) ? label.X * picW : label.X;
-        double picY = (label.Y >= 0 && label.Y <= 1 && (label.Y is > 0 and < 1)) ? label.Y * picH : label.Y;
+        double picX = (effectiveRawX >= 0 && effectiveRawX <= 1 && (effectiveRawX is > 0 and < 1)) ? effectiveRawX * picW : effectiveRawX;
+        double picY = (effectiveRawY >= 0 && effectiveRawY <= 1 && (effectiveRawY is > 0 and < 1)) ? effectiveRawY * picH : effectiveRawY;
         double picFont = label.Size ?? 17.0;
 
         string? resolvedColor = label.Color;
@@ -1814,8 +1971,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             bgEnabled = bg.Enabled;
             resolvedBg = bg.Enabled ? bg.Color : "off";
             autoContrast = bgEnabled && !bg.Explicit;
-            string? cacheKey = string.IsNullOrWhiteSpace(label.Id) ? null : label.Id.Trim();
-            if (autoContrast && cacheKey is not null &&
+            string? cacheKey = string.IsNullOrWhiteSpace(effectiveLabelId) ? null : effectiveLabelId.Trim();
+            if (!anchorRelocated && autoContrast && cacheKey is not null &&
                 canvas.GetCachedInkContrast(cacheKey, persistentName, effectiveCanvasId, attachedPid) is { } cached)
             {
                 (resolvedColor, resolvedBg) = cached;
@@ -1834,10 +1991,10 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             else
             {
                 double nx = map is { ImageWidth: > 0 } mw
-                    ? (label.X <= 1.0 && label.X >= 0.0 && mw.ImageWidth > 1 && (label.X > 0 && label.X < 1) ? label.X : label.X / mw.ImageWidth)
+                    ? (effectiveRawX <= 1.0 && effectiveRawX >= 0.0 && mw.ImageWidth > 1 && (effectiveRawX > 0 && effectiveRawX < 1) ? effectiveRawX : effectiveRawX / mw.ImageWidth)
                     : 0.5;
                 double ny = map is { ImageHeight: > 0 } mh
-                    ? (label.Y <= 1.0 && label.Y >= 0.0 && mh.ImageHeight > 1 && (label.Y > 0 && label.Y < 1) ? label.Y : label.Y / mh.ImageHeight)
+                    ? (effectiveRawY <= 1.0 && effectiveRawY >= 0.0 && mh.ImageHeight > 1 && (effectiveRawY > 0 && effectiveRawY < 1) ? effectiveRawY : effectiveRawY / mh.ImageHeight)
                     : 0.5;
 
                 (resolvedColor, resolvedBg) = BackdropContrastResolver.ResolvePillContrast(
@@ -1856,6 +2013,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         {
             X = pos.X,
             Y = pos.Y,
+            Id = effectiveLabelId,
             Size = resolvedSize,
             Color = resolvedColor,
             Background = resolvedBg,
@@ -1877,7 +2035,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             isStreaming: isStreaming,
             persistentName: persistentName,
             hasAutoContrast: autoContrast,
-            inkId: stream?.Id);
+            inkId: effectiveInkId,
+            allowImplicitCanvasAttachment: false);
         return ToolExecutionResult.Success(JsonSerializer.Serialize(new
         {
             ok = true,

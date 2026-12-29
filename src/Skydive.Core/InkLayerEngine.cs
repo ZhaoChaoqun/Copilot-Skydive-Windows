@@ -523,7 +523,9 @@ public sealed class InkLayerEngine
         Guid? existingId = null,
         IReadOnlyList<OverlayRect>? canvasFrames = null,
         string? explicitCanvasId = null,
-        string? explicitBackground = null)
+        string? explicitBackground = null,
+        int? ownerPid = null,
+        string? persistentName = null)
     {
         lock (_gate)
         {
@@ -538,7 +540,9 @@ public sealed class InkLayerEngine
                 canvasFrames: canvasFrames,
                 explicitCanvasId: explicitCanvasId,
                 explicitBackground: explicitBackground,
-                state: state);
+                state: state,
+                ownerPid: ownerPid,
+                persistentName: persistentName);
         }
     }
 
@@ -1014,6 +1018,7 @@ public sealed class InkLayerEngine
         state.Texts.RemoveAll(existing =>
             existing.Id != resolvedId &&
             SameCanvasScope(existing, entry, canvasFrames, newCanvasIndex) &&
+            InkTextLayout.IsAttachmentVisible(existing.OwnerPid, ownerPid) &&
             (existing.PersistentName is { } name
                 ? string.Equals(name, persistentName, StringComparison.OrdinalIgnoreCase)
                 : existing.EstimatedPictureBounds(_pictureWidth).Intersects(newBounds)));

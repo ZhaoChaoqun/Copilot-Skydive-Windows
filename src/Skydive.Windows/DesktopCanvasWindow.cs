@@ -1251,7 +1251,8 @@ public sealed class DesktopCanvasWindow : Window
         bool isStreaming = false,
         string? persistentName = null,
         bool hasAutoContrast = false,
-        Guid? inkId = null) => RunOnUi(() =>
+        Guid? inkId = null,
+        bool allowImplicitCanvasAttachment = true) => RunOnUi(() =>
     {
         string id = AllocateId(action.Id, "label", ref _nextLabelSeq, candidate =>
         {
@@ -1261,7 +1262,7 @@ public sealed class DesktopCanvasWindow : Window
         });
         string? effectiveCanvasId = !string.IsNullOrWhiteSpace(action.CanvasId)
             ? action.CanvasId.Trim()
-            : (action.IsInkText ? FindEnclosingCanvasId(action.X, action.Y) : null);
+            : (allowImplicitCanvasAttachment && action.IsInkText ? FindEnclosingCanvasId(action.X, action.Y) : null);
         int? effectiveAttachedPid = effectiveCanvasId is null && attachedAppPid is > 0 && attachedAppPid != Environment.ProcessId
             ? attachedAppPid
             : null;
@@ -1778,6 +1779,59 @@ public sealed class DesktopCanvasWindow : Window
             ? new OverlayRect(left, top, right - left, bottom - top)
             : null;
     }
+
+    internal IReadOnlyList<OverlayRect> GetActiveDesktopPlatterRectsPhysicalOnUi(int? ownerPid) => RunOnUi(() =>
+    {
+        var result = new List<OverlayRect>();
+        foreach (var p in _platters)
+        {
+            if (p.CanvasId is not null || !MatchesActiveDisplay(p.DisplayHandle, null))
+                continue;
+            if (!InkTextLayout.IsAttachmentVisible(p.OwnerPid, ownerPid))
+                continue;
+            var rect = p.ScreenBounds;
+            if (rect.Width > 0 && rect.Height > 0)
+                result.Add(rect);
+        }
+        return (IReadOnlyList<OverlayRect>)result;
+    });
+
+    internal IReadOnlyList<OverlayRect> GetActiveDisplayCanvasRectsPhysicalOnUi() => RunOnUi(() =>
+    {
+        var result = new List<OverlayRect>();
+        foreach (var c in _canvases)
+        {
+            if (!MatchesActiveDisplay(c.DisplayHandle, null))
+                continue;
+            if (c.Width > 0 && c.Height > 0)
+                result.Add(new OverlayRect(c.X, c.Y, c.Width, c.Height));
+        }
+        return (IReadOnlyList<OverlayRect>)result;
+    });
+
+    internal IReadOnlyList<OverlayRect> GetCommittedEphemeralDesktopInkTextRectsPictureOnUi(int? ownerPid, string? excludeId) => RunOnUi(() =>
+    {
+        var result = new List<OverlayRect>();
+        foreach (var l in _labels)
+        {
+            if (!l.IsInkText || l.IsStreaming || l.CanvasId is not null || l.PersistentName is not null)
+                continue;
+            if (!MatchesActiveDisplay(l.DisplayHandle, null))
+                continue;
+            if (!string.IsNullOrEmpty(excludeId) && string.Equals(l.Id, excludeId, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!InkTextLayout.IsAttachmentVisible(l.AttachedAppPid, ownerPid))
+                continue;
+            var b = InkTextLayout.EstimatePictureBounds(
+                l.PictureX, l.PictureY, l.Text, l.PictureFontSize, l.BackgroundEnabled, l.PictureWidth);
+            if (b.Width > 0 && b.Height > 0)
+                result.Add(new OverlayRect(b.X, b.Y, b.Width, b.Height));
+        }
+        return (IReadOnlyList<OverlayRect>)result;
+    });
+
+    internal OverlayRect ResolveSafeDesktopBoundsPhysicalOnUi(OverlayRect? frameDesktopBounds) =>
+        RunOnUi(() => ResolveCanvasClampBoundsOnUi(_activeDisplayHandle != 0 ? _activeDisplayHandle : null, frameDesktopBounds));
 
     private OverlayRect ResolveCanvasClampBoundsOnUi(nint? targetDisplay, OverlayRect? frameDesktopBounds)
     {
