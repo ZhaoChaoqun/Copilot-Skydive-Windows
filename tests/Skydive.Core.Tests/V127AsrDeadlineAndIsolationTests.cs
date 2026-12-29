@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http;
+using System.Net.WebSockets;
 using System.Text;
+using System.Text.Json;
 using Skydive.Core;
 
 namespace Skydive.Core.Tests;
@@ -22,6 +24,11 @@ public static class V127AsrDeadlineAndIsolationTests
         await TestPerUtteranceDeadlineUnderContinuousSpeechAndStaleFinalDropAsync(check);
         await TestForegroundStrictTimeoutAndWatchdogAlignmentAsync(check);
         await TestExactPlusOneGenerationIsolationOnConsecutiveAcknowledgedTimeoutsAsync(check);
+        await TestManualPcmBoundariesAsync(check);
+        await TestQueuedManualPcmAsync(check);
+        await TestManualSetupOverflowAsync(check);
+        await TestManualWriteOrderAsync(check);
+        await TestManualPcmIsolationAsync(check);
         await TestUnacknowledgedTimeoutMandatoryIsolationEvenDuringCooldownAsync(check);
         await TestLateFailureAfterTimeoutSwallowedCleanlyAsync(check);
         await TestRound1RunAsyncLiveSocketRecoveryAndServerItemIdTimeoutMatchAsync(check);
@@ -191,6 +198,238 @@ public static class V127AsrDeadlineAndIsolationTests
             $"v1.27 PR114: 2 consecutive acknowledged timeouts advance exact +1 generation ({genBefore}->{genAfter}) & reconnectCount ({reconnectsAfter}) and drop stale gen-1 Finals");
     }
 
+    private static async Task TestManualPcmBoundariesAsync(Action<bool, string> check)
+    {
+        var telemetry = new RecordingTelemetry();
+        var sent = new List<string>();
+        var uploaded = new List<byte>();
+        int stops = 0;
+        using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+            telemetry: telemetry, outboundSenderOverride: json =>
+            {
+                using var doc = JsonDocument.Parse(json);
+                string type = doc.RootElement.GetProperty("type").GetString()!;
+                if (type == "session.update") return;
+                sent.Add(type);
+                if (type == "input_audio_buffer.append")
+                    uploaded.AddRange(doc.RootElement.GetProperty("audio").GetBytesFromBase64());
+            });
+        client.SpeechStopped += (_, _, _) => stops++;
+        await client.ConnectDirectAsync();
+        client.HandleServerEventJson("""{"type":"session.updated"}""");
+        byte[] chunk = new byte[1920];
+        Array.Fill(chunk, (byte)11);
+        await client.AppendAudioPcm16Async(chunk);
+        await client.AppendAudioPcm16Async(chunk);
+        await client.CommitAudioBufferAsync();
+        var drop = telemetry.Events.SingleOrDefault(e => e.Type == "voice.asr_pending_commit_dropped_empty");
+        check(sent.Count == 0 && stops == 0 && client.PendingAsrCommits.Count == 0 &&
+              drop?.Fields.Count == 3 && drop.Fields["buffered_bytes"] is 3840 &&
+              drop.Fields["min_commit_bytes"] is 4800 && drop.Fields["commit_reason"] is "manual",
+            "Manual 80 ms stays local; dropping it creates only count metadata, no deadline or speech-stop event");
+        await client.CommitAudioBufferAsync();
+        check(sent.Count == 0 && stops == 0 && client.PendingAsrCommits.Count == 0,
+            "An empty manual commit cannot reserve an ACK or start stall recovery");
+
+        Array.Fill(chunk, (byte)22);
+        await client.AppendAudioPcm16Async(chunk);
+        Array.Fill(chunk, (byte)33);
+        await client.AppendAudioPcm16Async(chunk);
+        bool stillLocal = sent.Count == 0;
+        Array.Fill(chunk, (byte)44);
+        await client.AppendAudioPcm16Async(chunk[..960]);
+        await client.CommitAudioBufferAsync();
+        bool exact = stillLocal && sent.SequenceEqual(["input_audio_buffer.append", "input_audio_buffer.commit"]) &&
+                     uploaded.SequenceEqual(Enumerable.Repeat((byte)22, 1920).Concat(Enumerable.Repeat((byte)33, 1920))
+                         .Concat(Enumerable.Repeat((byte)44, 960))) &&
+                     client.PendingAsrCommits is [{ CommitReason: "manual" }];
+        client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"manual-1"}""");
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"manual-1","transcript":"valid"}""");
+        await client.CommitAudioBufferAsync();
+        check(exact && client.PendingAsrCommits.Count == 0 && stops == 1 && sent.Count == 2,
+            "Manual 40+40+20 ms copies reusable frames and binds exactly one commit at 4800 bytes");
+
+        sent.Clear();
+        uploaded.Clear();
+        await client.AppendAudioPcm16Async(new byte[4798]);
+        await client.ClearAudioBufferAsync();
+        await client.AppendAudioPcm16Async(new byte[2]);
+        await client.CommitAudioBufferAsync();
+        await client.AppendAudioPcm16Async(chunk);
+        client.Muted = true;
+        client.Muted = false;
+        await client.AppendAudioPcm16Async(new byte[2880]);
+        await client.CommitAudioBufferAsync();
+        await client.AppendAudioPcm16Async(chunk);
+        await client.ConnectDirectAsync();
+        client.HandleServerEventJson("""{"type":"session.updated"}""");
+        await client.AppendAudioPcm16Async(new byte[2880]);
+        await client.CommitAudioBufferAsync();
+        check(uploaded.Count == 0 && !sent.Contains("input_audio_buffer.commit") && stops == 1,
+            "Clear, rapid mute and a new manual generation never carry a short prefix forward");
+    }
+
+    private static async Task TestQueuedManualPcmAsync(Action<bool, string> check)
+    {
+        var uploads = new List<byte>();
+        var finals = new List<string>();
+        int commits = 0;
+        using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+            outboundSenderOverride: json =>
+            {
+                using var doc = JsonDocument.Parse(json);
+                switch (doc.RootElement.GetProperty("type").GetString())
+                {
+                    case "input_audio_buffer.append": uploads.AddRange(doc.RootElement.GetProperty("audio").GetBytesFromBase64()); break;
+                    case "input_audio_buffer.commit": commits++; break;
+                }
+            });
+        client.CompletedTranscriptReceived += (_, text, _) => finals.Add(text);
+        await client.ConnectDirectAsync();
+        byte[] reused = new byte[1920];
+        try
+        {
+            for (int i = 0; i < 2; i++) await client.AppendAudioPcm16Async(reused);
+            await client.CommitAudioBufferAsync();
+            Array.Fill(reused, (byte)77);
+            for (int i = 0; i < 3; i++) await client.AppendAudioPcm16Async(reused);
+            await client.CommitAudioBufferAsync();
+            Array.Clear(reused);
+        }
+        catch (InvalidOperationException)
+        {
+            check(false, "Manual input arriving during session setup must remain local until ready");
+            return;
+        }
+        bool pending = uploads.Count == 0 && commits == 0 && client.PendingAsrCommits.Count == 0;
+        client.HandleServerEventJson("""{"type":"session.updated"}""");
+        client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"valid"}""");
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"unrelated","transcript":"wrong"}""");
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"valid","transcript":"keep"}""");
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"orphan","transcript":"drop"}""");
+        check(pending && uploads.SequenceEqual(Enumerable.Repeat((byte)77, 5760)) &&
+              commits == 1 && finals.SequenceEqual(["keep"]) && client.PendingAsrCommits.Count == 0,
+            "Queued manual 80 ms and 120 ms keep only the second phrase, one ACK and one owned Final");
+    }
+
+    private static async Task TestManualSetupOverflowAsync(Action<bool, string> check)
+    {
+        foreach (bool open in new[] { false, true })
+        {
+            var uploaded = new List<byte>();
+            int commits = 0;
+            using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+                outboundSenderOverride: json =>
+                {
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.TryGetProperty("audio", out var pcm))
+                        uploaded.AddRange(pcm.GetBytesFromBase64());
+                    if (doc.RootElement.GetProperty("type").GetString() == "input_audio_buffer.commit") commits++;
+                });
+            await client.ConnectDirectAsync();
+            await client.AppendAudioPcm16Async(new byte[120 * PersistentVoiceClient.ChunkBytes40ms]);
+            if (!open) await client.CommitAudioBufferAsync();
+            byte[] good = Enumerable.Repeat((byte)33, 4800).ToArray();
+            await client.AppendAudioPcm16Async(open ? new byte[960] : good);
+            client.HandleServerEventJson("""{"type":"session.updated"}""");
+            if (open)
+            {
+                await client.AppendAudioPcm16Async(new byte[4800]);
+                await client.CommitAudioBufferAsync();
+                await client.AppendAudioPcm16Async(good);
+            }
+            await client.CommitAudioBufferAsync();
+            check(commits == 1 && uploaded.SequenceEqual(good),
+                $"A manual setup overflow evicts whole phrases and never revives their suffix across Ready (open={open})");
+        }
+    }
+
+    private static async Task TestManualWriteOrderAsync(Action<bool, string> check)
+    {
+        foreach (string boundary in new[] { "commit", "clear", "mute", "stop", "cancel" })
+        {
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sent = new ConcurrentQueue<string>();
+            using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+                outboundSenderOverride: json =>
+                {
+                    using var doc = JsonDocument.Parse(json);
+                    string? type = doc.RootElement.GetProperty("type").GetString();
+                    if (type == "session.update") return;
+                    if (type == "input_audio_buffer.append" && entered.TrySetResult())
+                        resume.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                    sent.Enqueue(type!);
+                });
+            await client.ConnectDirectAsync();
+            client.HandleServerEventJson("""{"type":"session.updated"}""");
+            Task first = Task.Run(() => client.AppendAudioPcm16Async(new byte[4800]));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            using var cancel = new CancellationTokenSource();
+            var commit = client.CommitAudioBufferAsync(cancel.Token);
+            var clear = Task.CompletedTask;
+            switch (boundary)
+            {
+                case "clear": clear = client.ClearAudioBufferAsync(); break;
+                case "mute": client.Muted = true; client.Muted = false; break;
+                case "stop": await client.StopAsync(); break;
+                case "cancel": cancel.Cancel(); break;
+            }
+            bool waited = sent.IsEmpty && client.PendingAsrCommits.Count == 0;
+            resume.TrySetResult();
+            await Task.WhenAll(first, clear);
+            try { await commit; }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+            if (boundary == "mute")
+                await client.CommitAudioBufferAsync();
+            check(waited && sent.First() == "input_audio_buffer.append" &&
+                  sent.Count(m => m == "input_audio_buffer.commit") == (boundary == "commit" ? 1 : 0) &&
+                  sent.Count(m => m == "input_audio_buffer.clear") == (boundary is "mute" or "clear" ? 1 : 0) &&
+                  (boundary != "cancel" || client.ActiveConnectionGeneration is null),
+                $"Manual {boundary} preserves wire order and cannot commit a superseded in-flight append");
+        }
+    }
+
+    private static async Task TestManualPcmIsolationAsync(Action<bool, string> check)
+    {
+        foreach (string failOn in new[] { "append", "clear", "commit" })
+        {
+            bool failing = true;
+            int cleanWrites = 0;
+            using var client = new PersistentVoiceClient(HybridVadConfiguration.Default, AzureTurnDetectionMode.ManualCommit,
+                outboundSenderOverride: json =>
+                {
+                    using var doc = JsonDocument.Parse(json);
+                    string? type = doc.RootElement.GetProperty("type").GetString();
+                    if (failing && type == $"input_audio_buffer.{failOn}")
+                        throw new WebSocketException("Simulated manual transport failure");
+                    if (type == "input_audio_buffer.append" && doc.RootElement.GetProperty("audio").GetBytesFromBase64()[0] == 88)
+                        cleanWrites++;
+                });
+            await client.ConnectDirectAsync();
+            client.HandleServerEventJson("""{"type":"session.updated"}""");
+            bool failed = false;
+            try
+            {
+                await client.AppendAudioPcm16Async(new byte[4800]);
+                if (failOn == "clear") await client.ClearAudioBufferAsync();
+                if (failOn == "commit") await client.CommitAudioBufferAsync();
+            }
+            catch (WebSocketException) { failed = true; }
+            failing = false;
+            byte[] clean = Enumerable.Repeat((byte)88, 5760).ToArray();
+            try { await client.AppendAudioPcm16Async(clean); }
+            catch (InvalidOperationException) { }
+            bool isolated = failed && cleanWrites == 0 && client.ActiveConnectionGeneration is null && client.PendingAsrCommits.Count == 0;
+            await client.ConnectDirectAsync();
+            client.HandleServerEventJson("""{"type":"session.updated"}""");
+            await client.AppendAudioPcm16Async(clean);
+            await client.CommitAudioBufferAsync();
+            check(isolated && cleanWrites == 1 && client.PendingAsrCommits.Count == 1,
+                $"A failed manual {failOn} quarantines the transport until an explicit fresh connection");
+        }
+    }
+
     private static async Task TestUnacknowledgedTimeoutMandatoryIsolationEvenDuringCooldownAsync(Action<bool, string> check)
     {
         var telemetry = new RecordingTelemetry();
@@ -221,6 +460,7 @@ public static class V127AsrDeadlineAndIsolationTests
 
         // Unacknowledged commit #1 (server never echoes input_audio_buffer.committed -> boundItemId == null):
         // MUST immediately isolate gen-1 -> gen-2 & reconnectCount == 1!
+        await voice.AppendAudioPcm16Async(new byte[4800]);
         await voice.CommitAudioBufferAsync();
         await firstTimeout.Task.WaitAsync(TimeSpan.FromSeconds(2));
         await Task.Delay(30);
@@ -229,6 +469,7 @@ public static class V127AsrDeadlineAndIsolationTests
         // Re-mark gen-2 Ready, then trigger unacknowledged commit #2 WITHIN the 10s cooldown:
         // MUST STILL isolate gen-2 immediately (ActiveConnectionGeneration == null) while throttling ONLY reconnectCount!
         voice.HandleServerEventJson("""{"type":"session.updated"}""", connectionGeneration: 2);
+        await voice.AppendAudioPcm16Async(new byte[4800]);
         await voice.CommitAudioBufferAsync();
         await secondTimeout.Task.WaitAsync(TimeSpan.FromSeconds(2));
         await Task.Delay(30);

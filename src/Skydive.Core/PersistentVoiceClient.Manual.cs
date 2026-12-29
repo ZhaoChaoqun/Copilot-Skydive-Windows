@@ -1,0 +1,256 @@
+namespace Skydive.Core;
+
+public sealed partial class PersistentVoiceClient
+{
+    private byte[]? _manualPrefix;
+    private int _manualPrefixBytes;
+    private bool _manualAudioSent;
+    private bool _discardManualTail;
+    private ManualSetupQueue? _manualSetup;
+
+    // Connecting callers may reuse their arrays before session.updated. Evict complete
+    // phrases, or discard an oversized open phrase through its next commit (null).
+    private sealed class ManualSetupQueue
+    {
+        public Queue<byte[]?> Packets { get; } = new();
+        private int _bytes;
+        private bool _open;
+        public bool Discarding { get; private set; }
+
+        public long Enqueue(byte[]? pcm)
+        {
+            if (pcm is null)
+            {
+                if (_open)
+                    Packets.Enqueue(null);
+                _open = Discarding = false;
+                return 0;
+            }
+            if (Discarding)
+                return 0;
+
+            long dropped = 0;
+            while (pcm.Length > PendingAudioLimit - _bytes)
+            {
+                byte[]? prior;
+                do
+                {
+                    if (!Packets.TryDequeue(out prior))
+                    {
+                        Discarding = true;
+                        _open = false;
+                        return dropped + pcm.Length;
+                    }
+                    if (prior is not null)
+                    {
+                        _bytes -= prior.Length;
+                        dropped += prior.Length;
+                    }
+                } while (prior is not null);
+            }
+            Packets.Enqueue(pcm.ToArray());
+            _bytes += pcm.Length;
+            _open = true;
+            return dropped;
+        }
+    }
+
+    private void ResetManualAudioLocked()
+    {
+        ResetManualClipLocked();
+        _discardManualTail = false;
+        _manualSetup = null;
+    }
+
+    private void ResetManualClipLocked()
+    {
+        if (_manualPrefix is not null)
+            Array.Clear(_manualPrefix, 0, _manualPrefixBytes);
+        _manualPrefixBytes = 0;
+        _manualAudioSent = false;
+    }
+
+    private byte[]? StageManualAudioLocked(byte[] pcm)
+    {
+        if (_manualAudioSent)
+            return pcm;
+        if (pcm.Length < MinimumCommitBytes - _manualPrefixBytes)
+        {
+            _manualPrefix ??= new byte[MinimumCommitBytes];
+            pcm.CopyTo(_manualPrefix, _manualPrefixBytes);
+            _manualPrefixBytes += pcm.Length;
+            return null;
+        }
+        if (_manualPrefixBytes == 0)
+            return pcm;
+
+        var combined = new byte[checked(_manualPrefixBytes + pcm.Length)];
+        _manualPrefix.AsSpan(0, _manualPrefixBytes).CopyTo(combined);
+        pcm.CopyTo(combined, _manualPrefixBytes);
+        ResetManualClipLocked();
+        return combined;
+    }
+
+    private bool IsDirectManualLocked => _turnDetectionMode == AzureTurnDetectionMode.ManualCommit &&
+        _activeOutbox is null && _connectionGeneration != 0;
+
+    private Task SendManualAudioAsync(byte[]? pcm, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        (Task Previous, TaskCompletionSource Gate)? slot = null;
+        long dropped = 0;
+        ulong generation, epoch;
+        lock (_stateLock)
+        {
+            if (Muted || Volatile.Read(ref _stopped) != 0)
+                return Task.CompletedTask;
+            if (_activeOutbox is not null || _activeConnectionGeneration is not { } active ||
+                ConnectionState is not (VoiceConnectionState.Connecting or VoiceConnectionState.Ready) ||
+                (_outboundSenderOverride is null && GetOpenSocketLocked() is null))
+                throw new InvalidOperationException("Manual audio requires a direct transcription connection.");
+            generation = active;
+            epoch = _audioBufferClearEpoch;
+            if (ConnectionState == VoiceConnectionState.Connecting || _manualSetup is not null)
+                dropped = (_manualSetup ??= new()).Enqueue(pcm);
+            else if (_discardManualTail)
+                _discardManualTail = pcm is not null;
+            else
+                slot = ReserveDirectSendSlotLocked();
+        }
+        if (dropped != 0)
+            _telemetry.RecordEvent("voice.asr_pending_utterance_evicted", 0,
+                new Dictionary<string, object?> { ["dropped_bytes"] = dropped, ["commit_reason"] = "manual" });
+        return slot is { } send ? SendManualBatchAsync(send, generation, epoch, pcm, ct) : Task.CompletedTask;
+    }
+
+    private void FlushManualSetup(ulong? eventGeneration)
+    {
+        (Task Previous, TaskCompletionSource Gate) slot;
+        ManualSetupQueue pending;
+        ulong generation, epoch;
+        lock (_stateLock)
+        {
+            if (_manualSetup is null || _activeConnectionGeneration is not { } active ||
+                IsEventGenerationStaleLocked(eventGeneration) || ConnectionState != VoiceConnectionState.Ready)
+                return;
+            generation = active;
+            epoch = _audioBufferClearEpoch;
+            pending = _manualSetup;
+            _manualSetup = null;
+            _discardManualTail = pending.Discarding;
+            slot = ReserveDirectSendSlotLocked();
+        }
+        _ = SendManualBatchAsync(slot, generation, epoch, null, CancellationToken.None, pending);
+    }
+
+    private async Task SendManualBatchAsync((Task Previous, TaskCompletionSource Gate) slot,
+        ulong generation, ulong epoch, byte[]? pcm, CancellationToken ct, ManualSetupQueue? pending = null)
+    {
+        try
+        {
+            await slot.Previous.ConfigureAwait(false);
+            if (ct.IsCancellationRequested)
+            {
+                IsolateManualSender(generation, epoch);
+                ct.ThrowIfCancellationRequested();
+            }
+            if (pending is null)
+                await WriteAsync(pcm).ConfigureAwait(false);
+            else
+                while (pending.Packets.TryDequeue(out var packet))
+                    await WriteAsync(packet).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (pending is not null && (IsDirectTransportFailure(ex) || ex is InvalidOperationException or TimeoutException))
+        {
+            _telemetry.RecordEvent("voice.asr_manual_flush_failed", 0,
+                new Dictionary<string, object?> { ["error"] = ex.GetType().Name });
+            TranscriptionErrorReceived?.Invoke("manual_flush_failed", "语音连接中断，待提交的音频已丢弃。", null);
+        }
+        finally
+        {
+            slot.Gate.TrySetResult();
+        }
+
+        bool OwnsBufferLocked() => _activeConnectionGeneration == generation && _audioBufferClearEpoch == epoch &&
+            !Muted && Volatile.Read(ref _stopped) == 0;
+
+        // Only a successful qualifying write earns a commit. Short clips stay entirely local.
+        async Task WriteAsync(byte[]? packet)
+        {
+            double now = _nowProvider();
+            if (packet is not null)
+            {
+                byte[]? payload;
+                (string Text, string? ItemId, SpeechUtteranceMetrics? Metrics)? stable = null;
+                lock (_stateLock)
+                {
+                    if (!OwnsBufferLocked())
+                        return;
+                    CancelDirectDormancyTimerLocked();
+                    double startRms = _hybridVad?.Configuration.EffectiveStartRms ?? HybridVadConfiguration.Default.EffectiveStartRms;
+                    if (HybridVoiceActivityDetector.ComputeEnergy(packet).Rms >= startRms)
+                        _activeShadow.RecordVoicedFrame(now);
+                    else if (_activeShadow.LastVoicedFrameAt.HasValue &&
+                             _activeShadow.CheckPartialStability(now, _activeShadow.WallSilenceMs(now)) is { } text)
+                        stable = TryBuildStablePartialEmissionLocked(text, _activeShadow.LatestItemId);
+                    payload = StageManualAudioLocked(packet);
+                }
+                if (payload is null)
+                    return;
+                await SendAudioAppendDirectAsync(payload, ct, generation).ConfigureAwait(false);
+                lock (_stateLock)
+                {
+                    if (!OwnsBufferLocked())
+                        return;
+                    _manualAudioSent = true;
+                }
+                if (stable is { } st)
+                    StablePartialReceived?.Invoke(st.Text, st.ItemId, st.Metrics);
+                return;
+            }
+
+            int buffered;
+            bool qualified;
+            PartialASRShadowSnapshot snapshot;
+            string? itemId;
+            lock (_stateLock)
+            {
+                if (!OwnsBufferLocked())
+                    return;
+                qualified = _manualAudioSent;
+                buffered = _manualPrefixBytes;
+                ResetManualClipLocked();
+                _activeShadow.CheckPartialStability(now, _activeShadow.WallSilenceMs(now));
+                itemId = _activeShadow.LatestItemId;
+                snapshot = _activeShadow.MakePreCommitSnapshotAndReset();
+                ResetDirectDormancyTimerLocked();
+            }
+            if (!qualified)
+            {
+                _telemetry.RecordEvent("voice.asr_pending_commit_dropped_empty", 0, new Dictionary<string, object?>
+                {
+                    ["buffered_bytes"] = buffered, ["min_commit_bytes"] = MinimumCommitBytes, ["commit_reason"] = "manual"
+                });
+                return;
+            }
+            await SendCommitDirectAsync(null, snapshot, null, null, itemId, ct, generation, manualEpoch: epoch)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private void IsolateManualSender(ulong generation, ulong? epoch = null)
+    {
+        List<CancellationTokenSource>? cancels = null;
+        List<(string Uid, SpeechDiscardReason Reason)>? discards = null;
+        lock (_stateLock)
+        {
+            if (_activeConnectionGeneration != generation || (epoch.HasValue && epoch != _audioBufferClearEpoch))
+                return;
+            _activeConnectionGeneration = null;
+            FailInFlightUtterancesLocked(ref cancels, ref discards, SpeechDiscardReason.Disconnected);
+        }
+        SetConnectionState(VoiceConnectionState.Disconnected, expectedConnection: generation);
+        CancelAllCts(cancels);
+        EmitDiscards(discards);
+    }
+}

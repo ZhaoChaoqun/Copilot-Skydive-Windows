@@ -1326,24 +1326,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
             }
 
             case AzureTurnDetectionMode.ManualCommit:
-            {
-                double startRms = _hybridVad?.Configuration.EffectiveStartRms ?? HybridVadConfiguration.Default.EffectiveStartRms;
-                (string Text, string? ItemId, SpeechUtteranceMetrics? Metrics)? stableToEmit = null;
-                lock (_stateLock)
-                {
-                    if (HybridVoiceActivityDetector.ComputeEnergy(pcmData).Rms >= startRms)
-                        _activeShadow.RecordVoicedFrame(now);
-                    else if (_activeShadow.LastVoicedFrameAt.HasValue)
-                    {
-                        if (_activeShadow.CheckPartialStability(now, _activeShadow.WallSilenceMs(now)) is { } newlyStable)
-                            stableToEmit = TryBuildStablePartialEmissionLocked(newlyStable, _activeShadow.LatestItemId);
-                    }
-                }
-                if (stableToEmit is { } st && Volatile.Read(ref _stopped) == 0)
-                    StablePartialReceived?.Invoke(st.Text, st.ItemId, st.Metrics);
-                await SendAudioAppendDirectAsync(pcmData, ct).ConfigureAwait(false);
+                await SendManualAudioAsync(pcmData, ct).ConfigureAwait(false);
                 break;
-            }
         }
     }
 
@@ -1351,6 +1335,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
     public async Task CommitAudioBufferAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (_turnDetectionMode == AzureTurnDetectionMode.ManualCommit)
+        {
+            await SendManualAudioAsync(null, ct).ConfigureAwait(false);
+            return;
+        }
         double now = _nowProvider();
         double? stopLatencyMs = null;
         SpeechUtteranceMetrics? stopMetrics = null;
@@ -1529,6 +1518,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         lock (_stateLock)
         {
             unchecked { _audioBufferClearEpoch++; }
+            ResetManualAudioLocked();
             _hybridVad?.Reset();
             if (_activeOutbox is { } outbox)
             {
@@ -2950,7 +2940,24 @@ public sealed partial class PersistentVoiceClient : IDisposable
             TouchActivity();
             if (ConnectionState != VoiceConnectionState.Ready)
             {
-                SetConnectionState(VoiceConnectionState.Ready);
+                ulong? manualGeneration = null;
+                if (_turnDetectionMode == AzureTurnDetectionMode.ManualCommit)
+                {
+                    lock (_stateLock)
+                    {
+                        if (IsEventGenerationStaleLocked(eventGeneration) || _activeConnectionGeneration is null)
+                            return false;
+                        manualGeneration = _activeConnectionGeneration;
+                    }
+                }
+                SetConnectionState(VoiceConnectionState.Ready, expectedConnection: manualGeneration);
+                if (manualGeneration.HasValue)
+                {
+                    FlushManualSetup(manualGeneration);
+                    lock (_stateLock)
+                        if (_activeConnectionGeneration != manualGeneration || ConnectionState != VoiceConnectionState.Ready)
+                            return false;
+                }
                 if (Volatile.Read(ref _stopped) == 0)
                     TranscriptionConnected?.Invoke(AzureConnection.SpeechModel, ActiveVadMode);
                 if (_outboundSenderOverride is not null)
@@ -2975,7 +2982,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
             List<(string Uid, SpeechDiscardReason Reason)>? startDiscards = null;
             lock (_stateLock)
             {
-                if (IsEventGenerationStaleLocked(eventGeneration) || _hybridVad is { IsDiscardingInterruptedSpeech: true })
+                if (IsEventGenerationStaleLocked(eventGeneration) || IsDirectManualLocked ||
+                    _hybridVad is { IsDiscardingInterruptedSpeech: true })
                     return false;
                 utteranceId = _telemetry.AllocateUtteranceId();
                 if (_activeDirectCapture is { } previous)
@@ -3011,7 +3019,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
             List<CancellationTokenSource>? evictedCts = null;
             lock (_stateLock)
             {
-                if (IsEventGenerationStaleLocked(eventGeneration) || _hybridVad is { IsDiscardingInterruptedSpeech: true })
+                if (IsEventGenerationStaleLocked(eventGeneration) || IsDirectManualLocked ||
+                    _hybridVad is { IsDiscardingInterruptedSpeech: true })
                     return false;
                 _serverVadSpeechActive = false;
                 string? canonicalUid = _activeDirectCapture?.Uid;
@@ -3125,7 +3134,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             lock (_stateLock)
             {
                 if (IsEventGenerationStaleLocked(eventGeneration) ||
-                    (_hybridVad is { IsDiscardingInterruptedSpeech: true } && _pendingCommitSlots.Count == 0))
+                    ((IsDirectManualLocked || _hybridVad is { IsDiscardingInterruptedSpeech: true }) && _pendingCommitSlots.Count == 0))
                     return false;
                 CommittedTurnContext? boundContext = RecordCommittedItemIdLocked(itemId, ref evictedCts);
 
@@ -3205,6 +3214,15 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
             if (_hybridVad is { IsDiscardingInterruptedSpeech: true } && _pendingCommitSlots.Count == 0)
                 return false;
+            if (IsDirectManualLocked)
+            {
+                if (type == TranscriptPrefix + "completed" &&
+                    (eventItemId is null || !_pendingCommitSlots.Any(slot => slot.BoundItemId == eventItemId)))
+                    return false;
+                if (_pendingCommitSlots.Count == 0 &&
+                    (!_manualAudioSent || type is not (TranscriptPrefix + "delta" or TranscriptPrefix + "intermediate")))
+                    return false;
+            }
             if (_activeOutbox?.PendingClear is not null &&
                 type is TranscriptPrefix + "delta" or TranscriptPrefix + "intermediate")
                 return false;
@@ -4016,6 +4034,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             Volatile.Write(ref _muted, 1);
             Interlocked.Increment(ref _muteEpoch);
             unchecked { _audioBufferClearEpoch++; }
+            ResetManualAudioLocked();
             ClearPreRollLocked();
             _hybridVad?.Reset();
             _activeShadow.Reset();
@@ -4830,6 +4849,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         int timeoutsBeforeRecovery = _consecutiveCommitTimeouts;
 
         CancelDirectDormancyTimerLocked();
+        ResetManualAudioLocked();
         _serverVadSpeechActive = false;
         _activeConnectionGeneration = null;
         socketToClose = _socket;
@@ -5220,6 +5240,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         string? excludeRetryingUid = null)
     {
         unchecked { _audioBufferClearEpoch++; }
+        ResetManualAudioLocked();
         var notifiedUids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var slot in _pendingCommitSlots)
         {
@@ -5386,7 +5407,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         CancelDirectDormancyTimerLocked();
         // PR #125 R1 P1 #9: Direct dormancy timer applies ONLY to override/direct mode; Live RunAsync sockets
         // are managed exclusively by IdleDormancyMonitorAsync which actually closes and disposes `_socket`!
-        if (_outboundSenderOverride is null)
+        if (_outboundSenderOverride is null || _manualAudioSent || _manualPrefixBytes != 0 || _manualSetup is not null)
             return;
         TimeSpan timeout = IdleDormancyTimeout;
         if (timeout <= TimeSpan.Zero || timeout == Timeout.InfiniteTimeSpan)
@@ -5438,10 +5459,29 @@ public sealed partial class PersistentVoiceClient : IDisposable
     {
         if (_outboundSenderOverride is not null)
         {
-            _outboundSenderOverride(json);
+            if (_turnDetectionMode != AzureTurnDetectionMode.ManualCommit || expectedGeneration is not { } manualGeneration)
+            {
+                _outboundSenderOverride(json);
+                return;
+            }
+            lock (_stateLock)
+                if (_activeConnectionGeneration != manualGeneration || Volatile.Read(ref _stopped) != 0)
+                    throw new InvalidOperationException("The manual transcription connection changed before dispatch.");
+            bool sent = false;
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                _outboundSenderOverride(json);
+                sent = true;
+            }
+            finally
+            {
+                if (!sent)
+                    IsolateManualSender(manualGeneration);
+            }
             return;
         }
-        if (expectedGeneration is null || _turnDetectionMode != AzureTurnDetectionMode.ClientEnergyVad)
+        if (expectedGeneration is null || _turnDetectionMode == AzureTurnDetectionMode.ServerVad)
         {
             if (GetOpenSocket() is { } direct)
                 await direct.SendTextAsync(json, ct).ConfigureAwait(false);
@@ -5491,7 +5531,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
         string? preferredItemId,
         CancellationToken ct,
         ulong expectedGeneration,
-        string? explicitUtteranceId = null)
+        string? explicitUtteranceId = null,
+        ulong? manualEpoch = null)
     {
         Guid token = Guid.NewGuid();
         double commitAt = _nowProvider();
@@ -5501,7 +5542,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
         List<CancellationTokenSource>? evictedCts = null;
         lock (_stateLock)
         {
-            if (_connectionGeneration != expectedGeneration)
+            if (_connectionGeneration != expectedGeneration ||
+                (manualEpoch.HasValue && (_audioBufferClearEpoch != manualEpoch || _activeConnectionGeneration != expectedGeneration)))
                 return;
             // PR #113 Round-1 P1 #2: NEVER re-read _activeDirectCapture here (all callers freeze & release
             // their UID before await so a concurrent next utterance's UID can never be stolen!).
@@ -5515,7 +5557,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 new CommittedTurnContext(utteranceId, metrics, snapshot),
                 preboundItemId: null,
                 commitAt,
-                commitReason: smartTurnProbe?.Decision ?? "direct",
+                commitReason: manualEpoch.HasValue ? "manual" : smartTurnProbe?.Decision ?? "direct",
                 ref evictedCts);
             _lastSpeechStoppedItemId = utteranceId;
             StoreStoppedPartialLocked(utteranceId, stoppedPartial);
@@ -5541,6 +5583,12 @@ public sealed partial class PersistentVoiceClient : IDisposable
             throw;
         }
 
+        if (manualEpoch.HasValue)
+        {
+            lock (_stateLock)
+                if (_activeConnectionGeneration != expectedGeneration)
+                    return;
+        }
         if (Volatile.Read(ref _stopped) == 0)
         {
             if (metrics is not null)
@@ -5791,11 +5839,13 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
     }
 
-    private void SetConnectionState(VoiceConnectionState state, long? closedGeneration = null)
+    private void SetConnectionState(VoiceConnectionState state, long? closedGeneration = null, ulong? expectedConnection = null)
     {
         int prev;
         lock (_stateLock)
         {
+            if (expectedConnection.HasValue && expectedConnection != _connectionGeneration)
+                return;
             if (closedGeneration.HasValue && (_socketGeneration != closedGeneration.Value + 1 ||
                 _socket is not null || ConnectionState == VoiceConnectionState.Connecting))
                 return;
