@@ -138,6 +138,7 @@ public partial class HudWindow : Window
         {
             var qaConfig = QAAudioFixtureConfiguration.Resolve();
             _agentHost = new DesktopAgentHost(Dispatcher, qaConfig: qaConfig);
+            Assistant.RequiresPushToTalk = _agentHost.PushToTalkEnabled;
             IsVisibleChanged += (_, _) =>
             {
                 if (!IsVisible)
@@ -191,7 +192,18 @@ public partial class HudWindow : Window
 
         ComponentDispatcher.ThreadFilterMessage += ObserveOwnInput;
         _hotKeys = new GlobalHotKeyManager();
-        _hotKeys.VoiceHotKeyPressed += () => Dispatcher.InvokeAsync(async () => await HandleSpeakAsync());
+        _hotKeys.VoiceHotKeyPressed += () =>
+        {
+            bool pushToTalk = _agentHost.PushToTalkEnabled;
+            if (pushToTalk)
+            {
+                bool injected = PhysicalMouseTakeoverTracker.IsSkydiveTaggedExtraInfo(unchecked((ulong)GetMessageExtraInfo())) ||
+                    (GetCurrentInputMessageSource(out var source) && source.Origin == 2); // IMO_INJECTED
+                if (!UseDesktopAgent || !_agentHost.ArmPushToTalk(injected))
+                    return;
+            }
+            _ = Dispatcher.InvokeAsync(async () => await HandleSpeakAsync(startOnly: pushToTalk));
+        };
         _hotKeys.ComposeHotKeyPressed += () => Dispatcher.InvokeAsync(() =>
         {
             _agentHost.RememberExternalForeground();
@@ -213,7 +225,9 @@ public partial class HudWindow : Window
         _voiceHotkeyLabel = string.IsNullOrWhiteSpace(report.VoiceToggle.ActiveCombo)
             ? "Ctrl+Alt+Space"
             : report.VoiceToggle.ActiveCombo;
-        _tray.UpdateHotKeyLabels(report.VoiceToggle.ActiveCombo, report.TextCompose.ActiveCombo);
+        _tray.UpdateHotKeyLabels(report.VoiceToggle.ActiveCombo, report.TextCompose.ActiveCombo, _agentHost.PushToTalkEnabled);
+        if (_agentHost.PushToTalkEnabled)
+            Mic.ToolTip = "开启语音识别，按住 Ctrl+Alt+Space 开口发指令。松开不关闭麦克风，仍可喊停。";
         _tray.ToggleHudRequested += () => Dispatcher.InvokeAsync(ToggleHudWithFlight);
         _tray.VoiceToggleRequested += () => Dispatcher.InvokeAsync(async () => await HandleSpeakAsync());
         _tray.QuickComposeRequested += () => Dispatcher.InvokeAsync(() =>
@@ -614,12 +628,15 @@ public partial class HudWindow : Window
         BlossomStatusPill.Visibility = showBlossomPill ? Visibility.Visible : Visibility.Collapsed;
         if (showBlossomPill)
         {
-            BlossomPillLabel.Text = presentation.Label;
+            bool ptt = _agentHost?.PushToTalkEnabled == true;
+            BlossomPillLabel.Text = ptt && !isWorking && !isMuted ? "识别中 · 按住说话" : presentation.Label;
+            if (ptt && !isWorking && !isMuted)
+                OrbStage.ToolTip = $"按住 {_voiceHotkeyLabel} 开口发指令。松开后仍在识别，点击关闭麦克风。";
             BlossomUnmuteButton.Visibility = presentation.ShowsUnmuteButton ? Visibility.Visible : Visibility.Collapsed;
             if (!string.IsNullOrEmpty(presentation.UnmuteHelpText))
                 BlossomUnmuteButton.ToolTip = presentation.UnmuteHelpText;
             BlossomStopButton.Visibility = presentation.ShowsStopButton ? Visibility.Visible : Visibility.Collapsed;
-            BlossomStopButton.ToolTip = presentation.StopHelpText;
+            BlossomStopButton.ToolTip = ptt && !isWorking ? "停止语音识别" : presentation.StopHelpText;
         }
     }
 
@@ -1324,7 +1341,7 @@ public partial class HudWindow : Window
 
     private async void Speak(object sender, RoutedEventArgs e) => await HandleSpeakAsync();
 
-    private async Task HandleSpeakAsync()
+    private async Task HandleSpeakAsync(bool startOnly = false)
     {
         if (UseDesktopAgent)
         {
@@ -1335,7 +1352,10 @@ public partial class HudWindow : Window
             }
             try
             {
-                await _agentHost.ToggleVoiceAsync();
+                if (startOnly)
+                    await _agentHost.StartVoiceAsync();
+                else
+                    await _agentHost.ToggleVoiceAsync();
             }
             catch (Exception error)
             {
@@ -1344,6 +1364,8 @@ public partial class HudWindow : Window
             return;
         }
 
+        if (startOnly)
+            return;
         if (!Assistant.VoiceActive)
         {
             CancelFlightAndShowImmediate();
@@ -1832,6 +1854,16 @@ public partial class HudWindow : Window
 
     [System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetMessageExtraInfo();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct InputMessageSource
+    {
+        public uint Device;
+        public uint Origin;
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool GetCurrentInputMessageSource(out InputMessageSource source);
 
     private nint HudWndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {

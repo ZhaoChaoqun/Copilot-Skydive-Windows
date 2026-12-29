@@ -1062,6 +1062,22 @@ public static class TTFT4SpeculativePartialAsrTests
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TemporaryRedirect));
         });
         string? app = "Test";
+        var pttObserver = CloudDecisionSidecar.Create(connection, telemetry, () => app,
+            key => config.GetValueOrDefault(key), handler, () => Volatile.Read(ref now))!;
+        using (var ptt = CreateSpeculativeSession(new CapturePromptModel([]), new ControllableDesktop(),
+                   telemetry, decision: pttObserver, pushToTalk: true))
+        {
+            ptt.ScreenAccessEnabled = ptt.DesktopControlEnabled = true;
+            ptt.OnVoiceSessionStarted();
+            ptt.OnVoiceSpeechStarted("unheld");
+            Volatile.Write(ref now, 1500);
+            ptt.OnVoiceStablePartialTranscript("Open editor", Near, "unheld", identityVerified: true);
+            await pttObserver.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            ptt.OnVoiceSpeechStopped(Near, "unheld", "Open editor");
+            check(!authenticating.Task.IsCompleted && posts == 0 && !ptt.IsSpeechStoppedWatchdogArmedForTesting,
+                "An unheld PTT partial cannot trigger Decision authentication, a POST or an awaiting-Final watchdog");
+        }
+        Volatile.Write(ref now, 0);
         var observer = CloudDecisionSidecar.Create(connection, telemetry, () => app,
             key => config.GetValueOrDefault(key), handler, () => Volatile.Read(ref now))!;
         using var session = CreateSpeculativeSession(new CapturePromptModel([]), new ControllableDesktop(), telemetry, decision: observer);
@@ -1153,7 +1169,8 @@ public static class TTFT4SpeculativePartialAsrTests
         IDesktopEnvironment desktop,
         ITelemetrySink telemetry,
         Func<double>? monotonicNow = null,
-        CloudDecisionSidecar? decision = null) =>
+        CloudDecisionSidecar? decision = null,
+        bool pushToTalk = false) =>
         new(
             model,
             SkydiveWireProtocol.Default,
@@ -1165,6 +1182,7 @@ public static class TTFT4SpeculativePartialAsrTests
             new AgentSessionOptions
             {
                 EnableInterCommandPacing = false,
+                PushToTalkEnabled = pushToTalk,
                 SpeculativePartialAsrEnabled = true,
                 VadMinUtterancePeakRms = 0.015
             },

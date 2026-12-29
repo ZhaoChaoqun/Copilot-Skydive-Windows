@@ -4,6 +4,30 @@ using System.Windows.Interop;
 
 namespace Skydive.Windows;
 
+// WM_HOTKEY arms the reserved chord, but does not report key-up. Sample only at
+// the trigger and acoustic onset; never poll for release or sample again at Final.
+internal sealed class PushToTalkShortcut(Func<bool> chordDown)
+{
+    private int _armed;
+
+    public bool Press(bool registered, bool injected, bool voiceActive)
+    {
+        bool accepted = registered && !injected && chordDown();
+        Volatile.Write(ref _armed, accepted ? 1 : 0);
+        return accepted && !voiceActive;
+    }
+
+    public bool HeldAtOnset(bool injected)
+    {
+        if (Volatile.Read(ref _armed) != 0 && !injected && chordDown())
+            return true;
+        Reset();
+        return false;
+    }
+
+    public void Reset() => Volatile.Write(ref _armed, 0);
+}
+
 public enum HotKeyActionKind
 {
     VoiceToggle,

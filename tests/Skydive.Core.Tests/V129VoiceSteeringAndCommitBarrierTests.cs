@@ -34,6 +34,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await TestReviewAndOwnInputAsync(check);
         await TestLocalActionReviewsAsync(check);
         await TestReviewVoiceAsync(check);
+        await TestPushToTalkAsync(check);
         await TestPersistentVoiceClientTypedDiscardAndPartialMetricsAsync(check);
         await TestG1HoldAndBenignShortBurstReleaseAsync(check);
         await TestG2FailClosedOnServerErrorAndCommitFailedAsync(check);
@@ -975,6 +976,108 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                       result.Completed && next?.UserText.EndsWith(command, StringComparison.Ordinal) == true &&
                       !next.UserText.Contains("然后帮我")),
                 $"A closing approval cannot swallow '{command}' or revive its yielded plan");
+        }
+    }
+
+    private static async Task TestPushToTalkAsync(Action<bool, string> check)
+    {
+        var near = new SpeechUtteranceMetrics(0.04, 0.025, 500, 25);
+        var timeout = TimeSpan.FromSeconds(3);
+        var prompts = new ConcurrentQueue<string>();
+        Task<string> Capture(ModelTurnRequest request, CancellationToken _)
+        {
+            prompts.Enqueue(request.UserText);
+            return Task.FromResult("done\n");
+        }
+
+        using (var session = CreateSession(new SteeringTestModel(Capture, Capture), new SteeringTestDesktop(), ptt: true))
+        {
+            session.OnVoiceSessionStarted();
+            bool quiet = session.OnVoiceSpeechStarted("ambient") is null &&
+                session.OnVoiceSpeechStarted("ambient", pushToTalkHeld: true) is null;
+            session.OnVoicePartialTranscript("bystander", "ambient", near, identityVerified: true);
+            session.OnVoiceStablePartialTranscript("bystander", near, "ambient", identityVerified: true);
+            session.OnVoiceSpeechStopped(near, "ambient", "bystander");
+            check(quiet && session.ActiveUtteranceIdForTesting is null && !session.IsSpeechStoppedWatchdogArmedForTesting &&
+                  !session.HasPendingSpeculativeTurnForTesting && session.UnactedVoiceFragmentCount == 0,
+                "Unheld onset never creates a voice frame ticket, partial, watchdog or speculation; a repeated onset cannot arm it");
+
+            long? accepted = session.OnVoiceSpeechStarted("held", pushToTalkHeld: true);
+            session.OnVoiceSpeechStopped(near, "held");
+            await session.HandleVoiceFinalTranscriptAsync("bystander", near, "ambient");
+            await session.HandleVoiceFinalTranscriptAsync("unmapped", near, "server-id");
+            await session.HandleVoiceFinalTranscriptAsync("anonymous", near);
+            bool protectedOnset = session.IsSpeechStoppedWatchdogArmedForTesting && !session.HasDeferredPreemptedVoiceFragmentsForTesting;
+            session.OnVoiceSpeechStarted("later", pushToTalkHeld: false);
+            var admitted = await session.HandleVoiceFinalTranscriptAsync("open calendar", near, "held");
+            await session.HandleVoiceFinalTranscriptAsync("duplicate", near, "held");
+            await session.HandleVoiceFinalTranscriptAsync("bystander", near, "later");
+            check(accepted is not null && protectedOnset && admitted is { Completed: true } && prompts.Count == 1 &&
+                  prompts.Single().Contains("open calendar") && !prompts.Single().Contains("bystander"),
+                "An overlapping, late, anonymous or raw server Final cannot inherit PTT; a held UID survives key-up exactly once");
+
+            session.OnVoiceSpeechStarted("muted", true);
+            session.OnVoiceMutedChanged(true);
+            session.OnVoiceMutedChanged(false);
+            session.OnVoiceSpeechStarted("rejected", true);
+            session.OnVoiceSpeechDiscarded("rejected", SpeechDiscardReason.ShortBurst);
+            session.OnVoiceSpeechStarted("stale", true);
+            session.OnVoiceDisconnected("disconnected");
+            session.OnVoiceSessionStarted();
+            foreach (string uid in new[] { "muted", "rejected", "stale" })
+                await session.HandleVoiceFinalTranscriptAsync("do not resubmit", near, uid);
+            check(prompts.Count == 1 && session.ActiveVoiceHoldCount == 0,
+                "Mute, discard and voice-session replacement retire PTT bindings");
+        }
+
+        var review = new ReviewHost();
+        var desktop = new SteeringTestDesktop { ReviewHost = review };
+        using (var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\n")),
+                   desktop, guardrail: true, ptt: true))
+        {
+            session.OnVoiceSessionStarted();
+            var work = session.SubmitTurnAsync("Send draft", false);
+            var claim = await WaitForReviewAsync(session);
+            session.OnVoiceSpeechStarted("blocked");
+            session.OnVoiceSpeechStopped(near, "blocked");
+            await session.HandleVoiceFinalTranscriptAsync("确认发送", near, "blocked");
+            bool pending = session.ActiveVoiceHoldCount == 0 && session.VisibleReviewForTesting?.Id == claim.Id &&
+                           desktop.ExecutedTools.Count == 0;
+            session.OnVoiceSpeechStarted("owner", true);
+            await session.HandleVoiceFinalTranscriptAsync("确认发送", near, "owner");
+            var result = await work.WaitAsync(timeout);
+            check(pending && result.Completed && desktop.ExecutedTools.SequenceEqual(["hotkey"]),
+                "Only an onset-held approval bound to the visible review releases its one action");
+        }
+
+        foreach (bool partial in new[] { false, true })
+        {
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var target = new SteeringTestDesktop();
+            var model = new SteeringTestModel(async (_, ct) =>
+            {
+                ready.SetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                return "press return\n";
+            }, Capture);
+            using var session = CreateSession(model, target, ptt: true);
+            session.OnVoiceSessionStarted();
+            var work = session.SubmitTurnAsync("Prepare", false);
+            await ready.Task.WaitAsync(timeout);
+            session.OnVoiceSpeechStarted("normal");
+            await session.HandleVoiceFinalTranscriptAsync("change the recipient", near, "normal");
+            bool untouched = session.ActiveVoiceHoldCount == 0 && session.ActiveSteeringInboxForTesting?.HasSteered == false;
+            session.OnVoiceSpeechStarted("brake");
+            if (partial)
+            {
+                session.OnVoicePartialTranscript("别发", "brake", near, identityVerified: true);
+                await work.WaitAsync(timeout);
+            }
+            await session.HandleVoiceFinalTranscriptAsync("别发，改给小林", near, "brake");
+            var report = await work.WaitAsync(timeout);
+            check(untouched && report.Interrupted && target.ExecutedTools.Count == 0 &&
+                  session.ActiveVoiceHoldCount == 0 && prompts.Count == 1 && !session.HasDeferredPreemptedVoiceFragmentsForTesting,
+                $"Unheld speech cannot steer; an urgent brake cancels without executing its replacement (partial={partial})");
         }
     }
 
@@ -2141,7 +2244,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, bool guardrail = false,
         Func<double>? clock = null, bool captureOnStart = false, JevMode mode = JevMode.Active,
-        ITelemetrySink? telemetry = null)
+        ITelemetrySink? telemetry = null, bool ptt = false)
     {
         var session = new AgentSession(
             model,
@@ -2157,6 +2260,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 EnableAutoCaptureOnTurnStart = captureOnStart || desktop.ReviewHost is not null,
                 EnterpriseGuardrailEnabled = guardrail,
                 JevMode = mode,
+                PushToTalkEnabled = ptt,
                 MaxStepsPerTurn = 6
             }, monotonicNowProvider: clock);
         session.ScreenAccessEnabled = true;

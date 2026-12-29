@@ -359,11 +359,14 @@ public sealed class TrayController : IDisposable
     /// <summary>
     /// Updates hotkey combo text displayed in tray menu items after GlobalHotKeyManager registration.
     /// </summary>
-    public void UpdateHotKeyLabels(string? voiceCombo, string? composeCombo)
+    public void UpdateHotKeyLabels(string? voiceCombo, string? composeCombo, bool pushToTalk = false)
     {
         RunOnUi(() =>
         {
-            if (!string.IsNullOrWhiteSpace(voiceCombo))
+            if (pushToTalk)
+                _voiceMenuItem.Header = string.IsNullOrWhiteSpace(voiceCombo) ? "按住说话（快捷键不可用）" :
+                    $"开启/关闭语音识别（按住 {voiceCombo} 说话）";
+            else if (!string.IsNullOrWhiteSpace(voiceCombo))
                 _voiceMenuItem.Header = $"开启/关闭语音 ({voiceCombo})";
             if (!string.IsNullOrWhiteSpace(composeCombo))
                 _composeMenuItem.Header = $"快速提问 ({composeCombo})";

@@ -7,9 +7,29 @@ internal sealed class OwnWindowInput
     private long _lastOwnTick = -1;
     private long _lastNativeTick = -1;
     private volatile bool _external;
+    private int _injectedVoiceKeys;
 
     internal bool HasExternalInput => _external;
     internal HotKeyRegistrationReport? HotKeys { get; set; }
+    internal bool TrackVoiceShortcut { get; set; }
+    internal bool InjectedVoiceKeyDown => Volatile.Read(ref _injectedVoiceKeys) != 0;
+
+    internal void ObserveVoiceShortcutKey(int key, bool up, bool injected)
+    {
+        int mask = key switch
+        {
+            0x11 or 0xa2 or 0xa3 => 1,
+            0x12 or 0xa4 or 0xa5 => 2,
+            (int)GlobalHotKeyManager.VkSpace => 4,
+            _ => 0
+        };
+        if (mask == 0)
+            return;
+        if (injected && !up)
+            Interlocked.Or(ref _injectedVoiceKeys, mask);
+        else
+            Interlocked.And(ref _injectedVoiceKeys, ~mask);
+    }
 
     internal bool OwnsCtrlAltShortcut(int key) => HotKeys is { } active && key switch
     {
@@ -24,6 +44,7 @@ internal sealed class OwnWindowInput
     {
         Volatile.Write(ref _lastOwnTick, -1);
         Volatile.Write(ref _lastNativeTick, -1);
+        Volatile.Write(ref _injectedVoiceKeys, 0);
         _external = false;
     }
 

@@ -10,6 +10,7 @@ namespace Skydive.Windows;
 public partial class AssistantPane
 {
     private bool _hasVoiceGrant;
+    internal bool RequiresPushToTalk { get; set; }
 
     private async void ToggleVoice(object sender, RoutedEventArgs e) => await ToggleVoiceAsync();
 
@@ -63,6 +64,12 @@ public partial class AssistantPane
     internal async Task StartVoiceAsync(VoiceGrant? grant)
     {
         if (_operation != null) return;
+        if (RequiresPushToTalk)
+        {
+            Status.Text = "按住说话仅支持桌面 Agent。请返回悬浮条开启桌面 Agent 模式，或使用文字输入。";
+            HudMessage?.Invoke(Status.Text);
+            return;
+        }
         ClearPicture();
         ClearActive();
         Targets.ItemsSource = null;

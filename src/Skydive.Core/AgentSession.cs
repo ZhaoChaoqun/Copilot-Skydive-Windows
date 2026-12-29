@@ -28,6 +28,7 @@ public sealed class AgentSessionOptions
     /// <summary>Enables isolated Partial ASR speculative inference with Final verification gate (default true, `SKYDIVE_SPECULATIVE_PARTIAL_ASR`, PR #53).</summary>
     public bool SpeculativePartialAsrEnabled { get; set; } = SkydiveEnvConfig.ResolveSpeculativePartialAsrEnabled();
     public JevMode JevMode { get; set; } = SkydiveEnvConfig.ResolveJevMode();
+    public bool PushToTalkEnabled { get; set; }
     /// <summary>Whether telemetry events may include short raw text previews (false redacts `discarded_preview` as `&lt;redacted:N&gt;`, PR #53).</summary>
     public bool KeepTelemetryText { get; set; } = true;
     /// <summary>Near-field utterance peak linear RMS floor for voice/speculative gating (PR #39 / #53).</summary>

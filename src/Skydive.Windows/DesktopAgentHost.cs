@@ -22,6 +22,7 @@ public sealed class DesktopAgentHost : IDisposable
     private readonly bool _telemetryEnabled;
     private readonly AudioMeterDispatchGate _audioMeterDispatchGate = new();
     private readonly VoiceForwardingGate _voiceForwardingGate = new();
+    private readonly PushToTalkShortcut _voiceShortcut = new(PhysicalMouseHookMonitor.VoiceShortcutDown);
     private readonly VoicePartialTranscriptTracker _partialTranscriptTracker = new();
     private readonly VoiceCueSoundPlayer _voiceCuePlayer = new();
     private readonly LocalAccessCheck _accessCheck = new(ScreenCaptureService.VerifyLiveAccessAsync, AudioCaptureEngine.RequireInputDevice);
@@ -178,6 +179,12 @@ public sealed class DesktopAgentHost : IDisposable
     public AgentSessionState CurrentAgentState => _session?.Snapshot.State ?? AgentSessionState.Idle;
     internal OwnWindowInput? OwnInput => _desktop?.OwnInput;
     private HotKeyRegistrationReport? _registeredHotKeys;
+    internal bool PushToTalkEnabled { get; } = SkydiveEnvConfig.ResolvePushToTalkEnabled();
+
+    private bool InjectedVoiceKeyDown => _desktop?.PhysicalInput is not null && _desktop.OwnInput.InjectedVoiceKeyDown;
+
+    internal bool ArmPushToTalk(bool injected) => _voiceShortcut.Press(
+        _registeredHotKeys?.VoiceToggle.Registered == true, injected || InjectedVoiceKeyDown, VoiceActive);
 
     internal void SetRegisteredHotKeys(HotKeyRegistrationReport report)
     {
@@ -192,6 +199,9 @@ public sealed class DesktopAgentHost : IDisposable
         set
         {
             CancelAccessCheck();
+            _voiceShortcut.Reset();
+            if (PushToTalkEnabled && !value && _desktopAgentMode)
+                _ = StopVoiceAsync(clearDesktopAnnotations: false);
             _desktopAgentMode = value;
             _screenAccessEnabled = value;
             _desktopControlEnabled = value;
@@ -308,6 +318,8 @@ public sealed class DesktopAgentHost : IDisposable
         set
         {
             _voiceMuted = value;
+            if (value)
+                _voiceShortcut.Reset();
             if (_voiceClient != null)
                 _voiceClient.Muted = value;
             _session?.OnVoiceMutedChanged(value);
@@ -430,6 +442,8 @@ public sealed class DesktopAgentHost : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_voiceActive) return;
         RequireDesktopAccess();
+        if (PushToTalkEnabled && (!_desktopAgentMode || _registeredHotKeys?.VoiceToggle.Registered != true))
+            throw new AssistantException("按住说话需要桌面 Agent 模式和 Ctrl+Alt+Space。请解除快捷键冲突并重启，或改用文字。");
 
         // PR #33 Issue #28: serialize StartVoiceAsync after any pending StopVoiceAsync teardown and gate via monotonic generation.
         long generation = _voiceForwardingGate.BeginStart();
@@ -483,7 +497,7 @@ public sealed class DesktopAgentHost : IDisposable
 
         // Pre-warm Entra token, Tier-1 KV Cache + HTTP/2 pool, and local WGC D3D11 pool in parallel while connecting STT.
         _prewarmCoordinator?.OnVoiceConnect();
-        PreWarmOnUserIntent(includeScreen: _screenAccessEnabled);
+        PreWarmOnUserIntent(includeScreen: _screenAccessEnabled && !PushToTalkEnabled);
 
         double vadMinPeakRms = SkydiveEnvConfig.ResolveVadMinUtterancePeakRms();
 
@@ -545,7 +559,8 @@ public sealed class DesktopAgentHost : IDisposable
                 ["min_speech_threshold_ms"] = thresholdMs
             });
             _partialTranscriptTracker.Reset(clearSpeechActive: true);
-            session.OnVoiceUtteranceRejected("short_burst");
+            if (!PushToTalkEnabled)
+                session.OnVoiceUtteranceRejected("short_burst");
         };
 
         voice.FarFieldRejected += metrics =>
@@ -561,7 +576,8 @@ public sealed class DesktopAgentHost : IDisposable
                 ["frame_count"] = metrics.FrameCount
             });
             _partialTranscriptTracker.Reset(clearSpeechActive: true);
-            session.OnVoiceUtteranceRejected("far_field");
+            if (!PushToTalkEnabled)
+                session.OnVoiceUtteranceRejected("far_field");
         };
 
         bool CanForwardSpeech()
@@ -590,12 +606,20 @@ public sealed class DesktopAgentHost : IDisposable
             session.OnVoiceSpeechDiscarded(utteranceId, reason);
         };
 
-        void ForwardPartial(string combined, string? itemId, SpeechUtteranceMetrics? metrics, bool stable = false)
+        void ForwardPartial(string text, string? itemId, SpeechUtteranceMetrics? metrics, VoiceTranscriptEventKind kind)
         {
             bool bound = voice.TryResolveBoundUtteranceId(itemId, out var resolvedId);
+            if (PushToTalkEnabled && !bound)
+                return;
+            string combined = kind switch
+            {
+                VoiceTranscriptEventKind.IntermediateHypothesis => _partialTranscriptTracker.OnIntermediate(text, itemId),
+                VoiceTranscriptEventKind.Delta => _partialTranscriptTracker.OnDelta(text, itemId),
+                _ => text
+            };
             if (!bound)
                 resolvedId = voice.PeekUtteranceIdForItem(itemId ?? _partialTranscriptTracker.ActivePartialItemId, allowFallbackToActive: true);
-            if (stable)
+            if (kind == VoiceTranscriptEventKind.StablePartial)
                 session.OnVoiceStablePartialTranscript(combined, metrics, resolvedId, identityVerified: bound);
             else
                 session.OnVoicePartialTranscript(combined, resolvedId, metrics, identityVerified: bound);
@@ -605,21 +629,21 @@ public sealed class DesktopAgentHost : IDisposable
         {
             if (!CanForwardSpeech())
                 return;
-            ForwardPartial(_partialTranscriptTracker.OnIntermediate(text, itemId), itemId, metrics);
+            ForwardPartial(text, itemId, metrics, VoiceTranscriptEventKind.IntermediateHypothesis);
         };
 
         voice.DeltaWithMetricsReceived += (text, itemId, metrics) =>
         {
             if (!CanForwardSpeech())
                 return;
-            ForwardPartial(_partialTranscriptTracker.OnDelta(text, itemId), itemId, metrics);
+            ForwardPartial(text, itemId, metrics, VoiceTranscriptEventKind.Delta);
         };
 
         voice.StablePartialReceived += (text, itemId, metrics) =>
         {
             if (!CanForwardSpeech())
                 return;
-            ForwardPartial(text, itemId, metrics, stable: true);
+            ForwardPartial(text, itemId, metrics, VoiceTranscriptEventKind.StablePartial);
         };
 
         voice.TranscriptionErrorReceived += (code, message, itemId) =>
@@ -654,7 +678,8 @@ public sealed class DesktopAgentHost : IDisposable
                 return;
 
             _partialTranscriptTracker.OnSpeechStarted();
-            long? onset = session.OnVoiceSpeechStarted(utteranceId);
+            bool held = PushToTalkEnabled && _voiceShortcut.HeldAtOnset(InjectedVoiceKeyDown);
+            long? onset = session.OnVoiceSpeechStarted(utteranceId, held);
 
             // PR #39 review fix: skip prewarm screenshot capture & HUD phase transition while an active turn is running!
             if (onset is null || IsAgentTurnActive)
@@ -692,9 +717,9 @@ public sealed class DesktopAgentHost : IDisposable
                 return;
 
             _ = _partialTranscriptTracker.OnCompleted(itemId);
-            string? resolvedUtteranceId = voice.ResolveUtteranceIdForCompletedItem(itemId);
+            string? resolvedUtteranceId = voice.ResolveUtteranceIdForCompletedItem(itemId, requireBound: PushToTalkEnabled);
 
-            if (!string.IsNullOrWhiteSpace(transcript))
+            if (session.IsVoiceCommandAdmitted(resolvedUtteranceId) && !string.IsNullOrWhiteSpace(transcript))
             {
                 _prewarmCoordinator?.CancelAllPrewarmTasks();
                 InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
@@ -783,11 +808,12 @@ public sealed class DesktopAgentHost : IDisposable
         }
 
         voice.Start(audio.Capture40msChunksAsync(cts.Token), cts.Token);
-        RaiseSnapshot("全双工语音监听中 · 可随时开口或打断");
+        RaiseSnapshot(PushToTalkEnabled ? "语音识别中 · 按住 Ctrl+Alt+Space 说话 · 可随时喊停" : "全双工语音监听中 · 可随时开口或打断");
     }
 
     public Task StopVoiceAsync(bool playCue = true, bool clearDesktopAnnotations = true)
     {
+        _voiceShortcut.Reset();
         // PR #33 Issue #28 + PR #129 R5/R7 P1 #3/#4: synchronously disable audio forwarding, advance Core voice
         // generation, close voice admission, and cancel armed watchdog BEFORE stopping capture/WS or clearing annotations!
         _voiceForwardingGate.DisableAndAdvance();
@@ -919,6 +945,7 @@ public sealed class DesktopAgentHost : IDisposable
 
     public Task EmergencyStopAsync(string reason = "user_emergency_stop")
     {
+        _voiceShortcut.Reset();
         CancelAccessCheck();
         // PR #129 R5 P1 #4/#5:
         // 1) Synchronously freeze voice forwarding AND invalidate Core voice session generation immediately;
@@ -1096,6 +1123,7 @@ public sealed class DesktopAgentHost : IDisposable
 
     public void ResetConversation()
     {
+        _voiceShortcut.Reset();
         CancelAccessCheck();
         InterruptNarration(NarrationInterruptReason.ClearCommand);
         _partialTranscriptTracker.Reset(clearSpeechActive: true);
@@ -1212,6 +1240,7 @@ public sealed class DesktopAgentHost : IDisposable
                 _desktop.CaptureService.AccessDenied += OnCaptureAccessDenied;
             }
             _desktop.OwnInput.HotKeys = _registeredHotKeys;
+            _desktop.OwnInput.TrackVoiceShortcut = PushToTalkEnabled;
             if (_qaSandboxPolicy is not null)
             {
                 _desktop.ActionGate.QaSandboxPolicy = _qaSandboxPolicy;
@@ -1268,6 +1297,7 @@ public sealed class DesktopAgentHost : IDisposable
                     MaxContinuationScreenshots = 5,
                     SettleMaxWaitMs = 900,
                     AllowDesktopControl = _desktopControlEnabled,
+                    PushToTalkEnabled = PushToTalkEnabled,
                     EnableAutoCaptureOnTurnStart = true
                 },
                 memoryConsolidator: _memoryConsolidator,

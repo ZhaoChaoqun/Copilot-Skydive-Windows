@@ -61,9 +61,12 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
 
     private static bool Down(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
 
-    private bool IsAppShortcut(int key) =>
-        OwnInput.OwnsCtrlAltShortcut(key) && Down(0x11) && Down(0x12) &&
+    private static bool CtrlAltOnly() => Down(0x11) && Down(0x12) &&
         !Down(0x10) && !Down(0x5b) && !Down(0x5c);
+
+    internal static bool VoiceShortcutDown() => Down((int)GlobalHotKeyManager.VkSpace) && CtrlAltOnly();
+
+    private bool IsAppShortcut(int key) => OwnInput.OwnsCtrlAltShortcut(key) && CtrlAltOnly();
 
     internal bool StartObservation(long turnEpoch) => StartCore(turnEpoch, null);
 
@@ -237,6 +240,8 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
             // Only active holds and reserved shortcuts are classified; no text, key history or key telemetry.
             bool injected = (Marshal.ReadInt32(lParam, 8) & LLKHF_INJECTED) != 0;
             uint tick = unchecked((uint)Marshal.ReadInt32(lParam, 12));
+            if (OwnInput.TrackVoiceShortcut)
+                OwnInput.ObserveVoiceShortcutKey(Marshal.ReadInt32(lParam), wParam is 0x101 or 0x105, injected);
             if (injected)
                 OwnInput.ObserveNative(tick, PhysicalMouseTakeoverTracker.IsSkydiveTaggedExtraInfo(unchecked((ulong)Marshal.ReadIntPtr(lParam, 16))));
             else

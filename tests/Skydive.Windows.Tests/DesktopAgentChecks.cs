@@ -103,6 +103,26 @@ internal static class DesktopAgentChecks
                 $"GlobalHotKeyManager reported all 3 bindings: {report.FormatSummary()}");
         }
 
+        bool down = true;
+        var gesture = new PushToTalkShortcut(() => down);
+        Check(!SkydiveEnvConfig.ResolvePushToTalkEnabled(_ => null) &&
+              SkydiveEnvConfig.ResolvePushToTalkEnabled(_ => "Push_To_Talk") &&
+              !gesture.HeldAtOnset(false) && gesture.Press(true, false, voiceActive: false) && gesture.HeldAtOnset(false),
+            "PTT is opt-in; only a registered voice press arms a held chord");
+        down = false;
+        bool released = !gesture.HeldAtOnset(false);
+        down = true;
+        Check(released && !gesture.HeldAtOnset(false) && !gesture.Press(true, false, voiceActive: true) && gesture.HeldAtOnset(false),
+            "A released key grants no new onset; repeating the voice shortcut never toggles off a PTT session");
+        var keys = new OwnWindowInput();
+        keys.ObserveVoiceShortcutKey(0xa2, up: false, injected: true);
+        keys.ObserveVoiceShortcutKey(0x20, up: false, injected: false);
+        bool blockedChord = !gesture.HeldAtOnset(keys.InjectedVoiceKeyDown);
+        keys.ObserveVoiceShortcutKey(0xa2, up: true, injected: true);
+        Check(blockedChord && !keys.InjectedVoiceKeyDown && !gesture.Press(true, true, false) &&
+              !gesture.Press(false, false, false) && !gesture.HeldAtOnset(false),
+            "Injected modifiers, synthetic activation and registration failure cannot enable voice commands");
+
         // 3. Native Win32 TrayController + HICON lifecycle
         using (var tray = new TrayController(ownerWindow: null, desktopAgentModeEnabled: true))
         {

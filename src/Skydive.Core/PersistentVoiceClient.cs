@@ -608,9 +608,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
     /// <summary>
     /// Resolves a completed server <paramref name="serverItemId"/> back to the utterance identifier exposed at
-    /// <see cref="SpeechStopped"/>, or returns <paramref name="serverItemId"/> when unmapped (PR #53).
+    /// <see cref="SpeechStopped"/>. Admission requires a real mapping; other callers may use the server ID for display.
     /// </summary>
-    public string? ResolveUtteranceIdForCompletedItem(string? serverItemId)
+    public string? ResolveUtteranceIdForCompletedItem(string? serverItemId, bool requireBound = false)
     {
         if (string.IsNullOrWhiteSpace(serverItemId))
             return null;
@@ -620,7 +620,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             if (_utteranceAliasMap.Remove(trimmed, out string? mapped))
                 return mapped;
         }
-        return trimmed;
+        return requireBound ? null : trimmed;
     }
     /// <summary>Fired on Voice Live v1 <c>failed</c> or <c>error</c>: <c>(code, message, itemId)</c> (PR #51).</summary>
     public event Action<string?, string, string?>? TranscriptionErrorReceived;
@@ -3316,6 +3316,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         string transcript = CleanTranscript(rawTranscriptCheck, out repairedCharacters);
                         if (repairedCharacters != 0 && resolvedMetrics is not null)
                             resolvedMetrics = resolvedMetrics with { TranscriptRepaired = true };
+                        StoreUtteranceAliasLocked(eventItemId, ctx.UtteranceId);
                         if (string.IsNullOrWhiteSpace(transcript))
                         {
                             emptyCompletedRawLength = rawTranscriptCheck.Length;
@@ -3326,9 +3327,6 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         string trimmed = transcript.Trim();
                         if (trimmed.Length == 0 || trimmed.Length > MaxTranscriptChars)
                             break;
-
-                        if (!string.IsNullOrWhiteSpace(eventItemId) && !string.IsNullOrWhiteSpace(ctx.UtteranceId))
-                            StoreUtteranceAliasLocked(eventItemId, ctx.UtteranceId);
 
                         if (turnContext?.ShadowSnapshot is { } shadowSnapshot)
                         {

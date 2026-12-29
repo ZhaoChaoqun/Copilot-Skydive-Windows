@@ -351,6 +351,9 @@ public static class FullDuplexVoiceTests
 
             var speechStarts = new ConcurrentQueue<string>();
             var allEvents = new ConcurrentQueue<VoiceTranscriptEvent>();
+            string? strictUid = null;
+            client.CompletedTranscriptReceived += (item, _, _) =>
+                strictUid = client.ResolveUtteranceIdForCompletedItem(item, requireBound: true);
             client.SpeechStarted += id => speechStarts.Enqueue(id);
             client.TranscriptReceived += e => allEvents.Enqueue(e);
 
@@ -393,6 +396,10 @@ public static class FullDuplexVoiceTests
 
             check(schemaOk,
                 "PersistentVoiceClient: session.update sends exact MAI streaming 24kHz PCM null-VAD schema");
+            check(strictUid is not null && strictUid == speechStarts.Single() &&
+                  client.ResolveUtteranceIdForCompletedItem(strictUid, requireBound: true) is null &&
+                  client.ResolveUtteranceIdForCompletedItem("i1", requireBound: true) is null,
+                "Strict command routing consumes the exact live ASR item mapping once and never falls back to a local-looking ID");
             check(speechStarts.Count == 1 && startEvents.Length == 1 && startEvents[0].Rms > 320 && preRollPreserved,
                 "PersistentVoiceClient: SpeechStarted barge-in fires immediately and 500ms pre-roll preserves first syllable");
             check(chunked40ms,

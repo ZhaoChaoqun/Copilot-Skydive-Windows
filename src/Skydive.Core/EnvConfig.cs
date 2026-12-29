@@ -51,6 +51,7 @@ public static class SkydiveEnvConfig
     public const string KvWarmupEnvVar = "SKYDIVE_KV_WARMUP";
     public const string SpeculativePartialAsrEnvVar = "SKYDIVE_SPECULATIVE_PARTIAL_ASR";
     public const string JevModeEnvVar = "SKYDIVE_JEV_MODE";
+    public const string VoiceInteractionModeEnvVar = "SKYDIVE_VOICE_INTERACTION_MODE";
     public const string VoiceCuesEnvVar = "SKYDIVE_VOICE_CUES";
 
     /// <summary>Default maximum output tokens per Terra response (PR #62 TPM hardening, clamped to 16..16384).</summary>
@@ -721,6 +722,10 @@ public static class SkydiveEnvConfig
             "shadow" or "observe" or "dryrun" or "dry_run" => JevMode.Shadow,
             _ => JevMode.Active
         };
+
+    public static bool ResolvePushToTalkEnabled(Func<string, string?>? envReader = null) =>
+        (envReader ?? GetValue)(VoiceInteractionModeEnvVar)?.Trim().ToLowerInvariant() is
+            "push_to_talk" or "push-to-talk" or "pushtotalk" or "ptt";
 
     /// <summary>
     /// Explicit environment override for <c>SKYDIVE_VOICE_CUES</c>, or <c>null</c> when unset/invalid (PR #57).

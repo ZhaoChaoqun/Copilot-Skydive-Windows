@@ -14,39 +14,46 @@ public sealed partial class AgentSession
         Speculated = 1 << 1,
         MismatchCounted = 1 << 2,
         Resolved = 1 << 3,
-        ReviewBound = 1 << 4
+        ReviewBound = 1 << 4,
+        OnsetBound = 1 << 5
     }
+
+    private readonly record struct PushToTalkOnset(bool Held, long Epoch);
 
     private sealed class VoiceUtteranceLedger
     {
         private const int MaxEntries = 64;
-        private readonly Dictionary<string, VoiceUtteranceFlags> _flags = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (VoiceUtteranceFlags Flags, PushToTalkOnset? Onset)> _entries = new(StringComparer.Ordinal);
         private readonly Queue<string> _order = new();
 
         public bool Contains(string? id, VoiceUtteranceFlags flag)
         {
             if (string.IsNullOrEmpty(id))
                 return false;
-            return _flags.TryGetValue(id, out var existing) && (existing & flag) != 0;
+            return _entries.TryGetValue(id, out var existing) && (existing.Flags & flag) != 0;
         }
 
-        public bool Insert(string? id, VoiceUtteranceFlags flag)
+        public PushToTalkOnset? Onset(string? id) =>
+            id is not null && _entries.TryGetValue(id, out var entry) &&
+            (entry.Flags & VoiceUtteranceFlags.Resolved) == 0 ? entry.Onset : null;
+
+        public bool Insert(string? id, VoiceUtteranceFlags flag, PushToTalkOnset? onset = null)
         {
             if (string.IsNullOrEmpty(id))
                 return false;
-            if (_flags.TryGetValue(id, out var existing))
+            if (_entries.TryGetValue(id, out var existing))
             {
-                if ((existing & flag) != 0)
+                if (onset is not null || (existing.Flags & flag) != 0)
                     return false;
-                _flags[id] = existing | flag;
+                _entries[id] = (existing.Flags | flag, existing.Onset);
                 return true;
             }
-            _flags[id] = flag;
+            _entries[id] = (flag, onset);
             _order.Enqueue(id);
             while (_order.Count > MaxEntries)
             {
                 string evicted = _order.Dequeue();
-                _flags.Remove(evicted);
+                _entries.Remove(evicted);
             }
             return true;
         }
@@ -54,7 +61,7 @@ public sealed partial class AgentSession
         public void ResolveAll()
         {
             foreach (string uid in _order)
-                _flags[uid] = VoiceUtteranceFlags.Resolved;
+                _entries[uid] = (VoiceUtteranceFlags.Resolved, null);
         }
     }
 
@@ -118,6 +125,11 @@ public sealed partial class AgentSession
     private void AdvanceVoiceGeneration()
     {
         Interlocked.Increment(ref _voiceSessionGeneration);
+        if (_options.PushToTalkEnabled)
+        {
+            lock (_speculativeGate)
+                _voiceUtteranceLedger.ResolveAll();
+        }
         _cloudDecision?.Reset();
         RetirePendingSpeechLocked();
         lock (_turnControlGate)
@@ -565,8 +577,60 @@ public sealed partial class AgentSession
         }
     }
 
+    public bool IsVoiceCommandAdmitted(string? uid)
+    {
+        if (!_options.PushToTalkEnabled)
+            return true;
+        lock (_speculativeGate)
+            return _voiceUtteranceLedger.Onset(uid)?.Held == true;
+    }
+
+    // An unheld utterance may only stop the turn it actually interrupted. Never put a
+    // partial brake on the revision path: a growing Final is not a new authorization.
+    private bool SuppressPushToTalkInput(string? uid, string text, SpeechUtteranceMetrics? metrics,
+        bool final, bool identityVerified, Func<bool>? entryStillValid = null)
+    {
+        if (!_options.PushToTalkEnabled)
+            return false;
+        if (!identityVerified || uid is null)
+            return true;
+
+        long generation;
+        PushToTalkOnset? onset;
+        lock (_voiceStateGate)
+        {
+            if (_disposed || !_voiceSessionActive || _voiceMuted)
+                return true;
+            generation = _voiceSessionGeneration;
+            lock (_speculativeGate)
+                onset = _voiceUtteranceLedger.Onset(uid);
+        }
+        if (onset is null)
+            return true;
+        if (onset.Value.Held)
+            return false;
+
+        bool brake = CreateVoiceRouter().Policy.AllowsBasePeak(metrics?.PeakRms) &&
+            (ActiveTurnBargeInGuard.IsStandaloneBrake(text) || VoiceRouter.ClassifySteering(text) == SteeringFragment.Redirect);
+        if (!final && !brake)
+            return true;
+        MarkUtteranceResolved(uid);
+        if (brake && RevokePermitAndDetachBrakingHold(uid,
+                () => Volatile.Read(ref _voiceSessionGeneration) == generation && !IsVoiceMutedNow &&
+                      (entryStillValid is null || entryStillValid()) && (_activeTurn is not null || IsPromotingSpeculative),
+                onset.Value.Epoch) is { } epoch)
+        {
+            _ = InterruptInternalAsync("voice_ptt_brake", discardSpeechHolds: false, expectedTurnEpoch: epoch);
+        }
+        else
+        {
+            ReleaseVoiceHold(uid);
+        }
+        return true;
+    }
+
     /// <returns>The single-use prefetch revision for an admitted idle onset; null for rejected or busy speech.</returns>
-    public long? OnVoiceSpeechStarted(string? utteranceId = null)
+    public long? OnVoiceSpeechStarted(string? utteranceId = null, bool pushToTalkHeld = false)
     {
         CancellationTokenSource? watchdogToCancel;
         long? onsetRevision = null;
@@ -580,6 +644,24 @@ public sealed partial class AgentSession
         {
             if (!_voiceSessionActive || _voiceMuted || IsUtteranceResolved(incomingCleanUid))
                 return null;
+            if (_options.PushToTalkEnabled)
+            {
+                if (incomingCleanUid is null)
+                    return null;
+                lock (_speculativeGate)
+                {
+                    if (!_voiceUtteranceLedger.Insert(incomingCleanUid, VoiceUtteranceFlags.OnsetBound,
+                            new PushToTalkOnset(pushToTalkHeld, TurnEpoch)))
+                        return null;
+                }
+                if (!pushToTalkHeld)
+                {
+                    // Keep Windows' commit barrier until this speech is known not to be a brake.
+                    if (HasActiveTurn || IsPromotingSpeculative)
+                        HoldVoiceCommit(incomingCleanUid, 90, requireVoiceSessionActive: true);
+                    return null;
+                }
+            }
             _hasAnonymousPartialBrake = false;
             watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
             assignedTelemetryUid = incomingCleanUid ?? _telemetry.AllocateUtteranceId();
@@ -824,6 +906,8 @@ public sealed partial class AgentSession
         bool identityVerified = false)
     {
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        if (SuppressPushToTalkInput(normalizedItemId, text, utteranceMetrics, final: false, identityVerified))
+            return;
         if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false) ||
             (normalizedItemId is not null && IsUtteranceResolved(normalizedItemId)))
         {
@@ -890,6 +974,8 @@ public sealed partial class AgentSession
         bool identityVerified = false)
     {
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        if (SuppressPushToTalkInput(normalizedItemId, text, utteranceMetrics, final: false, identityVerified))
+            return;
         if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false) ||
             (normalizedItemId is not null && IsUtteranceResolved(normalizedItemId)))
         {
@@ -947,6 +1033,12 @@ public sealed partial class AgentSession
     {
         string currentPartial;
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        if (!IsVoiceCommandAdmitted(normalizedItemId))
+        {
+            if (normalizedItemId is not null && HasVoiceHold(normalizedItemId))
+                HoldVoiceCommit(normalizedItemId, SpeechStoppedFinalTimeoutSeconds, requireVoiceSessionActive: true);
+            return;
+        }
         if (normalizedItemId is null)
             _cloudDecision?.Reset();
         else
@@ -1076,7 +1168,7 @@ public sealed partial class AgentSession
         });
 
         // PR #111 Round-1 P1 #6: Explicit empty string "" is authoritative empty (retracted partial) — ONLY null falls back!
-        string effectivePartial = authoritativePartial is not null
+        string effectivePartial = !_options.PushToTalkEnabled && authoritativePartial is not null
             ? authoritativePartial.Trim()
             : currentPartial.Trim();
         _transcriptFeedback.ShowTranscribing(effectivePartial.Length > 0 ? effectivePartial : currentPartial);
@@ -1434,6 +1526,9 @@ public sealed partial class AgentSession
             (entryStillValid is null || entryStillValid());
         string text = rawText ?? string.Empty;
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        if (SuppressPushToTalkInput(normalizedItemId, text, utteranceMetrics, final: true,
+                identityVerified: normalizedItemId is not null, EffectiveEntryStillValid))
+            return null;
         _cloudDecision?.Reset(normalizedItemId);
 
         // 0. PR #120 + PR #129 R6 P1 #2: Partial-brake revised-Final promotion (must run BEFORE cancelled/superseded filtering!).
