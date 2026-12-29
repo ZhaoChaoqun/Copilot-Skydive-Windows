@@ -839,7 +839,7 @@ public sealed partial class AgentSession
         {
             ["utterance_id"] = normUid ?? string.Empty,
             ["item_id"] = normItem ?? string.Empty,
-            ["text_preview"] = text.Length > 60 ? text[..60] : text
+            ["text_len"] = text.Length
         });
 
         _ = Task.Run(async () =>

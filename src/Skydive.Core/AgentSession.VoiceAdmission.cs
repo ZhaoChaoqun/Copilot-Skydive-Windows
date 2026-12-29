@@ -5,12 +5,14 @@ public sealed partial class AgentSession
     private sealed record PendingVoiceAdmissionContext(
         string? UtteranceId,
         SpeakerMatchResult? Match,
-        VoiceInteractionMode Mode);
+        VoiceInteractionMode Mode,
+        long AdmissionEpoch);
 
     internal readonly record struct VoiceAdmissionEvaluationOutcome(
         bool ShouldProceed,
         VoiceAdmissionDecision Decision,
-        string? UtteranceId);
+        string? UtteranceId,
+        bool BrakeOnly);
 
     private readonly SpeakerEmbeddingEngine _speakerEmbeddingEngine;
     private readonly SpeakerProfileStore _speakerProfileStore;
@@ -23,11 +25,17 @@ public sealed partial class AgentSession
     private readonly bool _ownsDualRailClient;
 
     private readonly object _voiceAdmissionGate = new();
-    private readonly SemaphoreSlim _clearProfilesGate = new(1, 1);
-    private PendingVoiceAdmissionContext? _pendingVoiceAdmissionContext;
+    private readonly Dictionary<string, PendingVoiceAdmissionContext> _pendingVoiceAdmissionByUid = new(StringComparer.Ordinal);
+    private readonly Queue<string> _pendingVoiceAdmissionUidOrder = new();
+    private readonly HashSet<string> _claimedVoiceAdmissionUids = new(StringComparer.Ordinal);
+    private readonly Queue<string> _claimedVoiceAdmissionUidOrder = new();
+    private PendingVoiceAdmissionContext? _pendingAnonymousVoiceAdmission;
+    private Task<bool>? _inFlightClearProfilesTask;
+    private long _voiceAdmissionEpoch;
+    private CancellationTokenSource _admissionEpochCts = new();
     private int _enrollmentPausedForClear;
     private VoiceInteractionMode _voiceInteractionMode;
-    private SpeakerAdmissionRuntimeMode _speakerAdmissionMode;
+    private int _speakerAdmissionModeRaw = (int)SpeakerAdmissionRuntimeMode.Shadow;
 
     public SpeakerEmbeddingEngine SpeakerEmbeddingEngine => _speakerEmbeddingEngine;
     public SpeakerProfileStore SpeakerProfileStore => _speakerProfileStore;
@@ -46,22 +54,71 @@ public sealed partial class AgentSession
 
     public SpeakerAdmissionRuntimeMode SpeakerAdmissionMode
     {
-        get { lock (_voiceStateGate) return _speakerAdmissionMode; }
-        set { lock (_voiceStateGate) _speakerAdmissionMode = value; }
+        get => (SpeakerAdmissionRuntimeMode)Volatile.Read(ref _speakerAdmissionModeRaw);
+        set => Volatile.Write(ref _speakerAdmissionModeRaw, (int)value);
     }
 
-    internal bool IsActiveSpeakerAdmissionEnabled
+    internal bool IsActiveSpeakerAdmissionEnabled =>
+        Volatile.Read(ref _speakerAdmissionModeRaw) == (int)SpeakerAdmissionRuntimeMode.Active;
+
+    private long AdvanceVoiceAdmissionEpoch(out CancellationTokenSource previousCts)
     {
-        get
+        lock (_voiceAdmissionGate)
         {
-            lock (_voiceStateGate)
-                return _speakerAdmissionMode == SpeakerAdmissionRuntimeMode.Active;
+            long next = ++_voiceAdmissionEpoch;
+            previousCts = _admissionEpochCts;
+            _admissionEpochCts = new CancellationTokenSource();
+            _pendingVoiceAdmissionByUid.Clear();
+            _pendingVoiceAdmissionUidOrder.Clear();
+            _claimedVoiceAdmissionUids.Clear();
+            _claimedVoiceAdmissionUidOrder.Clear();
+            _pendingAnonymousVoiceAdmission = null;
+            return next;
+        }
+    }
+
+    /// <summary>
+    /// Atomically claims <paramref name="utteranceId"/> for exactly-once voice admission evaluation
+    /// within the active admission epoch so concurrent duplicate Finals can never double-fire side effects.
+    /// </summary>
+    internal bool TryClaimUtteranceForVoiceAdmission(string? utteranceId)
+    {
+        if (string.IsNullOrEmpty(utteranceId))
+            return true;
+        lock (_voiceAdmissionGate)
+        {
+            if (!_claimedVoiceAdmissionUids.Add(utteranceId))
+                return false;
+            _claimedVoiceAdmissionUidOrder.Enqueue(utteranceId);
+            while (_claimedVoiceAdmissionUidOrder.Count > 64)
+            {
+                string evicted = _claimedVoiceAdmissionUidOrder.Dequeue();
+                _claimedVoiceAdmissionUids.Remove(evicted);
+            }
+            return true;
+        }
+    }
+
+    private (long Epoch, CancellationToken Token) CaptureVoiceAdmissionEpoch()
+    {
+        lock (_voiceAdmissionGate)
+            return (_voiceAdmissionEpoch, _admissionEpochCts.Token);
+    }
+
+    private void ClearPendingVoiceAdmissionForUid(string? utteranceId)
+    {
+        lock (_voiceAdmissionGate)
+        {
+            if (string.IsNullOrEmpty(utteranceId))
+                _pendingAnonymousVoiceAdmission = null;
+            else
+                _pendingVoiceAdmissionByUid.Remove(utteranceId);
         }
     }
 
     /// <summary>
     /// Updates runtime <see cref="VoiceInteractionMode"/>, keeping legacy <c>_options.PushToTalkEnabled</c>
-    /// synchronized and clearing volatile ambient &amp; pending admission state.
+    /// synchronized and revoking volatile ambient &amp; pending admission epoch state.
     /// </summary>
     public void SetVoiceInteractionMode(VoiceInteractionMode mode)
     {
@@ -75,8 +132,9 @@ public sealed partial class AgentSession
         }
 
         _recentAmbientBuffer.Clear();
-        lock (_voiceAdmissionGate)
-            _pendingVoiceAdmissionContext = null;
+        _ = AdvanceVoiceAdmissionEpoch(out CancellationTokenSource prevCts);
+        TryCancel(prevCts);
+        _dualRailClient.CancelActiveTurn();
 
         if (changed)
         {
@@ -88,14 +146,14 @@ public sealed partial class AgentSession
     }
 
     /// <summary>
-    /// Resets volatile RAM-only ambient buffer, pending admission context, and audio tap state
-    /// (called on voice session stop, disconnect, mode switch, and session reset).
+    /// Revokes the active admission epoch and wipes volatile RAM-only ambient buffer, pending admission
+    /// contexts, in-flight audio tap state, and active Dual-Rail uploads.
     /// </summary>
     internal void ResetVoiceAdmissionState(bool resetSessionClusters)
     {
         _recentAmbientBuffer.Clear();
-        lock (_voiceAdmissionGate)
-            _pendingVoiceAdmissionContext = null;
+        _ = AdvanceVoiceAdmissionEpoch(out CancellationTokenSource prevCts);
+        TryCancel(prevCts);
         if (resetSessionClusters)
             _speakerProfileStore.ResetSessionClusters();
         _speakerAudioTap.Reset();
@@ -104,77 +162,92 @@ public sealed partial class AgentSession
 
     /// <summary>
     /// Single-flight off-UI-thread wipe of persisted local Owner voiceprints (macOS PR #139):
-    /// synchronously pauses auto-enrollment, clears volatile ambient/pending/tap state, cancels active
-    /// Dual-Rail turns, awaits atomic disk deletion via <see cref="SpeakerProfileStore.ClearAllProfilesAsync"/>,
-    /// and emits structured telemetry without lying on I/O failure.
+    /// concurrent calls await the same in-flight clear task (never misreporting busy as permission failure),
+    /// synchronously advance <c>_voiceAdmissionEpoch</c>, pause auto-enrollment, wipe ambient/tap/Dual-Rail,
+    /// and await atomic disk deletion via <see cref="SpeakerProfileStore.ClearAllProfilesAsync"/>.
     /// </summary>
-    public async Task<bool> ClearSpeakerProfilesAsync(CancellationToken ct = default)
+    public Task<bool> ClearSpeakerProfilesAsync(CancellationToken ct = default)
     {
-        if (!await _clearProfilesGate.WaitAsync(0, ct).ConfigureAwait(false))
-            return false;
+        Task<bool> sharedTask;
+        lock (_voiceAdmissionGate)
+        {
+            if (_inFlightClearProfilesTask is { IsCompleted: false } existing)
+            {
+                sharedTask = existing;
+            }
+            else
+            {
+                sharedTask = RunClearSpeakerProfilesCoreAsync();
+                _inFlightClearProfilesTask = sharedTask;
+            }
+        }
+        return ct.CanBeCanceled ? sharedTask.WaitAsync(ct) : sharedTask;
+    }
 
+    private async Task<bool> RunClearSpeakerProfilesCoreAsync()
+    {
         Interlocked.Increment(ref _enrollmentPausedForClear);
         try
         {
-            _recentAmbientBuffer.Clear();
-            lock (_voiceAdmissionGate)
-                _pendingVoiceAdmissionContext = null;
-            _speakerAudioTap.Reset();
-            _dualRailClient.CancelActiveTurn();
-
-            bool cleared = await _speakerProfileStore.ClearAllProfilesAsync(ct).ConfigureAwait(false);
+            ResetVoiceAdmissionState(resetSessionClusters: false);
+            bool cleared = await _speakerProfileStore.ClearAllProfilesAsync(CancellationToken.None).ConfigureAwait(false);
             _telemetry.RecordEvent("voice.speaker_profiles_cleared", Snapshot.TurnId, new Dictionary<string, object?>
             {
                 ["ok"] = cleared
             });
 
             if (cleared)
-            {
-                _recentAmbientBuffer.Clear();
-                lock (_voiceAdmissionGate)
-                    _pendingVoiceAdmissionContext = null;
-                _speakerAudioTap.Reset();
-            }
+                ResetVoiceAdmissionState(resetSessionClusters: true);
+
             return cleared;
         }
         finally
         {
             Interlocked.Decrement(ref _enrollmentPausedForClear);
-            _clearProfilesGate.Release();
+            lock (_voiceAdmissionGate)
+            {
+                if (_inFlightClearProfilesTask is { IsCompleted: true })
+                    _inFlightClearProfilesTask = null;
+            }
         }
     }
 
     /// <summary>
-    /// Evaluates Soft-Tag-Only voice admission &amp; addressee gating once for a Final transcript
-    /// BEFORE any executable, buffering, speculative, or memory side effect (macOS PR #139):
-    /// <list type="bullet">
-    /// <item><see cref="SpeakerAdmissionRuntimeMode.Off"/>: skips speaker evaluation (explicit PTT already enforced upstream).</item>
-    /// <item><see cref="SpeakerAdmissionRuntimeMode.Shadow"/> (default): pure observation — logs privacy-safe <c>voice.speaker_shadow</c> telemetry only, never suppresses utterances, never injects Tier-2 headers, never auto-enrolls voiceprints.</item>
-    /// <item><see cref="SpeakerAdmissionRuntimeMode.Active"/>: enforces addressee gating, stores ignored/listen-only speech strictly in the 15s RAM-only <see cref="RecentAmbientBuffer"/>, schedules wake-confirmed single-route auto-enrollment fenced by <c>ProfileGenerationAtOnset</c>, and optionally triggers single-flight Dual-Rail cloud diarization.</item>
-    /// </list>
+    /// Evaluates Soft-Tag-Only voice admission &amp; addressee gating once for a validated, claimed Final transcript
+    /// BEFORE any executable, buffering, speculative, or memory side effect (macOS PR #139).
     /// </summary>
-    internal VoiceAdmissionEvaluationOutcome EvaluateVoiceAdmissionForFinal(
+    internal async Task<VoiceAdmissionEvaluationOutcome> EvaluateVoiceAdmissionForFinalAsync(
         string finalPrompt,
         SpeechUtteranceMetrics? utteranceMetrics,
         string? utteranceId,
-        bool isPushToTalkHeld)
+        bool isPushToTalkHeld,
+        Func<bool> entryStillValid,
+        CancellationToken ct = default)
     {
-        SpeakerAdmissionRuntimeMode admissionMode;
+        SpeakerAdmissionRuntimeMode admissionMode = SpeakerAdmissionMode;
         VoiceInteractionMode interactionMode;
         lock (_voiceStateGate)
-        {
-            admissionMode = _speakerAdmissionMode;
             interactionMode = _voiceInteractionMode;
-        }
 
         if (admissionMode == SpeakerAdmissionRuntimeMode.Off)
         {
-            lock (_voiceAdmissionGate)
-                _pendingVoiceAdmissionContext = null;
-            return new VoiceAdmissionEvaluationOutcome(true, VoiceAdmissionDecision.Admit(), utteranceId);
+            ClearPendingVoiceAdmissionForUid(utteranceId);
+            return new VoiceAdmissionEvaluationOutcome(true, VoiceAdmissionDecision.Admit(), utteranceId, BrakeOnly: false);
         }
 
+        (long capturedAdmissionEpoch, CancellationToken epochToken) = CaptureVoiceAdmissionEpoch();
+        bool pureUrgentBrake = VoiceAdmissionPolicy.IsUrgentBrakePhrase(finalPrompt);
+
         VoiceSpeakerUtteranceEvaluation? tapEvaluation = _speakerAudioTap.LatestEvaluation(utteranceId);
+        if (tapEvaluation is null && !pureUrgentBrake && !string.IsNullOrEmpty(utteranceId) && SpeakerMatchOverrideForTesting is null)
+        {
+            tapEvaluation = await _speakerAudioTap.GetEvaluationAsync(utteranceId, maxWaitMs: 40.0, ct).ConfigureAwait(false);
+        }
+
+        // Re-check validity and admission epoch after bounded async wait before producing any side effect!
+        if (!entryStillValid() || Volatile.Read(ref _voiceAdmissionEpoch) != capturedAdmissionEpoch)
+            return new VoiceAdmissionEvaluationOutcome(false, VoiceAdmissionDecision.IgnoreAmbient(null), utteranceId, BrakeOnly: false);
+
         SpeakerMatchResult? match = SpeakerMatchOverrideForTesting?.Invoke(utteranceId, finalPrompt)
             ?? tapEvaluation?.Match;
         double nowMono = _monotonicNowProvider();
@@ -215,13 +288,12 @@ public sealed partial class AgentSession
         // never buffers ambient chatter, and never silently writes biometric voiceprint files.
         if (admissionMode == SpeakerAdmissionRuntimeMode.Shadow)
         {
-            lock (_voiceAdmissionGate)
-                _pendingVoiceAdmissionContext = null;
-            return new VoiceAdmissionEvaluationOutcome(true, decision, utteranceId);
+            ClearPendingVoiceAdmissionForUid(utteranceId);
+            return new VoiceAdmissionEvaluationOutcome(true, decision, utteranceId, BrakeOnly: false);
         }
 
         // Active mode: wake-confirmed silent Owner auto-enrollment fenced by audio-onset profileGeneration,
-        // single-route completeness, and non-paused clear state.
+        // revocable _voiceAdmissionEpoch, single-route completeness, and non-paused clear state.
         if (decision.ShouldExecute &&
             Volatile.Read(ref _enrollmentPausedForClear) == 0 &&
             tapEvaluation is { IsCrossRouteOrIncomplete: false, Analysis: { } analysis })
@@ -236,8 +308,11 @@ public sealed partial class AgentSession
                 double snrDb = tapEvaluation.Match.Proximity.SnrDb;
                 _ = Task.Run(() =>
                 {
-                    if (Volatile.Read(ref _enrollmentPausedForClear) != 0)
+                    if (Volatile.Read(ref _enrollmentPausedForClear) != 0 ||
+                        Volatile.Read(ref _voiceAdmissionEpoch) != capturedAdmissionEpoch)
+                    {
                         return;
+                    }
                     _ = store.RecordAutoEnrollmentCandidate(
                         analysis: analysis,
                         deviceBucket: bucket,
@@ -248,12 +323,14 @@ public sealed partial class AgentSession
             }
         }
 
-        // Opt-in selective Dual-Rail cloud diarization — strictly non-blocking background Task,
-        // immediately stripping retained PCM upon handoff.
+        // Opt-in selective Dual-Rail cloud diarization — strictly non-blocking, epoch-fenced, and immediately
+        // revoked if ClearSpeakerProfiles / StopVoice / Mute / ModeSwitch runs before Task.Run starts!
         if (_dualRailClient.Configuration.Enabled &&
+            !epochToken.IsCancellationRequested &&
             _speakerAudioTap.ConsumeRetainedPcm(utteranceId) is { Length: > 0 } pcmData)
         {
-            bool isUrgentBrake = decision.Kind == VoiceAdmissionDecisionKind.BrakeBypass;
+            bool isUrgentBrake = decision.Kind == VoiceAdmissionDecisionKind.BrakeBypass ||
+                                 VoiceAdmissionPolicy.HasUrgentBrakePrefix(finalPrompt);
             bool overlapDetected = match?.OverlapDetected ?? false;
             if (DualRailTriggerPolicy.ShouldTrigger(
                     enabled: true,
@@ -264,54 +341,107 @@ public sealed partial class AgentSession
                     isUrgentBrake: isUrgentBrake))
             {
                 DualRailDiarizationClient client = _dualRailClient;
-                _ = Task.Run(() => client.DiarizeIfTriggeredAsync(
-                    pcmData,
-                    VoiceSpeakerAudioTap.SampleRate24k,
-                    interactionMode,
-                    effectiveVoicedMs,
-                    overlapDetected,
-                    isUrgentBrake));
+                _ = Task.Run(async () =>
+                {
+                    if (epochToken.IsCancellationRequested ||
+                        Volatile.Read(ref _voiceAdmissionEpoch) != capturedAdmissionEpoch)
+                    {
+                        return;
+                    }
+                    await client.DiarizeIfTriggeredAsync(
+                        pcmData,
+                        VoiceSpeakerAudioTap.SampleRate24k,
+                        interactionMode,
+                        effectiveVoicedMs,
+                        overlapDetected,
+                        isUrgentBrake,
+                        epochToken).ConfigureAwait(false);
+                });
             }
         }
 
         if (!decision.ShouldExecute)
         {
-            if (decision.AmbientEntry is { } entry)
+            // Compound brake phrase from a suppressed speaker (e.g. high-conf other_1 saying "别发，改给玉林"):
+            // honor the urgent brake-only safety stop without admitting or executing the replacement target!
+            bool brakeOnly = VoiceAdmissionPolicy.HasUrgentBrakePrefix(finalPrompt);
+            if (!brakeOnly && decision.AmbientEntry is { } entry &&
+                Volatile.Read(ref _voiceAdmissionEpoch) == capturedAdmissionEpoch)
+            {
                 _recentAmbientBuffer.Append(entry, nowMono);
-            lock (_voiceAdmissionGate)
-                _pendingVoiceAdmissionContext = null;
-            return new VoiceAdmissionEvaluationOutcome(false, decision, utteranceId);
+            }
+            ClearPendingVoiceAdmissionForUid(utteranceId);
+            return new VoiceAdmissionEvaluationOutcome(false, decision, utteranceId, BrakeOnly: brakeOnly);
         }
 
-        lock (_voiceAdmissionGate)
+        if (decision.Kind == VoiceAdmissionDecisionKind.BrakeBypass)
         {
-            _pendingVoiceAdmissionContext = decision.Kind == VoiceAdmissionDecisionKind.BrakeBypass
-                ? null
-                : new PendingVoiceAdmissionContext(utteranceId, match, interactionMode);
+            ClearPendingVoiceAdmissionForUid(utteranceId);
         }
-        return new VoiceAdmissionEvaluationOutcome(true, decision, utteranceId);
+        else
+        {
+            var ctx = new PendingVoiceAdmissionContext(utteranceId, match, interactionMode, capturedAdmissionEpoch);
+            lock (_voiceAdmissionGate)
+            {
+                if (_voiceAdmissionEpoch == capturedAdmissionEpoch)
+                {
+                    if (string.IsNullOrEmpty(utteranceId))
+                    {
+                        _pendingAnonymousVoiceAdmission = ctx;
+                    }
+                    else
+                    {
+                        if (!_pendingVoiceAdmissionByUid.ContainsKey(utteranceId))
+                        {
+                            _pendingVoiceAdmissionUidOrder.Enqueue(utteranceId);
+                            while (_pendingVoiceAdmissionUidOrder.Count > 16)
+                            {
+                                string evicted = _pendingVoiceAdmissionUidOrder.Dequeue();
+                                _pendingVoiceAdmissionByUid.Remove(evicted);
+                            }
+                        }
+                        _pendingVoiceAdmissionByUid[utteranceId] = ctx;
+                    }
+                }
+            }
+        }
+        return new VoiceAdmissionEvaluationOutcome(true, decision, utteranceId, BrakeOnly: false);
     }
 
     /// <summary>
-    /// Renders the Tier-2 <c>[Voice admission]</c> line for <see cref="IWireProtocol.BuildTurnHeader"/> and
-    /// returns a live-pruning ephemeral provider for <c>[Recent ambient]</c> (so ambient chatter is sent
-    /// ONLY on the wire with <c>store: false</c>, re-pruned on retries, and never stored in replay history or memory).
+    /// Renders the Tier-2 <c>[Voice admission]</c> line bound strictly to <paramref name="utteranceId"/> and
+    /// returns a live-pruning, epoch-revoked ephemeral provider for <c>[Recent ambient]</c> so ambient chatter
+    /// is sent ONLY on the wire with <c>store: false</c>, immediately yields <c>null</c> after clear/stop/mode-switch,
+    /// and never enters replay history or long-term memory.
     /// </summary>
-    internal (string? VoiceAdmissionHeader, Func<string?>? EphemeralAmbientProvider) PrepareVoiceAdmissionForTurn(bool consume)
+    internal (string? VoiceAdmissionHeader, Func<string?>? EphemeralAmbientProvider) PrepareVoiceAdmissionForTurn(
+        string? utteranceId,
+        bool consume)
     {
-        PendingVoiceAdmissionContext? ctx;
+        PendingVoiceAdmissionContext? ctx = null;
+        long currentEpoch;
         lock (_voiceAdmissionGate)
         {
-            ctx = _pendingVoiceAdmissionContext;
-            if (consume)
-                _pendingVoiceAdmissionContext = null;
+            currentEpoch = _voiceAdmissionEpoch;
+            if (!string.IsNullOrEmpty(utteranceId) &&
+                _pendingVoiceAdmissionByUid.TryGetValue(utteranceId, out PendingVoiceAdmissionContext? uidCtx))
+            {
+                ctx = uidCtx;
+                if (consume)
+                    _pendingVoiceAdmissionByUid.Remove(utteranceId);
+            }
+            else if (string.IsNullOrEmpty(utteranceId) && _pendingAnonymousVoiceAdmission is not null)
+            {
+                ctx = _pendingAnonymousVoiceAdmission;
+                if (consume)
+                    _pendingAnonymousVoiceAdmission = null;
+            }
         }
 
-        if (ctx is null)
+        if (ctx is null || ctx.AdmissionEpoch != currentEpoch)
             return (null, null);
 
         double nowMono = _monotonicNowProvider();
-        // Format [Voice admission] metadata header WITHOUT [Recent ambient] so clean history keeps only tags.
         string voiceAdmissionOnly = VoiceAdmissionPolicy.FormatTier2Header(
             ctx.Match,
             recentAmbient: [],
@@ -319,14 +449,18 @@ public sealed partial class AgentSession
             nowMono,
             _recentAmbientBuffer.TtlSeconds);
 
-        // Snapshot current ambient entries and re-prune against live monotonic time on every wire send/retry.
-        IReadOnlyList<AmbientUtteranceEntry> snapshotEntries = _recentAmbientBuffer.GetActiveEntries(nowMono);
-        Func<string?>? ephemeralProvider = snapshotEntries.Count == 0
+        long expectedEpoch = ctx.AdmissionEpoch;
+        IReadOnlyList<AmbientUtteranceEntry> initialEntries = _recentAmbientBuffer.GetActiveEntries(nowMono);
+        Func<string?>? ephemeralProvider = initialEntries.Count == 0
             ? null
-            : () => RecentAmbientBuffer.FormatTier2Section(
-                snapshotEntries,
-                _monotonicNowProvider(),
-                _recentAmbientBuffer.TtlSeconds);
+            : () =>
+            {
+                if (Volatile.Read(ref _voiceAdmissionEpoch) != expectedEpoch)
+                    return null;
+                double liveNow = _monotonicNowProvider();
+                IReadOnlyList<AmbientUtteranceEntry> liveEntries = _recentAmbientBuffer.GetActiveEntries(liveNow);
+                return RecentAmbientBuffer.FormatTier2Section(liveEntries, liveNow, _recentAmbientBuffer.TtlSeconds);
+            };
 
         return (voiceAdmissionOnly, ephemeralProvider);
     }

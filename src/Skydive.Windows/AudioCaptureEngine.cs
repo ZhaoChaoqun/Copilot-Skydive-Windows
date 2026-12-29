@@ -66,6 +66,8 @@ public sealed class AudioCaptureEngine
     private readonly object _deviceStateGate = new();
     private AudioDeviceBucket _activeDeviceBucket = AudioDeviceBucket.Unknown;
     private ulong _activeRouteEpoch;
+    private long _muteEpoch;
+    private volatile bool _isMutedForTap;
 
     public string? ActiveDeviceName { get; private set; }
     public AudioDeviceBucket ActiveDeviceBucket
@@ -82,6 +84,16 @@ public sealed class AudioCaptureEngine
         get { lock (_deviceStateGate) return _activeRouteEpoch; }
     }
     public string? NativeFormatSummary { get; private set; }
+
+    /// <summary>
+    /// Notifies the capture engine of a voice mute/unmute transition so any 40 ms PCM frames buffered
+    /// before or during mute are stamped with an older mute epoch and NEVER forwarded to <see cref="PcmChunkTap"/>.
+    /// </summary>
+    public void NotifyMuteStateChanged(bool muted)
+    {
+        _isMutedForTap = muted;
+        Interlocked.Increment(ref _muteEpoch);
+    }
 
     /// <summary>
     /// Optional non-blocking synchronous tap invoked once per 40 ms 24 kHz mono PCM16 chunk alongside ASR uplink
@@ -199,7 +211,7 @@ public sealed class AudioCaptureEngine
             NativeFormatSummary =
                 $"{sourceSampleRate}Hz {sourceChannels}ch {sourceBitsPerSample}-bit {(sourceIsFloat ? "float" : "PCM")}";
 
-            var channel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(64)
+            var channel = Channel.CreateBounded<(byte[] Chunk, long MuteEpoch)>(new BoundedChannelOptions(64)
             {
                 SingleReader = true,
                 SingleWriter = false,
@@ -260,7 +272,8 @@ public sealed class AudioCaptureEngine
                             var chunk = new byte[ChunkBytes];
                             Buffer.BlockCopy(accumulator, 0, chunk, 0, ChunkBytes);
                             filled = 0;
-                            channel.Writer.TryWrite(chunk);
+                            long stamp = _isMutedForTap ? -1L : Volatile.Read(ref _muteEpoch);
+                            channel.Writer.TryWrite((chunk, stamp));
                         }
                     }
                 }
@@ -344,8 +357,9 @@ public sealed class AudioCaptureEngine
             {
                 while (await channel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
                 {
-                    while (channel.Reader.TryRead(out byte[]? chunk))
+                    while (channel.Reader.TryRead(out var item))
                     {
+                        byte[] chunk = item.Chunk;
                         ct.ThrowIfCancellationRequested();
                         chunksInSession++;
                         if (chunksInSession >= StableSessionChunkThreshold)
@@ -355,7 +369,8 @@ public sealed class AudioCaptureEngine
                         smoothedVisualLevel = StepSmoothedVisualLevel(smoothedVisualLevel, (float)rms);
                         double peakOut = Math.Min(1.0, peak * 1.4);
                         LevelChanged?.Invoke(smoothedVisualLevel, peakOut);
-                        PcmChunkTap?.Invoke(chunk, sessionRouteEpoch, resolvedBucket);
+                        if (!_isMutedForTap && item.MuteEpoch >= 0 && item.MuteEpoch == Volatile.Read(ref _muteEpoch))
+                            PcmChunkTap?.Invoke(chunk, sessionRouteEpoch, resolvedBucket);
                         yield return chunk;
                     }
                 }

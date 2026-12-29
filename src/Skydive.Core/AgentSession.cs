@@ -470,7 +470,7 @@ public sealed partial class AgentSession : IDisposable
         else if (_options.VoiceInteractionMode == VoiceInteractionMode.PushToTalk)
             _options.PushToTalkEnabled = true;
         _voiceInteractionMode = _options.VoiceInteractionMode;
-        _speakerAdmissionMode = _options.SpeakerAdmissionMode;
+        Volatile.Write(ref _speakerAdmissionModeRaw, (int)_options.SpeakerAdmissionMode);
         _speakerEmbeddingEngine = speakerEmbeddingEngine ?? new SpeakerEmbeddingEngine(UnavailableSpeakerEmbeddingBackend.Instance);
         _speakerProfileStore = speakerProfileStore ?? new SpeakerProfileStore(
             Path.Combine(Path.GetTempPath(), $"skydive-speaker-profiles-session-{Guid.NewGuid():N}.json"),
@@ -1142,7 +1142,8 @@ public sealed partial class AgentSession : IDisposable
             frame?.ImageHeight ?? 0,
             _overlayProjector.DescribeVisibleOverlays(),
             memorySnapshot: FrozenMemorySnapshot,
-            userCustomInstructions: _userCustomInstructions);
+            userCustomInstructions: _userCustomInstructions,
+            includeVoiceAdmissionRules: IsActiveSpeakerAdmissionEnabled);
     }
 
     private void LogSessionVisualKvWarmupSkipped(string reason)
@@ -3085,7 +3086,7 @@ public sealed partial class AgentSession : IDisposable
                 var (reviewSummary, observedRevision) = stepPermit.ObserveReviewForStep();
                 (string? stepVoiceAdmissionHeader, Func<string?>? stepEphemeralAmbientProvider) =
                     step == 0 && !isContinuation && fromVoice
-                        ? PrepareVoiceAdmissionForTurn(consume: true)
+                        ? PrepareVoiceAdmissionForTurn(voiceUtteranceId, consume: true)
                         : (null, null);
                 string turnHeader = _wire.BuildTurnHeader(
                     _clock(),
@@ -7644,7 +7645,6 @@ public sealed partial class AgentSession : IDisposable
             _speakerAudioTap.Dispose();
         if (_ownsDualRailClient)
             _dualRailClient.Dispose();
-        _clearProfilesGate.Dispose();
         _overlay.PersistentVisualMutated -= OnOverlayPersistentVisualMutated;
         // PR #45: shutdown / dispose must NOT spawn background consolidation.
         CancelMemoryConsolidation(clearBufferedTrajectories: false);

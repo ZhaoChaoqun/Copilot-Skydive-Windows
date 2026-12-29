@@ -473,9 +473,16 @@ public sealed class DualRailDiarizationClient : IDisposable
             return null;
         }
 
-        // Single-flight: skip cleanly if another Dual-Rail turn is already in flight (never queue unbounded audio).
-        if (!_singleFlight.Wait(0))
+        // Single-flight: skip cleanly if another Dual-Rail turn is already in flight or client was disposed concurrently.
+        try
+        {
+            if (!_singleFlight.Wait(0))
+                return null;
+        }
+        catch (ObjectDisposedException)
+        {
             return null;
+        }
 
         CancellationTokenSource? linkedCts = null;
         try

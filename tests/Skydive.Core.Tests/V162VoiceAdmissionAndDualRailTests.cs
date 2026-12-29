@@ -109,12 +109,14 @@ internal static class V162VoiceAdmissionAndDualRailTests
         buf.Clear();
         bool clearedOk = buf.GetActiveCount(113.0) == 0;
 
-        // Tier-1 static prompt preserves all 3 ## Voice admission rules
-        string staticPrompt = SkydiveWireProtocol.Default.BuildSystemPrompt(["click"], 1280, 720);
+        // Tier-1 static prompt stays byte-identical in Off/Shadow (no Voice admission rules) and adds 3 rules ONLY in Active!
+        string defaultPrompt = SkydiveWireProtocol.Default.BuildSystemPrompt(["click"], 1280, 720);
+        string activePrompt = SkydiveWireProtocol.Default.BuildSystemPrompt(["click"], 1280, 720, null, null, null, includeVoiceAdmissionRules: true);
         bool staticRulesOk =
-            staticPrompt.Contains("## Voice admission", StringComparison.Ordinal) &&
-            staticPrompt.Contains("[Voice admission]", StringComparison.Ordinal) &&
-            staticPrompt.Contains("[Recent ambient]", StringComparison.Ordinal);
+            !defaultPrompt.Contains("## Voice admission", StringComparison.Ordinal) &&
+            activePrompt.Contains("## Voice admission", StringComparison.Ordinal) &&
+            activePrompt.Contains("[Voice admission]", StringComparison.Ordinal) &&
+            activePrompt.Contains("[Recent ambient]", StringComparison.Ordinal);
 
         check(capAndSanitizeOk && expiredAll && clearedOk && staticRulesOk,
             "v1.62 #139: RecentAmbientBuffer enforces 15s TTL/max-6/sanitization and static Tier-1 keeps 3 voice-admission rules");
@@ -143,6 +145,12 @@ internal static class V162VoiceAdmissionAndDualRailTests
         var browserDocTab = ActiveCallHintDetector.Evaluate(new ActiveCallEnvironmentSnapshot(
             new HashSet<string>(["chrome"], StringComparer.OrdinalIgnoreCase),
             [new ActiveCallWindowSummary("chrome", "Q4 Meeting Notes - Notion - Google Chrome")]));
+        var teamsCallsHistory = ActiveCallHintDetector.Evaluate(new ActiveCallEnvironmentSnapshot(
+            new HashSet<string>(["ms-teams"], StringComparer.OrdinalIgnoreCase),
+            [new ActiveCallWindowSummary("ms-teams", "Calls | Microsoft Teams")]));
+        var googleMeetHelp = ActiveCallHintDetector.Evaluate(new ActiveCallEnvironmentSnapshot(
+            new HashSet<string>(["chrome"], StringComparer.OrdinalIgnoreCase),
+            [new ActiveCallWindowSummary("chrome", "Google Meet Help - Google Chrome")]));
 
         var detector = new ActiveCallHintDetector(() => new ActiveCallEnvironmentSnapshot(
             new HashSet<string>(["ms-teams"], StringComparer.OrdinalIgnoreCase),
@@ -151,15 +159,17 @@ internal static class V162VoiceAdmissionAndDualRailTests
         check(
             teamsActive is { AppName: "Microsoft Teams", AutoSwitch: false, SuggestedMode: VoiceInteractionMode.MeetingAssist } &&
             teamsIdleChat is null &&
+            teamsCallsHistory is null &&
             zoomActive is { AppName: "Zoom", AutoSwitch: false } &&
             zoomIdle is null &&
             weMeetMinimized is null &&
             browserMeet is { AppName: "Browser Meeting", AutoSwitch: false } &&
             browserDocTab is null &&
+            googleMeetHelp is null &&
             detector.DetectSuggestion(VoiceInteractionMode.Personal) is { AutoSwitch: false } &&
             detector.DetectSuggestion(VoiceInteractionMode.MeetingAssist) is null &&
             detector.DetectSuggestion(VoiceInteractionMode.PushToTalk) is null,
-            "v1.62 #139: ActiveCallHintDetector detects active calls with AutoSwitch=false and rejects idle hubs/minimized/generic tabs");
+            "v1.62 #139: ActiveCallHintDetector detects active calls with AutoSwitch=false and rejects idle hubs/Calls history/help pages/minimized/generic tabs");
     }
 
     private static void TestVoiceAdmissionPolicyInvariants(Action<bool, string> check)
@@ -175,11 +185,15 @@ internal static class V162VoiceAdmissionAndDualRailTests
         var uncalibrated = new SpeakerMatchResult(SpeakerLabel.Unknown, 0.0f, SpeakerMatchConfidence.Low, false, 2_000, AudioDeviceBucket.BuiltInMic, nearMetrics, false);
         var overlapOther = new SpeakerMatchResult(SpeakerLabel.Other(1), 0.15f, SpeakerMatchConfidence.High, true, 2_500, AudioDeviceBucket.BuiltInMic, nearMetrics, true);
 
-        // 1. Hard Safety Invariant #1: Urgent brake ALWAYS bypasses even for far non-owner / unheld PTT / MeetingAssist!
+        // 1. Hard Safety Invariant #1: Pure standalone urgent brake ALWAYS bypasses, while compound redirect
+        //    from high-conf other_1 ("别发，改给玉林") NEVER bypasses admission (HasUrgentBrakePrefix=true -> brake-only!).
+        var compoundOtherBrake = policy.EvaluateAddressee("别发，改给玉林", highOtherNear, [], VoiceInteractionMode.Personal, true, 100.0);
         bool brakeAlwaysBypasses =
             policy.EvaluateAddressee("停", highOtherFar, [], VoiceInteractionMode.Personal, false, 100.0).Kind == VoiceAdmissionDecisionKind.BrakeBypass &&
             policy.EvaluateAddressee("别发", highOtherFar, [], VoiceInteractionMode.PushToTalk, false, 100.0, isPushToTalkActive: false).Kind == VoiceAdmissionDecisionKind.BrakeBypass &&
-            policy.EvaluateAddressee("don't send", highOtherFar, [], VoiceInteractionMode.MeetingAssist, false, 100.0).Kind == VoiceAdmissionDecisionKind.BrakeBypass;
+            policy.EvaluateAddressee("don't send", highOtherFar, [], VoiceInteractionMode.MeetingAssist, false, 100.0).Kind == VoiceAdmissionDecisionKind.BrakeBypass &&
+            compoundOtherBrake.Kind == VoiceAdmissionDecisionKind.IgnoreAmbient &&
+            VoiceAdmissionPolicy.HasUrgentBrakePrefix("别发，改给玉林");
 
         // 2. Hard Safety Invariant #2: Soft-Tag-Only in Personal never hard-drops uncalibrated / short / low-conf / overlap / null!
         bool softTagNeverDrops =
@@ -200,10 +214,11 @@ internal static class V162VoiceAdmissionAndDualRailTests
         var ownerDesktop = policy.EvaluateAddressee("帮我打开记事本", highOwner, [ambientQuestion], VoiceInteractionMode.Personal, false, 100.0);
         var ownerBusy = policy.EvaluateAddressee("随便", highOwner, [ambientQuestion], VoiceInteractionMode.Personal, hasActiveTurn: true, 100.0);
 
-        // 5. Meeting Assist & Push-to-Talk
+        // 5. Meeting Assist & Push-to-Talk (bare noun discussion stays ListenOnly; explicit verb admits!)
         var meetingChat = policy.EvaluateAddressee("我觉得方案二更稳妥", highOwner, [], VoiceInteractionMode.MeetingAssist, false, 100.0);
+        var meetingNounDiscussion = policy.EvaluateAddressee("我们昨天讨论了这个文件的字体", uncalibrated, [], VoiceInteractionMode.MeetingAssist, false, 100.0);
         var meetingWake = policy.EvaluateAddressee("Skydive 总结一下刚才的讨论", highOwner, [], VoiceInteractionMode.MeetingAssist, false, 100.0);
-        var meetingDirective = policy.EvaluateAddressee("打开浏览器", highOwner, [], VoiceInteractionMode.MeetingAssist, false, 100.0);
+        var meetingDirective = policy.EvaluateAddressee("放大这个文件的字体", highOwner, [], VoiceInteractionMode.MeetingAssist, false, 100.0);
         var pttUnheld = policy.EvaluateAddressee("打开记事本", highOwner, [], VoiceInteractionMode.PushToTalk, false, 100.0, isPushToTalkActive: false);
         var pttHeld = policy.EvaluateAddressee("打开记事本", highOwner, [], VoiceInteractionMode.PushToTalk, false, 100.0, isPushToTalkActive: true);
 
@@ -217,12 +232,13 @@ internal static class V162VoiceAdmissionAndDualRailTests
             ownerDesktop.Kind == VoiceAdmissionDecisionKind.Admit &&
             ownerBusy.Kind == VoiceAdmissionDecisionKind.Admit &&
             meetingChat.Kind == VoiceAdmissionDecisionKind.ListenOnly &&
+            meetingNounDiscussion.Kind == VoiceAdmissionDecisionKind.ListenOnly &&
             meetingWake.Kind == VoiceAdmissionDecisionKind.Admit &&
             meetingDirective.Kind == VoiceAdmissionDecisionKind.Admit &&
             pttUnheld.Kind == VoiceAdmissionDecisionKind.IgnoreAmbient &&
             pttHeld.Kind == VoiceAdmissionDecisionKind.Admit &&
             (pttHeld.Tier2Header?.Contains("[Voice admission]", StringComparison.Ordinal) ?? false),
-            "v1.62 #139: VoiceAdmissionPolicy enforces urgent brake bypass, Soft-Tag-Only, Owner reply cues, MeetingAssist, and PTT");
+            "v1.62 #139: VoiceAdmissionPolicy enforces standalone brake bypass, compound-brake isolation, Soft-Tag-Only, MeetingAssist verb filter, and PTT");
     }
 
     private static async Task TestVoiceSpeakerAudioTapAndRouteEpochIsolationAsync(Action<bool, string> check)
@@ -323,19 +339,42 @@ internal static class V162VoiceAdmissionAndDualRailTests
                 clock += 16.0;
                 byte[]? expiredPcm = tapDual.ConsumeRetainedPcm("u012");
 
+                // 65th utterance FIFO deduplication regression (Grok R1 P2 + Codex R1 P2 #3):
+                // duplicate MarkSpeechStopped on the 65th utterance MUST NOT overwrite valid evaluation with empty PCM!
+                for (int n = 1; n <= 65; n++)
+                {
+                    string u = $"fifo_{n:000}";
+                    tapDual.MarkSpeechStarted(u, routeEpoch: 3, deviceBucket: AudioDeviceBucket.BuiltInMic);
+                    if (n == 65)
+                        tapDual.AppendPcm24kChunk(MakeSine24kPcmBytes(1200), routeEpoch: 3, deviceBucket: AudioDeviceBucket.BuiltInMic);
+                    tapDual.MarkSpeechStopped(u, voicedDurationMs: n == 65 ? 1_200 : 100);
+                }
+                // Immediately send duplicate stop for fifo_065 (simulating SpeechStoppedWithContext after LocalSpeechEnded)
+                tapDual.MarkSpeechStopped("fifo_065", voicedDurationMs: 1_200);
+                VoiceSpeakerUtteranceEvaluation? ev65 = null;
+                for (int i = 0; i < 60 && ev65 is null; i++)
+                {
+                    ev65 = tapDual.LatestEvaluation("fifo_065") ?? await tapDual.GetEvaluationAsync("fifo_065", 50);
+                    if (ev65 is null) await Task.Delay(15);
+                }
+                bool ev65Preserved = ev65 is { IsCrossRouteOrIncomplete: false, Pcm24kData: null } &&
+                                     ev65.Match.SpeakerLabel == SpeakerLabel.Owner &&
+                                     tapDual.ConsumeRetainedPcm("fifo_065") is { Length: > 0 };
+
                 ulong genBeforeReset = tapDual.CurrentSessionGeneration;
                 tapDual.Reset();
 
                 check(
-                    ev10 is { IsCrossRouteOrIncomplete: false } &&
+                    ev10 is { IsCrossRouteOrIncomplete: false, Pcm24kData: null } &&
                     consumed1 is { Length: > 0 } && consumed2 is null &&
                     ev11 is { IsCrossRouteOrIncomplete: true, Analysis: null, Pcm24kData: null } &&
                     ev11.Match.SpeakerLabel == SpeakerLabel.Unknown && ev11.Match.Confidence == SpeakerMatchConfidence.Low &&
                     tapDual.ConsumeRetainedPcm("u011") is null &&
-                    ev12 is not null && expiredPcm is null &&
+                    ev12 is { Pcm24kData: null } && expiredPcm is null &&
+                    ev65Preserved &&
                     tapDual.CurrentSessionGeneration == genBeforeReset + 1 &&
                     tapDual.LatestEvaluation("u010") is null,
-                    "v1.62 #139: VoiceSpeakerAudioTap isolates hot-plug routeEpoch changes, strips Dual-Rail PCM on consume/TTL, and fences Reset()");
+                    "v1.62 #139: VoiceSpeakerAudioTap keeps public PCM null, preserves 65th FIFO stop dedup, isolates hot-plug routeEpoch, and fences Reset()");
             }
         }
         finally
@@ -635,13 +674,14 @@ internal static class V162VoiceAdmissionAndDualRailTests
                 check(
                     report is { Completed: true } &&
                     shadowModel.Requests.Count == 1 &&
+                    !shadowModel.Requests[0].Instructions.Contains("## Voice admission", StringComparison.Ordinal) &&
                     !shadowModel.Requests[0].UserText.Contains("[Voice admission]", StringComparison.Ordinal) &&
                     shadowModel.Requests[0].EphemeralUserContextProvider is null &&
                     shadowEvent.Name == "voice.speaker_shadow" &&
                     noRawTextInShadow &&
                     shadowSession.RecentAmbientBuffer.GetActiveCount(monoNow) == 0 &&
                     !File.Exists(shadowProfilePath),
-                    "v1.62 #139: Default shadow mode logs privacy-safe telemetry without dropping turns, injecting headers, or persisting voiceprints");
+                    "v1.62 #139: Default shadow mode preserves Tier-1 prompt byte-identically and logs privacy-safe telemetry without dropping or persisting");
             }
 
             // 2. ACTIVE mode: suppresses pre-Final speculation, buffers high-conf non-owner chatter strictly in RAM
@@ -682,18 +722,37 @@ internal static class V162VoiceAdmissionAndDualRailTests
                 var ownerReport = await activeSession.HandleVoiceFinalTranscriptAsync("打开记事本", null, "u002");
                 ModelTurnRequest? ownerReq = activeModel.Requests.LastOrDefault();
                 string? ephLive = ownerReq?.EphemeralUserContextProvider?.Invoke();
-                monoNow += 20.0; // > 15s later -> retry re-prunes expired ambient cleanly!
-                string? ephExpired = ownerReq?.EphemeralUserContextProvider?.Invoke();
+                // Codex R1 P1 #7: Clearing speaker profiles revokes _voiceAdmissionEpoch so retries immediately yield null!
+                bool cleared1 = await activeSession.ClearSpeakerProfilesAsync();
+                string? ephAfterClear = ownerReq?.EphemeralUserContextProvider?.Invoke();
+
+                // Codex R1 P1 #5: Preempted admitted Owner fragment A + suppressed bystander successor B MUST flush A (not strand A)!
+                activeSession.OnVoiceSpeechStarted("u003");
+                activeSession.OnVoiceSpeechStarted("u004"); // preempts u003
+                var deferredA = await activeSession.HandleVoiceFinalTranscriptAsync("打开浏览器", null, "u003");
+                int reqCountBeforeB = activeModel.Requests.Count;
+                activeSession.SpeakerMatchOverrideForTesting = (uid, _) => uid == "u004" ? highOther : highOwner;
+                var flushedBySuppressedB = await activeSession.HandleVoiceFinalTranscriptAsync("今天天气不错", null, "u004");
+
+                // Concurrent ClearSpeakerProfilesAsync shares single in-flight task (never misreports busy as failure!)
+                Task<bool> c1 = activeSession.ClearSpeakerProfilesAsync();
+                Task<bool> c2 = activeSession.ClearSpeakerProfilesAsync();
+                bool[] clearBoth = await Task.WhenAll(c1, c2);
 
                 check(
                     specBlockedInActive && suppressedOk &&
                     ownerReport is { Completed: true } &&
                     ownerReq is not null &&
+                    ownerReq.Instructions.Contains("## Voice admission", StringComparison.Ordinal) &&
                     ownerReq.UserText.Contains("[Voice admission]", StringComparison.Ordinal) &&
                     !ownerReq.UserText.Contains("[Recent ambient]", StringComparison.Ordinal) &&
                     (ephLive?.Contains("中午去吃面吗？", StringComparison.Ordinal) ?? false) &&
-                    ephExpired is null,
-                    "v1.62 #139: Active mode blocks pre-Final speculation, buffers ambient in RAM only, and supplies live-pruned ephemeral ambient context");
+                    cleared1 && ephAfterClear is null &&
+                    deferredA is null &&
+                    flushedBySuppressedB is { Completed: true } &&
+                    activeModel.Requests.Count == reqCountBeforeB + 1 &&
+                    clearBoth[0] && clearBoth[1],
+                    "v1.62 #139: Active mode revokes ephemeral ambient on clear, flushes admitted predecessor on suppressed successor, and shares single-flight clear");
             }
 
             // 3. TerraResponsesClient privacy isolation: ephemeral [Recent ambient] is sent on the wire with store=false,

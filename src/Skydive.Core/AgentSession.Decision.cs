@@ -15,7 +15,10 @@ public sealed partial class AgentSession
     private bool _requireFreshDecisionOnset;
     private long _decisionAccessRevision;
 
-    private bool AwaitingDecisionPredecessorLocked => _cloudDecision is { IsActive: true } &&
+    private bool IsCloudDecisionEffectivelyActive =>
+        !IsActiveSpeakerAdmissionEnabled && _cloudDecision is { IsActive: true };
+
+    private bool AwaitingDecisionPredecessorLocked => IsCloudDecisionEffectivelyActive &&
         (_preemptedUtteranceIds.Count != 0 || _pendingAnonymousPreemptedFinalCount != 0);
 
     private void AbandonFailedDecisionChainLocked(string? uid)

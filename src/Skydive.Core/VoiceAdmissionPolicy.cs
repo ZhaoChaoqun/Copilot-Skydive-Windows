@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
-using System.Threading.Channels;
 
 namespace Skydive.Core;
 
@@ -359,7 +358,11 @@ public sealed class ActiveCallHintDetector
             ["ms-teams", "teams"],
             "Microsoft Teams",
             ["| microsoft teams", "meeting", "call", "会议", "通话", "huddle", "teams 会议"],
-            ["chat | microsoft teams", "activity | microsoft teams", "calendar | microsoft teams", "teams | microsoft teams"]),
+            [
+                "chat | microsoft teams", "activity | microsoft teams", "calendar | microsoft teams",
+                "teams | microsoft teams", "calls | microsoft teams", "通话 | microsoft teams",
+                "call history | microsoft teams", "通话记录 | microsoft teams"
+            ]),
         new(
             ["zoom"],
             "Zoom",
@@ -387,11 +390,17 @@ public sealed class ActiveCallHintDetector
         "msedge", "chrome", "firefox", "brave", "opera", "vivaldi", "arc"
     };
 
-    // Require explicit conferencing-product markers (never bare generic "meeting" in a docs/calendar tab!).
+    // Require explicit conferencing-product markers (never bare generic "meeting" or help/docs pages!).
     private static readonly string[] BrowserCallKeywords =
     [
-        "google meet", "meet - ", "zoom meeting", "webex meeting", "tencent meeting", "腾讯会议",
+        "meet - ", "zoom meeting", "webex meeting", "tencent meeting", "腾讯会议",
         "teams meeting", "call with ", "huddle - slack"
+    ];
+
+    private static readonly string[] BrowserExcludedNonCallKeywords =
+    [
+        "help", "support", "docs", "documentation", "download", "pricing", "blog", "about",
+        "帮助", "支持", "文档", "下载", "介绍", "call history", "通话记录"
     ];
 
     private readonly Func<ActiveCallEnvironmentSnapshot> _snapshotProvider;
@@ -447,10 +456,16 @@ public sealed class ActiveCallHintDetector
                 if (rule.ExcludedHubTitles.Any(ex => string.Equals(lowerTitle, ex, StringComparison.Ordinal)))
                     continue;
 
-                // Teams main hub titles without a meeting/call cue (e.g. "Chat | Microsoft Teams") are excluded above;
-                // require an active call/meeting cue rather than bare app name.
+                // Teams main hub titles without a meeting/call cue (e.g. "Chat | Microsoft Teams", "Calls | Microsoft Teams")
+                // are excluded; require an active call/meeting cue and reject call history / dialpad pages.
                 if (string.Equals(rule.AppName, "Microsoft Teams", StringComparison.Ordinal))
                 {
+                    if (lowerTitle.StartsWith("calls |", StringComparison.Ordinal) ||
+                        lowerTitle.Contains("call history", StringComparison.Ordinal) ||
+                        lowerTitle.Contains("通话记录", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
                     bool hasTeamsCallCue =
                         lowerTitle.Contains("meeting", StringComparison.Ordinal) ||
                         lowerTitle.Contains("call", StringComparison.Ordinal) ||
@@ -490,7 +505,14 @@ public sealed class ActiveCallHintDetector
                 continue;
 
             string lowerTitle = win.WindowTitle.Trim().ToLowerInvariant();
-            if (BrowserCallKeywords.Any(kw => lowerTitle.Contains(kw, StringComparison.Ordinal)))
+            if (BrowserExcludedNonCallKeywords.Any(ex => lowerTitle.Contains(ex, StringComparison.Ordinal)))
+                continue;
+            bool matchesBrowserCall =
+                BrowserCallKeywords.Any(kw => lowerTitle.Contains(kw, StringComparison.Ordinal)) ||
+                (lowerTitle.Contains("google meet", StringComparison.Ordinal) &&
+                 (lowerTitle.Contains(" - ", StringComparison.Ordinal) &&
+                  !lowerTitle.StartsWith("google meet", StringComparison.Ordinal)));
+            if (matchesBrowserCall)
             {
                 return new ActiveCallHint("Browser Meeting", win.ProcessName, "browser_meeting_window");
             }
@@ -564,9 +586,7 @@ public sealed class VoiceAdmissionPolicy
         "圈出", "标一下", "标注", "高亮", "清屏", "清空",
         "改成", "改为", "调大", "调小", "放大", "缩小", "撤销", "撤回", "重做",
         "换个", "换成", "换一", "替换", "删掉", "删除", "删一", "上一步",
-        "滚动", "往上滚", "往下滚", "翻页", "复制", "粘贴", "剪切", "保存", "新建",
-        "文字", "字体", "字号", "屏幕", "窗口", "页面", "网页", "标签页",
-        "这张图", "这个图", "这个按钮", "这个文件", "文件夹", "桌面", "光标"
+        "滚动", "往上滚", "往下滚", "翻页", "复制", "粘贴", "剪切", "保存", "新建"
     ];
 
     private static readonly string[] EnActionVerbs =
@@ -578,12 +598,6 @@ public sealed class VoiceAdmissionPolicy
         "search", "find", "lookup", "check", "summarize", "translate", "explain",
         "draw", "circle", "highlight", "annotate", "screenshot", "capture", "clear",
         "press", "zoom", "move", "select", "focus", "navigate", "browse"
-    ];
-
-    private static readonly string[] EnScreenDeictics =
-    [
-        "this screen", "on screen", "this window", "this page", "this tab",
-        "this button", "this image", "this chart", "this file", "desktop"
     ];
 
     private static readonly HashSet<string> DirectionalOrSpeed = new(StringComparer.OrdinalIgnoreCase)
@@ -800,25 +814,61 @@ public sealed class VoiceAdmissionPolicy
         return $"{metrics.Proximity.ToWireValue()}(snr={snrStr}dB)";
     }
 
+    private static readonly HashSet<string> StandaloneNegativeBrakePhrases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "别发", "别点", "别动", "别发了", "别点了", "别动了", "不要发", "不要点", "先别发", "先别点",
+        "don't send", "do not send", "don't click", "do not click", "don't submit", "do not submit"
+    };
+
+    private static readonly string[] CompoundBrakePrefixes =
+    [
+        "别发", "别点", "别动", "不要发", "不要点", "先别发", "先别点", "停一下", "停", "取消",
+        "don't send", "do not send", "don't click", "do not click", "stop", "cancel", "wait"
+    ];
+
+    /// <summary>
+    /// Returns <c>true</c> ONLY for pure standalone urgent brake/cancel phrases (NEVER compound redirect
+    /// instructions such as "别发，改给玉林", so a high-confidence non-owner cannot hijack a replacement target
+    /// under <see cref="VoiceAdmissionDecisionKind.BrakeBypass"/>).
+    /// </summary>
     public static bool IsUrgentBrakePhrase(string? transcript)
     {
         string trimmed = (transcript ?? string.Empty).Trim();
         if (trimmed.Length == 0)
             return false;
 
-        if (ActiveTurnBargeInGuard.IsStandaloneBrake(trimmed) ||
-            ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmed))
-        {
+        if (ActiveTurnBargeInGuard.IsStandaloneBrake(trimmed))
             return true;
-        }
+
+        string normalized = VoiceBargeInPolicy.Normalize(trimmed);
+        return normalized.Length > 0 && StandaloneNegativeBrakePhrases.Contains(normalized);
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> when a compound utterance begins with an urgent brake prefix (e.g. "别发，改给玉林"),
+    /// allowing <see cref="AgentSession"/> to execute the brake-only safety stop without admitting the trailing replacement clause.
+    /// </summary>
+    public static bool HasUrgentBrakePrefix(string? transcript)
+    {
+        string trimmed = (transcript ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+            return false;
+        if (IsUrgentBrakePhrase(trimmed))
+            return true;
 
         string lower = trimmed.ToLowerInvariant();
-        return trimmed.Contains("别发", StringComparison.Ordinal) ||
-               trimmed.Contains("别点", StringComparison.Ordinal) ||
-               trimmed.Contains("别动", StringComparison.Ordinal) ||
-               ContainsWordBoundaryPhrase("don't send", lower) ||
-               ContainsWordBoundaryPhrase("do not send", lower) ||
-               ContainsWordBoundaryPhrase("don't click", lower);
+        for (int i = 0; i < CompoundBrakePrefixes.Length; i++)
+        {
+            string prefix = CompoundBrakePrefixes[i];
+            if (!lower.StartsWith(prefix, StringComparison.Ordinal))
+                continue;
+            if (lower.Length == prefix.Length)
+                return true;
+            char next = lower[prefix.Length];
+            if (!IsAsciiAlnum(next))
+                return true;
+        }
+        return false;
     }
 
     public static bool ContainsWakeWord(string? transcript)
@@ -864,15 +914,10 @@ public sealed class VoiceAdmissionPolicy
             return true;
         }
 
+        // Require an explicit action verb alongside screen-deictic nouns (never admit pure nouns like "this file").
         for (int i = 0; i < EnActionVerbs.Length; i++)
         {
             if (ContainsWordBoundaryPhrase(EnActionVerbs[i], lower))
-                return true;
-        }
-
-        for (int i = 0; i < EnScreenDeictics.Length; i++)
-        {
-            if (lower.Contains(EnScreenDeictics[i], StringComparison.Ordinal))
                 return true;
         }
 
@@ -1045,10 +1090,12 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
     private readonly Func<double> _nowProvider;
 
     private readonly object _stateLock = new();
-    private Channel<TapEvent> _channel;
-    private CancellationTokenSource _disposeCts = new();
-    private Task _drainTask;
+    private readonly Queue<TapEvent> _eventQueue = new();
+    private readonly SemaphoreSlim _queueSignal = new(0, int.MaxValue);
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly Task _drainTask;
 
+    private int _queuedPcmCount;
     private ulong _sessionGeneration;
     private ulong _lastObservedRouteEpoch;
     private bool _hasObservedRouteEpoch;
@@ -1062,9 +1109,11 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
     private readonly List<byte> _preRoll = new(PreRollBytes + 2048);
     private readonly List<byte> _activePcm = new(SampleRate24k * 4);
     private readonly HashSet<string> _stoppedUtteranceIds = new(StringComparer.Ordinal);
+    private readonly Queue<string> _stoppedUtteranceOrder = new();
     private readonly Dictionary<string, VoiceSpeakerUtteranceEvaluation> _completedByUtteranceId = new(StringComparer.Ordinal);
     private readonly List<string> _completedOrder = [];
-    private readonly Dictionary<string, (Task<VoiceSpeakerUtteranceEvaluation?> Task, CancellationTokenSource Cts)> _inFlightByUtteranceId =
+    private readonly Dictionary<string, (byte[] Pcm, double CompletedAt)> _retainedPcmByUtteranceId = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (TaskCompletionSource<VoiceSpeakerUtteranceEvaluation?> Tcs, CancellationTokenSource Cts)> _inFlightByUtteranceId =
         new(StringComparer.Ordinal);
     private bool _disposed;
 
@@ -1089,8 +1138,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         _deviceBucketProvider = deviceBucketProvider ?? (() => AudioDeviceBucket.Unknown);
         _routeEpochProvider = routeEpochProvider ?? (() => 0UL);
 
-        _channel = CreateChannel();
-        _drainTask = Task.Run(() => DrainLoopAsync(_channel, _disposeCts.Token));
+        _drainTask = Task.Run(() => DrainLoopAsync(_disposeCts.Token));
     }
 
     public bool DualRailEnabled { get; }
@@ -1107,7 +1155,8 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
 
     /// <summary>
     /// Non-blocking 24 kHz PCM16 tap entry point invoked alongside ASR uplink.
-    /// Copies the slice immediately and drops cleanly if the bounded queue is full (marking the utterance incomplete).
+    /// Enforces a hard bounded PCM queue cap (<c>256</c> frames) while NEVER dropping control events;
+    /// if the PCM queue overflows, marks the current/next utterance incomplete so partial audio is never scored or uploaded.
     /// </summary>
     public void AppendPcm24kChunk(
         ReadOnlySpan<byte> pcmChunk,
@@ -1117,45 +1166,44 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         if (pcmChunk.IsEmpty)
             return;
 
-        ulong gen;
-        Channel<TapEvent> ch;
+        ulong effectiveEpoch = routeEpoch ?? SafeGetRouteEpoch();
+        AudioDeviceBucket effectiveBucket = deviceBucket ?? SafeGetDeviceBucket();
+
+        bool releaseSignal = false;
         lock (_stateLock)
         {
             if (_disposed)
                 return;
-            gen = _sessionGeneration;
-            ch = _channel;
-        }
 
-        ulong effectiveEpoch = routeEpoch ?? SafeGetRouteEpoch();
-        AudioDeviceBucket effectiveBucket = deviceBucket ?? SafeGetDeviceBucket();
-        byte[] owned = pcmChunk.ToArray();
-
-        if (!ch.Writer.TryWrite(new TapEvent
-        {
-            Kind = TapEventKind.PcmChunk,
-            SessionGeneration = gen,
-            RouteEpoch = effectiveEpoch,
-            DeviceBucket = effectiveBucket,
-            PcmCopy = owned
-        }))
-        {
-            lock (_stateLock)
+            if (_queuedPcmCount >= ChannelCapacity)
             {
-                if (_sessionGeneration == gen)
-                {
-                    if (_isSpeechActive)
-                        _activeUtteranceCrossRouteOrIncomplete = true;
-                    else
-                        _channelOverflowSinceLastStart = true;
-                }
+                if (_isSpeechActive)
+                    _activeUtteranceCrossRouteOrIncomplete = true;
+                else
+                    _channelOverflowSinceLastStart = true;
+                return;
             }
+
+            _eventQueue.Enqueue(new TapEvent
+            {
+                Kind = TapEventKind.PcmChunk,
+                SessionGeneration = _sessionGeneration,
+                RouteEpoch = effectiveEpoch,
+                DeviceBucket = effectiveBucket,
+                PcmCopy = pcmChunk.ToArray()
+            });
+            _queuedPcmCount++;
+            releaseSignal = true;
         }
+
+        if (releaseSignal)
+            SafeReleaseSignal();
     }
 
     /// <summary>
     /// Marks speech onset for <paramref name="utteranceId"/>, synchronously capturing
     /// <see cref="SpeakerProfileStore.CurrentProfileGeneration"/> at audio onset.
+    /// Control events are NEVER dropped even when the PCM queue is full.
     /// </summary>
     public void MarkSpeechStarted(
         string utteranceId,
@@ -1165,69 +1213,63 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         if (string.IsNullOrWhiteSpace(utteranceId))
             return;
 
-        ulong gen;
-        Channel<TapEvent> ch;
-        lock (_stateLock)
-        {
-            if (_disposed)
-                return;
-            gen = _sessionGeneration;
-            ch = _channel;
-        }
-
         ulong onsetProfileGen = _profileStore.CurrentProfileGeneration;
         ulong effectiveEpoch = routeEpoch ?? SafeGetRouteEpoch();
         AudioDeviceBucket effectiveBucket = deviceBucket ?? SafeGetDeviceBucket();
 
-        if (!ch.Writer.TryWrite(new TapEvent
+        bool releaseSignal = false;
+        lock (_stateLock)
         {
-            Kind = TapEventKind.SpeechStarted,
-            SessionGeneration = gen,
-            RouteEpoch = effectiveEpoch,
-            DeviceBucket = effectiveBucket,
-            UtteranceId = utteranceId,
-            ProfileGenerationAtOnset = onsetProfileGen
-        }))
-        {
-            lock (_stateLock)
+            if (_disposed)
+                return;
+            _eventQueue.Enqueue(new TapEvent
             {
-                if (_sessionGeneration == gen)
-                    _channelOverflowSinceLastStart = true;
-            }
+                Kind = TapEventKind.SpeechStarted,
+                SessionGeneration = _sessionGeneration,
+                RouteEpoch = effectiveEpoch,
+                DeviceBucket = effectiveBucket,
+                UtteranceId = utteranceId,
+                ProfileGenerationAtOnset = onsetProfileGen
+            });
+            releaseSignal = true;
         }
+
+        if (releaseSignal)
+            SafeReleaseSignal();
     }
 
     /// <summary>
     /// Freezes captured PCM for <paramref name="utteranceId"/> (idempotent across local-VAD end and
-    /// subsequent network commit confirmation) and launches asynchronous background evaluation.
+    /// subsequent network commit confirmation) and pre-registers an identity-fenced evaluation slot.
+    /// Control events are NEVER dropped even under PCM backpressure.
     /// </summary>
     public void MarkSpeechStopped(string utteranceId, int? voicedDurationMs)
     {
         if (string.IsNullOrWhiteSpace(utteranceId))
             return;
 
-        ulong gen;
-        Channel<TapEvent> ch;
+        bool releaseSignal = false;
         lock (_stateLock)
         {
             if (_disposed)
                 return;
-            gen = _sessionGeneration;
-            ch = _channel;
+            _eventQueue.Enqueue(new TapEvent
+            {
+                Kind = TapEventKind.SpeechStopped,
+                SessionGeneration = _sessionGeneration,
+                UtteranceId = utteranceId,
+                VoicedDurationMs = voicedDurationMs
+            });
+            releaseSignal = true;
         }
 
-        _ = ch.Writer.TryWrite(new TapEvent
-        {
-            Kind = TapEventKind.SpeechStopped,
-            SessionGeneration = gen,
-            UtteranceId = utteranceId,
-            VoicedDurationMs = voicedDurationMs
-        });
+        if (releaseSignal)
+            SafeReleaseSignal();
     }
 
     /// <summary>
     /// Retrieves a completed evaluation strictly matched to <paramref name="utteranceId"/>.
-    /// NEVER borrows a previous utterance's evaluation when null, empty, or missing.
+    /// Public evaluations NEVER carry raw PCM bytes (use <see cref="ConsumeRetainedPcm"/> for one-shot Dual-Rail handoff).
     /// </summary>
     public VoiceSpeakerUtteranceEvaluation? LatestEvaluation(string? utteranceId)
     {
@@ -1245,7 +1287,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
     }
 
     /// <summary>
-    /// Atomically takes and strips retained Dual-Rail PCM for <paramref name="utteranceId"/>.
+    /// Atomically takes and removes privately retained Dual-Rail PCM for <paramref name="utteranceId"/>.
     /// Returns <c>null</c> when Dual-Rail is disabled, utterance was cross-route/incomplete,
     /// already consumed, or past the 15s retention TTL.
     /// </summary>
@@ -1258,16 +1300,9 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         lock (_stateLock)
         {
             PruneExpiredPcmRetentionLocked(now);
-            if (!_completedByUtteranceId.TryGetValue(utteranceId, out VoiceSpeakerUtteranceEvaluation? existing) ||
-                existing.IsCrossRouteOrIncomplete ||
-                existing.Pcm24kData is null ||
-                existing.Pcm24kData.Length == 0)
-            {
+            if (!_retainedPcmByUtteranceId.Remove(utteranceId, out var entry) || entry.Pcm.Length == 0)
                 return null;
-            }
-
-            _completedByUtteranceId[utteranceId] = existing.StrippingPcm();
-            return existing.Pcm24kData;
+            return entry.Pcm;
         }
     }
 
@@ -1290,7 +1325,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             PruneExpiredPcmRetentionLocked(now);
             if (_completedByUtteranceId.TryGetValue(utteranceId, out VoiceSpeakerUtteranceEvaluation? done))
                 return done;
-            inFlight = _inFlightByUtteranceId.TryGetValue(utteranceId, out var pair) ? pair.Task : null;
+            inFlight = _inFlightByUtteranceId.TryGetValue(utteranceId, out var pair) ? pair.Tcs.Task : null;
         }
 
         if (inFlight is null)
@@ -1312,14 +1347,16 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
 
     /// <summary>
     /// Immediately bumps <see cref="CurrentSessionGeneration"/>, cancels all in-flight evaluations,
-    /// resets the rolling noise floor, and wipes all buffered PCM and completed evaluations.
+    /// resets the rolling noise floor, and wipes all queued/buffered PCM and completed evaluations.
     /// </summary>
     public void Reset()
     {
-        List<CancellationTokenSource> toCancel;
+        List<(TaskCompletionSource<VoiceSpeakerUtteranceEvaluation?> Tcs, CancellationTokenSource Cts)> toCancel;
         lock (_stateLock)
         {
             _sessionGeneration++;
+            _eventQueue.Clear();
+            _queuedPcmCount = 0;
             _isSpeechActive = false;
             _activeUtteranceId = null;
             _activeUtteranceCrossRouteOrIncomplete = false;
@@ -1328,20 +1365,22 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             _preRoll.Clear();
             _activePcm.Clear();
             _stoppedUtteranceIds.Clear();
+            _stoppedUtteranceOrder.Clear();
             _completedByUtteranceId.Clear();
             _completedOrder.Clear();
+            _retainedPcmByUtteranceId.Clear();
 
-            toCancel = new List<CancellationTokenSource>(_inFlightByUtteranceId.Count);
+            toCancel = new List<(TaskCompletionSource<VoiceSpeakerUtteranceEvaluation?>, CancellationTokenSource)>(_inFlightByUtteranceId.Count);
             foreach (var (_, pair) in _inFlightByUtteranceId)
-                toCancel.Add(pair.Cts);
+                toCancel.Add(pair);
             _inFlightByUtteranceId.Clear();
         }
 
         _proximityEstimator.Reset();
         for (int i = 0; i < toCancel.Count; i++)
         {
-            try { toCancel[i].Cancel(); } catch { }
-            try { toCancel[i].Dispose(); } catch { }
+            toCancel[i].Tcs.TrySetResult(null);
+            try { toCancel[i].Cts.Cancel(); } catch { }
         }
     }
 
@@ -1352,43 +1391,58 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             if (_disposed)
                 return;
             _disposed = true;
-            _channel.Writer.TryComplete();
         }
         Reset();
         try { _disposeCts.Cancel(); } catch { }
-        try { _disposeCts.Dispose(); } catch { }
     }
 
-    private static Channel<TapEvent> CreateChannel() =>
-        Channel.CreateBounded<TapEvent>(new BoundedChannelOptions(ChannelCapacity)
-        {
-            SingleReader = true,
-            SingleWriter = false,
-            FullMode = BoundedChannelFullMode.DropWrite
-        });
+    private void SafeReleaseSignal()
+    {
+        try { _queueSignal.Release(); }
+        catch (ObjectDisposedException) { }
+    }
 
-    private async Task DrainLoopAsync(Channel<TapEvent> channel, CancellationToken ct)
+    private async Task DrainLoopAsync(CancellationToken ct)
     {
         try
         {
-            await foreach (TapEvent evt in channel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            while (!ct.IsCancellationRequested)
             {
-                switch (evt.Kind)
+                await _queueSignal.WaitAsync(ct).ConfigureAwait(false);
+                while (!ct.IsCancellationRequested)
                 {
-                    case TapEventKind.PcmChunk:
-                        HandlePcmChunkOnWorker(evt);
-                        break;
-                    case TapEventKind.SpeechStarted:
-                        HandleSpeechStartedOnWorker(evt);
-                        break;
-                    case TapEventKind.SpeechStopped:
-                        HandleSpeechStoppedOnWorker(evt);
-                        break;
+                    TapEvent evt;
+                    lock (_stateLock)
+                    {
+                        if (_eventQueue.Count == 0)
+                            break;
+                        evt = _eventQueue.Dequeue();
+                        if (evt.Kind == TapEventKind.PcmChunk && _queuedPcmCount > 0)
+                            _queuedPcmCount--;
+                    }
+
+                    switch (evt.Kind)
+                    {
+                        case TapEventKind.PcmChunk:
+                            HandlePcmChunkOnWorker(evt);
+                            break;
+                        case TapEventKind.SpeechStarted:
+                            HandleSpeechStartedOnWorker(evt);
+                            break;
+                        case TapEventKind.SpeechStopped:
+                            HandleSpeechStoppedOnWorker(evt);
+                            break;
+                    }
                 }
             }
         }
         catch (OperationCanceledException)
         {
+        }
+        finally
+        {
+            try { _queueSignal.Dispose(); } catch { }
+            try { _disposeCts.Dispose(); } catch { }
         }
     }
 
@@ -1423,7 +1477,16 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
 
                 if (!_activeUtteranceCrossRouteOrIncomplete)
                 {
-                    AppendCapped(_activePcm, data, MaxBufferedPcmBytes);
+                    if (_activePcm.Count + data.Length > MaxBufferedPcmBytes)
+                    {
+                        // Utterance exceeded 15s PCM cap: mark incomplete so Dual-Rail never uploads a truncated suffix.
+                        _activeUtteranceCrossRouteOrIncomplete = true;
+                        _activePcm.Clear();
+                    }
+                    else
+                    {
+                        _activePcm.AddRange(data);
+                    }
                 }
             }
             else
@@ -1489,17 +1552,23 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         ulong profileGen;
         AudioDeviceBucket bucket;
         bool crossRouteOrIncomplete;
+        TaskCompletionSource<VoiceSpeakerUtteranceEvaluation?> tcs;
         CancellationTokenSource evalCts;
+        CancellationToken evalToken;
 
         lock (_stateLock)
         {
-            if (_sessionGeneration != evt.SessionGeneration)
+            if (_sessionGeneration != evt.SessionGeneration || _disposed)
                 return;
-            // Deduplicate early LocalSpeechEnded + later SpeechStoppedWithContext for the same UID.
+            // Deduplicate early LocalSpeechEnded + later SpeechStoppedWithContext via bounded FIFO (evict oldest only!).
             if (!_stoppedUtteranceIds.Add(uid))
                 return;
-            if (_stoppedUtteranceIds.Count > 64)
-                _stoppedUtteranceIds.Clear();
+            _stoppedUtteranceOrder.Enqueue(uid);
+            while (_stoppedUtteranceOrder.Count > 64)
+            {
+                string evictedUid = _stoppedUtteranceOrder.Dequeue();
+                _stoppedUtteranceIds.Remove(evictedUid);
+            }
 
             if (_activeUtteranceId is not null && !string.Equals(_activeUtteranceId, uid, StringComparison.Ordinal))
                 return;
@@ -1515,27 +1584,24 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             _activeUtteranceCrossRouteOrIncomplete = false;
             _activePcm.Clear();
 
+            // Pre-register identity-fenced TCS + CTS BEFORE Task.Run so fast completions can never race registration.
+            tcs = new TaskCompletionSource<VoiceSpeakerUtteranceEvaluation?>(TaskCreationOptions.RunContinuationsAsynchronously);
             evalCts = new CancellationTokenSource();
+            evalToken = evalCts.Token;
+            if (_inFlightByUtteranceId.TryGetValue(uid, out var prior))
+            {
+                prior.Tcs.TrySetResult(null);
+                try { prior.Cts.Cancel(); } catch { }
+            }
+            _inFlightByUtteranceId[uid] = (tcs, evalCts);
         }
 
         ulong expectedGen = evt.SessionGeneration;
-        Task<VoiceSpeakerUtteranceEvaluation?> evalTask = Task.Run(
-            () => EvaluateCapturedPcmAsync(uid, pcm, evt.VoicedDurationMs, bucket, expectedGen, profileGen, crossRouteOrIncomplete, evalCts.Token),
-            evalCts.Token);
-
-        lock (_stateLock)
-        {
-            if (_sessionGeneration != expectedGen || _disposed)
-            {
-                try { evalCts.Cancel(); } catch { }
-                try { evalCts.Dispose(); } catch { }
-                return;
-            }
-            _inFlightByUtteranceId[uid] = (evalTask, evalCts);
-        }
+        _ = Task.Run(() => EvaluateCapturedPcmAsync(
+            uid, pcm, evt.VoicedDurationMs, bucket, expectedGen, profileGen, crossRouteOrIncomplete, tcs, evalCts, evalToken));
     }
 
-    private async Task<VoiceSpeakerUtteranceEvaluation?> EvaluateCapturedPcmAsync(
+    private async Task EvaluateCapturedPcmAsync(
         string utteranceId,
         byte[] pcm24kData,
         int? voicedDurationMs,
@@ -1543,12 +1609,15 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         ulong expectedGeneration,
         ulong profileGenerationAtOnset,
         bool isCrossRouteOrIncomplete,
+        TaskCompletionSource<VoiceSpeakerUtteranceEvaluation?> slotTcs,
+        CancellationTokenSource slotCts,
         CancellationToken ct)
     {
+        VoiceSpeakerUtteranceEvaluation? publishedEvaluation = null;
         try
         {
             if (ct.IsCancellationRequested || CurrentSessionGeneration != expectedGeneration)
-                return null;
+                return;
 
             int effectiveVoicedMs = Math.Max(0, voicedDurationMs ?? 0);
             SpeakerWindowAnalysis? analysis = null;
@@ -1605,55 +1674,66 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             }
 
             double completedAt = _nowProvider();
-            byte[]? retainedPcm = DualRailEnabled && !isCrossRouteOrIncomplete && pcm24kData.Length > 0
-                ? pcm24kData
-                : null;
+            // Public evaluation NEVER exposes raw PCM bytes; Dual-Rail PCM is stored strictly in _retainedPcmByUtteranceId.
             var evaluation = new VoiceSpeakerUtteranceEvaluation(
                 utteranceId,
                 match,
                 analysis,
-                retainedPcm,
+                pcm24kData: null,
                 completedAt,
                 profileGenerationAtOnset,
                 isCrossRouteOrIncomplete);
 
-            bool published;
+            bool retainDualRailPcm = DualRailEnabled && !isCrossRouteOrIncomplete && pcm24kData.Length > 0;
+            bool published = false;
             lock (_stateLock)
             {
-                if (_inFlightByUtteranceId.Remove(utteranceId, out var pair))
-                    pair.Cts.Dispose();
-
-                if (ct.IsCancellationRequested || _sessionGeneration != expectedGeneration || _disposed)
-                    return null;
-
-                PruneExpiredPcmRetentionLocked(completedAt);
-                if (!_completedByUtteranceId.ContainsKey(utteranceId))
+                if (!ct.IsCancellationRequested && _sessionGeneration == expectedGeneration && !_disposed)
                 {
-                    _completedOrder.Add(utteranceId);
-                    while (_completedOrder.Count > 8)
+                    PruneExpiredPcmRetentionLocked(completedAt);
+                    if (!_completedByUtteranceId.ContainsKey(utteranceId))
                     {
-                        string evicted = _completedOrder[0];
-                        _completedOrder.RemoveAt(0);
-                        _completedByUtteranceId.Remove(evicted);
+                        _completedOrder.Add(utteranceId);
+                        while (_completedOrder.Count > 8)
+                        {
+                            string evicted = _completedOrder[0];
+                            _completedOrder.RemoveAt(0);
+                            _completedByUtteranceId.Remove(evicted);
+                            _retainedPcmByUtteranceId.Remove(evicted);
+                        }
                     }
+                    _completedByUtteranceId[utteranceId] = evaluation;
+                    if (retainDualRailPcm)
+                        _retainedPcmByUtteranceId[utteranceId] = (pcm24kData, completedAt);
+                    else
+                        _retainedPcmByUtteranceId.Remove(utteranceId);
+                    publishedEvaluation = evaluation;
+                    published = true;
                 }
-                _completedByUtteranceId[utteranceId] = evaluation;
-                published = true;
             }
 
-            if (published && retainedPcm is not null)
+            if (published && retainDualRailPcm)
                 ScheduleOneShotPcmExpiry(utteranceId, expectedGeneration);
-
-            return published ? evaluation : null;
         }
         catch (OperationCanceledException)
         {
+        }
+        catch
+        {
+            // Never allow background speaker tap faults to crash or leak _inFlight entries.
+        }
+        finally
+        {
             lock (_stateLock)
             {
-                if (_inFlightByUtteranceId.Remove(utteranceId, out var pair))
-                    pair.Cts.Dispose();
+                if (_inFlightByUtteranceId.TryGetValue(utteranceId, out var current) &&
+                    ReferenceEquals(current.Tcs, slotTcs))
+                {
+                    _inFlightByUtteranceId.Remove(utteranceId);
+                }
             }
-            return null;
+            slotTcs.TrySetResult(publishedEvaluation);
+            try { slotCts.Dispose(); } catch { }
         }
     }
 
@@ -1666,28 +1746,30 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             {
                 if (_disposed || _sessionGeneration != expectedGeneration)
                     return;
-                if (_completedByUtteranceId.TryGetValue(utteranceId, out VoiceSpeakerUtteranceEvaluation? existing) &&
-                    existing.Pcm24kData is not null)
-                {
-                    _completedByUtteranceId[utteranceId] = existing.StrippingPcm();
-                }
+                _retainedPcmByUtteranceId.Remove(utteranceId);
             }
         }, TaskScheduler.Default);
     }
 
     private void PruneExpiredPcmRetentionLocked(double now)
     {
-        if (!double.IsFinite(now))
+        if (!double.IsFinite(now) || _retainedPcmByUtteranceId.Count == 0)
             return;
-        foreach (string key in _completedOrder)
+
+        List<string>? expired = null;
+        foreach (var (key, entry) in _retainedPcmByUtteranceId)
         {
-            if (_completedByUtteranceId.TryGetValue(key, out VoiceSpeakerUtteranceEvaluation? existing) &&
-                existing.Pcm24kData is not null)
+            double age = now - entry.CompletedAt;
+            if (age > PcmRetentionTtlSeconds || age < -1.0)
             {
-                double age = now - existing.CompletedAtMonotonicSeconds;
-                if (age > PcmRetentionTtlSeconds || age < -1.0)
-                    _completedByUtteranceId[key] = existing.StrippingPcm();
+                expired ??= [];
+                expired.Add(key);
             }
+        }
+        if (expired is not null)
+        {
+            for (int i = 0; i < expired.Count; i++)
+                _retainedPcmByUtteranceId.Remove(expired[i]);
         }
     }
 

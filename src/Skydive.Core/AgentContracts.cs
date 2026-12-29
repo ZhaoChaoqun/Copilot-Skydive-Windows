@@ -1057,7 +1057,8 @@ public interface IWireProtocol
         int imageHeight,
         string? visibleOverlaysSummary,
         string? memorySnapshot,
-        string? userCustomInstructions = null) =>
+        string? userCustomInstructions = null,
+        bool includeVoiceAdmissionRules = false) =>
         BuildSystemPrompt(enabledTools, imageWidth, imageHeight, visibleOverlaysSummary);
     string BuildTurnHeader(
         DateTimeOffset nowUtc,
