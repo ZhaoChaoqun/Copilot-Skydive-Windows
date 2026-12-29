@@ -34,6 +34,8 @@ internal static class V131TentativeAsrCommitTests
         await TestP1_5ClearAudioBufferPreservesPromotedChainsAndCancelsActiveCaptureAsync(check);
         await TestFailClosedTimeoutAndServerErrorOnTentativeAndContinuationAsync(check);
         await TestLiveRunAsyncWebSocketWithSmartTurnPredictorAsync(check);
+        await TestInterruptedCaptureAsync(check);
+        await TestOlderTimeoutDuringCaptureAsync(check);
         await TestEndToEndAgentSessionWithSpeculativePartialAsrAsync(check);
         await TestPaired10x50LatencyJitterGateAsync(check);
         await TestRound1ConcurrencyAndOwnershipRegressionsAsync(check);
@@ -637,6 +639,114 @@ internal static class V131TentativeAsrCommitTests
         lock (order) orderOk = order.SequenceEqual(["speech_stopped", "completed"]);
         check(Volatile.Read(ref commitsSeen) == 2 && merged == "打开设置" && orderOk,
             "v1.31 PR#125 Live RunAsync: Real IVoiceSocketAdapter + Smart-Turn predictor runs unified tentative commit & continuation merge end-to-end");
+    }
+
+    private static async Task TestInterruptedCaptureAsync(Action<bool, string> check)
+    {
+        byte[] speech = MakePcm(40, 0.12);
+        byte[] quiet = new byte[speech.Length];
+        foreach (string cut in new[] { "speech", "guard", "continuation" })
+        {
+            var sent = new List<string>();
+            var starts = new List<string>();
+            var discards = new List<(string?, SpeechDiscardReason)>();
+            var finals = new List<string>();
+            double now = 0;
+            using var client = CreateDirectClient(new ConstantPredictor(0.1f), sent, new CapturingSink(), () => now);
+            client.SpeechStarted += starts.Add;
+            client.SpeechDiscarded += (id, reason) => discards.Add((id, reason));
+            client.CompletedTranscriptReceived += (_, text, _) => finals.Add(text);
+            async Task Feed(byte[] pcm, int frames)
+            {
+                for (int i = 0; i < frames; i++)
+                {
+                    now += 0.04;
+                    await client.AppendAudioPcm16Async(pcm);
+                }
+            }
+            async Task Reconnect()
+            {
+                await client.ConnectDirectAsync();
+                client.HandleServerEventJson("""{"type":"session.updated"}""");
+            }
+
+            await Feed(speech, 6);
+            if (cut != "speech")
+                await Feed(quiet, 20);
+            if (cut == "continuation")
+            {
+                client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"prefix"}""");
+                client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"prefix","transcript":"don't"}""");
+                await Feed(speech, 4);
+            }
+
+            sent.Clear();
+            await Reconnect();
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"orphan","transcript":"send"}""");
+            if (cut == "guard")
+            {
+                await Feed(quiet, 10); // The pre-disconnect 800 ms still counts toward the 1200 ms boundary.
+            }
+            else
+            {
+                await Feed(speech, 4);
+                await Reconnect();
+                await Feed(speech, 5);
+                await client.FlushTurnIfSpeakingAsync();
+                await client.CommitAudioBufferAsync();
+                await Feed(quiet, 29);
+                await Feed(speech, 4); // 1160 ms is still part of the interrupted utterance.
+                await Feed(quiet, 30);
+            }
+            bool isolated = sent.All(t => t == "session.update") && starts.Count == 1 && finals.Count == 0 &&
+                            discards.SequenceEqual([(starts[0], SpeechDiscardReason.Disconnected)]) &&
+                            client.PendingCommitSlotCountForTesting == 0 && !client.HasActiveContinuationStateForTesting;
+            await Feed(speech, 6);
+            await Feed(quiet, 30);
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"fresh"}""");
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"fresh","transcript":"calendar"}""");
+            check(isolated && starts.Count == 2 && sent.Count(t => t == "input_audio_buffer.commit") == 1 &&
+                  finals.SequenceEqual(["calendar"]) && client.PendingCommitSlotCountForTesting == 0,
+                $"Transport loss in {cut} drops one logical UID and no suffix escapes before real silence (starts={starts.Count}, discards={discards.Count}, finals={finals.Count})");
+        }
+    }
+
+    private static async Task TestOlderTimeoutDuringCaptureAsync(Action<bool, string> check)
+    {
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var starts = new List<string>();
+        var discarded = new ConcurrentQueue<(string?, SpeechDiscardReason)>();
+        int appends = 0, commits = 0;
+        using var client = new PersistentVoiceClient(
+            new HybridVadConfiguration { MinOnsetFrames = 1, SilenceDurationMs = 200, MaxTurnSeconds = 0.4 },
+            outboundSenderOverride: json =>
+            {
+                if (json.Contains("input_audio_buffer.append", StringComparison.Ordinal)) appends++;
+                if (json.Contains("input_audio_buffer.commit", StringComparison.Ordinal)) commits++;
+            }, telemetry: new CapturingSink(), commitFinalTimeoutSeconds: 0.2, stallRecoveryCooldownSeconds: 0);
+        client.SpeechStarted += starts.Add;
+        client.SpeechDiscarded += (id, reason) => discarded.Enqueue((id, reason));
+        client.AsrCommitTimedOut += (_, _, _, _) => recovered.TrySetResult();
+        await client.ConnectDirectAsync();
+        client.HandleServerEventJson("""{"type":"session.updated"}""");
+        byte[] speech = MakePcm(160, 0.12);
+        await client.AppendAudioPcm16Async(speech);
+        await client.CommitAudioBufferAsync(); // A will time out without an ACK while B is speaking.
+        await client.AppendAudioPcm16Async(speech);
+        await recovered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        client.HandleServerEventJson("""{"type":"session.updated"}""");
+        int beforeTail = appends;
+        for (int i = 0; i < 5; i++)
+            await client.AppendAudioPcm16Async(speech);
+        await client.AppendAudioPcm16Async(new byte[PersistentVoiceClient.FrameBytes20ms * 10]);
+        bool isolated = appends == beforeTail && commits == 1 && starts.Count == 2 &&
+                        discarded.SequenceEqual([(starts[1], SpeechDiscardReason.Disconnected)]);
+        await client.AppendAudioPcm16Async(speech);
+        await client.CommitAudioBufferAsync();
+        client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"after_stall"}""");
+        client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"after_stall","transcript":"ok"}""");
+        check(isolated && commits == 2 && starts.Count == 3 && client.PendingCommitSlotCountForTesting == 0,
+            "An older timeout retires uncommitted B; even a maximum-turn boundary cannot admit its tail without silence");
     }
 
     private static async Task TestEndToEndAgentSessionWithSpeculativePartialAsrAsync(Action<bool, string> check)

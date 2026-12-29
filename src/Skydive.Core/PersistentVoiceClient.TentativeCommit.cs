@@ -749,7 +749,10 @@ public sealed partial class PersistentVoiceClient
                 if (_connectionGeneration == chain.ConnectionGeneration &&
                     string.Equals(_activeDirectUtteranceId, chain.TelemetryUtteranceId, StringComparison.Ordinal))
                 {
-                    _hybridVad?.Reset();
+                    if (resolution.Kind == SegmentResolutionKind.TimedOut)
+                        _hybridVad?.ResetAfterTransportLoss();
+                    else
+                        _hybridVad?.Reset();
                     _activeShadow.Reset();
                     _activeDirectUtteranceId = null;
                 }
@@ -1086,7 +1089,7 @@ public sealed partial class PersistentVoiceClient
             double sendTimeoutSec = _commitFinalTimeoutSeconds > 0.0 ? _commitFinalTimeoutSeconds : 10.0;
             using var commitSendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             commitSendCts.CancelAfter(TimeSpan.FromSeconds(sendTimeoutSec));
-            await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.commit"}""", commitSendCts.Token).ConfigureAwait(false);
+            await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.commit"}""", commitSendCts.Token, commitGen).ConfigureAwait(false);
         }
         catch
         {
@@ -1160,7 +1163,7 @@ public sealed partial class PersistentVoiceClient
             double sendTimeoutSec = _commitFinalTimeoutSeconds > 0.0 ? _commitFinalTimeoutSeconds : 10.0;
             using var commitSendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             commitSendCts.CancelAfter(TimeSpan.FromSeconds(sendTimeoutSec));
-            await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.commit"}""", commitSendCts.Token).ConfigureAwait(false);
+            await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.commit"}""", commitSendCts.Token, commitGen).ConfigureAwait(false);
         }
         catch
         {
@@ -1280,13 +1283,12 @@ public sealed partial class PersistentVoiceClient
                 {
                     return;
                 }
-                catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException)
+                catch (Exception ex) when (IsDirectTransportFailure(ex))
                 {
                     if (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
                         return;
-                    IVoiceSocketAdapter? dead = GetOpenSocket();
-                    if (dead is not null)
-                        await HandleSocketClosedAsync(dead, CurrentSocketGeneration(), isError: true).ConfigureAwait(false);
+                    _telemetry.RecordEvent("voice.asr_capture_interrupted", 0,
+                        new Dictionary<string, object?> { ["error"] = ex.GetType().Name });
                 }
             }
         }
