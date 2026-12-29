@@ -2956,13 +2956,14 @@ internal static class DesktopAgentChecks
             KeyboardFocusForTesting = () => currentFocus
         };
         Action? afterPost = null;
+        bool rejectKeyUp = false;
         int warps = 0;
         actions.OnProgrammaticWarp = _ => warps++;
         actions.SendInputInvokerForTesting = batch =>
         {
             events.AddRange(batch);
             afterPost?.Invoke();
-            return (uint)batch.Count;
+            return rejectKeyUp && batch[0].IsKeyUp ? 0u : (uint)batch.Count;
         };
         var permit = new ExecutionPermit();
         permit.AddBlocker(ExecutionBlocker.PendingApproval);
@@ -3045,6 +3046,27 @@ internal static class DesktopAgentChecks
                 $"Repeated Tab stays in the bound window and host and releases held Shift (shift={shift}, {destination})");
         }
         afterPost = null;
+        foreach (var (arrow, vk) in new[] { ("arrowleft", 0x25), ("arrowright", 0x27) })
+        {
+            int before = events.Count;
+            currentFocus = originalFocus;
+            using var scope = ExecutionPermit.PushCurrent(permit, permit.Revision, originalFocus);
+            var down = await actions.HoldAsync(arrow, null, ct);
+            using var receipt = JsonDocument.Parse(down.SummaryJson);
+            var held = actions.HeldInputs;
+            currentFocus = originalFocus with { KeyboardControl = new(1102, 43, 8) };
+            rejectKeyUp = true;
+            int released = await actions.ReleaseAllHeldInputsAsync();
+            var pending = actions.HeldInputs;
+            rejectKeyUp = false;
+            int retried = await actions.ReleaseAllHeldInputsAsync();
+            Check(down.Ok && receipt.RootElement.GetProperty("held").GetString() == arrow &&
+                  PhysicalInputGate.HeldScope(held) == CommandInputScope.Keyboard && held.SequenceEqual([arrow]) &&
+                  released == 0 && pending.SequenceEqual(held) && retried == 1 && actions.HeldInputs.Count == 0 &&
+                  events.Skip(before).All(e => e.IsKeyboard && e.VirtualKey == vk) &&
+                  events.Skip(before).Select(e => e.IsKeyUp).SequenceEqual([false, true, true]),
+                $"Held and pending {arrow} stay keyboard-only through release retry (held={string.Join(',', held)}, pending={string.Join(',', pending)})");
+        }
         currentFocus = null;
         int beforeMissing = events.Count;
         var missing = await actions.TypeTextAsync("No destination", ct);
@@ -3152,7 +3174,9 @@ internal static class DesktopAgentChecks
         }
         using (ExecutionPermit.PushCurrent(permit, permit.Revision))
         {
-            Check((await actions.HoldAsync("left", null, ct)).Ok && (await actions.HoldAsync("a", null, ct)).Ok &&
+            Check((await actions.HoldAsync("left", null, ct)).Ok &&
+                  PhysicalInputGate.HeldScope(actions.HeldInputs) == CommandInputScope.MouseButton &&
+                  (await actions.HoldAsync("a", null, ct)).Ok &&
                   (await actions.HoldAsync("shift", null, ct)).Ok,
                 "Synthetic mouse and key holds established for release testing");
         }

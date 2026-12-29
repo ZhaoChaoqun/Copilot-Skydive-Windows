@@ -1760,29 +1760,31 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 $"Split {modifier} + {key} always releases and rebinds only for local field navigation (otherHost={otherHost}, posted={string.Join(',', desktop.ExecutedTools)})");
         }
 
-        foreach (bool split in new[] { false, true })
+        foreach (var (key, split) in new[] { ("shift", false), ("shift", true), ("arrowleft", true), ("arrowright", true) })
         {
             var desktop = new SteeringTestDesktop { ObserverReady = true };
             desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1081, 101, 8) };
             desktop.OnExecute = cmd =>
             {
+                if (cmd.Action is ReleaseAction)
+                    desktop.Held = [];
                 if (cmd.Action is not HoldAction hold) return;
                 desktop.Held = [hold.Target];
                 if (!split)
                     desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1082, 101, 8) };
             };
-            const string tail = "press tab\nrelease\ntext Next\npress return\n";
+            string tail = (key == "shift" ? "press tab\n" : "") + "release\ntext Next\npress return\n";
             var model = new SteeringTestModel(
-                (_, _) => Task.FromResult("hold shift\n" + (split ? "" : tail)),
+                (_, _) => Task.FromResult($"hold {key}\n" + (split ? "" : tail)),
                 (_, _) =>
                 {
                     desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1082, 202, 9) };
                     return Task.FromResult(split ? tail : "done\n");
                 });
             using var session = CreateSession(model, desktop, captureOnStart: true);
-            await session.SubmitTurnAsync("Go back one field", false);
-            check(desktop.ExecutedTools.SequenceEqual(["hold"]) && desktop.HeldInputs.Count == 0,
-                $"A focus change after Shift down stops before Tab and cleans up the held modifier (split={split}, posted={string.Join(',', desktop.ExecutedTools)})");
+            await session.SubmitTurnAsync("Navigate in the original field", false);
+            check(desktop.ExecutedTools.SequenceEqual(key == "shift" ? ["hold"] : ["hold", "release"]) && desktop.HeldInputs.Count == 0,
+                $"A focus change after {key} down allows only release (split={split}, posted={string.Join(',', desktop.ExecutedTools)})");
         }
 
         foreach (string boundary in new[] { "press tab", "press return", "click" })

@@ -52,12 +52,12 @@ public sealed class DesktopActions
     private readonly ActionGate _actionGate;
     private readonly ExternalAppTracker _appTracker;
     private readonly object _heldLock = new();
-    private readonly List<HeldKeyEntry> _heldKeys = [];
+    private readonly List<KeySpec> _heldKeys = [];
     private string? _heldMouseButton;
     // PR #120 Round-3 P1: Track any key or mouse button whose UP event failed so it is NEVER
     // forgotten (subsequent modifier classification stays accurate, ReleaseAll retries it, and
     // no new DOWN is dispatched until every pending release actually succeeds).
-    private readonly List<HeldKeyEntry> _pendingReleaseKeys = [];
+    private readonly List<KeySpec> _pendingReleaseKeys = [];
     private string? _pendingReleaseMouseButton;
     internal readonly record struct SyntheticInputProbe(bool IsKeyboard, ushort VirtualKey, bool IsKeyUp, uint MouseFlags, nuint ExtraInfo,
         ushort ScanCode = 0, bool IsUnicode = false);
@@ -66,8 +66,16 @@ public sealed class DesktopActions
     internal Func<nint>? DocumentEditForTesting { get; set; }
     internal bool CalculatorForTesting { get; set; }
 
-    private readonly record struct HeldKeyEntry(string CanonicalName, ushort VirtualKey, bool IsExtended);
-    private readonly record struct KeySpec(string CanonicalName, ushort VirtualKey, bool IsExtended);
+    private readonly record struct KeySpec(string CanonicalName, ushort VirtualKey, bool IsExtended)
+    {
+        // In the hold protocol, "left" and "right" mean mouse buttons, not arrow keys.
+        public string HoldTarget => VirtualKey switch
+        {
+            0x25 => "arrowleft",
+            0x27 => "arrowright",
+            _ => CanonicalName
+        };
+    }
     private sealed record AppAlias(string LaunchTarget, string[] ProcessNames);
 
     private static readonly Dictionary<string, AppAlias> FriendlyApps = new(StringComparer.OrdinalIgnoreCase)
@@ -193,11 +201,11 @@ public sealed class DesktopActions
                     !string.Equals(_pendingReleaseMouseButton, _heldMouseButton, StringComparison.OrdinalIgnoreCase))
                     list.Add(_pendingReleaseMouseButton);
                 foreach (var k in _heldKeys)
-                    list.Add(k.CanonicalName);
+                    list.Add(k.HoldTarget);
                 foreach (var k in _pendingReleaseKeys)
                 {
                     if (!_heldKeys.Any(h => h.VirtualKey == k.VirtualKey))
-                        list.Add(k.CanonicalName);
+                        list.Add(k.HoldTarget);
                 }
                 return list;
             }
@@ -518,13 +526,13 @@ public sealed class DesktopActions
             {
                 return ToolExecutionResult.Failure(
                     "input.already_held",
-                    $"Key '{keySpec.CanonicalName}' is already held.");
+                    $"Key '{keySpec.HoldTarget}' is already held.");
             }
 
             VoiceCommitRisk.ModifierFlags heldMods = ExtractHeldModifierFlagsLocked();
             bool keyCommitRisk = VoiceCommitRisk.RequiresBarrierForVirtualKey(keySpec.VirtualKey, heldMods);
             SendKeyEvent(keySpec.VirtualKey, keyUp: false, keySpec.IsExtended, gateWithPermit: true, commitRisk: keyCommitRisk);
-            _heldKeys.Add(new HeldKeyEntry(keySpec.CanonicalName, keySpec.VirtualKey, keySpec.IsExtended));
+            _heldKeys.Add(keySpec);
         }
 
         if (ExecutionPermit.Current?.IsRevoked == true)
@@ -534,7 +542,7 @@ public sealed class DesktopActions
         }
 
         return ToolExecutionResult.Success(
-            JsonSerializer.Serialize(new { ok = true, held = keySpec.CanonicalName }),
+            JsonSerializer.Serialize(new { ok = true, held = keySpec.HoldTarget }),
             visualChange: false,
             mutatesDesktop: true);
     }
@@ -553,7 +561,7 @@ public sealed class DesktopActions
     {
         string? mouseButton;
         string? pendingMouseButton;
-        List<HeldKeyEntry> keys;
+        List<KeySpec> keys;
         lock (_heldLock)
         {
             mouseButton = _heldMouseButton;
@@ -561,7 +569,7 @@ public sealed class DesktopActions
             pendingMouseButton = _pendingReleaseMouseButton;
             _pendingReleaseMouseButton = null;
 
-            keys = new List<HeldKeyEntry>(_heldKeys.Count + _pendingReleaseKeys.Count);
+            keys = new List<KeySpec>(_heldKeys.Count + _pendingReleaseKeys.Count);
             foreach (var k in _heldKeys)
                 keys.Add(k);
             foreach (var pk in _pendingReleaseKeys)
@@ -631,7 +639,7 @@ public sealed class DesktopActions
         return Task.FromResult(released);
     }
 
-    private void RecordPendingReleaseKey(HeldKeyEntry entry)
+    private void RecordPendingReleaseKey(KeySpec entry)
     {
         lock (_heldLock)
         {
@@ -651,7 +659,7 @@ public sealed class DesktopActions
     private bool TryDrainPendingReleasesBeforeDown(out ToolExecutionResult? failure)
     {
         string? pendingMouse;
-        List<HeldKeyEntry>? pendingKeys = null;
+        List<KeySpec>? pendingKeys = null;
         lock (_heldLock)
         {
             if (_pendingReleaseMouseButton is null && _pendingReleaseKeys.Count == 0)
@@ -694,7 +702,7 @@ public sealed class DesktopActions
                 catch
                 {
                     RecordPendingReleaseKey(pendingKeys[i]);
-                    stillFailed.Add(pendingKeys[i].CanonicalName);
+                    stillFailed.Add(pendingKeys[i].HoldTarget);
                 }
             }
         }
@@ -1043,7 +1051,7 @@ public sealed class DesktopActions
                 catch
                 {
                     keyUpFailed = true;
-                    RecordPendingReleaseKey(new HeldKeyEntry(keySpec.CanonicalName, keySpec.VirtualKey, keySpec.IsExtended));
+                    RecordPendingReleaseKey(keySpec);
                 }
                 throw new PartiallyDispatchedOutcomeUnknownException(
                     $"press {keySpec.CanonicalName} interrupted during tap {dispatchedTaps}/{repeat}");
@@ -1061,7 +1069,7 @@ public sealed class DesktopActions
                     catch
                     {
                         keyUpFailed = true;
-                        RecordPendingReleaseKey(new HeldKeyEntry(keySpec.CanonicalName, keySpec.VirtualKey, keySpec.IsExtended));
+                        RecordPendingReleaseKey(keySpec);
                     }
                 }
             }
@@ -1183,7 +1191,7 @@ public sealed class DesktopActions
                 catch
                 {
                     chordReleaseFailed = true;
-                    RecordPendingReleaseKey(new HeldKeyEntry(pressed[i].CanonicalName, pressed[i].VirtualKey, pressed[i].IsExtended));
+                    RecordPendingReleaseKey(pressed[i]);
                 }
             }
         }
@@ -2037,7 +2045,7 @@ public sealed class DesktopActions
                     else if (arr[i].Type == INPUT_KEYBOARD && arr[i].Union.Keyboard.VirtualKey != 0)
                     {
                         var k = arr[i].Union.Keyboard;
-                        RecordPendingReleaseKey(new HeldKeyEntry($"vk_{k.VirtualKey:X2}", k.VirtualKey, (k.Flags & KEYEVENTF_EXTENDEDKEY) != 0));
+                        RecordPendingReleaseKey(new KeySpec($"vk_{k.VirtualKey:X2}", k.VirtualKey, (k.Flags & KEYEVENTF_EXTENDEDKEY) != 0));
                     }
                 }
             }
