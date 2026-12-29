@@ -1199,6 +1199,29 @@ public static class FullDuplexVoiceTests
                 $"Cold setup {condition} keeps only intact eligible commands, with no stale replay (commits={initial.CommitCount + retry.CommitCount})");
         }
 
+        // Issue #2: connectOnStart resolves auth headers BEFORE the 15s WebSocket HandshakeTimeout and
+        // surfaces auth AssistantException via TranscriptionErrorReceived("voice_auth_failed") instead of failing silently.
+        {
+            var authErrors = new ConcurrentQueue<(string? Code, string Message)>();
+            var hibernated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var authClient = new PersistentVoiceClient(
+                socketFactory: () => new FakeVoiceSocket((s, m) => s.EnqueueServer(SessionUpdatedJson)),
+                headerProvider: _ => ValueTask.FromException<IReadOnlyDictionary<string, string>?>(
+                    new AssistantException("请先登录微软账号")),
+                turnDetector: new MarkedTurnDetector(),
+                connectOnStart: true);
+            authClient.ConnectionStateChanged += st => { if (st == VoiceConnectionState.Hibernating) hibernated.TrySetResult(); };
+            authClient.TranscriptionErrorReceived += (code, msg, _) => authErrors.Enqueue((code, msg));
+            async IAsyncEnumerable<byte[]> WaitForAuthError()
+            {
+                await hibernated.Task.WaitAsync(timeout);
+                yield break;
+            }
+            await authClient.RunAsync(WaitForAuthError(), CancellationToken.None).WaitAsync(timeout);
+            check(authErrors.TryDequeue(out var err) && err.Code == "voice_auth_failed" && err.Message.Contains("登录"),
+                "v1.52 #2: connectOnStart auth failure surfaces voice_auth_failed instead of failing silently");
+        }
+
         foreach (var scenario in new[] { "overflow", "mute", "long turn" })
         {
             bool mute = scenario == "mute";

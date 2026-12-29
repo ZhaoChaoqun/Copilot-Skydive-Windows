@@ -26,6 +26,12 @@
 
 ## 快速上手
 
+**v1.52 中文输入、限流恢复与登录体验修复**：
+- **Qt 应用中文输入兼容（#5）**：向微信（`Weixin.exe`/`WeChat.exe`）与 Telegram 等 Qt5/Qt6 窗口输入单行文字时，改由焦点窗口直接投递 `WM_CHAR`（非阻塞、不读写剪贴板），绕开 Windows 中文 TSF 输入法在全角标点后吞掉 `VK_PACKET` 抬起事件导致的标点重复与吞字问题；记事本、浏览器、终端及受保护多行文档路径不变。
+- **监听中随时弹出登录（#2）**：后台模型预热改用已缓存凭据、不再阻塞或触发交互登录；语音连接先完成鉴权再开始 15 秒 WebSocket 握手计时，并在鉴权失败时直接提示；显式“登录 / 切换微软账号”（现已同时提供托盘与悬浮球右键菜单入口）会立即抢占后台等待锁并在登录成功后自动刷新当前语音连接；401/403 后跳过重复的本地 CLI 令牌循环。
+- **模型 TPM 限流自动退避（#4）**：HTTP 429 与 SSE `rate_limit_exceeded` 统一支持最多 3 次有界指数退避重试（无服务端提示时 6/12/24 秒，有提示时按提示等待上限 30 秒且预留响应预算），期间在 HUD 显示等待与重试次数、保持任务上下文，支持随时急停或语音打断；耗尽后输出清晰的中文提示而非原始英文报错。
+- **快捷静音/暂停监听（#7）**：托盘与悬浮球右键菜单新增「暂停语音监听（静音）」开关，方便与旁人交谈时一键静音而不中断当前会话。
+
 **v1.51 语音冷启动与连续说话**：开启麦克风后即可说话。首次登录和连接语音服务期间，默认麦克风通路可在内存中暂存最多 15 秒音频（含预卷），与连接超时一致。连接成功后按原顺序上传，随积压排空恢复常规上限。连接失败时不把旧指令重放到下一次连接；如提示本句未完成识别，请重新说完整指令。静音和急停仍会清掉未提交的音频。
 
 如果上一个任务在说话期间结束，继续说下一句时，已合并或被新指令取代的语句不再让后续点击和回车等待 90 秒。仍在处理的打断、操作审批、焦点检查和用户接管继续生效。
@@ -91,7 +97,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.51.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.51.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.52.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.52.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -124,6 +130,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.51.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.51.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.52.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.52.0-win-x64
 ```

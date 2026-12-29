@@ -437,6 +437,30 @@ public sealed class DesktopAgentHost : IDisposable
         return StartVoiceAsync();
     }
 
+    public void CancelPrewarmForSignIn() => _prewarmCoordinator?.CancelAllPrewarmTasks();
+
+    /// <summary>
+    /// Refreshes an active voice session after explicit Entra sign-in without playing stop/start cues
+    /// or clearing user desktop annotations, preserving mute state and respecting user Stop (Issue #2).
+    /// </summary>
+    public async Task RefreshVoiceAfterSignInAsync()
+    {
+        if (_disposed || !_voiceActive)
+            return;
+        bool preservedMuted = _voiceMuted;
+        long genBefore;
+        lock (_sync)
+            genBefore = _voiceForwardingGate.CurrentGeneration;
+        await StopVoiceAsync(playCue: false, clearDesktopAnnotations: false).ConfigureAwait(false);
+        if (_disposed || _voiceActive)
+            return;
+        // Only restart if no newer Stop/EmergencyStop overtook us while tearing down.
+        if (_voiceForwardingGate.CurrentGeneration != genBefore + 1)
+            return;
+        _voiceMuted = preservedMuted;
+        await StartVoiceAsync().ConfigureAwait(false);
+    }
+
     public async Task StartVoiceAsync()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -650,12 +674,13 @@ public sealed class DesktopAgentHost : IDisposable
 
         voice.TranscriptionErrorReceived += (code, message, itemId) =>
         {
-            _ = code;
             if (!CanForwardSpeech())
                 return;
             _partialTranscriptTracker.OnError(itemId);
             // PR #111 Round-1 P1: Error resolution is strictly read-only without fallback to speaking Utterance B!
             session.OnVoiceTranscriptionError(message, voice.PeekUtteranceIdForItem(itemId, allowFallbackToActive: false));
+            if (string.Equals(code, "voice_auth_failed", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(message))
+                DispatchError(message);
         };
 
         voice.AsrCommitTimedOut += (utteranceId, itemId, connectionGen, _) =>
@@ -1212,7 +1237,8 @@ public sealed class DesktopAgentHost : IDisposable
                         enableChaining: true,
                         defaultReasoningEffort: "none"),
                     sink,
-                    vfsMemory: _memory);
+                    vfsMemory: _memory,
+                    prewarmConnection: AzureCliSignIn.Connect(cachedOnly: true));
                 // PR #49: predict live active display picture geometry (cursor display -> pinned -> primary,
                 // skipped under test harnesses) so cold-start Tier-1 KV Cache warmup matches Turn 1 byte-for-byte.
                 if (ScreenCaptureService.PredictLiveActiveDisplayPictureGeometry(_targetMonitorHandle) is { } predicted)

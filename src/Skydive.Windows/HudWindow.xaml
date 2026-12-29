@@ -18,6 +18,8 @@
 
         <ContextMenu x:Key="HudContextMenu" Placement="Bottom">
             <MenuItem Header="文字输入" Click="Compose" InputGestureText="Ctrl+Alt+K" />
+            <MenuItem x:Name="CtxMuteVoice" Header="暂停语音监听（静音）" IsCheckable="True"
+                      IsChecked="False" IsEnabled="False" Click="ToggleVoiceMuteFromContext" />
             <Separator />
             <MenuItem x:Name="CtxAgentMode" Header="桌面 Agent 模式（看屏+控制）" IsCheckable="True"
                       IsChecked="True" Click="ToggleAgentModeFromContext" />
@@ -34,6 +36,7 @@
             <MenuItem Header="历史记录与长期记忆" Click="OpenMemoryNotes" />
             <MenuItem Header="打开日志与回放" Click="OpenLogs" />
             <Separator />
+            <MenuItem Header="登录 / 切换微软账号" Click="SignInFromContext" />
             <MenuItem Header="完整面板" Click="ShowPanel" />
             <MenuItem Header="附加窗口画面" Click="Attach" />
             <MenuItem Header="本地定位" Click="Locate" />

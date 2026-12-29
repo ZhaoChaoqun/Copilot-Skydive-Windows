@@ -2372,6 +2372,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     ["error"] = ex.Message
                 });
                 SetConnectionState(VoiceConnectionState.Hibernating);
+                if (ex is AssistantException)
+                    TranscriptionErrorReceived?.Invoke("voice_auth_failed", ex.Message, null);
             }
         }
 
@@ -2735,6 +2737,25 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
             SetConnectionState(VoiceConnectionState.Connecting);
 
+            // Resolve auth headers BEFORE arming the 15s WebSocket HandshakeTimeout so interactive
+            // Entra browser sign-in uses AzureConnection's 2-minute login window instead of being
+            // silently cancelled mid-login by the socket handshake timer (Issue #2).
+            IReadOnlyDictionary<string, string>? headers;
+            try
+            {
+                headers = _headerProvider != null
+                    ? await _headerProvider(ct).ConfigureAwait(false)
+                    : null;
+            }
+            catch
+            {
+                if (Volatile.Read(ref _stopped) != 0 || ct.IsCancellationRequested)
+                    SetConnectionState(VoiceConnectionState.Disconnected);
+                else
+                    SetConnectionState(VoiceConnectionState.Hibernating);
+                throw;
+            }
+
             IVoiceSocketAdapter socket = _socketFactory();
             using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             handshakeCts.CancelAfter(HandshakeTimeout);
@@ -2742,10 +2763,6 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
             try
             {
-                IReadOnlyDictionary<string, string>? headers = _headerProvider != null
-                    ? await _headerProvider(hToken).ConfigureAwait(false)
-                    : null;
-
                 await socket.ConnectAsync(_endpoint, headers, hToken).ConfigureAwait(false);
                 Interlocked.Increment(ref _connectCount);
 

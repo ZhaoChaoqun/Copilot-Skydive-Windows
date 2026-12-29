@@ -38,6 +38,7 @@ public sealed class TrayController : IDisposable
     private readonly uint _taskbarCreatedMessage;
     private readonly ContextMenu _contextMenu;
     private readonly MenuItem _voiceMenuItem;
+    private readonly MenuItem _muteVoiceMenuItem;
     private readonly MenuItem _composeMenuItem;
     private readonly MenuItem _agentModeMenuItem;
     private readonly MenuItem _overlayCapturableMenuItem;
@@ -63,6 +64,7 @@ public sealed class TrayController : IDisposable
 
     public event Action? ToggleHudRequested;
     public event Action? VoiceToggleRequested;
+    public event Action<bool>? VoiceMuteToggled;
     public event Action? QuickComposeRequested;
     public event Action<bool>? DesktopAgentModeToggled;
     public event Action<bool>? OverlayCapturableToggled;
@@ -106,6 +108,15 @@ public sealed class TrayController : IDisposable
 
         _voiceMenuItem = new MenuItem { Header = "开启/关闭语音 (Ctrl+Alt+Space)" };
         _voiceMenuItem.Click += (_, _) => VoiceToggleRequested?.Invoke();
+
+        _muteVoiceMenuItem = new MenuItem
+        {
+            Header = "暂停语音监听（静音）",
+            IsCheckable = true,
+            IsChecked = false,
+            IsEnabled = false
+        };
+        _muteVoiceMenuItem.Click += (_, _) => VoiceMuteToggled?.Invoke(_muteVoiceMenuItem.IsChecked);
 
         _composeMenuItem = new MenuItem { Header = "快速提问 (Ctrl+Alt+K)" };
         _composeMenuItem.Click += (_, _) => QuickComposeRequested?.Invoke();
@@ -198,6 +209,7 @@ public sealed class TrayController : IDisposable
             Placement = PlacementMode.MousePoint
         };
         _contextMenu.Items.Add(_voiceMenuItem);
+        _contextMenu.Items.Add(_muteVoiceMenuItem);
         _contextMenu.Items.Add(_composeMenuItem);
         _contextMenu.Items.Add(new Separator());
         _contextMenu.Items.Add(_agentModeMenuItem);
@@ -401,6 +413,19 @@ public sealed class TrayController : IDisposable
 
     internal bool IsActiveForTesting => _isActive;
     internal bool IsMutedForTesting => _isMuted;
+    internal bool IsMuteMenuEnabledForTesting => RunOnUi(() => _muteVoiceMenuItem.IsEnabled);
+    internal bool IsMuteMenuCheckedForTesting => RunOnUi(() => _muteVoiceMenuItem.IsChecked);
+
+    public void UpdateVoiceMuteMenuState(bool voiceActive, bool isMuted)
+    {
+        RunOnUi(() =>
+        {
+            if (_disposed)
+                return;
+            _muteVoiceMenuItem.IsEnabled = voiceActive;
+            _muteVoiceMenuItem.IsChecked = voiceActive && isMuted;
+        });
+    }
 
     /// <summary>
     /// Updates the monochrome system tray mark's activity and mute presentation (PR #115),

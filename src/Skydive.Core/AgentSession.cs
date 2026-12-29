@@ -416,6 +416,7 @@ public sealed partial class AgentSession : IDisposable
         _memory = memory ?? throw new ArgumentNullException(nameof(memory));
         _memoryConsolidator = memoryConsolidator;
         _cloudDecision = cloudDecision;
+        _model.RateLimitRetryScheduled += OnModelRateLimitRetryScheduled;
         _userCustomInstructions = string.IsNullOrWhiteSpace(userCustomInstructions) ? null : userCustomInstructions.Trim();
         _options = options ?? new AgentSessionOptions();
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
@@ -5631,6 +5632,7 @@ public sealed partial class AgentSession : IDisposable
             return;
 
         _disposed = true;
+        _model.RateLimitRetryScheduled -= OnModelRateLimitRetryScheduled;
         _cloudDecision?.Dispose();
         _overlay.PersistentVisualMutated -= OnOverlayPersistentVisualMutated;
         // PR #45: shutdown / dispose must NOT spawn background consolidation.
@@ -5813,6 +5815,16 @@ public sealed partial class AgentSession : IDisposable
             StepsExecuted: stepsExecuted,
             ToolCallsExecuted: totalToolCalls,
             StopReason: reason);
+    }
+
+    private void OnModelRateLimitRetryScheduled(int attempt, int maxRetries, double delaySeconds)
+    {
+        if (_disposed || !HasActiveTurn)
+            return;
+        int waitSec = Math.Max(1, (int)Math.Ceiling(delaySeconds));
+        UpdateSnapshot(s => s.State == AgentSessionState.Thinking
+            ? s with { StatusText = $"模型速率受限，约 {waitSec} 秒后自动重试（{attempt}/{maxRetries}）…" }
+            : s);
     }
 
     private bool IsCurrentTurn(long epoch, CancellationToken ct) =>

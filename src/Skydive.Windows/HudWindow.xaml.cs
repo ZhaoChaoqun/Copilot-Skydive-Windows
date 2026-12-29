@@ -43,6 +43,7 @@ public partial class HudWindow : Window
     private bool _agentVoiceActive;
     private bool _agentVoiceMuted;
     private bool _agentVoiceDormant;
+    private bool _signInInProgress;
     private bool _orbHovered;
     private bool _orbWorkingVisual;
     private bool _isImeComposing;
@@ -230,6 +231,7 @@ public partial class HudWindow : Window
             Mic.ToolTip = "开启语音识别，按住 Ctrl+Alt+Space 开口发指令。松开不关闭麦克风，仍可喊停。";
         _tray.ToggleHudRequested += () => Dispatcher.InvokeAsync(ToggleHudWithFlight);
         _tray.VoiceToggleRequested += () => Dispatcher.InvokeAsync(async () => await HandleSpeakAsync());
+        _tray.VoiceMuteToggled += muted => Dispatcher.InvokeAsync(() => SetVoiceMuted(muted));
         _tray.QuickComposeRequested += () => Dispatcher.InvokeAsync(() =>
         {
             _agentHost.RememberExternalForeground();
@@ -261,13 +263,47 @@ public partial class HudWindow : Window
     private void ObserveOwnInput(ref MSG message, ref bool handled) =>
         _agentHost?.OwnInput?.ObserveMessage(message, message.hwnd == _hwnd && Draft.IsKeyboardFocusWithin);
 
+    private void SignInFromContext(object sender, RoutedEventArgs e) =>
+        _ = HandleTraySignInAsync();
+
+    private void ToggleVoiceMuteFromContext(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem item)
+            SetVoiceMuted(item.IsChecked);
+    }
+
+    private void SetVoiceMuted(bool muted)
+    {
+        if (_agentHost == null || !_agentHost.VoiceActive)
+            return;
+        _agentHost.VoiceMuted = muted;
+        _agentVoiceMuted = muted;
+        SyncHudMode();
+    }
+
     private async Task HandleTraySignInAsync()
     {
+        if (_signInInProgress)
+            return;
+        _signInInProgress = true;
         try
         {
+            _agentHost?.CancelPrewarmForSignIn();
             ShowAgentMessage("请在弹出的浏览器中登录微软工作账号…", isError: true);
             using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
             await AzureCliSignIn.LoginAsync(cts.Token);
+            if (_agentHost is { VoiceActive: true })
+            {
+                try
+                {
+                    await _agentHost.RefreshVoiceAfterSignInAsync();
+                }
+                catch (Exception ex)
+                {
+                    ShowAgentMessage($"微软账号已登录，但重连语音失败：{ex.Message}", isError: true);
+                    return;
+                }
+            }
             ShowAgentMessage("微软账号已登录，可以开始语音或文本对话。", isError: true);
         }
         catch (OperationCanceledException)
@@ -277,6 +313,10 @@ public partial class HudWindow : Window
         catch (Exception ex)
         {
             ShowAgentMessage($"登录失败：{ex.Message}", isError: true);
+        }
+        finally
+        {
+            _signInInProgress = false;
         }
     }
 
@@ -568,6 +608,8 @@ public partial class HudWindow : Window
         bool trayMuted = _agentVoiceActive && _agentVoiceMuted && !isWorking;
         bool trayActive = isWorking || ((_agentVoiceActive || legacyVoice) && !trayMuted);
         _tray?.UpdateActivityState(isActive: trayActive, isMuted: trayMuted);
+        _tray?.UpdateVoiceMuteMenuState(_agentVoiceActive && _agentHost != null, _agentVoiceMuted);
+        SyncVoiceMuteContextMenu(_agentVoiceActive && _agentHost != null, _agentVoiceMuted);
 
         ActiveOrbHost.Visibility = activeOrb ? Visibility.Visible : Visibility.Collapsed;
         Bar.Visibility = activeOrb ? Visibility.Collapsed : Visibility.Visible;
@@ -1649,6 +1691,21 @@ public partial class HudWindow : Window
             }
             else if (ctxItem.Name == "CtxAccess")
                 ctxItem.IsEnabled = _agentHost is { QaAudioSource: null };
+        }
+    }
+
+    private void SyncVoiceMuteContextMenu(bool voiceActive, bool isMuted)
+    {
+        if (Resources["HudContextMenu"] is not ContextMenu ctx)
+            return;
+        foreach (var ctxItem in ctx.Items.OfType<MenuItem>())
+        {
+            if (ctxItem.Name == "CtxMuteVoice")
+            {
+                ctxItem.IsEnabled = voiceActive;
+                ctxItem.IsChecked = voiceActive && isMuted;
+                break;
+            }
         }
     }
 

@@ -591,6 +591,13 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     private const int MaxSseEvents = 25_000;
     private const int MaxSseEventChars = 1_048_576;
     private const int MaxImageBytes = 10_485_760;
+    private const int MaxRateLimitRetries = 3;
+    private const double MaxSingleRateLimitWaitSeconds = 30.0;
+    private const double MinRateLimitResponseReserveSeconds = 10.0;
+    private static readonly double[] DefaultRateLimitBackoffSeconds = [6.0, 12.0, 24.0];
+
+    internal const string RateLimitExhaustedMessage =
+        "模型触发速率限制（TPM），自动重试后仍繁忙，请稍候片刻再继续；已保留当前任务上下文。";
 
     private readonly record struct KvWarmupPrefixKey(
         string InstructionsHash,
@@ -598,6 +605,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         string ReasoningEffort);
 
     private readonly AzureConnection _connection;
+    private readonly AzureConnection _prewarmConnection;
     private readonly TerraClientOptions _options;
     private readonly ITelemetrySink _telemetry;
     private readonly HttpMessageHandler? _injectedHandler;
@@ -612,6 +620,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     private TerraConversationWindow _window;
 
     public TerraRateLimitGate RateLimitGate => _rateLimitGate;
+    public event Action<int, int, double>? RateLimitRetryScheduled;
 
     public string? SpeculativeSkipReason
     {
@@ -844,9 +853,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         TerraKvWarmupExecutor? kvWarmupExecutorOverride = null,
         Func<double>? nowProvider = null,
         TerraRateLimitGate? rateLimitGate = null,
-        Func<double, CancellationToken, Task>? retrySleep = null)
+        Func<double, CancellationToken, Task>? retrySleep = null,
+        AzureConnection? prewarmConnection = null)
         : this(
             connection,
+            prewarmConnection,
             handler: null,
             hasCustomHttpHandler: false,
             allowKvWarmupWithCustomHandler: false,
@@ -882,9 +893,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         Func<double>? nowProvider = null,
         bool allowKvWarmupWithCustomHandler = false,
         TerraRateLimitGate? rateLimitGate = null,
-        Func<double, CancellationToken, Task>? retrySleep = null)
+        Func<double, CancellationToken, Task>? retrySleep = null,
+        AzureConnection? prewarmConnection = null)
         : this(
             connection,
+            prewarmConnection,
             handler ?? throw new ArgumentNullException(nameof(handler)),
             hasCustomHttpHandler: true,
             allowKvWarmupWithCustomHandler: allowKvWarmupWithCustomHandler,
@@ -906,6 +919,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
     private TerraResponsesClient(
         AzureConnection connection,
+        AzureConnection? prewarmConnection,
         HttpMessageHandler? handler,
         bool hasCustomHttpHandler,
         bool allowKvWarmupWithCustomHandler,
@@ -924,6 +938,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         Func<double, CancellationToken, Task>? retrySleep)
     {
         _connection = connection ?? throw new ArgumentNullException(nameof(connection));
+        _prewarmConnection = prewarmConnection ?? _connection;
         _injectedHandler = handler;
         _hasCustomHttpHandler = hasCustomHttpHandler;
         _allowKvWarmupWithCustomHandler = allowKvWarmupWithCustomHandler;
@@ -1466,7 +1481,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
             var token = timeoutCts.Token;
 
-            var authHeaders = await _connection.GetWebSocketAuthHeadersAsync(token).ConfigureAwait(false);
+            var authHeaders = await _prewarmConnection.GetWebSocketAuthHeadersAsync(token).ConfigureAwait(false);
 
             if (TryCheckKvWarmupAbort(generation, prefixKey, checkPrefix: true, warmupToken, out TerraKvWarmupOutcome abortPostAuth))
             {
@@ -1719,7 +1734,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
             var token = timeoutCts.Token;
 
-            var authHeaders = await _connection.GetWebSocketAuthHeadersAsync(token).ConfigureAwait(false);
+            var authHeaders = await _prewarmConnection.GetWebSocketAuthHeadersAsync(token).ConfigureAwait(false);
             if (IsPrewarmConnectionAborted(generation, prewarmToken))
                 return false;
 
@@ -2788,8 +2803,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     private async Task RunSpeculativeStreamAsync(SpeculativeEntry entry, byte[] requestBody)
     {
         var token = entry.Cts.Token;
+        TimeSpan requestTimeout = _options.RequestTimeout ?? TimeSpan.FromSeconds(60);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(_options.RequestTimeout ?? TimeSpan.FromSeconds(60));
+        deadline.CancelAfter(requestTimeout);
         var linkedToken = deadline.Token;
 
         bool sawRateLimitInAttempt = false;
@@ -2798,7 +2814,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             var authHeaders = await _connection.GetWebSocketAuthHeadersAsync(linkedToken).ConfigureAwait(false);
             linkedToken.ThrowIfCancellationRequested();
 
-            bool retriedRateLimit = false;
+            int rateLimitRetries = 0;
+            double plannedBackoffSeconds = 0.0;
+            double startedAt = _nowProvider();
             bool emittedOutput = false;
 
             while (true)
@@ -2826,7 +2844,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
                 // PR #111 (Round-1 P1 fix): Unconditionally enforce Attempt cancellation before HTTP dispatch!
                 // Initial send MUST win Pending -> Dispatched CAS; only genuine 429 retries reuse WasDispatched.
-                if (!retriedRateLimit)
+                if (rateLimitRetries == 0)
                 {
                     if (!entry.Attempt.TryMarkDispatched())
                     {
@@ -2887,24 +2905,32 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                             return;
                         }
 
-                        double effectiveRetry = hinted ?? 1.0;
-                        bool canRetry = !emittedOutput && !retriedRateLimit && effectiveRetry >= 0.0 && effectiveRetry <= 10.0;
-                        double delaySec = canRetry ? Math.Max(0.5, effectiveRetry) + (Random.Shared.NextDouble() * 0.30 + 0.05) : 0.0;
+                        double delaySec = 0.0;
+                        bool canRetry = !emittedOutput && TryComputeRateLimitRetryDelay(
+                            hinted,
+                            rateLimitRetries,
+                            Math.Max(0.0, _nowProvider() - startedAt),
+                            plannedBackoffSeconds,
+                            requestTimeout.TotalSeconds,
+                            out delaySec);
                         _telemetry.RecordEvent("terra.rate_limited", 0, new Dictionary<string, object?>
                         {
                             ["source"] = "http",
                             ["cooldown_seconds"] = Math.Round(_rateLimitGate.RemainingSeconds, 1),
                             ["retry_delay_ms"] = (int)Math.Round(delaySec * 1000.0),
+                            ["retry_attempt"] = canRetry ? rateLimitRetries + 1 : rateLimitRetries,
                             ["output_started"] = emittedOutput
                         });
                         if (canRetry)
                         {
-                            retriedRateLimit = true;
+                            rateLimitRetries++;
+                            plannedBackoffSeconds += delaySec;
+                            RateLimitRetryScheduled?.Invoke(rateLimitRetries, MaxRateLimitRetries, delaySec);
                             await _retrySleep(delaySec, linkedToken).ConfigureAwait(false);
                             continue;
                         }
 
-                        HandleSpeculativeFailure(entry, ServiceError(HttpStatusCode.TooManyRequests, _options.Model).Message, detail, preserveChainOnRateLimit: true);
+                        HandleSpeculativeFailure(entry, RateLimitExhaustedMessage, detail, preserveChainOnRateLimit: true);
                         return;
                     }
 
@@ -2967,23 +2993,31 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     lock (_turnGate)
                         promotedForRetry = entry.IsPromoted && entry.PromotedGeneration is { } g && _activeStreamGeneration == g;
 
-                    double effectiveRetry = hinted ?? 1.0;
-                    bool canRetry = promotedForRetry && !emittedOutput && !retriedRateLimit && effectiveRetry >= 0.0 && effectiveRetry <= 10.0;
-                    double delaySec = canRetry ? Math.Max(0.5, effectiveRetry) + (Random.Shared.NextDouble() * 0.30 + 0.05) : 0.0;
+                    double delaySec = 0.0;
+                    bool canRetry = promotedForRetry && !emittedOutput && TryComputeRateLimitRetryDelay(
+                        hinted,
+                        rateLimitRetries,
+                        Math.Max(0.0, _nowProvider() - startedAt),
+                        plannedBackoffSeconds,
+                        requestTimeout.TotalSeconds,
+                        out delaySec);
                     _telemetry.RecordEvent("terra.rate_limited", 0, new Dictionary<string, object?>
                     {
                         ["source"] = promotedForRetry ? "sse" : "speculative",
                         ["cooldown_seconds"] = Math.Round(_rateLimitGate.RemainingSeconds, 1),
                         ["retry_delay_ms"] = (int)Math.Round(delaySec * 1000.0),
+                        ["retry_attempt"] = canRetry ? rateLimitRetries + 1 : rateLimitRetries,
                         ["output_started"] = emittedOutput
                     });
                     if (canRetry)
                     {
-                        retriedRateLimit = true;
+                        rateLimitRetries++;
+                        plannedBackoffSeconds += delaySec;
+                        RateLimitRetryScheduled?.Invoke(rateLimitRetries, MaxRateLimitRetries, delaySec);
                         await _retrySleep(delaySec, linkedToken).ConfigureAwait(false);
                         continue;
                     }
-                    HandleSpeculativeFailure(entry, rateEx.Message, preserveChainOnRateLimit: true);
+                    HandleSpeculativeFailure(entry, RateLimitExhaustedMessage, rateEx.Message, preserveChainOnRateLimit: true);
                     return;
                 }
 
@@ -3283,15 +3317,18 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             _activeTurnCts = linkedTurnCts;
         }
 
+        TimeSpan requestTimeout = _options.RequestTimeout ?? TimeSpan.FromSeconds(90);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(linkedTurnCts.Token);
-        deadline.CancelAfter(_options.RequestTimeout ?? TimeSpan.FromSeconds(90));
+        deadline.CancelAfter(requestTimeout);
         var token = deadline.Token;
+        double startedAt = _nowProvider();
 
         bool receivedFirstSseEvent = false;
         bool retriedTransport = false;
         bool retriedStaleChain = false;
         bool retriedImageLimit = false;
-        bool retriedRateLimit = false;
+        int rateLimitRetries = 0;
+        double plannedBackoffSeconds = 0.0;
         bool emittedOutput = false;
         bool appendedCurrentTurn = false;
 
@@ -3379,23 +3416,31 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         {
                             double? hinted = TerraRateLimitGate.ExtractRetryAfterSeconds(response, errorBody);
                             _rateLimitGate.Arm(hinted);
-                            double effectiveRetry = hinted ?? 1.0;
-                            bool canRetry = !emittedOutput && !retriedRateLimit && effectiveRetry >= 0.0 && effectiveRetry <= 10.0;
-                            double delaySec = canRetry ? Math.Max(0.5, effectiveRetry) + (Random.Shared.NextDouble() * 0.30 + 0.05) : 0.0;
+                            double delaySec = 0.0;
+                            bool canRetry = !emittedOutput && TryComputeRateLimitRetryDelay(
+                                hinted,
+                                rateLimitRetries,
+                                Math.Max(0.0, _nowProvider() - startedAt),
+                                plannedBackoffSeconds,
+                                requestTimeout.TotalSeconds,
+                                out delaySec);
                             _telemetry.RecordEvent("terra.rate_limited", 0, new Dictionary<string, object?>
                             {
                                 ["source"] = "http",
                                 ["cooldown_seconds"] = Math.Round(_rateLimitGate.RemainingSeconds, 1),
                                 ["retry_delay_ms"] = (int)Math.Round(delaySec * 1000.0),
+                                ["retry_attempt"] = canRetry ? rateLimitRetries + 1 : rateLimitRetries,
                                 ["output_started"] = emittedOutput
                             });
                             if (canRetry)
                             {
-                                retriedRateLimit = true;
+                                rateLimitRetries++;
+                                plannedBackoffSeconds += delaySec;
+                                RateLimitRetryScheduled?.Invoke(rateLimitRetries, MaxRateLimitRetries, delaySec);
                                 await _retrySleep(delaySec, token).ConfigureAwait(false);
                                 continue;
                             }
-                            throw ServiceError(HttpStatusCode.TooManyRequests, _options.Model);
+                            throw new AssistantException(RateLimitExhaustedMessage);
                         }
 
                         if (useDeltaChain && !retriedStaleChain &&
@@ -3484,23 +3529,32 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     {
                         double? hinted = TerraRateLimitGate.ExtractRetryAfterSeconds(response, rateEx.Message);
                         _rateLimitGate.Arm(hinted);
-                        double effectiveRetry = hinted ?? 1.0;
-                        bool canRetry = !emittedOutput && !retriedRateLimit && effectiveRetry >= 0.0 && effectiveRetry <= 10.0;
-                        double delaySec = canRetry ? Math.Max(0.5, effectiveRetry) + (Random.Shared.NextDouble() * 0.30 + 0.05) : 0.0;
+                        double delaySec = 0.0;
+                        bool canRetry = !emittedOutput && TryComputeRateLimitRetryDelay(
+                            hinted,
+                            rateLimitRetries,
+                            Math.Max(0.0, _nowProvider() - startedAt),
+                            plannedBackoffSeconds,
+                            requestTimeout.TotalSeconds,
+                            out delaySec);
                         _telemetry.RecordEvent("terra.rate_limited", 0, new Dictionary<string, object?>
                         {
                             ["source"] = "sse",
                             ["cooldown_seconds"] = Math.Round(_rateLimitGate.RemainingSeconds, 1),
                             ["retry_delay_ms"] = (int)Math.Round(delaySec * 1000.0),
-                            ["output_started"] = emittedOutput
+                            ["retry_attempt"] = canRetry ? rateLimitRetries + 1 : rateLimitRetries,
+                            ["output_started"] = emittedOutput,
+                            ["detail"] = Truncate(rateEx.Message, 200)
                         });
                         if (canRetry)
                         {
-                            retriedRateLimit = true;
+                            rateLimitRetries++;
+                            plannedBackoffSeconds += delaySec;
+                            RateLimitRetryScheduled?.Invoke(rateLimitRetries, MaxRateLimitRetries, delaySec);
                             await _retrySleep(delaySec, token).ConfigureAwait(false);
                             continue;
                         }
-                        throw new AssistantException(rateEx.Message);
+                        throw new AssistantException(RateLimitExhaustedMessage);
                     }
 
                     throw new AssistantException("Azure Responses stream ended before a terminal event was received.");
@@ -3657,6 +3711,40 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         {
             return string.Empty;
         }
+    }
+
+    private static bool TryComputeRateLimitRetryDelay(
+        double? hintedSeconds,
+        int retriesUsed,
+        double elapsedSeconds,
+        double plannedBackoffSeconds,
+        double requestTimeoutSeconds,
+        out double delaySeconds)
+    {
+        delaySeconds = 0.0;
+        if (retriesUsed >= MaxRateLimitRetries)
+            return false;
+
+        double baseDelay;
+        if (hintedSeconds is { } hinted)
+        {
+            if (!double.IsFinite(hinted) || hinted < 0.0 || hinted > MaxSingleRateLimitWaitSeconds)
+                return false;
+            baseDelay = Math.Max(0.5, hinted);
+        }
+        else
+        {
+            baseDelay = DefaultRateLimitBackoffSeconds[Math.Min(retriesUsed, DefaultRateLimitBackoffSeconds.Length - 1)];
+        }
+
+        double candidate = baseDelay + (Random.Shared.NextDouble() * 0.30 + 0.05);
+        double budget = Math.Max(0.0, requestTimeoutSeconds - MinRateLimitResponseReserveSeconds);
+        double consumed = Math.Max(elapsedSeconds, plannedBackoffSeconds);
+        if (consumed + candidate > budget)
+            return false;
+
+        delaySeconds = candidate;
+        return true;
     }
 
     private AssistantException ServiceError(HttpStatusCode status, string model, string? rejectedBearerToken = null)

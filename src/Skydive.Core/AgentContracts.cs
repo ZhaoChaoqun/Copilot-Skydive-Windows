@@ -898,6 +898,8 @@ public interface IAgentModelClient
     bool SupportsSpeculativeResponses => false;
     /// <summary>Shared TPM/429 rate-limit cooldown gate backing this transport, if any (PR #62).</summary>
     TerraRateLimitGate? RateLimitGate => null;
+    /// <summary>Raised when a formal or promoted turn schedules a bounded TPM/429 retry backoff (attempt, maxRetries, delaySeconds).</summary>
+    event Action<int, int, double>? RateLimitRetryScheduled { add { } remove { } }
     /// <summary>Non-null skip reason when transport-level circuit breakers block speculation (PR #62).</summary>
     string? SpeculativeSkipReason => null;
     /// <summary>Compacts completed-turn screenshots (&gt;=6 -&gt; 2 terminal frames) at idle turn boundaries (PR #62).</summary>

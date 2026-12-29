@@ -3200,6 +3200,138 @@ internal static class DesktopAgentChecks
         }
         Check(events.All(p => p.ExtraInfo == PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag),
             "Pointer, scroll, keyboard, Unicode and cleanup events all carry the Win32 Skydive tag");
+
+        // v1.52 Issue #5: Qt5/Qt6 (WeChat/Weixin, Telegram) single-line Chinese text with full-width punctuation
+        // and surrogate emoji posts WM_CHAR directly to the verified focused HWND (zero SendInput, zero clipboard),
+        // keeping non-Qt apps on SendInput and stopping with Unknown on focus drift or UIPI rejection.
+        {
+            var qtFocus = new LiveFocusIdentity(77, 7001, 1) { KeyboardControl = new(7001, 77, 9) };
+            LiveFocusIdentity liveQtFocus = qtFocus;
+            var postedChars = new List<(nint Hwnd, char Ch)>();
+            int qtSendInputs = 0;
+            bool failPost = false;
+            Action? afterQtChar = null;
+            var qtActions = new DesktopActions(new ActionGate { AllowAllForUnitTests = true })
+            {
+                KeyboardFocusForTesting = () => liveQtFocus,
+                WindowClassNameProviderForTesting = h => h == 7001 ? "Qt51514QWindowIcon" : "Edit",
+                SendInputInvokerForTesting = batch => { qtSendInputs += batch.Count; return (uint)batch.Count; },
+                PostCharInvokerForTesting = (hwnd, ch) =>
+                {
+                    if (failPost) return false;
+                    postedChars.Add((hwnd, ch));
+                    afterQtChar?.Invoke();
+                    return true;
+                }
+            };
+            var qtPermit = new ExecutionPermit();
+            string sample = "Alex，再请教一下，需求？Skydive！🚀";
+            using (ExecutionPermit.PushCurrent(qtPermit, qtPermit.Revision, qtFocus))
+            {
+                var res = await qtActions.TypeTextAsync(sample, ct);
+                string echoed = new string(postedChars.Select(p => p.Ch).ToArray());
+                Check(res.Ok && res.SummaryJson.Contains("qt_wm_char", StringComparison.Ordinal) &&
+                      qtSendInputs == 0 && postedChars.All(p => p.Hwnd == 7001) && echoed == sample &&
+                      DesktopActions.IsQtWindowClass("Qt51514QWindowIcon") &&
+                      DesktopActions.IsQtWindowClass("Qt650QWindowIcon") &&
+                      !DesktopActions.IsQtWindowClass("Edit") && !DesktopActions.IsQtWindowClass("Chrome_WidgetWin_1"),
+                    "v1.52 #5: Qt5/Qt6 single-line Chinese text with full-width punctuation and emoji posts WM_CHAR to focused HWND without SendInput");
+            }
+            // Focus drift after first 16-unit chunk stops with Unknown without falling back to SendInput.
+            postedChars.Clear();
+            afterQtChar = () => { if (postedChars.Count == 16) liveQtFocus = qtFocus with { WindowHandle = 7002, KeyboardControl = new(7002, 77, 9) }; };
+            using (ExecutionPermit.PushCurrent(qtPermit, qtPermit.Revision, qtFocus))
+            {
+                bool drifted = false;
+                try { await qtActions.TypeTextAsync(new string('测', 24), ct); }
+                catch (PartiallyDispatchedOutcomeUnknownException) { drifted = true; }
+                Check(drifted && postedChars.Count == 16 && qtSendInputs == 0,
+                    "v1.52 #5: Qt WM_CHAR stops with Unknown on focus drift without SendInput fallback");
+            }
+            // UIPI rejection on first char throws cleanly with zero posted chars and zero SendInput fallback.
+            afterQtChar = null;
+            liveQtFocus = qtFocus;
+            postedChars.Clear();
+            failPost = true;
+            using (ExecutionPermit.PushCurrent(qtPermit, qtPermit.Revision, qtFocus))
+            {
+                bool denied = false;
+                try { await qtActions.TypeTextAsync("微信", ct); }
+                catch (InvalidOperationException) { denied = true; }
+                Check(denied && postedChars.Count == 0 && qtSendInputs == 0,
+                    "v1.52 #5: Qt WM_CHAR UIPI rejection fails cleanly without SendInput or clipboard fallback");
+            }
+            // Non-Qt Edit control continues using SendInput(KEYEVENTF_UNICODE).
+            failPost = false;
+            var editFocus = new LiveFocusIdentity(78, 8001, 1) { KeyboardControl = new(8002, 78, 10) };
+            liveQtFocus = editFocus;
+            using (ExecutionPermit.PushCurrent(qtPermit, qtPermit.Revision, editFocus))
+            {
+                var editRes = await qtActions.TypeTextAsync("记事本，测试", ct);
+                Check(editRes.Ok && postedChars.Count == 0 && qtSendInputs == 12,
+                    "v1.52 #5: Non-Qt Edit controls remain on SendInput(KEYEVENTF_UNICODE)");
+            }
+        }
+
+        // v1.52 Issue #2: AzureCliSignIn cachedOnly fails fast without TokenGate contention, and explicit LoginAsync
+        // immediately preempts a blocked background Connect() call so login appears without stopping Listening.
+        {
+            AzureCliSignIn.ClearCachedToken();
+            var bgEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var bgCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                AzureCliSignIn.BackgroundAcquireOverrideForTesting = async token =>
+                {
+                    bgEntered.TrySetResult();
+                    try { await Task.Delay(Timeout.Infinite, token); }
+                    catch (OperationCanceledException) { bgCancelled.TrySetResult(); throw; }
+                    return new Azure.Core.AccessToken("stale-bg", DateTimeOffset.UtcNow.AddHours(1));
+                };
+                AzureCliSignIn.InteractiveLoginOverrideForTesting = _ =>
+                    Task.FromResult(new Azure.Core.AccessToken("fresh-login", DateTimeOffset.UtcNow.AddHours(1)));
+
+                var cachedConn = AzureCliSignIn.Connect(cachedOnly: true);
+                bool cachedFastFailed = false;
+                try { await cachedConn.GetWebSocketAuthHeadersAsync(ct); }
+                catch (AssistantException) { cachedFastFailed = true; }
+
+                var bgConn = AzureCliSignIn.Connect(cachedOnly: false);
+                var bgTask = bgConn.GetWebSocketAuthHeadersAsync(ct).AsTask();
+                await bgEntered.Task.WaitAsync(TimeSpan.FromSeconds(2), ct);
+
+                await AzureCliSignIn.LoginAsync(ct);
+                await bgCancelled.Task.WaitAsync(TimeSpan.FromSeconds(2), ct);
+                bool bgPreempted = false;
+                try { await bgTask.WaitAsync(TimeSpan.FromSeconds(2), ct); }
+                catch (AssistantException) { bgPreempted = true; }
+
+                var afterLogin = await cachedConn.GetWebSocketAuthHeadersAsync(ct);
+                Check(cachedFastFailed && bgPreempted &&
+                      afterLogin.TryGetValue("Authorization", out string? authVal) && authVal == "Bearer fresh-login",
+                    "v1.52 #2: cachedOnly never contends on TokenGate and explicit LoginAsync preempts blocked background auth immediately");
+            }
+            finally
+            {
+                AzureCliSignIn.BackgroundAcquireOverrideForTesting = null;
+                AzureCliSignIn.InteractiveLoginOverrideForTesting = null;
+                AzureCliSignIn.ClearCachedToken();
+            }
+        }
+
+        // v1.52 Issue #7: TrayController exposes explicit Mute / Pause Listening menu state synced to voiceActive & isMuted.
+        {
+            using var tray = new TrayController();
+            bool initialDisabled = !tray.IsMuteMenuEnabledForTesting && !tray.IsMuteMenuCheckedForTesting;
+            tray.UpdateVoiceMuteMenuState(voiceActive: true, isMuted: false);
+            bool activeUnmuted = tray.IsMuteMenuEnabledForTesting && !tray.IsMuteMenuCheckedForTesting;
+            tray.UpdateVoiceMuteMenuState(voiceActive: true, isMuted: true);
+            bool activeMuted = tray.IsMuteMenuEnabledForTesting && tray.IsMuteMenuCheckedForTesting;
+            tray.UpdateVoiceMuteMenuState(voiceActive: false, isMuted: true);
+            bool stoppedDisabled = !tray.IsMuteMenuEnabledForTesting && !tray.IsMuteMenuCheckedForTesting;
+            Check(initialDisabled && activeUnmuted && activeMuted && stoppedDisabled,
+                "v1.52 #7: TrayController Mute/Pause Listening toggle tracks active & muted state cleanly");
+        }
     }
 
     private static async Task CheckReviewHudAsync()

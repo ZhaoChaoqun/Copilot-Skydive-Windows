@@ -28,6 +28,7 @@ public sealed class DesktopActions
     private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_UNICODE = 0x0004;
+    private const uint WM_CHAR = 0x0102;
 
     private const int SM_XVIRTUALSCREEN = 76;
     private const int SM_YVIRTUALSCREEN = 77;
@@ -62,6 +63,8 @@ public sealed class DesktopActions
     internal readonly record struct SyntheticInputProbe(bool IsKeyboard, ushort VirtualKey, bool IsKeyUp, uint MouseFlags, nuint ExtraInfo,
         ushort ScanCode = 0, bool IsUnicode = false);
     internal Func<IReadOnlyList<SyntheticInputProbe>, uint>? SendInputInvokerForTesting { get; set; }
+    internal Func<nint, char, bool>? PostCharInvokerForTesting { get; set; }
+    internal Func<nint, string?>? WindowClassNameProviderForTesting { get; set; }
     internal Func<LiveFocusIdentity?>? KeyboardFocusForTesting { get; set; }
     internal Func<nint>? DocumentEditForTesting { get; set; }
     internal bool CalculatorForTesting { get; set; }
@@ -829,6 +832,63 @@ public sealed class DesktopActions
                 mutatesDesktop: true);
         }
 
+        // Windows 11 Chinese TSF IME swallows the KEYUP of VK_PACKET (KEYEVENTF_UNICODE) after full-width
+        // CJK punctuation (，。？ etc.), corrupting Qt5/Qt6 (WeChat/Weixin, Telegram) IME state so the next
+        // character is replaced by that punctuation (Issue #5). Post WM_CHAR directly to the verified focused
+        // Qt HWND inside ExecutionPermit.PostInput (non-blocking, zero clipboard).
+        if (!document && !text.IsStructured && target.KeyboardControl is { Handle: not 0 } qtControl &&
+            IsQtWindowClass(ResolveWindowClassName(qtControl.Handle)))
+        {
+            ExecutionPermit.CheckDispatch(commit: false);
+            const int maxQtUnitsPerChunk = 16;
+            var qtChunk = new List<char>(maxQtUnitsPerChunk);
+            int qtPos = 0;
+            int qtSent = 0;
+            while (qtPos < literal.Length)
+            {
+                qtChunk.Clear();
+                while (qtPos < literal.Length && qtChunk.Count < maxQtUnitsPerChunk)
+                {
+                    if (char.IsSurrogatePair(literal, qtPos))
+                    {
+                        if (qtChunk.Count + 2 > maxQtUnitsPerChunk && qtChunk.Count > 0)
+                            break;
+                        qtChunk.Add(literal[qtPos]);
+                        qtChunk.Add(literal[qtPos + 1]);
+                        qtPos += 2;
+                    }
+                    else
+                    {
+                        qtChunk.Add(literal[qtPos]);
+                        qtPos++;
+                    }
+                }
+
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    PostQtChars(qtControl.Handle, qtChunk, textTarget);
+                    qtSent += qtChunk.Count;
+                    if (qtPos < literal.Length)
+                        await Task.Delay(5, ct).ConfigureAwait(false);
+                }
+                catch (PartiallyDispatchedOutcomeUnknownException)
+                {
+                    throw;
+                }
+                catch (Exception) when (qtSent > 0)
+                {
+                    throw new PartiallyDispatchedOutcomeUnknownException(
+                        $"qt text interrupted after {qtSent}/{literal.Length} char(s)");
+                }
+            }
+
+            return ToolExecutionResult.Success(
+                JsonSerializer.Serialize(new { ok = true, length = literal.Length, mode = "qt_wm_char" }),
+                visualChange: true,
+                mutatesDesktop: true);
+        }
+
         // Send UTF-16 code units via SendInput(KEYEVENTF_UNICODE) with zero clipboard usage.
         ExecutionPermit.CheckDispatch(commit: document);
         ulong? documentRevision = document ? ExecutionPermit.CurrentApprovedRevision : null;
@@ -893,7 +953,8 @@ public sealed class DesktopActions
 
     internal LiveFocusIdentity? ReadKeyboardFocus()
     {
-        if (SendInputInvokerForTesting is not null && KeyboardFocusForTesting is { } probe)
+        if ((SendInputInvokerForTesting is not null || PostCharInvokerForTesting is not null) &&
+            KeyboardFocusForTesting is { } probe)
             return probe();
 
         nint hwnd = GetForegroundWindow();
@@ -909,13 +970,76 @@ public sealed class DesktopActions
             : null;
     }
 
+    internal static bool IsQtWindowClass(string? className) =>
+        !string.IsNullOrWhiteSpace(className) &&
+        (className.StartsWith("Qt5", StringComparison.OrdinalIgnoreCase) ||
+         className.StartsWith("Qt6", StringComparison.OrdinalIgnoreCase)) &&
+        className.Contains("QWindow", StringComparison.OrdinalIgnoreCase);
+
+    private string? ResolveWindowClassName(nint hwnd)
+    {
+        if (WindowClassNameProviderForTesting is { } provider)
+            return provider(hwnd);
+        if (hwnd == 0)
+            return null;
+        var sb = new System.Text.StringBuilder(128);
+        int len = GetClassNameW(hwnd, sb, sb.Capacity);
+        return len > 0 ? sb.ToString(0, len) : null;
+    }
+
+    private void PostQtChars(nint targetHwnd, List<char> chunk, LiveFocusIdentity? keyboardTarget)
+    {
+        if (chunk.Count == 0)
+            return;
+
+        int err = 0;
+        uint Post()
+        {
+            if (IsInputAborted?.Invoke() == true)
+                throw new VoiceSupersededInputException("Physical takeover interrupted input dispatch.");
+            if ((keyboardTarget ?? ExecutionPermit.CurrentGuardedFocus) is { } focus &&
+                (ReadKeyboardFocus() is not { IsValid: true } live || !focus.MatchesKeyboard(live)))
+                throw new VoiceSupersededInputException("The foreground input target changed.");
+            if (ExecutionPermit.CurrentApprovedTarget is not null &&
+                !ExecutionPermit.HasPostedInput && ReviewControls.HasHeldShortcut())
+                throw new VoiceSupersededInputException("A physical modifier or review shortcut is still pressed.");
+
+            uint posted = 0;
+            for (int i = 0; i < chunk.Count; i++)
+            {
+                bool ok = PostCharInvokerForTesting is { } hook
+                    ? hook(targetHwnd, chunk[i])
+                    : PostMessageW(targetHwnd, WM_CHAR, chunk[i], 1);
+                if (!ok)
+                {
+                    if (PostCharInvokerForTesting is null)
+                        err = Marshal.GetLastWin32Error();
+                    break;
+                }
+                posted++;
+            }
+            return posted;
+        }
+
+        uint sent = ExecutionPermit.PostInput(ExecutionPermit.CurrentApprovedTarget is not null, Post);
+        if (sent != (uint)chunk.Count)
+        {
+            if (sent > 0 || ExecutionPermit.HasPostedInput)
+                throw new PartiallyDispatchedOutcomeUnknownException(
+                    $"PostMessageW(WM_CHAR) partially posted {sent}/{chunk.Count} char(s) (win32_err={err}).");
+            if (err != 0)
+                throw new Win32Exception(err);
+            throw new InvalidOperationException($"PostMessageW(WM_CHAR) posted 0/{chunk.Count} char(s) (blocked by UIPI or closed target).");
+        }
+    }
+
     private nint ReadDocumentEdit(LiveFocusIdentity target) =>
         SendInputInvokerForTesting is not null ? DocumentEditForTesting?.Invoke() ?? 0 :
         ReviewControls.HasHeldShortcut() ? 0 : ActionGate.FocusedDocumentEdit(target);
 
     private bool IsCalculatorForeground()
     {
-        if (SendInputInvokerForTesting is not null)
+        if (SendInputInvokerForTesting is not null || PostCharInvokerForTesting is not null)
             return CalculatorForTesting;
         var fg = _appTracker.GetCurrentForegroundInfo();
         return string.Equals(fg.App, "CalculatorApp", StringComparison.OrdinalIgnoreCase) ||
@@ -2377,6 +2501,12 @@ public sealed class DesktopActions
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint cInputs, [MarshalAs(UnmanagedType.LPArray), In] INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int GetClassNameW(nint hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool PostMessageW(nint hWnd, uint msg, nuint wParam, nint lParam);
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out NativePoint lpPoint);

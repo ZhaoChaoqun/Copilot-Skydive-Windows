@@ -23,6 +23,7 @@ internal static class TPMHardeningAndRateLimitTests
         TestDefaultOptionsMaxOutputTokensAndWatermark(check);
         await TestHttp429SingleRetryAndChainPreservationAsync(check);
         await TestSseRateLimitPreservesChainAndArmsGateAsync(check);
+        await TestSseRateLimitExponentialBackoffAndPrewarmCachedOnlyAsync(check);
         await TestSharedGateBlocksKvWarmupSpeculationAndConsolidatorAsync(check);
         await TestCompletedTurnCompactionAndImageBudgetCircuitBreakerAsync(check);
         TestSleepScreenSnapshotUnchangedAndLocalizedDiff(check);
@@ -200,6 +201,117 @@ internal static class TPMHardeningAndRateLimitTests
               terra.Window.PreviousResponseId == "r_sse_chain" &&
               !terra.Window.ChainInvalidated,
             "PR62: SSE rate_limit_exceeded arms TerraRateLimitGate and preserves committed server chain");
+    }
+
+    private static async Task TestSseRateLimitExponentialBackoffAndPrewarmCachedOnlyAsync(Action<bool, string> check)
+    {
+        // Issue #4: SSE rate_limit_exceeded WITHOUT Retry-After backs off exponentially (6s/12s/24s + jitter),
+        // notifies HUD via RateLimitRetryScheduled, and recovers cleanly while preserving PreviousResponseId.
+        double now = 100.0;
+        var gate = new TerraRateLimitGate(() => now);
+        var sleeps = new List<double>();
+        var notices = new List<(int Attempt, int Max, double Delay)>();
+        int calls = 0;
+        string sseNoHint =
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_rl\"}}\n\n" +
+            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_rl\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Your requests to gpt-6.1-terra have exceeded token rate limit.\"}}}\n\n";
+
+        Task<HttpResponseMessage> RecoverOn4th(HttpRequestMessage _, CancellationToken __)
+        {
+            int n = Interlocked.Increment(ref calls);
+            if (n == 1)
+                return Task.FromResult(MakeSse("r_step1", "say \"step1\"\ndone"));
+            if (n <= 4)
+            {
+                var r = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sseNoHint, Encoding.UTF8, "text/event-stream") };
+                r.Content.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+                return Task.FromResult(r);
+            }
+            return Task.FromResult(MakeSse("r_step2", "say \"recovered\"\ndone"));
+        }
+
+        using var terra = new TerraResponsesClient(
+            FakeConnection,
+            new TerraClientOptions(EnableChaining: true),
+            streamExecutorOverride: RecoverOn4th,
+            nowProvider: () => now,
+            rateLimitGate: gate,
+            retrySleep: (sec, ct) => { ct.ThrowIfCancellationRequested(); sleeps.Add(sec); now += sec; return Task.CompletedTask; });
+        terra.RateLimitRetryScheduled += (a, m, d) => notices.Add((a, m, d));
+
+        await terra.StreamTurnAsync(new ModelTurnRequest("inst", "Step 1", []), _ => { }, CancellationToken.None);
+        var recovered = await terra.StreamTurnAsync(new ModelTurnRequest("inst", "Step 2", []), _ => { }, CancellationToken.None);
+        bool backoffOk = recovered.CompletedCleanly && calls == 5 &&
+                         sleeps.Count == 3 &&
+                         sleeps[0] >= 6.0 && sleeps[0] <= 6.5 &&
+                         sleeps[1] >= 12.0 && sleeps[1] <= 12.5 &&
+                         sleeps[2] >= 24.0 && sleeps[2] <= 24.5 &&
+                         notices.Count == 3 && notices[0].Attempt == 1 && notices[2].Attempt == 3 &&
+                         terra.Window.PreviousResponseId == "r_step2";
+
+        // Exhaustion throws friendly localized message (not raw English [rate_limit_exceeded]) and preserves chain;
+        // cancellation during backoff stops immediately without a further attempt.
+        double now2 = 200.0;
+        var gate2 = new TerraRateLimitGate(() => now2);
+        int exhaustCalls = 0;
+        using var exhaustClient = new TerraResponsesClient(
+            FakeConnection,
+            new TerraClientOptions(EnableChaining: true),
+            streamExecutorOverride: (_, _) =>
+            {
+                int n = Interlocked.Increment(ref exhaustCalls);
+                if (n == 1) return Task.FromResult(MakeSse("r_keep", "say \"ok\"\ndone"));
+                var r = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sseNoHint, Encoding.UTF8, "text/event-stream") };
+                r.Content.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+                return Task.FromResult(r);
+            },
+            nowProvider: () => now2,
+            rateLimitGate: gate2,
+            retrySleep: (sec, ct) => { ct.ThrowIfCancellationRequested(); now2 += sec; return Task.CompletedTask; });
+        await exhaustClient.StreamTurnAsync(new ModelTurnRequest("inst", "Base", []), _ => { }, CancellationToken.None);
+        string? exhaustedError = null;
+        try { await exhaustClient.StreamTurnAsync(new ModelTurnRequest("inst", "Exhaust", []), _ => { }, CancellationToken.None); }
+        catch (AssistantException ex) { exhaustedError = ex.Message; }
+        bool exhaustFriendly = exhaustCalls == 5 &&
+                               exhaustedError == TerraResponsesClient.RateLimitExhaustedMessage &&
+                               exhaustClient.Window.PreviousResponseId == "r_keep" &&
+                               !exhaustClient.Window.ChainInvalidated;
+
+        using var cancelCts = new CancellationTokenSource();
+        int cancelCalls = 0;
+        using var cancelClient = new TerraResponsesClient(
+            FakeConnection,
+            new TerraClientOptions(EnableChaining: true),
+            streamExecutorOverride: (_, _) =>
+            {
+                Interlocked.Increment(ref cancelCalls);
+                var r = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sseNoHint, Encoding.UTF8, "text/event-stream") };
+                r.Content.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+                return Task.FromResult(r);
+            },
+            retrySleep: (_, ct) => { cancelCts.Cancel(); ct.ThrowIfCancellationRequested(); return Task.CompletedTask; });
+        bool cancelled = false;
+        try { await cancelClient.StreamTurnAsync(new ModelTurnRequest("inst", "Cancel", []), _ => { }, cancelCts.Token); }
+        catch (OperationCanceledException) { cancelled = true; }
+
+        // Issue #2: Background prewarm uses cached-only prewarmConnection and NEVER touches interactive main connection.
+        int interactiveAuthCalls = 0;
+        int cachedPrewarmCalls = 0;
+        var interactiveConn = new AzureConnection(_ => { Interlocked.Increment(ref interactiveAuthCalls); return ValueTask.FromResult("tok"); });
+        var cachedOnlyConn = new AzureConnection(_ => { Interlocked.Increment(ref cachedPrewarmCalls); throw new AssistantException("no cached token"); });
+        using var prewarmClient = new TerraResponsesClient(
+            interactiveConn,
+            new TerraClientOptions(KvWarmupEnabled: true),
+            kvWarmupExecutorOverride: (_, _) => Task.FromResult(("{}", 200)),
+            prewarmHandlerOverride: (_, _) => Task.FromResult(200),
+            prewarmConnection: cachedOnlyConn);
+        var kvOut = await prewarmClient.PrewarmKvCacheAsync();
+        bool connOut = await prewarmClient.PreWarmConnectionAsync();
+        bool prewarmIsolated = kvOut == TerraKvWarmupOutcome.Failed && !connOut &&
+                               interactiveAuthCalls == 0 && cachedPrewarmCalls == 2;
+
+        check(backoffOk && exhaustFriendly && cancelled && cancelCalls == 1 && prewarmIsolated,
+            $"v1.52 #2/#4: SSE rate_limit_exceeded backs off 6/12/24s, localizes exhaustion, cancels cleanly, and isolates cached-only prewarm (backoff={backoffOk}, friendly={exhaustFriendly}, cancelled={cancelled}, prewarm={prewarmIsolated})");
     }
 
     private static async Task TestSharedGateBlocksKvWarmupSpeculationAndConsolidatorAsync(Action<bool, string> check)
