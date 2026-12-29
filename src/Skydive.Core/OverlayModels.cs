@@ -922,11 +922,33 @@ public static class FloatingLabelLayoutResolver
         double fontSizeScaled,
         bool backgroundEnabled,
         double maxTextWidth,
-        double scale)
+        double scale,
+        double trailingInlineWidth = 0.0,
+        Func<string, double, (double Width, double Height, bool IsMultiline)>? textMeasurer = null)
     {
         var (padH, _) = PillPadding(backgroundEnabled, fontSizeScaled, scale, isMultiline: false);
         double safeTextWidth = Math.Max(24.0 * scale, maxTextWidth);
+        double effectiveTrailingW = double.IsFinite(trailingInlineWidth) && trailingInlineWidth > 0.0 &&
+                                    safeTextWidth - trailingInlineWidth >= 24.0 * scale
+            ? trailingInlineWidth
+            : 0.0;
+        double wrapWidth = Math.Max(24.0 * scale, safeTextWidth - effectiveTrailingW);
         string raw = text ?? string.Empty;
+
+        double maxBoxW = safeTextWidth + padH * 2.0;
+        double minBoxW = Math.Min(maxBoxW, Math.Max(48.0 * scale, fontSizeScaled * 1.5 + padH * 2.0));
+
+        if (textMeasurer is not null)
+        {
+            var (measuredW, measuredH, measuredMulti) = textMeasurer(raw, wrapWidth);
+            double safeMeasuredW = double.IsFinite(measuredW) ? Math.Max(0.0, Math.Min(wrapWidth, measuredW)) : 0.0;
+            double safeMeasuredH = double.IsFinite(measuredH) ? Math.Max(fontSizeScaled * 1.15, measuredH) : fontSizeScaled * 1.35;
+            var (_, padVMeasured) = PillPadding(backgroundEnabled, fontSizeScaled, scale, measuredMulti);
+            double estWMeasured = Math.Min(maxBoxW, Math.Max(minBoxW, safeMeasuredW + effectiveTrailingW + padH * 2.0));
+            double estHMeasured = Math.Max(24.0 * scale, safeMeasuredH + padVMeasured * 2.0);
+            return (estWMeasured, estHMeasured, measuredMulti);
+        }
+
         string[] logicalLines = raw.Split('\n');
         int totalWrappedLines = 0;
         double longestLineWidth = 0.0;
@@ -936,18 +958,16 @@ public static class FloatingLabelLayoutResolver
             foreach (char ch in line)
                 lineWidth += ch <= 0x7F ? fontSizeScaled * 0.60 : fontSizeScaled;
 
-            int wrapped = Math.Max(1, (int)Math.Ceiling(lineWidth / safeTextWidth));
+            int wrapped = Math.Max(1, (int)Math.Ceiling(lineWidth / wrapWidth));
             totalWrappedLines += wrapped;
-            longestLineWidth = Math.Max(longestLineWidth, Math.Min(lineWidth, safeTextWidth));
+            longestLineWidth = Math.Max(longestLineWidth, Math.Min(lineWidth, wrapWidth));
         }
         totalWrappedLines = Math.Max(1, totalWrappedLines);
         bool isMultiline = logicalLines.Length > 1 || totalWrappedLines > 1;
         var (_, padV) = PillPadding(backgroundEnabled, fontSizeScaled, scale, isMultiline);
 
         double lineHeight = fontSizeScaled * 1.35;
-        double maxBoxW = safeTextWidth + padH * 2.0;
-        double minBoxW = Math.Min(maxBoxW, Math.Max(48.0 * scale, fontSizeScaled * 1.5 + padH * 2.0));
-        double estW = Math.Min(maxBoxW, Math.Max(minBoxW, longestLineWidth + padH * 2.0));
+        double estW = Math.Min(maxBoxW, Math.Max(minBoxW, longestLineWidth + effectiveTrailingW + padH * 2.0));
         double estH = Math.Max(24.0 * scale, totalWrappedLines * lineHeight + padV * 2.0);
         return (estW, estH, isMultiline);
     }
@@ -964,7 +984,9 @@ public static class FloatingLabelLayoutResolver
         bool clampToDesktopInsets = true,
         double topInset = 0.0,
         IReadOnlyList<OverlayRect>? platterRects = null,
-        double scaleFactor = 1.0)
+        double scaleFactor = 1.0,
+        double trailingInlineWidth = 0.0,
+        Func<string, double, (double Width, double Height, bool IsMultiline)>? textMeasurer = null)
     {
         double scale = double.IsFinite(scaleFactor) && scaleFactor > 0.0 ? scaleFactor : 1.0;
         double fontPx = Math.Clamp(double.IsFinite(fontSize) ? fontSize : 17.0, 8.0, 120.0) * scale;
@@ -1012,7 +1034,7 @@ public static class FloatingLabelLayoutResolver
 
         double probeY0 = Math.Clamp(safeRawY, safeRect.Top + edgeV, Math.Max(safeRect.Top + edgeV, safeRect.Bottom - edgeV));
         double maxW0 = ResolveMaxTextWidth(clampedX, probeY0, anchorTopLeft, backgroundEnabled, fontPx, safeRect, clampToDesktopInsets, platterRects, scale);
-        var size0 = EstimateBadgeSizeWithMultiline(text, fontPx, backgroundEnabled, maxW0, scale);
+        var size0 = EstimateBadgeSizeWithMultiline(text, fontPx, backgroundEnabled, maxW0, scale, trailingInlineWidth, textMeasurer);
         double y1 = ClampY(size0.Height);
 
         double maxW1 = ResolveMaxTextWidth(clampedX, y1, anchorTopLeft, backgroundEnabled, fontPx, safeRect, clampToDesktopInsets, platterRects, scale);
@@ -1029,7 +1051,7 @@ public static class FloatingLabelLayoutResolver
         }
         else
         {
-            var size1 = EstimateBadgeSizeWithMultiline(text, fontPx, backgroundEnabled, maxW1, scale);
+            var size1 = EstimateBadgeSizeWithMultiline(text, fontPx, backgroundEnabled, maxW1, scale, trailingInlineWidth, textMeasurer);
             double y2 = ClampY(size1.Height);
             double maxW2 = ResolveMaxTextWidth(clampedX, y2, anchorTopLeft, backgroundEnabled, fontPx, safeRect, clampToDesktopInsets, platterRects, scale);
             if (Math.Abs(maxW2 - maxW1) <= eps)
@@ -1041,7 +1063,7 @@ public static class FloatingLabelLayoutResolver
             else
             {
                 double conservativeW = Math.Min(maxW1, maxW2);
-                var conservativeSize = EstimateBadgeSizeWithMultiline(text, fontPx, backgroundEnabled, conservativeW, scale);
+                var conservativeSize = EstimateBadgeSizeWithMultiline(text, fontPx, backgroundEnabled, conservativeW, scale, trailingInlineWidth, textMeasurer);
                 finalMaxW = conservativeW;
                 finalSize = conservativeSize;
                 finalY = ClampY(conservativeSize.Height);

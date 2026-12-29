@@ -885,14 +885,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             {
                 var preferred = prior is not null ? new OverlayPoint(prior.AnchorX, prior.AnchorY) : (OverlayPoint?)null;
                 (resolvedX, resolvedY, _) = ResolveEphemeralDesktopInkText1AnchorOnUi(
-                    canvas, resolvedX, resolvedY, preview.Text, preview.Size, preview.Size.HasValue, ownerPid, map, preferred, canonicalId);
+                    canvas, resolvedX, resolvedY, preview.Text, preview.Size, preview.Size.HasValue, ownerPid, map, preferred, canonicalId, isStreaming: true);
             }
             bool anchorRelocated = prior is not null &&
                                    Math.Sqrt(Math.Pow(resolvedX - prior.AnchorX, 2) + Math.Pow(resolvedY - prior.AnchorY, 2)) > 0.5;
 
             OverlayRect? streamPhysBounds = isDesktopScoped
                 ? EvaluateDesktopInkActualPhysicalRectOnUi(canvas, resolvedX, resolvedY, preview.Text, preview.Size, preview.Size.HasValue,
-                    _inkLayer.ResolveText1Background(preview.Color, preview.Background).Enabled, map)
+                    _inkLayer.ResolveText1Background(preview.Color, preview.Background).Enabled, map, isStreaming: true)
                 : null;
             string? streamSpaceKey = isDesktopScoped ? BuildFrameSpaceKey(map) : null;
 
@@ -1817,12 +1817,13 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         double? rawSize,
         bool hasExplicitPixelSize,
         bool backgroundEnabled,
-        ScreenshotMap? map)
+        ScreenshotMap? map,
+        bool isStreaming = false)
     {
         double dpiScale = ResolveDesktopDpiScaleOnUi(canvas);
         double fontPt = ResolveInkTextFontSizePtOnUi(rawSize, hasExplicitPixelSize, map, dpiScale);
         var physPt = MapPoint(picX, picY, map, alreadyNormalized: true);
-        return canvas.EvaluateDesktopInkTextRectPhysicalOnUi(text, physPt.X, physPt.Y, fontPt, backgroundEnabled);
+        return canvas.EvaluateDesktopInkTextRectPhysicalOnUi(text, physPt.X, physPt.Y, fontPt, backgroundEnabled, isStreaming);
     }
 
     private (double X, double Y) NormalizePictureCoordinates(double rawX, double rawY, ScreenshotMap? map)
@@ -1868,7 +1869,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         int? ownerPid,
         ScreenshotMap? map,
         OverlayPoint? preferredExistingAnchor,
-        string? excludeLabelId)
+        string? excludeLabelId,
+        bool isStreaming = false)
     {
         double picW = map is { ImageWidth: > 0 } pmw ? pmw.ImageWidth : _inkLayer.PictureSize.Width;
         double picH = map is { ImageHeight: > 0 } pmh ? pmh.ImageHeight : _inkLayer.PictureSize.Height;
@@ -1927,7 +1929,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         {
             var candPhys = MapPoint(candPicX, candPicY, map, alreadyNormalized: true);
             var actualPhys = canvas.EvaluateDesktopInkTextRectPhysicalOnUi(
-                probeText, candPhys.X, candPhys.Y, resolvedFontPt, backgroundEnabled: true);
+                probeText, candPhys.X, candPhys.Y, resolvedFontPt, backgroundEnabled: true, isStreaming: isStreaming);
             var unmapped = UnmapPhysicalRect(actualPhys.Left, actualPhys.Top, actualPhys.Width, actualPhys.Height, map);
             return new OverlayRect(unmapped.X, unmapped.Y, unmapped.W, unmapped.H);
         }

@@ -2308,26 +2308,51 @@ internal static class DesktopAgentChecks
             int lateExpired = canvas167.ExpireDueEphemeralInkTextsForTesting();
             bool overwriteReplacesDeadline = replacedDwell is > 12.0 and < 16.0 && earlyExpired == 0 && lateExpired == 1;
 
-            // 5. Stashed ephemeral pill expiring while displaced by overlapping streaming preview NEVER resurrects when preview cancels!
+            // 5. Stashed ephemeral pill expiring while displaced by overlapping streaming preview NEVER resurrects
+            //    even when streaming updates repeatedly (without restarting timer!) and CancelStreamingInkText runs directly without manual expire!
             nowSec = 300.0;
+            Guid stashedInkId = Guid.NewGuid();
             _ = canvas167.AddLabel(
                 new LabelAction(140, 140, "StashedReply", Color: "white", Size: 20, Background: "black", Id: "ephem_stash", IsInkText: true, BackgroundEnabled: true),
-                pictureX: 140, pictureY: 140, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, isStreaming: false);
-            _ = canvas167.AddLabel(
-                new LabelAction(140, 140, "StreamingOver", Color: "white", Size: 20, Background: "black", Id: "stream_over", IsInkText: true, BackgroundEnabled: true),
-                pictureX: 140, pictureY: 140, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, isStreaming: true);
+                pictureX: 140, pictureY: 140, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, isStreaming: false, inkId: stashedInkId);
+            int timerStartsAfterCommit = canvas167.EphemeralTimerStartCountForTesting;
+            // High-frequency streaming updates before expiry MUST NOT restart the armed timer!
+            for (int tick = 1; tick <= 5; tick++)
+            {
+                nowSec = 300.0 + tick * 0.5;
+                _ = canvas167.AddLabel(
+                    new LabelAction(140, 140, "StreamingOver" + new string('.', tick), Color: "white", Size: 20, Background: "black", Id: "stream_over", IsInkText: true, BackgroundEnabled: true),
+                    pictureX: 140, pictureY: 140, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, isStreaming: true);
+            }
+            bool timerNotStarved = canvas167.EphemeralTimerStartCountForTesting == timerStartsAfterCommit;
+            // Jump past deadline and directly cancel the streaming preview WITHOUT manually invoking ExpireDueEphemeralInkTextsForTesting!
             nowSec = 307.0;
-            int stashedExpired = canvas167.ExpireDueEphemeralInkTextsForTesting();
             canvas167.CancelStreamingInkText("stream_over");
             bool stashedNeverResurrected =
-                stashedExpired == 1 &&
+                timerNotStarved &&
                 !canvas167.GetVisibleDesktopInkLabelTexts().Contains("StashedReply") &&
                 canvas167.ActiveEphemeralInkDismissCountForTesting == 0 &&
                 !canvas167.IsEphemeralInkDismissTimerEnabledForTesting;
 
+            // 6. PR #167 R1 P1 #1: Bottom-edge streaming ink text1 that wraps to 2 lines ONLY after deducting trailing dot width
+            //    MUST clamp AnchorY upward and match shared physical EstimatedRect inside the 1280x720 work area!
+            canvas167.ActiveDisplayBoundsPhysical = new PixelRect(0, 0, 1280, 720);
+            canvas167.ActiveDisplayWorkAreaOverrideForTesting = new PixelRect(0, 0, 1280, 720);
+            string edgeStreamId = canvas167.AddLabel(
+                new LabelAction(1098, 710, "一二三四五六", Color: "white", Size: 20, Background: "black", Id: "edge_stream", IsInkText: true, BackgroundEnabled: true),
+                pictureX: 1098, pictureY: 710, pictureWidth: 1280, pictureHeight: 720, pictureFontSize: 20, desktopWidth: 1280, desktopHeight: 720, isStreaming: true);
+            var edgeLayout = canvas167.GetRenderedLabelLayoutForTesting(edgeStreamId);
+            var edgeAvoidRect = canvas167.EvaluateDesktopInkTextRectPhysicalOnUi("一二三四五六", 1098, 710, 20.0, backgroundEnabled: true, isStreaming: true);
+            bool bottomEdgeWrapClamped =
+                edgeLayout is { } el &&
+                el.IsMultiline &&
+                el.EstimatedRect.Bottom <= 720.0 - 11.5 &&
+                Math.Abs(el.EstimatedRect.Top - edgeAvoidRect.Top) < 0.5 &&
+                Math.Abs(el.EstimatedRect.Height - edgeAvoidRect.Height) < 0.5;
+
             Check(zeroWhileStreaming && scheduledOnFinalize && immuneNoExtraTimers &&
-                  crossDisplayExpiredClean && overwriteReplacesDeadline && stashedNeverResurrected,
-                $"v1.57 #167: ephemeral ink text1 auto-dismiss starts only on finalize, keeps persistent/canvas/label/platter immune, expires cross-display into InkLayerEngine, replaces deadline on overwrite, and prevents stashed resurrection (stream0={zeroWhileStreaming}, fin={scheduledOnFinalize}, imm={immuneNoExtraTimers}, xDisp={crossDisplayExpiredClean}, ow={overwriteReplacesDeadline}, noRes={stashedNeverResurrected})");
+                  crossDisplayExpiredClean && overwriteReplacesDeadline && stashedNeverResurrected && bottomEdgeWrapClamped,
+                $"v1.57 #167: ephemeral ink text1 auto-dismiss lifecycle, non-starving single timer, direct-cancel stash non-resurrection, and bottom-edge streaming wrap alignment (stream0={zeroWhileStreaming}, fin={scheduledOnFinalize}, imm={immuneNoExtraTimers}, xDisp={crossDisplayExpiredClean}, ow={overwriteReplacesDeadline}, noRes={stashedNeverResurrected}, edgeWrap={bottomEdgeWrapClamped})");
         }
 
         // 25. v1.32 PR#129: Live WPF Spatial InkCluster hover-close, atomic Platter close, and ClearDesktopAnnotationsPreservingCanvases

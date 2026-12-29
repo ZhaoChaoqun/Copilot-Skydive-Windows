@@ -361,6 +361,15 @@ public readonly record struct InkTextPillGeometry(
     double StreamingDotReserve,
     double RingDiameter)
 {
+    public static (double DotDiameter, double DotGap, double TotalBudget) ComputeStreamingDotMetrics(double singleLinePillHeight)
+    {
+        double baseH = Math.Max(28.0, double.IsFinite(singleLinePillHeight) ? singleLinePillHeight : 40.0);
+        double dotRadius = Math.Max(7.5, baseH * 0.24);
+        double dotDiameter = Math.Max(6.0, dotRadius * 0.62 * 2.0);
+        double dotGap = Math.Max(4.0, dotRadius * 0.45);
+        return (dotDiameter, dotGap, dotDiameter + dotGap);
+    }
+
     public static InkTextPillGeometry Compute(
         InkTextPillFrameState frame,
         double settledPillWidth,
