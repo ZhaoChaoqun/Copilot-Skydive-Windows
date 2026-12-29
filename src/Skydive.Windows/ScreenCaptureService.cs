@@ -180,17 +180,16 @@ public sealed class ScreenCaptureService : IDisposable
             {
                 _ = Task.Run(async () =>
                 {
-                    bool acquired = false;
+                    bool flagOwned = true;
                     try
                     {
                         if (Volatile.Read(ref _disposed) != 0)
                             return;
                         await _captureLock.WaitAsync().ConfigureAwait(false);
-                        acquired = true;
                         Volatile.Write(ref _pendingBlockedTeardown, 0);
-                        // ReleaseCaptureLock re-checks IsCaptureBlocked under _captureLock and disposes if still blocked.
+                        flagOwned = false;
+                        // ReleaseCaptureLock unconditionally releases _captureLock in its own finally.
                         ReleaseCaptureLock();
-                        acquired = false;
                     }
                     catch (ObjectDisposedException)
                     {
@@ -198,11 +197,8 @@ public sealed class ScreenCaptureService : IDisposable
                     }
                     finally
                     {
-                        if (acquired)
-                        {
-                            try { _captureLock.Release(); } catch { }
-                        }
-                        Volatile.Write(ref _pendingBlockedTeardown, 0);
+                        if (flagOwned)
+                            Volatile.Write(ref _pendingBlockedTeardown, 0);
                     }
                 });
             }

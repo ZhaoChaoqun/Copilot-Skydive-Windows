@@ -1208,6 +1208,8 @@ public sealed partial class AgentSession
             return;
 
         bool wasIdle;
+        long capturedOnsetRev = 0;
+        long capturedVisualGen = 0;
         lock (_voiceStateGate)
         {
             if (!string.Equals(_activeVoiceTelemetryUtteranceId, resolvedUid, StringComparison.Ordinal))
@@ -1219,6 +1221,8 @@ public sealed partial class AgentSession
             {
                 watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
                 capturedGen = _speechStoppedWatchdogGeneration;
+                capturedOnsetRev = _captureCoordinator.OnsetRevision;
+                capturedVisualGen = _captureCoordinator.VisualWarmupGeneration;
                 _awaitingVoiceUtteranceFinal = false;
                 _activeUtteranceId = null;
                 _transcriptBuffer = string.Empty;
@@ -1232,9 +1236,13 @@ public sealed partial class AgentSession
 
         TryCancel(watchdogToCancel);
         DiscardPendingSpeculative(reason: "cancelled");
-        // PR #168 R2 P2 #5: Preserve static visual KV warmup ONLY on benign local VAD discards
-        // (ShortBurst / FarField); Disconnected / Muted / Interrupted discards must hard-clear!
-        ClearPrefetchedFrame(preserveVisualWarmup: reason is SpeechDiscardReason.ShortBurst or SpeechDiscardReason.FarField);
+        // PR #168 R2 P2 #5 + R3 P2 #3: Scope discard invalidation to the exact (onsetRev, visualGen) captured under
+        // _voiceStateGate (cancelling only detached CTS) so a newer onset cannot be clobbered, while preserving static
+        // visual warmup ONLY for benign ShortBurst / FarField discards!
+        _captureCoordinator.InvalidatePrewarmedFramesIfMatching(
+            capturedOnsetRev,
+            capturedVisualGen,
+            preserveVisualWarmup: reason is SpeechDiscardReason.ShortBurst or SpeechDiscardReason.FarField);
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = null;
         _transcriptFeedback.Clear();

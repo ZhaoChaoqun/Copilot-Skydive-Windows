@@ -245,6 +245,7 @@ public sealed class SessionCaptureCoordinator
 
     internal Action? OnVisualWarmupInvalidated { get; set; }
     internal WarmedSpeechStartFrame? WarmedSpeechStartFrameSnapshot { get { lock (_prefetchGate) return _warmedSpeechStartFrame; } }
+    internal long OnsetRevision { get { lock (_prefetchGate) return _onsetRevision; } }
     internal long VisualWarmupGeneration { get { lock (_prefetchGate) return _visualWarmupGeneration; } }
 
     public SessionCaptureCoordinator(
@@ -615,7 +616,6 @@ public sealed class SessionCaptureCoordinator
     internal void ClearWarmedSpeechStartFrameIfMatching(long expectedVisualGeneration, long expectedOnsetRevision)
     {
         CancellationTokenSource? visualCts = null;
-        bool cleared = false;
         lock (_prefetchGate)
         {
             if (_visualWarmupGeneration != expectedVisualGeneration || _onsetRevision != expectedOnsetRevision)
@@ -624,13 +624,37 @@ public sealed class SessionCaptureCoordinator
             _warmedSpeechStartFrame = null;
             visualCts = _visualWarmupCts;
             _visualWarmupCts = null;
-            cleared = true;
         }
-        if (cleared)
+        // Cancel ONLY the detached per-instance CTS (never global OnVisualWarmupInvalidated) so a newer
+        // onset that started after unlocking can NEVER have its visual KV warmup cancelled!
+        CancelPrefetch(visualCts);
+    }
+
+    internal void InvalidatePrewarmedFramesIfMatching(
+        long expectedOnsetRevision,
+        long expectedVisualGeneration,
+        bool preserveVisualWarmup)
+    {
+        CancellationTokenSource? prefetchCts = null;
+        CancellationTokenSource? visualCts = null;
+        lock (_prefetchGate)
         {
-            CancelPrefetch(visualCts);
-            OnVisualWarmupInvalidated?.Invoke();
+            if (_onsetRevision != expectedOnsetRevision)
+                return;
+            _onsetRevision++;
+            _prefetchedFrame = null;
+            prefetchCts = _speechOnsetPrefetchCts;
+            _speechOnsetPrefetchCts = null;
+            if (!preserveVisualWarmup && _visualWarmupGeneration == expectedVisualGeneration)
+            {
+                _visualWarmupGeneration++;
+                _warmedSpeechStartFrame = null;
+                visualCts = _visualWarmupCts;
+                _visualWarmupCts = null;
+            }
         }
+        CancelPrefetch(prefetchCts);
+        CancelPrefetch(visualCts);
     }
 
     internal bool TrySetInFlightVisualWarmup(
