@@ -26,6 +26,7 @@ public static class TerraKvCacheWarmupTests
         await RunAuthAwaitReentrancyAndPostAuthPrefixTestsAsync(check);
         await RunTestHarnessHeadGuardAndPostDisconnectNonRecreationTestsAsync(check);
         await RunOutcomeGatedHeadFallbackAndPreCancelledGuardTestsAsync(check);
+        await RunVisualKvCacheWarmupAndPrefixAlignmentTestsAsync(check);
     }
 
     // MARK: - 1. Exact Tier-1 Prefix Payload Contract & Telemetry
@@ -561,6 +562,179 @@ public static class TerraKvCacheWarmupTests
 
         check(policyOk && preCancelledOk && disconnectedNoHead && cancelledNoHead && initialWarmed && activeTurnNoHead && completedAllowsHead,
             "PR49 P1/P2: Outcome-gated HEAD fallback skips on Warmed/Disconnected/Cancelled/ActiveTurn, allows on RealTurnCompleted, and pre-cancelled returns Cancelled");
+    }
+
+    // MARK: - 10. PR #168 + #173 Speech-Start Visual KV Cache Warmup & Prefix Alignment
+
+    private static async Task RunVisualKvCacheWarmupAndPrefixAlignmentTestsAsync(Action<bool, string> check)
+    {
+        // (a) EnvConfig SKYDIVE_VISUAL_KV_WARMUP parsing
+        bool envOk =
+            SkydiveEnvConfig.ParseVisualKvWarmupEnabled(null) &&
+            SkydiveEnvConfig.ParseVisualKvWarmupEnabled("") &&
+            SkydiveEnvConfig.ParseVisualKvWarmupEnabled("1") &&
+            SkydiveEnvConfig.ParseVisualKvWarmupEnabled("true") &&
+            SkydiveEnvConfig.ParseVisualKvWarmupEnabled("enabled") &&
+            !SkydiveEnvConfig.ParseVisualKvWarmupEnabled("0") &&
+            !SkydiveEnvConfig.ParseVisualKvWarmupEnabled("false") &&
+            !SkydiveEnvConfig.ParseVisualKvWarmupEnabled("off") &&
+            !SkydiveEnvConfig.ParseVisualKvWarmupEnabled("no") &&
+            !SkydiveEnvConfig.ParseVisualKvWarmupEnabled("disabled") &&
+            TerraKvWarmupOutcome.SkippedFlickerCooldown.ToWireReason() == "flicker_cooldown" &&
+            TerraKvWarmupOutcome.SkippedFlickerCooldown.ShouldAllowConnectionPrewarmFallback();
+        check(envOk,
+            "v1.59 #168: SKYDIVE_VISUAL_KV_WARMUP defaults true, disables on 0/false/off/no/disabled, and SkippedFlickerCooldown allows HEAD fallback");
+
+        // (b) Prefix alignment: uncaptioned image placed BEFORE dynamic text (byte-exact prefix with visual warmup),
+        //     while captioned multi-image preserves [text, caption1, image1, caption2, image2].
+        byte[] fakeJpegA = [0xFF, 0xD8, 0xFF, 0xE0, 0x11, 0x22, 0xFF, 0xD9];
+        byte[] fakeJpegB = [0xFF, 0xD8, 0xFF, 0xE0, 0x33, 0x44, 0xFF, 0xD9];
+        var sink = new CapturingTelemetrySink();
+        var clock = new FakeClock(10_000.0);
+        var probe = new WarmupRequestProbe();
+        string dynamicInst = "DYNAMIC_TURN_SYSTEM_PROMPT_WITH_OVERLAYS_V1";
+
+        using var client = new TerraResponsesClient(
+            FakeConnection,
+            options: new TerraClientOptions(DefaultReasoningEffort: "low"),
+            telemetry: sink,
+            instructions: "BASE_INSTRUCTIONS",
+            sessionId: "vkv-prefix-01",
+            streamExecutorOverride: (_, _) => Task.FromResult(MakeRealTurnSseResponse("resp_vkv_1")),
+            kvWarmupExecutorOverride: (req, ct) => probe.HandleAsync(req, ct),
+            nowProvider: () => clock.Now);
+
+        byte[] warmBody = client.BuildVisualKvWarmupRequestBodyForTesting(fakeJpegA, instructions: dynamicInst);
+        var realWin = client.Window.CloneSnapshot();
+        realWin.AppendUserTurn("Header\n\nOpen calculator", [new FrameAttachment(fakeJpegA, 1056, 660, string.Empty)]);
+        var captionedWin = client.Window.CloneSnapshot();
+        captionedWin.AppendUserTurn("Inspect", [
+            new FrameAttachment(fakeJpegA, 640, 360, "Frame #1"),
+            new FrameAttachment(fakeJpegB, 640, 360, "Frame #2")
+        ]);
+
+        using var warmDoc = JsonDocument.Parse(warmBody);
+        var warmRoot = warmDoc.RootElement;
+        var warmContent = warmRoot.GetProperty("input")[0].GetProperty("content");
+        var realInputJson = JsonSerializer.SerializeToElement(realWin.BuildPayloadInput(deltaOnly: false));
+        var realContent = realInputJson[0].GetProperty("content");
+        var capInputJson = JsonSerializer.SerializeToElement(captionedWin.BuildPayloadInput(deltaOnly: false));
+        var capContent = capInputJson[0].GetProperty("content");
+
+        bool prefixAlignedOk =
+            !warmRoot.GetProperty("store").GetBoolean() &&
+            !warmRoot.GetProperty("stream").GetBoolean() &&
+            warmRoot.GetProperty("max_output_tokens").GetInt32() == 16 &&
+            warmRoot.GetProperty("instructions").GetString() == dynamicInst &&
+            warmContent[0].GetProperty("type").GetString() == "input_image" &&
+            warmContent[1].GetProperty("type").GetString() == "input_text" &&
+            realContent[0].GetProperty("type").GetString() == "input_image" &&
+            realContent[1].GetProperty("type").GetString() == "input_text" &&
+            warmContent[0].GetRawText() == realContent[0].GetRawText() &&
+            capContent.GetArrayLength() == 5 &&
+            capContent[0].GetProperty("type").GetString() == "input_text" &&
+            capContent[1].GetProperty("text").GetString() == "Frame #1" &&
+            capContent[2].GetProperty("type").GetString() == "input_image" &&
+            capContent[3].GetProperty("text").GetString() == "Frame #2" &&
+            capContent[4].GetProperty("type").GetString() == "input_image";
+        check(prefixAlignedOk,
+            "v1.59 #168: uncaptioned input_image precedes dynamic text with byte-identical visual warmup prefix while captioned multi-image preserves ordering");
+
+        // (c) Dedup (30s), flicker cooldown (3s armed ONLY on success — NEVER on cancelled!),
+        //     speculative preservation vs formal turn cancellation, and direct HTTP cancel on CancelVisualKvWarmup!
+        var out1 = await client.PrewarmVisualKvCacheAsync(fakeJpegA, instructions: dynamicInst);
+        bool didNotMutateWindow = client.Window.ItemCount == 0 && client.Window.PreviousResponseId is null;
+        var outDup = await client.PrewarmVisualKvCacheAsync(fakeJpegA, instructions: dynamicInst);
+        clock.Advance(1.0);
+        var outFlicker = await client.PrewarmVisualKvCacheAsync(fakeJpegB, instructions: dynamicInst);
+        clock.Advance(3.5);
+        // Cancelled attempt MUST NOT arm flicker cooldown!
+        probe.Configure(delayMs: 500);
+        var cancelledTask = client.PrewarmVisualKvCacheAsync(fakeJpegB, instructions: dynamicInst);
+        await probe.WaitForStartAsync(expectedCount: 2);
+        client.CancelVisualKvWarmup();
+        var outCancelled = await cancelledTask;
+        probe.Configure(delayMs: 0);
+        clock.Advance(0.08);
+        var outAfterCancel = await client.PrewarmVisualKvCacheAsync(fakeJpegB, instructions: dynamicInst);
+
+        // In-flight visual warmup SURVIVES StartSpeculativeResponseAsync (store:false non-mutating)
+        // and IS cancelled by formal StreamTurnAsync!
+        clock.Advance(35.0);
+        var visualStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var visualRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int visualHttpCancelled = 0;
+        using var clientSpec = new TerraResponsesClient(
+            FakeConnection,
+            options: new TerraClientOptions(DefaultReasoningEffort: "low"),
+            telemetry: sink,
+            streamExecutorOverride: (_, _) => Task.FromResult(MakeRealTurnSseResponse("resp_spec_live")),
+            kvWarmupExecutorOverride: async (req, ct) =>
+            {
+                visualStarted.TrySetResult();
+                try
+                {
+                    await visualRelease.Task.WaitAsync(ct);
+                    return ("{\"usage\":{\"input_tokens\":1200,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":1100}}}", 200);
+                }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Increment(ref visualHttpCancelled);
+                    throw;
+                }
+            },
+            nowProvider: () => clock.Now);
+
+        var inFlightWarm = clientSpec.PrewarmVisualKvCacheAsync(fakeJpegA, instructions: dynamicInst);
+        await visualStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Guid? specId = await clientSpec.StartSpeculativeResponseAsync(
+            new ModelTurnRequest(dynamicInst, "partial", [new FrameAttachment(fakeJpegA, 640, 360, string.Empty)]));
+        await Task.Delay(30);
+        bool survivedSpeculative = specId.HasValue && clientSpec.IsVisualKvWarmupInFlight && Volatile.Read(ref visualHttpCancelled) == 0;
+        visualRelease.TrySetResult();
+        var survivedOutcome = await inFlightWarm.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Now verify formal StreamTurnAsync cancels a fresh in-flight visual warmup AND cancels its HTTP token directly!
+        clock.Advance(35.0);
+        var visualStarted2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var visualHold2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var clientFormal = new TerraResponsesClient(
+            FakeConnection,
+            streamExecutorOverride: (_, _) => Task.FromResult(MakeRealTurnSseResponse("resp_formal_turn")),
+            kvWarmupExecutorOverride: async (_, ct) =>
+            {
+                visualStarted2.TrySetResult();
+                try
+                {
+                    await visualHold2.Task.WaitAsync(ct);
+                    return ("{}", 200);
+                }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Increment(ref visualHttpCancelled);
+                    throw;
+                }
+            },
+            nowProvider: () => clock.Now);
+        var warmFormalTask = clientFormal.PrewarmVisualKvCacheAsync(fakeJpegA, instructions: dynamicInst);
+        await visualStarted2.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        _ = await clientFormal.StreamTurnAsync(
+            new ModelTurnRequest(dynamicInst, "Run formal", [new FrameAttachment(fakeJpegA, 640, 360, string.Empty)]),
+            _ => { },
+            CancellationToken.None);
+        var formalCancelledWarm = await warmFormalTask.WaitAsync(TimeSpan.FromSeconds(2));
+
+        check(out1 == TerraKvWarmupOutcome.Warmed &&
+              didNotMutateWindow &&
+              outDup == TerraKvWarmupOutcome.SkippedCooldown &&
+              outFlicker == TerraKvWarmupOutcome.SkippedFlickerCooldown &&
+              outCancelled == TerraKvWarmupOutcome.Cancelled &&
+              outAfterCancel == TerraKvWarmupOutcome.Warmed &&
+              survivedSpeculative &&
+              survivedOutcome == TerraKvWarmupOutcome.Warmed &&
+              formalCancelledWarm == TerraKvWarmupOutcome.Cancelled &&
+              Volatile.Read(ref visualHttpCancelled) == 1,
+            $"v1.59 #168: visual KV warmup dedup, success-only flicker cooldown, speculative preservation, and formal-turn HTTP cancellation (out1={out1}, dup={outDup}, flk={outFlicker}, canc={outCancelled}, after={outAfterCancel}, surv={survivedSpeculative}/{survivedOutcome}, formal={formalCancelledWarm}, httpCanc={visualHttpCancelled})");
     }
 
     // MARK: - Helpers & Deterministic Doubles

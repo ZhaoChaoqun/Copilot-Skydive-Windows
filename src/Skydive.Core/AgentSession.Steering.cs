@@ -1232,7 +1232,7 @@ public sealed partial class AgentSession
 
         TryCancel(watchdogToCancel);
         DiscardPendingSpeculative(reason: "cancelled");
-        ClearPrefetchedFrame();
+        ClearPrefetchedFrame(preserveVisualWarmup: true);
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = null;
         _transcriptFeedback.Clear();

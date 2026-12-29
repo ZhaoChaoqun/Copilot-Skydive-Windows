@@ -26,6 +26,11 @@
 
 ## 快速上手
 
+**v1.59 首帧视觉 KV 缓存预热与静态截图精确复用（#168 + #173）**：
+- **无 Caption 首帧图像前置与字节级前缀对齐**：`TerraConversationWindow.AppendUserTurn` 对全无 Caption 的单/首轮与投机截图将 `input_image` 置于动态 `input_text` 之前（带 Caption 多图与 `recall_screen`/`sleep` 续轮保持既有顺序），首轮 `[Screen #seq | ...]` 元数据并入动态文本并共享同一套 `BuildTurnSystemInstructions`，使外带视觉预热与真实首轮在 `model` / `instructions` / `reasoning` / `prompt_cache_key` / `previous_response_id` 及完整 `input_image` 上字节级完全一致。
+- **外带非变异视觉 KV 预热与投机共存**：新增 `SKYDIVE_VISUAL_KV_WARMUP`（默认开启，`0/false/off/no/disabled` 关闭），空闲 `voice.speech_started` 在桌面静态（含 `#173` 1px 任务栏/光标微闪容忍）时发起 `store: false`、`stream: false`、`max_output_tokens: 16` 外带预热，内置 30s 精确去重、仅成功完成时武装的 3s 闪烁冷却与 429 限流门控；短气口停顿触发投机或良性短噪/空转写丢弃时保留在途与已暖视觉缓存，正式回合准入、换屏、撤权、静音、断连与外部 OS 动作时即时取消。
+- **WGC 零损伤序列号与全分辨率 BGRA PixelHash 精确复用**：`ScreenCaptureService` 排空新 WGC 帧即刻失效旧像素缓存并在编码时生成全分辨率 BGRA SHA-256 `PixelHash`；8s TTL 内复用前主动按需排空 WGC 核验零损伤 `StreamSequence`、原生 `DesktopRevision`、待发布 Overlay 与 `_screenAccessRevision`，序列前进/微闪/无流样本一律强制新帧采集并以精确 `PixelHash`/JPEG SHA-256 核验（绝不退回粗糙 32×20 缩略图 MAD），确保 0% 脏图风险与零重复编码漂移。
+
 **v1.58 续轮活跃语音合并与同窗局部静默睡眠加速（#170 + #173 2800ms 默认）**：
 - **同窗自适应睡眠局部静默加速**：扩展 `EarlyExitWaitDetector` 与 `PerformAdaptiveSleepAsync`，基于 WGC 帧池按需采样（`SampleMotionThumbnailAsync`）与 4×4 分块最大亮度差（`localJumpThreshold = 6.0`、`localSettleThreshold = 2.5`、`localMinFloorMs = 240ms`、`pollIntervalMs = 88ms`、同序号 84ms 静默与跨屏重置）及一次性的外部动作前基线（`SeedStartState`），在防止慢淡入锁存前误早退的同时加速同窗标签切换/新消息出现后的 `sleep` 退出；严格保留 `sleep MS hard` 与 `<500ms` 字面等待，新增 `exit_trigger` 遥测字段。
 - **续轮边界活跃后续语音合并**：新增 `SKYDIVE_CONTINUATION_SPEECH_HOLD_MS`（沿用 `#173` 最新默认 `2800ms`，范围 `[0, 5000]`，`0` 禁用），在应用切换、`hotkey search` 启动或首轮 1–4 步短外部预处理后的续轮抓图前短暂等待在途后续语音 Final，合并为单轮单新图 Steering（避免浪费一轮空转请求），严格排除持键/拖拽、快速无修饰键盘连发、错误批次、强制新观察及转换复核；丢弃/忽略/静音/断连/ASR 超时/物理接管/刹车均即时唤醒，已超时 UID 不重复等待。

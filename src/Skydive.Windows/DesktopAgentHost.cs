@@ -58,7 +58,7 @@ public sealed class DesktopAgentHost : IDisposable
     private bool _lastNarrationUsesLightPill;
 
     private bool _desktopAgentMode = true;
-    private bool _screenAccessEnabled = true;
+    private volatile bool _screenAccessEnabled = true;
     private bool _desktopControlEnabled = true;
     private volatile bool _overlayCapturable = ScreenCaptureService.DefaultOverlayCapturable;
     private CursorSpeedPreset _cursorSpeed = CursorSpeedPreset.Balanced;
@@ -205,6 +205,8 @@ public sealed class DesktopAgentHost : IDisposable
             _desktopAgentMode = value;
             _screenAccessEnabled = value;
             _desktopControlEnabled = value;
+            if (!value)
+                _desktop?.CaptureService.InvalidateDesktopFrames(sessionChanged: false);
             if (_session != null)
             {
                 _session.ScreenAccessEnabled = value;
@@ -275,7 +277,11 @@ public sealed class DesktopAgentHost : IDisposable
             CancelAccessCheck();
             _targetMonitorHandle = value == 0 ? null : value;
             if (_desktop != null)
+            {
                 _desktop.TargetMonitorHandle = _targetMonitorHandle;
+                _desktop.CaptureService.InvalidateDesktopFrames(sessionChanged: false);
+            }
+            _session?.ClearWarmedSpeechStartFrame();
             _narrationCapsule?.SetTargetMonitor(_targetMonitorHandle);
             if (_prewarmCoordinator is not null &&
                 ScreenCaptureService.PredictLiveActiveDisplayPictureGeometry(_targetMonitorHandle) is { } predicted)
@@ -784,7 +790,9 @@ public sealed class DesktopAgentHost : IDisposable
 
             if (session.IsVoiceCommandAdmitted(resolvedUtteranceId) && !string.IsNullOrWhiteSpace(transcript))
             {
-                _prewarmCoordinator?.CancelAllPrewarmTasks();
+                // PR #168 Playbook A P2 #5: Cancel competing text/HEAD prewarms without aborting an in-flight
+                // visual KV warmup before HandleVoiceFinalTranscriptAsync decides whether this Final admits a turn.
+                _prewarmCoordinator?.CancelTextAndConnectionPrewarms();
                 InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
             }
 
@@ -1311,7 +1319,7 @@ public sealed class DesktopAgentHost : IDisposable
             if (_desktop is null)
             {
                 _desktop = new DesktopEnvironmentAdapter(_dispatcher);
-                _desktop.CaptureService.IsCaptureBlocked = () => ScreenAccessDenied;
+                _desktop.CaptureService.IsCaptureBlocked = () => ScreenAccessDenied || !_screenAccessEnabled;
                 _desktop.CaptureService.AccessDenied += OnCaptureAccessDenied;
             }
             _desktop.OwnInput.HotKeys = _registeredHotKeys;
@@ -1369,6 +1377,7 @@ public sealed class DesktopAgentHost : IDisposable
                 {
                     MaxStepsPerTurn = SkydiveEnvConfig.ResolveMaxContinuationTurns(),
                     ContinuationSpeechHoldMs = SkydiveEnvConfig.ResolveContinuationSpeechHoldMs(),
+                    VisualKvWarmupEnabled = SkydiveEnvConfig.ResolveVisualKvWarmupEnabled(),
                     MaxCommandsPerBatch = 100,
                     MaxContinuationScreenshots = 5,
                     SettleMaxWaitMs = 900,

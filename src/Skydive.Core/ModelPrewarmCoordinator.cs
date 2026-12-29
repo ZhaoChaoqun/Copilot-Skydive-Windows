@@ -71,11 +71,11 @@ public sealed class ModelPrewarmCoordinator : IDisposable
         try
         {
             var token = linkedCts.Token;
-            if (token.IsCancellationRequested)
+            if (token.IsCancellationRequested || _model.IsVisualKvWarmupInFlight)
                 return false;
 
             TerraKvWarmupOutcome outcome = await _model.PrewarmKvCacheAsync(ct: token).ConfigureAwait(false);
-            if (token.IsCancellationRequested || !outcome.ShouldAllowConnectionPrewarmFallback())
+            if (token.IsCancellationRequested || _model.IsVisualKvWarmupInFlight || !outcome.ShouldAllowConnectionPrewarmFallback())
                 return outcome == TerraKvWarmupOutcome.Warmed;
 
             return await _model.PreWarmConnectionAsync(connectionMaxIdleSeconds, token).ConfigureAwait(false);
@@ -125,11 +125,11 @@ public sealed class ModelPrewarmCoordinator : IDisposable
         {
             try
             {
-                if (token.IsCancellationRequested)
+                if (token.IsCancellationRequested || _model.IsVisualKvWarmupInFlight)
                     return;
 
                 TerraKvWarmupOutcome outcome = await _model.PrewarmKvCacheAsync(ct: token).ConfigureAwait(false);
-                if (token.IsCancellationRequested || !outcome.ShouldAllowConnectionPrewarmFallback())
+                if (token.IsCancellationRequested || _model.IsVisualKvWarmupInFlight || !outcome.ShouldAllowConnectionPrewarmFallback())
                     return;
 
                 if (includeConnectionPrewarm)
@@ -192,6 +192,26 @@ public sealed class ModelPrewarmCoordinator : IDisposable
             includeConnectionPrewarm: true,
             connectionMaxIdleSeconds: connectionMaxIdleSeconds,
             forceRestart: false);
+
+    public void CancelTextAndConnectionPrewarms()
+    {
+        CancellationTokenSource? bg;
+        CancellationTokenSource[] explicits;
+        lock (_gate)
+        {
+            bg = _backgroundCts;
+            _backgroundCts = null;
+            _backgroundTaskId = Guid.Empty;
+            explicits = [.. _explicitPrewarms.Values];
+            _explicitPrewarms.Clear();
+        }
+
+        TryCancelAndDispose(bg);
+        foreach (var cts in explicits)
+            TryCancel(cts);
+
+        _model.CancelTextAndConnectionPrewarms();
+    }
 
     public void CancelAllPrewarmTasks()
     {

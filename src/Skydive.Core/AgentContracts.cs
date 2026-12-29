@@ -20,7 +20,8 @@ public sealed record CapturedFrame(
     byte[]? LumaThumbnail = null,
     byte[]? BackdropJpeg = null,
     PixelRect? WindowBounds = null,
-    double? CapturedAtMonotonic = null)
+    double? CapturedAtMonotonic = null,
+    string? PixelHash = null)
 {
     public int EffectiveFullWidth => FullImageWidth > 0 ? FullImageWidth : ImageWidth;
     public int EffectiveFullHeight => FullImageHeight > 0 ? FullImageHeight : ImageHeight;
@@ -632,9 +633,19 @@ public interface IDesktopEnvironment
     /// or <c>null</c> when stream thumbnails are unavailable.
     /// </summary>
     StreamThumbnailSample? GetLatestStreamThumbnail() => null;
-    /// <summary>Sample pending frame damage during a rapid-key settle only, without encoding a JPEG.</summary>
+    /// <summary>Returns recent 32x20 luma thumbnail samples for desktop stasis checks (macOS PR #168 + #173).</summary>
+    IReadOnlyList<StreamThumbnailSample> GetRecentStreamThumbnails(nint? targetDisplayHandle = null, double maxAgeSeconds = 0.6) =>
+        Array.Empty<StreamThumbnailSample>();
+    /// <summary>Sample pending frame damage on demand without starting a new capture session or encoding a JPEG.</summary>
     ValueTask<StreamThumbnailSample?> SampleMotionThumbnailAsync(CancellationToken ct) =>
         ValueTask.FromResult(GetLatestStreamThumbnail());
+    /// <summary>True when a native overlay change has not yet been composed/observed by capture.</summary>
+    bool HasPendingOverlayPublish => false;
+    /// <summary>Monotonic native capture desktop-session revision for fail-closed direct frame reuse.</summary>
+    long CaptureDesktopRevision => 0;
+    /// <summary>Captures a guaranteed fresh frame bypassing cached WGC bitmaps for exact pixel verification (macOS PR #168).</summary>
+    Task<CapturedFrame> CaptureFreshVerificationFrameAsync(CancellationToken ct) =>
+        CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct);
     uint GetLastInputTick();
     bool TryConsumeOwnUiInputTick(uint tick) => false;
     Task<bool> RestoreExternalFocusAsync(CancellationToken ct);
@@ -807,6 +818,7 @@ public enum TerraKvWarmupOutcome
     SkippedDisabled,
     SkippedTestHarness,
     SkippedCooldown,
+    SkippedFlickerCooldown,
     RateLimited,
     SkippedRealTurnCompleted,
     SkippedActiveTurn,
@@ -824,6 +836,7 @@ public static class TerraKvWarmupOutcomeExtensions
         TerraKvWarmupOutcome.SkippedDisabled => "disabled",
         TerraKvWarmupOutcome.SkippedTestHarness => "xctest_disabled",
         TerraKvWarmupOutcome.SkippedCooldown => "already_warm",
+        TerraKvWarmupOutcome.SkippedFlickerCooldown => "flicker_cooldown",
         TerraKvWarmupOutcome.RateLimited => "rate_limit_cooldown",
         TerraKvWarmupOutcome.SkippedRealTurnCompleted => "real_turn_completed",
         TerraKvWarmupOutcome.SkippedActiveTurn => "active_turn",
@@ -980,11 +993,27 @@ public interface IAgentModelClient
     Task<TerraKvWarmupOutcome> PrewarmKvCacheAsync(double maxIdleSeconds = 240.0, CancellationToken ct = default) =>
         Task.FromResult(TerraKvWarmupOutcome.SkippedDisabled);
     /// <summary>
+    /// Runs an isolated, non-mutating visual KV Prompt Cache warmup for a static speech-start screenshot
+    /// (<c>store: false</c>, exact prefix alignment through <c>input_image</c>, macOS PR #168).
+    /// </summary>
+    Task<TerraKvWarmupOutcome> PrewarmVisualKvCacheAsync(
+        byte[] jpegData,
+        string? frameHash = null,
+        string? instructions = null,
+        CancellationToken ct = default) =>
+        Task.FromResult(TerraKvWarmupOutcome.SkippedDisabled);
+    /// <summary>Cancels any in-flight visual KV Prompt Cache warmup without mutating conversation state.</summary>
+    void CancelVisualKvWarmup() { }
+    /// <summary>True while an out-of-band visual KV Prompt Cache warmup request is currently in flight.</summary>
+    bool IsVisualKvWarmupInFlight => false;
+    /// <summary>
     /// Prewarms auth headers and the pooled HTTP/2 + TLS connection when supported (PR #49).
     /// </summary>
     Task<bool> PreWarmConnectionAsync(double maxIdleSeconds = 45.0, CancellationToken ct = default) =>
         Task.FromResult(false);
     void CancelPrewarmTasks() { }
+    /// <summary>Cancels text-only KV warmup and HEAD connection prewarm while preserving any in-flight visual KV warmup.</summary>
+    void CancelTextAndConnectionPrewarms() => CancelPrewarmTasks();
     void Disconnect() { }
     bool ShouldAutoRewarmAfterInstructionChange() => false;
 }

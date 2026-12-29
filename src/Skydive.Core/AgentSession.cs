@@ -10,6 +10,8 @@ public sealed class AgentSessionOptions
     public int MaxStepsPerTurn { get; set; } = SkydiveEnvConfig.DefaultMaxContinuationTurns;
     /// <summary>Bounded continuation-boundary hold window (ms) for active follow-up voice speech (`SKYDIVE_CONTINUATION_SPEECH_HOLD_MS`, macOS #170 + #173 default `2800ms`; `0` disables).</summary>
     public double ContinuationSpeechHoldMs { get; set; } = SkydiveEnvConfig.ResolveContinuationSpeechHoldMs();
+    /// <summary>Enables speech-start static-desktop visual KV cache warmup and exact screenshot reuse (`SKYDIVE_VISUAL_KV_WARMUP`, macOS #168 + #173, default `true`).</summary>
+    public bool VisualKvWarmupEnabled { get; set; } = SkydiveEnvConfig.ResolveVisualKvWarmupEnabled();
     /// <summary>Per-batch command safety cap (default 100; 0 = unlimited, aligned with macOS 9d392ed &amp; 00e911e).</summary>
     public int MaxCommandsPerBatch { get; set; } = 100;
     public int MaxContinuationScreenshots { get; set; } = 5;
@@ -444,7 +446,10 @@ public sealed partial class AgentSession : IDisposable
         _voiceClock = clock ?? (() => voiceOrigin + Stopwatch.GetElapsedTime(timestamp));
         _unactedVoiceBuffer.Evicted += OnVoiceFragmentsEvicted;
         _waitController = new AdaptiveWaitController(_epochCoordinator, _desktop, _telemetry, _options);
-        _captureCoordinator = new SessionCaptureCoordinator(_desktop, _overlay, _telemetry, _options, _clock);
+        _captureCoordinator = new SessionCaptureCoordinator(_desktop, _overlay, _telemetry, _options, _clock)
+        {
+            OnVisualWarmupInvalidated = () => _model.CancelVisualKvWarmup()
+        };
         _overlayProjector = new DesktopOverlayProjector(_overlay);
         _overlayProjector.StreamingInkTextDismissed += HandleStreamingInkTextDismissed;
 
@@ -1023,6 +1028,9 @@ public sealed partial class AgentSession : IDisposable
                 DiscardChangedDecision(null, null, verified: false);
                 InvalidatePendingReviewAndSteering();
             }
+            // Changing DesktopControlEnabled alters BuildEnabledTools() and therefore Tier-1 instructions;
+            // invalidate any warmed visual KV candidate so no stale-instructions warmup survives.
+            ClearWarmedSpeechStartFrame();
             UpdateSnapshot(s => s with { DesktopControlEnabled = value });
         }
     }
@@ -1045,7 +1053,441 @@ public sealed partial class AgentSession : IDisposable
     }
 
     public Task PreFetchVoiceFrameAsync(CancellationToken ct = default, long? onsetRevision = null) =>
-        _captureCoordinator.PreFetchVoiceFrameAsync(Snapshot.TurnId, () => ScreenAccessEnabled, ct, onsetRevision);
+        _captureCoordinator.PreFetchVoiceFrameAsync(
+            Snapshot.TurnId,
+            () =>
+            {
+                bool enabled = TryReadScreenAccessRevision(out long rev, out CancellationToken revokeCt);
+                return (enabled, rev, revokeCt);
+            },
+            ct,
+            onsetRevision,
+            onCapturedAsync: MaybeLaunchSpeechStartVisualKvWarmupAsync);
+
+    public void ClearWarmedSpeechStartFrame() => _captureCoordinator.ClearWarmedSpeechStartFrame();
+
+    internal WarmedSpeechStartFrame? WarmedSpeechStartFrameForTesting => _captureCoordinator.WarmedSpeechStartFrameSnapshot;
+
+    private string BuildTurnSystemInstructions(CapturedFrame? frame, bool summaryOnly = false)
+    {
+        IReadOnlyList<string> enabledTools = BuildEnabledTools(summaryOnly);
+        return _wire.BuildSystemPrompt(
+            enabledTools,
+            frame?.ImageWidth ?? 0,
+            frame?.ImageHeight ?? 0,
+            _overlayProjector.DescribeVisibleOverlays(),
+            memorySnapshot: FrozenMemorySnapshot,
+            userCustomInstructions: _userCustomInstructions);
+    }
+
+    private void LogSessionVisualKvWarmupSkipped(string reason)
+    {
+        _telemetry.RecordEvent("terra.visual_kv_warmup_done", Snapshot.TurnId, new Dictionary<string, object?>
+        {
+            ["status_code"] = 0,
+            ["elapsed_ms"] = 0,
+            ["duration_ms"] = 0,
+            ["input_tokens"] = 0,
+            ["cached_tokens"] = 0,
+            ["output_tokens"] = 0,
+            ["skipped_reason"] = reason
+        });
+    }
+
+    private async ValueTask<StreamThumbnailSample?> SampleMotionThumbnailAuthorizedAsync(
+        long expectedScreenAccessRevision,
+        CancellationToken revocationCt,
+        CancellationToken ct)
+    {
+        if (!IsScreenAccessStillValid(expectedScreenAccessRevision))
+            return null;
+        using var linked = revocationCt.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(ct, revocationCt)
+            : CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try
+        {
+            var sample = await _desktop.SampleMotionThumbnailAsync(linked.Token).ConfigureAwait(false);
+            return IsScreenAccessStillValid(expectedScreenAccessRevision) ? sample : null;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && !IsScreenAccessStillValid(expectedScreenAccessRevision))
+        {
+            return null;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private Task MaybeLaunchSpeechStartVisualKvWarmupAsync(
+        CapturedFrame frame,
+        DateTimeOffset onsetCaptureStartedAt,
+        StreamThumbnailSample? preSample,
+        StreamThumbnailSample? postSample,
+        int onsetPid,
+        nint onsetWindowHandle,
+        nint onsetDisplayHandle,
+        long desktopRevision,
+        long screenAccessRevision,
+        long visualGeneration,
+        CancellationToken ct)
+    {
+        if (!_options.VisualKvWarmupEnabled)
+        {
+            ClearWarmedSpeechStartFrame();
+            LogSessionVisualKvWarmupSkipped("disabled");
+            return Task.CompletedTask;
+        }
+        if (frame.Jpeg is not { Length: > 0 } || ct.IsCancellationRequested)
+            return Task.CompletedTask;
+
+        long onsetEpoch;
+        bool voiceEligible;
+        bool turnBusy;
+        lock (_voiceStateGate)
+        {
+            voiceEligible = _voiceSessionActive && !_voiceMuted && _voiceUtteranceActive && !_awaitingVoiceUtteranceFinal;
+            lock (_turnControlGate)
+            {
+                onsetEpoch = TurnEpoch;
+                turnBusy = _activeTurn is not null || IsPromotingSpeculative;
+            }
+        }
+        if (turnBusy)
+        {
+            LogSessionVisualKvWarmupSkipped("active_turn");
+            return Task.CompletedTask;
+        }
+        if (!voiceEligible || HasPendingSpeculativeTurnForTesting || !IsScreenAccessStillValid(screenAccessRevision))
+            return Task.CompletedTask;
+
+        IReadOnlyList<StreamThumbnailSample> recentSamples = _desktop.GetRecentStreamThumbnails(
+            frame.MonitorHandle != 0 ? frame.MonitorHandle : null,
+            maxAgeSeconds: 0.6);
+        if (!WarmedSpeechStartFrame.IsDesktopStaticFromRecentThumbnails(recentSamples, _monotonicNowProvider()))
+        {
+            ClearWarmedSpeechStartFrame();
+            LogSessionVisualKvWarmupSkipped("screen_moving");
+            return Task.CompletedTask;
+        }
+
+        // Before Turn 1 has synced geometry, sync once while idle so visual warmup and Turn 1 share identical
+        // geometry-dependent prompt state. After Turn 1, check geometry read-only without resetting chain.
+        if (_lastSyncedPictureWidth <= 0)
+        {
+            SyncTransportPictureGeometryIfNeeded(frame);
+        }
+        else if (!IsPictureGeometryCompatibleForSpeculation(frame))
+        {
+            ClearWarmedSpeechStartFrame();
+            LogSessionVisualKvWarmupSkipped("geometry_changed");
+            return Task.CompletedTask;
+        }
+
+        string effectiveInstructions = BuildTurnSystemInstructions(frame);
+        string instructionsHash = WarmedSpeechStartFrame.Sha256Hex(effectiveInstructions);
+        DateTimeOffset nowUtc = _clock();
+
+        // Preserve an already-warmed (or currently warming) static speech-start screenshot across
+        // rapid VAD flickers ONLY when full-resolution pixels match within TTL — never advancing original TTL/sequence.
+        if (_captureCoordinator.WarmedSpeechStartFrameSnapshot is { } existing &&
+            existing.IsWithinTtl(nowUtc) &&
+            existing.CapturedAtUtc >= _captureCoordinator.LastExternalActionAtUtc &&
+            existing.ScreenAccessRevision == screenAccessRevision &&
+            existing.DesktopRevision == desktopRevision &&
+            string.Equals(existing.InstructionsHash, instructionsHash, StringComparison.Ordinal) &&
+            existing.OnsetPid == onsetPid &&
+            existing.OnsetWindowHandle == onsetWindowHandle &&
+            existing.OnsetDisplayHandle == onsetDisplayHandle &&
+            existing.MatchesUnchangedFrame(frame))
+        {
+            CapturedFrame preservedFrame = existing.SubstitutingExactWarmedJpeg(frame);
+            _captureCoordinator.ReplacePrefetchedFramePreservingOnset(
+                preservedFrame,
+                existing.StreamSequence,
+                existing.DesktopRevision,
+                existing.ScreenAccessRevision,
+                existing.CapturedAtUtc,
+                existing.OnsetPid,
+                existing.OnsetWindowHandle,
+                existing.OnsetDisplayHandle);
+            LogSessionVisualKvWarmupSkipped(existing.IsWarmed ? "already_warm" : "in_flight");
+            return Task.CompletedTask;
+        }
+
+        if (ct.IsCancellationRequested ||
+            !IsScreenAccessStillValid(screenAccessRevision) ||
+            _desktop.CaptureDesktopRevision != desktopRevision ||
+            _captureCoordinator.VisualWarmupGeneration != visualGeneration ||
+            TurnEpoch != onsetEpoch ||
+            HasActiveTurn ||
+            IsPromotingSpeculative ||
+            HasPendingSpeculativeTurnForTesting)
+        {
+            return Task.CompletedTask;
+        }
+
+        // PR #168 + #173: Bind StreamSequence ONLY when pre- and post-capture sequences on the exact display match
+        // with no pending overlay publish. Tolerate 1px taskbar/cursor micro-flicker by warming with StreamSequence=null
+        // so reuse ALWAYS verifies exact full-resolution pixel/JPEG SHA-256 against a guaranteed fresh capture.
+        long? boundStreamSequence;
+        if (preSample is not null && postSample is not null &&
+            preSample.DisplayHandle == postSample.DisplayHandle &&
+            (frame.MonitorHandle == 0 || preSample.DisplayHandle == frame.MonitorHandle))
+        {
+            if (preSample.Sequence == postSample.Sequence && !_desktop.HasPendingOverlayPublish)
+            {
+                boundStreamSequence = preSample.Sequence;
+            }
+            else if (postSample.Sequence > preSample.Sequence &&
+                     WarmedSpeechStartFrame.IsMicroFlickerStatic(preSample.Thumbnail, postSample.Thumbnail))
+            {
+                boundStreamSequence = null;
+            }
+            else
+            {
+                ClearWarmedSpeechStartFrame();
+                LogSessionVisualKvWarmupSkipped("screen_moving");
+                return Task.CompletedTask;
+            }
+        }
+        else
+        {
+            boundStreamSequence = null;
+        }
+
+        if (!TryReadScreenAccessRevision(out long liveRev, out CancellationToken liveRevokeCt) ||
+            liveRev != screenAccessRevision)
+        {
+            return Task.CompletedTask;
+        }
+
+        var warmed = WarmedSpeechStartFrame.Create(
+            frame,
+            onsetCaptureStartedAt,
+            onsetPid,
+            onsetWindowHandle,
+            onsetDisplayHandle,
+            boundStreamSequence,
+            desktopRevision,
+            screenAccessRevision,
+            effectiveInstructions,
+            isWarmed: false);
+
+        var warmupCts = liveRevokeCt.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(liveRevokeCt)
+            : new CancellationTokenSource();
+        if (!_captureCoordinator.TrySetInFlightVisualWarmup(warmed, visualGeneration, warmupCts))
+        {
+            warmupCts.Dispose();
+            return Task.CompletedTask;
+        }
+
+        CancellationToken warmupToken = warmupCts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (warmupToken.IsCancellationRequested ||
+                    !IsScreenAccessStillValid(screenAccessRevision) ||
+                    TurnEpoch != onsetEpoch ||
+                    HasActiveTurn ||
+                    IsPromotingSpeculative)
+                {
+                    _captureCoordinator.ClearInFlightVisualWarmupIfMatching(warmed.FrameHash, visualGeneration, warmupCts);
+                    return;
+                }
+
+                TerraKvWarmupOutcome outcome = await _model.PrewarmVisualKvCacheAsync(
+                    warmed.Frame.Jpeg,
+                    warmed.FrameHash,
+                    effectiveInstructions,
+                    warmupToken).ConfigureAwait(false);
+
+                if (warmupToken.IsCancellationRequested ||
+                    !IsScreenAccessStillValid(screenAccessRevision) ||
+                    _desktop.CaptureDesktopRevision != desktopRevision ||
+                    TurnEpoch != onsetEpoch ||
+                    HasActiveTurn ||
+                    IsPromotingSpeculative)
+                {
+                    _captureCoordinator.ClearInFlightVisualWarmupIfMatching(warmed.FrameHash, visualGeneration, warmupCts);
+                    return;
+                }
+
+                if (outcome is TerraKvWarmupOutcome.Warmed or
+                    TerraKvWarmupOutcome.SkippedCooldown or
+                    TerraKvWarmupOutcome.CoalescedInFlight)
+                {
+                    _ = _captureCoordinator.TryPromoteInFlightVisualWarmup(warmed.FrameHash, visualGeneration, warmupCts);
+                }
+                else
+                {
+                    _captureCoordinator.ClearInFlightVisualWarmupIfMatching(warmed.FrameHash, visualGeneration, warmupCts);
+                }
+            }
+            catch
+            {
+                _captureCoordinator.ClearInFlightVisualWarmupIfMatching(warmed.FrameHash, visualGeneration, warmupCts);
+            }
+            finally
+            {
+                try { warmupCts.Dispose(); } catch { }
+            }
+        });
+
+        return Task.CompletedTask;
+    }
+
+    private readonly record struct ResolvedInitialVoiceFrame(
+        CapturedFrame? Frame,
+        bool ReusedPrefetch,
+        bool ReusedWarmedScreenshot,
+        double PrefetchAgeMs);
+
+    /// <summary>
+    /// Unified initial-turn &amp; speculative voice frame resolver (PR #168 + #173 Playbook A subtraction #1):
+    /// supports consume-once formal turn start (<paramref name="consume"/> = <c>true</c>) and strictly read-only
+    /// speculative peek (<paramref name="consume"/> = <c>false</c>) while enforcing TTL, screen-access revision,
+    /// desktop revision, overlay-publish cleanliness, zero-damage WGC sequence equality, and forced-fresh exact
+    /// pixel/JPEG SHA-256 verification.
+    /// </summary>
+    private async Task<ResolvedInitialVoiceFrame> ResolveInitialVoiceFrameAsync(
+        bool consume,
+        bool invalidatedByInterruptedTurn,
+        bool forceFreshCapture,
+        int livePid,
+        nint liveWindowHandle,
+        nint liveDisplayHandle,
+        long expectedScreenAccessRevision,
+        CancellationToken revocationCt,
+        CancellationToken ct)
+    {
+        if (forceFreshCapture || invalidatedByInterruptedTurn)
+        {
+            if (consume)
+                _captureCoordinator.InvalidatePrewarmedFrames(preserveVisualWarmup: false);
+            CapturedFrame freshForced = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct)
+                .ConfigureAwait(false);
+            return new ResolvedInitialVoiceFrame(freshForced, ReusedPrefetch: false, ReusedWarmedScreenshot: false, PrefetchAgeMs: 0.0);
+        }
+
+        var (warmedCandidate, prewarmedCandidate, lastExternalAt, onsetRev, _) =
+            _captureCoordinator.SnapshotOrConsumeInitialCandidates(consume);
+
+        if (warmedCandidate is { IsWarmed: true } warmed)
+        {
+            DateTimeOffset nowUtc = _clock();
+            nint activeCapturedDisplay = _captureCoordinator.ActiveCapturedDisplayHandle;
+            bool metadataStillValid =
+                warmed.IsWithinTtl(nowUtc) &&
+                warmed.CapturedAtUtc >= lastExternalAt &&
+                warmed.ScreenAccessRevision == expectedScreenAccessRevision &&
+                IsScreenAccessStillValid(expectedScreenAccessRevision) &&
+                !_desktop.HasPendingOverlayPublish &&
+                _desktop.CaptureDesktopRevision == warmed.DesktopRevision &&
+                (activeCapturedDisplay == 0 || warmed.Frame.MonitorHandle == 0 || activeCapturedDisplay == warmed.Frame.MonitorHandle) &&
+                SessionCaptureCoordinator.IsPrefetchedFrameCompatible(
+                    warmed.Frame,
+                    warmed.OnsetPid,
+                    warmed.OnsetWindowHandle,
+                    warmed.OnsetDisplayHandle,
+                    livePid,
+                    liveWindowHandle,
+                    liveDisplayHandle);
+
+            if (metadataStillValid)
+            {
+                if (warmed.StreamSequence is { } boundSeq)
+                {
+                    StreamThumbnailSample? liveSample = await SampleMotionThumbnailAuthorizedAsync(
+                        expectedScreenAccessRevision, revocationCt, ct).ConfigureAwait(false);
+                    if (liveSample is not null &&
+                        (warmed.Frame.MonitorHandle == 0 || liveSample.DisplayHandle == warmed.Frame.MonitorHandle) &&
+                        liveSample.Sequence == boundSeq &&
+                        !_desktop.HasPendingOverlayPublish &&
+                        _desktop.CaptureDesktopRevision == warmed.DesktopRevision &&
+                        IsScreenAccessStillValid(expectedScreenAccessRevision) &&
+                        warmed.IsWithinTtl(_clock()) &&
+                        warmed.CapturedAtUtc >= _captureCoordinator.LastExternalActionAtUtc &&
+                        (!consume || _captureCoordinator.VerifyOnsetRevisionStillCurrent(onsetRev)))
+                    {
+                        double ageMs = Math.Max(0.0, (_clock() - warmed.CapturedAtUtc).TotalMilliseconds);
+                        return new ResolvedInitialVoiceFrame(warmed.Frame, ReusedPrefetch: true, ReusedWarmedScreenshot: true, PrefetchAgeMs: ageMs);
+                    }
+                }
+
+                // Fail closed: capture a guaranteed fresh frame bypassing cached WGC bitmaps and verify exact pixel/JPEG SHA-256!
+                CapturedFrame freshVerify = await _desktop.CaptureFreshVerificationFrameAsync(ct).ConfigureAwait(false);
+                if (IsScreenAccessStillValid(expectedScreenAccessRevision) &&
+                    warmed.IsWithinTtl(_clock()) &&
+                    warmed.CapturedAtUtc >= _captureCoordinator.LastExternalActionAtUtc &&
+                    warmed.MatchesUnchangedFrame(freshVerify))
+                {
+                    CapturedFrame substituted = warmed.SubstitutingExactWarmedJpeg(freshVerify);
+                    return new ResolvedInitialVoiceFrame(substituted, ReusedPrefetch: false, ReusedWarmedScreenshot: true, PrefetchAgeMs: 0.0);
+                }
+                return new ResolvedInitialVoiceFrame(freshVerify, ReusedPrefetch: false, ReusedWarmedScreenshot: false, PrefetchAgeMs: 0.0);
+            }
+
+            CapturedFrame freshStale = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct)
+                .ConfigureAwait(false);
+            return new ResolvedInitialVoiceFrame(freshStale, ReusedPrefetch: false, ReusedWarmedScreenshot: false, PrefetchAgeMs: 0.0);
+        }
+
+        if (prewarmedCandidate is { } pre)
+        {
+            double ageMs = (_clock() - pre.CapturedAtUtc).TotalMilliseconds;
+            bool preMetaValid =
+                pre.CapturedAtUtc >= lastExternalAt &&
+                pre.Frame.CapturedAtUtc >= lastExternalAt &&
+                ageMs >= 0.0 && ageMs < _options.PrefetchedFrameMaxAgeMs &&
+                pre.ScreenAccessRevision == expectedScreenAccessRevision &&
+                IsScreenAccessStillValid(expectedScreenAccessRevision) &&
+                !_desktop.HasPendingOverlayPublish &&
+                _desktop.CaptureDesktopRevision == pre.DesktopRevision &&
+                SessionCaptureCoordinator.IsPrefetchedFrameCompatible(
+                    pre.Frame,
+                    pre.OnsetPid,
+                    pre.OnsetWindowHandle,
+                    pre.OnsetDisplayHandle,
+                    livePid,
+                    liveWindowHandle,
+                    liveDisplayHandle);
+
+            if (preMetaValid)
+            {
+                // PR #173 P1: When a live WGC thumbnail stream is present, strictly require exact zero-damage
+                // StreamSequence equality (never fall back to coarse 32x20 MAD). Keep TTL-validated reuse when
+                // no live stream exists (synthetic mocks without WGC stream).
+                StreamThumbnailSample? liveSample = await SampleMotionThumbnailAuthorizedAsync(
+                    expectedScreenAccessRevision, revocationCt, ct).ConfigureAwait(false);
+                bool sequenceValid = liveSample is null ||
+                    (pre.StreamSequence is { } preSeq &&
+                     (pre.Frame.MonitorHandle == 0 || liveSample.DisplayHandle == pre.Frame.MonitorHandle) &&
+                     liveSample.Sequence == preSeq);
+
+                double postAgeMs = (_clock() - pre.CapturedAtUtc).TotalMilliseconds;
+                if (sequenceValid &&
+                    postAgeMs >= 0.0 && postAgeMs < _options.PrefetchedFrameMaxAgeMs &&
+                    !_desktop.HasPendingOverlayPublish &&
+                    _desktop.CaptureDesktopRevision == pre.DesktopRevision &&
+                    IsScreenAccessStillValid(expectedScreenAccessRevision) &&
+                    (!consume || _captureCoordinator.VerifyOnsetRevisionStillCurrent(onsetRev)))
+                {
+                    return new ResolvedInitialVoiceFrame(pre.Frame, ReusedPrefetch: true, ReusedWarmedScreenshot: false, PrefetchAgeMs: postAgeMs);
+                }
+            }
+        }
+
+        CapturedFrame freshFallback = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct)
+            .ConfigureAwait(false);
+        return new ResolvedInitialVoiceFrame(freshFallback, ReusedPrefetch: false, ReusedWarmedScreenshot: false, PrefetchAgeMs: 0.0);
+    }
 
     /// <summary>
     /// Handles an empty final transcript (`completed("")`) cleanly (aligned with macOS 00e911e + PR #50/#53):
@@ -1900,6 +2342,7 @@ public sealed partial class AgentSession : IDisposable
             // Capture initial frame (or commit confirmed speculative frame / reuse fresh non-stale prefetched voice frame).
             CapturedFrame? activeFrame = null;
             List<FrameAttachment> nextImages = [];
+            string? initialFrameSummaryForStep0 = null;
             long? nextImagesAccessRevision = null;
             double? nextLivePictureTime = null;
             if (promotedSpeculative is not null)
@@ -1943,6 +2386,7 @@ public sealed partial class AgentSession : IDisposable
                     {
                         ["capture_ms"] = 0,
                         ["reused_prefetch"] = true,
+                        ["reused_warmed_screenshot"] = promotedSpeculative.ReusedWarmedScreenshot,
                         ["speculative"] = true,
                         ["frame_seq"] = seq,
                         ["width"] = activeFrame.ImageWidth,
@@ -1961,20 +2405,39 @@ public sealed partial class AgentSession : IDisposable
                 if (promotedSpeculative.Snapshot.IsCompleted)
                     CommitDeliveredVisualSummary(currentTurn);
             }
-            else if (TryReadScreenAccessRevision(out long initAccessRev) && _options.EnableAutoCaptureOnTurnStart)
+            else if (TryReadScreenAccessRevision(out long initAccessRev, out CancellationToken initRevokeCt) && _options.EnableAutoCaptureOnTurnStart)
             {
                 var captureSw = Stopwatch.StartNew();
                 bool reusedPrefetch = false;
-                if (fromVoice && !forceFreshCapture && _captureCoordinator.TryConsumeFreshPrefetchedFrame(invalidatedPrewarmedFrame, out CapturedFrame? prefetched, out double ageMs))
+                bool reusedWarmedScreenshot = false;
+                if (fromVoice)
                 {
-                    activeFrame = prefetched;
-                    reusedPrefetch = true;
-                    _telemetry.RecordEvent("capture.prefetch_reused", currentTurn.TurnId, new Dictionary<string, object?>
+                    int livePid = _desktop.ActiveExternalProcessId;
+                    nint liveWin = _desktop.ActiveExternalWindowHandle;
+                    nint liveDisp = _desktop.ActiveDisplayHandle;
+                    ResolvedInitialVoiceFrame resolvedInit = await ResolveInitialVoiceFrameAsync(
+                        consume: true,
+                        invalidatedByInterruptedTurn: invalidatedPrewarmedFrame,
+                        forceFreshCapture: forceFreshCapture,
+                        livePid: livePid,
+                        liveWindowHandle: liveWin,
+                        liveDisplayHandle: liveDisp,
+                        expectedScreenAccessRevision: initAccessRev,
+                        revocationCt: initRevokeCt,
+                        ct: turnCt).ConfigureAwait(false);
+                    activeFrame = resolvedInit.Frame;
+                    reusedPrefetch = resolvedInit.ReusedPrefetch;
+                    reusedWarmedScreenshot = resolvedInit.ReusedWarmedScreenshot;
+                    if (reusedPrefetch && activeFrame is not null)
                     {
-                        ["age_ms"] = Math.Round(ageMs, 1),
-                        ["frame_id"] = activeFrame!.FrameId,
-                        ["capture_ms"] = 0
-                    });
+                        _telemetry.RecordEvent("capture.prefetch_reused", currentTurn.TurnId, new Dictionary<string, object?>
+                        {
+                            ["age_ms"] = Math.Round(resolvedInit.PrefetchAgeMs, 1),
+                            ["frame_id"] = activeFrame.FrameId,
+                            ["capture_ms"] = 0,
+                            ["reused_warmed_screenshot"] = reusedWarmedScreenshot
+                        });
+                    }
                 }
                 else
                 {
@@ -2026,6 +2489,7 @@ public sealed partial class AgentSession : IDisposable
                     {
                         ["capture_ms"] = reusedPrefetch ? 0 : captureSw.ElapsedMilliseconds,
                         ["reused_prefetch"] = reusedPrefetch,
+                        ["reused_warmed_screenshot"] = reusedWarmedScreenshot,
                         ["frame_seq"] = seq,
                         ["width"] = activeFrame.ImageWidth,
                         ["height"] = activeFrame.ImageHeight,
@@ -2033,11 +2497,15 @@ public sealed partial class AgentSession : IDisposable
                         ["window"] = activeFrame.ActiveWindowTitle
                     });
 
+                    // PR #168: Keep initial single screenshot uncaptioned so TerraConversationWindow places
+                    // input_image BEFORE dynamic turnHeader/prompt text (byte-identical prefix with visual KV warmup),
+                    // while preserving [Screen #seq | ...] metadata inside dynamic text for the model!
+                    initialFrameSummaryForStep0 = BuildInitialFrameCaption(activeFrame, seq);
                     nextImages.Add(new FrameAttachment(
                         activeFrame.Jpeg,
                         activeFrame.ImageWidth,
                         activeFrame.ImageHeight,
-                        BuildInitialFrameCaption(activeFrame, seq)));
+                        string.Empty));
                     nextImagesAccessRevision = initAccessRev;
                 }
             }
@@ -2420,15 +2888,7 @@ public sealed partial class AgentSession : IDisposable
                     HeldInputs = _desktop.HeldInputs.ToArray()
                 });
 
-                IReadOnlyList<string> enabledTools = BuildEnabledTools(summaryOnly: false);
-                string? frozenMemory = FrozenMemorySnapshot;
-                string instructions = _wire.BuildSystemPrompt(
-                    enabledTools,
-                    activeFrame?.ImageWidth ?? 0,
-                    activeFrame?.ImageHeight ?? 0,
-                    _overlayProjector.DescribeVisibleOverlays(),
-                    memorySnapshot: frozenMemory,
-                    userCustomInstructions: _userCustomInstructions);
+                string instructions = BuildTurnSystemInstructions(activeFrame, summaryOnly: false);
 
                 string? focusedUiSummary = null;
                 if (ScreenAccessEnabled && promotedStep is null)
@@ -2479,9 +2939,16 @@ public sealed partial class AgentSession : IDisposable
                     interruptedDrawingSummary: stepInterruptedDrawing,
                     userClearedAnnotationsNotice: stepUserClearedNotice,
                     reviewSummary: reviewSummary);
-                string framedUserText = string.IsNullOrWhiteSpace(turnHeader)
+                string? stepInitialFrameSummary = step == 0 && !isContinuation ? initialFrameSummaryForStep0 : null;
+                initialFrameSummaryForStep0 = null;
+                string headerWithFrame = string.IsNullOrWhiteSpace(stepInitialFrameSummary)
+                    ? turnHeader
+                    : string.IsNullOrWhiteSpace(turnHeader)
+                        ? stepInitialFrameSummary
+                        : $"{turnHeader}\n{stepInitialFrameSummary}";
+                string framedUserText = string.IsNullOrWhiteSpace(headerWithFrame)
                     ? nextUserText
-                    : $"{turnHeader}\n\n{nextUserText}";
+                    : $"{headerWithFrame}\n\n{nextUserText}";
 
                 var request = new ModelTurnRequest(
                     Instructions: instructions,
@@ -7409,7 +7876,8 @@ public sealed partial class AgentSession : IDisposable
         }
     }
 
-    public void ClearPrefetchedFrame() => _captureCoordinator.InvalidatePrewarmedFrames();
+    public void ClearPrefetchedFrame(bool preserveVisualWarmup = false) =>
+        _captureCoordinator.InvalidatePrewarmedFrames(preserveVisualWarmup);
 
     internal int ComputeInterCommandPacingMs(WireAction current, WireAction next, IReadOnlyCollection<string>? heldInputs = null) =>
         _waitController.ComputeInterCommandPacingMs(current, next, heldInputs ?? _desktop.HeldInputs);

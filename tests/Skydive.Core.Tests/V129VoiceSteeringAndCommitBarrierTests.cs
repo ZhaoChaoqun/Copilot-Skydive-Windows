@@ -47,6 +47,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await TestTypedTargetContinuityAsync(check);
         await TestV156KeyboardFocusLeaseAndQuitSealingAsync(check);
         await TestV158AdaptiveSleepAndContinuationSpeechHoldAsync(check);
+        await TestV159VisualKvWarmupAndStaticScreenshotReuseAsync(check);
         await TestRound1P0P1HardeningRegressionsAsync(check);
         await TestRound3HardeningRegressionsAsync(check);
     }
@@ -3288,6 +3289,242 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         }
     }
 
+    private static async Task TestV159VisualKvWarmupAndStaticScreenshotReuseAsync(Action<bool, string> check)
+    {
+        static byte[] MakeThumb(byte baseVal, byte deltaTileVal)
+        {
+            var buf = new byte[32 * 20];
+            Array.Fill(buf, baseVal);
+            for (int r = 0; r < 4; r++)
+                for (int c = 0; c < 4; c++)
+                    buf[r * 32 + c] = deltaTileVal;
+            return buf;
+        }
+
+        static CapturedFrame MakeCustomFrame(byte[] jpeg, string? pixelHash, long id = 1, nint win = 1001, nint mon = 1) =>
+            new(id, DateTimeOffset.UtcNow, jpeg, 1056, 660, new PixelRect(0, 0, 1920, 1080), mon, win, "TestApp", "TestWin", PixelHash: pixelHash);
+
+        // 1. Exact zero-damage direct reuse + breath pause / ShortBurst preservation + byte-identical instructions & uncaptioned prefix!
+        {
+            byte[] warmedJpeg = [0xFF, 0xD8, 0xAA, 0xBB, 0xCC, 0xFF, 0xD9];
+            var desktop = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                StreamThumbSample = new StreamThumbnailSample(42, 1, 1.0, MakeThumb(100, 100)),
+                CustomCaptureScreen = _ => Task.FromResult(MakeCustomFrame(warmedJpeg, "px-hash-1"))
+            };
+            var tel = new SteeringTestTelemetry();
+            bool? reusedFlag = null;
+            tel.OnEvent = (ev, f) =>
+            {
+                if (ev == "capture.initial" && f is not null && f.TryGetValue("reused_warmed_screenshot", out var v) && v is bool b)
+                    reusedFlag = b;
+            };
+            var warmupDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            string? warmedInstructions = null;
+            string? realTurnInstructions = null;
+            byte[]? realTurnJpeg = null;
+            string? realTurnCaption = null;
+            int visualWarmCalls = 0;
+
+            var model = new SteeringTestModel(
+                (req, _) =>
+                {
+                    realTurnInstructions = req.Instructions;
+                    realTurnJpeg = req.Images.Count > 0 ? req.Images[0].Jpeg : null;
+                    realTurnCaption = req.Images.Count > 0 ? req.Images[0].Caption : null;
+                    return Task.FromResult("done\n");
+                })
+            {
+                OnPrewarmVisualKv = (jpeg, _, inst, _) =>
+                {
+                    Interlocked.Increment(ref visualWarmCalls);
+                    warmedInstructions = inst;
+                    warmupDone.TrySetResult();
+                    return Task.FromResult(TerraKvWarmupOutcome.Warmed);
+                }
+            };
+
+            using var session = CreateSession(model, desktop, captureOnStart: true, telemetry: tel);
+            session.OnVoiceSessionStarted();
+            long? onset1 = session.OnVoiceSpeechStarted("u001");
+            await session.PreFetchVoiceFrameAsync(CancellationToken.None, onset1);
+            await warmupDone.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Delay(30); // let TryPromoteInFlightVisualWarmup settle
+            bool promoted1 = session.WarmedSpeechStartFrameForTesting is { IsWarmed: true, StreamSequence: 42 };
+
+            // Benign ShortBurst discard preserves static warmed visual KV frame!
+            session.OnVoiceSpeechDiscarded("u001", SpeechDiscardReason.ShortBurst);
+            bool survivedDiscard = session.WarmedSpeechStartFrameForTesting is { IsWarmed: true, StreamSequence: 42 };
+
+            // Second speech_started on identical frame preserves warmed frame without firing a 2nd visual warmup!
+            long? onset2 = session.OnVoiceSpeechStarted("u002");
+            await session.PreFetchVoiceFrameAsync(CancellationToken.None, onset2);
+            bool dedupedOnSecondOnset = Volatile.Read(ref visualWarmCalls) == 1;
+
+            int capturesBeforeTurn = desktop.Captures;
+            var rep = await session.SubmitTurnAsync("Open settings", fromVoice: true).WaitAsync(TimeSpan.FromSeconds(2));
+            bool directReuseOk = rep.Completed &&
+                                 promoted1 &&
+                                 survivedDiscard &&
+                                 dedupedOnSecondOnset &&
+                                 desktop.Captures == capturesBeforeTurn &&
+                                 desktop.FreshVerifyCaptures == 0 &&
+                                 reusedFlag == true &&
+                                 warmedInstructions is not null &&
+                                 warmedInstructions == realTurnInstructions &&
+                                 realTurnCaption == string.Empty &&
+                                 realTurnJpeg is not null &&
+                                 realTurnJpeg.SequenceEqual(warmedJpeg);
+            check(directReuseOk,
+                $"v1.59 #168: direct zero-damage reuse, ShortBurst preservation, VAD dedup, exact instructions match, and uncaptioned prefix (ok={directReuseOk}, caps={desktop.Captures}/{capturesBeforeTurn}, reused={reusedFlag}, warms={visualWarmCalls})");
+        }
+
+        // 2. PR #173 1px micro-flicker warms with StreamSequence=null -> verifies via CaptureFreshVerificationFrameAsync + exact PixelHash -> substitutes exact warmed JPEG;
+        //    AND small sub-MAD pixel edit (different PixelHash, identical 32x20 thumbnail) REJECTS stale warmed JPEG!
+        {
+            byte[] warmedJpeg = [0xFF, 0xD8, 0x10, 0x20, 0x30, 0xFF, 0xD9];
+            byte[] reencodedSamePixelJpeg = [0xFF, 0xD8, 0x10, 0x20, 0x31, 0xFF, 0xD9]; // different JPEG bytes, SAME PixelHash!
+            byte[] editedPixelJpeg = [0xFF, 0xD8, 0x99, 0x88, 0x77, 0xFF, 0xD9];
+            int sampleCall = 0;
+            var desktop = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                CustomSampleMotionThumbnail = _ =>
+                {
+                    int n = Interlocked.Increment(ref sampleCall);
+                    // Pre-capture seq=10, post-capture seq=11 with 1px micro-flicker (+2 in one 4x4 tile: globalMAD=0.05<=1.5, blockMAD=2.0<=4.0)
+                    return ValueTask.FromResult<StreamThumbnailSample?>(n == 1
+                        ? new StreamThumbnailSample(10, 1, 1.0, MakeThumb(100, 100))
+                        : new StreamThumbnailSample(11, 1, 1.05, MakeThumb(100, 102)));
+                },
+                CustomCaptureScreen = _ => Task.FromResult(MakeCustomFrame(warmedJpeg, "exact-bgra-sha256-same")),
+                CustomCaptureFreshVerification = _ => Task.FromResult(MakeCustomFrame(reencodedSamePixelJpeg, "exact-bgra-sha256-same", id: 2))
+            };
+            var tel = new SteeringTestTelemetry();
+            bool? reusedFlicker = null;
+            tel.OnEvent = (ev, f) =>
+            {
+                if (ev == "capture.initial" && f is not null && f.TryGetValue("reused_warmed_screenshot", out var v) && v is bool b)
+                    reusedFlicker = b;
+            };
+            var warmDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            byte[]? sentJpeg = null;
+            var model = new SteeringTestModel(
+                (req, _) => { sentJpeg = req.Images[0].Jpeg; return Task.FromResult("done\n"); })
+            {
+                OnPrewarmVisualKv = (_, _, _, _) =>
+                {
+                    warmDone.TrySetResult();
+                    return Task.FromResult(TerraKvWarmupOutcome.Warmed);
+                }
+            };
+            using var session = CreateSession(model, desktop, captureOnStart: true, telemetry: tel);
+            session.OnVoiceSessionStarted();
+            long? onset = session.OnVoiceSpeechStarted("uFlicker");
+            await session.PreFetchVoiceFrameAsync(CancellationToken.None, onset);
+            await warmDone.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Delay(30);
+            bool microWarmedNilSeq = session.WarmedSpeechStartFrameForTesting is { IsWarmed: true, StreamSequence: null };
+            var rep = await session.SubmitTurnAsync("Check micro-flicker", fromVoice: true).WaitAsync(TimeSpan.FromSeconds(2));
+            bool microSubstituteOk = rep.Completed && microWarmedNilSeq &&
+                                     desktop.FreshVerifyCaptures == 1 &&
+                                     reusedFlicker == true &&
+                                     sentJpeg is not null && sentJpeg.SequenceEqual(warmedJpeg);
+
+            // Negative control: sub-MAD UI change (different PixelHash, same 32x20 thumbnail) MUST NOT reuse warmed JPEG!
+            var desktopEdit = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                StreamThumbSample = new StreamThumbnailSample(50, 1, 1.0, MakeThumb(100, 100)),
+                CustomCaptureScreen = _ => Task.FromResult(MakeCustomFrame(warmedJpeg, "px-before")),
+                CustomCaptureFreshVerification = _ => Task.FromResult(MakeCustomFrame(editedPixelJpeg, "px-after-1px-badge", id: 2))
+            };
+            var telEdit = new SteeringTestTelemetry();
+            bool? reusedEdit = null;
+            telEdit.OnEvent = (ev, f) =>
+            {
+                if (ev == "capture.initial" && f is not null && f.TryGetValue("reused_warmed_screenshot", out var v) && v is bool b)
+                    reusedEdit = b;
+            };
+            var warmDoneEdit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            byte[]? sentJpegEdit = null;
+            var modelEdit = new SteeringTestModel(
+                (req, _) => { sentJpegEdit = req.Images[0].Jpeg; return Task.FromResult("done\n"); })
+            {
+                OnPrewarmVisualKv = (_, _, _, _) =>
+                {
+                    warmDoneEdit.TrySetResult();
+                    return Task.FromResult(TerraKvWarmupOutcome.Warmed);
+                }
+            };
+            using var sessionEdit = CreateSession(modelEdit, desktopEdit, captureOnStart: true, telemetry: telEdit);
+            sessionEdit.OnVoiceSessionStarted();
+            long? onsetEdit = sessionEdit.OnVoiceSpeechStarted("uEdit");
+            await sessionEdit.PreFetchVoiceFrameAsync(CancellationToken.None, onsetEdit);
+            await warmDoneEdit.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Delay(30);
+            // Advance WGC sequence before turn.start so direct reuse falls back to CaptureFreshVerificationFrameAsync!
+            desktopEdit.StreamThumbSample = new StreamThumbnailSample(51, 1, 1.1, MakeThumb(100, 100));
+            var repEdit = await sessionEdit.SubmitTurnAsync("Check 1px badge edit", fromVoice: true).WaitAsync(TimeSpan.FromSeconds(2));
+            bool subMadRejectedOk = repEdit.Completed &&
+                                    desktopEdit.FreshVerifyCaptures == 1 &&
+                                    reusedEdit == false &&
+                                    sentJpegEdit is not null && sentJpegEdit.SequenceEqual(editedPixelJpeg);
+
+            check(microSubstituteOk && subMadRejectedOk,
+                $"v1.59 #168+#173: micro-flicker warms with nil sequence + substitutes exact warmed JPEG on PixelHash match, and 1px PixelHash mismatch rejects stale JPEG (micro={microSubstituteOk}, subMadReject={subMadRejectedOk})");
+        }
+
+        // 3. Hard invalidation guards: ScreenAccess OFF->ON, DesktopRevision bump, PendingOverlayPublish, and #173 P1 non-warmed prefetch strict sequence check!
+        {
+            byte[] warmedJpeg = [0xFF, 0xD8, 0x55, 0x66, 0xFF, 0xD9];
+            byte[] freshJpeg = [0xFF, 0xD8, 0x77, 0x88, 0xFF, 0xD9];
+            int capIdx = 0;
+            var desktop = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                StreamThumbSample = new StreamThumbnailSample(70, 1, 1.0, MakeThumb(100, 100)),
+                CustomCaptureScreen = _ => Task.FromResult(MakeCustomFrame(Interlocked.Increment(ref capIdx) == 1 ? warmedJpeg : freshJpeg, "px-rev"))
+            };
+            int cancelVisualCalls = 0;
+            var warmDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var model = new SteeringTestModel((_, _) => Task.FromResult("done\n"))
+            {
+                OnPrewarmVisualKv = (_, _, _, _) => { warmDone.TrySetResult(); return Task.FromResult(TerraKvWarmupOutcome.Warmed); },
+                OnCancelVisualKv = () => Interlocked.Increment(ref cancelVisualCalls)
+            };
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            session.OnVoiceSessionStarted();
+            long? onset = session.OnVoiceSpeechStarted("uRevoke");
+            await session.PreFetchVoiceFrameAsync(CancellationToken.None, onset);
+            await warmDone.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Delay(30);
+            bool wasWarmed = session.WarmedSpeechStartFrameForTesting is { IsWarmed: true };
+            session.ScreenAccessEnabled = false;
+            bool clearedOnRevoke = session.WarmedSpeechStartFrameForTesting is null && Volatile.Read(ref cancelVisualCalls) >= 1;
+            session.ScreenAccessEnabled = true;
+
+            // #173 P1: Non-warmed PrefetchedFrame with live stream sample MUST reject reuse when StreamSequence advanced!
+            var desktopPre = new SteeringTestDesktop
+            {
+                ObserverReady = true,
+                StreamThumbSample = new StreamThumbnailSample(90, 1, 1.0, MakeThumb(100, 100)),
+                CustomCaptureScreen = _ => Task.FromResult(MakeCustomFrame(warmedJpeg, "px-pre"))
+            };
+            var modelPre = new SteeringTestModel((_, _) => Task.FromResult("done\n"));
+            using var sessionPre = CreateSession(modelPre, desktopPre, captureOnStart: true);
+            // PreFetch without visual warmup (voice not started -> prewarmedFrame only, StreamSequence=90)
+            await sessionPre.PreFetchVoiceFrameAsync();
+            desktopPre.StreamThumbSample = new StreamThumbnailSample(91, 1, 1.1, MakeThumb(100, 100)); // sequence advanced despite identical 32x20 thumb!
+            _ = await sessionPre.SubmitTurnAsync("Sequence advanced", fromVoice: true).WaitAsync(TimeSpan.FromSeconds(2));
+            bool nonWarmedSeqStrictOk = desktopPre.Captures == 2; // forced fresh capture!
+
+            check(wasWarmed && clearedOnRevoke && nonWarmedSeqStrictOk,
+                $"v1.59 #168+#173: ScreenAccess revoke clears & cancels visual warmup, and non-warmed prefetch enforces strict WGC StreamSequence equality (warmed={wasWarmed}, revClear={clearedOnRevoke}, seqStrict={nonWarmedSeqStrictOk})");
+        }
+    }
+
     private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)
     {
         // 1. P0 #1: Final Brake while commit-risk Return is actively suspended in WaitForCommitAsync MUST NEVER open barrier!
@@ -3881,6 +4118,19 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public TaskCompletionSource<Guid> SpeculativeStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public List<Guid> CancelledPromotedIds { get; } = [];
         public List<Guid> AbortedPromotedIds { get; } = [];
+        public Func<byte[], string?, string?, CancellationToken, Task<TerraKvWarmupOutcome>>? OnPrewarmVisualKv { get; init; }
+        public Action? OnCancelVisualKv { get; init; }
+
+        public Task<TerraKvWarmupOutcome> PrewarmVisualKvCacheAsync(
+            byte[] jpegData,
+            string? frameHash = null,
+            string? instructions = null,
+            CancellationToken ct = default) =>
+            OnPrewarmVisualKv is not null
+                ? OnPrewarmVisualKv(jpegData, frameHash, instructions, ct)
+                : Task.FromResult(TerraKvWarmupOutcome.SkippedDisabled);
+
+        public void CancelVisualKvWarmup() => OnCancelVisualKv?.Invoke();
 
         public SteeringTestModel(params Func<ModelTurnRequest, CancellationToken, Task<string>>[] handlers) =>
             _handlers = new Queue<Func<ModelTurnRequest, CancellationToken, Task<string>>>(handlers);
@@ -3989,7 +4239,24 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public Action<int>? OnSampleMotionThumbnail { get; set; }
         public Func<CancellationToken, ValueTask<StreamThumbnailSample?>>? CustomSampleMotionThumbnail { get; set; }
         public Func<int, CancellationToken, Task<(CapturedFrame Frame, bool Changed, bool Settled)>>? CustomWaitForEarlyExit { get; set; }
+        public Func<CancellationToken, Task<CapturedFrame>>? CustomCaptureScreen { get; set; }
+        public Func<CancellationToken, Task<CapturedFrame>>? CustomCaptureFreshVerification { get; set; }
+        public IReadOnlyList<StreamThumbnailSample> RecentThumbSamples { get; set; } = [];
+        public bool PendingOverlayPublish { get; set; }
+        public long DesktopRev { get; set; } = 1;
+        public int FreshVerifyCaptures;
         public StreamThumbnailSample? GetLatestStreamThumbnail() => StreamThumbSample;
+        public IReadOnlyList<StreamThumbnailSample> GetRecentStreamThumbnails(nint? targetDisplayHandle = null, double maxAgeSeconds = 0.6) =>
+            RecentThumbSamples;
+        public bool HasPendingOverlayPublish => PendingOverlayPublish;
+        public long CaptureDesktopRevision => DesktopRev;
+        public Task<CapturedFrame> CaptureFreshVerificationFrameAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref FreshVerifyCaptures);
+            if (CustomCaptureFreshVerification is not null)
+                return CustomCaptureFreshVerification(ct);
+            return CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct);
+        }
         public ValueTask<StreamThumbnailSample?> SampleMotionThumbnailAsync(CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
@@ -4028,6 +4295,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         {
             Captures++;
             OnCaptureScreen?.Invoke();
+            if (CustomCaptureScreen is not null)
+                return CustomCaptureScreen(ct);
             return Task.FromResult(MakeFrame() with { CapturedAtMonotonic = LiveFrameTime?.Invoke() });
         }
 

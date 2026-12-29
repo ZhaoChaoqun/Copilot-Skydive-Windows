@@ -25,7 +25,8 @@ public sealed record TerraClientOptions(
     int ItemTargetAfterPrune = 80,
     int? MaxRetainedScreenshots = null,
     TerraImageDetail ImageDetail = TerraImageDetail.Auto,
-    bool KvWarmupEnabled = true)
+    bool KvWarmupEnabled = true,
+    bool VisualKvWarmupEnabled = true)
 {
     public const string ImageWatermarkThresholdEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD";
     public const string ImageWatermarkRetainEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN";
@@ -58,6 +59,7 @@ public sealed record TerraClientOptions(
         int retain = ResolveWatermarkRetainCount(envReader(ImageWatermarkRetainEnvVar), threshold);
         TerraImageDetail imageDetail = SkydiveEnvConfig.ResolveImageDetail(envReader);
         bool kvWarmupEnabled = SkydiveEnvConfig.ResolveKvWarmupEnabled(envReader);
+        bool visualKvWarmupEnabled = SkydiveEnvConfig.ResolveVisualKvWarmupEnabled(envReader);
         return new TerraClientOptions(
             EnableChaining: enableChaining,
             Model: resolvedModel,
@@ -69,7 +71,8 @@ public sealed record TerraClientOptions(
             DefaultReasoningEffort: defaultReasoningEffort,
             MaxRetainedScreenshots: maxRetainedScreenshots,
             ImageDetail: imageDetail,
-            KvWarmupEnabled: kvWarmupEnabled);
+            KvWarmupEnabled: kvWarmupEnabled,
+            VisualKvWarmupEnabled: visualKvWarmupEnabled);
     }
 
     public static int ResolveWatermarkThreshold(string? raw)
@@ -261,16 +264,46 @@ public sealed class TerraConversationWindow
         LastPrunedScreenshotCount = 0;
         var parts = new List<ContentPart>();
 
-        if (!string.IsNullOrEmpty(userText))
-            parts.Add(new TextPart(userText));
-
+        // PR #168 Visual KV prefix-cache invariant:
+        // When all attached non-empty images are uncaptioned (initial turns, speculative turns, single-frame
+        // turns), emit `input_image` BEFORE dynamic `input_text` so out-of-band speech-start visual KV warmup
+        // and the real turn share a byte-for-byte identical prefix through `input_image`.
+        // Captioned multi-image turns retain leading text followed by paired `(caption, input_image)` parts.
+        List<FrameAttachment>? nonEmptyImages = null;
+        bool hasAnyCaption = false;
         if (images is { Count: > 0 })
         {
+            nonEmptyImages = new List<FrameAttachment>(images.Count);
             foreach (var img in images)
             {
+                if (img.Jpeg is not { Length: > 0 })
+                    continue;
+                nonEmptyImages.Add(img);
                 if (!string.IsNullOrWhiteSpace(img.Caption))
-                    parts.Add(new TextPart(img.Caption));
+                    hasAnyCaption = true;
+            }
+        }
+
+        if (nonEmptyImages is { Count: > 0 } && !hasAnyCaption)
+        {
+            foreach (var img in nonEmptyImages)
                 parts.Add(new ImagePart(img.Jpeg, img.Width, img.Height, imageDetail));
+            if (!string.IsNullOrEmpty(userText))
+                parts.Add(new TextPart(userText));
+        }
+        else
+        {
+            if (!string.IsNullOrEmpty(userText))
+                parts.Add(new TextPart(userText));
+
+            if (nonEmptyImages is { Count: > 0 })
+            {
+                foreach (var img in nonEmptyImages)
+                {
+                    if (!string.IsNullOrWhiteSpace(img.Caption))
+                        parts.Add(new TextPart(img.Caption));
+                    parts.Add(new ImagePart(img.Jpeg, img.Width, img.Height, imageDetail));
+                }
             }
         }
 
@@ -584,6 +617,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 {
     public const double DefaultKvWarmupMaxIdleSeconds = 240.0;
     public const double DefaultConnectionPrewarmMaxIdleSeconds = 45.0;
+    public const double DefaultVisualKvWarmupDedupSeconds = 30.0;
+    public const double DefaultVisualKvWarmupMinIntervalSeconds = 3.0;
     public const int KvWarmupMaxOutputTokens = 16;
     public const string KvWarmupProbeText = "Reply with ok.";
 
@@ -603,6 +638,17 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         string InstructionsHash,
         string PromptCacheKey,
         string ReasoningEffort);
+
+    private readonly record struct VisualKvWarmupScope(
+        KvWarmupPrefixKey PrefixKey,
+        ulong ConversationStateVersion);
+
+    private readonly record struct VisualKvWarmupKey(
+        KvWarmupPrefixKey PrefixKey,
+        string? PreviousResponseId,
+        ulong ConversationStateVersion,
+        TerraImageDetail ImageDetail,
+        string FrameHash);
 
     private readonly AzureConnection _connection;
     private readonly AzureConnection _prewarmConnection;
@@ -717,6 +763,15 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     private readonly HashSet<KvWarmupPrefixKey> _kvWarmupCompletedRealTurnPrefixes = [];
     private int _kvWarmupRunCount;
     private bool _completedRealTurnInConversation;
+
+    private Task<TerraKvWarmupOutcome>? _visualKvWarmupTask;
+    private CancellationTokenSource? _visualKvWarmupCts;
+    private VisualKvWarmupKey? _visualKvWarmupInFlightKey;
+    private ulong _visualKvWarmupGeneration;
+    private readonly HashSet<Guid> _visualKvWarmupWaiters = [];
+    private readonly Dictionary<VisualKvWarmupKey, double> _visualKvWarmupLastWarmedAt = [];
+    private (VisualKvWarmupScope Scope, double FinishedAt)? _visualKvWarmupLastAttempt;
+    private int _visualKvWarmupRunCount;
 
     // PR #111 (Round-1 simplified): Two-phase mutually exclusive promoted speculative adoption & atomic rollback gate.
     // Guarded strictly under _turnGate (zero nested lock!) so check, transition, and _window restore are 100% atomic.
@@ -1028,6 +1083,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     public string? CurrentReasoningEffort { get { lock (_turnGate) return _reasoningEffort; } }
     public int PrewarmExecutionCount { get { lock (_turnGate) return _prewarmRunCount; } }
     public int KvWarmupExecutionCount { get { lock (_turnGate) return _kvWarmupRunCount; } }
+    public int VisualKvWarmupExecutionCount { get { lock (_turnGate) return _visualKvWarmupRunCount; } }
+    public bool IsVisualKvWarmupInFlight { get { lock (_turnGate) return _visualKvWarmupTask is not null; } }
     public bool HasCompletedRealTurnInConversation { get { lock (_turnGate) return _completedRealTurnInConversation; } }
     public bool SupportsSpeculativeResponses => true;
     internal bool HasActiveHttpClientForTesting { get { lock (_turnGate) return _client is not null; } }
@@ -1084,6 +1141,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     {
         string? normalized = NormalizeReasoningEffort(effort);
         CancellationTokenSource? toCancel = null;
+        CancellationTokenSource? visualToCancel = null;
         CancellationTokenSource? specToCancel = null;
         List<CancellationTokenSource>? rollbackCancels = null;
         List<(ModelTokenUsage Usage, string? ReasoningEffort, int RetainedImages)>? abortedUsages = null;
@@ -1095,13 +1153,18 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             specToCancel = DetachUnpromotedSpeculativeLocked(out rollbackCancels, out abortedUsages);
             _reasoningEffort = normalized;
             unchecked { _conversationStateVersion++; }
-            if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != CurrentKvWarmupPrefixKeyLocked())
+            KvWarmupPrefixKey curPrefix = CurrentKvWarmupPrefixKeyLocked();
+            if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != curPrefix)
                 toCancel = DetachKvWarmupLocked();
+            if (_visualKvWarmupInFlightKey is { } inFlightVisual &&
+                !string.Equals(inFlightVisual.PrefixKey.ReasoningEffort, curPrefix.ReasoningEffort, StringComparison.Ordinal))
+                visualToCancel = DetachVisualKvWarmupLocked();
         }
         TryCancel(specToCancel);
         CancelAll(rollbackCancels);
         EmitAbortedSpeculativeUsages(abortedUsages);
         TryCancelAndDispose(toCancel);
+        TryCancel(visualToCancel);
     }
 
     public void SetInstructions(string instructions) =>
@@ -1111,6 +1174,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     {
         string next = instructions ?? string.Empty;
         CancellationTokenSource? toCancel = null;
+        CancellationTokenSource? visualToCancel = null;
         CancellationTokenSource? specToCancel = null;
         List<CancellationTokenSource>? rollbackCancels = null;
         List<(ModelTokenUsage Usage, string? ReasoningEffort, int RetainedImages)>? abortedUsages = null;
@@ -1125,13 +1189,17 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             unchecked { _conversationStateVersion++; }
             _window.InvalidateChain();
             changed = true;
-            if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != CurrentKvWarmupPrefixKeyLocked())
+            KvWarmupPrefixKey curPrefix = CurrentKvWarmupPrefixKeyLocked();
+            if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != curPrefix)
                 toCancel = DetachKvWarmupLocked();
+            if (_visualKvWarmupInFlightKey is not null)
+                visualToCancel = DetachVisualKvWarmupLocked();
         }
         TryCancel(specToCancel);
         CancelAll(rollbackCancels);
         EmitAbortedSpeculativeUsages(abortedUsages);
         TryCancelAndDispose(toCancel);
+        TryCancel(visualToCancel);
         return changed;
     }
 
@@ -1156,6 +1224,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         List<(ModelTokenUsage Usage, string? ReasoningEffort, int RetainedImages)>? abortedUsages;
         CancellationTokenSource? prewarmToCancel;
         CancellationTokenSource? kvToCancel;
+        CancellationTokenSource? visualToCancel;
         HttpClient? clientToDispose;
         HttpMessageHandler? liveHandlerToDispose;
 
@@ -1170,6 +1239,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             _activeTurnCts = null;
             prewarmToCancel = DetachPrewarmConnectionLocked();
             kvToCancel = DetachKvWarmupLocked();
+            visualToCancel = DetachVisualKvWarmupLocked();
             _lastConnectionActivityAt = null;
             _window.InvalidateChain();
             clientToDispose = _client;
@@ -1184,6 +1254,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         EmitAbortedSpeculativeUsages(abortedUsages);
         TryCancelAndDispose(prewarmToCancel);
         TryCancelAndDispose(kvToCancel);
+        TryCancel(visualToCancel);
         try { clientToDispose?.Dispose(); } catch { }
         try { liveHandlerToDispose?.Dispose(); } catch { }
     }
@@ -1205,6 +1276,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     {
         CancelInFlightTurn();
         CancellationTokenSource? kvToCancel = null;
+        CancellationTokenSource? visualToCancel = null;
         CancellationTokenSource? specToCancel = null;
         List<CancellationTokenSource>? rollbackCancels = null;
         List<(ModelTokenUsage Usage, string? ReasoningEffort, int RetainedImages)>? abortedUsages = null;
@@ -1212,6 +1284,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         {
             _isExplicitlyDisconnected = false;
             specToCancel = DetachUnpromotedSpeculativeLocked(out rollbackCancels, out abortedUsages);
+            visualToCancel = DetachVisualKvWarmupLocked();
+            _visualKvWarmupLastWarmedAt.Clear();
+            _visualKvWarmupLastAttempt = null;
             _window.Clear(rotateCacheKey);
             unchecked { _conversationStateVersion++; }
             _completedRealTurnInConversation = false;
@@ -1250,6 +1325,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         CancelAll(rollbackCancels);
         EmitAbortedSpeculativeUsages(abortedUsages);
         TryCancelAndDispose(kvToCancel);
+        TryCancel(visualToCancel);
     }
 
     public int? SyncPictureGeometry(
@@ -1270,6 +1346,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         out int? promptChars)
     {
         CancellationTokenSource? kvToCancel = null;
+        CancellationTokenSource? visualToCancel = null;
         CancellationTokenSource? specToCancel = null;
         List<CancellationTokenSource>? rollbackCancels = null;
         List<(ModelTokenUsage Usage, string? ReasoningEffort, int RetainedImages)>? abortedUsages = null;
@@ -1299,6 +1376,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     changed = true;
                     if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != CurrentKvWarmupPrefixKeyLocked())
                         kvToCancel = DetachKvWarmupLocked();
+                    if (_visualKvWarmupInFlightKey is not null)
+                        visualToCancel = DetachVisualKvWarmupLocked();
                 }
             }
             promptChars = _currentInstructions.Length;
@@ -1307,6 +1386,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         CancelAll(rollbackCancels);
         EmitAbortedSpeculativeUsages(abortedUsages);
         TryCancelAndDispose(kvToCancel);
+        TryCancel(visualToCancel);
         return changed;
     }
 
@@ -1318,17 +1398,33 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         TryCancelAndDispose(toCancel);
     }
 
-    public void CancelPrewarmTasks()
+    public void CancelVisualKvWarmup()
+    {
+        CancellationTokenSource? toCancel;
+        lock (_turnGate)
+            toCancel = DetachVisualKvWarmupLocked();
+        TryCancel(toCancel);
+    }
+
+    public void CancelPrewarmTasks() => CancelPrewarmTasks(includeVisualWarmup: true);
+
+    public void CancelTextAndConnectionPrewarms() => CancelPrewarmTasks(includeVisualWarmup: false);
+
+    internal void CancelPrewarmTasks(bool includeVisualWarmup)
     {
         CancellationTokenSource? prewarmToCancel;
         CancellationTokenSource? kvToCancel;
+        CancellationTokenSource? visualToCancel = null;
         lock (_turnGate)
         {
             prewarmToCancel = DetachPrewarmConnectionLocked();
             kvToCancel = DetachKvWarmupLocked();
+            if (includeVisualWarmup)
+                visualToCancel = DetachVisualKvWarmupLocked();
         }
         TryCancelAndDispose(prewarmToCancel);
         TryCancelAndDispose(kvToCancel);
+        TryCancel(visualToCancel);
     }
 
     /// <summary>
@@ -1655,6 +1751,524 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         return false;
     }
 
+    internal byte[] BuildVisualKvWarmupRequestBodyForTesting(
+        byte[] jpegData,
+        string? instructions = null,
+        string? reasoningEffort = null)
+    {
+        lock (_turnGate)
+            return BuildVisualKvWarmupRequestBodyLocked(jpegData, instructions, reasoningEffort);
+    }
+
+    private byte[] BuildVisualKvWarmupRequestBodyLocked(
+        byte[] jpegData,
+        string? instructions,
+        string? reasoningEffort = null)
+    {
+        // PR #168 Playbook A subtraction #2 + P1 #1: Clone formal window, append uncaptioned image + probe text,
+        // preserve identical watermark-prune & previous_response_id chain decision, and serialize via the SINGLE
+        // shared BuildRequestBodyForWindow serializer with store=false, stream=false, max_output_tokens=16.
+        TerraConversationWindow snapshotWindow = _window.CloneSnapshot();
+        snapshotWindow.AppendUserTurn(
+            KvWarmupProbeText,
+            [new FrameAttachment(jpegData, 1, 1, string.Empty)],
+            isContinuation: false,
+            _options.ImageDetail);
+
+        bool useDeltaChain = _options.EnableChaining &&
+                             !string.IsNullOrEmpty(snapshotWindow.PreviousResponseId) &&
+                             !snapshotWindow.ChainInvalidated;
+
+        string effectiveInstructions = string.IsNullOrEmpty(instructions) ? _currentInstructions : instructions;
+        string? effectiveEffort = NormalizeReasoningEffort(reasoningEffort ?? _reasoningEffort ?? _options.DefaultReasoningEffort);
+        return BuildRequestBodyForWindow(
+            snapshotWindow,
+            effectiveInstructions,
+            useDeltaChain,
+            effectiveEffort,
+            streamOverride: false,
+            storeOverride: false,
+            maxOutputTokensOverride: KvWarmupMaxOutputTokens);
+    }
+
+    private VisualKvWarmupKey CurrentVisualKvWarmupKeyLocked(string? instructions, string frameHash)
+    {
+        string effectiveInstructions = string.IsNullOrEmpty(instructions) ? _currentInstructions : instructions;
+        string? effectiveEffort = NormalizeReasoningEffort(_reasoningEffort ?? _options.DefaultReasoningEffort);
+        KvWarmupPrefixKey prefix = BuildPrefixKey(effectiveInstructions, _window.PromptCacheKey, effectiveEffort);
+        string? prevRespId = _options.EnableChaining && !_window.ChainInvalidated ? _window.PreviousResponseId : null;
+        return new VisualKvWarmupKey(
+            prefix,
+            prevRespId,
+            _conversationStateVersion,
+            _options.ImageDetail,
+            frameHash);
+    }
+
+    public Task<TerraKvWarmupOutcome> PrewarmVisualKvCacheAsync(
+        byte[] jpegData,
+        string? frameHash = null,
+        string? instructions = null,
+        CancellationToken ct = default) =>
+        PrewarmVisualKvCacheAsync(
+            jpegData,
+            frameHash,
+            instructions,
+            DefaultVisualKvWarmupDedupSeconds,
+            DefaultVisualKvWarmupMinIntervalSeconds,
+            ct);
+
+    /// <summary>
+    /// Runs an isolated, non-mutating visual KV Prompt Cache warmup on <c>/openai/v1/responses</c>
+    /// (<c>store: false</c>, <c>stream: false</c>, <c>max_output_tokens: 16</c>) for a static speech-start
+    /// screenshot sharing a byte-for-byte identical prefix through <c>input_image</c> with the next formal or
+    /// speculative user turn (macOS PR #168 + Playbook A P1 #1/#4).
+    /// </summary>
+    public async Task<TerraKvWarmupOutcome> PrewarmVisualKvCacheAsync(
+        byte[] jpegData,
+        string? frameHash,
+        string? instructions,
+        double dedupSeconds,
+        double minIntervalSeconds,
+        CancellationToken ct = default)
+    {
+        if (jpegData is not { Length: > 0 } || jpegData.Length > MaxImageBytes)
+        {
+            LogVisualKvWarmupSkipped("empty_image");
+            return TerraKvWarmupOutcome.Failed;
+        }
+        if (ct.IsCancellationRequested)
+        {
+            LogVisualKvWarmupSkipped("cancelled");
+            return TerraKvWarmupOutcome.Cancelled;
+        }
+
+        string resolvedHash = string.IsNullOrWhiteSpace(frameHash) ? Sha256Hex(jpegData) : frameHash.Trim();
+
+        Task<TerraKvWarmupOutcome> taskToAwait;
+        Guid waiterId;
+        ulong targetGeneration;
+        bool coalesced = false;
+        CancellationTokenSource? replacedVisualCts = null;
+        CancellationTokenSource? textKvToCancel = null;
+        CancellationTokenSource? prewarmToCancel = null;
+
+        lock (_turnGate)
+        {
+            if (_rateLimitGate.IsCoolingDown)
+            {
+                LogVisualKvWarmupSkipped(TerraKvWarmupOutcome.RateLimited.ToWireReason());
+                return TerraKvWarmupOutcome.RateLimited;
+            }
+            if (_isExplicitlyDisconnected || _disposed)
+            {
+                LogVisualKvWarmupSkipped("disconnected");
+                return TerraKvWarmupOutcome.Disconnected;
+            }
+            if (!_options.VisualKvWarmupEnabled)
+            {
+                LogVisualKvWarmupSkipped("disabled");
+                return TerraKvWarmupOutcome.SkippedDisabled;
+            }
+            if (_kvWarmupExecutorOverride is null &&
+                !(_allowKvWarmupWithCustomHandler && _hasCustomHttpHandler) &&
+                (TelemetryLogger.IsRunningUnderTestHarness || _streamExecutorOverride is not null))
+            {
+                LogVisualKvWarmupSkipped("xctest_disabled");
+                return TerraKvWarmupOutcome.SkippedTestHarness;
+            }
+            if (_isPreparingResponse || _activeTurnCts is not null)
+            {
+                LogVisualKvWarmupSkipped("active_turn");
+                return TerraKvWarmupOutcome.SkippedActiveTurn;
+            }
+
+            VisualKvWarmupKey visualKey = CurrentVisualKvWarmupKeyLocked(instructions, resolvedHash);
+            double now = _nowProvider();
+            if (_visualKvWarmupLastWarmedAt.TryGetValue(visualKey, out double last) &&
+                dedupSeconds > 0.0 &&
+                (now - last) < dedupSeconds)
+            {
+                LogVisualKvWarmupSkipped("already_warm");
+                return TerraKvWarmupOutcome.SkippedCooldown;
+            }
+
+            if (_visualKvWarmupTask is { } existing && _visualKvWarmupInFlightKey == visualKey)
+            {
+                targetGeneration = _visualKvWarmupGeneration;
+                waiterId = Guid.NewGuid();
+                _visualKvWarmupWaiters.Add(waiterId);
+                taskToAwait = existing;
+                coalesced = true;
+            }
+            else
+            {
+                var scope = new VisualKvWarmupScope(visualKey.PrefixKey, visualKey.ConversationStateVersion);
+                if (_visualKvWarmupLastAttempt is { } lastAttempt &&
+                    lastAttempt.Scope == scope &&
+                    minIntervalSeconds > 0.0 &&
+                    (now - lastAttempt.FinishedAt) < minIntervalSeconds)
+                {
+                    LogVisualKvWarmupSkipped(TerraKvWarmupOutcome.SkippedFlickerCooldown.ToWireReason());
+                    return TerraKvWarmupOutcome.SkippedFlickerCooldown;
+                }
+
+                if (_visualKvWarmupTask is not null)
+                    replacedVisualCts = DetachVisualKvWarmupLocked();
+                // Supersede any competing text-only KV warmup or HEAD connection prewarm so visual warmup owns the socket cleanly.
+                textKvToCancel = DetachKvWarmupLocked();
+                prewarmToCancel = DetachPrewarmConnectionLocked();
+
+                targetGeneration = ++_visualKvWarmupGeneration;
+                waiterId = Guid.NewGuid();
+                var warmupCts = new CancellationTokenSource();
+                _visualKvWarmupCts = warmupCts;
+                _visualKvWarmupInFlightKey = visualKey;
+                _visualKvWarmupWaiters.Clear();
+                _visualKvWarmupWaiters.Add(waiterId);
+                double startedAt = now;
+                taskToAwait = Task.Run(() => PerformVisualKvWarmupAsync(
+                    jpegData,
+                    instructions,
+                    visualKey,
+                    targetGeneration,
+                    startedAt,
+                    warmupCts.Token));
+                _visualKvWarmupTask = taskToAwait;
+            }
+        }
+
+        TryCancel(replacedVisualCts);
+        TryCancelAndDispose(textKvToCancel);
+        TryCancelAndDispose(prewarmToCancel);
+        if (coalesced)
+            LogVisualKvWarmupSkipped("in_flight");
+
+        try
+        {
+            TerraKvWarmupOutcome outcome = await taskToAwait.WaitAsync(ct).ConfigureAwait(false);
+            RemoveVisualKvWarmupWaiter(waiterId, targetGeneration, cancelIfEmpty: false);
+            return ct.IsCancellationRequested ? TerraKvWarmupOutcome.Cancelled : outcome;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            RemoveVisualKvWarmupWaiter(waiterId, targetGeneration, cancelIfEmpty: true);
+            return TerraKvWarmupOutcome.Cancelled;
+        }
+    }
+
+    private async Task<TerraKvWarmupOutcome> PerformVisualKvWarmupAsync(
+        byte[] jpegData,
+        string? instructions,
+        VisualKvWarmupKey visualKey,
+        ulong generation,
+        double startedAt,
+        CancellationToken warmupToken)
+    {
+        try
+        {
+            if (TryCheckVisualKvWarmupAbort(generation, instructions, visualKey, checkKey: false, warmupToken, out TerraKvWarmupOutcome abortEarly))
+            {
+                LogVisualKvWarmupSkipped(abortEarly.ToWireReason(), startedAt);
+                return abortEarly;
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(warmupToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+            CancellationToken token = timeoutCts.Token;
+
+            var authHeaders = await _prewarmConnection.GetWebSocketAuthHeadersAsync(token).ConfigureAwait(false);
+
+            byte[] bodyBytes;
+            HttpClient? httpClient = null;
+            lock (_turnGate)
+            {
+                if (warmupToken.IsCancellationRequested)
+                {
+                    LogVisualKvWarmupSkipped("cancelled", startedAt);
+                    return TerraKvWarmupOutcome.Cancelled;
+                }
+                if (_isExplicitlyDisconnected || _disposed)
+                {
+                    LogVisualKvWarmupSkipped("disconnected", startedAt);
+                    return TerraKvWarmupOutcome.Disconnected;
+                }
+                if (_isPreparingResponse || _activeTurnCts is not null)
+                {
+                    LogVisualKvWarmupSkipped("active_turn", startedAt);
+                    return TerraKvWarmupOutcome.SkippedActiveTurn;
+                }
+                if (_visualKvWarmupGeneration != generation ||
+                    CurrentVisualKvWarmupKeyLocked(instructions, visualKey.FrameHash) != visualKey)
+                {
+                    LogVisualKvWarmupSkipped("cancelled", startedAt);
+                    return TerraKvWarmupOutcome.Cancelled;
+                }
+                if (_rateLimitGate.IsCoolingDown)
+                {
+                    LogVisualKvWarmupSkipped(TerraKvWarmupOutcome.RateLimited.ToWireReason(), startedAt);
+                    return TerraKvWarmupOutcome.RateLimited;
+                }
+
+                bodyBytes = BuildVisualKvWarmupRequestBodyLocked(jpegData, instructions);
+                if (_kvWarmupExecutorOverride is null)
+                    httpClient = EnsureHttpClientLocked();
+            }
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
+            ApplyAuthHeaders(request, authHeaders);
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            request.Content = new ByteArrayContent(bodyBytes);
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+
+            string responseBody;
+            int statusCode;
+            double? headerRetryAfter = null;
+            if (_kvWarmupExecutorOverride is not null)
+            {
+                (responseBody, statusCode) = await _kvWarmupExecutorOverride(request, token).ConfigureAwait(false);
+            }
+            else
+            {
+                using var resp = await httpClient!.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
+                    .ConfigureAwait(false);
+                statusCode = (int)resp.StatusCode;
+                if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    _connection.NotifyAuthRejected(AzureConnection.TryExtractBearerToken(request));
+                if (statusCode == 429)
+                {
+                    headerRetryAfter = TerraRateLimitGate.ExtractRetryAfterSeconds(resp);
+                    _rateLimitGate.Arm(headerRetryAfter);
+                }
+                responseBody = await ReadBoundedStringAsync(resp.Content, 16_384, token).ConfigureAwait(false);
+            }
+
+            if (statusCode == 429)
+            {
+                double? bodyHint = TerraRateLimitGate.ExtractRetryAfterSeconds(null, responseBody);
+                double? combined = headerRetryAfter is { } h && bodyHint is { } b ? Math.Max(h, b) : (headerRetryAfter ?? bodyHint);
+                _rateLimitGate.Arm(combined);
+            }
+
+            double finishedAt = _nowProvider();
+            int elapsedMs = Math.Max(0, (int)Math.Round((finishedAt - startedAt) * 1000.0));
+
+            if (statusCode is < 200 or >= 300)
+            {
+                if (TryCheckVisualKvWarmupAbort(generation, instructions, visualKey, checkKey: false, warmupToken, out TerraKvWarmupOutcome abortErr))
+                {
+                    LogVisualKvWarmupSkipped(abortErr.ToWireReason(), startedAt);
+                    return abortErr;
+                }
+                string detail = FormatHttpErrorDetail(responseBody, statusCode);
+                _telemetry.RecordEvent("terra.visual_kv_warmup_done", 0, new Dictionary<string, object?>
+                {
+                    ["status_code"] = statusCode,
+                    ["elapsed_ms"] = elapsedMs,
+                    ["duration_ms"] = elapsedMs,
+                    ["input_tokens"] = 0,
+                    ["cached_tokens"] = 0,
+                    ["output_tokens"] = 0,
+                    ["error"] = Truncate(detail, 200)
+                });
+                return TerraKvWarmupOutcome.Failed;
+            }
+
+            ModelTokenUsage? usage = ParseNonStreamingUsage(responseBody);
+
+            // PR #168 Playbook A P1 #4: Re-verify generation, full key, revocation/cancellation, and active turn
+            // inside a SINGLE _turnGate critical section before committing success or arming flicker cooldown!
+            lock (_turnGate)
+            {
+                if (warmupToken.IsCancellationRequested ||
+                    _visualKvWarmupGeneration != generation ||
+                    CurrentVisualKvWarmupKeyLocked(instructions, visualKey.FrameHash) != visualKey)
+                {
+                    LogVisualKvWarmupSkipped("cancelled", startedAt);
+                    return TerraKvWarmupOutcome.Cancelled;
+                }
+                if (_isExplicitlyDisconnected || _disposed)
+                {
+                    LogVisualKvWarmupSkipped("disconnected", startedAt);
+                    return TerraKvWarmupOutcome.Disconnected;
+                }
+                if (_isPreparingResponse || _activeTurnCts is not null)
+                {
+                    LogVisualKvWarmupSkipped("active_turn", startedAt);
+                    return TerraKvWarmupOutcome.SkippedActiveTurn;
+                }
+                RecordVisualKvWarmupSuccessLocked(visualKey, finishedAt);
+            }
+
+            _telemetry.RecordEvent("terra.visual_kv_warmup_done", 0, new Dictionary<string, object?>
+            {
+                ["status_code"] = statusCode,
+                ["elapsed_ms"] = elapsedMs,
+                ["duration_ms"] = elapsedMs,
+                ["input_tokens"] = usage?.InputTokens ?? 0,
+                ["cached_tokens"] = usage?.CachedTokens ?? 0,
+                ["output_tokens"] = usage?.OutputTokens ?? 0
+            });
+            return TerraKvWarmupOutcome.Warmed;
+        }
+        catch (OperationCanceledException) when (warmupToken.IsCancellationRequested)
+        {
+            LogVisualKvWarmupSkipped("cancelled", startedAt);
+            return TerraKvWarmupOutcome.Cancelled;
+        }
+        catch (Exception ex)
+        {
+            double finishedAt = _nowProvider();
+            int elapsedMs = Math.Max(0, (int)Math.Round((finishedAt - startedAt) * 1000.0));
+            _telemetry.RecordEvent("terra.visual_kv_warmup_done", 0, new Dictionary<string, object?>
+            {
+                ["status_code"] = 0,
+                ["elapsed_ms"] = elapsedMs,
+                ["duration_ms"] = elapsedMs,
+                ["input_tokens"] = 0,
+                ["cached_tokens"] = 0,
+                ["output_tokens"] = 0,
+                ["error"] = Truncate(ex.Message, 200)
+            });
+            return TerraKvWarmupOutcome.Failed;
+        }
+        finally
+        {
+            ClearVisualKvWarmupTaskIfMatching(generation);
+        }
+    }
+
+    private bool TryCheckVisualKvWarmupAbort(
+        ulong generation,
+        string? instructions,
+        VisualKvWarmupKey visualKey,
+        bool checkKey,
+        CancellationToken warmupToken,
+        out TerraKvWarmupOutcome outcome)
+    {
+        if (warmupToken.IsCancellationRequested)
+        {
+            outcome = TerraKvWarmupOutcome.Cancelled;
+            return true;
+        }
+        lock (_turnGate)
+        {
+            if (_visualKvWarmupGeneration != generation ||
+                (checkKey && CurrentVisualKvWarmupKeyLocked(instructions, visualKey.FrameHash) != visualKey))
+            {
+                outcome = TerraKvWarmupOutcome.Cancelled;
+                return true;
+            }
+            if (_isExplicitlyDisconnected || _disposed)
+            {
+                outcome = TerraKvWarmupOutcome.Disconnected;
+                return true;
+            }
+            if (_isPreparingResponse || _activeTurnCts is not null)
+            {
+                outcome = TerraKvWarmupOutcome.SkippedActiveTurn;
+                return true;
+            }
+        }
+        outcome = TerraKvWarmupOutcome.Warmed;
+        return false;
+    }
+
+    private void RecordVisualKvWarmupSuccessLocked(VisualKvWarmupKey key, double finishedAt)
+    {
+        _visualKvWarmupLastWarmedAt[key] = finishedAt;
+        if (_visualKvWarmupLastWarmedAt.Count > 16)
+        {
+            VisualKvWarmupKey oldestKey = default;
+            double oldestVal = double.MaxValue;
+            foreach (var kv in _visualKvWarmupLastWarmedAt)
+            {
+                if (kv.Value < oldestVal)
+                {
+                    oldestVal = kv.Value;
+                    oldestKey = kv.Key;
+                }
+            }
+            _visualKvWarmupLastWarmedAt.Remove(oldestKey);
+        }
+        // Only arm flicker cooldown upon completed visual warmup responses — NEVER on cancelled attempts (macOS PR #168).
+        _visualKvWarmupLastAttempt = (new VisualKvWarmupScope(key.PrefixKey, key.ConversationStateVersion), finishedAt);
+
+        // Visual KV warmup also warms Tier-1 instructions and the shared HTTP/2 socket.
+        _kvWarmupLastWarmedAt[key.PrefixKey] = finishedAt;
+        if (_kvWarmupLastWarmedAt.Count > 16)
+        {
+            KvWarmupPrefixKey oldestKv = default;
+            double oldestKvVal = double.MaxValue;
+            foreach (var kv in _kvWarmupLastWarmedAt)
+            {
+                if (kv.Value < oldestKvVal)
+                {
+                    oldestKvVal = kv.Value;
+                    oldestKv = kv.Key;
+                }
+            }
+            _kvWarmupLastWarmedAt.Remove(oldestKv);
+        }
+        UpdateLastConnectionActivityLocked(finishedAt);
+        _visualKvWarmupRunCount++;
+    }
+
+    private CancellationTokenSource? DetachVisualKvWarmupLocked()
+    {
+        _visualKvWarmupGeneration++;
+        CancellationTokenSource? cts = _visualKvWarmupCts;
+        _visualKvWarmupCts = null;
+        _visualKvWarmupTask = null;
+        _visualKvWarmupInFlightKey = null;
+        _visualKvWarmupWaiters.Clear();
+        return cts;
+    }
+
+    private void ClearVisualKvWarmupTaskIfMatching(ulong generation)
+    {
+        lock (_turnGate)
+        {
+            if (_visualKvWarmupGeneration != generation)
+                return;
+            _visualKvWarmupCts = null;
+            _visualKvWarmupTask = null;
+            _visualKvWarmupInFlightKey = null;
+            _visualKvWarmupWaiters.Clear();
+        }
+    }
+
+    private void RemoveVisualKvWarmupWaiter(Guid waiterId, ulong generation, bool cancelIfEmpty)
+    {
+        CancellationTokenSource? toCancel = null;
+        lock (_turnGate)
+        {
+            if (_visualKvWarmupGeneration != generation)
+                return;
+            _visualKvWarmupWaiters.Remove(waiterId);
+            if (cancelIfEmpty && _visualKvWarmupWaiters.Count == 0)
+                toCancel = DetachVisualKvWarmupLocked();
+        }
+        TryCancel(toCancel);
+    }
+
+    private void LogVisualKvWarmupSkipped(string reason, double? startedAt = null)
+    {
+        int elapsedMs = startedAt is { } start
+            ? Math.Max(0, (int)Math.Round((_nowProvider() - start) * 1000.0))
+            : 0;
+        _telemetry.RecordEvent("terra.visual_kv_warmup_done", 0, new Dictionary<string, object?>
+        {
+            ["status_code"] = 0,
+            ["elapsed_ms"] = elapsedMs,
+            ["duration_ms"] = elapsedMs,
+            ["input_tokens"] = 0,
+            ["cached_tokens"] = 0,
+            ["output_tokens"] = 0,
+            ["skipped_reason"] = reason
+        });
+    }
+
     /// <summary>
     /// Deduplicated best-effort connection warm-up (aligned with macOS PR #49 <c>prewarmConnection</c>):
     /// warms Entra ID auth headers and the pooled HTTP/2 + TLS socket on the exact same <see cref="HttpClient"/>,
@@ -1823,9 +2437,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         return trimmed.Length == 0 ? null : trimmed;
     }
 
-    private static string Sha256Hex(string text)
+    private static string Sha256Hex(string text) =>
+        Sha256Hex(Encoding.UTF8.GetBytes(text));
+
+    private static string Sha256Hex(byte[] data)
     {
-        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(text));
+        byte[] hash = SHA256.HashData(data);
         return Convert.ToHexStringLower(hash);
     }
 
@@ -2406,7 +3023,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 ValidateAttachment(img);
         }
 
-        CancelPrewarmTasks();
+        // PR #168: Do NOT cancel an in-flight out-of-band (store: false) visual KV warmup inside
+        // StartSpeculativeResponseAsync — preserve it across breath pauses & speculative launches so formal Turn 1 can hit!
+        CancelPrewarmTasks(includeVisualWarmup: false);
 
         SpeculativeEntry entry;
         byte[] requestBody;
@@ -3634,16 +4253,19 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         TerraConversationWindow window,
         string instructions,
         bool useDeltaChain,
-        string? reasoningEffort)
+        string? reasoningEffort,
+        bool? streamOverride = null,
+        bool? storeOverride = null,
+        int? maxOutputTokensOverride = null)
     {
         var payload = new Dictionary<string, object>(StringComparer.Ordinal)
         {
             ["model"] = _options.Model,
             ["instructions"] = instructions,
             ["input"] = window.BuildPayloadInput(deltaOnly: useDeltaChain),
-            ["stream"] = true,
-            ["store"] = _options.EnableChaining,
-            ["max_output_tokens"] = _options.MaxOutputTokens,
+            ["stream"] = streamOverride ?? true,
+            ["store"] = storeOverride ?? _options.EnableChaining,
+            ["max_output_tokens"] = maxOutputTokensOverride ?? _options.MaxOutputTokens,
             ["prompt_cache_key"] = window.PromptCacheKey
         };
 

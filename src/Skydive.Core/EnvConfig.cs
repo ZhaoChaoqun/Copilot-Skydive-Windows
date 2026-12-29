@@ -50,6 +50,7 @@ public static class SkydiveEnvConfig
     public const string SmartTurnShadowProbesEnvVar = "SKYDIVE_SMART_TURN_SHADOW_PROBES";
     public const string AsrFinalTimeoutSecondsEnvVar = "SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS";
     public const string KvWarmupEnvVar = "SKYDIVE_KV_WARMUP";
+    public const string VisualKvWarmupEnvVar = "SKYDIVE_VISUAL_KV_WARMUP";
     public const string SpeculativePartialAsrEnvVar = "SKYDIVE_SPECULATIVE_PARTIAL_ASR";
     public const string JevModeEnvVar = "SKYDIVE_JEV_MODE";
     public const string VoiceInteractionModeEnvVar = "SKYDIVE_VOICE_INTERACTION_MODE";
@@ -725,6 +726,28 @@ public static class SkydiveEnvConfig
     {
         envReader ??= GetValue;
         return ParseBoolDefaultTrue(envReader(KvWarmupEnvVar));
+    }
+
+    /// <summary>
+    /// Enables speech-start (<c>voice.speech_started</c>) static-desktop visual KV Prompt Cache warmup
+    /// (<c>SKYDIVE_VISUAL_KV_WARMUP</c>, default <c>true</c>; <c>"0"</c>/<c>"false"</c>/<c>"off"</c>/<c>"no"</c>/<c>"disabled"</c> disables) (macOS PR #168).
+    /// </summary>
+    public static bool ResolveVisualKvWarmupEnabled(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        return ParseVisualKvWarmupEnabled(envReader(VisualKvWarmupEnvVar));
+    }
+
+    public static bool ParseVisualKvWarmupEnabled(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return true;
+        return raw.Trim().ToLowerInvariant() switch
+        {
+            "0" or "false" or "off" or "no" or "disabled" => false,
+            "1" or "true" or "yes" or "on" or "enabled" => true,
+            _ => true
+        };
     }
 
     /// <summary>

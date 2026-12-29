@@ -89,8 +89,11 @@ public sealed class ScreenCaptureService : IDisposable
     public StreamThumbnailSample? GetLatestStreamThumbnailSample(nint? targetMonitorHandle = null, double maxAgeSeconds = 2.0) =>
         _thumbnailBuffer.GetLatestSample(targetMonitorHandle, maxAgeSeconds: maxAgeSeconds);
 
+    public IReadOnlyList<StreamThumbnailSample> GetRecentStreamThumbnailSamples(nint? targetMonitorHandle = null, double maxAgeSeconds = 0.6) =>
+        _thumbnailBuffer.GetRecentSamples(targetMonitorHandle, maxAgeSeconds: maxAgeSeconds);
+
     // A frame-arrival callback only signals the pool. Drain it on demand while a rapid-key
-    // settle is active; never start a capture session, wait for a frame or encode a JPEG here.
+    // settle or static-frame check is active; never start a capture session, wait for a frame or encode a JPEG here.
     internal async ValueTask<StreamThumbnailSample?> SampleMotionThumbnailAsync(CancellationToken ct)
     {
         if (!_captureLock.Wait(0, ct))
@@ -101,7 +104,8 @@ public sealed class ScreenCaptureService : IDisposable
         try
         {
             if (_framePool is not { } pool || _sessionClosed || _poolRevision != revision ||
-                IsCaptureBlocked?.Invoke() == true || !ActionGate.HasInteractiveDesktop())
+                IsCaptureBlocked?.Invoke() == true || HasPendingOverlayPublish?.Invoke() == true ||
+                !ActionGate.HasInteractiveDesktop())
                 return null;
             var target = ResolveCaptureTarget();
             if (target.IsMonitor != _activeTargetIsMonitor || target.TargetHandle != _activeTargetHandle ||
@@ -1163,6 +1167,14 @@ public sealed class ScreenCaptureService : IDisposable
         {
             long seqBeforeDrain = Volatile.Read(ref _arrivedSeq);
             int drained = DrainAvailableFrames(pool, ref newestFrame);
+            if (drained > 0)
+            {
+                // PR #168 Playbook A P1 #2: Once newer WGC damage has been drained from the pool,
+                // immediately drop _cachedPixels so an early cancellation before CopyWgcFrameLockedAsync
+                // can NEVER leave a later SampleMotionThumbnailAsync extending a stale sequence heartbeat!
+                lock (_signalLock)
+                    _cachedPixels = null;
+            }
 
             if (needsReset && newestFrame is null)
             {
@@ -1496,6 +1508,9 @@ public sealed class ScreenCaptureService : IDisposable
             ? await EncodeBgraToJpegTrackedAsync(encodeBgra, srcWidth, srcHeight, outWidth, outHeight, quality, ct)
                 .ConfigureAwait(false)
             : Array.Empty<byte>();
+        string? pixelHash = encodeJpeg
+            ? ComputeBgraPixelHashHex(encodeBgra, srcWidth, srcHeight)
+            : null;
 
         PixelRect? windowBounds = null;
         if (raw.Target.WindowHandle != 0)
@@ -1525,7 +1540,26 @@ public sealed class ScreenCaptureService : IDisposable
             LumaThumbnail: raw.LumaThumbnail,
             BackdropJpeg: jpeg.Length > 0 ? jpeg : null,
             WindowBounds: windowBounds,
-            CapturedAtMonotonic: raw.CapturedAtMonotonic);
+            CapturedAtMonotonic: raw.CapturedAtMonotonic,
+            PixelHash: pixelHash);
+    }
+
+    internal static string? ComputeBgraPixelHashHex(byte[] bgra, int width, int height)
+    {
+        if (bgra is null || width <= 0 || height <= 0)
+            return null;
+        long expectedLong = (long)width * height * 4L;
+        if (expectedLong <= 0 || expectedLong > bgra.Length)
+            return null;
+        int expectedBytes = (int)expectedLong;
+        using var hasher = System.Security.Cryptography.IncrementalHash.CreateHash(
+            System.Security.Cryptography.HashAlgorithmName.SHA256);
+        Span<byte> header = stackalloc byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(header[..4], width);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(header[4..8], height);
+        hasher.AppendData(header);
+        hasher.AppendData(bgra, 0, expectedBytes);
+        return Convert.ToHexStringLower(hasher.GetHashAndReset());
     }
 
     private async Task<byte[]> EncodeBgraToJpegTrackedAsync(

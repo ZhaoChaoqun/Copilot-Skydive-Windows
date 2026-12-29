@@ -94,6 +94,7 @@ public sealed partial class AgentSession
         public long DesktopClearRevision { get; init; }
         public double LaunchedAtMonotonic { get; init; }
         public CapturedFrame? Frame { get; set; }
+        public bool ReusedWarmedScreenshot { get; set; }
         public long? FrameScreenAccessRevision { get; set; }
         public int PeekedMemoryNoticeCount { get; set; }
         public string? PeekedInterruptedActionSummary { get; set; }
@@ -122,7 +123,8 @@ public sealed partial class AgentSession
         long PeekedUserClearedNoticeRevision = 0,
         long ExpectedDesktopClearRevision = 0,
         DecisionPlan? Decision = null,
-        long? FrameScreenAccessRevision = null)
+        long? FrameScreenAccessRevision = null,
+        bool ReusedWarmedScreenshot = false)
     {
         public string Trigger => Decision is null ? SpeculativeTriggerSourceTag : DecisionTrigger;
     }
@@ -755,7 +757,9 @@ public sealed partial class AgentSession
             }
             if (!turnBusy)
             {
-                onsetRevision = _captureCoordinator.InvalidatePrewarmedFrames();
+                // PR #168: Preserve existing static-desktop visual KV warmup across idle voice onsets / VAD flickers
+                // so same-frame utterances reuse the already-warmed (or in-flight) visual KV prefix without re-warming.
+                onsetRevision = _captureCoordinator.InvalidatePrewarmedFrames(preserveVisualWarmup: true);
                 lock (_turnControlGate)
                     HasLiveDeferredFragmentsLocked(_voiceClock());
                 bool preemptedAwaitingFinal = _awaitingVoiceUtteranceFinal;
@@ -1837,7 +1841,7 @@ public sealed partial class AgentSession
             if (!newerUtteranceInProgress)
             {
                 DiscardPendingSpeculative(reason: "cancelled");
-                ClearPrefetchedFrame();
+                ClearPrefetchedFrame(preserveVisualWarmup: true);
                 lock (_latencyGate)
                     _lastSpeechStoppedAtMonotonic = null;
             }
@@ -1941,7 +1945,7 @@ public sealed partial class AgentSession
 
             TryCancel(watchdogToCancel);
             DiscardPendingSpeculative(reason: "empty_final");
-            ClearPrefetchedFrame();
+            ClearPrefetchedFrame(preserveVisualWarmup: true);
             lock (_latencyGate)
                 _lastSpeechStoppedAtMonotonic = null;
 
@@ -2796,36 +2800,25 @@ public sealed partial class AgentSession
 
             // Pure read-only frame resolution: NEVER calls FinalizeCapturedFrame, UpdateCoordinateSpace,
             // SyncPictureGeometry, or consumes pending notices prior to Final verification!
-            // Fail-closed onset verification ensures drifted/unverifiable onset frames trigger fresh capture.
+            // Shared ResolveInitialVoiceFrameAsync (consume: false) reuses verified warmed/prewarmed frames or captures fresh.
             CapturedFrame? resolvedFrame = null;
+            bool reusedWarmedScreenshot = false;
             long? specFrameAccessRev = null;
-            if (TryReadScreenAccessRevision(out long launchAccessRev) && _options.EnableAutoCaptureOnTurnStart)
+            if (TryReadScreenAccessRevision(out long launchAccessRev, out CancellationToken launchRevokeCt) && _options.EnableAutoCaptureOnTurnStart)
             {
                 specFrameAccessRev = launchAccessRev;
-                if (_captureCoordinator.TryPeekFreshPrefetchedFrame(
-                        out CapturedFrame? prewarmed,
-                        out _,
-                        out int onsetPid,
-                        out nint onsetWindow,
-                        out nint onsetDisplay) &&
-                    prewarmed is not null &&
-                    SessionCaptureCoordinator.IsPrefetchedFrameCompatible(
-                        prewarmed,
-                        onsetPid,
-                        onsetWindow,
-                        onsetDisplay,
-                        pending.FrontmostPid,
-                        pending.FrontmostWindowHandle,
-                        pending.DisplayHandle))
-                {
-                    resolvedFrame = prewarmed;
-                }
-                else
-                {
-                    ClearPrefetchedFrame();
-                    resolvedFrame = await _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct)
-                        .ConfigureAwait(false);
-                }
+                ResolvedInitialVoiceFrame specResolved = await ResolveInitialVoiceFrameAsync(
+                    consume: false,
+                    invalidatedByInterruptedTurn: false,
+                    forceFreshCapture: false,
+                    livePid: pending.FrontmostPid,
+                    liveWindowHandle: pending.FrontmostWindowHandle,
+                    liveDisplayHandle: pending.DisplayHandle,
+                    expectedScreenAccessRevision: launchAccessRev,
+                    revocationCt: launchRevokeCt,
+                    ct: ct).ConfigureAwait(false);
+                resolvedFrame = specResolved.Frame;
+                reusedWarmedScreenshot = specResolved.ReusedWarmedScreenshot;
             }
 
             if (!IsStillValid())
@@ -2909,15 +2902,7 @@ public sealed partial class AgentSession
             string? peekedVisual = PeekVisualSummary();
             var (peekedClearNotice, peekedClearRev) = PeekUserClearedNotice();
 
-            IReadOnlyList<string> enabledTools = BuildEnabledTools(summaryOnly: false);
-            string? frozenMemory = FrozenMemorySnapshot;
-            string instructions = _wire.BuildSystemPrompt(
-                enabledTools,
-                resolvedFrame?.ImageWidth ?? 0,
-                resolvedFrame?.ImageHeight ?? 0,
-                _overlayProjector.DescribeVisibleOverlays(),
-                memorySnapshot: frozenMemory,
-                userCustomInstructions: _userCustomInstructions);
+            string instructions = BuildTurnSystemInstructions(resolvedFrame, summaryOnly: false);
 
             PixelRect? composerPictureRect = ComputeComposerPictureRect(_desktop.GetComposerExclusionRect(), resolvedFrame);
             string turnHeader = _wire.BuildTurnHeader(
@@ -2940,9 +2925,15 @@ public sealed partial class AgentSession
             string requestText = pending.Decision is { } early
                 ? $"{LivePartialNotice}\n{early.Prompt}"
                 : pending.PartialText;
-            string framedUserText = string.IsNullOrWhiteSpace(turnHeader)
+            string? specFrameSummary = resolvedFrame is not null ? BuildInitialFrameCaption(resolvedFrame, seq: 0) : null;
+            string specHeaderWithFrame = string.IsNullOrWhiteSpace(specFrameSummary)
+                ? turnHeader
+                : string.IsNullOrWhiteSpace(turnHeader)
+                    ? specFrameSummary
+                    : $"{turnHeader}\n{specFrameSummary}";
+            string framedUserText = string.IsNullOrWhiteSpace(specHeaderWithFrame)
                 ? requestText
-                : $"{turnHeader}\n\n{requestText}";
+                : $"{specHeaderWithFrame}\n\n{requestText}";
 
             var images = resolvedFrame is not null
                 ? new[]
@@ -2951,7 +2942,7 @@ public sealed partial class AgentSession
                         resolvedFrame.Jpeg,
                         resolvedFrame.ImageWidth,
                         resolvedFrame.ImageHeight,
-                        BuildInitialFrameCaption(resolvedFrame, seq: 0))
+                        string.Empty)
                 }
                 : Array.Empty<FrameAttachment>();
 
@@ -2965,6 +2956,7 @@ public sealed partial class AgentSession
                 return;
 
             pending.Frame = resolvedFrame;
+            pending.ReusedWarmedScreenshot = reusedWarmedScreenshot;
             pending.FrameScreenAccessRevision = resolvedFrame is not null ? specFrameAccessRev : null;
             pending.PeekedMemoryNoticeCount = peekedNoticeCount;
             pending.PeekedInterruptedActionSummary = peekedInterrupted;
@@ -3388,7 +3380,8 @@ public sealed partial class AgentSession
                 PeekedUserClearedNoticeRevision: resolved.PeekedUserClearedNoticeRevision,
                 ExpectedDesktopClearRevision: resolved.DesktopClearRevision,
                 Decision: resolved.Decision,
-                FrameScreenAccessRevision: resolved.FrameScreenAccessRevision);
+                FrameScreenAccessRevision: resolved.FrameScreenAccessRevision,
+                ReusedWarmedScreenshot: resolved.ReusedWarmedScreenshot);
 
             // Ownership transfers into SubmitTurnCoreAsync (which unconditionally aborts if rejected before adoption).
             resolvedHandleIdForCleanup = null;

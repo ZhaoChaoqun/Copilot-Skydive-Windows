@@ -249,8 +249,16 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     public StreamThumbnailSample? GetLatestStreamThumbnail() =>
         CaptureService.GetLatestStreamThumbnailSample(CaptureService.TargetMonitorHandle);
 
+    public IReadOnlyList<StreamThumbnailSample> GetRecentStreamThumbnails(nint? targetDisplayHandle = null, double maxAgeSeconds = 0.6) =>
+        CaptureService.GetRecentStreamThumbnailSamples(targetDisplayHandle ?? CaptureService.TargetMonitorHandle, maxAgeSeconds);
+
     public ValueTask<StreamThumbnailSample?> SampleMotionThumbnailAsync(CancellationToken ct) =>
         CaptureService.SampleMotionThumbnailAsync(ct);
+
+    public bool HasPendingOverlayPublish => CaptureService.HasPendingOverlayPublish?.Invoke() == true;
+    public long CaptureDesktopRevision => CaptureService.DesktopRevision;
+    public Task<CapturedFrame> CaptureFreshVerificationFrameAsync(CancellationToken ct) =>
+        CaptureService.CaptureAfterInputAsync(ct);
 
     public uint GetLastInputTick() => Actions.GetLastInputTick();
     internal OwnWindowInput OwnInput => _mouseHookMonitor.OwnInput;
