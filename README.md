@@ -26,6 +26,10 @@
 
 ## 快速上手
 
+**v1.56 跨响应键盘焦点租约与退出快捷键封口（#165）**：
+- **跨响应键盘焦点租约**：一旦键盘输入发生焦点漂移、搜索框校验失败、部分/未知投递或语音保持期焦点变化，失焦状态将贯穿当前回合的后续续答，强制拦截后续 `text`、`Return`/`Enter` 与粘贴快捷键（`Ctrl+V` / `Shift+Insert`，含拆分持键），直至通过有效左键点击、`focus_window` 或重新验证的 `hotkey search` 显式恢复焦点；`text` 与 `Return` 跨两轮拆分时继续核对原输入控件。
+- **退出快捷键双阶段封口与强制新图**：识别 `Alt+F4` / `Ctrl+Q`（含拆分持键），拒绝重复或多键退出组合，在流式解析与执行双阶段截断尾随命令与 `stop`，清空焦点/搜索状态并强制捕获新整屏截图确认应用退出或保存对话框。
+
 **v1.55 临时桌面 `ink text1` 胶囊智能避让答案卡底板（#151）**：
 - **纯确定性避让求解器**：在 `Skydive.Core` `InkTextLayout.ResolvePlatterAvoidingText1Anchor` 实现与 macOS `#151` 对齐的多级避让（优先答案卡下方、触及任务栏 `MONITORINFO.rcWork` 时翻至上方、满高卡片退至右/左侧、垂直/侧边受限时在底/顶行探测水平相邻槽、最后按底板与障碍最小重叠兜底），自动绕开已提交的临时胶囊与浮动画布，避免多个回复胶囊叠压或误附着至白板。
 - **三路径统一同步与流式稳态**：流式预览、流式终稿与非流式直出 `ink text1` 在写入 `InkLayerEngine`、`DesktopCanvasWindow` 和背景对比度采样前统一求解锚点；生长中的流式胶囊保持同侧稳定不抖动，仅对匿名桌面临时胶囊生效（不影响普通 `label`、具名 `ink text1 id=...`、浮动画布或不同应用 PID 的标注）。
@@ -110,7 +114,7 @@
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
 1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
-2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.55.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.55.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
+2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.56.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.56.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。
    - 按 **`Ctrl+Alt+K`** 或点击 **Skydive** 输入文字任务（`Enter` 发送、`Shift+Enter` 换行，提交后自动还焦给上一个外部应用）。
@@ -143,6 +147,6 @@ dotnet run --project .\src\Skydive.Windows -c Release --no-build
 ### 发布自包含便携包（ARM64 / x64）
 
 ```powershell
-dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.55.0-win-arm64
-dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.55.0-win-x64
+dotnet publish .\src\Skydive.Windows -c Release -r win-arm64 --self-contained -o .\dist\publish-v1.56.0-win-arm64
+dotnet publish .\src\Skydive.Windows -c Release -r win-x64   --self-contained -o .\dist\publish-v1.56.0-win-x64
 ```

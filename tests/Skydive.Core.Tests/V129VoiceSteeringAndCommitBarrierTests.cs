@@ -45,6 +45,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await TestG5ScopedSurvivingHoldsAndMuteFocusDriftAsync(check);
         await TestG6FocusDriftDuringVoiceHoldAbortsCommitAsync(check);
         await TestTypedTargetContinuityAsync(check);
+        await TestV156KeyboardFocusLeaseAndQuitSealingAsync(check);
         await TestRound1P0P1HardeningRegressionsAsync(check);
         await TestRound3HardeningRegressionsAsync(check);
     }
@@ -1883,13 +1884,21 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 {
                     desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1084, 202, 9) };
                     return Task.FromResult("text Fresh\n");
+                },
+                (_, _) =>
+                {
+                    desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(1084, 202, 9) };
+                    return Task.FromResult("click\ntext Recovered\ndone\n");
                 });
             using var session = CreateSession(model, desktop, captureOnStart: true);
             await session.SubmitTurnAsync("Continue typing after navigation", false);
             nint lastField = boundary == "press return" ? 1081 : 1082;
+            // PR #165: drift revokes focus across responses so Round 3 bare `text Fresh` (at 1084) is blocked until Round 4 left-click (selecting 1082) recovers!
+            // When drift=false, Round 2 (lastField) & Round 3 (1084) succeed directly and Round 4 clicks (1082) + types `Recovered`.
+            nint?[] expectedTyped = drift ? [1082] : [lastField, 1084, 1082];
             check(desktop.ExecutedTools.Take(3).SequenceEqual(["hold", boundary == "click" ? "click" : "press", "release"]) &&
-                  typed.SequenceEqual(drift ? [1084] : [lastField, 1084]),
-                $"A held chord carries its verified field through {boundary} and release, not into a fresh unheld batch (drift={drift})");
+                  typed.SequenceEqual(expectedTyped),
+                $"A held chord carries its verified field through {boundary} and release, and drift enforces cross-response recovery (drift={drift}, typed={string.Join(',', typed)})");
         }
 
         foreach (bool split in new[] { false, true })
@@ -1967,6 +1976,105 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         var report = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
         check(!report.Completed && desktop.ExecutedTools.Count == 0,
             "v1.29 PR#120 G6: focus drift during voice hold aborts commit-risk Return even after benign ShortBurst release");
+    }
+
+    private static async Task TestV156KeyboardFocusLeaseAndQuitSealingAsync(Action<bool, string> check)
+    {
+        // 1. Classifier covers text, Return/Enter, Ctrl+V, split Ctrl+V, Shift+Insert, and Quit (Alt+F4 / Ctrl+Q, incl. split & repeat rejection).
+        bool classifierOk =
+            SessionCaptureCoordinator.RequiresKeyboardFocus(new TextAction("hi"), []) &&
+            SessionCaptureCoordinator.RequiresKeyboardFocus(new PressKeysAction("return"), []) &&
+            SessionCaptureCoordinator.RequiresKeyboardFocus(new HotkeyAction("ctrl+v"), []) &&
+            SessionCaptureCoordinator.RequiresKeyboardFocus(new PressKeysAction("v"), ["lctrl"]) &&
+            SessionCaptureCoordinator.RequiresKeyboardFocus(new HotkeyAction("shift+insert"), []) &&
+            SessionCaptureCoordinator.RequiresKeyboardFocus(new PressKeysAction("insert"), ["rshift"]) &&
+            !SessionCaptureCoordinator.RequiresKeyboardFocus(new PressKeysAction("escape"), []) &&
+            SessionCaptureCoordinator.IsQuitShortcut(new HotkeyAction("alt+f4"), [], out bool rep1) && !rep1 &&
+            SessionCaptureCoordinator.IsQuitShortcut(new PressKeysAction("f4"), ["lalt"], out bool rep2) && !rep2 &&
+            SessionCaptureCoordinator.IsQuitShortcut(new HotkeyAction("ctrl+q"), [], out bool rep3) && !rep3 &&
+            SessionCaptureCoordinator.IsQuitShortcut(new PressKeysAction("f4", Repeat: 2), ["lalt"], out bool rep4) && rep4;
+        check(classifierOk,
+            "v1.56 #165: keyboard focus, paste, and quit classifiers handle chords, split held modifiers, and repeated quit detection");
+
+        // 2. Cross-response KeyboardFocusLoss blocks text, Return, Ctrl+V, and right-click non-recovery, then recovers on left-click!
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = new LiveFocusIdentity(101, 1001, 1) with { KeyboardControl = new(2001, 101, 8) };
+            var model = new SteeringTestModel(
+                (_, _) =>
+                {
+                    // Drift window before Round 1 text so Round 1 loses focus!
+                    desktop.CurrentFocus = new LiveFocusIdentity(202, 2002, 1) with { KeyboardControl = new(3001, 202, 9) };
+                    return Task.FromResult("text Lost1\n");
+                },
+                (_, _) => Task.FromResult("hotkey ctrl+v\n"),
+                (_, _) => Task.FromResult("press return\n"),
+                (_, _) => Task.FromResult("click right\ntext StillBlocked\n"),
+                (_, _) => Task.FromResult("click\ntext RecoveredAfterLeftClick\ndone\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            var report = await session.SubmitTurnAsync("Type safely after drift", false);
+            bool blockedUntilLeftClick =
+                report.Completed &&
+                desktop.ExecutedTools.SequenceEqual(["click", "click", "text"]) &&
+                !desktop.ExecutedTools.Contains("hotkey") &&
+                !desktop.ExecutedTools.Contains("press");
+            check(blockedUntilLeftClick,
+                $"v1.56 #165: lost keyboard focus persists across responses blocking paste/Return/right-click until explicit left-click recovery (tools={string.Join(',', desktop.ExecutedTools)})");
+        }
+
+        // 3. Cross-response split `text` (Round 1) -> `press return` (Round 2): succeeds on same control, blocks on control drift!
+        foreach (bool driftBetweenRounds in new[] { false, true })
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            desktop.CurrentFocus = new LiveFocusIdentity(101, 1001, 1) with { KeyboardControl = new(4001, 101, 8) };
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("text Query\n"),
+                (_, _) =>
+                {
+                    if (driftBetweenRounds)
+                        desktop.CurrentFocus = desktop.CurrentFocus with { KeyboardControl = new(4002, 101, 8) };
+                    return Task.FromResult("press return\ndone\n");
+                },
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            await session.SubmitTurnAsync("Split text and return", false);
+            bool splitOk = driftBetweenRounds
+                ? desktop.ExecutedTools.SequenceEqual(["text"])
+                : desktop.ExecutedTools.SequenceEqual(["text", "press"]);
+            check(splitOk,
+                $"v1.56 #165: split text->Return across responses enforces original control identity (drift={driftBetweenRounds}, tools={string.Join(',', desktop.ExecutedTools)})");
+        }
+
+        // 4. Dual-stage Quit sealing: `hotkey alt+f4` seals trailing `text`/`done`, forces fresh observation, and rejects repeated quit!
+        {
+            var desktop = new SteeringTestDesktop { ObserverReady = true };
+            bool round2HadFreshFrame = false;
+            var model = new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey alt+f4\ntext ShouldNeverRun\ndone\n"),
+                (req, _) =>
+                {
+                    round2HadFreshFrame = req.Images.Count == 1;
+                    return Task.FromResult("done\n");
+                });
+            using var session = CreateSession(model, desktop, captureOnStart: true);
+            var report = await session.SubmitTurnAsync("Close window", false);
+            bool quitSealedOk = report.Completed &&
+                                report.StepsExecuted == 2 &&
+                                desktop.ExecutedTools.SequenceEqual(["hotkey"]) &&
+                                round2HadFreshFrame;
+
+            var desktop2 = new SteeringTestDesktop { ObserverReady = true };
+            desktop2.OnExecute = cmd => { if (cmd.Action is HoldAction h) desktop2.Held = [h.Target]; };
+            var model2 = new SteeringTestModel(
+                (_, _) => Task.FromResult("hold alt\npress f4 2\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session2 = CreateSession(model2, desktop2, captureOnStart: true);
+            await session2.SubmitTurnAsync("Reject repeated quit", false);
+            bool repeatQuitRejected = !desktop2.ExecutedTools.Contains("press");
+
+            check(quitSealedOk && repeatQuitRejected,
+                $"v1.56 #165: Alt+F4 seals trailing commands/done, forces fresh post-quit screenshot, and rejects repeated quit (steps={report.StepsExecuted}, tools={string.Join(',', desktop.ExecutedTools)}, repBlocked={repeatQuitRejected})");
+        }
     }
 
     private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)
