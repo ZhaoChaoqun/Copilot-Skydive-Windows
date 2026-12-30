@@ -205,12 +205,12 @@ public sealed partial class AgentSession
         string goalText = uncommittedRequest is not null
             ? $"Original user request:\n{uncommittedRequest}"
             : $"Active goal (context only): \"{SkydiveWireProtocol.SanitizeGoalContext(goal, maxLength: 320)}\"";
-        string ledger = includesVoice ? string.Empty : "\n" + turn.EffectLedger.BuildSummary();
+        // [EffectLedger] is rendered once in the unified Tier-2 TurnHeader (no duplicate injection here).
         return $"[User input interruption] NACK user-input scope={fence.Scope.ToString().ToLowerInvariant()} revision={fence.Revision} " +
             FormattableString.Invariant($"since={fence.Since:F6} latest={fence.PictureRequiredAfter:F6} picture={capturedAt:F6}\n") +
             goalText + "\n" +
             "The user took control. The previous plan was stopped and all held input released. Re-evaluate the attached fresh screen. " +
             "Do not replay the previous sequence, repeat a submission, or assume an unknown effect succeeded. " +
-            "If the user finished the task, stop." + ledger;
+            "If the user finished the task, stop.";
     }
 }

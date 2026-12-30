@@ -1835,6 +1835,17 @@ public sealed partial class AgentSession
         string trimmedForAdmission = text.Trim();
         if (trimmedForAdmission.Length > 0 && !alreadyResolvedOrCancelledForAdmission)
         {
+            // PR #190 P0: Synchronously hard-revoke ExecutionPermit on BrakeOnly / BrakeAndSteer Finals
+            // BEFORE awaiting 40 ms speaker admission so queued Enter/Send can NEVER fire during admission!
+            _ = TryPreflightSyncBrakeRevoke(
+                trimmedForAdmission,
+                utteranceMetrics,
+                normalizedItemId,
+                normalizedItemId,
+                EffectiveEntryStillValid,
+                expectedTurnEpoch: initialRouteEpoch,
+                isPartial: false);
+
             if (!TryClaimUtteranceForVoiceAdmission(normalizedItemId))
                 return null;
             VoiceAdmissionEvaluationOutcome admission = await EvaluateVoiceAdmissionForFinalAsync(
@@ -1849,9 +1860,10 @@ public sealed partial class AgentSession
 
             if (!admission.ShouldProceed && !admission.BypassAsTerminal)
             {
-                // Preserve the original brakedTurnEpoch if this Final matched an earlier PartialBrake so a late
-                // revised Final can NEVER revoke a newer replacement turn or wipe its deferred chain!
+                // Preserve the original brakedTurnEpoch if this Final matched an earlier PartialBrake or Final preflight
+                // revoke so a late revised Final can NEVER revoke a newer replacement turn or wipe its deferred chain!
                 bool matchedPartialBrake = MatchPartialBrake(normalizedItemId, normalizedItemId, consume: true, out long partialBrakedEpoch);
+                bool matchedPreflightBrake = TryConsumePreflightFinalBrake(normalizedItemId, out long preflightBrakedEpoch);
 
                 bool matchesForeground = false;
                 bool ownsForegroundWatchdog = false;
@@ -1859,10 +1871,13 @@ public sealed partial class AgentSession
                 bool mutedNow = false;
                 bool epochStillMatches = false;
                 ulong postDetachWatchdogGen = initialWatchdogGen;
-                long targetBrakeEpoch = matchedPartialBrake ? partialBrakedEpoch : initialRouteEpoch;
+                long targetBrakeEpoch = matchedPartialBrake
+                    ? partialBrakedEpoch
+                    : matchedPreflightBrake ? preflightBrakedEpoch : initialRouteEpoch;
                 CancellationTokenSource? suppressedWatchdog = null;
                 List<string>? retiredForBrake = null;
 
+                bool effectiveBrakeOnly = admission.BrakeOnly || matchedPreflightBrake;
                 // Evaluate foreground ownership, watchdog detachment, AND compound-brake predecessor retirement
                 // atomically in ONE single _voiceStateGate (-> _turnControlGate) critical section so no successor
                 // B/C can interleave between foreground ownership check and RetireThroughDecisionBrakeLocked!
@@ -1892,7 +1907,7 @@ public sealed partial class AgentSession
                     activeVoiceNow = _voiceSessionActive;
                     mutedNow = _voiceMuted;
 
-                    if (admission.BrakeOnly)
+                    if (effectiveBrakeOnly)
                     {
                         lock (_turnControlGate)
                         {
@@ -1939,7 +1954,7 @@ public sealed partial class AgentSession
                 // Compound urgent brake from a suppressed non-owner (e.g. "别发，改给玉林"):
                 // predecessor retirement already happened atomically above; now brake active turn or reset HUD
                 // strictly when this utterance still owns postDetachWatchdogGen and TurnEpoch == targetBrakeEpoch!
-                if (admission.BrakeOnly)
+                if (effectiveBrakeOnly)
                 {
                     if (retiredForBrake is { Count: > 0 })
                     {
@@ -2087,6 +2102,11 @@ public sealed partial class AgentSession
                             voiceUtteranceId: normalizedItemId,
                             allowCompoundRedirect: true,
                             entryStillValid: RevisedEntryStillValid).ConfigureAwait(false);
+                    }
+                    else if (route.Kind == VoiceRouteDecisionKind.Brake)
+                    {
+                        await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: brakedTurnEpoch).ConfigureAwait(false);
+                        return null;
                     }
                 }
                 else
@@ -2504,28 +2524,31 @@ public sealed partial class AgentSession
                 {
                     ClearPendingVoiceAdmissionForUid(normalizedItemId ?? immutableTelemetryUid);
                     ClearPrefetchedFrame();
-                    var ignoreFields = new Dictionary<string, object?>
-                    {
-                        ["reason"] = route.IgnoreReason ?? "ignored",
-                        ["text_len"] = finalPrompt.Length
-                    };
-                    if (utteranceMetrics is { } m)
-                    {
-                        ignoreFields["peak_rms"] = Math.Round(m.PeakRms, 4);
-                        ignoreFields["mean_rms"] = Math.Round(m.MeanRms, 4);
-                        ignoreFields["duration_ms"] = Math.Round(m.SpeechDurationMs, 1);
-                    }
+                    LiveSpeakerHint ignoredSpeaker = IsActiveSpeakerAdmissionEnabled
+                        ? _speakerAudioTap.GetLiveSpeakerHint(normalizedItemId ?? immutableTelemetryUid)
+                        : LiveSpeakerHint.Unknown;
+                    var ignoreFields = VoiceTelemetryPrivacy.BuildBargeInIgnoredFields(
+                        finalPrompt,
+                        route.IgnoreReason ?? "ignored",
+                        utteranceMetrics,
+                        ignoredSpeaker,
+                        _telemetry.KeepText);
                     _telemetry.RecordEvent("voice.barge_in_ignored", Snapshot.TurnId, ignoreFields);
                     ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
+                    if (TryConsumePreflightFinalBrake(normalizedItemId ?? immutableTelemetryUid, out long preflightBrakedEpoch))
+                        await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: preflightBrakedEpoch).ConfigureAwait(false);
                     return null;
                 }
 
                 case VoiceRouteDecisionKind.Brake:
                 {
                     ClearPendingVoiceAdmissionForUid(normalizedItemId ?? immutableTelemetryUid);
+                    long brakeTargetEpoch = TryConsumePreflightFinalBrake(normalizedItemId ?? immutableTelemetryUid, out long preflightEpoch)
+                        ? preflightEpoch
+                        : initialRouteEpoch;
                     // PR #120 Round-1 P0 #1 + PR #129 R3/R4 P1 #1: Re-verify BOTH voice generation AND frozen
-                    // initialRouteEpoch inside _turnControlGate so a stale Final can NEVER brake a newer turn!
-                    long? brakingEpoch = RevokePermitAndDetachBrakingHold(normalizedItemId ?? immutableTelemetryUid, EffectiveEntryStillValid, expectedTurnEpoch: initialRouteEpoch);
+                    // brakeTargetEpoch inside _turnControlGate so a stale Final can NEVER brake a newer turn!
+                    long? brakingEpoch = RevokePermitAndDetachBrakingHold(normalizedItemId ?? immutableTelemetryUid, EffectiveEntryStillValid, expectedTurnEpoch: brakeTargetEpoch);
                     if (brakingEpoch is { } validEpoch)
                         await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: validEpoch).ConfigureAwait(false);
                     return null;
@@ -2533,6 +2556,7 @@ public sealed partial class AgentSession
 
                 case VoiceRouteDecisionKind.Steer:
                 {
+                    _ = TryConsumePreflightFinalBrake(normalizedItemId ?? immutableTelemetryUid, out _);
                     // Yield the active plan FIRST so releasing the hold can never race a queued commit-risk action!
                     // Keep raw user text separate from [Voice admission] metadata so VoiceRouter.ClassifySteering,
                     // coalescing, and HUD feedback always see pure user text!

@@ -813,6 +813,7 @@ public readonly record struct CancelActiveInkOutcome(bool HadActiveGesture, bool
 public interface ITelemetrySink
 {
     string? TelemetryDirectory { get; }
+    bool KeepText => false;
     void RecordEvent(string eventType, int turn, IReadOnlyDictionary<string, object?>? fields = null);
     string? SaveFrame(int turn, int step, string tag, byte[] jpeg);
     string? GenerateHtmlReport();
@@ -1133,7 +1134,8 @@ public interface IWireProtocol
         string? voiceAdmissionHeader = null,
         double? displayPointsPerPixel = null,
         CursorSpeedPreset? cursorSpeedPreset = null,
-        string? visibleOverlaysSummary = null) => string.Empty;
+        string? visibleOverlaysSummary = null,
+        string? effectLedgerBlock = null) => string.Empty;
     string FormatWireResults(
         IReadOnlyList<WireLineResult> results,
         bool hasScreenshot,

@@ -433,7 +433,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? voiceAdmissionHeader = null,
         double? displayPointsPerPixel = null,
         CursorSpeedPreset? cursorSpeedPreset = null,
-        string? visibleOverlaysSummary = null)
+        string? visibleOverlaysSummary = null,
+        string? effectLedgerBlock = null)
     {
         var local = nowUtc.ToLocalTime();
         var sb = new StringBuilder(384);
@@ -479,6 +480,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             : "Held inputs: none");
         if (!string.IsNullOrWhiteSpace(interruptedActionsSummary))
             sb.AppendLine($"Prior actions: {interruptedActionsSummary.Trim()}");
+        if (!string.IsNullOrWhiteSpace(effectLedgerBlock))
+            sb.AppendLine(effectLedgerBlock.Trim());
         if (!string.IsNullOrWhiteSpace(interruptedDrawingSummary))
             sb.AppendLine($"Interrupted drawing: {interruptedDrawingSummary.Trim()}");
         if (!string.IsNullOrWhiteSpace(userClearedAnnotationsNotice))

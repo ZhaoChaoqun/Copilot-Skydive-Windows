@@ -1178,6 +1178,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
     private double _lastLiveEvalAtMonotonic = double.NegativeInfinity;
     private ulong _activeLiveEvalToken;
     private bool _liveEvalInFlight;
+    private int _liveSlidingWindowEnabledRaw;
     private CancellationTokenSource? _liveEvalCts;
     private Task? _liveEvalTask;
     private bool _disposed;
@@ -1199,7 +1200,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         _profileStore = profileStore ?? throw new ArgumentNullException(nameof(profileStore));
         _proximityEstimator = proximityEstimator ?? new AcousticProximityEstimator();
         DualRailEnabled = dualRailEnabled;
-        LiveSlidingWindowEnabled = liveSlidingWindowEnabled;
+        _liveSlidingWindowEnabledRaw = liveSlidingWindowEnabled ? 1 : 0;
         LiveWindowMinDurationMs = double.IsFinite(liveWindowMinDurationMs) && liveWindowMinDurationMs >= 0.0
             ? liveWindowMinDurationMs
             : DefaultLiveWindowMinDurationMs;
@@ -1217,10 +1218,40 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
     }
 
     public bool DualRailEnabled { get; }
-    public bool LiveSlidingWindowEnabled { get; }
+    public bool LiveSlidingWindowEnabled => Volatile.Read(ref _liveSlidingWindowEnabledRaw) != 0;
     public double LiveWindowMinDurationMs { get; }
     public double LiveWindowRefreshIntervalSeconds { get; }
     public double PcmRetentionTtlSeconds { get; }
+
+    /// <summary>
+    /// Dynamically toggles live sliding-window CAM++ evaluation (e.g. runtime Active &lt;-&gt; Shadow/Off switch).
+    /// When disabled, synchronously bumps the monotonic token, clears cached live hints, and cancels any
+    /// in-flight live evaluation strictly OUTSIDE <c>_stateLock</c> while preserving sentence-end scoring.
+    /// </summary>
+    public void SetLiveSlidingWindowEnabled(bool enabled)
+    {
+        int next = enabled ? 1 : 0;
+        int prev = Interlocked.Exchange(ref _liveSlidingWindowEnabledRaw, next);
+        if (prev == next || enabled)
+            return;
+
+        CancellationTokenSource? ctsToCancel;
+        lock (_stateLock)
+        {
+            _activeLiveEvalToken = unchecked(_activeLiveEvalToken + 1);
+            _liveEvalInFlight = false;
+            ctsToCancel = _liveEvalCts;
+            _liveEvalCts = null;
+            _liveEvalTask = null;
+            _liveSpeakerByUtteranceId.Clear();
+            _liveSpeakerOrder.Clear();
+            _lastLiveEvalAtMonotonic = double.NegativeInfinity;
+        }
+        if (ctsToCancel is not null)
+        {
+            try { ctsToCancel.Cancel(); } catch { }
+        }
+    }
 
     public ulong CurrentSessionGeneration
     {
@@ -1692,8 +1723,10 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         if (data is null || data.Length == 0)
             return;
 
-        double now = _nowProvider();
-        bool hasAnyPrototypes = LiveSlidingWindowEnabled && _engine.IsAvailable && _profileStore.HasAnyPrototypes;
+        // Zero overhead in Shadow/Off: skip clock read and prototype store probe completely when disabled!
+        bool liveEnabled = LiveSlidingWindowEnabled;
+        bool hasAnyPrototypes = liveEnabled && _engine.IsAvailable && _profileStore.HasAnyPrototypes;
+        double now = hasAnyPrototypes ? _nowProvider() : double.NaN;
 
         bool routeChanged = false;
         bool isSpeech;

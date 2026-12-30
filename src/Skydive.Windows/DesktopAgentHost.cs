@@ -1110,6 +1110,16 @@ public sealed class DesktopAgentHost : IDisposable
             }
 
             string finalTranscript = (transcript ?? string.Empty).Trim();
+            // PR #190 P0: Synchronously hard-revoke ExecutionPermit on BrakeOnly / BrakeAndSteer Finals
+            // BEFORE Task.Run scheduling so queued Enter/Send can NEVER fire during thread-pool dispatch!
+            _ = session.TryPreflightSyncBrakeRevoke(
+                finalTranscript,
+                metrics,
+                resolvedUtteranceId,
+                itemId,
+                entryStillValid: () => _voiceForwardingGate.IsCurrent(generation) && ActionGate.HasInteractiveDesktop(),
+                isPartial: false);
+
             _ = Task.Run(async () =>
             {
                 try
@@ -1815,7 +1825,8 @@ public sealed class DesktopAgentHost : IDisposable
                 _speakerProfileStore,
                 dualRailEnabled: dualRailEnabled,
                 deviceBucketProvider: () => _audioEngine?.ActiveDeviceBucket ?? AudioDeviceBucket.Unknown,
-                routeEpochProvider: () => _audioEngine?.ActiveRouteEpoch ?? 0UL);
+                    routeEpochProvider: () => _audioEngine?.ActiveRouteEpoch ?? 0UL,
+                    liveSlidingWindowEnabled: speakerAdmissionMode == SpeakerAdmissionRuntimeMode.Active);
             _dualRailClient ??= new DualRailDiarizationClient(
                 DualRailDiarizationConfiguration.FromEnv(),
                 connection: _connection,

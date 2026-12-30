@@ -391,9 +391,13 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             check(report.Completed && attempts == 2 && desktop.ExecutedTools.Count == 1 && desktop.HandoffCaptures == 5 &&
                   handoff is { IsContinuation: true, Images.Count: 1 } && handoff.Images[0].Jpeg[2] == 5 &&
                   handoff.UserText.Contains("NACK user-input scope=click") &&
-                  handoff.UserText.Contains("Test partial dispatch") && handoff.UserText.Contains("Confirmed executed (1)") &&
-                  handoff.UserText.Contains("Dispatched outcome unknown (inspect fresh screen before acting): text HELLO") &&
-                  handoff.UserText.Contains("Cancelled/unexecuted: 2") && input.Current is null,
+                  handoff.UserText.Contains("Test partial dispatch") &&
+                  handoff.UserText.Contains("[EffectLedger]") &&
+                  handoff.UserText.Contains("press a: succeeded") &&
+                  handoff.UserText.Contains("text HELLO: interrupted") &&
+                  handoff.UserText.Contains("press return: skipped") &&
+                  handoff.UserText.Contains("click left: skipped") &&
+                  handoff.UserText.Contains(EffectLedger.ContinuationLedgerNote) && input.Current is null,
                 $"Only the last fresh image goes to a new generation with the confirmed prefix, uncertain text and cancelled tail ({report.StopReason}, captures={desktop.HandoffCaptures})");
         }
 
@@ -1359,11 +1363,12 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await step2Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
         long epochBeforeSteer = session.TurnEpoch;
 
-        // Spoken steering arrives while step 2 is in flight -> yields step 2, preserves epoch & EffectLedger!
+        // Spoken non-brake cooperative steering arrives while step 2 is in flight -> yields step 2, preserves epoch & EffectLedger!
+        // (Compound "别发..." brakes now synchronously hard-revoke ExecutionPermit before admission per PR #190 P0, covered in V178.)
         session.OnVoiceSpeechStarted("u301");
         session.OnVoiceSpeechStopped(itemId: "u301");
         var steerMetrics = new SpeechUtteranceMetrics(0.035, 0.020, 500, 25);
-        var steerRes = await session.HandleVoiceFinalTranscriptAsync("别发给Bob，改成发给玉林", steerMetrics, "u301");
+        var steerRes = await session.HandleVoiceFinalTranscriptAsync("改成发给玉林", steerMetrics, "u301");
         var report = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
 
         var prompts = observedPrompts.ToArray();
@@ -1375,7 +1380,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
               steeringPrompt.Contains("Update: voice_steering", StringComparison.Ordinal) &&
               steeringPrompt.Contains("Latest user request:", StringComparison.Ordinal) &&
               !steeringPrompt.Contains("Ignore any unexecuted", StringComparison.Ordinal) &&
-              steeringPrompt.Contains("别发给Bob，改成发给玉林", StringComparison.Ordinal) &&
+              steeringPrompt.Contains("改成发给玉林", StringComparison.Ordinal) &&
               !desktop.ExecutedTools.Contains("press"),
             $"v1.29 PR#120 G3: cooperative steering yields stepCts inside same turn/epoch, injects [EffectLedger]+Update: voice_steering, and skips old plan tail");
     }

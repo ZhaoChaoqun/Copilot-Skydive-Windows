@@ -19,6 +19,7 @@ public sealed partial class AgentSession
     private readonly SpeakerProfileStore _speakerProfileStore;
     private readonly VoiceAdmissionPolicy _voiceAdmissionPolicy;
     private readonly RecentAmbientBuffer _recentAmbientBuffer;
+    private readonly RouterRecentAmbientBuffer _routerRecentAmbientBuffer;
     private readonly VoiceSpeakerAudioTap _speakerAudioTap;
     private readonly DualRailDiarizationClient _dualRailClient;
     private readonly ActiveCallHintDetector _activeCallHintDetector;
@@ -42,6 +43,7 @@ public sealed partial class AgentSession
     public SpeakerProfileStore SpeakerProfileStore => _speakerProfileStore;
     public VoiceAdmissionPolicy VoiceAdmissionPolicy => _voiceAdmissionPolicy;
     public RecentAmbientBuffer RecentAmbientBuffer => _recentAmbientBuffer;
+    public RouterRecentAmbientBuffer RouterRecentAmbientBuffer => _routerRecentAmbientBuffer;
     public VoiceSpeakerAudioTap SpeakerAudioTap => _speakerAudioTap;
     public DualRailDiarizationClient DualRailDiarizationClient => _dualRailClient;
     public ActiveCallHintDetector ActiveCallHintDetector => _activeCallHintDetector;
@@ -56,7 +58,21 @@ public sealed partial class AgentSession
     public SpeakerAdmissionRuntimeMode SpeakerAdmissionMode
     {
         get => (SpeakerAdmissionRuntimeMode)Volatile.Read(ref _speakerAdmissionModeRaw);
-        set => Volatile.Write(ref _speakerAdmissionModeRaw, (int)value);
+        set
+        {
+            int next = (int)value;
+            int prev = Interlocked.Exchange(ref _speakerAdmissionModeRaw, next);
+            if (prev == next)
+                return;
+
+            // Mode switch atomically advances voice admission epoch, clears volatile ambient buffers,
+            // cancels in-flight admission/sliding-window evaluations outside locks, and syncs prompt options!
+            _ = AdvanceVoiceAdmissionEpoch(out CancellationTokenSource prevCts);
+            try { prevCts.Cancel(); } catch { }
+            try { prevCts.Dispose(); } catch { }
+            _speakerAudioTap.SetLiveSlidingWindowEnabled(value == SpeakerAdmissionRuntimeMode.Active);
+            _model.SyncSystemPromptOptions(_replyActionOrder, value == SpeakerAdmissionRuntimeMode.Active);
+        }
     }
 
     internal bool IsActiveSpeakerAdmissionEnabled =>
@@ -70,6 +86,7 @@ public sealed partial class AgentSession
             previousCts = _admissionEpochCts;
             _admissionEpochCts = new CancellationTokenSource();
             _recentAmbientBuffer.Clear();
+            _routerRecentAmbientBuffer.Clear();
             _pendingVoiceAdmissionByUid.Clear();
             _pendingVoiceAdmissionUidOrder.Clear();
             _claimedVoiceAdmissionUids.Clear();
@@ -509,13 +526,18 @@ public sealed partial class AgentSession
             bool brakeOnly = VoiceAdmissionPolicy.HasUrgentBrakePrefix(finalPrompt);
             if (!admissionEpochInvalidated && !brakeOnly && decision.AmbientEntry is { } entry)
             {
-                // Atomically verify admission epoch & non-clearing state under _voiceAdmissionGate so
-                // ClearSpeakerProfiles / ResetVoiceAdmissionState can NEVER race and retain stale ambient!
+                // Atomically verify admission epoch, Active mode, and non-clearing state under _voiceAdmissionGate
+                // so ClearSpeakerProfiles / ResetVoiceAdmissionState / mode switch can NEVER retain stale ambient!
                 lock (_voiceAdmissionGate)
                 {
                     if (_voiceAdmissionEpoch == capturedAdmissionEpoch &&
+                        IsActiveSpeakerAdmissionEnabled &&
                         Volatile.Read(ref _enrollmentPausedForClear) == 0)
                     {
+                        LiveSpeakerHint ambientSpeaker = entry.SpeakerTag == "owner"
+                            ? LiveSpeakerHint.Owner
+                            : entry.IsNonOwner ? LiveSpeakerHint.Other : LiveSpeakerHint.Unknown;
+                        _routerRecentAmbientBuffer.Append(entry.Text, ambientSpeaker, nowMono, utteranceId);
                         _recentAmbientBuffer.Append(entry, nowMono);
                     }
                 }
@@ -573,7 +595,6 @@ public sealed partial class AgentSession
         PendingVoiceAdmissionContext? ctx = null;
         long currentEpoch;
         double nowMono = _monotonicNowProvider();
-        IReadOnlyList<AmbientUtteranceEntry> initialEntries = [];
         lock (_voiceAdmissionGate)
         {
             currentEpoch = _voiceAdmissionEpoch;
@@ -613,12 +634,9 @@ public sealed partial class AgentSession
                         _pendingVoiceAdmissionByUid.Remove(linUid);
                 }
             }
-
-            if (ctx is not null && ctx.AdmissionEpoch == currentEpoch)
-                initialEntries = _recentAmbientBuffer.GetActiveEntries(nowMono);
         }
 
-        if (ctx is null || ctx.AdmissionEpoch != currentEpoch)
+        if (ctx is null || ctx.AdmissionEpoch != currentEpoch || !IsActiveSpeakerAdmissionEnabled)
             return (null, null);
 
         string voiceAdmissionOnly = VoiceAdmissionPolicy.FormatTier2Header(
@@ -626,23 +644,29 @@ public sealed partial class AgentSession
             recentAmbient: [],
             ctx.Mode,
             nowMono,
-            _recentAmbientBuffer.TtlSeconds);
+            _routerRecentAmbientBuffer.TtlSeconds);
 
+        // Always attach the dynamic send-time provider when SpeakerAdmissionMode == Active (even when initially empty!)
+        // so ambient utterances arriving before send/retry are observed dynamically, and re-verify Active + epoch + TTL
+        // on EVERY send and retry without leaking stale ambient into Tier-1 or across mode/clear boundaries!
         long expectedEpoch = ctx.AdmissionEpoch;
-        Func<string?>? ephemeralProvider = initialEntries.Count == 0
-            ? null
-            : () =>
+        Func<string?>? ephemeralProvider = () =>
+        {
+            if (!IsActiveSpeakerAdmissionEnabled)
+                return null;
+            double liveNow = _monotonicNowProvider();
+            lock (_voiceAdmissionGate)
             {
-                double liveNow = _monotonicNowProvider();
-                IReadOnlyList<AmbientUtteranceEntry> liveEntries;
-                lock (_voiceAdmissionGate)
-                {
-                    if (_voiceAdmissionEpoch != expectedEpoch)
-                        return null;
-                    liveEntries = _recentAmbientBuffer.GetActiveEntries(liveNow);
-                }
-                return RecentAmbientBuffer.FormatTier2Section(liveEntries, liveNow, _recentAmbientBuffer.TtlSeconds);
-            };
+                if (_voiceAdmissionEpoch != expectedEpoch || !IsActiveSpeakerAdmissionEnabled)
+                    return null;
+                string? routerBlock = _routerRecentAmbientBuffer.FormatTier2Block(liveNow);
+                if (routerBlock is not null)
+                    return routerBlock;
+                // Legacy test compatibility when callers append directly to RecentAmbientBuffer without RouterRecentAmbientBuffer.
+                IReadOnlyList<AmbientUtteranceEntry> legacyEntries = _recentAmbientBuffer.GetActiveEntries(liveNow);
+                return RecentAmbientBuffer.FormatTier2Section(legacyEntries, liveNow, _recentAmbientBuffer.TtlSeconds);
+            }
+        };
 
         return (voiceAdmissionOnly, ephemeralProvider);
     }

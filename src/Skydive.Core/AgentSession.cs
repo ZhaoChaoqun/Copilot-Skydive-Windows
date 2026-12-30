@@ -180,6 +180,8 @@ public sealed partial class AgentSession : IDisposable
     private bool _desktopControlEnabled;
     private bool _disposed;
     private string? _lastInterruptedActionSummary;
+    private readonly LateReceiptEpochRouter _lateReceiptRouter = new();
+    internal LateReceiptEpochRouter LateReceiptRouterForTesting => _lateReceiptRouter;
     private int _lastSyncedPictureWidth;
     private int _lastSyncedPictureHeight;
     private double? _lastSyncedPointsPerPixel;
@@ -504,6 +506,7 @@ public sealed partial class AgentSession : IDisposable
             loadFromDisk: false);
         _voiceAdmissionPolicy = voiceAdmissionPolicy ?? new VoiceAdmissionPolicy();
         _recentAmbientBuffer = recentAmbientBuffer ?? new RecentAmbientBuffer(nowProvider: _monotonicNowProvider);
+        _routerRecentAmbientBuffer = new RouterRecentAmbientBuffer(clock: _monotonicNowProvider);
         _activeCallHintDetector = activeCallHintDetector ?? new ActiveCallHintDetector();
         if (speakerAudioTap is not null)
         {
@@ -516,7 +519,8 @@ public sealed partial class AgentSession : IDisposable
                 _speakerEmbeddingEngine,
                 _speakerProfileStore,
                 dualRailEnabled: _options.DualRailDiarizationEnabled,
-                nowProvider: _monotonicNowProvider);
+                nowProvider: _monotonicNowProvider,
+                liveSlidingWindowEnabled: resolvedAdmissionMode == SpeakerAdmissionRuntimeMode.Active);
             _ownsSpeakerTap = true;
         }
         if (dualRailDiarizationClient is not null)
@@ -2263,6 +2267,11 @@ public sealed partial class AgentSession : IDisposable
                 _holdFocusBaseline = null;
             }
             _activeTurn = currentTurn;
+            // Atomically migrate any retained post-stop receipt epochs to Active for this newly admitted turn,
+            // and register previous turn's ledger on preemption so late receipts survive redirect -> stop -> run!
+            if (previousTurn is not null)
+                _lateReceiptRouter.RegisterEpoch(previousTurn.Epoch, LateReceiptTarget.ActiveEffectLedger, previousTurn.EffectLedger);
+            _lateReceiptRouter.MigrateTargets(LateReceiptTarget.RetainedPostStopLedger, LateReceiptTarget.ActiveEffectLedger);
             // PR #120 Round-3 P1: Initialize active turn trajectory atomically under `_turnControlGate -> _memoryGate`
             // right alongside `_activeTurn` so an exiting older turn's CompleteTurn can NEVER record or wipe it!
             lock (_memoryGate)
@@ -3158,7 +3167,7 @@ public sealed partial class AgentSession : IDisposable
                         var sbSteer = new StringBuilder(nextUserText.Length + steeringRequest.Length + 512);
                         if (!string.IsNullOrWhiteSpace(nextUserText))
                             sbSteer.AppendLine(nextUserText);
-                        sbSteer.AppendLine(currentTurn.EffectLedger.BuildSummary());
+                        // [EffectLedger] is rendered once via the unified Tier-2 TurnHeader below (no duplicate injection).
                         sbSteer.AppendLine("Update: voice_steering");
                         if (steeringInterruptedDrawing is null && !string.IsNullOrWhiteSpace(priorGoal))
                         {
@@ -3279,6 +3288,17 @@ public sealed partial class AgentSession : IDisposable
                         step == 0 && !isContinuation && fromVoice
                             ? PrepareVoiceAdmissionForTurn(voiceUtteranceId, consume: true, lineageUtteranceIds: turnUtteranceIds)
                             : (deliveredSteeringAdmissionHeader, deliveredSteeringAmbientProvider);
+                    // Unified Tier-2 4-state [EffectLedger] block across continuation, post-stop lazy sync,
+                    // physical-yield handoff, and voice-steering turns (rendered once per turn, never duplicated!).
+                    bool needsLedgerForHandoffOrSteer = deliveredSteeringItems.Count > 0 || handoff is not null;
+                    string? stepEffectLedgerBlock =
+                        (isContinuation || step > 0 || needsLedgerForHandoffOrSteer || _lateReceiptRouter.TrackedCount > 0)
+                            ? _lateReceiptRouter.RenderTier2Block(currentTurn.EffectLedger, LateReceiptTarget.ActiveEffectLedger)
+                            : null;
+                    if (stepEffectLedgerBlock is null && needsLedgerForHandoffOrSteer)
+                        stepEffectLedgerBlock = currentTurn.EffectLedger.BuildSummary();
+                    if (step == 0 && !isContinuation && !needsLedgerForHandoffOrSteer && stepEffectLedgerBlock is not null)
+                        _lateReceiptRouter.ClearTarget(LateReceiptTarget.ActiveEffectLedger);
                     string turnHeader = _wire.BuildTurnHeader(
                         _clock(),
                         _sessionClock.Elapsed.TotalSeconds,
@@ -3299,7 +3319,8 @@ public sealed partial class AgentSession : IDisposable
                         voiceAdmissionHeader: stepVoiceAdmissionHeader,
                         displayPointsPerPixel: ResolveDisplayPointsPerPixelForTier2(activeFrame),
                         cursorSpeedPreset: _desktop.CursorSpeed,
-                        visibleOverlaysSummary: _overlayProjector.DescribeVisibleOverlays());
+                        visibleOverlaysSummary: _overlayProjector.DescribeVisibleOverlays(),
+                        effectLedgerBlock: stepEffectLedgerBlock);
                     string? stepInitialFrameSummary = step == 0 && !isContinuation ? initialFrameSummaryForStep0 : null;
                     initialFrameSummaryForStep0 = null;
                     string headerWithFrame = string.IsNullOrWhiteSpace(stepInitialFrameSummary)
@@ -8404,6 +8425,8 @@ public sealed partial class AgentSession : IDisposable
                 permitWaiters = active.Permit.RevokeDetachingWaiters();
                 stepCtsToCancel = active.StepCts;
                 _ = HandleInterruptedExternalActionsIfNeeded(active);
+                _lateReceiptRouter.MigrateTargets(LateReceiptTarget.ActiveEffectLedger, LateReceiptTarget.RetainedPostStopLedger);
+                _lateReceiptRouter.RegisterEpoch(active.Epoch, LateReceiptTarget.RetainedPostStopLedger, active.EffectLedger);
                 RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
                 _activeTurn = null;
             }
@@ -8545,6 +8568,11 @@ public sealed partial class AgentSession : IDisposable
             holdWaiter = DetachContinuationHoldWaiterLocked(active, clearFollowUpUids: true);
             stepCtsToCancel = active?.StepCts;
             _ = HandleInterruptedExternalActionsIfNeeded(active);
+            if (active is not null)
+            {
+                _lateReceiptRouter.MigrateTargets(LateReceiptTarget.ActiveEffectLedger, LateReceiptTarget.RetainedPostStopLedger);
+                _lateReceiptRouter.RegisterEpoch(active.Epoch, LateReceiptTarget.RetainedPostStopLedger, active.EffectLedger);
+            }
             promotedToCancel = _activePromotedSpeculativeId;
             _activePromotedSpeculativeId = null;
             if (active is not null)
@@ -8735,6 +8763,7 @@ public sealed partial class AgentSession : IDisposable
         lock (_turnControlGate)
         {
             _lastInterruptedActionSummary = null;
+            _lateReceiptRouter.Clear();
             _holdFocusBaseline = null;
             _focusDriftedDuringVoiceHold = false;
         }
@@ -8785,6 +8814,8 @@ public sealed partial class AgentSession : IDisposable
             return;
 
         _disposed = true;
+        _lateReceiptRouter.Clear();
+        _routerRecentAmbientBuffer.Clear();
         _model.RateLimitRetryScheduled -= OnModelRateLimitRetryScheduled;
         _cloudDecision?.Dispose();
         ResetVoiceAdmissionState(resetSessionClusters: true);
