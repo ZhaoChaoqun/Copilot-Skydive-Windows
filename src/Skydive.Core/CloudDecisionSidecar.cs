@@ -592,13 +592,17 @@ public sealed class CloudDecisionSidecar : IDisposable
         {
             Sample sample;
             double wait;
+            CancellationToken shutdownToken;
             lock (_gate)
             {
-                if (_disposed || _pending is null)
+                if (_disposed || _pending is null || _cloudRouteFlightToken.HasValue)
                 {
+                    // Event-driven handoff: if RouteViaCloudSystemOneAsync holds the physical flight,
+                    // preserve _pending intact and let ReleaseFlightIfOwned re-wake DrainAsync!
                     _draining = false;
                     return;
                 }
+                shutdownToken = _shutdown.Token;
                 sample = _pending;
                 wait = _lastPostMs + _cadenceMs - _nowMs();
                 if (wait <= 0)
@@ -607,16 +611,16 @@ public sealed class CloudDecisionSidecar : IDisposable
             try
             {
                 if (wait > 0)
-                    await Task.Delay((int)Math.Ceiling(wait), _shutdown.Token).ConfigureAwait(false);
+                    await Task.Delay((int)Math.Ceiling(wait), shutdownToken).ConfigureAwait(false);
                 else if (HasMeaningfulChange(sample.Chain.LastScored, sample.Text))
                 {
                     if (_backend == DecisionBackend.Local)
-                        await ScoreLocalAsync(sample, _shutdown.Token).ConfigureAwait(false);
+                        await ScoreLocalAsync(sample, shutdownToken).ConfigureAwait(false);
                     else
-                        await ScoreAsync(sample, _shutdown.Token).ConfigureAwait(false);
+                        await ScoreAsync(sample, shutdownToken).ConfigureAwait(false);
                 }
             }
-            catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { return; }
+            catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested) { return; }
             catch (ObjectDisposedException) when (_disposed) { return; }
             catch (AssistantException) { Record(sample, "auth_unavailable"); }
             catch (JsonException) { Record(sample, "malformed_response"); }
@@ -795,8 +799,16 @@ public sealed class CloudDecisionSidecar : IDisposable
         Task<HttpResponseMessage> flight;
         lock (_gate)
         {
-            if (!ReferenceEquals(_latest, sample) || sample.Chain.StoppedMs.HasValue || _cloudRouteFlightToken.HasValue)
+            if (!ReferenceEquals(_latest, sample) || sample.Chain.StoppedMs.HasValue)
                 return;
+            if (_cloudRouteFlightToken.HasValue)
+            {
+                // Preserve latest pending sample while RouteViaCloudSystemOneAsync holds physical flight;
+                // ReleaseFlightIfOwned will wake DrainAsync event-driven when the route POST finishes.
+                if (_pending is null)
+                    _pending = sample;
+                return;
+            }
             double now = _nowMs();
             PruneExpiredPredecessorsLocked(sample.Chain, now);
             if (!PredecessorsMatchLocked(sample.Chain, sample.Predecessors))
@@ -960,13 +972,25 @@ public sealed class CloudDecisionSidecar : IDisposable
     {
         ArgumentNullException.ThrowIfNull(input);
 
-        if (ct.IsCancellationRequested || _shutdown.IsCancellationRequested)
+        if (ct.IsCancellationRequested)
         {
             return new VoiceRouterVerdict(
                 SemanticVoiceRouteDecision.Wait,
                 EmptyRouteProbabilities,
                 0.0,
                 "cancelled");
+        }
+
+        lock (_gate)
+        {
+            if (_disposed || _shutdown.IsCancellationRequested)
+            {
+                return new VoiceRouterVerdict(
+                    SemanticVoiceRouteDecision.Wait,
+                    EmptyRouteProbabilities,
+                    0.0,
+                    "cancelled");
+            }
         }
 
         string trimmed = (input.Text ?? string.Empty).Trim();
@@ -1001,18 +1025,6 @@ public sealed class CloudDecisionSidecar : IDisposable
 
         if (!IsActive)
             return DeterministicFallbackRoute(input, reason: "router_disabled");
-
-        lock (_gate)
-        {
-            if (_disposed)
-            {
-                return new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Wait,
-                    EmptyRouteProbabilities,
-                    0.0,
-                    "cancelled");
-            }
-        }
 
         if (_backend == DecisionBackend.Local)
         {
@@ -1050,9 +1062,10 @@ public sealed class CloudDecisionSidecar : IDisposable
 
         Guid flightToken = Guid.NewGuid();
         double startedMs;
+        CancellationToken shutdownToken;
         lock (_gate)
         {
-            if (_disposed)
+            if (_disposed || _shutdown.IsCancellationRequested || ct.IsCancellationRequested)
             {
                 return new VoiceRouterVerdict(
                     SemanticVoiceRouteDecision.Wait,
@@ -1060,6 +1073,7 @@ public sealed class CloudDecisionSidecar : IDisposable
                     0.0,
                     "cancelled");
             }
+            shutdownToken = _shutdown.Token;
 
             // Single-flight mutual exclusion shared with legacy shadow/active pump: never stack concurrent cloud HTTP calls.
             if (_inFlight is not null || _cloudRouteFlightToken.HasValue)
@@ -1094,11 +1108,18 @@ public sealed class CloudDecisionSidecar : IDisposable
             lock (_gate)
             {
                 if (_cloudRouteFlightToken == flightToken)
+                {
                     _cloudRouteFlightToken = null;
+                    if (!_disposed && _pending is not null && !_draining)
+                    {
+                        _draining = true;
+                        _drain = Task.Run(DrainAsync);
+                    }
+                }
             }
         }
 
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, shutdownToken);
         HttpRequestMessage? request = null;
         bool handedOffToShieldedDrain = false;
         try
@@ -1111,13 +1132,18 @@ public sealed class CloudDecisionSidecar : IDisposable
                 else
                     request.Headers.Add("api-key", _key);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested || _shutdown.IsCancellationRequested)
+            catch (OperationCanceledException) when (linkedCts.IsCancellationRequested)
             {
                 double cancelMs = Math.Max(0.0, _nowMs() - startedMs);
                 return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, cancelMs, "cancelled");
             }
             catch
             {
+                if (linkedCts.IsCancellationRequested)
+                {
+                    double cancelMs = Math.Max(0.0, _nowMs() - startedMs);
+                    return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, cancelMs, "cancelled");
+                }
                 double authFailMs = Math.Max(0.0, _nowMs() - startedMs);
                 return DeterministicFallbackRoute(input, reason: "auth_failed", latencyMs: authFailMs);
             }
@@ -1125,6 +1151,13 @@ public sealed class CloudDecisionSidecar : IDisposable
             string effectiveApp = string.IsNullOrWhiteSpace(frontmostApp)
                 ? (_foreground() ?? string.Empty)
                 : frontmostApp.Trim();
+
+            // Strict pre-POST cancellation check: never upload voice transcript after caller/shutdown cancellation!
+            if (linkedCts.IsCancellationRequested)
+            {
+                double cancelMs = Math.Max(0.0, _nowMs() - startedMs);
+                return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, cancelMs, "cancelled");
+            }
 
             request.Content = JsonContent.Create(new
             {
@@ -1160,9 +1193,9 @@ public sealed class CloudDecisionSidecar : IDisposable
                 }
             });
 
-            // Send with _shutdown.Token so logical timeout / caller cancel keeps physical single-flight
+            // Send with shutdownToken so logical timeout / caller cancel keeps physical single-flight
             // reserved until the underlying HTTP task actually finishes draining (no overlapping POSTs!).
-            Task<HttpResponseMessage> flight = _http.SendAsync(request, _shutdown.Token);
+            Task<HttpResponseMessage> flight = _http.SendAsync(request, shutdownToken);
             HttpResponseMessage reply;
             try
             {
@@ -1183,9 +1216,11 @@ public sealed class CloudDecisionSidecar : IDisposable
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
                 double timeoutMs = Math.Max(0.0, _nowMs() - startedMs);
+                if (linkedCts.IsCancellationRequested)
+                    return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, timeoutMs, "cancelled");
                 return DeterministicFallbackRoute(input, reason: "cloud_timeout", latencyMs: timeoutMs);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested || _shutdown.IsCancellationRequested)
+            catch (OperationCanceledException) when (linkedCts.IsCancellationRequested)
             {
                 handedOffToShieldedDrain = true;
                 HttpRequestMessage reqToDispose = request;
@@ -1206,6 +1241,9 @@ public sealed class CloudDecisionSidecar : IDisposable
             using (reply)
             {
                 double latencyMs = Math.Max(0.0, _nowMs() - startedMs);
+                if (linkedCts.IsCancellationRequested)
+                    return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, latencyMs, "cancelled");
+
                 int statusCode = (int)reply.StatusCode;
                 if (statusCode != 200)
                 {
@@ -1215,6 +1253,9 @@ public sealed class CloudDecisionSidecar : IDisposable
 
                 byte[] bytes = await reply.Content.ReadAsByteArrayAsync(linkedCts.Token).ConfigureAwait(false);
                 latencyMs = Math.Max(0.0, _nowMs() - startedMs);
+                if (linkedCts.IsCancellationRequested)
+                    return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, latencyMs, "cancelled");
+
                 bool parsed;
                 double start = 0.0, cancel = 0.0;
                 try { parsed = TryReadScores(bytes, out start, out cancel); }
@@ -1315,7 +1356,7 @@ public sealed class CloudDecisionSidecar : IDisposable
                     null);
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested || _shutdown.IsCancellationRequested)
+        catch (OperationCanceledException) when (linkedCts.IsCancellationRequested)
         {
             double cancelMs = Math.Max(0.0, _nowMs() - startedMs);
             return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, cancelMs, "cancelled");
@@ -1323,6 +1364,8 @@ public sealed class CloudDecisionSidecar : IDisposable
         catch
         {
             double errMs = Math.Max(0.0, _nowMs() - startedMs);
+            if (linkedCts.IsCancellationRequested)
+                return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, errMs, "cancelled");
             return DeterministicFallbackRoute(input, reason: "cloud_transport_failed", latencyMs: errMs);
         }
         finally
@@ -1436,10 +1479,17 @@ public sealed class CloudDecisionSidecar : IDisposable
         List<string> segments = ActiveTurnBargeInGuard.NormalizeSegments(trimmed);
         if (input.State == VoiceRouterState.Running)
         {
+            if (LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed))
+            {
+                return new VoiceRouterVerdict(
+                    SemanticVoiceRouteDecision.Wait,
+                    EmptyRouteProbabilities,
+                    latencyMs,
+                    "fallback:explicit_hold");
+            }
             if (!input.SpeechConfirmed)
             {
-                if (!LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed) &&
-                    ActiveTurnBargeInGuard.IsStandaloneBrake(segments))
+                if (ActiveTurnBargeInGuard.IsStandaloneBrake(segments))
                 {
                     return new VoiceRouterVerdict(
                         SemanticVoiceRouteDecision.Stop,
@@ -1471,14 +1521,6 @@ public sealed class CloudDecisionSidecar : IDisposable
                     latencyMs,
                     "fallback:brake_and_redirect");
             }
-            if (LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed))
-            {
-                return new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Wait,
-                    EmptyRouteProbabilities,
-                    latencyMs,
-                    "fallback:explicit_hold");
-            }
             if (ActiveTurnBargeInGuard.IsStandaloneBrake(segments))
             {
                 return new VoiceRouterVerdict(
@@ -1505,6 +1547,14 @@ public sealed class CloudDecisionSidecar : IDisposable
                 latencyMs,
                 $"fallback:{reason}");
         }
+        if (LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed))
+        {
+            return new VoiceRouterVerdict(
+                SemanticVoiceRouteDecision.Wait,
+                EmptyRouteProbabilities,
+                latencyMs,
+                "fallback:explicit_hold");
+        }
 
         VoiceBrakeIntent idleIntent = VoiceBrakeClassifier.ClassifyBrakeIntent(trimmed);
         if (idleIntent.Kind == VoiceBrakeIntentKind.BrakeAndSteer)
@@ -1516,22 +1566,13 @@ public sealed class CloudDecisionSidecar : IDisposable
                 "fallback:idle_compound_redirect");
         }
         if (idleIntent.Kind == VoiceBrakeIntentKind.BrakeOnly ||
-            (!LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed) &&
-             ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmed)))
+            ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmed))
         {
             return new VoiceRouterVerdict(
                 SemanticVoiceRouteDecision.Stop,
                 EmptyRouteProbabilities,
                 latencyMs,
                 "fallback:idle_cancel");
-        }
-        if (LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed))
-        {
-            return new VoiceRouterVerdict(
-                SemanticVoiceRouteDecision.Wait,
-                EmptyRouteProbabilities,
-                latencyMs,
-                "fallback:explicit_hold");
         }
         return new VoiceRouterVerdict(
             SemanticVoiceRouteDecision.Run,

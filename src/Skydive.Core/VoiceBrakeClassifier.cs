@@ -130,6 +130,10 @@ public static class VoiceBrakeClassifier
         if (trimmed.Length == 0)
             return VoiceBrakeIntent.None;
 
+        // Explicit hold/pause phrases ("wait", "hold on", "等一下", "稍等") are NEVER emergency stops.
+        if (LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed))
+            return VoiceBrakeIntent.None;
+
         List<string> segments = ActiveTurnBargeInGuard.NormalizeSegments(trimmed);
         if (ActiveTurnBargeInGuard.IsStandaloneBrake(segments))
             return VoiceBrakeIntent.BrakeOnly("active_turn_brake");

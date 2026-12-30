@@ -44,6 +44,10 @@ internal static class V177SingleTrackCorePrimitivesTests
             "v1.77: VoiceBrakeClassifier treats object-taking '取消订单流程' as None");
         check(VoiceBrakeClassifier.ClassifyBrakeIntent("不要太快").Kind == VoiceBrakeIntentKind.None,
             "v1.77: VoiceBrakeClassifier treats pacing '不要太快' as None");
+        check(VoiceBrakeClassifier.ClassifyBrakeIntent("wait").Kind == VoiceBrakeIntentKind.None &&
+              VoiceBrakeClassifier.ClassifyBrakeIntent("hold on").Kind == VoiceBrakeIntentKind.None &&
+              VoiceBrakeClassifier.ClassifyBrakeIntent("等一下").Kind == VoiceBrakeIntentKind.None,
+            "v1.77 R1: VoiceBrakeClassifier excludes explicit hold phrases (wait / hold on / 等一下) from emergency brakes");
 
         // Pure ActionReviewVoiceMatcher parity
         check(ActionReviewVoiceMatcher.ShouldCancelOnPartial("停") &&
@@ -99,6 +103,24 @@ internal static class V177SingleTrackCorePrimitivesTests
               execFailLedger.HasExternalSideEffect &&
               !execFailLedger.HasConfirmedExternalExecution,
             "v1.77: CompleteExecutingExternalAsFailed preserves counter events before clearing and normalizes to Interrupted");
+
+        // R1 P2#4: Late command A failure arriving AFTER command B starts must NOT steal or clear command B's counter!
+        var overlapLedger = new EffectLedger();
+        var counterA = new CommandDispatchCounter();
+        string cmdA = overlapLedger.BeginExecutingExternalAction("click 10,10", counterA);
+        counterA.AddPostedEvents(1);
+        overlapLedger.CompleteExecutingExternalAsUnknown("click 10,10", expectedCommandId: cmdA);
+        var counterB = new CommandDispatchCounter();
+        string cmdB = overlapLedger.BeginExecutingExternalAction("type_text hello", counterB);
+        counterB.AddDeliveredUtf16Units(5);
+        bool lateA = overlapLedger.CompleteExecutingExternalAsFailed("click 10,10", detail: "late_err", expectedCommandId: cmdA);
+        bool doneB = overlapLedger.CompleteExecutingExternalAsExecuted("type_text hello", expectedCommandId: cmdB);
+        check(!lateA && doneB &&
+              overlapLedger.Receipts.Count == 2 &&
+              overlapLedger.Receipts[0].CommandId == cmdA && overlapLedger.Receipts[0].PostedEvents == 1 &&
+              overlapLedger.Receipts[1].CommandId == cmdB && overlapLedger.Receipts[1].Status == CommandExecutionStatus.Succeeded &&
+              overlapLedger.Receipts[1].DeliveredUtf16Units == 5,
+            "v1.77 R1: late command A failure after command B starts merges into A without stealing or clearing B's counter");
 
         // 4. RenderTier2CommandLedgerBlock appends ContinuationLedgerNote once without duplicating InterruptedHonestNote.
         var emptyLedger = new EffectLedger();
@@ -233,6 +255,46 @@ internal static class V177SingleTrackCorePrimitivesTests
         refusedPlan.Complete(executedExternalOrVisual: false, hadHardRefusal: true, now: 100.0);
         check(refusedPlan.ShouldSuppressCompletedFinal("blocked text", ["u14"], now: 101.0),
             "v1.77: ShouldSuppressCompletedFinal suppresses duplicate Final for hard-refused UID");
+
+        // R1 P1#3 + P2#1/#2/#3 regressions:
+        // (a) Late Final A with textless younger B clears A's stale partial and preserves SpeechConfirmed=false in both Feed and Plan!
+        var raceFeed = new TranscriptFeed();
+        raceFeed.IngestPartial("打开", "uA", now: 50.0);
+        raceFeed.IngestFinal("打开 Teams", "uA", now: 50.5, activeNewerUtteranceId: "uB");
+        var racePlan = new SingleTrackPlan();
+        racePlan.Begin(raceFeed.Text, turnEpoch: 7, speechConfirmed: raceFeed.SpeechConfirmed, raceFeed.UtteranceIds, raceFeed.GoalSegments);
+        check(raceFeed.LivePartialText.Length == 0 &&
+              raceFeed.ActiveUtteranceId == "uB" &&
+              !raceFeed.SpeechConfirmed &&
+              !racePlan.SpeechConfirmed,
+            "v1.77 R1: late Final A with textless younger B clears stale A partial and keeps SpeechConfirmed=false in Feed & Plan");
+
+        // (b) Same-text-different-UID bumps Revision; ClearPartial restores committed segment UID & SpeechConfirmed=true;
+        //     ConsumeMatching(empty) is a no-op and ConsumeMatching(uid) preserves anonymous segments!
+        var uidFeed = new TranscriptFeed();
+        uidFeed.IngestFinal("匿名先导", null, now: 60.0);
+        uidFeed.IngestFinal("保留段", "uKeep", now: 60.2);
+        uidFeed.IngestPartial("相同文本", "uP1", now: 60.5);
+        ulong revP1 = uidFeed.Revision;
+        uidFeed.IngestPartial("相同文本", "uP2", now: 60.6);
+        ulong revP2 = uidFeed.Revision;
+        uidFeed.ClearPartial("uP2");
+        bool afterClearOk = uidFeed.ActiveUtteranceId == "uKeep" && uidFeed.SpeechConfirmed;
+        uidFeed.ConsumeMatching(new HashSet<string>(StringComparer.Ordinal));
+        bool emptyNoOpOk = uidFeed.CommittedSegments.Count == 2;
+        uidFeed.ConsumeMatching(new HashSet<string>(StringComparer.Ordinal) { "uKeep" });
+        bool anonPreservedOk = uidFeed.CommittedSegments.Count == 1 && uidFeed.CommittedSegments[0].Text == "匿名先导";
+        check(revP2 > revP1 && afterClearOk && emptyNoOpOk && anonPreservedOk,
+            "v1.77 R1: same-text UID change bumps Revision, ClearPartial restores committed identity, ConsumeMatching preserves empty no-op & anonymous segments");
+
+        // (c) SingleTrackPlan Complete freezes only dispatched UIDs (un-dispatched dirty follow-up uDirty is NOT suppressed)!
+        var freezePlan = new SingleTrackPlan();
+        freezePlan.Begin("打开计算器", turnEpoch: 8, speechConfirmed: true, ["uDispatched"]);
+        freezePlan.ApplyInFlightRun("算一下 1+1", speechConfirmed: true, ["uDirty"]);
+        freezePlan.Complete(executedExternalOrVisual: true, hadHardRefusal: false, now: 200.0);
+        check(freezePlan.ShouldSuppressCompletedFinal("打开计算器", ["uDispatched"], now: 201.0) &&
+              !freezePlan.ShouldSuppressCompletedFinal("打开计算器", ["uDirty"], now: 201.0),
+            "v1.77 R1: SingleTrackPlan.Complete freezes anchor strictly to dispatched UIDs (excludes un-dispatched dirty UID)");
     }
 
     private static async Task TestCloudDecisionSidecarUnifiedRouterBridgeAsync(Action<bool, string> check)
@@ -254,6 +316,12 @@ internal static class V177SingleTrackCorePrimitivesTests
             new VoiceRouterInput(VoiceRouterState.Idle, "", true, "别发，改成明天下午再发"));
         VoiceRouterVerdict idleHoldWait = CloudDecisionSidecar.DeterministicFallbackRoute(
             new VoiceRouterInput(VoiceRouterState.Idle, "", true, "稍等一下"));
+        VoiceRouterVerdict idleEnWaitHold = CloudDecisionSidecar.DeterministicFallbackRoute(
+            new VoiceRouterInput(VoiceRouterState.Idle, "", true, "wait"));
+        VoiceRouterVerdict runningEnWaitHold = CloudDecisionSidecar.DeterministicFallbackRoute(
+            new VoiceRouterInput(VoiceRouterState.Running, "画一朵花", true, "wait"));
+        VoiceRouterVerdict runningHoldOn = CloudDecisionSidecar.DeterministicFallbackRoute(
+            new VoiceRouterInput(VoiceRouterState.Running, "画一朵花", true, "hold on"));
 
         check(confirmPartialCancel.Decision == SemanticVoiceRouteDecision.Stop &&
               confirmPartialApproveBlocked.Decision == SemanticVoiceRouteDecision.Wait &&
@@ -262,8 +330,11 @@ internal static class V177SingleTrackCorePrimitivesTests
               runningOrdinaryFinal.Decision == SemanticVoiceRouteDecision.Run &&
               runningCompoundRedirect.Decision == SemanticVoiceRouteDecision.Redirect &&
               idleCompoundRun.Decision == SemanticVoiceRouteDecision.Run &&
-              idleHoldWait.Decision == SemanticVoiceRouteDecision.Wait,
-            "v1.77: DeterministicFallbackRoute enforces ConfirmPending, non-preemptive Running.Run, compound Redirect/Run, Overlap, and Hold");
+              idleHoldWait.Decision == SemanticVoiceRouteDecision.Wait &&
+              idleEnWaitHold.Decision == SemanticVoiceRouteDecision.Wait && idleEnWaitHold.ShortCircuitedReason == "fallback:explicit_hold" &&
+              runningEnWaitHold.Decision == SemanticVoiceRouteDecision.Wait && runningEnWaitHold.ShortCircuitedReason == "fallback:explicit_hold" &&
+              runningHoldOn.Decision == SemanticVoiceRouteDecision.Wait && runningHoldOn.ShortCircuitedReason == "fallback:explicit_hold",
+            "v1.77: DeterministicFallbackRoute enforces ConfirmPending, non-preemptive Running.Run, compound Redirect/Run, Overlap, and ZH/EN Hold (wait/hold on)");
 
         // 2. Shadow mode NEVER calls cloud HTTP (strictly DeterministicFallbackRoute).
         int shadowHttpCalls = 0;
@@ -389,6 +460,64 @@ internal static class V177SingleTrackCorePrimitivesTests
                 new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: false, Text: "打开画图")).ConfigureAwait(false);
             check(recovered.Decision == SemanticVoiceRouteDecision.Run && !recovered.IsFallback,
                 "v1.77: physical single-flight releases cleanly after shielded HTTP drains");
+
+            // R1 P1#2: Cancel triggered during _foreground() lookup BEFORE POST makes ZERO HTTP calls and returns Wait(cancelled), never Run!
+            using var prePostCancelCts = new CancellationTokenSource();
+            int prePostHttpCalls = 0;
+            using var prePostHandler = new DelegateHandler((_, _) =>
+            {
+                Interlocked.Increment(ref prePostHttpCalls);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+            });
+            using CloudDecisionSidecar? prePostSidecar = CloudDecisionSidecar.Create(
+                dummyConn, telemetry,
+                () =>
+                {
+                    prePostCancelCts.Cancel();
+                    return "Chrome";
+                },
+                key => key switch
+                {
+                    "SKYDIVE_DECISION_BACKEND" => "cloud",
+                    "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                    "SKYDIVE_DECISION_DEPLOYMENT" => "decision-v1",
+                    "SKYDIVE_DECISION_ENDPOINT" => "https://unit-test-res.services.ai.azure.com",
+                    "SKYDIVE_DECISION_API_KEY" => "test-key",
+                    _ => null
+                },
+                handler: prePostHandler,
+                nowMs: () => cloudNow);
+            VoiceRouterVerdict prePostVerdict = await prePostSidecar!.RouteAsync(
+                new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: true, Text: "打开画图"),
+                frontmostApp: "",
+                ct: prePostCancelCts.Token).ConfigureAwait(false);
+            check(prePostHttpCalls == 0 &&
+                  prePostVerdict.Decision == SemanticVoiceRouteDecision.Wait &&
+                  prePostVerdict.ShortCircuitedReason == "cancelled",
+                $"v1.77 R1: cancellation before POST skips upload (calls={prePostHttpCalls}) and returns Wait(cancelled) instead of Run");
+
+            // R1 P2#5: Old pump sample queued while RouteViaCloudSystemOneAsync holds physical flight is preserved & event-woken on release!
+            int pumpProposals = 0;
+            activeCloud.PlanSuggested += _ => Interlocked.Increment(ref pumpProposals);
+            cloudNow += 2000.0;
+            nextStart = 0.95;
+            nextCancel = 0.01;
+            blockNextCall = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            callEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<VoiceRouterVerdict> routeHolder = activeCloud.RouteAsync(
+                new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: true, Text: "打开记事本"));
+            await callEntered.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+
+            activeCloud.Start("u-pump", preempted: false);
+            cloudNow += 1500.0;
+            activeCloud.Partial("u-pump", "打开画图画一朵花");
+            await Task.Delay(30).ConfigureAwait(false);
+            blockNextCall.TrySetResult();
+            blockNextCall = null;
+            _ = await routeHolder.ConfigureAwait(false);
+            await activeCloud.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            check(Volatile.Read(ref pumpProposals) == 1,
+                $"v1.77 R1: legacy pump sample deferred during RouteAsync flight is preserved and woken on flight release (proposals={pumpProposals})");
         }
     }
 
@@ -493,6 +622,34 @@ internal static class V177SingleTrackCorePrimitivesTests
                 check(finalEval is not null &&
                       liveTap.GetLiveSpeakerHint("u-live-1") == LiveSpeakerHint.Other,
                     $"v1.77: finalized Other evaluation takes precedence in GetLiveSpeakerHint (hint={liveTap.GetLiveSpeakerHint("u-live-1")})");
+
+                // R1 P1#4 + P2#6: Mid-utterance route change invalidates stale Owner live hint immediately,
+                // finalized cross-route Unknown never falls back to live cache, and ClearProfiles invalidates cached hints!
+                now += 2.0;
+                extractor = () =>
+                {
+                    Interlocked.Increment(ref extractCalls);
+                    return ownerVec;
+                };
+                liveTap.MarkSpeechStarted("u-cross", routeEpoch: 1, AudioDeviceBucket.BuiltInMic);
+                liveTap.AppendPcm24kChunk(voiced800ms, routeEpoch: 1, AudioDeviceBucket.BuiltInMic);
+                await liveTap.AwaitLiveWindowEvaluationForTestingAsync().ConfigureAwait(false);
+                bool wasOwnerBeforeSwitch = liveTap.GetLiveSpeakerHint("u-cross") == LiveSpeakerHint.Owner;
+
+                liveTap.AppendPcm24kChunk(voiced400ms, routeEpoch: 2, AudioDeviceBucket.BluetoothHfp);
+                await liveTap.AwaitLiveWindowEvaluationForTestingAsync().ConfigureAwait(false);
+                bool clearedOnSwitch = liveTap.GetLiveSpeakerHint("u-cross") == LiveSpeakerHint.Unknown;
+
+                liveTap.MarkSpeechStopped("u-cross", voicedDurationMs: 1200);
+                _ = await liveTap.GetEvaluationAsync("u-cross", maxWaitMs: 2000).ConfigureAwait(false);
+                bool staysUnknownAfterFinal = liveTap.GetLiveSpeakerHint("u-cross") == LiveSpeakerHint.Unknown;
+
+                // ClearProfiles bumps ProfileGeneration -> cached hints for u-live-1 immediately return Unknown!
+                _ = store.ClearProfiles(AudioDeviceBucket.BuiltInMic);
+                bool invalidatedByClearProfiles = liveTap.GetLiveSpeakerHint("u-live-1") == LiveSpeakerHint.Unknown;
+
+                check(wasOwnerBeforeSwitch && clearedOnSwitch && staysUnknownAfterFinal && invalidatedByClearProfiles,
+                    $"v1.77 R1: cross-route audio immediately clears stale live hint ({wasOwnerBeforeSwitch}/{clearedOnSwitch}/{staysUnknownAfterFinal}) and ClearProfiles invalidates cached hints ({invalidatedByClearProfiles})");
             }
         }
         finally

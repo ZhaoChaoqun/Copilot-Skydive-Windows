@@ -481,7 +481,8 @@ public sealed class EffectLedger
     private string? _executingExternalDescription;
     private string? _executingCommandId;
     private CommandDispatchCounter? _executingCounter;
-    private string? _lastSettledInterruptedCommandId;
+    private readonly HashSet<string> _settledInterruptedCommandIds = new(StringComparer.Ordinal);
+    private readonly Queue<string> _settledInterruptedOrder = new();
 
     public EffectLedger(int maxEntriesPerBucket = DefaultMaxEntriesPerBucket)
     {
@@ -526,8 +527,19 @@ public sealed class EffectLedger
             _executingExternalDescription = Sanitize(description);
             _executingCommandId = cmdId;
             _executingCounter = counter;
-            _lastSettledInterruptedCommandId = null;
             return cmdId;
+        }
+    }
+
+    private void TrackSettledInterruptedCommandIdLocked(string? cmdId)
+    {
+        if (string.IsNullOrWhiteSpace(cmdId))
+            return;
+        if (_settledInterruptedCommandIds.Add(cmdId))
+        {
+            _settledInterruptedOrder.Enqueue(cmdId);
+            while (_settledInterruptedOrder.Count > 64)
+                _settledInterruptedCommandIds.Remove(_settledInterruptedOrder.Dequeue());
         }
     }
 
@@ -552,22 +564,26 @@ public sealed class EffectLedger
     {
         lock (_gate)
         {
-            int effPosted = Math.Max(postedEvents, _executingCounter?.PostedEvents ?? 0);
-            int effUnits = Math.Max(deliveredUtf16Units, _executingCounter?.DeliveredUtf16Units ?? 0);
+            bool matchesActive = expectedCommandId is null ||
+                                 string.Equals(_executingCommandId, expectedCommandId, StringComparison.Ordinal);
+            int effPosted = Math.Max(Math.Max(0, postedEvents), matchesActive ? (_executingCounter?.PostedEvents ?? 0) : 0);
+            int effUnits = Math.Max(Math.Max(0, deliveredUtf16Units), matchesActive ? (_executingCounter?.DeliveredUtf16Units ?? 0) : 0);
 
             // Single-settlement per logical command ID (Codex R1 P1#3 + P2#4): if an interrupt already settled
             // this command as Interrupted, merge any late ungated UP counts monotonically while keeping Interrupted!
-            if (expectedCommandId is not null &&
-                string.Equals(_lastSettledInterruptedCommandId, expectedCommandId, StringComparison.Ordinal))
+            if (expectedCommandId is not null && _settledInterruptedCommandIds.Contains(expectedCommandId))
             {
                 MergeInterruptedCountsLocked(expectedCommandId, effPosted, effUnits);
                 return false;
             }
             string? cmdId = expectedCommandId ?? _executingCommandId;
-            _executingExternalAction = false;
-            _executingExternalDescription = null;
-            _executingCommandId = null;
-            _executingCounter = null;
+            if (matchesActive)
+            {
+                _executingExternalAction = false;
+                _executingExternalDescription = null;
+                _executingCommandId = null;
+                _executingCounter = null;
+            }
             RecordReceiptLocked(cmdId, description, CommandExecutionStatus.Succeeded, effPosted, effUnits, detail,
                 isExternalAction: true, isVisualAction: false);
             return true;
@@ -583,25 +599,29 @@ public sealed class EffectLedger
     {
         lock (_gate)
         {
-            // Snapshot counter BEFORE clearing _executingCounter so partial OS dispatches on failure
-            // are preserved and normalized to Interrupted (never lost as 0,0 Failed).
-            int effPosted = Math.Max(Math.Max(0, postedEvents), _executingCounter?.PostedEvents ?? 0);
-            int effUnits = Math.Max(Math.Max(0, deliveredUtf16Units), _executingCounter?.DeliveredUtf16Units ?? 0);
-            if (expectedCommandId is not null &&
-                string.Equals(_lastSettledInterruptedCommandId, expectedCommandId, StringComparison.Ordinal))
+            bool matchesActive = expectedCommandId is null ||
+                                 string.Equals(_executingCommandId, expectedCommandId, StringComparison.Ordinal);
+            // Snapshot counter BEFORE clearing _executingCounter, and ONLY when expectedCommandId matches
+            // the currently executing command so a late failure for command A can NEVER steal command B's counter!
+            int effPosted = Math.Max(Math.Max(0, postedEvents), matchesActive ? (_executingCounter?.PostedEvents ?? 0) : 0);
+            int effUnits = Math.Max(Math.Max(0, deliveredUtf16Units), matchesActive ? (_executingCounter?.DeliveredUtf16Units ?? 0) : 0);
+            if (expectedCommandId is not null && _settledInterruptedCommandIds.Contains(expectedCommandId))
             {
                 MergeInterruptedCountsLocked(expectedCommandId, effPosted, effUnits);
                 return false;
             }
             string? cmdId = expectedCommandId ?? _executingCommandId;
-            _executingExternalAction = false;
-            _executingExternalDescription = null;
-            _executingCommandId = null;
-            _executingCounter = null;
+            if (matchesActive)
+            {
+                _executingExternalAction = false;
+                _executingExternalDescription = null;
+                _executingCommandId = null;
+                _executingCounter = null;
+            }
             CommandReceipt? settled = RecordReceiptLocked(cmdId, description, CommandExecutionStatus.Failed, effPosted, effUnits, detail,
                 isExternalAction: true, isVisualAction: false);
             if (settled is { Status: CommandExecutionStatus.Interrupted })
-                _lastSettledInterruptedCommandId = settled.CommandId;
+                TrackSettledInterruptedCommandIdLocked(settled.CommandId);
             return true;
         }
     }
@@ -615,22 +635,26 @@ public sealed class EffectLedger
     {
         lock (_gate)
         {
-            int effPosted = Math.Max(postedEvents, _executingCounter?.PostedEvents ?? 0);
-            int effUnits = Math.Max(deliveredUtf16Units, _executingCounter?.DeliveredUtf16Units ?? 0);
-            if (expectedCommandId is not null &&
-                string.Equals(_lastSettledInterruptedCommandId, expectedCommandId, StringComparison.Ordinal))
+            bool matchesActive = expectedCommandId is null ||
+                                 string.Equals(_executingCommandId, expectedCommandId, StringComparison.Ordinal);
+            int effPosted = Math.Max(Math.Max(0, postedEvents), matchesActive ? (_executingCounter?.PostedEvents ?? 0) : 0);
+            int effUnits = Math.Max(Math.Max(0, deliveredUtf16Units), matchesActive ? (_executingCounter?.DeliveredUtf16Units ?? 0) : 0);
+            if (expectedCommandId is not null && _settledInterruptedCommandIds.Contains(expectedCommandId))
             {
                 MergeInterruptedCountsLocked(expectedCommandId, effPosted, effUnits);
                 return;
             }
             string? cmdId = expectedCommandId ?? _executingCommandId;
-            _executingExternalAction = false;
-            _executingExternalDescription = null;
-            _executingCommandId = null;
-            _executingCounter = null;
-            _lastSettledInterruptedCommandId = cmdId;
-            RecordReceiptLocked(cmdId, description, CommandExecutionStatus.Interrupted, effPosted, effUnits, detail,
+            if (matchesActive)
+            {
+                _executingExternalAction = false;
+                _executingExternalDescription = null;
+                _executingCommandId = null;
+                _executingCounter = null;
+            }
+            CommandReceipt? settled = RecordReceiptLocked(cmdId, description, CommandExecutionStatus.Interrupted, effPosted, effUnits, detail,
                 isExternalAction: true, isVisualAction: false);
+            TrackSettledInterruptedCommandIdLocked(settled?.CommandId ?? cmdId);
         }
     }
 
@@ -702,9 +726,9 @@ public sealed class EffectLedger
                 _executingExternalDescription = null;
                 _executingCommandId = null;
                 _executingCounter = null;
-                _lastSettledInterruptedCommandId = cmdId;
-                RecordReceiptLocked(cmdId, desc, CommandExecutionStatus.Interrupted, effPosted, effUnits, detail,
+                CommandReceipt? settled = RecordReceiptLocked(cmdId, desc, CommandExecutionStatus.Interrupted, effPosted, effUnits, detail,
                     isExternalAction: true, isVisualAction: false);
+                TrackSettledInterruptedCommandIdLocked(settled?.CommandId ?? cmdId);
                 return;
             }
             _executingExternalAction = false;

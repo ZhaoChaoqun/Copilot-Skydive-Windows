@@ -1173,7 +1173,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
     private readonly Dictionary<string, (byte[] Pcm, double CompletedAt)> _retainedPcmByUtteranceId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (TaskCompletionSource<VoiceSpeakerUtteranceEvaluation?> Tcs, CancellationTokenSource Cts)> _inFlightByUtteranceId =
         new(StringComparer.Ordinal);
-    private readonly Dictionary<string, LiveSpeakerHint> _liveSpeakerByUtteranceId = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (LiveSpeakerHint Hint, ulong ProfileGeneration)> _liveSpeakerByUtteranceId = new(StringComparer.Ordinal);
     private readonly Queue<string> _liveSpeakerOrder = new();
     private double _lastLiveEvalAtMonotonic = double.NegativeInfinity;
     private ulong _activeLiveEvalToken;
@@ -1406,7 +1406,9 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
 
     /// <summary>
     /// Returns the best current <see cref="LiveSpeakerHint"/> for <paramref name="utteranceId"/>:
-    /// checks finalized utterance scoring first, then streaming sliding-window CAM++ evaluations;
+    /// checks finalized utterance scoring FIRST (never falling back to an older live hint once Final
+    /// has settled, including <see cref="LiveSpeakerHint.Unknown"/> for cross-route/incomplete audio),
+    /// then streaming sliding-window CAM++ evaluations fenced by <see cref="SpeakerProfileStore.CurrentProfileGeneration"/>;
     /// NEVER borrows another utterance's hint.
     /// </summary>
     public LiveSpeakerHint GetLiveSpeakerHint(string? utteranceId)
@@ -1415,11 +1417,14 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             return LiveSpeakerHint.Unknown;
 
         double now = _nowProvider();
+        ulong currentProfileGen = _profileStore.CurrentProfileGeneration;
         lock (_stateLock)
         {
             PruneExpiredPcmRetentionLocked(now);
             if (_completedByUtteranceId.TryGetValue(utteranceId, out VoiceSpeakerUtteranceEvaluation? completed))
             {
+                if (completed.ProfileGenerationAtOnset != currentProfileGen)
+                    return LiveSpeakerHint.Unknown;
                 if (completed.Match.OverlapDetected)
                     return LiveSpeakerHint.Overlap;
                 if (completed.Match.IsCalibratedForDevice)
@@ -1433,10 +1438,16 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
                         return LiveSpeakerHint.Other;
                     }
                 }
+                // Once Final evaluation has completed (even as Unknown/cross-route/incomplete), NEVER fall back
+                // to a stale streaming sliding-window hint!
+                return LiveSpeakerHint.Unknown;
             }
-            return _liveSpeakerByUtteranceId.TryGetValue(utteranceId, out LiveSpeakerHint hint)
-                ? hint
-                : LiveSpeakerHint.Unknown;
+            if (_liveSpeakerByUtteranceId.TryGetValue(utteranceId, out var live) &&
+                live.ProfileGeneration == currentProfileGen)
+            {
+                return live.Hint;
+            }
+            return LiveSpeakerHint.Unknown;
         }
     }
 
@@ -1686,6 +1697,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
 
         bool routeChanged = false;
         bool isSpeech;
+        CancellationTokenSource? incompleteLiveCtsToCancel = null;
         (string Uid, byte[] SnapshotPcm, ulong EvalToken, ulong SessionGen, ulong ProfileGen, AudioDeviceBucket Bucket, CancellationTokenSource EvalCts)? liveDispatch = null;
 
         lock (_stateLock)
@@ -1693,12 +1705,16 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             if (_sessionGeneration != evt.SessionGeneration)
                 return;
 
+            bool becameIncomplete = false;
             if (_hasObservedRouteEpoch && _lastObservedRouteEpoch != evt.RouteEpoch)
             {
                 routeChanged = true;
                 _preRoll.Clear();
-                if (_isSpeechActive)
+                if (_isSpeechActive && !_activeUtteranceCrossRouteOrIncomplete)
+                {
                     _activeUtteranceCrossRouteOrIncomplete = true;
+                    becameIncomplete = true;
+                }
             }
             _lastObservedRouteEpoch = evt.RouteEpoch;
             _hasObservedRouteEpoch = true;
@@ -1706,8 +1722,12 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
 
             if (_isSpeechActive)
             {
-                if (_activeUtteranceRouteEpoch != evt.RouteEpoch || _activeUtteranceBucket != evt.DeviceBucket)
+                if ((_activeUtteranceRouteEpoch != evt.RouteEpoch || _activeUtteranceBucket != evt.DeviceBucket) &&
+                    !_activeUtteranceCrossRouteOrIncomplete)
+                {
                     _activeUtteranceCrossRouteOrIncomplete = true;
+                    becameIncomplete = true;
+                }
 
                 if (!_activeUtteranceCrossRouteOrIncomplete)
                 {
@@ -1716,11 +1736,17 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
                         // Utterance exceeded 15s PCM cap: mark incomplete so Dual-Rail never uploads a truncated suffix.
                         _activeUtteranceCrossRouteOrIncomplete = true;
                         _activePcm.Clear();
+                        becameIncomplete = true;
                     }
                     else
                     {
                         _activePcm.AddRange(data);
                     }
+                }
+
+                if (becameIncomplete)
+                {
+                    InvalidateActiveLiveEvalLocked(out incompleteLiveCtsToCancel);
                 }
 
                 // Event-driven opt-in sliding-window CAM++ (zero polling timers, zero-copy fast path when no prototypes).
@@ -1767,6 +1793,11 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             }
         }
 
+        if (incompleteLiveCtsToCancel is not null)
+        {
+            try { incompleteLiveCtsToCancel.Cancel(); } catch { }
+        }
+
         if (routeChanged)
             _proximityEstimator.Reset();
 
@@ -1786,6 +1817,17 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
                     _liveEvalTask = evalTask;
             }
         }
+    }
+
+    private void InvalidateActiveLiveEvalLocked(out CancellationTokenSource? ctsToCancel)
+    {
+        _activeLiveEvalToken = unchecked(_activeLiveEvalToken + 1);
+        _liveEvalInFlight = false;
+        ctsToCancel = _liveEvalCts;
+        _liveEvalCts = null;
+        _liveEvalTask = null;
+        if (!string.IsNullOrEmpty(_activeUtteranceId))
+            _liveSpeakerByUtteranceId.Remove(_activeUtteranceId);
     }
 
     private async Task RunLiveSlidingWindowEvalAsync(
@@ -1840,11 +1882,13 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
                     if (completedSuccessfully &&
                         _sessionGeneration == sessionGen &&
                         !_disposed &&
+                        !_activeUtteranceCrossRouteOrIncomplete &&
+                        string.Equals(_activeUtteranceId, uid, StringComparison.Ordinal) &&
                         !_stoppedUtteranceIds.Contains(uid) &&
                         !_handledStoppedUtteranceIds.Contains(uid) &&
                         currentProfileGen == onsetProfileGen)
                     {
-                        RecordLiveSpeakerHintLocked(hint, uid);
+                        RecordLiveSpeakerHintLocked(hint, uid, onsetProfileGen);
                     }
                 }
             }
@@ -1852,7 +1896,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         }
     }
 
-    private void RecordLiveSpeakerHintLocked(LiveSpeakerHint hint, string utteranceId)
+    private void RecordLiveSpeakerHintLocked(LiveSpeakerHint hint, string utteranceId, ulong profileGeneration)
     {
         if (!_liveSpeakerByUtteranceId.ContainsKey(utteranceId))
         {
@@ -1860,11 +1904,12 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             while (_liveSpeakerOrder.Count > 16)
                 _liveSpeakerByUtteranceId.Remove(_liveSpeakerOrder.Dequeue());
         }
-        _liveSpeakerByUtteranceId[utteranceId] = hint;
+        _liveSpeakerByUtteranceId[utteranceId] = (hint, profileGeneration);
     }
 
     private void HandlePcmDroppedOnWorker(TapEvent evt)
     {
+        CancellationTokenSource? liveCtsToCancel = null;
         lock (_stateLock)
         {
             if (_sessionGeneration != evt.SessionGeneration)
@@ -1874,12 +1919,17 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             {
                 _activeUtteranceCrossRouteOrIncomplete = true;
                 _activePcm.Clear();
+                InvalidateActiveLiveEvalLocked(out liveCtsToCancel);
             }
             else
             {
                 _preRoll.Clear();
                 _channelOverflowSinceLastStart = true;
             }
+        }
+        if (liveCtsToCancel is not null)
+        {
+            try { liveCtsToCancel.Cancel(); } catch { }
         }
     }
 
@@ -1922,7 +1972,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             previousLiveCts = _liveEvalCts;
             _liveEvalCts = null;
             _liveEvalTask = null;
-            RecordLiveSpeakerHintLocked(LiveSpeakerHint.Unknown, uid);
+            RecordLiveSpeakerHintLocked(LiveSpeakerHint.Unknown, uid, evt.ProfileGenerationAtOnset);
 
             _activePcm.Clear();
             if (!_activeUtteranceCrossRouteOrIncomplete && _preRoll.Count > 0)

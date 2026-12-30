@@ -156,7 +156,7 @@ public sealed class TranscriptFeed
 
         bool changed = !string.Equals(Text, previousText, StringComparison.Ordinal) ||
                        SpeechConfirmed != previousConfirmed ||
-                       (singleUtteranceOnly && !string.Equals(ActiveUtteranceId, previousUid, StringComparison.Ordinal));
+                       !string.Equals(ActiveUtteranceId, previousUid, StringComparison.Ordinal);
         if (changed)
             Revision = unchecked(Revision + 1);
         return changed;
@@ -190,6 +190,8 @@ public sealed class TranscriptFeed
             if (normalizedUid is null || string.Equals(normalizedUid, ActiveUtteranceId, StringComparison.Ordinal))
             {
                 bool hadLive = LivePartialText.Length > 0;
+                string? prevUid = ActiveUtteranceId;
+                bool prevConfirmed = SpeechConfirmed;
                 LivePartialText = string.Empty;
                 if (_committedSegments.Count == 0)
                 {
@@ -197,7 +199,12 @@ public sealed class TranscriptFeed
                     SpeechConfirmed = false;
                     LastActivityAtMonotonic = null;
                 }
-                if (hadLive)
+                else
+                {
+                    ActiveUtteranceId = _committedSegments[^1].UtteranceId;
+                    SpeechConfirmed = true;
+                }
+                if (hadLive || !string.Equals(ActiveUtteranceId, prevUid, StringComparison.Ordinal) || SpeechConfirmed != prevConfirmed)
                     Revision = unchecked(Revision + 1);
             }
             return false;
@@ -235,6 +242,10 @@ public sealed class TranscriptFeed
                                     !string.Equals(normalizedNewer, normalizedUid, StringComparison.Ordinal);
         if (youngerStillSpeaking)
         {
+            // Keep LivePartialText ONLY if it genuinely belongs to normalizedNewer; NEVER attach
+            // the just-finalized older utterance's stale partial text to a newly started younger UID!
+            if (!string.Equals(ActiveUtteranceId, normalizedNewer, StringComparison.Ordinal))
+                LivePartialText = string.Empty;
             ActiveUtteranceId = normalizedNewer;
             SpeechConfirmed = false;
         }
@@ -263,24 +274,24 @@ public sealed class TranscriptFeed
     }
 
     /// <summary>
-    /// Removes ONLY entries belonging to <paramref name="matchingUids"/>, preserving any younger utterance
-    /// that arrived while an async router call for <c>Stop</c> was in flight.
+    /// Removes ONLY entries belonging to <paramref name="matchingUids"/>, preserving any younger or
+    /// anonymous utterances that arrived while an async router call for <c>Stop</c> was in flight.
+    /// An empty <paramref name="matchingUids"/> set is a safe no-op.
     /// </summary>
     public void ConsumeMatching(IReadOnlySet<string> matchingUids)
     {
         if (matchingUids is null || matchingUids.Count == 0)
-        {
-            Clear();
             return;
-        }
 
         string beforeText = Text;
         int beforeCount = _committedSegments.Count;
+        string? beforeUid = ActiveUtteranceId;
+        bool beforeConfirmed = SpeechConfirmed;
 
         for (int i = _committedSegments.Count - 1; i >= 0; i--)
         {
             string? uid = _committedSegments[i].UtteranceId;
-            if (string.IsNullOrEmpty(uid) || matchingUids.Contains(uid))
+            if (!string.IsNullOrEmpty(uid) && matchingUids.Contains(uid))
                 _committedSegments.RemoveAt(i);
         }
 
@@ -289,10 +300,6 @@ public sealed class TranscriptFeed
             LivePartialText = string.Empty;
             ActiveUtteranceId = _committedSegments.Count > 0 ? _committedSegments[^1].UtteranceId : null;
         }
-        else if (ActiveUtteranceId is null)
-        {
-            LivePartialText = string.Empty;
-        }
 
         if (_committedSegments.Count == 0 && LivePartialText.Length == 0)
         {
@@ -300,13 +307,24 @@ public sealed class TranscriptFeed
             ActiveUtteranceId = null;
             LastActivityAtMonotonic = null;
         }
+        else if (LivePartialText.Length == 0)
+        {
+            bool activeIsDistinctPendingNewer = !string.IsNullOrEmpty(ActiveUtteranceId) &&
+                                                !_committedSegments.Any(s => string.Equals(s.UtteranceId, ActiveUtteranceId, StringComparison.Ordinal));
+            SpeechConfirmed = !activeIsDistinctPendingNewer;
+        }
         else
         {
-            SpeechConfirmed = LivePartialText.Length == 0;
+            SpeechConfirmed = false;
         }
 
-        if (!string.Equals(Text, beforeText, StringComparison.Ordinal) || _committedSegments.Count != beforeCount)
+        if (!string.Equals(Text, beforeText, StringComparison.Ordinal) ||
+            _committedSegments.Count != beforeCount ||
+            !string.Equals(ActiveUtteranceId, beforeUid, StringComparison.Ordinal) ||
+            SpeechConfirmed != beforeConfirmed)
+        {
             Revision = unchecked(Revision + 1);
+        }
     }
 
     /// <summary>Clears an unconfirmed partial belonging to <paramref name="utteranceId"/> and bumps <see cref="Revision"/>.</summary>
@@ -316,17 +334,24 @@ public sealed class TranscriptFeed
         if (normalizedUid is not null && !string.Equals(ActiveUtteranceId, normalizedUid, StringComparison.Ordinal))
             return;
 
-        if (LivePartialText.Length > 0 || (_committedSegments.Count == 0 && ActiveUtteranceId is not null))
+        bool hadLive = LivePartialText.Length > 0;
+        string? prevUid = ActiveUtteranceId;
+        bool prevConfirmed = SpeechConfirmed;
+        LivePartialText = string.Empty;
+        if (_committedSegments.Count == 0)
         {
-            LivePartialText = string.Empty;
-            if (_committedSegments.Count == 0)
-            {
-                ActiveUtteranceId = null;
-                SpeechConfirmed = false;
-                LastActivityAtMonotonic = null;
-            }
-            Revision = unchecked(Revision + 1);
+            ActiveUtteranceId = null;
+            SpeechConfirmed = false;
+            LastActivityAtMonotonic = null;
         }
+        else
+        {
+            ActiveUtteranceId = _committedSegments[^1].UtteranceId;
+            SpeechConfirmed = true;
+        }
+
+        if (hadLive || !string.Equals(ActiveUtteranceId, prevUid, StringComparison.Ordinal) || SpeechConfirmed != prevConfirmed)
+            Revision = unchecked(Revision + 1);
     }
 
     public void Clear()
@@ -372,6 +397,8 @@ public sealed class SingleTrackPlan
 
     private readonly List<GoalSegment> _segments = [];
     private readonly List<string> _trackedAnonymousUtteranceIds = [];
+    private readonly List<string> _lastDispatchedUtteranceIds = [];
+    private bool _hasUnconfirmedActiveUtterance;
 
     public bool IsActive { get; private set; }
     public ulong TurnEpoch { get; private set; }
@@ -395,12 +422,14 @@ public sealed class SingleTrackPlan
 
     /// <summary>
     /// <c>true</c> ONLY when every contributing segment has been confirmed by an authoritative Final
-    /// (an unconfirmed follow-up segment B NEVER inherits segment A's confirmed status).
+    /// AND no younger textless utterance is still pending confirmation.
     /// </summary>
     public bool SpeechConfirmed
     {
         get
         {
+            if (_hasUnconfirmedActiveUtterance)
+                return false;
             for (int i = 0; i < _segments.Count; i++)
             {
                 if (!_segments[i].SpeechConfirmed)
@@ -500,6 +529,9 @@ public sealed class SingleTrackPlan
         IsActive = rendered.Length > 0;
         TurnEpoch = turnEpoch;
         LastDispatchedGoal = rendered;
+        _hasUnconfirmedActiveUtterance = IsActive && !speechConfirmed;
+        _lastDispatchedUtteranceIds.Clear();
+        _lastDispatchedUtteranceIds.AddRange(UtteranceIds);
     }
 
     /// <summary>
@@ -543,13 +575,14 @@ public sealed class SingleTrackPlan
         else
         {
             IReadOnlyList<string> existingUids = UtteranceIds;
-            bool allOverlap = cleanIncomingUids.All(u => existingUids.Contains(u, StringComparer.Ordinal));
+            bool coversAllExisting = existingUids.Count > 0 &&
+                                     existingUids.All(u => ContainsOrdinal(cleanIncomingUids, u));
             string renderedCurrent = NormalizeForDedup(ActiveGoal);
             string normIncoming = NormalizeForDedup(trimmed);
-            if (allOverlap ||
-                (renderedCurrent.Length > 0 &&
-                 (string.Equals(normIncoming, renderedCurrent, StringComparison.Ordinal) ||
-                  normIncoming.StartsWith(renderedCurrent, StringComparison.Ordinal))))
+            if (coversAllExisting &&
+                renderedCurrent.Length > 0 &&
+                (string.Equals(normIncoming, renderedCurrent, StringComparison.Ordinal) ||
+                 normIncoming.StartsWith(renderedCurrent, StringComparison.Ordinal)))
             {
                 _segments.Clear();
                 _segments.Add(new GoalSegment(cleanIncomingUids[^1], trimmed, speechConfirmed));
@@ -564,6 +597,8 @@ public sealed class SingleTrackPlan
                 UpsertSegment(new GoalSegment(cleanIncomingUids[^1], trimmed, speechConfirmed));
             }
         }
+
+        _hasUnconfirmedActiveUtterance = !speechConfirmed;
 
         IReadOnlyList<string> finalUids = UtteranceIds;
         for (int i = 0; i < cleanIncomingUids.Count; i++)
@@ -586,6 +621,8 @@ public sealed class SingleTrackPlan
         if (rendered.Length == 0)
             return null;
         LastDispatchedGoal = rendered;
+        _lastDispatchedUtteranceIds.Clear();
+        _lastDispatchedUtteranceIds.AddRange(UtteranceIds);
         return rendered;
     }
 
@@ -594,7 +631,8 @@ public sealed class SingleTrackPlan
         string goalSource = LastDispatchedGoal.Length > 0 ? LastDispatchedGoal : ActiveGoal;
         string norm = NormalizeForDedup(goalSource);
         var uidSet = new HashSet<string>(StringComparer.Ordinal);
-        IReadOnlyList<string> ids = UtteranceIds;
+        // Freeze anchor UIDs strictly to those actually dispatched (never marking un-dispatched dirty follow-up UIDs completed).
+        IReadOnlyList<string> ids = _lastDispatchedUtteranceIds.Count > 0 ? _lastDispatchedUtteranceIds : UtteranceIds;
         for (int i = 0; i < ids.Count; i++)
         {
             if (!string.IsNullOrEmpty(ids[i]))
@@ -734,6 +772,8 @@ public sealed class SingleTrackPlan
         _segments.Clear();
         LastDispatchedGoal = string.Empty;
         _trackedAnonymousUtteranceIds.Clear();
+        _lastDispatchedUtteranceIds.Clear();
+        _hasUnconfirmedActiveUtterance = false;
     }
 
     private static List<string> Deduplicate(IReadOnlyList<string>? ids)
