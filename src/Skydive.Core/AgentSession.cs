@@ -45,8 +45,8 @@ public sealed class AgentSessionOptions
     public VoiceInteractionMode VoiceInteractionMode { get; set; } = SkydiveEnvConfig.ResolveVoiceInteractionMode();
     /// <summary>
     /// Runtime speaker admission enforcement (`SKYDIVE_SPEAKER_ADMISSION_MODE`: off|shadow|active, default shadow, macOS PR #139).
-    /// When null, <see cref="AgentSession"/> aligns static Active rules with <see cref="IAgentModelClient.DefaultIncludeVoiceAdmissionRules"/>
-    /// when backed by a managed model client so Tier-1 and formal turns never split Prompt Cache prefixes.
+    /// When null, <see cref="AgentSession"/> resolves <c>SKYDIVE_SPEAKER_ADMISSION_MODE</c> from the environment and
+    /// synchronizes static Active rules into <see cref="IAgentModelClient.SyncSystemPromptOptions"/>.
     /// </summary>
     public SpeakerAdmissionRuntimeMode? SpeakerAdmissionMode { get; set; }
     /// <summary>Opt-in selective Dual-Rail cloud diarization (`SKYDIVE_DUAL_RAIL_DIARIZATION_ENABLED`, default false, macOS PR #139).</summary>
@@ -492,14 +492,8 @@ public sealed partial class AgentSession : IDisposable
         else if (_options.VoiceInteractionMode == VoiceInteractionMode.PushToTalk)
             _options.PushToTalkEnabled = true;
         _voiceInteractionMode = _options.VoiceInteractionMode;
-        SpeakerAdmissionRuntimeMode resolvedAdmissionMode = _options.SpeakerAdmissionMode
-            ?? (_model.DefaultIncludeVoiceAdmissionRules is { } modelIncludesVoiceRules
-                ? (modelIncludesVoiceRules
-                    ? SpeakerAdmissionRuntimeMode.Active
-                    : (SkydiveEnvConfig.ResolveSpeakerAdmissionMode() == SpeakerAdmissionRuntimeMode.Off
-                        ? SpeakerAdmissionRuntimeMode.Off
-                        : SpeakerAdmissionRuntimeMode.Shadow))
-                : SkydiveEnvConfig.ResolveSpeakerAdmissionMode());
+        SpeakerAdmissionRuntimeMode resolvedAdmissionMode =
+            _options.SpeakerAdmissionMode ?? SkydiveEnvConfig.ResolveSpeakerAdmissionMode();
         Volatile.Write(ref _speakerAdmissionModeRaw, (int)resolvedAdmissionMode);
         _model.SyncSystemPromptOptions(_replyActionOrder, resolvedAdmissionMode == SpeakerAdmissionRuntimeMode.Active);
         _speakerEmbeddingEngine = speakerEmbeddingEngine ?? new SpeakerEmbeddingEngine(UnavailableSpeakerEmbeddingBackend.Instance);
@@ -7504,36 +7498,47 @@ public sealed partial class AgentSession : IDisposable
             // early (cancelled/thrown/revoked before step == 0 finished consuming it, even if CompleteTurn ran).
             await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
 
-            // Out-of-queue held-input safety (cb87e0a) + active ink tool cleanup (PR #66 + PR #108):
-            // ONLY seal/finish visual actions when this turn is still the active epoch so an exiting old turn
-            // can NEVER cancel or clobber a newer epoch's open ink gesture!
-            bool stillCurrentTurn;
-            lock (_turnControlGate)
+            try
             {
-                stillCurrentTurn = ReferenceEquals(_activeTurn, currentTurn);
-                if (stillCurrentTurn)
-                    _activeTurn = null;
-            }
-            if (stillCurrentTurn)
-                FinishTurnVisualActions(currentTurn, interrupted: true);
-
-            if (lockAcquired)
-            {
-                if (_desktop.HeldInputs.Count > 0)
+                // Out-of-queue held-input safety (cb87e0a) + active ink tool cleanup (PR #66 + PR #108):
+                // ONLY seal/finish visual actions when this turn is still the active epoch so an exiting old turn
+                // can NEVER cancel or clobber a newer epoch's open ink gesture!
+                bool stillCurrentTurn;
+                lock (_turnControlGate)
                 {
-                    await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
-                    string[] remainingHeld = _desktop.HeldInputs.ToArray();
-                    UpdateSnapshotIf(
-                        () => currentTurn.Epoch == TurnEpoch,
-                        s => s with { HeldInputs = remainingHeld });
+                    stillCurrentTurn = ReferenceEquals(_activeTurn, currentTurn);
+                    if (stillCurrentTurn)
+                        _activeTurn = null;
                 }
-                await SafeHideAgentCursorAsync().ConfigureAwait(false);
+                if (stillCurrentTurn)
+                    FinishTurnVisualActions(currentTurn, interrupted: true);
+
+                if (lockAcquired)
+                {
+                    if (_desktop.HeldInputs.Count > 0)
+                    {
+                        await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                        string[] remainingHeld = _desktop.HeldInputs.ToArray();
+                        try
+                        {
+                            UpdateSnapshotIf(
+                                () => currentTurn.Epoch == TurnEpoch,
+                                s => s with { HeldInputs = remainingHeld });
+                        }
+                        catch
+                        {
+                            // Best-effort HUD refresh in finally; never block cursor cleanup or turn lock release.
+                        }
+                    }
+                    await SafeHideAgentCursorAsync().ConfigureAwait(false);
+                }
             }
-
-            currentTurn.Cts.Dispose();
-
-            if (lockAcquired)
-                _turnExecutionLock.Release();
+            finally
+            {
+                currentTurn.Cts.Dispose();
+                if (lockAcquired)
+                    _turnExecutionLock.Release();
+            }
         }
     }
 

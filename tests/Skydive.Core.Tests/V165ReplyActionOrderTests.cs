@@ -289,7 +289,7 @@ internal static class V165ReplyActionOrderTests
             TerraKvWarmupOutcome w = await terra.PrewarmKvCacheAsync();
             var report = await session.SubmitTurnAsync("Ping", fromVoice: false);
             CapturedModelRequest[] sent = captured.ToArray();
-            bool ok = w == TerraKvWarmupOutcome.Warmed &&
+            bool dualDefaultOk = w == TerraKvWarmupOutcome.Warmed &&
                       report.Completed &&
                       session.ReplyActionOrder == ReplyActionOrder.ReplyBeforeAction &&
                       session.IsActiveSpeakerAdmissionEnabled &&
@@ -297,8 +297,87 @@ internal static class V165ReplyActionOrderTests
                       sent[0].Instructions.Contains("- Brief progress narration:", StringComparison.Ordinal) &&
                       sent[0].Instructions.Contains("Voice admission", StringComparison.Ordinal) &&
                       string.Equals(sent[0].Instructions, sent[1].Instructions, StringComparison.Ordinal);
-            check(ok,
-                $"v1.65 #175: Core dual-default options preserve env ReplyBeforeAction and Active admission and sync Tier-1 without prefix split (sent={sent.Length}, sessionOrder={session.ReplyActionOrder}, active={session.IsActiveSpeakerAdmissionEnabled}, eq={(sent.Length == 2 && sent[0].Instructions == sent[1].Instructions)})");
+
+            // Codex R4 P1: Partial TerraClientOptions (e.g. MaxOutputTokens: 512) MUST NOT downgrade env Active or ReplyBeforeAction,
+            // and reusing an explicit TerraResponsesClient across sessions MUST NOT leak Session A's override into Session B!
+            var partialCaptured = new ConcurrentQueue<CapturedModelRequest>();
+            using var partialTerra = new TerraResponsesClient(
+                fakeConn,
+                new InstructionCapturingSseHandler(partialCaptured),
+                options: new TerraClientOptions(MaxOutputTokens: 512),
+                telemetry: NullTelemetrySink.Instance,
+                allowKvWarmupWithCustomHandler: true);
+            using var partialSession = new AgentSession(
+                partialTerra,
+                SkydiveWireProtocol.Default,
+                new StubDesktop(),
+                new StubOverlay(),
+                NullTelemetrySink.Instance,
+                new StubArchive(),
+                new StubMemory(),
+                options: null);
+            TerraKvWarmupOutcome wp = await partialTerra.PrewarmKvCacheAsync();
+            var partialReport = await partialSession.SubmitTurnAsync("Ping partial", fromVoice: false);
+            CapturedModelRequest[] pSent = partialCaptured.ToArray();
+            bool partialOptionsOk =
+                wp == TerraKvWarmupOutcome.Warmed &&
+                partialReport.Completed &&
+                partialSession.ReplyActionOrder == ReplyActionOrder.ReplyBeforeAction &&
+                partialSession.IsActiveSpeakerAdmissionEnabled &&
+                pSent.Length == 2 &&
+                pSent[0].Instructions.Contains("- Brief progress narration:", StringComparison.Ordinal) &&
+                pSent[0].Instructions.Contains("Voice admission", StringComparison.Ordinal) &&
+                string.Equals(pSent[0].Instructions, pSent[1].Instructions, StringComparison.Ordinal);
+
+            var sharedCaptured = new ConcurrentQueue<CapturedModelRequest>();
+            using var sharedTerra = new TerraResponsesClient(
+                fakeConn,
+                new InstructionCapturingSseHandler(sharedCaptured),
+                options: new TerraClientOptions(
+                    ReplyActionOrder: ReplyActionOrder.ReplyBeforeAction,
+                    IncludeVoiceAdmissionRules: true),
+                telemetry: NullTelemetrySink.Instance,
+                allowKvWarmupWithCustomHandler: true);
+            using (var sessionA = new AgentSession(
+                sharedTerra,
+                SkydiveWireProtocol.Default,
+                new StubDesktop(),
+                new StubOverlay(),
+                NullTelemetrySink.Instance,
+                new StubArchive(),
+                new StubMemory(),
+                new AgentSessionOptions
+                {
+                    ReplyActionOrder = ReplyActionOrder.ActionBeforeReply,
+                    SpeakerAdmissionMode = SpeakerAdmissionRuntimeMode.Shadow
+                }))
+            {
+                _ = await sessionA.SubmitTurnAsync("Session A override", fromVoice: false);
+            }
+            using var sessionB = new AgentSession(
+                sharedTerra,
+                SkydiveWireProtocol.Default,
+                new StubDesktop(),
+                new StubOverlay(),
+                NullTelemetrySink.Instance,
+                new StubArchive(),
+                new StubMemory(),
+                options: null);
+            TerraKvWarmupOutcome wb = await sharedTerra.PrewarmKvCacheAsync(maxIdleSeconds: 0.0);
+            var repB = await sessionB.SubmitTurnAsync("Session B clean", fromVoice: false);
+            CapturedModelRequest[] sSent = sharedCaptured.ToArray();
+            bool noCrossSessionPollution =
+                wb == TerraKvWarmupOutcome.Warmed &&
+                repB.Completed &&
+                sessionB.ReplyActionOrder == ReplyActionOrder.ReplyBeforeAction &&
+                sessionB.IsActiveSpeakerAdmissionEnabled &&
+                sSent.Length == 3 &&
+                sSent[1].Instructions.Contains("- Brief progress narration:", StringComparison.Ordinal) &&
+                sSent[1].Instructions.Contains("Voice admission", StringComparison.Ordinal) &&
+                string.Equals(sSent[1].Instructions, sSent[2].Instructions, StringComparison.Ordinal);
+
+            check(dualDefaultOk && partialOptionsOk && noCrossSessionPollution,
+                $"v1.65 #175: Core dual-default, partial TerraClientOptions, and cross-session reuse preserve env/explicit ReplyActionOrder + Active admission without prefix split (dual={dualDefaultOk}, partial={partialOptionsOk}, noLeak={noCrossSessionPollution})");
         }
         finally
         {
@@ -509,13 +588,34 @@ internal static class V165ReplyActionOrderTests
                 ReplyActionOrder = ReplyActionOrder.ReplyBeforeAction
             }))
         {
+            int errorHudEvents = 0;
+            bool finallyHudThrew = false;
+            stuckSession.SnapshotChanged += snap =>
+            {
+                if (snap.State == AgentSessionState.Error && ++errorHudEvents == 2)
+                {
+                    finallyHudThrew = true;
+                    throw new InvalidOperationException("Simulated finally HUD callback failure");
+                }
+            };
             var r = await stuckSession.SubmitTurnAsync("Hold then stuck release", fromVoice: false);
-            stuckFailedClosed =
+            bool stuckReportOk =
                 !r.Completed &&
                 r.StopReason == "held_input_release_failed" &&
                 stuckCalls == 2 &&
                 stuckSession.Snapshot.State == AgentSessionState.Error &&
                 stuckSession.Snapshot.HeldInputs.Contains("ctrl");
+            // Codex R4 P2: Even when the second Error HUD notification in finally throws, _turnExecutionLock MUST be released
+            // so a subsequent turn runs immediately without deadlocking!
+            stuckDesktop.FailReleaseHeldInputs = false;
+            var followUpTask = stuckSession.SubmitTurnAsync("Follow-up after throwing finally HUD", fromVoice: false);
+            bool followUpCompleted = await Task.WhenAny(followUpTask, Task.Delay(2000)) == followUpTask &&
+                                     (await followUpTask).Completed;
+            stuckFailedClosed =
+                stuckReportOk &&
+                finallyHudThrew &&
+                stuckCalls == 3 &&
+                followUpCompleted;
         }
 
         //    (e) Codex P1 #1: Late steering enqueued during final-step response.incomplete (in the window after line 3938

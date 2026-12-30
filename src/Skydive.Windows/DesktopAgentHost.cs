@@ -1705,7 +1705,7 @@ public sealed class DesktopAgentHost : IDisposable
                     VoiceInteractionMode = _voiceInteractionMode,
                     PushToTalkEnabled = _voiceInteractionMode == VoiceInteractionMode.PushToTalk,
                     VoiceHoldEnabled = SkydiveEnvConfig.ResolveVoiceHoldEnabled(),
-                    ReplyActionOrder = _model.Options.ReplyActionOrder,
+                    ReplyActionOrder = _model.EffectiveReplyActionOrder,
                     SpeakerAdmissionMode = speakerAdmissionMode,
                     DualRailDiarizationEnabled = dualRailEnabled,
                     EnableAutoCaptureOnTurnStart = true
@@ -1767,7 +1767,7 @@ public sealed class DesktopAgentHost : IDisposable
                 {
                     ["backend"] = "terra_responses",
                     ["model"] = _model.Options.Model,
-                    ["reply_action_order"] = _model.Options.ReplyActionOrder.ToWireValue()
+                    ["reply_action_order"] = session.ReplyActionOrder.ToWireValue()
                 });
             }
             catch

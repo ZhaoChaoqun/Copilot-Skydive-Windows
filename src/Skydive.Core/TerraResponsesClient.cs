@@ -27,7 +27,7 @@ public sealed record TerraClientOptions(
     TerraImageDetail ImageDetail = TerraImageDetail.Auto,
     bool KvWarmupEnabled = true,
     bool VisualKvWarmupEnabled = true,
-    ReplyActionOrder ReplyActionOrder = ReplyActionOrder.ActionBeforeReply,
+    ReplyActionOrder? ReplyActionOrder = null,
     bool IncludeVoiceAdmissionRules = false)
 {
     public const string ImageWatermarkThresholdEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD";
@@ -740,7 +740,6 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
     private sealed class TerraStreamRateLimitException(string message) : Exception(message);
     private readonly object _turnGate = new();
-    private readonly bool _optionsExplicit;
     private readonly bool _managesSystemPrompt;
     private readonly string? _userCustomInstructions;
     private readonly Func<string?>? _memorySnapshotLoader;
@@ -1059,9 +1058,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         _injectedHandler = handler;
         _hasCustomHttpHandler = hasCustomHttpHandler;
         _allowKvWarmupWithCustomHandler = allowKvWarmupWithCustomHandler;
-        _optionsExplicit = options is not null;
         _options = options ?? new TerraClientOptions();
-        _replyActionOrder = _options.ReplyActionOrder;
+        _replyActionOrder = _options.ReplyActionOrder ?? ReplyActionOrder.ActionBeforeReply;
         _includeVoiceAdmissionRules = _options.IncludeVoiceAdmissionRules;
         _telemetry = telemetry ?? NullTelemetrySink.Instance;
         _streamExecutorOverride = streamExecutorOverride;
@@ -1141,14 +1139,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     }
 
     public TerraClientOptions Options => _options;
-    public ReplyActionOrder? DefaultReplyActionOrder
-    {
-        get { if (!_optionsExplicit) return null; lock (_turnGate) return _replyActionOrder; }
-    }
-    public bool? DefaultIncludeVoiceAdmissionRules
-    {
-        get { if (!_optionsExplicit) return null; lock (_turnGate) return _includeVoiceAdmissionRules; }
-    }
+    public ReplyActionOrder? DefaultReplyActionOrder => _options.ReplyActionOrder;
+    public ReplyActionOrder EffectiveReplyActionOrder { get { lock (_turnGate) return _replyActionOrder; } }
     public TerraConversationWindow Window => _window;
     public int SyncedPictureWidth => _syncedPictureWidth;
     public int SyncedPictureHeight => _syncedPictureHeight;

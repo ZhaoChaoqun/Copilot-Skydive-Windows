@@ -892,16 +892,10 @@ public interface IAgentModelClient
     void ResetConversation();
     void ResetConversation(bool rotateCacheKey) => ResetConversation();
     /// <summary>
-    /// Frozen reply/action ordering configured on the model client (macOS PR #175), used by
-    /// <see cref="AgentSession"/> when <see cref="AgentSessionOptions.ReplyActionOrder"/> is omitted
-    /// so Tier-1 warmup and formal turns share a byte-identical Prompt Cache prefix without concrete downcasts.
+    /// Explicitly configured immutable reply/action ordering on the model client (macOS PR #175), or
+    /// <c>null</c> when not explicitly configured.
     /// </summary>
     ReplyActionOrder? DefaultReplyActionOrder => null;
-    /// <summary>
-    /// Whether the model client's managed Tier-1/Reset/Geometry-sync system prompt includes static
-    /// Active speaker admission rules (macOS PR #139 / #175), or <c>null</c> when unmanaged.
-    /// </summary>
-    bool? DefaultIncludeVoiceAdmissionRules => null;
     /// <summary>
     /// Synchronizes the session's effective system-prompt ordering and static Active speaker admission flag
     /// into the model client so Tier-1 / Reset / Geometry-sync warmups match formal turns byte-for-byte
