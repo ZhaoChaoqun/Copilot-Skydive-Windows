@@ -581,7 +581,9 @@ public sealed class SingleTrackPlan
         else
         {
             IReadOnlyList<string> existingUids = UtteranceIds;
-            bool coversAllExisting = existingUids.Count > 0 &&
+            bool hasAnonymousSegment = _segments.Any(static s => s.UtteranceId is null);
+            bool coversAllExisting = !hasAnonymousSegment &&
+                                     existingUids.Count > 0 &&
                                      existingUids.All(u => ContainsOrdinal(cleanIncomingUids, u));
             if (coversAllExisting)
             {

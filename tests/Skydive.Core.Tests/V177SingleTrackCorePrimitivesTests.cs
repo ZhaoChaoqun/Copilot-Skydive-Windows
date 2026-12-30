@@ -283,13 +283,21 @@ internal static class V177SingleTrackCorePrimitivesTests
         revPlan.ApplyInFlightRun("改为打开 Slack 给欣然", speechConfirmed: true, ["m1", "m2"]);
         bool cleanMultiRev = revPlan.ActiveGoal == "改为打开 Slack 给欣然";
 
+        // R3 P1: Multi-UID named revision MUST NOT wipe an existing unconfirmed anonymous segment!
+        var anonGuardPlan = new SingleTrackPlan();
+        anonGuardPlan.Begin("发邮件", turnEpoch: 11, speechConfirmed: true, ["a1"]);
+        anonGuardPlan.ApplyInFlightRun("先别发", speechConfirmed: false, []);
+        anonGuardPlan.ApplyInFlightRun("给 Bob 发邮件", speechConfirmed: true, ["a1", "c1"]);
+        bool anonKeptUnconfirmed = !anonGuardPlan.SpeechConfirmed &&
+                                   anonGuardPlan.Segments.Any(static s => s.UtteranceId is null && s.Text == "先别发" && !s.SpeechConfirmed);
+
         var anonFreezePlan = new SingleTrackPlan();
         anonFreezePlan.Begin("匿名首句", turnEpoch: 10, speechConfirmed: true, []);
         anonFreezePlan.ApplyInFlightRun("后续追问", speechConfirmed: true, ["uNotDispatched"]);
         anonFreezePlan.Complete(executedExternalOrVisual: false, hadHardRefusal: true, now: 250.0);
         bool anonAnchorClean = !anonFreezePlan.ShouldSuppressCompletedFinal("后续追问", ["uNotDispatched"], now: 251.0);
-        check(cleanMultiRev && anonAnchorClean,
-            "v1.77 R2: multi-UID full revision replaces changed prefix cleanly and anonymous first dispatch never absorbs un-dispatched dirty UIDs");
+        check(cleanMultiRev && anonKeptUnconfirmed && anonAnchorClean,
+            "v1.77 R2/R3: multi-UID full revision replaces changed prefix cleanly, never wipes unconfirmed anonymous segment, and anonymous first dispatch never absorbs dirty UIDs");
 
         // (b) Same-text-different-UID bumps Revision; ClearPartial restores committed segment UID & SpeechConfirmed=true;
         //     ConsumeMatching(empty) is a no-op and ConsumeMatching(uid) preserves anonymous segments!
