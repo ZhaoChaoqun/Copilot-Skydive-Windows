@@ -5192,6 +5192,42 @@ internal static class DesktopAgentChecks
         bool handled = (await removed.RunAsync(true, null))!.Contains("暂时无法验证");
         Check(deniedImmediately && keptDenial && handled && !removed.ScreenDenied,
             $"Slow device enumeration cannot erase a denial; unplug is an outage (immediate={deniedImmediately}, retained={keptDenial}, handled={handled})");
+
+        // v1.73 #138: Exact WASAPI HResult 0x80070005 microphone access denial classification,
+        // non-polling LocalAccessCheck.MicrophoneDenied isolation from ScreenDenied, and non-clobbering text-turn status!
+        bool hrDeniedOk =
+            AudioCaptureEngine.IsMicrophoneAccessDenied(new UnauthorizedAccessException()) &&
+            AudioCaptureEngine.IsMicrophoneAccessDenied(new System.Runtime.InteropServices.COMException("denied", unchecked((int)0x80070005))) &&
+            AudioCaptureEngine.IsMicrophoneAccessDenied(AudioCaptureEngine.DeviceError(unchecked((int)0x80070005))) &&
+            !AudioCaptureEngine.IsMicrophoneAccessDenied(AudioCaptureEngine.DeviceError(unchecked((int)0x88890004))) &&
+            !AudioCaptureEngine.IsMicrophoneAccessDenied(AudioCaptureEngine.DeviceError(unchecked((int)0x80070490))) &&
+            !AudioCaptureEngine.IsMicrophoneAccessDenied(new AssistantException("network drop"));
+
+        bool denyMic = true;
+        var micCheck = new LocalAccessCheck((_, _) => Task.CompletedTask, () =>
+        {
+            if (denyMic) throw AudioCaptureEngine.DeviceError(unchecked((int)0x80070005));
+        });
+        string? micDeniedSummary = await micCheck.RunAsync(true, 1);
+        bool micDeniedSet = micCheck.MicrophoneDenied && !micCheck.ScreenDenied &&
+                            micDeniedSummary is not null && micDeniedSummary.Contains("Windows 拒绝访问麦克风", StringComparison.Ordinal);
+        denyMic = false;
+        // Enumeration alone after a previous recording denial MUST NOT silently claim live recording works!
+        string? micAfterEnumSummary = await micCheck.RunAsync(true, 1);
+        bool micHonestPendingVerify = micCheck.MicrophoneDenied && !micCheck.ScreenDenied &&
+                                      micAfterEnumSummary is not null && micAfterEnumSummary.Contains("上次录音被系统拒绝", StringComparison.Ordinal);
+        micCheck.ClearMicrophoneDenied();
+        string? micClearedSummary = await micCheck.RunAsync(true, 1);
+        bool micClearedOk = !micCheck.MicrophoneDenied &&
+                            micClearedSummary is not null && micClearedSummary.Contains("录音权限在开启语音时验证", StringComparison.Ordinal);
+
+        string activePreserved = DesktopAgentHost.ResolveStatusAfterVoiceStop(hasActiveTurn: true, activeTurnStatusText: "正在执行桌面任务…");
+        string activeFallback = DesktopAgentHost.ResolveStatusAfterVoiceStop(hasActiveTurn: true, activeTurnStatusText: "   ");
+        string idleStopped = DesktopAgentHost.ResolveStatusAfterVoiceStop(hasActiveTurn: false, activeTurnStatusText: "正在聆听…");
+        bool statusOk = activePreserved == "正在执行桌面任务…" && activeFallback == "处理中…" && idleStopped == "语音已关闭";
+
+        Check(hrDeniedOk && micDeniedSet && micHonestPendingVerify && micClearedOk && statusOk,
+            $"v1.73 #138: WASAPI 0x80070005 classification, MicrophoneDenied isolation from ScreenDenied, honest post-denial check, and active text-turn HUD status preservation verified (hr={hrDeniedOk}, denied={micDeniedSet}, honest={micHonestPendingVerify}, cleared={micClearedOk}, status={statusOk})");
     }
 
     private static void Check(bool condition, string name)

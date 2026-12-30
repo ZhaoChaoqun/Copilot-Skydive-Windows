@@ -9,12 +9,27 @@ internal sealed class LocalAccessCheck(
     Action checkInputDevice)
 {
     internal const string ScreenDeniedMessage = "Windows 拒绝截图。请右键悬浮条 → 权限与设备，检查系统设置后重新做本机检查。";
+    internal const string MicrophoneDeniedMessage = "Windows 拒绝访问麦克风。请右键悬浮条 → 权限与设备 → Windows 麦克风隐私设置允许桌面应用访问；不使用麦克风仍可输入文字。";
 
     private readonly object _gate = new();
     private CancellationTokenSource? _pending;
     private volatile bool _screenDenied;
+    private volatile bool _microphoneDenied;
 
     public bool ScreenDenied => _screenDenied;
+    public bool MicrophoneDenied => _microphoneDenied;
+
+    public void MarkMicrophoneDenied()
+    {
+        lock (_gate)
+            _microphoneDenied = true;
+    }
+
+    public void ClearMicrophoneDenied()
+    {
+        lock (_gate)
+            _microphoneDenied = false;
+    }
 
     public void Invalidate(bool denied = false)
     {
@@ -55,7 +70,7 @@ internal sealed class LocalAccessCheck(
                 ? await Task.Run(() => ProbeScreenAsync(monitor, ct), ct).WaitAsync(ct)
                 : "屏幕：仅对话模式，不检查截图。";
             ct.ThrowIfCancellationRequested();
-            string microphone = await Task.Run(CheckMicrophone, ct).WaitAsync(ct);
+            string microphone = await Task.Run(() => CheckMicrophone(ct), ct).WaitAsync(ct);
             lock (_gate)
             {
                 if (!ReferenceEquals(check, _pending))
@@ -110,12 +125,24 @@ internal sealed class LocalAccessCheck(
         return denied ? ScreenDeniedMessage : "屏幕：已获取并丢弃一帧，未保存或上传。";
     }
 
-    private string CheckMicrophone()
+    private string CheckMicrophone(CancellationToken ct)
     {
         try
         {
             checkInputDevice();
-            return "麦克风：已找到默认输入设备，未录音。录音权限在开启语音时验证。";
+            bool previouslyDenied = _microphoneDenied;
+            return previouslyDenied
+                ? "麦克风：已找到默认输入设备，但上次录音被系统拒绝。请确认系统麦克风隐私设置后重新开启语音验证。"
+                : "麦克风：已找到默认输入设备，未录音。录音权限在开启语音时验证。";
+        }
+        catch (Exception ex) when (AudioCaptureEngine.IsMicrophoneAccessDenied(ex))
+        {
+            lock (_gate)
+            {
+                if (_pending?.Token == ct && !ct.IsCancellationRequested)
+                    _microphoneDenied = true;
+            }
+            return MicrophoneDeniedMessage;
         }
         catch (AssistantException ex)
         {

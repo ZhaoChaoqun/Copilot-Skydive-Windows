@@ -128,6 +128,7 @@ public sealed class DesktopAgentHost : IDisposable
     }
 
     internal bool ScreenAccessDenied => _accessCheck.ScreenDenied;
+    internal bool MicrophoneAccessDenied => _accessCheck.MicrophoneDenied;
     internal void CancelAccessCheck() => _accessCheck.Invalidate();
 
     internal async Task<string?> CheckLocalAccessAsync()
@@ -769,7 +770,17 @@ public sealed class DesktopAgentHost : IDisposable
         if (!ActionGate.HasInteractiveDesktop())
             throw new AssistantException("请解锁 Windows 桌面后再开启语音。");
         if (_qaAudioSource is null)
-            AudioCaptureEngine.RequireInputDevice();
+        {
+            try
+            {
+                AudioCaptureEngine.RequireInputDevice();
+            }
+            catch (Exception ex) when (AudioCaptureEngine.IsMicrophoneAccessDenied(ex))
+            {
+                _accessCheck.MarkMicrophoneDenied();
+                throw new AssistantException(LocalAccessCheck.MicrophoneDeniedMessage);
+            }
+        }
         var session = EnsureSession();
         if (_disposed || !_voiceForwardingGate.IsCurrent(generation))
             return;
@@ -806,6 +817,11 @@ public sealed class DesktopAgentHost : IDisposable
                 AudioLevelChanged?.Invoke(qRms, qPeak);
         };
         audio.DiagnosticMessage += msg => DispatchError(msg);
+        audio.CaptureStarted += () =>
+        {
+            if (_voiceForwardingGate.IsEnabled(generation))
+                _accessCheck.ClearMicrophoneDenied();
+        };
 
         // Pre-warm Entra token, Tier-1 KV Cache + HTTP/2 pool, and local WGC D3D11 pool in parallel while connecting STT.
         _prewarmCoordinator?.OnVoiceConnect();
@@ -1112,17 +1128,7 @@ public sealed class DesktopAgentHost : IDisposable
             });
         };
 
-        voice.Faulted += ex =>
-        {
-            if (!_voiceForwardingGate.IsCurrent(generation))
-                return;
-            // PR #120 Round-2 P1: Synchronously revoke the faulted turn's permit AND clear ALL pending voice holds
-            // belonging to this voice session BEFORE disabling forwarding so no orphaned timers can wedge or kill newer turns!
-            session.OnVoiceFaulted(ex.Message);
-            DispatchError(ex is AssistantException ? ex.Message : $"语音连接异常：{ex.Message}");
-            // PR #129: Error-triggered voice teardown must NEVER wipe desktop annotations or fabricate a user-cleared notice.
-            _ = StopVoiceAsync(playCue: false, clearDesktopAnnotations: false);
-        };
+        voice.Faulted += ex => HandleVoiceFault(generation, ex, session);
 
         if (!_voiceForwardingGate.EnableIfMatching(generation))
         {
@@ -1164,14 +1170,38 @@ public sealed class DesktopAgentHost : IDisposable
         });
     }
 
-    public Task StopVoiceAsync(bool playCue = true, bool clearDesktopAnnotations = true)
+    public Task StopVoiceAsync(bool playCue = true, bool clearDesktopAnnotations = true, string stopReason = "user_stopped")
     {
-        _ = StopVoiceCore(playCue, clearDesktopAnnotations, keepRefreshPending: false);
+        _ = StopVoiceCore(playCue, clearDesktopAnnotations, keepRefreshPending: false, stopReason: stopReason);
         lock (_sync)
             return _stopVoiceTask;
     }
 
-    private long StopVoiceCore(bool playCue, bool clearDesktopAnnotations, bool keepRefreshPending)
+    internal void HandleVoiceFault(long generation, Exception ex, AgentSession session)
+    {
+        if (!_voiceForwardingGate.IsCurrent(generation))
+            return;
+        bool micDenied = AudioCaptureEngine.IsMicrophoneAccessDenied(ex);
+        if (micDenied)
+            _accessCheck.MarkMicrophoneDenied();
+        // PR #120 Round-2 P1 + PR #138 + PR #150: Synchronously retire voice holds while preserving any
+        // active text turn that has no real voice commit hold; never wipe desktop annotations on mic/transport fault.
+        session.OnVoiceFaulted(micDenied ? "microphone_revoked" : ex.Message);
+        DispatchError(micDenied
+            ? LocalAccessCheck.MicrophoneDeniedMessage
+            : (ex is AssistantException ? ex.Message : $"语音连接异常：{ex.Message}"));
+        _ = StopVoiceAsync(
+            playCue: false,
+            clearDesktopAnnotations: false,
+            stopReason: micDenied ? "microphone_revoked" : "voice_faulted");
+    }
+
+    internal static string ResolveStatusAfterVoiceStop(bool hasActiveTurn, string? activeTurnStatusText) =>
+        hasActiveTurn
+            ? (string.IsNullOrWhiteSpace(activeTurnStatusText) ? "处理中…" : activeTurnStatusText)
+            : "语音已关闭";
+
+    private long StopVoiceCore(bool playCue, bool clearDesktopAnnotations, bool keepRefreshPending, string stopReason = "user_stopped")
     {
         _voiceShortcut.Reset();
         // PR #33 Issue #28 + PR #129 R5/R7 P1 #3/#4: synchronously disable audio forwarding, advance Core voice
@@ -1220,7 +1250,7 @@ public sealed class DesktopAgentHost : IDisposable
             {
                 _telemetry?.RecordEvent("voice_session_stopped", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
                 {
-                    ["reason"] = "user_stopped"
+                    ["reason"] = stopReason
                 });
                 try { await voice.StopVoiceTranscriptionAsync().ConfigureAwait(false); } catch { }
                 voice.Dispose();
@@ -1255,7 +1285,9 @@ public sealed class DesktopAgentHost : IDisposable
         // PR #45 + #47: clear un-acted voice fragments and allow substantive wrap-up memory consolidation.
         try { _session?.OnVoiceSessionStopped(triggerConsolidation: !_disposed && !keepRefreshPending); } catch { }
 
-        RaiseSnapshot("语音已关闭");
+        // PR #138: Standalone voice stop/revocation while a text turn is actively running must flip
+        // VoiceActive=false without clobbering the active text turn's HUD status text!
+        RaiseSnapshot(ResolveStatusAfterVoiceStop(_session?.HasActiveTurn == true, _session?.Snapshot.StatusText));
         return disabledGen;
     }
 
