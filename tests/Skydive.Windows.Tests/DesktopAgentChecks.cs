@@ -4915,6 +4915,41 @@ internal static class DesktopAgentChecks
 
         Check(r7OldPosSparedMovedStroke && r7NewPosErasedMovedStroke && r7ClosedCanvasNotResurrectedOnB,
             $"v1.66 R7 regressions: moved-undo={r7OldPosSparedMovedStroke}/{r7NewPosErasedMovedStroke}, closed-no-resurrect={r7ClosedCanvasNotResurrectedOnB}");
+
+        // 11. v1.66 R8 Codex P1 & P2 regressions:
+        //    (a) R8 P1: Canvas commits x then y -> moves +100px -> undo_shape undoes y: x in WPF & InkLayer BOTH stay at +100px!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("canvas open id=mv_hist title=\"Hist\" 400 200 300 200",
+                   "ink pen down canvas=mv_hist id=hx 450,260 510,260", "ink pen up",
+                   "ink pen down canvas=mv_hist id=hy 450,320 510,320", "ink pen up",
+                   "canvas move id mv_hist 500 200",
+                   "undo_shape");
+        await Draw("ink eraser down 460,260", "ink eraser up");
+        bool r8UndoHistoryMovedSparedOld =
+            overlay.InkLayer.Strokes.Count(s => s.Id == "hx") == 1 &&
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "hy") &&
+            canvas.GetVisibleShapeIds().SequenceEqual(["hx"]);
+        await Draw("ink eraser down 580,260", "ink eraser up");
+        bool r8UndoHistoryMovedErasedNew =
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "hx") &&
+            canvas.GetVisibleShapeIds().Count == 0;
+
+        //    (b) R8 P2: Gesture pen x overwritten by identical-appearance one-shot pen x, then closing an unrelated empty canvas
+        //        MUST NOT fold the two distinct-source undo snapshots together; undo_shape restores the original gesture pen in InkLayer!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen down id=gx red 3 100,100 180,100", "ink pen up",
+                   "ink pen red 3 100,100 180,100 id gx",
+                   "canvas open id=empty_b title=\"Empty\" 700 300 200 150",
+                   "canvas close id empty_b",
+                   "undo_shape");
+        bool r8UnrelatedCanvasClosePreservedSourceUndo =
+            canvas.GetVisibleShapeIds().SequenceEqual(["gx"]) &&
+            overlay.InkLayer.Strokes.Count(s => s.Id == "gx") == 1;
+
+        Check(r8UndoHistoryMovedSparedOld && r8UndoHistoryMovedErasedNew && r8UnrelatedCanvasClosePreservedSourceUndo,
+            $"v1.66 R8 regressions: hist-moved={r8UndoHistoryMovedSparedOld}/{r8UndoHistoryMovedErasedNew}, sig-source-undo={r8UnrelatedCanvasClosePreservedSourceUndo}");
     }
 
     private static async Task CheckReviewHudAsync()

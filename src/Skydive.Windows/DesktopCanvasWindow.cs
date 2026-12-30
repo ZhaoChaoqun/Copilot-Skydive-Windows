@@ -951,6 +951,7 @@ public sealed class DesktopCanvasWindow : Window
             {
                 var sb = new System.Text.StringBuilder(80);
                 sb.Append(s.DisplayHandle ?? 0).Append('|').Append(s.OwnerPid).Append('|').Append(s.Id).Append('|').Append(s.Kind).Append('|').Append(s.CanvasId ?? string.Empty)
+                  .Append('|').Append(s.InkStrokeInstanceId?.ToString("N") ?? string.Empty)
                   .Append('|').Append(s.Color ?? string.Empty).Append('|').Append(s.Fill ?? string.Empty)
                   .Append('|').Append(s.StrokeWidth.ToString("G9", System.Globalization.CultureInfo.InvariantCulture))
                   .Append('|').Append(s.Radius?.ToString("G9", System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty)
@@ -2701,6 +2702,13 @@ public sealed class DesktopCanvasWindow : Window
             foreach (var s in _shapes.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
                 TransformShape(s);
             foreach (var s in _previewShapesByKey.Values.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
+                TransformShape(s);
+            foreach (var snapshot in _shapeUndoStack)
+            {
+                foreach (var s in snapshot.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
+                    TransformShape(s);
+            }
+            foreach (var s in _shapeClipboard.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
                 TransformShape(s);
             for (int l = 0; l < _labels.Count; l++)
             {
