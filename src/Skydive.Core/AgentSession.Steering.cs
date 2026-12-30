@@ -463,20 +463,14 @@ public sealed partial class AgentSession
                 if (timerToken.IsCancellationRequested || _disposed)
                     return;
 
-                bool stillHeld;
-                lock (_turnControlGate)
-                {
-                    stillHeld = _pendingBargeIns.TryGetValue(cleanUid, out var current) &&
-                                ReferenceEquals(current.HoldTimer, timerCts);
-                }
-                if (!stillHeld)
-                    return;
-
-                _telemetry.RecordEvent("voice.commit_barrier_timeout", Snapshot.TurnId, new Dictionary<string, object?>
-                {
-                    ["utterance_id"] = cleanUid
-                });
-                FailClosedHoldSyncAndScheduleInterrupt(cleanUid, "commit_barrier_timeout");
+                // Atomically verify ReferenceEquals(entry.HoldTimer, timerCts) INSIDE FailClosedHoldSyncAndScheduleInterrupt's
+                // _turnControlGate -> _speculativeGate critical section BEFORE marking Resolved or revoking the turn!
+                FailClosedHoldSyncAndScheduleInterrupt(
+                    cleanUid,
+                    "commit_barrier_timeout",
+                    clearAllHolds: false,
+                    expectedTimer: timerCts,
+                    emitTimeoutTelemetry: true);
             }
             catch (OperationCanceledException)
             {
@@ -545,7 +539,12 @@ public sealed partial class AgentSession
     /// When <c>clearAllHolds == true</c> and NO real commit hold is active (<c>VoiceHoldEnabled == false</c>),
     /// atomically retires all pending barge-in UIDs and wakes continuation hold WITHOUT revoking a running turn!
     /// </summary>
-    internal void FailClosedHoldSyncAndScheduleInterrupt(string? uid, string reason, bool clearAllHolds = false)
+    internal void FailClosedHoldSyncAndScheduleInterrupt(
+        string? uid,
+        string reason,
+        bool clearAllHolds = false,
+        CancellationTokenSource? expectedTimer = null,
+        bool emitTimeoutTelemetry = false)
     {
         string? cleanUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
 
@@ -563,6 +562,18 @@ public sealed partial class AgentSession
         {
             lock (_speculativeGate)
             {
+                // When triggered by a hold timer, verify exact timer identity BEFORE marking Resolved or removing
+                // so a superseded timer can NEVER resolve or revoke a refreshed hold for the same UID!
+                if (expectedTimer is not null)
+                {
+                    if (cleanUid is null ||
+                        !_pendingBargeIns.TryGetValue(cleanUid, out var activeEntry) ||
+                        !ReferenceEquals(activeEntry.HoldTimer, expectedTimer))
+                    {
+                        goto ExitLock;
+                    }
+                }
+
                 if (cleanUid is not null)
                     _voiceUtteranceLedger.Insert(cleanUid, VoiceUtteranceFlags.Resolved);
 
@@ -668,6 +679,14 @@ public sealed partial class AgentSession
 
         if (!emittedFailClosed)
             return;
+
+        if (emitTimeoutTelemetry && cleanUid is not null)
+        {
+            _telemetry.RecordEvent("voice.commit_barrier_timeout", Snapshot.TurnId, new Dictionary<string, object?>
+            {
+                ["utterance_id"] = cleanUid
+            });
+        }
 
         _telemetry.RecordEvent("voice.commit_barrier_fail_closed", Snapshot.TurnId, new Dictionary<string, object?>
         {
@@ -1341,8 +1360,6 @@ public sealed partial class AgentSession
         {
             if (resolvedUid is not null)
                 ReleaseVoiceHold(resolvedUid);
-            else
-                WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
         }
         else if (resolvedUid is not null && HasVoiceHold(resolvedUid))
         {
@@ -1355,10 +1372,6 @@ public sealed partial class AgentSession
         else if (resolvedUid is not null)
         {
             RetirePendingBargeInWithoutHold(resolvedUid);
-        }
-        else
-        {
-            WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
         }
 
         if (!matchesForeground)

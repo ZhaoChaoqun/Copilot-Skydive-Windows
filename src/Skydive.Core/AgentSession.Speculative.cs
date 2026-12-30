@@ -494,10 +494,6 @@ public sealed partial class AgentSession
         {
             FailClosedHoldSyncAndScheduleInterrupt(null, "uncorrelated_transcription_error");
         }
-        else
-        {
-            WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
-        }
 
         lock (_voiceStateGate)
         {
@@ -661,6 +657,14 @@ public sealed partial class AgentSession
                 {
                     entry.TurnEpoch = nextEpoch;
                     entry.PromotionTaskId = null;
+                }
+                else if (!entry.HasActiveHold)
+                {
+                    // Retire uninherited non-PTT orphan records from earlier completed turns so dropped
+                    // terminal callbacks can NEVER accumulate unboundedly across independent turns!
+                    _voiceUtteranceLedger.Insert(uid, VoiceUtteranceFlags.Resolved);
+                    (toRemove ??= []).Add(uid);
+                    continue;
                 }
 
                 // Seed #170 continuation-boundary follow-up speech strictly for entries belonging to this
@@ -1614,8 +1618,6 @@ public sealed partial class AgentSession
         }
         if (normUtt is not null || normItem is not null)
             RetirePendingBargeInWithoutHold(normUtt ?? normItem);
-        else
-            WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
 
         // PR #129 R8 P1 #4: Sample TurnEpoch BEFORE HasActiveTurn inside _voiceStateGate!
         long capturedEpochFinalTimeout = TurnEpoch;

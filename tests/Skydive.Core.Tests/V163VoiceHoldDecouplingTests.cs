@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Net;
+using System.Text;
 
 namespace Skydive.Core.Tests;
 
@@ -23,9 +25,10 @@ internal static class V163VoiceHoldDecouplingTests
                             SkydiveEnvConfig.ResolveVoiceHoldEnabled(k => k == SkydiveEnvConfig.VoiceHoldEnabledEnvVar ? "true" : null);
         bool explicitFalse = !SkydiveEnvConfig.ResolveVoiceHoldEnabled(k => k == SkydiveEnvConfig.VoiceHoldEnabledEnvVar ? "0" : null) &&
                              !SkydiveEnvConfig.ResolveVoiceHoldEnabled(k => k == SkydiveEnvConfig.VoiceHoldEnabledEnvVar ? "false" : null);
-        bool optionsDefaultFalse = !new AgentSessionOptions().VoiceHoldEnabled;
+        // Isolate from any outer process env var SKYDIVE_VOICE_HOLD_ENABLED=1
+        bool optionsMatchesEnv = new AgentSessionOptions().VoiceHoldEnabled == SkydiveEnvConfig.ResolveVoiceHoldEnabled();
 
-        check(unsetDefaultFalse && explicitTrue && explicitFalse && optionsDefaultFalse,
+        check(unsetDefaultFalse && explicitTrue && explicitFalse && optionsMatchesEnv,
             "v1.63 #150: SKYDIVE_VOICE_HOLD_ENABLED defaults to false and honors explicit opt-in/opt-out");
     }
 
@@ -195,27 +198,54 @@ internal static class V163VoiceHoldDecouplingTests
         // 2. ASR commit timeout without real hold retires uTmo without revoking turn
         session.OnVoiceSpeechStarted("uTmo");
         session.OnVoiceAsrCommitTimedOut("uTmo");
-        // 3. Correlated transcription error retires uErr (and consumes PartialBrake), while anonymous error preserves uLive!
-        session.OnVoiceSpeechStarted("uErr");
-        session.OnVoiceSpeechStarted("uLive");
-        session.OnVoiceTranscriptionError("transient_error", "uErr");
-        session.OnVoiceTranscriptionError("anonymous_error", null);
+        // 3. Correlated transcription error retires uErr (and consumes PartialBrake), while anonymous error/timeout
+        //    MUST preserve uLive's #170 continuation speech hold until uLive's own Final arrives!
+        var holdStep1Enter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holdStep1Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holdStep2Enter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holdModel = new ScriptedModel(
+            async (_, ct) => { holdStep1Enter.TrySetResult(); await holdStep1Release.Task.WaitAsync(ct); return "move 20,20\nclick\n"; },
+            (_, _) => { holdStep2Enter.TrySetResult(); return Task.FromResult("say \"Steered\"\ndone\n"); });
+        using var holdSession = CreateSession(holdModel, new StubDesktop(), voiceHoldEnabled: false);
+        holdSession.ContinuationSpeechHoldTimeoutMsForTesting = 1500;
+        holdSession.OnVoiceSessionStarted();
+        Task<AgentTurnReport> holdTurn = holdSession.SubmitTurnAsync("Anonymous error preservation", fromVoice: false);
+        await holdStep1Enter.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
-        bool uLivePreserved = session.PendingBargeInCountForTesting == 1 && session.HasActiveTurn;
-        session.OnVoiceSpeechDiscarded("uLive", SpeechDiscardReason.ShortBurst);
-        bool allRetired = session.PendingBargeInCountForTesting == 0 && session.HasActiveTurn;
+        holdSession.OnVoiceSpeechStarted("uErr");
+        holdSession.OnVoiceSpeechStarted("uLive");
+        holdSession.OnVoiceTranscriptionError("transient_error", "uErr");
+        holdStep1Release.TrySetResult();
+
+        // Wait until #170 continuation hold is actively waiting on uLive
+        for (int i = 0; i < 60 && !holdSession.IsHoldingContinuationForActiveSpeechForTesting; i++)
+            await Task.Delay(10);
+        bool holdingBeforeAnon = holdSession.IsHoldingContinuationForActiveSpeechForTesting;
+
+        // Anonymous error, anonymous timeout, and anonymous discard MUST NOT clear uLive's #170 wait!
+        holdSession.OnVoiceTranscriptionError("anonymous_error", null);
+        holdSession.OnVoiceAsrCommitTimedOut(null, null);
+        holdSession.OnVoiceSpeechDiscarded(null, SpeechDiscardReason.ShortBurst);
+        await Task.Delay(40);
+        bool stillHoldingAfterAnon = holdSession.IsHoldingContinuationForActiveSpeechForTesting &&
+                                     !holdStep2Enter.Task.IsCompleted &&
+                                     holdSession.PendingBargeInCountForTesting == 1;
+
+        // uLive's Final arrives -> steers and completes cleanly!
+        await holdSession.HandleVoiceFinalTranscriptAsync("改成右键点击", new SpeechUtteranceMetrics(0.06, 0.03, 400, 18), "uLive");
+        AgentTurnReport holdReport = await holdTurn.WaitAsync(TimeSpan.FromSeconds(3));
 
         release.TrySetResult();
         AgentTurnReport report = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
         // Late Finals for retired UIDs must all be rejected
         var late1 = await session.HandleVoiceFinalTranscriptAsync("旧句1", null, "uDisc");
         var late2 = await session.HandleVoiceFinalTranscriptAsync("旧句2", null, "uTmo");
-        var late3 = await session.HandleVoiceFinalTranscriptAsync("旧句3", null, "uErr");
+        var late3 = await holdSession.HandleVoiceFinalTranscriptAsync("旧句3", null, "uErr");
 
-        check(uLivePreserved && allRetired && report.Completed &&
-              desktop.ExecutedTools.Contains("press") &&
+        check(holdingBeforeAnon && stillHoldingAfterAnon && holdReport.Completed &&
+              report.Completed && desktop.ExecutedTools.Contains("press") &&
               late1 is null && late2 is null && late3 is null,
-            "v1.63 #150: Discard/ASR timeout/transcription error retire pending UIDs without revoking turn when VoiceHoldEnabled=false, and anonymous error preserves unrelated UIDs");
+            "v1.63 #150: Discard/ASR timeout/transcription error retire pending UIDs without revoking turn when VoiceHoldEnabled=false, and anonymous errors preserve tracked #170 waits");
     }
 
     private static async Task TestCrossTurnIsolationAndPartialBrakeRevisedFinalAsync(Action<bool, string> check)
@@ -240,9 +270,11 @@ internal static class V163VoiceHoldDecouplingTests
         t1Release.TrySetResult();
         _ = await t1.WaitAsync(TimeSpan.FromSeconds(3));
 
-        // Independent Turn 2 runs a multi-step sequence: uOrphanFromT1 must NOT trigger a continuation hold on Turn 2!
+        // Independent Turn 2 runs a multi-step sequence: uOrphanFromT1 must NOT stall Turn 2 AND must be retired on adoption!
         AgentTurnReport t2 = await session.SubmitTurnAsync("Independent Turn 2", fromVoice: false).WaitAsync(TimeSpan.FromSeconds(3));
-        bool noCrossTurnStall = t2.Completed &&
+        bool orphanRetired = session.PendingBargeInCountForTesting == 0;
+        AgentTurnReport? lateOrphan = await session.HandleVoiceFinalTranscriptAsync("旧孤儿句", null, "uOrphanFromT1");
+        bool noCrossTurnStall = t2.Completed && orphanRetired && lateOrphan is null &&
                                 !telemetry.Events.Any(e => e.Name == "continuation.speech_coalesce_hold_ended");
 
         // 2. Partial fast-brake removes pending WITHOUT marking resolved so revised compound Final still runs!
@@ -271,8 +303,59 @@ internal static class V163VoiceHoldDecouplingTests
 
     private static async Task TestPushToTalkPromotionTransferAndUnheldBrakeWithoutHoldAsync(Action<bool, string> check)
     {
-        // With VoiceHoldEnabled=false in Push-to-Talk mode, unheld speech during an active turn
-        // STILL tracks in _pendingBargeIns (for urgent brake & Double-Escape) without entering continuation hold!
+        var near = new SpeechUtteranceMetrics(0.06, 0.03, 350, 15);
+        var fakeConn = new AzureConnection(_ => ValueTask.FromResult("token"), k => k == SkydiveEnvConfig.AzureEndpointEnvVar ? "https://myres.openai.azure.com" : null);
+
+        // 1. Real speculative promotion with VoiceHoldEnabled=false in Push-to-Talk mode:
+        //    matching promotionId held onset ("next_match") transfers & survives natural completion of its adopted turn,
+        //    while an earlier non-matching PTT onset ("stale_other") is retired!
+        using var terra = new TerraResponsesClient(fakeConn, new StaticSseHandler("ptt_promo_1", "done\n"));
+        AgentSession? promoOwner = null;
+        var wrapper = new SpeculativePromoteHookModel(terra, () => promoOwner!.OnVoiceSpeechStarted("next_match", pushToTalkHeld: true));
+        using var promoSession = new AgentSession(
+            wrapper,
+            SkydiveWireProtocol.Default,
+            new StubDesktop(),
+            new StubOverlay(),
+            NullTelemetrySink.Instance,
+            new StubArchive(),
+            new StubMemory(),
+            new AgentSessionOptions
+            {
+                EnableInterCommandPacing = false,
+                SpeculativePartialAsrEnabled = true,
+                PushToTalkEnabled = true,
+                VoiceHoldEnabled = false,
+                VadMinUtterancePeakRms = 0.015
+            });
+        promoOwner = promoSession;
+        promoSession.OnVoiceSessionStarted();
+
+        // Seed a stale PTT onset during an active turn so it lives in _pendingBargeIns with a non-matching epoch/promotionId
+        promoSession.OnVoiceSpeechStarted("seed_req", pushToTalkHeld: true);
+        var seedTask = promoSession.SubmitTurnAsync("先跑一轮", fromVoice: false);
+        await seedTask.WaitAsync(TimeSpan.FromSeconds(3));
+        // Now inject an active-turn-like pending PTT onset bound to an older epoch (not the upcoming promotionId)
+        promoSession.OnVoiceSpeechStarted("stale_other", pushToTalkHeld: true);
+        promoSession.HoldVoiceCommit("stale_other", 30.0, requireVoiceSessionActive: true);
+
+        promoSession.OnVoiceSpeechStarted("req_promo", pushToTalkHeld: true);
+        promoSession.OnVoicePartialTranscript("打开日历", "req_promo", near, identityVerified: true);
+        promoSession.OnVoiceSpeechStopped(near, "req_promo", "打开日历");
+        for (int i = 0; i < 60 && !promoSession.HasPendingSpeculativeTurnForTesting; i++)
+            await Task.Delay(10);
+
+        AgentTurnReport? adopted = await promoSession.HandleVoiceFinalTranscriptAsync("打开日历", near, "req_promo");
+        bool staleRetired = !promoSession.IsVoiceCommandAdmitted("stale_other");
+        bool matchingTransferredNoHold = wrapper.ConfirmCalled &&
+                                         adopted is { Completed: true } &&
+                                         promoSession.ActiveVoiceHoldCount == 0 &&
+                                         promoSession.PendingBargeInCountForTesting == 1;
+        AgentTurnReport? followUp = await promoSession.HandleVoiceFinalTranscriptAsync("查看明天日程", near, "next_match");
+        bool followUpCompleted = followUp is { Completed: true } && promoSession.PendingBargeInCountForTesting == 0;
+
+        // 2. Unheld speech during an active PTT turn tracks in _pendingBargeIns without creating a commit hold,
+        //    and urgent brake stops the turn immediately!
         var enter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var desktop = new StubDesktop();
         var model = new ScriptedModel(
@@ -285,13 +368,13 @@ internal static class V163VoiceHoldDecouplingTests
 
         session.OnVoiceSpeechStarted("uUnheldBrake", pushToTalkHeld: false);
         bool trackedUnheldNoHold = session.PendingBargeInCountForTesting == 1 && session.ActiveVoiceHoldCount == 0;
-        // Unheld urgent brake stops the turn immediately even without VoiceHoldEnabled!
-        _ = await session.HandleVoiceFinalTranscriptAsync("别发", new SpeechUtteranceMetrics(0.06, 0.03, 300, 15), "uUnheldBrake");
+        _ = await session.HandleVoiceFinalTranscriptAsync("别发", near, "uUnheldBrake");
         AgentTurnReport stopped = await activeTurn.WaitAsync(TimeSpan.FromSeconds(3));
 
-        check(trackedUnheldNoHold && stopped.Interrupted && desktop.ExecutedTools.Count == 0 &&
+        check(staleRetired && matchingTransferredNoHold && followUpCompleted &&
+              trackedUnheldNoHold && stopped.Interrupted && desktop.ExecutedTools.Count == 0 &&
               session.PendingBargeInCountForTesting == 0,
-            "v1.63 #150: Push-to-Talk unheld urgent brake works with VoiceHoldEnabled=false without creating a commit hold");
+            "v1.63 #150: Speculative PTT promotion transfers matching UID and retires non-matching UID with VoiceHoldEnabled=false, and unheld brake stops immediately");
     }
 
     private static async Task TestOptInVoiceHoldEnabledRestoresCommitBarrierAsync(Action<bool, string> check)
@@ -308,9 +391,15 @@ internal static class V163VoiceHoldDecouplingTests
         Task<AgentTurnReport> turnTask = session.SubmitTurnAsync("Opt-in hold turn", fromVoice: false);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
-        session.OnVoiceSpeechStarted("uOptIn");
+        // Codex R1 P1: Superseding a short timer with a refreshed longer timer for the same UID
+        // MUST NOT allow the stale timer to mark the UID Resolved or revoke the refreshed hold!
+        session.HoldVoiceCommit("uOptIn", timeoutSeconds: 0.04, requireVoiceSessionActive: true);
+        session.HoldVoiceCommit("uOptIn", timeoutSeconds: 10.0, requireVoiceSessionActive: true);
+        await Task.Delay(80); // Past the old 40ms timer deadline
+        bool supersededTimerDidNotKill = session.ActiveVoiceHoldCount == 1 && session.HasActiveTurn;
+
         release.TrySetResult();
-        await Task.Delay(50);
+        await Task.Delay(40);
         bool blockedWhileHeld = session.ActiveVoiceHoldCount == 1 &&
                                 session.PendingBargeInCountForTesting == 1 &&
                                 desktop.ExecutedTools.Count == 0;
@@ -318,9 +407,62 @@ internal static class V163VoiceHoldDecouplingTests
         session.OnVoiceSpeechDiscarded("uOptIn", SpeechDiscardReason.ShortBurst);
         AgentTurnReport report = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
 
-        check(blockedWhileHeld && report.Completed && desktop.ExecutedTools.Contains("press") &&
+        check(supersededTimerDidNotKill && blockedWhileHeld && report.Completed && desktop.ExecutedTools.Contains("press") &&
               session.ActiveVoiceHoldCount == 0 && session.PendingBargeInCountForTesting == 0,
-            "v1.63 #150: Opt-in VoiceHoldEnabled=true preserves strict commit-risk barrier and benign release");
+            "v1.63 #150: Opt-in VoiceHoldEnabled=true preserves strict commit-risk barrier, ignores superseded timers atomically, and releases benignly");
+    }
+
+    private sealed class StaticSseHandler(string responseId, string wireText) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string escaped = wireText.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n");
+            string sse =
+                $"event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"{escaped}\"}}\n\n" +
+                $"event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"{responseId}\",\"status\":\"completed\",\"output\":[{{\"type\":\"message\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{escaped}\"}}]}}]}}}}\n\n";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+            });
+        }
+    }
+
+    private sealed class SpeculativePromoteHookModel(TerraResponsesClient inner, Action onPromote) : IAgentModelClient
+    {
+        public bool ConfirmCalled { get; private set; }
+        public bool SupportsSpeculativeResponses => inner.SupportsSpeculativeResponses;
+        public string? SpeculativeSkipReason => inner.SpeculativeSkipReason;
+        public ulong? ReserveResponseGeneration() => inner.ReserveResponseGeneration();
+        public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onDelta, CancellationToken ct) =>
+            inner.StreamTurnAsync(request, onDelta, ct);
+        public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onDelta, ulong? responseGeneration, CancellationToken ct) =>
+            inner.StreamTurnAsync(request, onDelta, responseGeneration, ct);
+        public Task<Guid?> StartSpeculativeResponseAsync(ModelTurnRequest request, CancellationToken ct = default) =>
+            inner.StartSpeculativeResponseAsync(request, ct);
+        public Task<Guid?> StartSpeculativeResponseAsync(ModelTurnRequest request, string? utteranceId, SpeculativeAttemptState? attempt, CancellationToken ct = default) =>
+            inner.StartSpeculativeResponseAsync(request, utteranceId, attempt, ct);
+        public async Task<SpeculativePromotionResult> PromoteSpeculativeResponseAsync(Guid id, CancellationToken ct = default)
+        {
+            var res = await inner.PromoteSpeculativeResponseAsync(id, ct).ConfigureAwait(false);
+            onPromote();
+            return res;
+        }
+        public bool TryConfirmPromotedSpeculativeAdoption(ulong responseGeneration)
+        {
+            ConfirmCalled = true;
+            return inner.TryConfirmPromotedSpeculativeAdoption(responseGeneration);
+        }
+        public Task AbortSpeculativePromotionAsync(Guid id, ulong? responseGeneration = null) =>
+            inner.AbortSpeculativePromotionAsync(id, responseGeneration);
+        public Task DiscardSpeculativeResponseAsync(Guid id) => inner.DiscardSpeculativeResponseAsync(id);
+        public Task CancelPromotedSpeculativeResponseAsync(Guid id) => inner.CancelPromotedSpeculativeResponseAsync(id);
+        public Task<ModelTurnOutcome> AwaitPromotedSpeculativeResponseAsync(Guid id, Action<string> onDelta, ulong? responseGeneration, CancellationToken ct = default) =>
+            inner.AwaitPromotedSpeculativeResponseAsync(id, onDelta, responseGeneration, ct);
+        public void CancelInFlightTurn() => inner.CancelInFlightTurn();
+        public void ResetConversation() => inner.ResetConversation();
+        public void ResetConversation(bool rotateCacheKey) => inner.ResetConversation(rotateCacheKey);
+        public int? SyncPictureGeometry(int w, int h, double ppp, CursorSpeedPreset speed) => inner.SyncPictureGeometry(w, h, ppp, speed);
+        public bool MatchesSyncedPictureGeometry(int w, int h, double ppp, CursorSpeedPreset speed) => inner.MatchesSyncedPictureGeometry(w, h, ppp, speed);
     }
 
     private static AgentSession CreateSession(
