@@ -589,6 +589,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
     private VoiceRouteTriggerContext? _latestTriggerContext;
     private VoiceRouterState? _lastEvaluatedRouterState;
     private LiveSpeakerHint? _lastEvaluatedLiveSpeaker;
+    private long _lastClosedOrCompletedEpoch = -1;
     private bool _drainInFlight;
     private bool _drainNeedsRepass;
     private ulong _drainGeneration;
@@ -701,6 +702,8 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
             if (allowDirty && _plan.PeekDirtyForDrain(ep) is { } dirty)
                 return dirty;
             _plan.CloseFollowUp(ep);
+            if (expectedTurnEpoch > _lastClosedOrCompletedEpoch)
+                _lastClosedOrCompletedEpoch = expectedTurnEpoch;
             return null;
         }
     }
@@ -713,7 +716,11 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
         lock (_gate)
         {
             if (!_disposed)
+            {
                 _plan.CloseFollowUp(ep);
+                if (expectedTurnEpoch > _lastClosedOrCompletedEpoch)
+                    _lastClosedOrCompletedEpoch = expectedTurnEpoch;
+            }
         }
     }
 
@@ -989,6 +996,10 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
         {
             if (_disposed)
                 return;
+            if (completedTurnEpoch.HasValue && completedTurnEpoch.Value > _lastClosedOrCompletedEpoch)
+                _lastClosedOrCompletedEpoch = completedTurnEpoch.Value;
+            else if (!completedTurnEpoch.HasValue && _plan.IsActive && (long)_plan.TurnEpoch > _lastClosedOrCompletedEpoch)
+                _lastClosedOrCompletedEpoch = (long)_plan.TurnEpoch;
             _plan.Complete(executedExternalOrVisual, hadHardRefusal, now, expectedTurnEpoch: expectedEpoch);
             if (!_feed.IsEmpty)
                 ScheduleDrainLocked();
@@ -1377,6 +1388,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 // 5. Single atomic _gate critical section verifying _feed.Revision, frozen PreflightTurnEpoch,
                 //    AcceptingFollowUp closing window, AND committing state!
                 bool staleRevision = false;
+                bool recheckCompletedTurn = false;
                 bool staleFrozenEpoch = false;
                 bool deferredForClosingTurn = false;
                 bool shouldReturn = false;
@@ -1523,11 +1535,18 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                 }
                                 else if (postHost.State == VoiceRouterState.Running)
                                 {
-                                    // P1 #4/#6: Atomically check BOTH captured AcceptingFollowUp AND _plan.FollowUpClosed
-                                    // inside _gate (serialized with PeekDirtyGoalOrCloseFollowUp!) so a concurrent
-                                    // terminal close can NEVER lose follow-up B!
+                                    // R3 P1 #2: Guard BOTH in-progress terminal close (_plan.FollowUpClosed) AND already-completed
+                                    // turns where NotifyActiveTurnCompleted already cleared _plan.IsActive (tracked monotonically
+                                    // via _lastClosedOrCompletedEpoch) — NEVER recreate a dead plan or swallow B!
                                     ulong liveEpochU = (ulong)Math.Max(0, postHost.TurnEpoch);
-                                    if (!postHost.AcceptingFollowUp || _plan.IsFollowUpClosedForEpoch(liveEpochU))
+                                    bool planCompletedOrAdvanced =
+                                        (_plan.IsActive && _plan.TurnEpoch != liveEpochU) ||
+                                        (!_plan.IsActive && postHost.TurnEpoch <= _lastClosedOrCompletedEpoch);
+                                    if (planCompletedOrAdvanced)
+                                    {
+                                        recheckCompletedTurn = true;
+                                    }
+                                    else if (!postHost.AcceptingFollowUp || _plan.IsFollowUpClosedForEpoch(liveEpochU))
                                     {
                                         _feed.MarkEvaluated(revision);
                                         deferredForClosingTurn = true;
@@ -1540,7 +1559,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                         settledWaiters = DetachWaitersUpToLocked(revision);
                                         if (!_plan.IsActive)
                                         {
-                                            _plan.Begin(consumed.Text, (ulong)Math.Max(0, postHost.TurnEpoch), consumed.SpeechConfirmed, consumed.UtteranceIds, consumed.Segments);
+                                            _plan.Begin(consumed.Text, liveEpochU, consumed.SpeechConfirmed, consumed.UtteranceIds, consumed.Segments);
                                             inFlightGoalChanged = true;
                                         }
                                         else
@@ -1581,6 +1600,14 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                     _host.OnStaleTriggerDiscarded(uids, triggerCtx);
                     ResolveWaiters(settledWaiters, null);
                     continue;
+                }
+
+                if (recheckCompletedTurn)
+                {
+                    SingleTrackHostState freshHost = _host.CaptureState();
+                    if (freshHost.State != VoiceRouterState.Running || freshHost.TurnEpoch != postHost.TurnEpoch)
+                        continue;
+                    return;
                 }
 
                 if (staleRevision)

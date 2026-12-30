@@ -3107,6 +3107,18 @@ public sealed partial class AgentSession : IDisposable
                         EphemeralUserContextProvider: stepEphemeralAmbientProvider);
                 }
 
+                // R3 P1 #3: When dispatching an unconfirmed dirty continuation step (e.g. confirmed Turn A absorbing
+                // unconfirmed Partial B), downgrade turn-level SpeechConfirmedForDispatchedGoal synchronously BEFORE
+                // awaiting SSE so mute/disconnect/stop mid-SSE immediately revokes & interrupts B with 0 actions!
+                if (stepGoalExplicitlyUnconfirmed)
+                {
+                    lock (_turnControlGate)
+                    {
+                        if (ReferenceEquals(_activeTurn, currentTurn))
+                            currentTurn.SpeechConfirmedForDispatchedGoal = false;
+                    }
+                }
+
                 IWireStreamParser parser = _wire.CreateResilientStreamParser();
                 (double Width, double Height)? stepPictureBounds = activeFrame is { ImageWidth: > 0, ImageHeight: > 0 }
                     ? (activeFrame.ImageWidth, activeFrame.ImageHeight)

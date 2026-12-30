@@ -556,23 +556,27 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
             ReleaseVoiceHold(primaryUid, wakeContinuationHold: wakeContinuationHold);
     }
 
+    // P1 #1 (R3): Acquire ONLY leaf _speculativeGate (NEVER _voiceStateGate!) so BuildEffectiveEntryGuard
+    // preserves strict canonical lock hierarchy `_voiceStateGate -> _turnControlGate -> _speculativeGate`
+    // even when invoked under `_turnControlGate` inside EnqueueSteering!
     private bool IsUtteranceCancelled(string? uid)
     {
-        if (string.IsNullOrEmpty(uid))
+        if (string.IsNullOrWhiteSpace(uid))
             return false;
-        lock (_voiceStateGate)
-            return _cancelledUtteranceIds.Contains(uid);
+        lock (_speculativeGate)
+            return _voiceUtteranceLedger.Contains(uid.Trim(), VoiceUtteranceFlags.Cancelled);
     }
 
     private bool IsUtteranceRetiredOrCancelled(string? uid)
     {
-        if (string.IsNullOrEmpty(uid))
+        if (string.IsNullOrWhiteSpace(uid))
             return false;
-        if (IsUtteranceResolved(uid))
-            return true;
-        lock (_voiceStateGate)
+        string clean = uid.Trim();
+        lock (_speculativeGate)
         {
-            return _cancelledUtteranceIds.Contains(uid) || _stoppedOrSupersededUtteranceIds.Contains(uid);
+            return _voiceUtteranceLedger.Contains(clean, VoiceUtteranceFlags.Resolved) ||
+                   _voiceUtteranceLedger.Contains(clean, VoiceUtteranceFlags.Cancelled) ||
+                   _voiceUtteranceLedger.Contains(clean, VoiceUtteranceFlags.Superseded);
         }
     }
 

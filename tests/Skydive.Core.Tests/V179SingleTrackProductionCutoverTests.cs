@@ -721,6 +721,78 @@ internal static class V179SingleTrackProductionCutoverTests
 
         check(r2DowngradedTrueToFalse && frozenBitPreserved && notSwallowedAfterClose && reDrainedCleanly,
             $"v1.79 R2 hardening: trueToFalse={r2DowngradedTrueToFalse}, frozenSnap={frozenBitPreserved}, atomicClose={notSwallowedAfterClose}/{reDrainedCleanly}");
+
+        // 7. R3 P1 #2 + P1 #3:
+        //    (a) Completed-turn Running.Run race: postHost sampled Running(epoch=15), Turn 15 calls NotifyActiveTurnCompleted(15)
+        //        clearing _plan.IsActive BEFORE lock(_gate) -> B is NEVER swallowed into dead Plan 15, immediately re-routes from Idle!
+        //    (b) Confirmed Turn A absorbs unconfirmed Partial B -> user mutes DURING B's SSE wait -> turn-level
+        //        SpeechConfirmedForDispatchedGoal was already downgraded BEFORE SSE, so mute cancels B immediately (0 actions)!
+        var r3Host = new SimpleFakeHost { State = VoiceRouterState.Running, TurnEpoch = 15, AcceptingFollowUp = true };
+        var r3Runs = new ConcurrentQueue<string>();
+        r3Host.OnRunGoal = g => r3Runs.Enqueue(g);
+        var r3RouteEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r3RouteRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int r3Calls = 0;
+        using var r3Coord = new SingleTrackVoiceCoordinator(
+            r3Host,
+            async (_, _, ct) =>
+            {
+                if (Interlocked.Increment(ref r3Calls) == 1)
+                {
+                    r3RouteEntered.TrySetResult();
+                    await r3RouteRelease.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+                return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0);
+            });
+        r3Coord.BindActiveTurnPlan("Turn 15", 15, speechConfirmed: true, ["u-15"]);
+        r3Coord.IngestFinal("surviving follow up", "u-16");
+        await r3RouteEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        // Turn 15 finishes & clears _plan BEFORE route 1 commits!
+        r3Coord.NotifyActiveTurnCompleted(executedExternalOrVisual: true, hadHardRefusal: false, completedTurnEpoch: 15);
+        r3Host.State = VoiceRouterState.Idle;
+        r3RouteRelease.TrySetResult();
+        await r3Coord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool completedTurnRepassedCleanly = r3Runs.Contains("surviving follow up", StringComparer.Ordinal);
+
+        var r3MuteStep1Enter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r3MuteStep1Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r3MuteStep2Enter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r3MuteStep2Cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r3MuteTools = new ConcurrentQueue<string>();
+        int r3MuteStep = 0;
+        var r3MuteModel = new ScriptedModel(async (_, ct) =>
+        {
+            int c = Interlocked.Increment(ref r3MuteStep);
+            if (c == 1)
+            {
+                r3MuteStep1Enter.TrySetResult();
+                await r3MuteStep1Release.Task.WaitAsync(ct).ConfigureAwait(false);
+                return "say \"A done\"\ndone\n";
+            }
+            r3MuteStep2Enter.TrySetResult();
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { r3MuteStep2Cancelled.TrySetResult(); throw; }
+            return "move 10,10\nclick\ndone\n";
+        });
+        using var r3MuteSession = CreateSession(r3MuteModel, new ConfigurableDesktop(r3MuteTools));
+        r3MuteSession.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0));
+        r3MuteSession.OnVoiceSessionStarted();
+        Task<AgentTurnReport> r3ConfirmedA = r3MuteSession.SubmitTurnAsync("打开日历", fromVoice: false);
+        await r3MuteStep1Enter.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        r3MuteSession.OnVoiceSpeechStarted("u-r3-b");
+        r3MuteSession.OnVoicePartialTranscript("再删掉会议", "u-r3-b", Near, identityVerified: true);
+        await r3MuteSession.VoiceCoordinatorForTesting.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        r3MuteStep1Release.TrySetResult();
+        await r3MuteStep2Enter.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        // Mute DURING B's SSE wait -> MUST revoke & interrupt immediately with 0 actions!
+        r3MuteSession.OnVoiceMutedChanged(true);
+        await r3MuteStep2Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        AgentTurnReport r3MuteRep = await r3ConfirmedA.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool midSseMuteCancelledDirtyB = r3MuteRep.Interrupted && r3MuteTools.IsEmpty;
+
+        check(completedTurnRepassedCleanly && midSseMuteCancelledDirtyB,
+            $"v1.79 R3 hardening: completedRepass={completedTurnRepassedCleanly}, midSseMuteDirtyB={midSseMuteCancelledDirtyB}");
     }
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, ITelemetrySink? telemetry = null) =>

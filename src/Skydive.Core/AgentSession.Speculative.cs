@@ -15,7 +15,9 @@ public sealed partial class AgentSession
         MismatchCounted = 1 << 2,
         Resolved = 1 << 3,
         ReviewBound = 1 << 4,
-        OnsetBound = 1 << 5
+        OnsetBound = 1 << 5,
+        Cancelled = 1 << 6,
+        Superseded = 1 << 7
     }
 
     private sealed class PushToTalkOnset(bool held, long epoch, ulong? promotionId)
@@ -2516,8 +2518,10 @@ public sealed partial class AgentSession
     {
         if (string.IsNullOrEmpty(id))
             return;
-        // Atomically retire the cancelled UID in the resolved ledger so a duplicate late Final can NEVER re-admit it!
-        MarkUtteranceResolved(id);
+        // Atomically retire & mirror Cancelled flag into leaf _speculativeGate ledger so entry guards
+        // invoked under _turnControlGate (e.g. EnqueueSteering) NEVER take _voiceStateGate!
+        lock (_speculativeGate)
+            _voiceUtteranceLedger.Insert(id, VoiceUtteranceFlags.Resolved | VoiceUtteranceFlags.Cancelled);
         if (_cancelledUtteranceIds.Add(id))
         {
             _cancelledUtteranceOrder.Enqueue(id);
@@ -2533,6 +2537,8 @@ public sealed partial class AgentSession
     {
         if (string.IsNullOrEmpty(id))
             return;
+        lock (_speculativeGate)
+            _voiceUtteranceLedger.Insert(id, VoiceUtteranceFlags.Superseded);
         if (_stoppedOrSupersededUtteranceIds.Add(id))
         {
             _stoppedOrSupersededUtteranceOrder.Enqueue(id);
