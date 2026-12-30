@@ -3701,22 +3701,25 @@ public sealed partial class AgentSession : IDisposable
                 // failure or revoked screen access!) and queues a single_track_drain continuation with full ActiveGoal!
                 async Task<AgentTurnReport?> PrepareSingleTrackDirtyGoalContinuationAsync(SingleTrackPlan.DirtyGoalSnapshot dirtyGoal)
                 {
-                    long? dirtyVoiceGen = null;
+                    long? dirtyVoiceGen = dirtyGoal.VoiceGeneration;
                     if (!dirtyGoal.SpeechConfirmed)
                     {
-                        // R4 P1: Before the very first await (SafeReleaseAllHeldInputsAsync / CaptureAfterInputAsync),
-                        // atomically capture voice generation, verify unmuted/active/owned, and downgrade turn confirmation!
+                        // R4/R5 P1: Before the very first await (SafeReleaseAllHeldInputsAsync / CaptureAfterInputAsync),
+                        // verify against the FROZEN voice generation captured when the partial entered SingleTrackPlan
+                        // (falling back to current generation only when unset), verify unmuted/active/owned, and downgrade
+                        // turn confirmation atomically so mute->unmute even BEFORE Prepare can NEVER borrow a new generation!
                         lock (_voiceStateGate)
                         lock (_turnControlGate)
                         {
                             if (!_voiceSessionActive || _voiceMuted ||
+                                (dirtyVoiceGen.HasValue && _voiceSessionGeneration != dirtyVoiceGen.Value) ||
                                 !ReferenceEquals(_activeTurn, currentTurn) ||
                                 currentTurn.HardRevoked ||
                                 turnCt.IsCancellationRequested)
                             {
                                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                             }
-                            dirtyVoiceGen = _voiceSessionGeneration;
+                            dirtyVoiceGen ??= _voiceSessionGeneration;
                             currentTurn.SpeechConfirmedForDispatchedGoal = false;
                         }
                     }

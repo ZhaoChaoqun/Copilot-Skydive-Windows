@@ -1557,14 +1557,15 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                         consumed = _feed.ConsumeAll();
                                         _latestTriggerContext = null;
                                         settledWaiters = DetachWaitersUpToLocked(revision);
+                                        long? triggerVoiceGen = triggerCtx is { VoiceGeneration: > 0 } ? triggerCtx.VoiceGeneration : null;
                                         if (!_plan.IsActive)
                                         {
-                                            _plan.Begin(consumed.Text, liveEpochU, consumed.SpeechConfirmed, consumed.UtteranceIds, consumed.Segments);
+                                            _plan.Begin(consumed.Text, liveEpochU, consumed.SpeechConfirmed, consumed.UtteranceIds, consumed.Segments, triggerVoiceGen);
                                             inFlightGoalChanged = true;
                                         }
                                         else
                                         {
-                                            inFlightGoalChanged = _plan.ApplyInFlightRun(consumed.Text, consumed.SpeechConfirmed, consumed.UtteranceIds, consumed.Segments);
+                                            inFlightGoalChanged = _plan.ApplyInFlightRun(consumed.Text, consumed.SpeechConfirmed, consumed.UtteranceIds, consumed.Segments, triggerVoiceGen);
                                         }
                                         inFlightGoalText = _plan.ActiveGoal;
                                         inFlightGoalConfirmed = _plan.SpeechConfirmed;

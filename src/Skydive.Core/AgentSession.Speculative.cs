@@ -103,7 +103,7 @@ public sealed partial class AgentSession
     private readonly object _speculativeGate = new();
 
     private bool _voiceSessionActive;
-    private long _voiceSessionGeneration;
+    private long _voiceSessionGeneration = 1;
     private bool _voiceMuted;
 
     private void AdvanceVoiceGeneration()

@@ -598,7 +598,8 @@ public sealed class SingleTrackPlan
         ulong turnEpoch,
         bool speechConfirmed,
         IReadOnlyList<string> utteranceIds,
-        IReadOnlyList<GoalSegment>? incomingSegments = null)
+        IReadOnlyList<GoalSegment>? incomingSegments = null,
+        long? voiceGeneration = null)
     {
         string trimmed = (goal ?? string.Empty).Trim();
         List<string> cleanUids = Deduplicate(utteranceIds);
@@ -658,6 +659,7 @@ public sealed class SingleTrackPlan
         IsActive = rendered.Length > 0;
         TurnEpoch = turnEpoch;
         FollowUpClosed = false;
+        LatestVoiceGeneration = voiceGeneration is > 0 ? voiceGeneration : null;
         LastDispatchedGoal = rendered;
         if (IsActive && !speechConfirmed)
             TrackUnconfirmedUtterances(cleanUids, validIncoming);
@@ -675,11 +677,14 @@ public sealed class SingleTrackPlan
         string incomingText,
         bool speechConfirmed,
         IReadOnlyList<string> incomingUids,
-        IReadOnlyList<GoalSegment>? incomingSegments = null)
+        IReadOnlyList<GoalSegment>? incomingSegments = null,
+        long? voiceGeneration = null)
     {
         string trimmed = (incomingText ?? string.Empty).Trim();
         if (!IsActive || trimmed.Length == 0)
             return false;
+        if (voiceGeneration is > 0)
+            LatestVoiceGeneration = voiceGeneration;
 
         List<string> cleanIncomingUids = Deduplicate(incomingUids);
         var validIncomingSegments = new List<GoalSegment>();
@@ -847,10 +852,12 @@ public sealed class SingleTrackPlan
         string Goal,
         long PlanRevision,
         IReadOnlyList<string> UtteranceIds,
-        bool SpeechConfirmed = true);
+        bool SpeechConfirmed = true,
+        long? VoiceGeneration = null);
 
     public long Revision { get; private set; }
     public bool FollowUpClosed { get; private set; }
+    public long? LatestVoiceGeneration { get; private set; }
 
     public bool IsUnconfirmedForEpoch(ulong epoch) =>
         IsActive && TurnEpoch == epoch && !SpeechConfirmed;
@@ -866,8 +873,8 @@ public sealed class SingleTrackPlan
 
     /// <summary>
     /// Non-destructively peeks a pending dirty goal update without advancing <see cref="LastDispatchedGoal"/>,
-    /// freezing <see cref="SpeechConfirmed"/> alongside <see cref="Revision"/> so concurrent revisions can never
-    /// bleed confirmation across plan versions.
+    /// freezing <see cref="SpeechConfirmed"/> and <see cref="LatestVoiceGeneration"/> alongside <see cref="Revision"/>
+    /// so concurrent revisions or mute/unmute cycles can never bleed confirmation or voice generation across snapshots.
     /// </summary>
     public DirtyGoalSnapshot? PeekDirtyForDrain(ulong? expectedTurnEpoch = null)
     {
@@ -878,7 +885,7 @@ public sealed class SingleTrackPlan
         string rendered = ActiveGoal;
         if (rendered.Length == 0)
             return null;
-        return new DirtyGoalSnapshot(rendered, Revision, UtteranceIds, SpeechConfirmed);
+        return new DirtyGoalSnapshot(rendered, Revision, UtteranceIds, SpeechConfirmed, LatestVoiceGeneration);
     }
 
     /// <summary>
@@ -1091,6 +1098,7 @@ public sealed class SingleTrackPlan
         IsActive = false;
         TurnEpoch = 0;
         FollowUpClosed = false;
+        LatestVoiceGeneration = null;
         _segments.Clear();
         LastDispatchedGoal = string.Empty;
         _trackedAnonymousUtteranceIds.Clear();

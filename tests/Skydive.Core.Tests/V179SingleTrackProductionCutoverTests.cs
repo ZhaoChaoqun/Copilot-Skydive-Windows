@@ -678,13 +678,13 @@ internal static class V179SingleTrackProductionCutoverTests
             r2Sent[1].UserText.Contains(SingleTrackVoiceCoordinator.LivePartialTier2Header, StringComparison.Ordinal) &&
             !r2Tools.Contains("press", StringComparer.Ordinal);
 
-        // Frozen DirtyGoalSnapshot.SpeechConfirmed + atomic PeekDirtyGoalOrCloseFollowUp:
+        // Frozen DirtyGoalSnapshot.SpeechConfirmed + VoiceGeneration + atomic PeekDirtyGoalOrCloseFollowUp:
         var snapPlan = new SingleTrackPlan();
-        snapPlan.Begin("A", turnEpoch: 9, speechConfirmed: true, ["u-a"]);
-        snapPlan.ApplyInFlightRun("B partial", speechConfirmed: false, ["u-b"]);
+        snapPlan.Begin("A", turnEpoch: 9, speechConfirmed: true, ["u-a"], voiceGeneration: 1);
+        snapPlan.ApplyInFlightRun("B partial", speechConfirmed: false, ["u-b"], voiceGeneration: 7);
         SingleTrackPlan.DirtyGoalSnapshot? peekedB = snapPlan.PeekDirtyForDrain(9);
-        snapPlan.ApplyInFlightRun("C final", speechConfirmed: true, ["u-b"]);
-        bool frozenBitPreserved = peekedB is { SpeechConfirmed: false } &&
+        snapPlan.ApplyInFlightRun("C final", speechConfirmed: true, ["u-b"], voiceGeneration: 8);
+        bool frozenBitPreserved = peekedB is { SpeechConfirmed: false, VoiceGeneration: 7 } &&
                                   !snapPlan.AcknowledgeDirtyDispatched(peekedB.Value.PlanRevision, peekedB.Value.Goal, peekedB.Value.UtteranceIds);
 
         var atomicHost = new SimpleFakeHost { State = VoiceRouterState.Running, TurnEpoch = 11, AcceptingFollowUp = true };
