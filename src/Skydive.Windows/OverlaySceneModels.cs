@@ -188,7 +188,9 @@ internal sealed record LabelSceneItem(
             BackgroundEnabled: BackgroundEnabled,
             AnchorTopLeft: true,
             DisplayHandle: DisplayHandle,
-            Source: Source);
+            Source: Source,
+            OwnerPid: AttachedAppPid,
+            Instance: this);
     }
 }
 
@@ -205,7 +207,7 @@ internal sealed record PlatterSceneItem(
     int? OwnerPid = null)
 {
     public GlassPlatterSemanticKey SemanticKey =>
-        GlassPlatterSemanticKey.Create(Id, CanvasId, DisplayHandle);
+        GlassPlatterSemanticKey.Create(Id, CanvasId, DisplayHandle, OwnerPid);
 
     public OverlayRect ScreenBounds =>
         new OverlayRect(X1, Y1, Math.Max(0, X2 - X1), Math.Max(0, Y2 - Y1)).Standardized();
@@ -215,12 +217,15 @@ internal sealed record PlatterSceneItem(
         if (CanvasId is not null || previous.CanvasId is not null || DisplayHandle != previous.DisplayHandle)
             return false;
 
-        bool sameOwner = InkTextLayout.IsAttachmentVisible(previous.OwnerPid, OwnerPid);
+        // PR #141 strict desktop PID isolation: App B must never take over or delete App A's platter,
+        // and unknown (null) OwnerPid never acts as a wildcard over an owned platter.
+        if (previous.OwnerPid != OwnerPid)
+            return false;
         var old = previous.ScreenBounds;
         var current = ScreenBounds;
         if (SemanticKey == previous.SemanticKey)
-            return !sameOwner || old != current;
-        if (!sameOwner || old.Intersect(current) is not { } overlap)
+            return old != current;
+        if (old.Intersect(current) is not { } overlap)
             return false;
 
         double intersection = overlap.Width * overlap.Height;
@@ -231,7 +236,7 @@ internal sealed record PlatterSceneItem(
     }
 
     public InkClosePlatterDescriptor ToCloseDescriptor() =>
-        new(Id, ScreenBounds, DisplayHandle);
+        new(Id, ScreenBounds, DisplayHandle, OwnerPid, this);
 }
 
 internal sealed record CanvasSceneItem(
@@ -290,7 +295,7 @@ internal sealed class ShapeSceneItem(
     }
 
     public DrawnShapeSemanticKey SemanticKey =>
-        DrawnShapeSemanticKey.Create(Id, CanvasId, DisplayHandle);
+        DrawnShapeSemanticKey.Create(Id, CanvasId, DisplayHandle, OwnerPid);
 
     public bool IsPenStroke => IsPenKind(Kind);
 

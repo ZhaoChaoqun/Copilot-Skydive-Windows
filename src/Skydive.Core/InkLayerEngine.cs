@@ -1341,19 +1341,20 @@ public sealed class InkLayerEngine
         }
     }
 
-    public bool RemoveStrokeById(string id, string? canvasId, int? ownerPid)
+    public bool RemoveStrokeById(string id, string? canvasId, int? ownerPid, bool strictOwner = false, nint? displayHandle = null)
     {
         bool Matches(InkStrokeRecord stroke) =>
             string.Equals(stroke.Id, id, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(stroke.CanvasId, canvasId, StringComparison.OrdinalIgnoreCase) &&
-            (canvasId is not null || stroke.OwnerPid is null || stroke.OwnerPid == ownerPid);
+            (canvasId is not null || (strictOwner ? stroke.OwnerPid == ownerPid : (stroke.OwnerPid is null || stroke.OwnerPid == ownerPid)));
 
         lock (_gate)
         {
+            nint targetDisplay = displayHandle ?? _activeDisplayHandle;
             bool removed = false;
             foreach (var (display, state) in _statesByDisplay)
             {
-                if (canvasId is null && display != _activeDisplayHandle)
+                if (canvasId is null && display != targetDisplay)
                     continue;
                 removed |= RemoveMatchingStrokes(state, Matches);
             }

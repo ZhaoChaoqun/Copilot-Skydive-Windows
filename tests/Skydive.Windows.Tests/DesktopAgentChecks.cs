@@ -3124,10 +3124,14 @@ internal static class DesktopAgentChecks
         Check(!canvas.GetVisibleLabelIds().Contains("answer_a") &&
               canvas.GetVisibleLabelIds().Contains("answer_b") && canvas.GetVisiblePlatterIds().Contains("card_b"),
             "A different app's identical card neither protects the old answer on resize nor loses its own");
+        // PR #141 strict desktop PID isolation: App A (6101) creating `id card_b` replaces ONLY App A's own
+        // overlapping `card_a`, while App B's (7202) `card_b` and `answer_b` remain strictly protected!
         await Draw("platter 100,100,420,280 id card_b");
-        Check(!canvas.GetVisibleLabelIds().Contains("answer_b") &&
-              !canvas.GetVisiblePlatterIds().Contains("card_a") && canvas.GetVisibleLabelIds().Contains("joint"),
-            "Explicit ID takeover and overlapping cards are pruned together without deleting shared labels");
+        Check(canvas.GetVisibleLabelIds().Contains("answer_b") &&
+              !canvas.GetVisiblePlatterIds().Contains("card_a") &&
+              canvas.GetVisiblePlatterIds().Count(id => id == "card_b") == 2 &&
+              canvas.GetVisibleLabelIds().Contains("joint"),
+            "Strict desktop PID isolation: App A creating same-ID platter replaces only its own overlapping card without deleting App B's card or shared labels");
 
         var priorId = Guid.NewGuid();
         var partialId = Guid.NewGuid();
@@ -4278,6 +4282,173 @@ internal static class DesktopAgentChecks
             Check(r4RoiSyncedBoth,
                 $"v1.55 R4 P1: zoomed ROI uses real display bounds for physical overlap so InkLayerEngine and WPF stay 100% synced (engine={roiOverlay.InkLayer.Texts.Count}, wpf={roiWin.GetVisibleLabelIds().Count})");
         }
+
+        // v1.66 (#178 + #141): Partial SendInput compensation tag verification, single-transaction cross-kind same-ID
+        // replacement with strict desktop PID/display/canvas isolation, active-hover Dismiss verification, and ClearOverlay("") fail-closed.
+        await RunV166InputAndOverlayScopeChecksAsync(ct);
+    }
+
+    private static async Task RunV166InputAndOverlayScopeChecksAsync(CancellationToken ct)
+    {
+        // 1. #178: Partial SendInput failure compensation UPs MUST carry SkydiveInjectedExtraInfoTag via InvokeSendInput.
+        {
+            var seenBatches = new List<IReadOnlyList<DesktopActions.SyntheticInputProbe>>();
+            int callNo = 0;
+            var actions = new DesktopActions(new ActionGate { AllowAllForUnitTests = true })
+            {
+                // Simulate partial injection of DOWN only on 2-event Unicode batch -> forces tagged compensation UP!
+                SendInputInvokerForTesting = batch =>
+                {
+                    seenBatches.Add(batch.ToArray());
+                    int n = ++callNo;
+                    return n == 1 && batch.Count >= 2 ? 1u : (uint)batch.Count;
+                }
+            };
+            bool threwPartial = false;
+            var permit = new ExecutionPermit();
+            using (ExecutionPermit.PushCurrent(permit, permit.Revision))
+            {
+                try { await actions.TypeTextAsync("a", ct); }
+                catch (PartiallyDispatchedOutcomeUnknownException) { threwPartial = true; }
+            }
+            bool compTagged =
+                threwPartial &&
+                seenBatches.Count == 2 &&
+                seenBatches[1].Count == 1 &&
+                seenBatches[1][0].IsKeyUp &&
+                seenBatches[1][0].IsUnicode &&
+                seenBatches[1][0].ScanCode == 'a' &&
+                seenBatches.All(b => b.All(p => p.ExtraInfo == PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag));
+            Check(compTagged,
+                $"v1.66 #178: Partial SendInput compensation UP events unconditionally carry SkydiveInjectedExtraInfoTag (threw={threwPartial}, batches={seenBatches.Count})");
+        }
+
+        // 2. #141: Single-transaction cross-kind same-ID replacement + strict PID/display/canvas isolation + active-hover Dismiss!
+        using var overlay = new OverlayPresenter(Dispatcher.CurrentDispatcher) { AnimateStrokes = false };
+        var frame = new CapturedFrame(
+            166, DateTimeOffset.UtcNow, CreateSyntheticJpeg(1280, 720), 1280, 720,
+            new PixelRect(0, 0, 1280, 720), 101, 0, "AppA", "WinA", false);
+        void Switch(nint display, int? pid)
+        {
+            frame = frame with { MonitorHandle = display };
+            overlay.UpdateCoordinateSpace(frame);
+            overlay.SetActiveDisplay(display);
+            overlay.SetActiveExternalAppPid(pid);
+        }
+        async Task Draw(params string[] lines)
+        {
+            foreach (string line in lines)
+            {
+                var r = await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine(line), frame, ct);
+                if (!r.Ok) throw new InvalidOperationException($"{line}: {r.SummaryJson}");
+            }
+        }
+
+        Switch(101, 6101);
+        await Draw("rect 100,100,220,200 red id badge");
+        var canvas = overlay.CanvasWindowForTesting!;
+        long revBefore = canvas.PersistentVisualRevisionForTesting;
+        await Draw("ink text1 white 16 120,120 id=badge:Pill replaces rect");
+        bool rectReplacedByInkTextSingleRev =
+            canvas.PersistentVisualRevisionForTesting == revBefore + 1 &&
+            !canvas.GetVisibleShapeIds().Contains("badge") &&
+            canvas.GetVisibleLabelIds().Contains("badge") &&
+            canvas.GetVisibleDesktopInkLabelTexts().SequenceEqual(["Pill replaces rect"]);
+        // Undo MUST NOT resurrect the replaced `badge` shape!
+        await Draw("undo_shape");
+        bool undoCannotResurrect = !canvas.GetVisibleShapeIds().Contains("badge");
+
+        // Named platter replaces named ink text1 in both WPF and InkLayer!
+        await Draw("platter 100,100,320,240 id badge");
+        bool inkTextReplacedByPlatter =
+            canvas.GetVisiblePlatterIds().Contains("badge") &&
+            !canvas.GetVisibleLabelIds().Contains("badge") &&
+            overlay.InkLayer.Texts.Count == 0;
+
+        // Pen preview (down) does NOT destroy existing platter; commit (up) replaces it atomically!
+        await Draw("ink pen down id=badge 120,120 180,180");
+        bool previewPreservedPlatter = canvas.GetVisiblePlatterIds().Contains("badge");
+        await Draw("ink pen up");
+        bool committedPenReplacedPlatter =
+            !canvas.GetVisiblePlatterIds().Contains("badge") &&
+            canvas.GetVisibleShapeIds().Contains("badge") &&
+            overlay.InkLayer.Strokes.Any(s => s.Id == "badge");
+
+        // Drawing label replaces committed ink stroke in BOTH WPF and InkLayer!
+        await Draw("label 120,140 id=badge : Label replaces stroke");
+        bool labelReplacedStroke =
+            !canvas.GetVisibleShapeIds().Contains("badge") &&
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "badge") &&
+            canvas.GetVisibleLabelIds().Contains("badge");
+
+        // Strict isolation: App B (7202), unknown PID (null), Display 202, and Canvas "board" NEVER clobber App A's desktop badge!
+        Switch(101, 7202);
+        await Draw("rect 400,100,520,200 blue id badge");
+        Switch(101, null);
+        await Draw("rect 560,100,660,200 green id badge");
+        Switch(202, 6101);
+        await Draw("platter 100,100,300,220 id badge");
+        await Draw("canvas open id=board title=\"Board\" 700 300 360 220",
+            "label 720,360 canvas=board id=badge : Board label",
+            "rect 740,380,860,460 cyan canvas=board id=badge");
+
+        // On canvas "board", rect replaced label; on Display 101 App A, App A's desktop label still exists untouched!
+        bool boardCrossKindReplaced =
+            canvas.GetVisibleShapeIds().Contains("badge") &&
+            !canvas.GetVisibleLabelIds().Contains("badge");
+        Switch(101, 6101);
+        bool appASurvivedCrossAppAndDisplay =
+            canvas.GetVisibleLabelIds().Contains("badge") &&
+            canvas.GetVisibleDesktopLabelDescriptorsForTesting().Any(l => l.Id == "badge" && l.OwnerPid == 6101);
+
+        Check(rectReplacedByInkTextSingleRev && undoCannotResurrect && inkTextReplacedByPlatter &&
+              previewPreservedPlatter && committedPenReplacedPlatter && labelReplacedStroke &&
+              boardCrossKindReplaced && appASurvivedCrossAppAndDisplay,
+            $"v1.66 #141: Single-transaction cross-kind same-ID replacement preserves Undo integrity and strict desktop PID/display/canvas isolation (r2i={rectReplacedByInkTextSingleRev}, noUndo={undoCannotResurrect}, i2p={inkTextReplacedByPlatter}, prev={previewPreservedPlatter}, pen2p={committedPenReplacedPlatter}, l2s={labelReplacedStroke}, board={boardCrossKindReplaced}, appA={appASurvivedCrossAppAndDisplay})");
+
+        // 3. #141: Active-hover Display/Owner/Instance verification in production InkCloseHoverController.Dismiss + ClearOverlay("") fail-closed!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("canvas open id=board title=\"Board\" 700 300 360 220",
+            "label 720,360 canvas=board id=same : Canvas survivor",
+            "label 120,120 id=same : Display 101 label");
+        var dispRect = new OverlayRect(0, 0, 1280, 720);
+        var d1Hit = InkCloseHitTester.HitTest(new OverlayPoint(140, 130), [], canvas.GetVisibleDesktopLabelDescriptorsForTesting(), dispRect)!;
+        var hoverCtrl = canvas.InkCloseControllerForTesting;
+        hoverCtrl.SetActiveTargetForTesting(d1Hit);
+
+        // Switch to Display 202 with identically named label -> SyncMonitor invalidates stale Display 101 target!
+        Switch(202, 6101);
+        await Draw("label 120,120 id=same : Display 202 label");
+        bool staleClearedOnSwitch = hoverCtrl.CurrentTargetForTesting is null;
+        // Late production Dismiss(d1Hit) after switch MUST be a strict no-op on Display 202!
+        hoverCtrl.Dismiss(d1Hit);
+        bool d2ProtectedAfterHide = canvas.GetVisibleDesktopLabelDescriptorsForTesting().Any(l => l.Id == "same" && l.DisplayHandle == 202);
+
+        // Set active hover to Display 202's label, then fire stale Dismiss(d1Hit) -> MUST NOT dismiss OR hide Display 202's active button!
+        var d2Hit = InkCloseHitTester.HitTest(new OverlayPoint(140, 130), [], canvas.GetVisibleDesktopLabelDescriptorsForTesting(), dispRect)!;
+        hoverCtrl.SetActiveTargetForTesting(d2Hit);
+        hoverCtrl.Dismiss(d1Hit);
+        bool staleDidNotHideOrDeleteNew =
+            hoverCtrl.CurrentTargetForTesting is { } stillActive &&
+            InkCloseHitTester.IsSameTarget(stillActive, d2Hit) &&
+            canvas.GetVisibleDesktopLabelDescriptorsForTesting().Any(l => l.Id == "same" && l.DisplayHandle == 202);
+
+        // Valid production Dismiss(d2Hit) removes Display 202's desktop label ONLY (leaves canvas "board" label & Display 101 label intact!).
+        hoverCtrl.Dismiss(d2Hit);
+        bool validDismissScopedDesktopOnly =
+            !canvas.GetVisibleDesktopLabelDescriptorsForTesting().Any(l => l.Id == "same") &&
+            canvas.GetVisibleLabelIds().Contains("same"); // canvas "board" survivor!
+
+        // ClearOverlay("") / ClearOverlay("   ") MUST fail closed (0 removed, never degrades to "all")!
+        int emptyCleared = canvas.ClearOverlay("") + canvas.ClearOverlay("   ");
+        Switch(101, 6101);
+        bool emptyClearFailClosed = emptyCleared == 0 &&
+            canvas.GetVisibleDesktopLabelDescriptorsForTesting().Any(l => l.Id == "same" && l.DisplayHandle == 101);
+
+        Check(staleClearedOnSwitch && d2ProtectedAfterHide && staleDidNotHideOrDeleteNew &&
+              validDismissScopedDesktopOnly && emptyClearFailClosed,
+            $"v1.66 #141: Active-hover production Dismiss requires exact display/owner/instance match without touching canvas or Display B, and ClearOverlay('') fails closed (sw={staleClearedOnSwitch}, prot={d2ProtectedAfterHide}, noHide={staleDidNotHideOrDeleteNew}, deskOnly={validDismissScopedDesktopOnly}, empty0={emptyClearFailClosed})");
     }
 
     private static async Task CheckReviewHudAsync()

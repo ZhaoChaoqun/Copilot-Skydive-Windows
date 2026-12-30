@@ -261,6 +261,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     public bool AnimateStrokes { get; set; } = true;
 
     public event Action<IReadOnlySet<string>>? ShapeGroupDismissed;
+    public event Action<IReadOnlySet<string>, nint?>? ShapeGroupDismissedWithDisplay;
     public event Action<string>? LabelDismissed;
     public event Action<string, nint?>? PlatterDismissed;
     public event Action<string>? StreamingInkTextDismissed;
@@ -836,7 +837,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     public bool RemoveLabel(string labelId, FloatingLabelSource? source) => RemoveLabel(labelId, source, desktopOnly: false, displayHandle: null, exactDisplayMatch: false);
 
-    public bool RemoveLabel(string labelId, FloatingLabelSource? source, bool desktopOnly, nint? displayHandle = null, bool exactDisplayMatch = false)
+    public bool RemoveLabel(string labelId, FloatingLabelSource? source, bool desktopOnly, nint? displayHandle = null, bool exactDisplayMatch = false, int? ownerPid = null, bool matchOwner = false)
     {
         if (_disposed || string.IsNullOrWhiteSpace(labelId) ||
             _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
@@ -844,7 +845,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             return false;
         }
 
-        return _canvas?.RemoveLabel(labelId, source, desktopOnly, displayHandle, exactDisplayMatch) ?? false;
+        return _canvas?.RemoveLabel(labelId, source, desktopOnly, displayHandle, exactDisplayMatch, ownerPid, matchOwner) ?? false;
     }
 
     public bool ProjectStreamingInkText1(Guid streamingId, PartialInkText1Preview preview, CapturedFrame? activeFrame)
@@ -1112,7 +1113,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     public bool RemovePlatterAndContainedLabels(string platterId, nint? displayHandle = null) =>
         RemovePlatterAndContainedLabels(platterId, displayHandle, exactDisplayMatch: false);
 
-    public bool RemovePlatterAndContainedLabels(string platterId, nint? displayHandle, bool exactDisplayMatch)
+    public bool RemovePlatterAndContainedLabels(string platterId, nint? displayHandle, bool exactDisplayMatch, int? ownerPid = null, bool matchOwner = false)
     {
         if (_disposed || string.IsNullOrWhiteSpace(platterId) ||
             _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
@@ -1120,7 +1121,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             return false;
         }
 
-        return _canvas?.RemovePlatterAndContainedLabels(platterId, displayHandle, exactDisplayMatch).RemovedPlatter ?? false;
+        return _canvas?.RemovePlatterAndContainedLabels(platterId, displayHandle, exactDisplayMatch, ownerPid, matchOwner).RemovedPlatter ?? false;
     }
 
     public bool HasDesktopAnnotations
@@ -2178,11 +2179,19 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 ActiveDisplayBoundsPhysical = _activeDisplayBoundsPhys
             };
             canvas.DesktopStrokesDismissed += _inkLayer.DismissDesktopStrokes;
-            canvas.ShapeGroupDismissed += ids => ShapeGroupDismissed?.Invoke(ids);
+            canvas.StrictStrokeReplaced += (display, board, ownerPid, id) =>
+                _inkLayer.RemoveStrokeById(id, board, ownerPid, strictOwner: true, displayHandle: display);
+            canvas.ShapeGroupDismissedWithDisplay += (ids, display) =>
+            {
+                ShapeGroupDismissedWithDisplay?.Invoke(ids, display);
+                ShapeGroupDismissed?.Invoke(ids);
+            };
             canvas.LabelDismissed += OnCanvasLabelDismissed;
             canvas.LabelDismissedWithSource += OnCanvasLabelDismissedWithSource;
             canvas.LabelDismissedWithSourceAndDisplay += OnCanvasLabelDismissedWithSourceAndDisplay;
+            canvas.LabelDismissedWithSourceDisplayAndOwner += OnCanvasLabelDismissedWithSourceDisplayAndOwner;
             canvas.PlatterDismissed += OnCanvasPlatterDismissed;
+            canvas.PlatterDismissedWithOwner += OnCanvasPlatterDismissedWithOwner;
             canvas.InkTextsRemoved += (display, canvasId, ids) =>
                 _inkLayer.RemoveTextsById(ids, display, canvasId);
             canvas.DesktopStrokesRemoved += (display, ids) =>
@@ -2193,31 +2202,43 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         return canvas;
     }
 
-    private void OnCanvasPlatterDismissed(string platterId, nint? displayHandle)
+    private void OnCanvasPlatterDismissed(string platterId, nint? displayHandle) =>
+        OnCanvasPlatterDismissedCore(platterId, displayHandle, ownerPid: null, matchOwner: false);
+
+    private void OnCanvasPlatterDismissedWithOwner(string platterId, nint? displayHandle, int? ownerPid) =>
+        OnCanvasPlatterDismissedCore(platterId, displayHandle, ownerPid, matchOwner: true);
+
+    private void OnCanvasPlatterDismissedCore(string platterId, nint? displayHandle, int? ownerPid, bool matchOwner)
     {
-        if (RemovePlatterAndContainedLabels(platterId, displayHandle, exactDisplayMatch: true))
+        if (RemovePlatterAndContainedLabels(platterId, displayHandle, exactDisplayMatch: true, ownerPid: ownerPid, matchOwner: matchOwner))
             SyncOverlayState();
         PlatterDismissed?.Invoke(platterId, displayHandle);
     }
 
     private void OnCanvasLabelDismissed(string labelId) =>
-        OnCanvasLabelDismissedWithSourceAndDisplay(labelId, null, null);
+        OnCanvasLabelDismissedCore(labelId, null, null, null, matchOwner: false);
 
     private void OnCanvasLabelDismissedWithSource(string labelId, FloatingLabelSource? source) =>
-        OnCanvasLabelDismissedWithSourceAndDisplay(labelId, source, null);
+        OnCanvasLabelDismissedCore(labelId, source, null, null, matchOwner: false);
 
-    private void OnCanvasLabelDismissedWithSourceAndDisplay(string labelId, FloatingLabelSource? source, nint? displayHandle)
+    private void OnCanvasLabelDismissedWithSourceAndDisplay(string labelId, FloatingLabelSource? source, nint? displayHandle) =>
+        OnCanvasLabelDismissedCore(labelId, source, displayHandle, null, matchOwner: false);
+
+    private void OnCanvasLabelDismissedWithSourceDisplayAndOwner(string labelId, FloatingLabelSource? source, nint? displayHandle, int? ownerPid) =>
+        OnCanvasLabelDismissedCore(labelId, source, displayHandle, ownerPid, matchOwner: true);
+
+    private void OnCanvasLabelDismissedCore(string labelId, FloatingLabelSource? source, nint? displayHandle, int? ownerPid, bool matchOwner)
     {
         if (source is not null)
         {
-            if (RemoveLabel(labelId, source, desktopOnly: true, displayHandle: displayHandle, exactDisplayMatch: true))
+            if (RemoveLabel(labelId, source, desktopOnly: true, displayHandle: displayHandle, exactDisplayMatch: true, ownerPid: ownerPid, matchOwner: matchOwner))
                 SyncOverlayState();
             LabelDismissed?.Invoke(labelId);
             return;
         }
         if (LabelDismissed is { } handler)
             handler(labelId);
-        else if (RemoveLabel(labelId, source: null, desktopOnly: true, displayHandle: displayHandle, exactDisplayMatch: true))
+        else if (RemoveLabel(labelId, source: null, desktopOnly: true, displayHandle: displayHandle, exactDisplayMatch: true, ownerPid: ownerPid, matchOwner: matchOwner))
             SyncOverlayState();
     }
 

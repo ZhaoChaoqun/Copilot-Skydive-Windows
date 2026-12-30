@@ -46,7 +46,9 @@ internal sealed class InkCloseHoverController : IDisposable
     public event Action<string>? LabelDismissed;
     public event Action<string, FloatingLabelSource?>? LabelDismissedWithSource;
     public event Action<string, FloatingLabelSource?, nint?>? LabelDismissedWithSourceAndDisplay;
+    public event Action<string, FloatingLabelSource?, nint?, int?>? LabelDismissedWithSourceDisplayAndOwner;
     public event Action<string, nint?>? PlatterDismissed;
+    public event Action<string, nint?, int?>? PlatterDismissedWithOwner;
 
     public InkCloseHoverController(
         Dispatcher dispatcher,
@@ -101,6 +103,8 @@ internal sealed class InkCloseHoverController : IDisposable
         {
             if (!_hoverPollTimer.IsEnabled)
                 _hoverPollTimer.Start();
+            if (_currentTarget is { } active && !IsTargetLive(active))
+                HideImmediately();
         }
         else
         {
@@ -109,6 +113,19 @@ internal sealed class InkCloseHoverController : IDisposable
             HideImmediately();
         }
     }
+
+    internal void SetActiveTargetForTesting(InkCloseTarget? target) => _currentTarget = target;
+
+    private bool IsTargetLive(InkCloseTarget target) => target.Kind switch
+    {
+        InkCloseTargetKind.ShapeGroup or InkCloseTargetKind.InkCluster =>
+            InkCloseHitTester.IsLiveShapeTarget(target, _getShapes(), Math.Max(1.0, _getDpiScale())),
+        InkCloseTargetKind.Label =>
+            InkCloseHitTester.IsLiveLabelTarget(target, _getLabels()),
+        InkCloseTargetKind.Platter =>
+            InkCloseHitTester.IsLivePlatterTarget(target, _getVisibleDesktopPlatterDescriptorsPhysical?.Invoke() ?? Array.Empty<InkClosePlatterDescriptor>()),
+        _ => false
+    };
 
     public void InvalidateTarget(nint display, IEnumerable<string> removedIds)
     {
@@ -131,28 +148,53 @@ internal sealed class InkCloseHoverController : IDisposable
     }
 
     /// <summary>
-    /// Unidirectional dismissal entrypoint for both live `×` clicks and deterministic Issue #34 unit/UI tests.
+    /// Unidirectional dismissal entrypoint requiring active matching display/owner/instance hover target (macOS PR #141).
+    /// Stale or mismatched calls are strict no-ops and never hide a newer target's close button.
     /// </summary>
-    public void Dismiss(InkCloseTarget target)
+    public void Dismiss(InkCloseTarget target) => DismissCore(target, requireActiveHover: true);
+
+    internal void DismissDirectForTesting(InkCloseTarget target) => DismissCore(target, requireActiveHover: false);
+
+    private void DismissCore(InkCloseTarget target, bool requireActiveHover)
     {
         if (_disposed || target is null)
             return;
+
+        if (requireActiveHover)
+        {
+            if (_currentTarget is not { } active || !InkCloseHitTester.IsSameTarget(active, target))
+                return;
+        }
+        else if (_currentTarget is { } active && !InkCloseHitTester.IsSameTarget(active, target))
+        {
+            return;
+        }
+
+        if (!IsTargetLive(target))
+        {
+            if (_currentTarget is { } stale && InkCloseHitTester.IsSameTarget(stale, target))
+                HideImmediately();
+            return;
+        }
+
+        // Consume active hover target BEFORE invoking subscribers so re-entrant calls cannot double-fire.
+        HideImmediately();
 
         switch (target.Kind)
         {
             case InkCloseTargetKind.ShapeGroup:
             case InkCloseTargetKind.InkCluster:
-            {
-                if (InkCloseHitTester.IsLiveShapeTarget(target, _getShapes(), Math.Max(1.0, _getDpiScale())))
-                    ShapeGroupDismissed?.Invoke(target);
+                ShapeGroupDismissed?.Invoke(target);
                 break;
-            }
+
             case InkCloseTargetKind.Label:
             {
                 string? labelId = target.CanonicalIds.FirstOrDefault(static id => !string.IsNullOrWhiteSpace(id));
                 if (!string.IsNullOrWhiteSpace(labelId))
                 {
-                    if (LabelDismissedWithSourceAndDisplay is { } dispSourced)
+                    if (LabelDismissedWithSourceDisplayAndOwner is { } full)
+                        full(labelId.Trim(), target.LabelSource, target.DisplayHandle, target.OwnerPid);
+                    else if (LabelDismissedWithSourceAndDisplay is { } dispSourced)
                         dispSourced(labelId.Trim(), target.LabelSource, target.DisplayHandle);
                     else if (LabelDismissedWithSource is { } sourced)
                         sourced(labelId.Trim(), target.LabelSource);
@@ -165,12 +207,15 @@ internal sealed class InkCloseHoverController : IDisposable
             {
                 string? platterId = target.CanonicalIds.FirstOrDefault(static id => !string.IsNullOrWhiteSpace(id));
                 if (!string.IsNullOrWhiteSpace(platterId))
-                    PlatterDismissed?.Invoke(platterId.Trim(), target.DisplayHandle);
+                {
+                    if (PlatterDismissedWithOwner is { } owned)
+                        owned(platterId.Trim(), target.DisplayHandle, target.OwnerPid);
+                    else
+                        PlatterDismissed?.Invoke(platterId.Trim(), target.DisplayHandle);
+                }
                 break;
             }
         }
-
-        HideImmediately();
     }
 
     private void OnHoverPollTick(object? sender, EventArgs e)
@@ -193,6 +238,11 @@ internal sealed class InkCloseHoverController : IDisposable
 
         if (_isButtonHovered)
         {
+            if (_currentTarget is { } activeHovered && !IsTargetLive(activeHovered))
+            {
+                HideImmediately();
+                return;
+            }
             _hideGraceTimer.Stop();
             return;
         }

@@ -282,8 +282,14 @@ public sealed class PhysicalMouseHookMonitor : IDisposable
                             input.ObserveKey(key, false, modifier: false);
                         run.EscapeHeld = !up;
                     }
-                    else if (up || !(own || IsAppShortcut(key)))
-                        input.ObserveKey(key, !up, VoiceCommitRisk.ModifierFlagFromVirtualKey((ushort)key) != 0);
+                    else
+                    {
+                        bool isModifier = VoiceCommitRisk.ModifierFlagFromVirtualKey((ushort)key) != 0;
+                        // Always track physical modifier hold state even while own HUD is foreground or an app shortcut
+                        // starts, so keeping Ctrl/Alt/Shift/Win held after focus shifts still blocks contaminated clicks/scrolls.
+                        if (up || isModifier || !(own || IsAppShortcut(key)))
+                            input.ObserveKey(key, !up, isModifier);
+                    }
                     input.MarkClassified(tick);
                 }
                 else

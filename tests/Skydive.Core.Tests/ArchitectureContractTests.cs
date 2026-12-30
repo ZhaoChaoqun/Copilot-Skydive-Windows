@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text.RegularExpressions;
 using Skydive.Core;
 
 namespace Skydive.Core.Tests;
@@ -19,6 +20,7 @@ public static class ArchitectureContractTests
         RunContract3SystemPromptSemanticInvariants(check);
         RunContract4PtScaleAndRealisticMicFloorVad(check);
         await RunContract5AtomicDisplaySyncProtocolDispatchAndAudioMeterSilenceAsync(check);
+        RunContract6SyntheticInputIsolationStaticFence(check);
     }
 
     // MARK: - Contract 1: Overlay Capture & Click Effects
@@ -311,6 +313,70 @@ public static class ArchitectureContractTests
         bool speechOnce = broadcasts == 1;
         check(silentZero && speechOnce,
             "Contract 5: AudioMeterModel keeps realistic 0.002 mic floor at zero broadcasts while publishing active speech once");
+    }
+
+    // MARK: - Contract 6: Synthetic OS Input Single-Exit Tagging Static Fence (macOS #178 Windows Parity)
+
+    private static void RunContract6SyntheticInputIsolationStaticFence(Action<bool, string> check)
+    {
+        string? coreDir = LocateSkydiveCoreDirectory();
+        string? srcRoot = coreDir is not null ? Directory.GetParent(coreDir)?.FullName : null;
+        bool fenceOk = srcRoot is not null && Directory.Exists(srcRoot);
+        string diag = string.Empty;
+
+        if (fenceOk)
+        {
+            var commentStripper = new Regex(@"//[^\r\n]*|/\*[\s\S]*?\*/", RegexOptions.Compiled);
+            var bannedLegacyApi = new Regex(@"\b(?:keybd_event|mouse_event)\s*\(", RegexOptions.Compiled);
+            var sendInputRegex = new Regex(@"\bSendInput\s*\(", RegexOptions.Compiled);
+
+            int desktopActionSendInputCount = 0;
+            bool invokeStampsTag = false;
+            var violations = new List<string>();
+
+            foreach (string file in Directory.EnumerateFiles(srcRoot!, "*.cs", SearchOption.AllDirectories))
+            {
+                string rel = Path.GetRelativePath(srcRoot!, file);
+                if (rel.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) ||
+                    rel.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string code = commentStripper.Replace(File.ReadAllText(file), string.Empty);
+                if (bannedLegacyApi.IsMatch(code))
+                    violations.Add($"banned-legacy-input:{rel}");
+
+                int sendMatches = sendInputRegex.Matches(code).Count;
+                if (sendMatches > 0)
+                {
+                    if (string.Equals(Path.GetFileName(file), "DesktopActions.cs", StringComparison.OrdinalIgnoreCase))
+                    {
+                        desktopActionSendInputCount += sendMatches;
+                        int invokeIdx = code.IndexOf("private uint InvokeSendInput(", StringComparison.Ordinal);
+                        int nextMethodIdx = invokeIdx >= 0 ? code.IndexOf("private void SendInputs(", invokeIdx, StringComparison.Ordinal) : -1;
+                        if (invokeIdx >= 0 && nextMethodIdx > invokeIdx)
+                        {
+                            string invokeBody = code[invokeIdx..nextMethodIdx];
+                            invokeStampsTag =
+                                invokeBody.Contains("PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag", StringComparison.Ordinal) &&
+                                invokeBody.Contains(".Mouse.ExtraInfo = tag", StringComparison.Ordinal) &&
+                                invokeBody.Contains(".Keyboard.ExtraInfo = tag", StringComparison.Ordinal) &&
+                                sendInputRegex.Matches(invokeBody).Count == 1;
+                        }
+                    }
+                    else
+                    {
+                        violations.Add($"direct-SendInput:{rel}({sendMatches})");
+                    }
+                }
+            }
+
+            // DesktopActions.cs must contain strictly 2 SendInput( tokens: P/Invoke declaration + InvokeSendInput call.
+            fenceOk = violations.Count == 0 && desktopActionSendInputCount == 2 && invokeStampsTag;
+            diag = $"sendCount={desktopActionSendInputCount}, stampsTag={invokeStampsTag}, violations=[{string.Join(',', violations)}]";
+        }
+
+        check(fenceOk,
+            $"Contract 6 (#178): All production OS input injection routes solely through DesktopActions.InvokeSendInput with unconditional SkydiveInjectedExtraInfoTag ({diag})");
     }
 
     private static string? LocateSkydiveCoreDirectory()

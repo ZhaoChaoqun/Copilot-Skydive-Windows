@@ -460,7 +460,9 @@ public sealed record InkCloseTarget(
     nint? DisplayHandle = null)
 {
     internal IReadOnlyList<InkCloseShapeDescriptor> Members { get; init; } = [];
-    public int? OwnerPid => Members.Count > 0 ? Members[0].OwnerPid : null;
+    internal int? TargetOwnerPid { get; init; }
+    internal object? TargetInstance { get; init; }
+    public int? OwnerPid => Members.Count > 0 ? Members[0].OwnerPid : TargetOwnerPid;
 
     public string Tooltip => Kind switch
     {
@@ -493,7 +495,9 @@ public sealed record InkCloseShapeDescriptor(
 public sealed record InkClosePlatterDescriptor(
     string Id,
     OverlayRect ScreenBounds,
-    nint? DisplayHandle = null);
+    nint? DisplayHandle = null,
+    int? OwnerPid = null,
+    object? Instance = null);
 
 public sealed record InkCluster(
     string Id,
@@ -510,7 +514,9 @@ public sealed record InkCloseLabelDescriptor(
     bool BackgroundEnabled,
     bool AnchorTopLeft = true,
     nint? DisplayHandle = null,
-    FloatingLabelSource Source = FloatingLabelSource.Drawing);
+    FloatingLabelSource Source = FloatingLabelSource.Drawing,
+    int? OwnerPid = null,
+    object? Instance = null);
 
 public enum DoubleEscapeOutcome
 {
@@ -619,13 +625,15 @@ public enum FloatingLabelSource
 
 /// Composite semantic identity for shapes so unchanged primitives preserve view identity across re-syncs
 /// and same-ID items on different canvases or displays never clobber each other (macOS PR #109).
-public readonly record struct DrawnShapeSemanticKey(string ShapeId, string? CanvasId, nint? DisplayHandle)
+/// Composite semantic identity for drawn shapes and ink strokes (macOS PR #109 + #141 strict desktop PID isolation).
+public readonly record struct DrawnShapeSemanticKey(string ShapeId, string? CanvasId, nint? DisplayHandle, int? OwnerPid = null)
 {
-    public static DrawnShapeSemanticKey Create(string? shapeId, string? canvasId, nint? displayHandle) =>
+    public static DrawnShapeSemanticKey Create(string? shapeId, string? canvasId, nint? displayHandle, int? ownerPid = null) =>
         new(
             NormalizeId(shapeId),
             NormalizeOptionalId(canvasId),
-            displayHandle is { } d && d != 0 ? d : null);
+            displayHandle is { } d && d != 0 ? d : null,
+            string.IsNullOrWhiteSpace(canvasId) ? ownerPid : null);
 
     private static string NormalizeId(string? raw) =>
         string.IsNullOrWhiteSpace(raw) ? string.Empty : raw.Trim().ToLowerInvariant();
@@ -634,7 +642,7 @@ public readonly record struct DrawnShapeSemanticKey(string ShapeId, string? Canv
         string.IsNullOrWhiteSpace(raw) ? null : raw.Trim().ToLowerInvariant();
 }
 
-/// Drawing IDs share a display namespace; desktop ink names are also local to their owning app.
+/// Desktop labels (drawing and ink) are scoped by display and owning app; canvas labels are scoped by canvas ID (macOS PR #141).
 public readonly record struct FloatingLabelSemanticKey(
     FloatingLabelSource Source,
     string LabelId,
@@ -653,17 +661,18 @@ public readonly record struct FloatingLabelSemanticKey(
             string.IsNullOrWhiteSpace(labelId) ? string.Empty : labelId.Trim().ToLowerInvariant(),
             string.IsNullOrWhiteSpace(canvasId) ? null : canvasId.Trim().ToLowerInvariant(),
             displayHandle is { } d && d != 0 ? d : null,
-            source == FloatingLabelSource.Ink && string.IsNullOrWhiteSpace(canvasId) ? ownerPid : null);
+            string.IsNullOrWhiteSpace(canvasId) ? ownerPid : null);
 }
 
-/// Composite semantic identity for glass platters (macOS PR #109).
-public readonly record struct GlassPlatterSemanticKey(string PlatterId, string? CanvasId, nint? DisplayHandle)
+/// Composite semantic identity for glass platters (macOS PR #109 + #141 strict desktop PID isolation).
+public readonly record struct GlassPlatterSemanticKey(string PlatterId, string? CanvasId, nint? DisplayHandle, int? OwnerPid = null)
 {
-    public static GlassPlatterSemanticKey Create(string? platterId, string? canvasId, nint? displayHandle) =>
+    public static GlassPlatterSemanticKey Create(string? platterId, string? canvasId, nint? displayHandle, int? ownerPid = null) =>
         new(
             string.IsNullOrWhiteSpace(platterId) ? string.Empty : platterId.Trim().ToLowerInvariant(),
             string.IsNullOrWhiteSpace(canvasId) ? null : canvasId.Trim().ToLowerInvariant(),
-            displayHandle is { } d && d != 0 ? d : null);
+            displayHandle is { } d && d != 0 ? d : null,
+            string.IsNullOrWhiteSpace(canvasId) ? ownerPid : null);
 }
 
 /// Deterministic, idempotent overlay collection reconciler implementing macOS PR #109 capacity bounds
@@ -1673,7 +1682,24 @@ public static class InkCloseHitTester
             [platter.Id],
             platter.ScreenBounds.Standardized(),
             LabelSource: null,
-            DisplayHandle: platter.DisplayHandle);
+            DisplayHandle: platter.DisplayHandle)
+        {
+            TargetOwnerPid = platter.OwnerPid,
+            TargetInstance = platter.Instance
+        };
+
+    private static InkCloseTarget MakeLabelTarget(InkCloseLabelDescriptor label, OverlayRect bounds) =>
+        new(
+            InkCloseTargetKind.Label,
+            $"label:{label.Source.ToString().ToLowerInvariant()}:{label.Id.Trim().ToLowerInvariant()}",
+            [label.Id],
+            bounds,
+            label.Source,
+            label.DisplayHandle)
+        {
+            TargetOwnerPid = label.OwnerPid,
+            TargetInstance = label.Instance
+        };
 
     private static InkCloseTarget? ResolveLiveActiveTarget(
         InkCloseTarget activeTarget,
@@ -1693,11 +1719,8 @@ public static class InkCloseHitTester
                 for (int i = platters.Count - 1; i >= 0; i--)
                 {
                     var p = platters[i];
-                    if (string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase) &&
-                        SameDisplayScope(activeTarget.DisplayHandle, p.DisplayHandle))
-                    {
+                    if (MatchesPlatterDescriptor(activeTarget, id, p))
                         return MakePlatterTarget(p);
-                    }
                 }
                 return null;
             }
@@ -1707,20 +1730,12 @@ public static class InkCloseHitTester
                 for (int i = labels.Count - 1; i >= 0; i--)
                 {
                     var l = labels[i];
-                    if (string.Equals(l.Id, id, StringComparison.OrdinalIgnoreCase) &&
-                        (activeTarget.LabelSource is null || activeTarget.LabelSource == l.Source) &&
-                        SameDisplayScope(activeTarget.DisplayHandle, l.DisplayHandle))
+                    if (MatchesLabelDescriptor(activeTarget, id, l))
                     {
                         var bounds = EstimatedLabelBounds(l, displayBounds, scale, workAreaBounds, layoutPlatterRects);
                         if (FindEnclosingPlatter(l, bounds, platters, scale) is not null)
                             return null;
-                        return new InkCloseTarget(
-                            InkCloseTargetKind.Label,
-                            $"label:{l.Source.ToString().ToLowerInvariant()}:{l.Id.Trim().ToLowerInvariant()}",
-                            [l.Id],
-                            bounds,
-                            l.Source,
-                            l.DisplayHandle);
+                        return MakeLabelTarget(l, bounds);
                     }
                 }
                 return null;
@@ -1733,15 +1748,66 @@ public static class InkCloseHitTester
         }
     }
 
+    private static bool MatchesPlatterDescriptor(InkCloseTarget target, string id, InkClosePlatterDescriptor p) =>
+        string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase) &&
+        target.DisplayHandle == p.DisplayHandle &&
+        target.OwnerPid == p.OwnerPid &&
+        (target.TargetInstance is null || ReferenceEquals(target.TargetInstance, p.Instance));
+
+    private static bool MatchesLabelDescriptor(InkCloseTarget target, string id, InkCloseLabelDescriptor l) =>
+        string.Equals(l.Id, id, StringComparison.OrdinalIgnoreCase) &&
+        (target.LabelSource is null || target.LabelSource == l.Source) &&
+        target.DisplayHandle == l.DisplayHandle &&
+        target.OwnerPid == l.OwnerPid &&
+        (target.TargetInstance is null || ReferenceEquals(target.TargetInstance, l.Instance));
+
     // WPF keeps a descriptor for the lifetime of one unchanged scene item. IDs alone cannot
-    // distinguish a removed and redrawn shape from the item whose close button was shown.
+    // distinguish a removed and redrawn item from the item whose close button was shown.
     private static bool SameShapeTarget(InkCloseTarget previous, InkCloseTarget live) =>
         previous.Kind == live.Kind && previous.Key == live.Key && previous.DisplayHandle == live.DisplayHandle &&
+        previous.OwnerPid == live.OwnerPid &&
         previous.CanonicalIds.SequenceEqual(live.CanonicalIds, StringComparer.OrdinalIgnoreCase) &&
         previous.Members.SequenceEqual(live.Members, ReferenceEqualityComparer.Instance);
 
+    public static bool IsSameTarget(InkCloseTarget a, InkCloseTarget b) =>
+        a.Kind is InkCloseTargetKind.ShapeGroup or InkCloseTargetKind.InkCluster
+            ? SameShapeTarget(a, b)
+            : a.Kind == b.Kind &&
+              a.Key == b.Key &&
+              a.DisplayHandle == b.DisplayHandle &&
+              a.OwnerPid == b.OwnerPid &&
+              a.LabelSource == b.LabelSource &&
+              a.CanonicalIds.SequenceEqual(b.CanonicalIds, StringComparer.OrdinalIgnoreCase) &&
+              ReferenceEquals(a.TargetInstance, b.TargetInstance);
+
     public static bool IsLiveShapeTarget(InkCloseTarget target, IReadOnlyList<InkCloseShapeDescriptor> shapes, double scaleFactor) =>
         BuildUnifiedShapeTargets(shapes, scaleFactor).Any(live => SameShapeTarget(target, live));
+
+    public static bool IsLiveLabelTarget(InkCloseTarget target, IReadOnlyList<InkCloseLabelDescriptor> labels)
+    {
+        if (target.Kind != InkCloseTargetKind.Label || target.CanonicalIds.Count == 0)
+            return false;
+        string id = target.CanonicalIds[0];
+        for (int i = labels.Count - 1; i >= 0; i--)
+        {
+            if (MatchesLabelDescriptor(target, id, labels[i]))
+                return true;
+        }
+        return false;
+    }
+
+    public static bool IsLivePlatterTarget(InkCloseTarget target, IReadOnlyList<InkClosePlatterDescriptor> platters)
+    {
+        if (target.Kind != InkCloseTargetKind.Platter || target.CanonicalIds.Count == 0)
+            return false;
+        string id = target.CanonicalIds[0];
+        for (int i = platters.Count - 1; i >= 0; i--)
+        {
+            if (MatchesPlatterDescriptor(target, id, platters[i]))
+                return true;
+        }
+        return false;
+    }
 
     private static IReadOnlyList<InkCloseTarget> BuildUnifiedShapeTargets(
         IReadOnlyList<InkCloseShapeDescriptor> shapes,
@@ -1861,13 +1927,7 @@ public static class InkCloseHitTester
                 if (FindEnclosingPlatter(label, bounds, livePlatters, scale) is { } enclosing)
                     return MakePlatterTarget(enclosing);
 
-                return new InkCloseTarget(
-                    InkCloseTargetKind.Label,
-                    $"label:{label.Source.ToString().ToLowerInvariant()}:{label.Id.Trim().ToLowerInvariant()}",
-                    [label.Id],
-                    bounds,
-                    label.Source,
-                    label.DisplayHandle);
+                return MakeLabelTarget(label, bounds);
             }
         }
 

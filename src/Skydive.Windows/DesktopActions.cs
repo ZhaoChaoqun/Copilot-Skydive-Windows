@@ -2010,6 +2010,17 @@ public sealed class DesktopActions
 
     private uint InvokeSendInput(INPUT[] inputs)
     {
+        // PR #91 + macOS #178: Unconditionally stamp Skydive's 32-bit magic tag at the sole SendInput exit
+        // so normal inputs AND partial-dispatch compensation UPs can never enter the OS queue untagged.
+        nuint tag = unchecked((nuint)PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag);
+        for (int i = 0; i < inputs.Length; i++)
+        {
+            if (inputs[i].Type == INPUT_MOUSE)
+                inputs[i].Union.Mouse.ExtraInfo = tag;
+            else if (inputs[i].Type == INPUT_KEYBOARD)
+                inputs[i].Union.Keyboard.ExtraInfo = tag;
+        }
+
         if (SendInputInvokerForTesting is { } hook)
         {
             var probes = new SyntheticInputProbe[inputs.Length];
@@ -2032,17 +2043,6 @@ public sealed class DesktopActions
         nint documentEdit = 0)
     {
         if (inputs.Length == 0) return;
-
-        // PR #91: Stamp Skydive's 32-bit magic tag onto every injected OS input so WH_MOUSE_LL cleanly
-        // distinguishes Skydive warps/clicks/restores from genuine physical user input.
-        nuint tag = unchecked((nuint)PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag);
-        for (int i = 0; i < inputs.Length; i++)
-        {
-            if (inputs[i].Type == INPUT_MOUSE)
-                inputs[i].Union.Mouse.ExtraInfo = tag;
-            else if (inputs[i].Type == INPUT_KEYBOARD)
-                inputs[i].Union.Keyboard.ExtraInfo = tag;
-        }
 
         int err = 0;
         uint Send()
@@ -2079,7 +2079,7 @@ public sealed class DesktopActions
             // PartiallyDispatchedOutcomeUnknownException so callers NEVER misclassify or blindly retry!
             if (sent > 0)
             {
-                TryCompensatePartialPrefixDownInputs(inputs, (int)Math.Min(sent, (uint)inputs.Length), tag);
+                TryCompensatePartialPrefixDownInputs(inputs, (int)Math.Min(sent, (uint)inputs.Length));
                 throw new PartiallyDispatchedOutcomeUnknownException(
                     $"SendInput partially injected {sent}/{inputs.Length} event(s) (win32_err={err}); compensated unpaired DOWNs.");
             }
@@ -2091,7 +2091,7 @@ public sealed class DesktopActions
         }
     }
 
-    private void TryCompensatePartialPrefixDownInputs(INPUT[] inputs, int sentCount, nuint tag)
+    private void TryCompensatePartialPrefixDownInputs(INPUT[] inputs, int sentCount)
     {
         bool leftDown = false, rightDown = false, middleDown = false;
         var heldKeys = new List<(ushort Vk, ushort Scan, uint Flags)>();
@@ -2126,11 +2126,11 @@ public sealed class DesktopActions
 
         var compensations = new List<INPUT>();
         if (leftDown)
-            compensations.Add(new INPUT { Type = INPUT_MOUSE, Union = new InputUnion { Mouse = new MOUSEINPUT { Flags = MOUSEEVENTF_LEFTUP, ExtraInfo = tag } } });
+            compensations.Add(new INPUT { Type = INPUT_MOUSE, Union = new InputUnion { Mouse = new MOUSEINPUT { Flags = MOUSEEVENTF_LEFTUP } } });
         if (rightDown)
-            compensations.Add(new INPUT { Type = INPUT_MOUSE, Union = new InputUnion { Mouse = new MOUSEINPUT { Flags = MOUSEEVENTF_RIGHTUP, ExtraInfo = tag } } });
+            compensations.Add(new INPUT { Type = INPUT_MOUSE, Union = new InputUnion { Mouse = new MOUSEINPUT { Flags = MOUSEEVENTF_RIGHTUP } } });
         if (middleDown)
-            compensations.Add(new INPUT { Type = INPUT_MOUSE, Union = new InputUnion { Mouse = new MOUSEINPUT { Flags = MOUSEEVENTF_MIDDLEUP, ExtraInfo = tag } } });
+            compensations.Add(new INPUT { Type = INPUT_MOUSE, Union = new InputUnion { Mouse = new MOUSEINPUT { Flags = MOUSEEVENTF_MIDDLEUP } } });
 
         for (int i = heldKeys.Count - 1; i >= 0; i--)
         {
@@ -2144,8 +2144,7 @@ public sealed class DesktopActions
                     {
                         VirtualKey = vk,
                         ScanCode = scan,
-                        Flags = flags | KEYEVENTF_KEYUP,
-                        ExtraInfo = tag
+                        Flags = flags | KEYEVENTF_KEYUP
                     }
                 }
             });

@@ -186,9 +186,17 @@ public sealed class PhysicalInputGate
         {
             if (beforePost && _presenting is { } pending)
                 return pending.Fence;
-            if (_modifiers.Count > 0 && (demand & (CommandInputScope.MouseButton | CommandInputScope.Keyboard)) != 0 &&
-                (_fence is null || _fence.Scope == PhysicalInputScope.Pointer))
-                AdvanceLocked(PhysicalInputScope.Keyboard, _now(), "modifier_hold");
+            // macOS #178 Windows parity: a physically held modifier (e.g. Ctrl/Alt/Shift/Win) can corrupt
+            // clicks, keyboard actions, AND scrolls (e.g. Ctrl+Wheel -> Zoom). Once the modifier is released
+            // (_modifiers.Count == 0), a Keyboard fence still allows plain Scroll.
+            const CommandInputScope modifierSensitive =
+                CommandInputScope.MouseButton | CommandInputScope.Keyboard | CommandInputScope.Scroll;
+            if (_modifiers.Count > 0 && (demand & modifierSensitive) != 0)
+            {
+                if (_fence is null || _fence.Scope == PhysicalInputScope.Pointer)
+                    AdvanceLocked(PhysicalInputScope.Keyboard, _now(), "modifier_hold");
+                return _fence;
+            }
             return _fence?.Conflicts(demand) == true ? _fence : null;
         }
     }

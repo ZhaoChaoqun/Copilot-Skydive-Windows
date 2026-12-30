@@ -1900,8 +1900,20 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         return (x, y);
     }
 
+    private static readonly HashSet<string> AllowedJsonCanvasProperties = new(StringComparer.Ordinal)
+    {
+        "command", "operation", "action", "id", "canvas", "canvas_id", "canvasID", "title",
+        "origin", "point", "x", "y", "x1", "y1", "x2", "y2", "w", "width", "h", "height"
+    };
+
     private static WireCommand ParseAppActionCanvas(JsonElement obj, string json, int lineIndex)
     {
+        foreach (var prop in obj.EnumerateObject())
+        {
+            if (!AllowedJsonCanvasProperties.Contains(prop.Name))
+                throw new AssistantException($"Unknown canvas selector property '{prop.Name}'.");
+        }
+
         string op = "open";
         foreach (string opKey in new[] { "operation", "action" })
         {
@@ -3156,6 +3168,9 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             return new WireCommand(lineIndex, line, "clear", ClearOverlayAction.ById(id, tokens[0].Text));
         }
 
+        if (tokens[0].WasQuoted)
+            throw new AssistantException("Canvas subcommand must not be quoted.");
+
         if (op == "list")
         {
             if (tokens.Count != 1)
@@ -3178,11 +3193,12 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                     id = UnquoteValueIfNeeded(id[3..]);
                     explicitId = true;
                 }
-                return new WireCommand(lineIndex, line, "canvas", new CanvasAction(op, Id: RequireNonEmpty(id, "canvas id"), ExplicitId: explicitId));
+                string normalizedId = explicitId ? WireId.Normalize(id.Trim()) : RequireNonEmpty(id, "canvas id");
+                return new WireCommand(lineIndex, line, "canvas", new CanvasAction(op, Id: normalizedId, ExplicitId: explicitId));
             }
-            if (tokens.Count == 3 && tokens[1].Text.Equals("id", StringComparison.OrdinalIgnoreCase))
+            if (tokens.Count == 3 && !tokens[1].WasQuoted && tokens[1].Text.Equals("id", StringComparison.OrdinalIgnoreCase))
             {
-                return new WireCommand(lineIndex, line, "canvas", new CanvasAction(op, Id: RequireNonEmpty(tokens[2].Text, "canvas id"), ExplicitId: true));
+                return new WireCommand(lineIndex, line, "canvas", new CanvasAction(op, Id: WireId.Normalize(tokens[2].Text.Trim()), ExplicitId: true));
             }
             throw new AssistantException($"canvas {op} accepts at most one id argument.");
         }
