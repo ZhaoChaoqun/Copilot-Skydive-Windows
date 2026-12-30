@@ -116,14 +116,16 @@ public sealed record InkExecutionOutcome(
     bool BackgroundStateChanged = false,
     bool BackgroundEnabled = false,
     bool BackgroundExplicitlyOff = false,
-    string? BackgroundColor = null);
+    string? BackgroundColor = null,
+    IReadOnlyList<DrawnShapeSemanticKey>? ErasedStrokeKeys = null);
 
 public sealed record InkCancelToolsOutcome(
     bool HadActiveGesture,
     bool HasCommittedStrokes,
     IReadOnlyList<InkStrokeRecord> SealedStrokes,
     IReadOnlyList<string> DiscardedStrokeIds,
-    IReadOnlyList<DrawnShapeSemanticKey>? DiscardedStrokeKeys = null);
+    IReadOnlyList<DrawnShapeSemanticKey>? DiscardedStrokeKeys = null,
+    IReadOnlyList<DrawnShapeSemanticKey>? SealedStrokeKeys = null);
 
 public sealed record InkCanvasMigrationOutcome(
     int StrokesMigrated,
@@ -652,6 +654,7 @@ public sealed class InkLayerEngine
         {
             bool hadAnyGesture = false;
             var sealedStrokes = new List<InkStrokeRecord>();
+            var sealedKeys = new List<DrawnShapeSemanticKey>();
             var discardedIds = new List<string>();
             var discardedKeys = new List<DrawnShapeSemanticKey>();
 
@@ -670,16 +673,18 @@ public sealed class InkLayerEngine
                     var finalized = st.ActiveStrokePoints.Count > 0
                         ? active with { Points = st.ActiveStrokePoints.ToArray() }
                         : active;
+                    nint? disp = string.IsNullOrWhiteSpace(finalized.CanvasId) && displayHandle != 0 ? displayHandle : null;
+                    var semanticKey = DrawnShapeSemanticKey.Create(finalized.Id, finalized.CanvasId, disp, finalized.OwnerPid);
                     if (finalized.HasDrawnPath)
                     {
-                        st.Strokes.Add(finalized);
+                        UpsertStrokeLocked(st, finalized);
                         sealedStrokes.Add(finalized);
+                        sealedKeys.Add(semanticKey);
                     }
                     else
                     {
                         discardedIds.Add(finalized.Id);
-                        nint? disp = string.IsNullOrWhiteSpace(finalized.CanvasId) && displayHandle != 0 ? displayHandle : null;
-                        discardedKeys.Add(DrawnShapeSemanticKey.Create(finalized.Id, finalized.CanvasId, disp));
+                        discardedKeys.Add(semanticKey);
                     }
                 }
 
@@ -693,7 +698,7 @@ public sealed class InkLayerEngine
             }
 
             bool hasCommitted = _statesByDisplay.Values.Any(static st => st.Strokes.Count > 0);
-            return new InkCancelToolsOutcome(hadAnyGesture, hasCommitted, sealedStrokes, discardedIds, discardedKeys);
+            return new InkCancelToolsOutcome(hadAnyGesture, hasCommitted, sealedStrokes, discardedIds, discardedKeys, sealedKeys);
         }
     }
 
@@ -1533,7 +1538,7 @@ public sealed class InkLayerEngine
                 if (state.ActiveTool != InkToolKind.Bg || state.ActiveStroke is null)
                     throw CreateInactiveInkToolError(cmd.Tool, state.ActiveTool);
                 var committed = state.ActiveStroke with { Points = state.ActiveStrokePoints.ToArray() };
-                state.Strokes.Add(committed);
+                UpsertStrokeLocked(state, committed);
                 state.ActiveStroke = null;
                 state.ActiveStrokePoints = [];
                 state.ActiveTool = null;
@@ -1544,6 +1549,15 @@ public sealed class InkLayerEngine
             default:
                 throw new AssistantException($"Unsupported ink bg gesture '{cmd.Gesture}'.");
         }
+    }
+
+    private static void UpsertStrokeLocked(DisplayInkState state, InkStrokeRecord committed)
+    {
+        state.Strokes.RemoveAll(s =>
+            string.Equals(s.Id, committed.Id, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(s.CanvasId, committed.CanvasId, StringComparison.OrdinalIgnoreCase) &&
+            (committed.CanvasId is not null || s.OwnerPid == committed.OwnerPid));
+        state.Strokes.Add(committed);
     }
 
     private InkExecutionOutcome HandlePenLocked(InkCommandRequest cmd, DisplayInkState state)
@@ -1560,7 +1574,7 @@ public sealed class InkLayerEngine
                 double width = cmd.Size is > 0 && double.IsFinite(cmd.Size.Value) ? cmd.Size.Value : DefaultPenWidth(cmd.Tool);
                 string id = ResolveStrokeId(cmd.Id);
                 var stroke = new InkStrokeRecord(id, cmd.Tool, resolved, cmd.Color, width, cmd.Group, cmd.CanvasId, cmd.Speed, cmd.OwnerPid);
-                state.Strokes.Add(stroke);
+                UpsertStrokeLocked(state, stroke);
                 var last = resolved[^1];
                 state.Cursor = new InkPlatterCursorState(last.X, last.Y, null);
                 return new InkExecutionOutcome(
@@ -1637,7 +1651,7 @@ public sealed class InkLayerEngine
                 }
 
                 var committed = state.ActiveStroke with { Points = state.ActiveStrokePoints.ToArray() };
-                state.Strokes.Add(committed);
+                UpsertStrokeLocked(state, committed);
                 state.ActiveStroke = null;
                 state.ActiveStrokePoints = [];
                 state.ActiveTool = null;
@@ -1663,10 +1677,10 @@ public sealed class InkLayerEngine
                 if (!cmd.Points[0].IsAbsolute)
                     throw new AssistantException("Eraser stroke must start with an absolute point.");
                 var resolved = ResolvePointsLocked(cmd.Points, startingFrom: null);
-                var erasedIds = EraseNearPoints(resolved, radius, state.Strokes);
+                var (erasedIds, erasedKeys) = EraseNearPoints(resolved, radius, state.Strokes, _activeDisplayHandle, cmd.CanvasId, cmd.OwnerPid);
                 var last = resolved[^1];
                 state.Cursor = new InkPlatterCursorState(last.X, last.Y, null);
-                return new InkExecutionOutcome($"Eraser removed {erasedIds.Count} stroke(s).", ErasedStrokeIds: erasedIds);
+                return new InkExecutionOutcome($"Eraser removed {erasedIds.Count} stroke(s).", ErasedStrokeIds: erasedIds, ErasedStrokeKeys: erasedKeys);
             }
 
             case InkGestureKind.Down:
@@ -1680,12 +1694,13 @@ public sealed class InkLayerEngine
                 var resolved = ResolvePointsLocked(cmd.Points, startingFrom: null);
                 var first = resolved[0];
                 var last = resolved[^1];
-                var erasedIds = EraseNearPoints(resolved, radius, state.Strokes);
+                var (erasedIds, erasedKeys) = EraseNearPoints(resolved, radius, state.Strokes, _activeDisplayHandle, cmd.CanvasId, cmd.OwnerPid);
                 state.ActiveTool = InkToolKind.Eraser;
                 state.Cursor = new InkPlatterCursorState(last.X, last.Y, InkToolKind.Eraser);
                 return new InkExecutionOutcome(
                     $"Eraser down at ({(int)first.X},{(int)first.Y}), removed {erasedIds.Count} stroke(s).",
-                    ErasedStrokeIds: erasedIds);
+                    ErasedStrokeIds: erasedIds,
+                    ErasedStrokeKeys: erasedKeys);
             }
 
             case InkGestureKind.Move:
@@ -1696,11 +1711,12 @@ public sealed class InkLayerEngine
                     throw new AssistantException("Supply at least one eraser point.");
                 var resolved = ResolvePointsLocked(cmd.Points, startingFrom: (state.Cursor.X, state.Cursor.Y));
                 var last = resolved[^1];
-                var erasedIds = EraseNearPoints(resolved, radius, state.Strokes);
+                var (erasedIds, erasedKeys) = EraseNearPoints(resolved, radius, state.Strokes, _activeDisplayHandle, cmd.CanvasId, cmd.OwnerPid);
                 state.Cursor = new InkPlatterCursorState(last.X, last.Y, InkToolKind.Eraser);
                 return new InkExecutionOutcome(
                     $"Eraser moved to ({(int)last.X},{(int)last.Y}), removed {erasedIds.Count} stroke(s).",
-                    ErasedStrokeIds: erasedIds);
+                    ErasedStrokeIds: erasedIds,
+                    ErasedStrokeKeys: erasedKeys);
             }
 
             case InkGestureKind.Up:
@@ -1708,10 +1724,11 @@ public sealed class InkLayerEngine
                 if (state.ActiveTool != InkToolKind.Eraser)
                     throw CreateInactiveInkToolError(cmd.Tool, state.ActiveTool);
                 List<string> erasedIds = [];
+                List<DrawnShapeSemanticKey> erasedKeys = [];
                 if (cmd.Points.Count > 0)
                 {
                     var resolved = ResolvePointsLocked(cmd.Points, startingFrom: (state.Cursor.X, state.Cursor.Y));
-                    erasedIds = EraseNearPoints(resolved, radius, state.Strokes);
+                    (erasedIds, erasedKeys) = EraseNearPoints(resolved, radius, state.Strokes, _activeDisplayHandle, cmd.CanvasId, cmd.OwnerPid);
                     var last = resolved[^1];
                     state.Cursor = new InkPlatterCursorState(last.X, last.Y, null);
                 }
@@ -1720,7 +1737,7 @@ public sealed class InkLayerEngine
                     state.Cursor = state.Cursor with { ActiveTool = null };
                 }
                 state.ActiveTool = null;
-                return new InkExecutionOutcome($"Eraser lifted, removed {erasedIds.Count} stroke(s).", ErasedStrokeIds: erasedIds);
+                return new InkExecutionOutcome($"Eraser lifted, removed {erasedIds.Count} stroke(s).", ErasedStrokeIds: erasedIds, ErasedStrokeKeys: erasedKeys);
             }
 
             default:
@@ -1835,20 +1852,28 @@ public sealed class InkLayerEngine
         return (x, y);
     }
 
-    private static List<string> EraseNearPoints(
+    private static (List<string> Ids, List<DrawnShapeSemanticKey> Keys) EraseNearPoints(
         IReadOnlyList<(double X, double Y)> eraserPoints,
         double radius,
-        List<InkStrokeRecord> strokes)
+        List<InkStrokeRecord> strokes,
+        nint displayHandle,
+        string? canvasId,
+        int? ownerPid)
     {
         var removedIds = new List<string>();
+        var removedKeys = new List<DrawnShapeSemanticKey>();
         double radiusSq = radius * radius;
         for (int i = strokes.Count - 1; i >= 0; i--)
         {
             var stroke = strokes[i];
+            if (!string.Equals(stroke.CanvasId, canvasId, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (string.IsNullOrWhiteSpace(stroke.CanvasId) && ownerPid is { } ep && stroke.OwnerPid is { } sp && sp != ep)
+                continue;
             bool hit = false;
-            foreach (var ep in eraserPoints)
+            foreach (var p in eraserPoints)
             {
-                if (IsPointNearStroke(ep, stroke.Points, radiusSq))
+                if (IsPointNearStroke(p, stroke.Points, radiusSq))
                 {
                     hit = true;
                     break;
@@ -1857,10 +1882,12 @@ public sealed class InkLayerEngine
             if (hit)
             {
                 removedIds.Add(stroke.Id);
+                nint? disp = string.IsNullOrWhiteSpace(stroke.CanvasId) && displayHandle != 0 ? displayHandle : null;
+                removedKeys.Add(DrawnShapeSemanticKey.Create(stroke.Id, stroke.CanvasId, disp, stroke.OwnerPid));
                 strokes.RemoveAt(i);
             }
         }
-        return removedIds;
+        return (removedIds, removedKeys);
     }
 
     private static bool IsPointNearStroke((double X, double Y) pt, IReadOnlyList<(double X, double Y)> strokePoints, double radiusSq)

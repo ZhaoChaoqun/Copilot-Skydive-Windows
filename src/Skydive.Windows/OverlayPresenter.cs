@@ -1080,20 +1080,26 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             return new CancelActiveInkOutcome(false, false);
 
         var outcome = _inkLayer.CancelActiveTools();
-        if (outcome.DiscardedStrokeKeys is { Count: > 0 } discardKeys &&
+        bool hasDiscarded = outcome.DiscardedStrokeKeys is { Count: > 0 };
+        bool hasSealed = outcome.SealedStrokeKeys is { Count: > 0 };
+        if ((hasDiscarded || hasSealed) &&
             _canvas is { } canvas &&
             !_dispatcher.HasShutdownStarted &&
             !_dispatcher.HasShutdownFinished)
         {
-            void PruneDiscarded()
+            void ReconcileCancelledTools()
             {
-                if (!_disposed)
-                    canvas.RemoveShapesBySemanticKeys(discardKeys, pushUndo: false);
+                if (_disposed)
+                    return;
+                if (hasDiscarded)
+                    canvas.RemoveShapesBySemanticKeys(outcome.DiscardedStrokeKeys!, pushUndo: false, restoreStashedPreviews: true);
+                if (hasSealed)
+                    canvas.FinalizeSealedStrokeKeysOnUi(outcome.SealedStrokeKeys!);
             }
             if (_dispatcher.CheckAccess())
-                PruneDiscarded();
+                ReconcileCancelledTools();
             else
-                _dispatcher.Invoke(PruneDiscarded);
+                _dispatcher.Invoke(ReconcileCancelledTools);
         }
 
         return new CancelActiveInkOutcome(outcome.HadActiveGesture, outcome.HasCommittedStrokes);
@@ -1487,9 +1493,15 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         eraser.Gesture,
                         inkPts,
                         Size: eraser.Width,
-                        CanvasId: eraser.CanvasId));
+                        CanvasId: eraser.CanvasId,
+                        OwnerPid: string.IsNullOrWhiteSpace(eraser.CanvasId) ? ResolveDesktopOwnerPid() : null));
                     int removedCount = 0;
-                    if (outcome.ErasedStrokeIds is { Count: > 0 } ids)
+                    if (outcome.ErasedStrokeKeys is { Count: > 0 } erasedKeys)
+                    {
+                        if (_canvas?.RemoveShapesBySemanticKeys(erasedKeys, pushUndo: true) == true)
+                            removedCount += erasedKeys.Count;
+                    }
+                    else if (outcome.ErasedStrokeIds is { Count: > 0 } ids)
                     {
                         var idSet = new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
                         if (_canvas?.RemoveShapeGroup(idSet) == true)
@@ -1727,7 +1739,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 if (board is null || _canvas?.GetOpenCanvasIds().Contains(board) == true)
                 {
                     int? owner = board is null ? ResolveDesktopOwnerPid() : null;
-                    bool stroke = _inkLayer.RemoveStrokeById(id, board, owner);
+                    bool stroke = _inkLayer.RemoveStrokeById(id, board, owner, strictOwner: true);
                     removed = _canvas?.ClearByIdOnUi(id, board, owner, stroke) ?? 0;
                     if (stroke && removed == 0)
                         removed = 1;
@@ -2194,8 +2206,6 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             canvas.PlatterDismissedWithOwner += OnCanvasPlatterDismissedWithOwner;
             canvas.InkTextsRemoved += (display, canvasId, ids) =>
                 _inkLayer.RemoveTextsById(ids, display, canvasId);
-            canvas.DesktopStrokesRemoved += (display, ids) =>
-                _inkLayer.RemoveStrokesById(ids, display, desktopOnly: true, exactDisplayMatch: true);
             canvas.StreamingInkTextDismissed += id => StreamingInkTextDismissed?.Invoke(id);
             _canvas = canvas;
         }

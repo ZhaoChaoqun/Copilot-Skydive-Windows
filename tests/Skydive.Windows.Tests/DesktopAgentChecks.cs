@@ -4449,6 +4449,120 @@ internal static class DesktopAgentChecks
         Check(staleClearedOnSwitch && d2ProtectedAfterHide && staleDidNotHideOrDeleteNew &&
               validDismissScopedDesktopOnly && emptyClearFailClosed,
             $"v1.66 #141: Active-hover production Dismiss requires exact display/owner/instance match without touching canvas or Display B, and ClearOverlay('') fails closed (sw={staleClearedOnSwitch}, prot={d2ProtectedAfterHide}, noHide={staleDidNotHideOrDeleteNew}, deskOnly={validDismissScopedDesktopOnly}, empty0={emptyClearFailClosed})");
+
+        // 4. v1.66 R1 Codex P1 #1-#6 & P2 #1/#3 regressions:
+        //    (a) P1 #1: Single-point pen preview over existing rect + CancelActiveInkTools restores original rect & spares unowned rect!
+        await Draw("clear all");
+        Switch(101, null);
+        await Draw("rect 500,100,600,200 gray id x");
+        Switch(101, 6101);
+        await Draw("rect 100,100,200,200 red id x", "ink pen down id=x 120,120");
+        overlay.CancelActiveInkTools();
+        bool p1PreviewRestoreOk =
+            canvas.GetVisibleShapeIds().Count(id => id == "x") == 2 &&
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "x");
+
+        //    (b) P1 #2: Interrupted multi-point pen seal runs cross-kind replacement, and repeated commits never accumulate ghost strokes!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("platter 100,100,300,220 id seal_me", "ink pen down id=seal_me 120,120 180,180");
+        overlay.CancelActiveInkTools();
+        bool p2SealedReplacedPlatter =
+            !canvas.GetVisiblePlatterIds().Contains("seal_me") &&
+            canvas.GetVisibleShapeIds().Contains("seal_me") &&
+            overlay.InkLayer.Strokes.Count(s => s.Id == "seal_me") == 1;
+        await Draw("ink pen down id=dup 220,220 260,260", "ink pen up",
+                   "ink pen down id=dup 230,230 270,270", "ink pen up");
+        bool p2NoDuplicateStrokes = overlay.InkLayer.Strokes.Count(s => s.Id == "dup") == 1;
+
+        //    (c) P1 #3: Eraser deletes ONLY App A's `mark` by full semantic key; App B's `mark` survives in BOTH WPF and InkLayer!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen down id=mark 100,100 180,100", "ink pen up");
+        Switch(101, 7202);
+        await Draw("ink pen down id=mark 600,400 680,400", "ink pen up");
+        Switch(101, 6101);
+        await Draw("ink eraser down 140,100", "ink eraser up");
+        bool p3EraserScopedOk =
+            canvas.GetVisibleShapeIds().Count(id => id == "mark") == 1 &&
+            overlay.InkLayer.Strokes.Count(s => s.Id == "mark" && s.OwnerPid == 7202) == 1 &&
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "mark" && s.OwnerPid == 6101);
+
+        //    (d) P1 #4: `rect id=ghost -> clear shapes -> label id=ghost -> undo_shape` MUST NOT resurrect `ghost` rect!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("rect 100,100,200,200 red id ghost", "clear shapes", "label 120,120 id=ghost : Replaced", "undo_shape");
+        bool p4NoUndoResurrect =
+            !canvas.GetVisibleShapeIds().Contains("ghost") &&
+            canvas.GetVisibleLabelIds().Contains("ghost");
+
+        //    (e) P1 #5: Hover-closing an unowned (OwnerPid=null) platter MUST NOT delete App A's hidden persistent label!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink text1 white 16 140,140 id=a_keep:App A secret");
+        Switch(101, null);
+        await Draw("platter 100,100,320,240 id unowned_p");
+        Switch(101, 7202);
+        var unownedHit = InkCloseHitTester.HitTest(new OverlayPoint(200, 170), [], [], dispRect,
+            platters: canvas.GetVisibleDesktopPlatterDescriptorsForTesting())!;
+        hoverCtrl.SetActiveTargetForTesting(unownedHit);
+        hoverCtrl.Dismiss(unownedHit);
+        Switch(101, 6101);
+        bool p5UnownedPlatterSparedAppA =
+            !canvas.GetVisiblePlatterIds().Contains("unowned_p") &&
+            canvas.GetVisibleLabelIds().Contains("a_keep");
+
+        //    (f) P1 #6: Selective `clear mark` and `clear id mark` by App B delete ONLY App B's `mark` (preserving App A & unowned)!
+        await Draw("clear all");
+        Switch(101, null);
+        await Draw("rect 80,80,140,140 gray id mark");
+        Switch(101, 6101);
+        await Draw("rect 200,80,260,140 red id mark");
+        Switch(101, 7202);
+        await Draw("rect 320,80,380,140 blue id mark");
+        await Draw("clear mark");
+        bool p6LegacyClearScoped = canvas.GetVisibleShapeIds().Count(id => id == "mark") == 2;
+        await Draw("rect 320,80,380,140 blue id mark");
+        await Draw("clear id mark");
+        bool p6LiteralClearScoped = canvas.GetVisibleShapeIds().Count(id => id == "mark") == 2;
+
+        //    (g) P2 #1: Cross-app 17th-platter capacity eviction cleans the evicted victim's OWN labels (no orphaned App A label)!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("platter 10,10,160,90 id cap_a", "label 30,30 id=cap_a_lbl : Old A");
+        Switch(101, 7202);
+        for (int i = 0; i < OverlayCollectionReconciler.MaxGlassPlatters; i++)
+        {
+            int col = i % 4;
+            int row = i / 4;
+            int x1 = 200 + col * 240;
+            int y1 = 10 + row * 160;
+            await Draw($"platter {x1},{y1},{x1 + 180},{y1 + 100} id cap_b_{i}");
+        }
+        bool p2CapacityEvictionClean =
+            !canvas.GetVisiblePlatterIds().Contains("cap_a") &&
+            !canvas.GetVisibleLabelIds().Contains("cap_a_lbl");
+
+        //    (h) P2 #3: Real streaming named `ink text1` writes into InkLayer.Texts (verified Count==1 BEFORE replace),
+        //        and cross-kind replacement removes it from BOTH WPF and InkLayer!
+        await Draw("clear all");
+        Switch(101, 6101);
+        Guid streamBadgeId = Guid.NewGuid();
+        var streamLine = SkydiveWireProtocol.ParseLine("ink text1 white 16 140,140 id=stream_badge:Streamed");
+        overlay.ProjectStreamingInkText1(streamBadgeId, new PartialInkText1Preview("white", 16, 140, 140, "Stream", Id: "stream_badge"), frame);
+        await overlay.FinalizeStreamingInkText1Async(streamBadgeId, streamLine, frame, ct);
+        bool streamPresentBeforeReplace = overlay.InkLayer.Texts.Count == 1 && canvas.GetVisibleLabelIds().Any();
+        await Draw("platter 100,100,320,240 id stream_badge");
+        bool streamRemovedFromBothStores =
+            streamPresentBeforeReplace &&
+            overlay.InkLayer.Texts.Count == 0 &&
+            !canvas.GetVisibleDesktopLabelDescriptorsForTesting().Any();
+
+        Check(p1PreviewRestoreOk && p2SealedReplacedPlatter && p2NoDuplicateStrokes &&
+              p3EraserScopedOk && p4NoUndoResurrect && p5UnownedPlatterSparedAppA &&
+              p6LegacyClearScoped && p6LiteralClearScoped && p2CapacityEvictionClean &&
+              streamRemovedFromBothStores,
+            $"v1.66 R1 regressions: preview-restore={p1PreviewRestoreOk}, seal-replace={p2SealedReplacedPlatter}, no-dup={p2NoDuplicateStrokes}, eraser={p3EraserScopedOk}, no-undo={p4NoUndoResurrect}, unowned-platter={p5UnownedPlatterSparedAppA}, clear-legacy={p6LegacyClearScoped}, clear-id={p6LiteralClearScoped}, cap-evict={p2CapacityEvictionClean}, stream-sync={streamRemovedFromBothStores}");
     }
 
     private static async Task CheckReviewHudAsync()

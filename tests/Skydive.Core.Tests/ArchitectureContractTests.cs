@@ -328,10 +328,11 @@ public static class ArchitectureContractTests
         {
             var commentStripper = new Regex(@"//[^\r\n]*|/\*[\s\S]*?\*/", RegexOptions.Compiled);
             var bannedLegacyApi = new Regex(@"\b(?:keybd_event|mouse_event)\s*\(", RegexOptions.Compiled);
+            var bannedEntryPointAlias = new Regex(@"EntryPoint\s*=\s*""(?:SendInput|keybd_event|mouse_event)""", RegexOptions.Compiled);
             var sendInputRegex = new Regex(@"\bSendInput\s*\(", RegexOptions.Compiled);
 
             int desktopActionSendInputCount = 0;
-            bool invokeStampsTag = false;
+            bool invokeStampsBeforeBothPaths = false;
             var violations = new List<string>();
 
             foreach (string file in Directory.EnumerateFiles(srcRoot!, "*.cs", SearchOption.AllDirectories))
@@ -344,6 +345,8 @@ public static class ArchitectureContractTests
                 string code = commentStripper.Replace(File.ReadAllText(file), string.Empty);
                 if (bannedLegacyApi.IsMatch(code))
                     violations.Add($"banned-legacy-input:{rel}");
+                if (bannedEntryPointAlias.IsMatch(code))
+                    violations.Add($"banned-pinvoke-alias:{rel}");
 
                 int sendMatches = sendInputRegex.Matches(code).Count;
                 if (sendMatches > 0)
@@ -356,10 +359,20 @@ public static class ArchitectureContractTests
                         if (invokeIdx >= 0 && nextMethodIdx > invokeIdx)
                         {
                             string invokeBody = code[invokeIdx..nextMethodIdx];
-                            invokeStampsTag =
-                                invokeBody.Contains("PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag", StringComparison.Ordinal) &&
-                                invokeBody.Contains(".Mouse.ExtraInfo = tag", StringComparison.Ordinal) &&
-                                invokeBody.Contains(".Keyboard.ExtraInfo = tag", StringComparison.Ordinal) &&
+                            int tagDeclIdx = invokeBody.IndexOf("PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag", StringComparison.Ordinal);
+                            int mouseStampIdx = invokeBody.IndexOf(".Mouse.ExtraInfo = tag", StringComparison.Ordinal);
+                            int kbStampIdx = invokeBody.IndexOf(".Keyboard.ExtraInfo = tag", StringComparison.Ordinal);
+                            int testHookIdx = invokeBody.IndexOf("if (SendInputInvokerForTesting", StringComparison.Ordinal);
+                            int prodCallIdx = invokeBody.IndexOf("return SendInput(", StringComparison.Ordinal);
+
+                            // Tag stamping MUST unconditionally precede BOTH the test hook branch AND the production SendInput call!
+                            invokeStampsBeforeBothPaths =
+                                tagDeclIdx >= 0 &&
+                                mouseStampIdx > tagDeclIdx &&
+                                kbStampIdx > tagDeclIdx &&
+                                testHookIdx > mouseStampIdx &&
+                                testHookIdx > kbStampIdx &&
+                                prodCallIdx > testHookIdx &&
                                 sendInputRegex.Matches(invokeBody).Count == 1;
                         }
                     }
@@ -371,8 +384,8 @@ public static class ArchitectureContractTests
             }
 
             // DesktopActions.cs must contain strictly 2 SendInput( tokens: P/Invoke declaration + InvokeSendInput call.
-            fenceOk = violations.Count == 0 && desktopActionSendInputCount == 2 && invokeStampsTag;
-            diag = $"sendCount={desktopActionSendInputCount}, stampsTag={invokeStampsTag}, violations=[{string.Join(',', violations)}]";
+            fenceOk = violations.Count == 0 && desktopActionSendInputCount == 2 && invokeStampsBeforeBothPaths;
+            diag = $"sendCount={desktopActionSendInputCount}, stampsOrdered={invokeStampsBeforeBothPaths}, violations=[{string.Join(',', violations)}]";
         }
 
         check(fenceOk,
