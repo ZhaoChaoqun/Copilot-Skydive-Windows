@@ -345,6 +345,14 @@ public sealed partial class AgentSession
         }
     }
 
+    internal bool IsUtteranceAdmissionClaimed(string? utteranceId)
+    {
+        if (string.IsNullOrWhiteSpace(utteranceId))
+            return false;
+        lock (_voiceAdmissionGate)
+            return _claimedVoiceAdmissionUids.Contains(utteranceId.Trim());
+    }
+
     internal (bool Claimed, SpeakerAdmissionRuntimeMode Mode, long Epoch, CancellationToken Token) TryClaimUtteranceAndCaptureAdmissionModeEpoch(string? utteranceId)
     {
         lock (_voiceAdmissionGate)

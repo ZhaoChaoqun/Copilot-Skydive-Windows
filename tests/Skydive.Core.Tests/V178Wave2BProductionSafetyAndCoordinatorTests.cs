@@ -547,6 +547,38 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
         bool steeredGotRedirect = dPrompts.Any(p => p.Contains("别发，改给小林", StringComparison.Ordinal));
         check(!hostPf && !corePf && dRep.Completed && steeredGotRedirect,
             $"v1.78 R5 P1#1: Host+Core double preflight on same UID is idempotent and delivers steering cleanly (completed={dRep.Completed}, gotRedirect={steeredGotRedirect})");
+
+        // 6. R6 P1#1c: Replacement turn B preempting turn A that had PreflightSteeringBrakeUid + speech_stopped hold
+        //    MUST detach A's gated hold so B is NEVER blocked or killed by A's leftover hold timer!
+        var takeAEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var takeARelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var takeBEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var takeBRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var takeDesk = new TwoTurnBlockingDesktop(takeAEntered, takeARelease, takeBEntered, takeBRelease);
+        var takeModel = new FakeModelClient(req =>
+            Task.FromResult(!req.IsContinuation ? "move 100,200\nclick\n" : "say \"Done\"\ndone\n"));
+        using var takeSession = new AgentSession(
+            takeModel, SkydiveWireProtocol.Default, takeDesk, new FakeOverlay(),
+            NullTelemetrySink.Instance, new FakeArchive(), new InMemoryStore(),
+            new AgentSessionOptions { VoiceHoldEnabled = true });
+        takeSession.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> takeA = takeSession.SubmitTurnAsync("Turn A", fromVoice: false);
+        await takeAEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        long takeAEpoch = takeSession.TurnEpoch;
+        _ = await takeSession.HandleVoiceFinalTranscriptAsync("然后帮我", goodMetrics, "u-take1").ConfigureAwait(false);
+        _ = takeSession.TryPreflightSyncBrakeRevoke("别发，改给小林", goodMetrics, "u-take2", expectedTurnEpoch: takeAEpoch, isPartial: false);
+        takeSession.OnVoiceSpeechStopped(itemId: "u-take2");
+        // Replacement Turn B preempts Turn A immediately!
+        Task<AgentTurnReport> takeB = takeSession.SubmitTurnAsync("Turn B", fromVoice: false);
+        takeARelease.TrySetResult();
+        await takeBEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool bInheritedHold = takeSession.HasAnyVoiceHolds();
+        takeBRelease.TrySetResult();
+        AgentTurnReport takeBRep = await takeB.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        _ = await takeA.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        check(!bInheritedHold && takeBRep.Completed,
+            $"v1.78 R6 P1#1c: replacement Turn B detaches Turn A's gated PreflightSteeringBrakeUid hold (inherited={bInheritedHold}, B.Completed={takeBRep.Completed})");
     }
 
     private sealed class TwoTurnBlockingDesktop(

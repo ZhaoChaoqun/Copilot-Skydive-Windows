@@ -2060,6 +2060,7 @@ public sealed partial class AgentSession : IDisposable
         bool rejectedOnlyForClearRevision = false;
         bool rejectedNonPromoted = false;
         CancellationTokenSource? retiredWatchdog = null;
+        CancellationTokenSource? previousGateHoldTimer = null;
         List<CancellationTokenSource>? retiredVoiceTimers = null;
         TaskCompletionSource<bool>? previousHoldWaiter = null;
         // Publish the turn and retire the speech it replaces together, before any
@@ -2156,6 +2157,11 @@ public sealed partial class AgentSession : IDisposable
             {
                 previousTurn.HardRevoked = true;
                 previousTurn.AcceptingSteering = false;
+                if (previousTurn.PreflightSteeringBrakeUid is { } prevGateUid)
+                {
+                    previousTurn.PreflightSteeringBrakeUid = null;
+                    RemovePendingBargeInLocked(prevGateUid, out previousGateHoldTimer);
+                }
                 previousPermitWaiters = previousTurn.Permit.RevokeDetachingWaiters();
                 previousCancelBarrierGeneration = _model.ReserveResponseGeneration();
                 bool hasExternalAction = previousTurn.EffectLedger.HasExternalSideEffect || previousTurn.EffectLedger.ConfirmedCount > 0;
@@ -2298,6 +2304,7 @@ public sealed partial class AgentSession : IDisposable
             }
         }
         TryCancel(retiredWatchdog);
+        TryCancel(previousGateHoldTimer);
         if (retiredVoiceTimers is not null)
             foreach (var timer in retiredVoiceTimers)
                 TryCancel(timer);
@@ -2920,7 +2927,11 @@ public sealed partial class AgentSession : IDisposable
                     {
                         await window.WaitAsync(_monotonicNowProvider(), turnCt).ConfigureAwait(false);
                         lock (_turnControlGate)
+                        {
                             stepStillOwned = CanDeliverSteeringLocked(currentTurn, turnCt);
+                            if (!stepStillOwned)
+                                currentTurn.AcceptingSteering = false;
+                        }
                         if (!stepStillOwned)
                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                     }
@@ -3089,6 +3100,8 @@ public sealed partial class AgentSession : IDisposable
                     lock (_turnControlGate)
                     {
                         steeringPermitValid = CanDeliverSteeringLocked(currentTurn, turnCt);
+                        if (!steeringPermitValid)
+                            currentTurn.AcceptingSteering = false;
 
                         if (steeringPermitValid)
                         {

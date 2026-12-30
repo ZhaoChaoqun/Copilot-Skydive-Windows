@@ -297,7 +297,7 @@ public sealed partial class AgentSession
             return HasVoiceHoldLocked(uid);
     }
 
-    private bool HasAnyVoiceHolds()
+    internal bool HasAnyVoiceHolds()
     {
         lock (_turnControlGate)
             return _activeVoiceHoldCount > 0;
