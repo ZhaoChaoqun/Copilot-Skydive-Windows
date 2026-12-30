@@ -222,11 +222,6 @@ public sealed class CloudDecisionSidecar : IDisposable
         {
             return gemmaVal;
         }
-        if (double.TryParse(read("SKYDIVE_DECISION_THRESHOLD"), NumberStyles.Float, CultureInfo.InvariantCulture, out double fallbackVal) &&
-            double.IsFinite(fallbackVal) && fallbackVal is > 0.0 and < 1.0)
-        {
-            return fallbackVal;
-        }
         return 0.85;
     }
 
@@ -559,9 +554,11 @@ public sealed class CloudDecisionSidecar : IDisposable
     private async Task ScoreLocalAsync(Sample sample, CancellationToken ct)
     {
         ILocalDecisionPredictor predictor = _localPredictor!;
+        // Share ONE monotonic logical timeout budget across setup + dual-slot inference (aligned with macOS).
+        double deadlineMs = _nowMs() + _timeoutMs;
 
-        // Codex Playbook A Race #1: Ensure local setup (/health, /tokenize, /apply-template) BEFORE
-        // marking _inFlight or assigning eval_seq, then re-verify latest/StoppedMs/predecessor TTL!
+        // Ensure local setup (/health, /tokenize, /apply-template) BEFORE marking _inFlight or assigning eval_seq,
+        // then re-verify latest/StoppedMs/predecessor TTL!
         using (var setupTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
             setupTimeoutCts.CancelAfter(TimeSpan.FromMilliseconds(_timeoutMs));
@@ -586,8 +583,14 @@ public sealed class CloudDecisionSidecar : IDisposable
             return;
         }
 
+        double remainingMs = deadlineMs - _nowMs();
+        if (remainingMs <= 0)
+        {
+            Record(sample, "timeout");
+            return;
+        }
+
         using var liveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        Task<LocalDecisionOutcome> flight;
         lock (_gate)
         {
             if (!ReferenceEquals(_latest, sample) || sample.Chain.StoppedMs.HasValue)
@@ -605,22 +608,24 @@ public sealed class CloudDecisionSidecar : IDisposable
             sample.SentMs = _lastPostMs = now;
             sample.Chain.LastScored = sample.Text;
             _inFlight = sample;
-            flight = predictor.ClassifyAsync(sample.Text, app, "idle", liveCts.Token);
         }
 
         try
         {
+            // Invoke external predictor outside _gate to avoid cross-lock nesting.
+            Task<LocalDecisionOutcome> flight = predictor.ClassifyAsync(sample.Text, app, "idle", liveCts.Token);
             LocalDecisionOutcome outcome;
             try
             {
-                outcome = await flight.WaitAsync(TimeSpan.FromMilliseconds(_timeoutMs), ct).ConfigureAwait(false);
+                outcome = await flight.WaitAsync(TimeSpan.FromMilliseconds(remainingMs), ct).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
                 Record(sample, "timeout");
                 try { liveCts.Cancel(); } catch { }
-                // Drain in-flight slot completions cleanly (up to 3s hard cap) before releasing _inFlight!
-                try { _ = await flight.WaitAsync(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false); }
+                // Preserve strict physical single-flight on slots 0/1: drain the actual flight before
+                // releasing _inFlight or allowing DrainAsync to dispatch the next pending sample!
+                try { _ = await flight.WaitAsync(ct).ConfigureAwait(false); }
                 catch { /* drained or shutdown */ }
                 return;
             }

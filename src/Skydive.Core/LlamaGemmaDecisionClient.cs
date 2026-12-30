@@ -456,6 +456,10 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
         {
             return LocalDecisionOutcome.Abstain(ex.Reason);
         }
+        catch (ObjectDisposedException) when (_disposed)
+        {
+            return LocalDecisionOutcome.Abstain("cancelled");
+        }
         catch (OperationCanceledException) when (ct.IsCancellationRequested || _disposeCts.IsCancellationRequested)
         {
             return LocalDecisionOutcome.Abstain("chain_cancelled");
@@ -620,11 +624,17 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
         catch (Exception ex)
         {
             // Never let a cancelled call or a superseded warmup clear a live warmed slot!
+            // On a real non-cancellation transport/protocol error, also invalidate cached setup so
+            // a restarted llama-server (possibly with a new model) re-runs /health + /tokenize + /apply-template.
             bool isCancel = ex is OperationCanceledException || ct.IsCancellationRequested;
             if (!forWarmUp && !isCancel)
             {
                 lock (_gate)
+                {
                     _warmedSlots.Remove(slot);
+                    _setupTask = null;
+                    _handoffTemplateTask = null;
+                }
             }
             throw;
         }
@@ -683,7 +693,8 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_setupTask is { } existing)
+            // Reuse only an in-flight or successfully completed setup task; immediately replace faulted/canceled tasks.
+            if (_setupTask is { } existing && !existing.Task.IsFaulted && !existing.Task.IsCanceled)
             {
                 (id, task) = existing;
             }
@@ -692,18 +703,20 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
                 id = Guid.NewGuid();
                 // Do not bind the shared setup task to a single caller's cancellation token so one
                 // cancelled waiter cannot poison setup for a concurrent live caller!
-                task = PrepareSetupCoreAsync(_disposeCts.Token);
+                task = RunSetupWithSelfClearAsync(id, _disposeCts.Token);
+                _ = task.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
                 _setupTask = (id, task);
             }
         }
 
+        return await task.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<SetupData> RunSetupWithSelfClearAsync(Guid id, CancellationToken ct)
+    {
         try
         {
-            return await task.WaitAsync(ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested && !_disposeCts.IsCancellationRequested)
-        {
-            throw;
+            return await PrepareSetupCoreAsync(ct).ConfigureAwait(false);
         }
         catch
         {
@@ -789,25 +802,27 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_handoffTemplateTask is { } existing)
+            if (_handoffTemplateTask is { } existing && !existing.Task.IsFaulted && !existing.Task.IsCanceled)
             {
                 (id, task) = existing;
             }
             else
             {
                 id = Guid.NewGuid();
-                task = ApplySystemTemplateAsync(HandoffSystemPrompt, _handoffTimeout, _disposeCts.Token);
+                task = RunHandoffTemplateWithSelfClearAsync(id, _disposeCts.Token);
+                _ = task.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
                 _handoffTemplateTask = (id, task);
             }
         }
 
+        return await task.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<(string Prefix, string Suffix)> RunHandoffTemplateWithSelfClearAsync(Guid id, CancellationToken ct)
+    {
         try
         {
-            return await task.WaitAsync(ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested && !_disposeCts.IsCancellationRequested)
-        {
-            throw;
+            return await ApplySystemTemplateAsync(HandoffSystemPrompt, _handoffTimeout, ct).ConfigureAwait(false);
         }
         catch
         {
@@ -931,6 +946,5 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
         {
             try { _ownedHandler?.Dispose(); } catch { }
         }
-        try { _disposeCts.Dispose(); } catch { }
     }
 }

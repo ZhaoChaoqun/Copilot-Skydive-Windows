@@ -13,6 +13,7 @@ internal static class V171LocalGemmaDecisionTests
         await TestDualSlotProtocolCalibrationAndIndependentCancelThresholdAsync(check);
         await TestWarmUpPreemptionAndSetupStoppedRaceAndTimeoutDrainAsync(check);
         await TestZeroAzureDependencyShadowDefaultAndHandoffPrimitiveAsync(check);
+        await TestRound1P2RegressionsAsync(check);
     }
 
     private static void TestLoopbackUrlValidationAndBackendParsing(Action<bool, string> check)
@@ -287,6 +288,162 @@ internal static class V171LocalGemmaDecisionTests
                   srvHandoff.SawHandoffSlotMinusOne,
                 $"v1.71 local Gemma: VerifyEarlyHandoffCompatibilityAsync uses id_slot=-1 & 0.80 threshold cleanly (compat={vCompat.Kind}, incompat={vIncompat.Kind})");
         }
+    }
+
+    private static async Task TestRound1P2RegressionsAsync(Action<bool, string> check)
+    {
+        // P2 #1: Local Gemma threshold MUST NOT inherit cloud SKYDIVE_DECISION_THRESHOLD (must remain 0.85 unless SKYDIVE_GEMMA_DECISION_THRESHOLD is set).
+        // Slot 0 raw=0.6 -> logit=0.4055 -> 0.1539*0.4055 + 0.8881 = 0.9505 -> sigmoid ~ 0.721 (< 0.85, > 0.20)!
+        var srvThresh = new FakeLlamaServer { Slot0YesProb = 0.60, Slot1YesProb = 1e-9 };
+        var telThresh = new RecordingTelemetry();
+        int cloudLeakProposals = 0;
+        using (var sidecarThresh = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telThresh,
+            () => "Chrome",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                "SKYDIVE_DECISION_THRESHOLD" => "0.20",
+                _ => null
+            },
+            srvThresh.CreateHandler(),
+            () => 0))
+        {
+            sidecarThresh!.PlanSuggested += _ => Interlocked.Increment(ref cloudLeakProposals);
+            sidecarThresh.Start("u_thr", preempted: false);
+            sidecarThresh.Partial("u_thr", "打开 Chrome");
+            await sidecarThresh.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            var t = telThresh.Events.FirstOrDefault(e => e.Name == "voice.cloud_decision_tick");
+            check(cloudLeakProposals == 0 && Equals(t.Fields["outcome"], "hold"),
+                $"v1.71 P2#1: local backend ignores cloud SKYDIVE_DECISION_THRESHOLD=0.20 and enforces 0.85 default (proposals={cloudLeakProposals}, outcome={t.Fields["outcome"]})");
+        }
+
+        // P2 #2: Shared monotonic deadline across setup + inference (setup consuming >= budget times out BEFORE /completion).
+        double clockMs = 0;
+        var srvBudget = new FakeLlamaServer
+        {
+            OnHealthAsync = _ => { clockMs += 900; return Task.CompletedTask; }
+        };
+        var telBudget = new RecordingTelemetry();
+        using (var sidecarBudget = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telBudget,
+            () => "Chrome",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_DECISION_TIMEOUT_MS" => "850",
+                _ => null
+            },
+            srvBudget.CreateHandler(),
+            () => clockMs))
+        {
+            sidecarBudget!.Start("u_bdg", preempted: false);
+            sidecarBudget.Partial("u_bdg", "打开设置");
+            await sidecarBudget.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            bool budgetAbstained = telBudget.Events.Any(e => e.Name == "voice.cloud_decision_tick" && Equals(e.Fields["abstain_reason"], "timeout"));
+            check(budgetAbstained && srvBudget.CompletionCalls == 0,
+                $"v1.71 P2#2: setup exhausting shared logical deadline abstains as timeout without starting /completion (completions={srvBudget.CompletionCalls})");
+        }
+
+        // P2 #3: Strict physical single-flight on non-cooperative timeout (never overlaps a second ClassifyAsync while first is still running).
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int activeCalls = 0, maxConcurrentCalls = 0, totalClassifyCalls = 0;
+        var fakeStub = new StubLocalPredictor(
+            classifyAsync: async (text, _, _, _) =>
+            {
+                int callNum = Interlocked.Increment(ref totalClassifyCalls);
+                int cur = Interlocked.Increment(ref activeCalls);
+                int prev;
+                do { prev = Volatile.Read(ref maxConcurrentCalls); }
+                while (cur > prev && Interlocked.CompareExchange(ref maxConcurrentCalls, cur, prev) != prev);
+                try
+                {
+                    if (callNum == 1)
+                    {
+                        firstEntered.TrySetResult();
+                        await releaseFirst.Task.ConfigureAwait(false); // deliberately ignores CancellationToken!
+                        return LocalDecisionOutcome.Abstain("timeout");
+                    }
+                    return LocalDecisionOutcome.FromScores(0.95, 0.01);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref activeCalls);
+                }
+            });
+        var telSf = new RecordingTelemetry();
+        using (var sidecarSf = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telSf,
+            () => "Chrome",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_DECISION_TIMEOUT_MS" => "60",
+                _ => null
+            },
+            nowMs: () => 0,
+            localPredictor: fakeStub))
+        {
+            sidecarSf!.Start("u_sf", preempted: false);
+            sidecarSf.Partial("u_sf", "打开第一段");
+            await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Delay(120); // first call timed out logically, still physically running!
+            sidecarSf.Partial("u_sf", "打开第一段补充更多内容");
+            await Task.Delay(80);
+            bool stillSingleFlight = Volatile.Read(ref totalClassifyCalls) == 1;
+            releaseFirst.TrySetResult();
+            await sidecarSf.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            check(stillSingleFlight && Volatile.Read(ref maxConcurrentCalls) == 1 && Volatile.Read(ref totalClassifyCalls) == 2,
+                $"v1.71 P2#3: physical single-flight holds until non-cooperative timed-out flight actually drains (beforeRelease={stillSingleFlight}, maxConc={maxConcurrentCalls}, total={totalClassifyCalls})");
+        }
+
+        // P2 #4: Sole waiter times out on setup while underlying /health later fails; next caller after server recovery MUST succeed on first try!
+        var failGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var healthEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int healthAttempt = 0;
+        var srvRecover = new FakeLlamaServer
+        {
+            Slot0YesProb = 0.999,
+            Slot1YesProb = 1e-9,
+            OnHealthAsync = async _ =>
+            {
+                if (Interlocked.Increment(ref healthAttempt) == 1)
+                {
+                    healthEntered.TrySetResult();
+                    await failGate.Task.ConfigureAwait(false);
+                    throw new HttpRequestException("server down on attempt 1");
+                }
+            }
+        };
+        using (var recoverClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), srvRecover.CreateHandler()))
+        {
+            using var waiterCts = new CancellationTokenSource();
+            Task<string?> firstSetup = recoverClient.EnsureSetupAsync(waiterCts.Token);
+            await healthEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            waiterCts.Cancel(); // sole waiter cancels BEFORE underlying /health faults!
+            string? firstErr = await firstSetup.WaitAsync(TimeSpan.FromSeconds(2));
+            failGate.TrySetResult(); // now underlying task faults!
+            await Task.Delay(50);
+            var recoveredOutcome = await recoverClient.ClassifyAsync("打开记事本", "Explorer", "idle");
+            check(firstErr == "cancelled" && recoveredOutcome.HasScores && healthAttempt == 2,
+                $"v1.71 P2#4: faulted shared setup after waiter cancellation self-clears so next caller succeeds immediately (firstErr={firstErr}, ok={recoveredOutcome.HasScores}, attempts={healthAttempt})");
+        }
+    }
+
+    private sealed class StubLocalPredictor(Func<string, string, string, CancellationToken, Task<LocalDecisionOutcome>> classifyAsync) : ILocalDecisionPredictor
+    {
+        public Task<string?> EnsureSetupAsync(CancellationToken ct = default) => Task.FromResult<string?>(null);
+        public Task WarmUpAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task<LocalDecisionOutcome> ClassifyAsync(string partialTranscript, string frontmostApp, string activeTurnStatus, CancellationToken ct = default) =>
+            classifyAsync(partialTranscript, frontmostApp, activeTurnStatus, ct);
+        public Task<LocalHandoffVerdict> VerifyEarlyHandoffCompatibilityAsync(string dispatchedPartial, string finalTranscript, CancellationToken ct = default) =>
+            Task.FromResult(LocalHandoffVerdict.Abstain("unused"));
+        public void Dispose() { }
     }
 
     private sealed class FakeLlamaServer
