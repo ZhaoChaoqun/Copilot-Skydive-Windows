@@ -586,27 +586,45 @@ public sealed class SingleTrackPlan
         {
             // If explicit per-UID segments cover ALL UIDs of an existing composite named segment
             // (e.g. Begin(..., ["A","B"]) -> per-UID [A:"打开", B:"Slack"]), replace that composite
-            // segment cleanly at its original position while leaving true anonymous segments intact!
+            // segment IN PLACE with its matching named segments so original chronological order
+            // relative to any trailing true-anonymous segments is strictly preserved!
             var incomingNamedUids = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < validIncomingSegments.Count; i++)
             {
                 if (validIncomingSegments[i].UtteranceId is { } namedUid)
                     incomingNamedUids.Add(namedUid);
             }
+            var insertedInPlace = new HashSet<int>();
             if (incomingNamedUids.Count > 0)
             {
-                for (int i = _segments.Count - 1; i >= 0; i--)
+                for (int i = 0; i < _segments.Count; i++)
                 {
                     if (_segments[i].CoveredUtteranceIds is { Count: > 0 } covered &&
                         covered.All(u => incomingNamedUids.Contains(u)))
                     {
+                        var replacement = new List<GoalSegment>(covered.Count);
+                        for (int j = 0; j < validIncomingSegments.Count; j++)
+                        {
+                            if (!insertedInPlace.Contains(j) &&
+                                validIncomingSegments[j].UtteranceId is { } uid &&
+                                ContainsOrdinal(covered, uid))
+                            {
+                                replacement.Add(validIncomingSegments[j]);
+                                insertedInPlace.Add(j);
+                            }
+                        }
                         _segments.RemoveAt(i);
+                        _segments.InsertRange(i, replacement);
+                        i += Math.Max(0, replacement.Count - 1);
                     }
                 }
             }
 
             for (int i = 0; i < validIncomingSegments.Count; i++)
-                UpsertSegment(validIncomingSegments[i]);
+            {
+                if (!insertedInPlace.Contains(i))
+                    UpsertSegment(validIncomingSegments[i]);
+            }
         }
         else if (cleanIncomingUids.Count == 1)
         {
@@ -815,7 +833,7 @@ public sealed class SingleTrackPlan
             string renderedCurrent = NormalizeForDedup(ActiveGoal);
             string normIncoming = NormalizeForDedup(incoming.Text);
             if (_segments.Count == 1 &&
-                _segments[0].UtteranceId is null &&
+                _segments[0].IsCompositeNamed &&
                 ContainsOrdinal(_trackedAnonymousUtteranceIds, uid) &&
                 renderedCurrent.Length > 0 &&
                 (string.Equals(normIncoming, renderedCurrent, StringComparison.Ordinal) ||
