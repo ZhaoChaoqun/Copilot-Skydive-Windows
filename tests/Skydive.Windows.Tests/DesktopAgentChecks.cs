@@ -2713,13 +2713,26 @@ internal static class DesktopAgentChecks
         await foreach (byte[] _ in engine.Capture40msChunksAsync(ct)) { }
         ulong epoch2 = engine.ActiveRouteEpoch;
 
+        // Codex R2 P1 #8: Muted AudioCaptureEngine suppresses BOTH PcmChunkTap AND ASR yielded chunks!
+        engine.NotifyMuteStateChanged(true);
+        int yieldedWhileMuted = 0;
+        int tappedBeforeMute = tapped.Count;
+        await foreach (byte[] _ in engine.Capture40msChunksAsync(ct))
+            yieldedWhileMuted++;
+        engine.NotifyMuteStateChanged(false);
+        int yieldedAfterUnmute = 0;
+        await foreach (byte[] _ in engine.Capture40msChunksAsync(ct))
+            yieldedAfterUnmute++;
+
         Check(
-            tapped.Count == 2 &&
+            tapped.Count == tappedBeforeMute + 1 &&
             tapped[0].Bytes == AudioCaptureEngine.ChunkBytes &&
             tapped[0].Epoch == epoch1 &&
             tapped[1].Epoch == epoch2 &&
-            epoch2 == epoch1 + 1,
-            "v1.62 #139: AudioCaptureEngine.PcmChunkTap delivers chunks with strictly monotonic ActiveRouteEpoch across reopens");
+            epoch2 == epoch1 + 1 &&
+            yieldedWhileMuted == 0 &&
+            yieldedAfterUnmute == 1,
+            "v1.62 #139: AudioCaptureEngine.PcmChunkTap delivers monotonic ActiveRouteEpoch and filters muted chunks from both tap and ASR");
     }
 
     private static async Task RunV161SpeakerStorageAndWasapiChecksAsync(CancellationToken ct)

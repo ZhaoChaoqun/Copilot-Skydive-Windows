@@ -881,13 +881,15 @@ public sealed partial class AgentSession
     /// is absent or already entered its terminal/budget-summary closure so caller submits a clean new turn).
     /// </summary>
     internal bool EnqueueSteering(string text, string uid, Func<bool>? entryStillValid = null,
-        long? expectedTurnEpoch = null, JevMode mode = JevMode.Off)
+        long? expectedTurnEpoch = null, JevMode mode = JevMode.Off,
+        string? voiceAdmissionHeader = null, Func<string?>? ephemeralAmbientProvider = null)
     {
         string trimmed = (text ?? string.Empty).Trim();
         string cleanUid = string.IsNullOrWhiteSpace(uid) ? _telemetry.AllocateUtteranceId() : uid.Trim();
         if (trimmed.Length == 0)
             return false;
 
+        // Classify strictly on pure raw user text BEFORE attaching any [Voice admission] metadata!
         var fragment = mode == JevMode.Off ? SteeringFragment.Complete : VoiceRouter.ClassifySteering(trimmed);
         List<TaskCompletionSource<bool>>? yieldWaiters = null;
         TaskCompletionSource<bool>? continuationHoldWaiter = null;
@@ -915,8 +917,11 @@ public sealed partial class AgentSession
             alreadyYielding = active.YieldRequested;
             // Start a window only with the yield that owns it. A handoff already taking its
             // fresh picture cannot safely acquire a new delay behind the runner's back.
-            if (!active.SteeringInbox.Enqueue(new SteeringInboxItem(cleanUid, trimmed), fragment,
-                    _monotonicNowProvider(), mode == JevMode.Active && !alreadyYielding ? entryStillValid : null))
+            if (!active.SteeringInbox.Enqueue(
+                    new SteeringInboxItem(cleanUid, trimmed, voiceAdmissionHeader, ephemeralAmbientProvider),
+                    fragment,
+                    _monotonicNowProvider(),
+                    mode == JevMode.Active && !alreadyYielding ? entryStillValid : null))
                 return true; // Duplicate UID already enqueued
 
             queueDepth = active.SteeringInbox.Pending.Count;

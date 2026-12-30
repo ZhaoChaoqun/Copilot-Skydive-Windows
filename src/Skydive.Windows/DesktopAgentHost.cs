@@ -47,7 +47,7 @@ public sealed class DesktopAgentHost : IDisposable
     private MemoryNotesWindowController? _memoryNotesController;
     private AgentSession? _session;
 
-    private AudioCaptureEngine? _audioEngine;
+    private volatile AudioCaptureEngine? _audioEngine;
     private PersistentVoiceClient? _voiceClient;
     private CancellationTokenSource? _voiceCts;
     private volatile NarrationCapsuleWindow? _narrationCapsule;
@@ -67,6 +67,7 @@ public sealed class DesktopAgentHost : IDisposable
     private Func<PixelRect?>? _composerBoundsProvider;
     private bool _voiceActive;
     private bool _voiceMuted;
+    private readonly object _voiceMuteApplyGate = new();
     private bool _disposed;
 
     public event Action<AgentHudSnapshot>? SnapshotChanged;
@@ -180,6 +181,7 @@ public sealed class DesktopAgentHost : IDisposable
     internal OwnWindowInput? OwnInput => _desktop?.OwnInput;
     private HotKeyRegistrationReport? _registeredHotKeys;
     private VoiceInteractionMode _voiceInteractionMode = SkydiveEnvConfig.ResolveVoiceInteractionMode();
+    private VoiceInteractionMode _desiredVoiceInteractionMode = SkydiveEnvConfig.ResolveVoiceInteractionMode();
     private SpeakerProfileStore? _speakerProfileStore;
     private VoiceSpeakerAudioTap? _speakerAudioTap;
     private DualRailDiarizationClient? _dualRailClient;
@@ -217,7 +219,7 @@ public sealed class DesktopAgentHost : IDisposable
     /// </summary>
     public async Task<bool> SetVoiceInteractionModeAsync(VoiceInteractionMode mode)
     {
-        bool wasVoiceActive;
+        bool needsRestart;
         long myToken;
         lock (_sync)
         {
@@ -229,20 +231,22 @@ public sealed class DesktopAgentHost : IDisposable
                 DispatchError("按住说话需要桌面 Agent 模式和 Ctrl+Alt+Space。请解除快捷键冲突并重启，或改用文字。");
                 return false;
             }
-            if (_voiceInteractionMode == mode)
+            // Only no-op when BOTH committed mode and pending desired mode already match and no transition is in flight!
+            // If PTT -> Personal is tearing down and user re-selects PTT, _desiredVoiceInteractionMode is Personal != PTT,
+            // so this advances _voiceTransitionToken, cancels Personal, and preserves the user's final PTT choice!
+            if (_voiceInteractionMode == mode && _desiredVoiceInteractionMode == mode && !_voiceRefreshPending)
                 return true;
 
+            _desiredVoiceInteractionMode = mode;
             myToken = ++_voiceTransitionToken;
-            wasVoiceActive = _voiceActive;
-            if (wasVoiceActive)
-                _voiceRefreshPending = true;
-            else
-                _voiceRefreshPending = false;
+            needsRestart = _voiceActive || _voiceRefreshPending;
+            _voiceRefreshPending = needsRestart;
         }
 
-        if (!wasVoiceActive)
+        if (!needsRestart)
         {
-            ApplyVoiceInteractionModeState(mode);
+            if (!TryCommitVoiceInteractionModeState(mode, myToken))
+                return false;
             RaiseSnapshot($"语音模式已切换为：{mode.GetMenuTitle()}");
             return true;
         }
@@ -259,17 +263,19 @@ public sealed class DesktopAgentHost : IDisposable
             {
                 // If user stopped, hit emergency stop, or started a newer mode transition while tearing down,
                 // abort WITHOUT overwriting the newer mode or stale mute state!
-                if (_disposed || _voiceTransitionToken != myToken)
+                if (_disposed || _voiceTransitionToken != myToken || _desiredVoiceInteractionMode != mode)
                     return false;
                 if (mode == VoiceInteractionMode.PushToTalk &&
                     (!_desktopAgentMode || _registeredHotKeys?.VoiceToggle.Registered != true))
                 {
+                    _desiredVoiceInteractionMode = _voiceInteractionMode;
                     DispatchError("按住说话需要桌面 Agent 模式和 Ctrl+Alt+Space。请解除快捷键冲突并重启，或改用文字。");
                     return false;
                 }
             }
 
-            ApplyVoiceInteractionModeState(mode);
+            if (!TryCommitVoiceInteractionModeState(mode, myToken))
+                return false;
 
             bool shouldRestart;
             lock (_sync)
@@ -288,41 +294,59 @@ public sealed class DesktopAgentHost : IDisposable
         }
     }
 
-    private void ApplyVoiceInteractionModeState(VoiceInteractionMode mode)
+    private bool TryCommitVoiceInteractionModeState(VoiceInteractionMode mode, long expectedToken)
     {
-        _voiceShortcut.Reset();
         AgentSession? session;
         lock (_sync)
         {
+            if (_disposed || _voiceTransitionToken != expectedToken || _desiredVoiceInteractionMode != mode)
+                return false;
             _voiceInteractionMode = mode;
             if (_desktop is not null)
                 _desktop.OwnInput.TrackVoiceShortcut = mode == VoiceInteractionMode.PushToTalk;
             session = _session;
         }
+        _voiceShortcut.Reset();
         session?.SetVoiceInteractionMode(mode);
         VoiceInteractionModeChanged?.Invoke(mode);
+        return true;
     }
 
     /// <summary>
     /// Unified single-flight off-UI-thread wipe of persisted local Owner voiceprints (macOS PR #139):
-    /// concurrent calls await the same in-flight task (never falsely reporting busy as permission failure)
+    /// concurrent calls await the same in-flight task (never falsely reporting busy as permission failure),
+    /// launch strictly off-lock to prevent lock-order inversions with audio tap workers,
     /// and report honest status on both success and NTFS/lock failure.
     /// </summary>
     public Task<bool> ClearSpeakerProfilesAsync()
     {
+        Task<bool> sharedTask;
+        TaskCompletionSource<bool>? ownerTcs = null;
         lock (_sync)
         {
             if (_disposed)
                 return Task.FromResult(false);
             if (_inFlightClearProfilesTask is { IsCompleted: false } existing)
-                return existing;
-            _inFlightClearProfilesTask = RunClearSpeakerProfilesCoreAsync();
-            return _inFlightClearProfilesTask;
+            {
+                sharedTask = existing;
+            }
+            else
+            {
+                ownerTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                sharedTask = ownerTcs.Task;
+                _inFlightClearProfilesTask = sharedTask;
+            }
         }
+
+        if (ownerTcs is not null)
+            _ = Task.Run(() => RunClearSpeakerProfilesCoreAsync(ownerTcs));
+
+        return sharedTask;
     }
 
-    private async Task<bool> RunClearSpeakerProfilesCoreAsync()
+    private async Task RunClearSpeakerProfilesCoreAsync(TaskCompletionSource<bool> ownerTcs)
     {
+        bool cleared = false;
         try
         {
             AgentSession? session;
@@ -333,7 +357,6 @@ public sealed class DesktopAgentHost : IDisposable
                 store = _speakerProfileStore;
             }
 
-            bool cleared;
             if (session is not null)
             {
                 cleared = await session.ClearSpeakerProfilesAsync().ConfigureAwait(false);
@@ -353,16 +376,20 @@ public sealed class DesktopAgentHost : IDisposable
                 RaiseSnapshot("已清除本机声纹");
             else
                 DispatchError("清除本机声纹失败，请检查文件权限，旧声纹仍保留。");
-
-            return cleared;
+        }
+        catch
+        {
+            cleared = false;
+            DispatchError("清除本机声纹失败，请检查文件权限，旧声纹仍保留。");
         }
         finally
         {
             lock (_sync)
             {
-                if (_inFlightClearProfilesTask is { IsCompleted: true })
+                if (ReferenceEquals(_inFlightClearProfilesTask, ownerTcs.Task))
                     _inFlightClearProfilesTask = null;
             }
+            ownerTcs.TrySetResult(cleared);
         }
     }
 
@@ -505,24 +532,39 @@ public sealed class DesktopAgentHost : IDisposable
 
     public bool VoiceMuted
     {
-        get => _voiceMuted;
+        get { lock (_sync) return _voiceMuted; }
         set
         {
-            AudioCaptureEngine? audio;
-            PersistentVoiceClient? voice;
             lock (_sync)
             {
                 _voiceMuted = value;
-                audio = _audioEngine;
-                voice = _voiceClient;
+                // Lock-free mute epoch stamp directly on AudioCaptureEngine under _sync so no race can
+                // leak a pre-mute frame or overwrite a newer mute toggle during StartVoiceAsync publish!
+                _audioEngine?.NotifyMuteStateChanged(value);
             }
             if (value)
                 _voiceShortcut.Reset();
-            audio?.NotifyMuteStateChanged(value);
-            if (voice != null)
-                voice.Muted = value;
-            _session?.OnVoiceMutedChanged(value);
+            SyncPublishedVoiceMuteOffLock();
             RaiseSnapshot(value ? "语音已静音" : (_voiceActive ? "Listening" : "Ready"));
+        }
+    }
+
+    private void SyncPublishedVoiceMuteOffLock()
+    {
+        lock (_voiceMuteApplyGate)
+        {
+            bool latestMuted;
+            PersistentVoiceClient? voice;
+            AgentSession? session;
+            lock (_sync)
+            {
+                latestMuted = _voiceMuted;
+                voice = _voiceClient;
+                session = _session;
+            }
+            if (voice is not null)
+                voice.Muted = latestMuted;
+            session?.OnVoiceMutedChanged(latestMuted);
         }
     }
 
@@ -1037,7 +1079,12 @@ public sealed class DesktopAgentHost : IDisposable
                     }
                     else if (!string.IsNullOrWhiteSpace(report.FinalSay))
                     {
-                        _memoryNotesController?.AppendHistory(finalTranscript, report.FinalSay);
+                        // Pair history strictly with the actually admitted prompt (never a suppressed
+                        // bystander transcript B that merely flushed an admitted predecessor A!).
+                        string admittedUserText = !string.IsNullOrWhiteSpace(report.EffectiveUserInput)
+                            ? report.EffectiveUserInput
+                            : finalTranscript;
+                        _memoryNotesController?.AppendHistory(admittedUserText, report.FinalSay);
                         if (!string.Equals(report.FinalSay.Trim(), _lastShownNarrationText, StringComparison.Ordinal))
                         {
                             bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
@@ -1087,11 +1134,15 @@ public sealed class DesktopAgentHost : IDisposable
             _voiceClient = voice;
             _voiceCts = cts;
             _voiceActive = true;
+            // Synchronize latest live mute state atomically on publish so a mute toggle racing
+            // between construction and publication is NEVER missed!
+            audio.NotifyMuteStateChanged(_voiceMuted);
             _voiceCueGeneration++;
             // VoiceCueSoundPlayer.Play is O(1) non-blocking channel write; invoke inside _sync so
             // Start/Stop/EmergencyStop cues are strictly serialized in generation order (Codex R2).
             _voiceCuePlayer.Play(VoiceCueKind.StartListening);
         }
+        SyncPublishedVoiceMuteOffLock();
 
         voice.Start(audio.Capture40msChunksAsync(cts.Token), cts.Token);
         RaiseSnapshot(VoiceInteractionMode switch
@@ -1130,6 +1181,7 @@ public sealed class DesktopAgentHost : IDisposable
             {
                 _voiceTransitionToken++;
                 _voiceRefreshPending = false;
+                _desiredVoiceInteractionMode = _voiceInteractionMode;
             }
             wasVoiceActive = _voiceActive || _voiceClient != null;
             voice = _voiceClient;
@@ -1278,7 +1330,9 @@ public sealed class DesktopAgentHost : IDisposable
         lock (_sync)
         {
             bool hadRefreshPending = _voiceRefreshPending;
+            _voiceTransitionToken++;
             _voiceRefreshPending = false;
+            _desiredVoiceInteractionMode = _voiceInteractionMode;
             bool hasLiveVoice = _voiceActive || _voiceClient != null || hadRefreshPending;
             bool hasNewWorkToInterrupt = _session?.HasActiveWorkForStop ?? false;
             if (_activeEmergencyStopTask is { IsCompleted: false } existing && !hasNewWorkToInterrupt && !hasLiveVoice)
@@ -1607,16 +1661,8 @@ public sealed class DesktopAgentHost : IDisposable
                 speakerEngine,
                 _speakerProfileStore,
                 dualRailEnabled: dualRailEnabled,
-                deviceBucketProvider: () =>
-                {
-                    lock (_sync)
-                        return _audioEngine?.ActiveDeviceBucket ?? AudioDeviceBucket.Unknown;
-                },
-                routeEpochProvider: () =>
-                {
-                    lock (_sync)
-                        return _audioEngine?.ActiveRouteEpoch ?? 0UL;
-                });
+                deviceBucketProvider: () => _audioEngine?.ActiveDeviceBucket ?? AudioDeviceBucket.Unknown,
+                routeEpochProvider: () => _audioEngine?.ActiveRouteEpoch ?? 0UL);
             _dualRailClient ??= new DualRailDiarizationClient(
                 DualRailDiarizationConfiguration.FromEnv(),
                 connection: _connection,

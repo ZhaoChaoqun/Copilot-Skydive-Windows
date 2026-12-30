@@ -55,7 +55,9 @@ public sealed record AgentTurnReport(
     string FinalSay,
     int StepsExecuted,
     int ToolCallsExecuted,
-    string? StopReason);
+    string? StopReason,
+    string? EffectiveUserInput = null,
+    string? EffectiveUtteranceId = null);
 
 public sealed partial class AgentSession : IDisposable
 {
@@ -114,6 +116,8 @@ public sealed partial class AgentSession : IDisposable
         public bool AcceptingSteering { get; set; } = true;
         public bool HardRevoked { get; set; }
         public string? InitialVoiceUtteranceId { get; set; }
+        public string? EffectiveUserInput { get; set; }
+        public string? EffectiveUtteranceId { get; set; }
         public HashSet<string> ActiveFollowUpSpeechUids { get; } = new(StringComparer.Ordinal);
         public HashSet<string> TimedOutFollowUpSpeechUids { get; } = new(StringComparer.Ordinal);
         public TaskCompletionSource<bool>? ContinuationSpeechHoldWaiter { get; set; }
@@ -2170,10 +2174,15 @@ public sealed partial class AgentSession : IDisposable
             long nextEpoch = AdvanceTurnEpoch();
             int nextTurnId = Interlocked.Increment(ref _turnCounter);
             var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
+            string? effectiveUtteranceId = turnUtteranceIds.Count > 0
+                ? turnUtteranceIds[^1]
+                : (fromVoice ? resolvedVoiceUid : null);
             currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts, _monotonicNowProvider, rawVisualGoal)
             {
                 StartedDesktopClearRevision = CurrentDesktopClearRevision,
-                InitialVoiceUtteranceId = fromVoice ? resolvedVoiceUid : null
+                InitialVoiceUtteranceId = effectiveUtteranceId,
+                EffectiveUserInput = effectivePrompt,
+                EffectiveUtteranceId = effectiveUtteranceId
             };
             previousHoldWaiter = DetachContinuationHoldWaiterLocked(previousTurn, clearFollowUpUids: true);
             if (_options.PushToTalkEnabled && _voiceHolds.Count > 0)
@@ -2740,6 +2749,8 @@ public sealed partial class AgentSession : IDisposable
 
                 bool isSteeringStep = steeringContinuationPending;
                 string? steeringInterruptedDrawing = null;
+                string? deliveredSteeringAdmissionHeader = null;
+                Func<string?>? deliveredSteeringAmbientProvider = null;
                 PhysicalYieldFence? handoff = null;
                 if (isSteeringStep)
                 {
@@ -3001,6 +3012,13 @@ public sealed partial class AgentSession : IDisposable
                     }
                     if (deliveredSteeringItems.Count > 0)
                     {
+                        for (int si = deliveredSteeringItems.Count - 1; si >= 0; si--)
+                        {
+                            deliveredSteeringAdmissionHeader ??= deliveredSteeringItems[si].AdmissionHeader;
+                            deliveredSteeringAmbientProvider ??= deliveredSteeringItems[si].EphemeralAmbientProvider;
+                            if (deliveredSteeringAdmissionHeader is not null && deliveredSteeringAmbientProvider is not null)
+                                break;
+                        }
                         string steeringRequest = string.Join("\n", deliveredSteeringItems.Select(static s => s.Text));
                         lock (_visualProgressGate)
                         {
@@ -3086,8 +3104,8 @@ public sealed partial class AgentSession : IDisposable
                 var (reviewSummary, observedRevision) = stepPermit.ObserveReviewForStep();
                 (string? stepVoiceAdmissionHeader, Func<string?>? stepEphemeralAmbientProvider) =
                     step == 0 && !isContinuation && fromVoice
-                        ? PrepareVoiceAdmissionForTurn(voiceUtteranceId, consume: true)
-                        : (null, null);
+                        ? PrepareVoiceAdmissionForTurn(voiceUtteranceId, consume: true, lineageUtteranceIds: turnUtteranceIds)
+                        : (deliveredSteeringAdmissionHeader, deliveredSteeringAmbientProvider);
                 string turnHeader = _wire.BuildTurnHeader(
                     _clock(),
                     _sessionClock.Elapsed.TotalSeconds,
@@ -7793,7 +7811,9 @@ public sealed partial class AgentSession : IDisposable
             FinalSay: finalSay,
             StepsExecuted: stepsExecuted,
             ToolCallsExecuted: totalToolCalls,
-            StopReason: stopReason);
+            StopReason: stopReason,
+            EffectiveUserInput: turn.EffectiveUserInput,
+            EffectiveUtteranceId: turn.EffectiveUtteranceId);
     }
 
     private AgentTurnReport BuildInterruptedReport(
@@ -7841,7 +7861,9 @@ public sealed partial class AgentSession : IDisposable
             FinalSay: string.Empty,
             StepsExecuted: stepsExecuted,
             ToolCallsExecuted: totalToolCalls,
-            StopReason: reason);
+            StopReason: reason,
+            EffectiveUserInput: turn.EffectiveUserInput,
+            EffectiveUtteranceId: turn.EffectiveUtteranceId);
     }
 
     private void OnModelRateLimitRetryScheduled(int attempt, int maxRetries, double delaySeconds)

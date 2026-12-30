@@ -1736,14 +1736,16 @@ public sealed partial class AgentSession
                 normalizedItemId,
                 pttHeldAtOnset,
                 EffectiveEntryStillValid,
-                ct).ConfigureAwait(false);
+                hasPendingPartialBrake: hasPendingPartialBrake,
+                ct: ct).ConfigureAwait(false);
             if (!EffectiveEntryStillValid())
                 return null;
 
-            if (!admission.ShouldProceed)
+            if (!admission.ShouldProceed && !admission.BypassAsTerminal)
             {
-                // Retire any matching PartialBrake so a duplicate/replayed Final can NEVER bypass admission!
-                _ = MatchPartialBrake(normalizedItemId, normalizedItemId, consume: true, out _);
+                // Preserve the original brakedTurnEpoch if this Final matched an earlier PartialBrake so a late
+                // revised Final can NEVER revoke a newer replacement turn or wipe its deferred chain!
+                bool matchedPartialBrake = MatchPartialBrake(normalizedItemId, normalizedItemId, consume: true, out long partialBrakedEpoch);
 
                 bool matchesForeground = false;
                 bool activeVoiceNow = false;
@@ -1780,15 +1782,61 @@ public sealed partial class AgentSession
                     onlyIfMatchesUtteranceId: normalizedItemId);
 
                 // Compound urgent brake from a suppressed non-owner (e.g. "别发，改给玉林"):
-                // execute brake-only stop on the active turn without admitting the replacement target!
-                if (admission.BrakeOnly && (HasActiveTurn || IsPromotingSpeculative))
+                // ALWAYS retire any deferred predecessor chain (never fall through to replay A!),
+                // and brake only the matching turn epoch (preserving original PartialBrake epoch when present).
+                if (admission.BrakeOnly)
                 {
-                    long? brakingEpoch = RevokePermitAndDetachBrakingHold(
-                        normalizedItemId,
-                        EffectiveEntryStillValid,
-                        expectedTurnEpoch: initialRouteEpoch);
-                    if (brakingEpoch is { } validEpoch)
-                        await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: validEpoch).ConfigureAwait(false);
+                    long targetBrakeEpoch = matchedPartialBrake ? partialBrakedEpoch : initialRouteEpoch;
+                    bool shouldClearDeferred = false;
+                    CancellationTokenSource? brakeWatchdog = null;
+                    lock (_voiceStateGate)
+                    {
+                        lock (_turnControlGate)
+                        {
+                            if (!matchedPartialBrake || TurnEpoch == partialBrakedEpoch)
+                            {
+                                _unactedVoiceBuffer.Clear();
+                                _hasDeferredPreemptedVoiceFragments = false;
+                                shouldClearDeferred = true;
+                            }
+                        }
+                        if (shouldClearDeferred)
+                        {
+                            _preemptedUtteranceIds.Clear();
+                            brakeWatchdog = DetachSpeechStoppedWatchdogLocked();
+                        }
+                    }
+                    TryCancel(brakeWatchdog);
+                    if (shouldClearDeferred)
+                        DiscardPendingSpeculative(reason: "voice_admission_compound_brake");
+
+                    if (HasActiveTurn || IsPromotingSpeculative)
+                    {
+                        long? brakingEpoch = RevokePermitAndDetachBrakingHold(
+                            normalizedItemId,
+                            EffectiveEntryStillValid,
+                            expectedTurnEpoch: targetBrakeEpoch);
+                        if (brakingEpoch is { } validEpoch)
+                            await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: validEpoch).ConfigureAwait(false);
+                        else
+                            ReleaseVoiceHold(normalizedItemId);
+                    }
+                    else
+                    {
+                        ReleaseVoiceHold(normalizedItemId);
+                        if (matchesForeground || shouldClearDeferred)
+                        {
+                            ClearPrefetchedFrame(preserveVisualWarmup: true);
+                            _transcriptFeedback.Clear();
+                            UpdateSnapshot(s => s with
+                            {
+                                State = activeVoiceNow ? AgentSessionState.Listening : AgentSessionState.Idle,
+                                StatusText = activeVoiceNow ? (mutedNow ? "已静音" : "正在聆听…") : "Ready",
+                                LiveTranscript = string.Empty,
+                                VoiceActive = activeVoiceNow
+                            });
+                        }
+                    }
                     return null;
                 }
 
@@ -1863,8 +1911,16 @@ public sealed partial class AgentSession
                         // PR #120 Round-2 P1: If the partial brake ALREADY revoked the old turn's permit while it's
                         // still unwinding, EnqueueSteering returns false — fall back cleanly to SubmitTurnCoreAsync
                         // so the revised compound Final is NEVER swallowed!
-                        if (EnqueueSteering(revisedTrimmed, normalizedItemId ?? _telemetry.AllocateUtteranceId(), RevisedEntryStillValid, expectedTurnEpoch: brakedTurnEpoch))
+                        string revisedUid = normalizedItemId ?? _telemetry.AllocateUtteranceId();
+                        (string? revisedHeader, Func<string?>? revisedAmbient) = PrepareVoiceAdmissionForTurn(normalizedItemId, consume: false);
+                        if (EnqueueSteering(revisedTrimmed, revisedUid, RevisedEntryStillValid,
+                                expectedTurnEpoch: brakedTurnEpoch,
+                                voiceAdmissionHeader: revisedHeader,
+                                ephemeralAmbientProvider: revisedAmbient))
+                        {
+                            ClearPendingVoiceAdmissionForUid(normalizedItemId);
                             return null;
+                        }
                         return await SubmitTurnCoreAsync(
                             revisedTrimmed,
                             fromVoice: true,
@@ -1926,12 +1982,9 @@ public sealed partial class AgentSession
             return null;
         }
 
-        // PR #120 Round-1 P1 #4: If this utterance was ALREADY marked Resolved (e.g. ASR timeout or fail-closed discard),
-        // ignore duplicate late Finals WITHOUT calling ReleaseVoiceHold!
-        if (normalizedItemId is not null && IsUtteranceResolved(normalizedItemId))
-            return null;
-
-        // 1. Check item_id-scoped or anonymous cancelled-utterance drop FIRST.
+        // 1. Check item_id-scoped or anonymous cancelled-utterance drop FIRST so the first late Final of a
+        // cancelled (and atomically resolved) UID still records voice.cancelled_transcript_discarded once,
+        // while any subsequent duplicate Final is terminally rejected by IsUtteranceResolved below!
         bool wasCancelledUtterance = false;
         bool wasAlreadySuperseded = false;
         bool newerUtteranceInProgress = false;
@@ -1945,6 +1998,7 @@ public sealed partial class AgentSession
                 RecordStoppedOrSupersededUtteranceIdLocked(normalizedItemId);
                 if (_cancelledUtteranceIds.Remove(normalizedItemId))
                 {
+                    MarkUtteranceResolved(normalizedItemId);
                     wasCancelledUtterance = true;
                     newerUtteranceInProgress =
                         (_activeUtteranceId is not null && !string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal)) ||
@@ -2005,6 +2059,11 @@ public sealed partial class AgentSession
             }
             return null;
         }
+
+        // PR #120 Round-1 P1 #4: If this utterance was ALREADY marked Resolved (e.g. ASR timeout, prior cancel,
+        // or fail-closed discard), ignore duplicate late Finals WITHOUT calling ReleaseVoiceHold!
+        if (normalizedItemId is not null && IsUtteranceResolved(normalizedItemId))
+            return null;
 
         string finalPrompt = text.Trim();
 
@@ -2330,12 +2389,14 @@ public sealed partial class AgentSession
                 case VoiceRouteDecisionKind.Steer:
                 {
                     // Yield the active plan FIRST so releasing the hold can never race a queued commit-risk action!
-                    (string? steerAdmissionHeader, _) = PrepareVoiceAdmissionForTurn(immutableTelemetryUid, consume: false);
-                    string steeredPayload = string.IsNullOrEmpty(steerAdmissionHeader)
-                        ? finalPrompt
-                        : $"{steerAdmissionHeader}\n{finalPrompt}";
-                    bool steered = EnqueueSteering(steeredPayload, immutableTelemetryUid, EffectiveEntryStillValid,
-                        expectedTurnEpoch: initialRouteEpoch, mode: _options.JevMode);
+                    // Keep raw user text separate from [Voice admission] metadata so VoiceRouter.ClassifySteering,
+                    // coalescing, and HUD feedback always see pure user text!
+                    (string? steerAdmissionHeader, Func<string?>? steerAmbientProvider) =
+                        PrepareVoiceAdmissionForTurn(immutableTelemetryUid, consume: false);
+                    bool steered = EnqueueSteering(finalPrompt, immutableTelemetryUid, EffectiveEntryStillValid,
+                        expectedTurnEpoch: initialRouteEpoch, mode: _options.JevMode,
+                        voiceAdmissionHeader: steerAdmissionHeader,
+                        ephemeralAmbientProvider: steerAmbientProvider);
                     ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
                     if (steered)
                     {
@@ -2469,6 +2530,8 @@ public sealed partial class AgentSession
     {
         if (string.IsNullOrEmpty(id))
             return;
+        // Atomically retire the cancelled UID in the resolved ledger so a duplicate late Final can NEVER re-admit it!
+        MarkUtteranceResolved(id);
         if (_cancelledUtteranceIds.Add(id))
         {
             _cancelledUtteranceOrder.Enqueue(id);

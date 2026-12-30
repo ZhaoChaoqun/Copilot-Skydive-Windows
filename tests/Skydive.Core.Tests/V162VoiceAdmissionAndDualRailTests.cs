@@ -151,6 +151,15 @@ internal static class V162VoiceAdmissionAndDualRailTests
         var googleMeetHelp = ActiveCallHintDetector.Evaluate(new ActiveCallEnvironmentSnapshot(
             new HashSet<string>(["chrome"], StringComparer.OrdinalIgnoreCase),
             [new ActiveCallWindowSummary("chrome", "Google Meet Help - Google Chrome")]));
+        var googleMeetHomepage = ActiveCallHintDetector.Evaluate(new ActiveCallEnvironmentSnapshot(
+            new HashSet<string>(["chrome"], StringComparer.OrdinalIgnoreCase),
+            [new ActiveCallWindowSummary("chrome", "Google Meet - Google Chrome")]));
+        var googleCalendarCall = ActiveCallHintDetector.Evaluate(new ActiveCallEnvironmentSnapshot(
+            new HashSet<string>(["chrome"], StringComparer.OrdinalIgnoreCase),
+            [new ActiveCallWindowSummary("chrome", "Call with Alice - Google Calendar - Google Chrome")]));
+        var teamsBrowserCall = ActiveCallHintDetector.Evaluate(new ActiveCallEnvironmentSnapshot(
+            new HashSet<string>(["chrome"], StringComparer.OrdinalIgnoreCase),
+            [new ActiveCallWindowSummary("chrome", "Call with Alice | Microsoft Teams - Google Chrome")]));
 
         var detector = new ActiveCallHintDetector(() => new ActiveCallEnvironmentSnapshot(
             new HashSet<string>(["ms-teams"], StringComparer.OrdinalIgnoreCase),
@@ -164,12 +173,15 @@ internal static class V162VoiceAdmissionAndDualRailTests
             zoomIdle is null &&
             weMeetMinimized is null &&
             browserMeet is { AppName: "Browser Meeting", AutoSwitch: false } &&
+            teamsBrowserCall is { AppName: "Browser Meeting", AutoSwitch: false } &&
             browserDocTab is null &&
             googleMeetHelp is null &&
+            googleMeetHomepage is null &&
+            googleCalendarCall is null &&
             detector.DetectSuggestion(VoiceInteractionMode.Personal) is { AutoSwitch: false } &&
             detector.DetectSuggestion(VoiceInteractionMode.MeetingAssist) is null &&
             detector.DetectSuggestion(VoiceInteractionMode.PushToTalk) is null,
-            "v1.62 #139: ActiveCallHintDetector detects active calls with AutoSwitch=false and rejects idle hubs/Calls history/help pages/minimized/generic tabs");
+            "v1.62 #139: ActiveCallHintDetector detects active calls with AutoSwitch=false and rejects idle hubs/Calls history/help/homepage/Calendar/minimized/generic tabs");
     }
 
     private static void TestVoiceAdmissionPolicyInvariants(Action<bool, string> check)
@@ -375,6 +387,37 @@ internal static class V162VoiceAdmissionAndDualRailTests
                     tapDual.CurrentSessionGeneration == genBeforeReset + 1 &&
                     tapDual.LatestEvaluation("u010") is null,
                     "v1.62 #139: VoiceSpeakerAudioTap keeps public PCM null, preserves 65th FIFO stop dedup, isolates hot-plug routeEpoch, and fences Reset()");
+
+                // Codex R2 P1 #9 & #10: Synchronous pre-registration lets an immediate fast Final await scoring,
+                // and FIFO PcmDropped attributes queue overflow strictly to B without tainting already-stopped A!
+                tapDual.MarkSpeechStarted("u_fast", routeEpoch: 3, AudioDeviceBucket.BuiltInMic);
+                tapDual.AppendPcm24kChunk(MakeSine24kPcmBytes(500), routeEpoch: 3, AudioDeviceBucket.BuiltInMic);
+                tapDual.MarkSpeechStopped("u_fast", 500);
+                // Call GetEvaluationAsync IMMEDIATELY on the same thread without yielding!
+                VoiceSpeakerUtteranceEvaluation? fastEval = await tapDual.GetEvaluationAsync("u_fast", maxWaitMs: 500.0);
+
+                // Queue saturation: enqueue 256 frames for A, Stop(A), Start(B), then overflow frames for B, Stop(B)
+                byte[] tinyFrame = MakeSine24kPcmBytes(10);
+                tapDual.MarkSpeechStarted("u_ovf_A", routeEpoch: 4, AudioDeviceBucket.BuiltInMic);
+                for (int f = 0; f < 260; f++)
+                {
+                    if (f == 256)
+                    {
+                        tapDual.MarkSpeechStopped("u_ovf_A", 2_560);
+                        tapDual.MarkSpeechStarted("u_ovf_B", routeEpoch: 4, AudioDeviceBucket.BuiltInMic);
+                    }
+                    tapDual.AppendPcm24kChunk(tinyFrame, routeEpoch: 4, AudioDeviceBucket.BuiltInMic);
+                }
+                tapDual.MarkSpeechStopped("u_ovf_B", 40);
+                VoiceSpeakerUtteranceEvaluation? evalOvfA = await tapDual.GetEvaluationAsync("u_ovf_A", maxWaitMs: 1_000.0);
+                VoiceSpeakerUtteranceEvaluation? evalOvfB = await tapDual.GetEvaluationAsync("u_ovf_B", maxWaitMs: 1_000.0);
+
+                check(
+                    fastEval is { IsCrossRouteOrIncomplete: false } &&
+                    evalOvfA is { IsCrossRouteOrIncomplete: false } &&
+                    evalOvfB is not null &&
+                    (!evalOvfB.IsCrossRouteOrIncomplete || tapDual.ConsumeRetainedPcm("u_ovf_B") is null),
+                    "v1.62 #139: VoiceSpeakerAudioTap pre-registers Stop slot for immediate fast Finals and attributes overflow in FIFO order");
             }
         }
         finally
@@ -556,17 +599,25 @@ internal static class V162VoiceAdmissionAndDualRailTests
         public List<ModelTurnRequest> Requests { get; } = [];
         public int SpeculativeStarts { get; private set; }
         public bool SupportsSpeculativeResponses => true;
+        public TaskCompletionSource<bool>? BlockNextTurnGate { get; set; }
+        public TaskCompletionSource<bool>? NextTurnEntered { get; set; }
         public void ResetConversation() { }
         public Task<Guid?> StartSpeculativeResponseAsync(ModelTurnRequest request, CancellationToken ct = default)
         {
             SpeculativeStarts++;
             return Task.FromResult<Guid?>(Guid.NewGuid());
         }
-        public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct)
+        public async Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct)
         {
             Requests.Add(request);
+            NextTurnEntered?.TrySetResult(true);
+            if (BlockNextTurnGate is { } gate)
+            {
+                BlockNextTurnGate = null;
+                await gate.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
             onTextDelta("say \"OK\"\ndone\n");
-            return Task.FromResult(new ModelTurnOutcome("say \"OK\"\ndone\n", null, "completed", true, null, 1));
+            return new ModelTurnOutcome("say \"OK\"\ndone\n", null, "completed", true, null, 1);
         }
     }
 
@@ -726,13 +777,80 @@ internal static class V162VoiceAdmissionAndDualRailTests
                 bool cleared1 = await activeSession.ClearSpeakerProfilesAsync();
                 string? ephAfterClear = ownerReq?.EphemeralUserContextProvider?.Invoke();
 
-                // Codex R1 P1 #5: Preempted admitted Owner fragment A + suppressed bystander successor B MUST flush A (not strand A)!
+                // Codex R1 P1 #5 + R2 P1 #3 + P2 #1: Preempted admitted Owner fragment A + suppressed bystander successor B
+                // MUST flush A, carry A's admitted EffectiveUserInput/EffectiveUtteranceId (NEVER B's text!), AND keep A's [Voice admission] header!
                 activeSession.OnVoiceSpeechStarted("u003");
                 activeSession.OnVoiceSpeechStarted("u004"); // preempts u003
                 var deferredA = await activeSession.HandleVoiceFinalTranscriptAsync("打开浏览器", null, "u003");
                 int reqCountBeforeB = activeModel.Requests.Count;
                 activeSession.SpeakerMatchOverrideForTesting = (uid, _) => uid == "u004" ? highOther : highOwner;
                 var flushedBySuppressedB = await activeSession.HandleVoiceFinalTranscriptAsync("今天天气不错", null, "u004");
+                ModelTurnRequest? flushedReqA = activeModel.Requests.LastOrDefault();
+
+                // Codex R2 P1 #1: Idle buffered Owner A ("发送草稿") + compound brake B ("别发，改给玉林") from high-conf other_1
+                // MUST retire A and NEVER replay A!
+                activeSession.SpeakerMatchOverrideForTesting = (uid, _) => uid == "u006" ? highOther : highOwner;
+                activeSession.OnVoiceSpeechStarted("u005");
+                activeSession.OnVoiceSpeechStarted("u006"); // preempts u005
+                _ = await activeSession.HandleVoiceFinalTranscriptAsync("发送草稿", null, "u005");
+                int reqCountBeforeCompoundBrake = activeModel.Requests.Count;
+                var compoundIdleResult = await activeSession.HandleVoiceFinalTranscriptAsync("别发，改给玉林", null, "u006");
+                bool compoundRetiredPredecessor =
+                    compoundIdleResult is null &&
+                    activeModel.Requests.Count == reqCountBeforeCompoundBrake;
+
+                // Codex R2 P1 #4: Cancelled UID is terminally resolved — 1st late Final emits cancelled telemetry,
+                // 2nd duplicate Final is rejected without re-admitting!
+                activeSession.SpeakerMatchOverrideForTesting = (_, _) => highOwner;
+                activeSession.OnVoiceSpeechStarted("u_cancel");
+                activeSession.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.05, 0.03, 500, 30), "u_cancel", "打开计算器");
+                await activeSession.InterruptAsync("user_cancel");
+                int reqCountBeforeCancel = activeModel.Requests.Count;
+                var cancelFinal1 = await activeSession.HandleVoiceFinalTranscriptAsync("打开计算器", null, "u_cancel");
+                var cancelFinal2 = await activeSession.HandleVoiceFinalTranscriptAsync("打开计算器", null, "u_cancel");
+                bool cancelTerminalOk =
+                    cancelFinal1 is null &&
+                    cancelFinal2 is null &&
+                    activeModel.Requests.Count == reqCountBeforeCancel &&
+                    activeTelemetry.Events.Count(e => e.Name == "voice.cancelled_transcript_discarded") == 1;
+
+                // Codex R2 P1 #2: Late revised compound Final after an earlier PartialBrake on Turn 1
+                // MUST preserve Turn 1's brakedTurnEpoch and NEVER stop replacement Turn 2!
+                var turn1Entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var turn1Gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                activeModel.NextTurnEntered = turn1Entered;
+                activeModel.BlockNextTurnGate = turn1Gate;
+                activeSession.SpeakerMatchOverrideForTesting = (_, _) => highOwner;
+                activeSession.OnVoiceSpeechStarted("u_t1");
+                Task<AgentTurnReport?> turn1Task = activeSession.HandleVoiceFinalTranscriptAsync("打开画图", null, "u_t1");
+                await turn1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // Partial brake on Turn 1 by u_pb
+                activeSession.OnVoiceSpeechStarted("u_pb");
+                activeSession.OnVoicePartialTranscript("别发", "u_pb", new SpeechUtteranceMetrics(0.10, 0.06, 400, 30), identityVerified: true);
+                turn1Gate.TrySetResult(true);
+                AgentTurnReport? turn1Report = await turn1Task;
+                // Wait briefly for CheckPartialBrake's async InterruptInternalAsync to settle Turn 1's epoch
+                for (int w = 0; w < 40 && activeSession.HasActiveTurn; w++)
+                    await Task.Delay(10);
+                await Task.Delay(25);
+
+                // Start replacement Turn 2 (new TurnEpoch!)
+                var turn2Entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var turn2Gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                activeModel.NextTurnEntered = turn2Entered;
+                activeModel.BlockNextTurnGate = turn2Gate;
+                activeSession.OnVoiceSpeechStarted("u_t2");
+                Task<AgentTurnReport?> turn2Task = activeSession.HandleVoiceFinalTranscriptAsync("打开设置", null, "u_t2");
+                await turn2Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // Late revised compound Final for u_pb from suppressed high-conf other_1 MUST NOT stop Turn 2!
+                activeSession.SpeakerMatchOverrideForTesting = (uid, _) => uid == "u_pb" ? highOther : highOwner;
+                var latePbResult = await activeSession.HandleVoiceFinalTranscriptAsync("别发，改给玉林", null, "u_pb");
+                bool turn2StillAlive = activeSession.HasActiveTurn;
+                turn2Gate.TrySetResult(true);
+                AgentTurnReport? turn2Report = await turn2Task;
+                bool latePbDidNotKillTurn2 = turn1Report is { Interrupted: true } && latePbResult is null && turn2StillAlive && turn2Report is { Completed: true, Interrupted: false };
 
                 // Concurrent ClearSpeakerProfilesAsync shares single in-flight task (never misreports busy as failure!)
                 Task<bool> c1 = activeSession.ClearSpeakerProfilesAsync();
@@ -749,10 +867,56 @@ internal static class V162VoiceAdmissionAndDualRailTests
                     (ephLive?.Contains("中午去吃面吗？", StringComparison.Ordinal) ?? false) &&
                     cleared1 && ephAfterClear is null &&
                     deferredA is null &&
-                    flushedBySuppressedB is { Completed: true } &&
-                    activeModel.Requests.Count == reqCountBeforeB + 1 &&
+                    flushedBySuppressedB is { Completed: true, EffectiveUserInput: "打开浏览器", EffectiveUtteranceId: "u003" } &&
+                    (flushedReqA?.UserText.Contains("[Voice admission]", StringComparison.Ordinal) ?? false) &&
+                    activeModel.Requests.Count == reqCountBeforeB + 3 &&
+                    compoundRetiredPredecessor &&
+                    cancelTerminalOk &&
+                    latePbDidNotKillTurn2 &&
                     clearBoth[0] && clearBoth[1],
-                    "v1.62 #139: Active mode revokes ephemeral ambient on clear, flushes admitted predecessor on suppressed successor, and shares single-flight clear");
+                    "v1.62 #139: Active mode preserves lineage admission, reports admitted prompt, retires idle compound brake, isolates stale PartialBrake epoch, terminally cancels UIDs, and shares single-flight clear");
+            }
+
+            // 2b. Codex R2 P1 #5 & #11: Shadow mode NEVER drops a Final during ClearSpeakerProfilesAsync,
+            //     and Steering classifies pure raw text without [Voice admission] header corruption!
+            var shadowClearModel = new CapturingStubModel();
+            var shadowClearTelemetry = new RecordingTelemetrySink();
+            using (var shadowClearSession = new AgentSession(
+                shadowClearModel,
+                SkydiveWireProtocol.Default,
+                new MinimalDesktopStub(),
+                new MinimalOverlayStub(),
+                shadowClearTelemetry,
+                new MinimalArchiveStub(),
+                new MinimalMemoryStub(),
+                new AgentSessionOptions { SpeakerAdmissionMode = SpeakerAdmissionRuntimeMode.Shadow },
+                monotonicNowProvider: () => monoNow))
+            {
+                shadowClearSession.OnVoiceSessionStarted();
+                shadowClearSession.OnVoiceSpeechStarted("u_sh_clr");
+                shadowClearSession.SpeakerAudioTap.MarkSpeechStarted("u_sh_clr");
+                shadowClearSession.SpeakerAudioTap.MarkSpeechStopped("u_sh_clr", 500);
+                Task<bool> clearTask = shadowClearSession.ClearSpeakerProfilesAsync();
+                var shadowReport = await shadowClearSession.HandleVoiceFinalTranscriptAsync("打开记事本", null, "u_sh_clr");
+                _ = await clearTask;
+
+                // Pure raw text steering classification + SteeringInbox metadata propagation
+                var inbox = new SteeringInbox();
+                SteeringFragment fragIncomplete = VoiceRouter.ClassifySteering("打开");
+                SteeringFragment fragRedirect = VoiceRouter.ClassifySteering("别发，改给玉林");
+                inbox.Enqueue(new SteeringInboxItem("s1", "打开", "[Voice admission] speaker=owner"), fragIncomplete, 10.0, () => true);
+                inbox.Enqueue(new SteeringInboxItem("s2", "微信", "[Voice admission] speaker=owner"), SteeringFragment.Complete, 10.1, () => true);
+                var delivered = inbox.Deliver(forGeneration: 1);
+
+                check(
+                    shadowReport is { Completed: true } &&
+                    shadowClearModel.Requests.Count == 1 &&
+                    fragIncomplete == SteeringFragment.Incomplete &&
+                    fragRedirect == SteeringFragment.Redirect &&
+                    delivered.Count == 1 &&
+                    !delivered[0].Text.Contains("[Voice admission]", StringComparison.Ordinal) &&
+                    delivered[0].AdmissionHeader == "[Voice admission] speaker=owner",
+                    "v1.62 #139: Shadow mode never drops Finals during ClearSpeakerProfiles, and Steering keeps raw text separate from [Voice admission] metadata");
             }
 
             // 3. TerraResponsesClient privacy isolation: ephemeral [Recent ambient] is sent on the wire with store=false,

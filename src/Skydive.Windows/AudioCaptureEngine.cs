@@ -159,6 +159,12 @@ public sealed class AudioCaptureEngine
                 await foreach (byte[] chunk in _chunkSourceOverride(ct).WithCancellation(ct).ConfigureAwait(false))
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (_isMutedForTap)
+                    {
+                        overrideSmoothed = 0f;
+                        LevelChanged?.Invoke(0, 0);
+                        continue;
+                    }
                     (double rms, double peak) = PcmResampler.ComputeRmsAndPeak(chunk);
                     overrideSmoothed = StepSmoothedVisualLevel(overrideSmoothed, (float)rms);
                     double peakOut = Math.Min(1.0, peak * 1.4);
@@ -220,6 +226,7 @@ public sealed class AudioCaptureEngine
 
             var accumulator = new byte[ChunkBytes];
             int filled = 0;
+            long accumulatorMuteEpoch = Volatile.Read(ref _muteEpoch);
             int closing = 0;
             int anomalyReported = 0;
             SessionFailure? failure = null;
@@ -235,6 +242,16 @@ public sealed class AudioCaptureEngine
             capture.DataAvailable += (_, data) =>
             {
                 if (ct.IsCancellationRequested || Volatile.Read(ref closing) != 0 || data.BytesRecorded <= 0)
+                    return;
+
+                long epochBefore = Volatile.Read(ref _muteEpoch);
+                if (_isMutedForTap || epochBefore != accumulatorMuteEpoch)
+                {
+                    // Discard any partial pre-mute / muted samples so a 40ms frame NEVER spans a mute boundary!
+                    filled = 0;
+                    accumulatorMuteEpoch = epochBefore;
+                }
+                if (_isMutedForTap)
                     return;
 
                 try
@@ -259,6 +276,14 @@ public sealed class AudioCaptureEngine
                         Interlocked.Exchange(ref consecutiveAnomalies, 0);
                     }
 
+                    long epochAfter = Volatile.Read(ref _muteEpoch);
+                    if (_isMutedForTap || epochAfter != epochBefore)
+                    {
+                        filled = 0;
+                        accumulatorMuteEpoch = epochAfter;
+                        return;
+                    }
+
                     byte[] pcm = converted.Pcm16;
                     for (int offset = 0; offset < pcm.Length;)
                     {
@@ -272,8 +297,9 @@ public sealed class AudioCaptureEngine
                             var chunk = new byte[ChunkBytes];
                             Buffer.BlockCopy(accumulator, 0, chunk, 0, ChunkBytes);
                             filled = 0;
-                            long stamp = _isMutedForTap ? -1L : Volatile.Read(ref _muteEpoch);
-                            channel.Writer.TryWrite((chunk, stamp));
+                            long stamp = (_isMutedForTap || Volatile.Read(ref _muteEpoch) != epochAfter) ? -1L : epochAfter;
+                            if (stamp >= 0)
+                                channel.Writer.TryWrite((chunk, stamp));
                         }
                     }
                 }
@@ -365,12 +391,20 @@ public sealed class AudioCaptureEngine
                         if (chunksInSession >= StableSessionChunkThreshold)
                             hotPlugRetries = 0;
 
+                        long currentMuteEpoch = Volatile.Read(ref _muteEpoch);
+                        if (_isMutedForTap || item.MuteEpoch < 0 || item.MuteEpoch != currentMuteEpoch)
+                        {
+                            // Drop stale pre-mute / muted frames from BOTH PcmChunkTap AND ASR uplink!
+                            smoothedVisualLevel = 0f;
+                            LevelChanged?.Invoke(0, 0);
+                            continue;
+                        }
+
                         (double rms, double peak) = PcmResampler.ComputeRmsAndPeak(chunk);
                         smoothedVisualLevel = StepSmoothedVisualLevel(smoothedVisualLevel, (float)rms);
                         double peakOut = Math.Min(1.0, peak * 1.4);
                         LevelChanged?.Invoke(smoothedVisualLevel, peakOut);
-                        if (!_isMutedForTap && item.MuteEpoch >= 0 && item.MuteEpoch == Volatile.Read(ref _muteEpoch))
-                            PcmChunkTap?.Invoke(chunk, sessionRouteEpoch, resolvedBucket);
+                        PcmChunkTap?.Invoke(chunk, sessionRouteEpoch, resolvedBucket);
                         yield return chunk;
                     }
                 }

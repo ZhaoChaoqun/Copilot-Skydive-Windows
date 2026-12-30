@@ -179,7 +179,11 @@ public sealed class VoiceRouter
         ChineseLeadIns.Any(suffix => words[count - 1].EndsWith(suffix, StringComparison.Ordinal));
 }
 
-public readonly record struct SteeringInboxItem(string Id, string Text);
+public readonly record struct SteeringInboxItem(
+    string Id,
+    string Text,
+    string? AdmissionHeader = null,
+    Func<string?>? EphemeralAmbientProvider = null);
 
 /// <summary>
 /// Provisional cooperative voice-steering inbox (PR #120).
@@ -243,7 +247,13 @@ public sealed class SteeringInbox
             // still belongs to its own response generation and can survive a model rollback.
             if (kind != SteeringFragment.Redirect)
             {
-                item = item with { Text = PersistentVoiceClient.JoinContinuationSegments([_pending[^1].Text, item.Text]) };
+                SteeringInboxItem prev = _pending[^1];
+                item = item with
+                {
+                    Text = PersistentVoiceClient.JoinContinuationSegments([prev.Text, item.Text]),
+                    AdmissionHeader = item.AdmissionHeader ?? prev.AdmissionHeader,
+                    EphemeralAmbientProvider = item.EphemeralAmbientProvider ?? prev.EphemeralAmbientProvider
+                };
                 group.Count++;
             }
             _pending[^1] = item;
