@@ -1647,6 +1647,13 @@ public sealed class DesktopAgentHost : IDisposable
                 _activeEmergencyStopTask = stopTcs.Task;
                 _stopVoiceTask = stopTcs.Task;
                 interruptToken = _session?.BeginEmergencyInterruptSynchronously(reason);
+                // R2 P1 #2: Fire IdleRecoveryCheckRequested strictly AFTER stopTcs.Task completes (including faults!)
+                // so IsVoiceStartingOrStopping is guaranteed false when the HUD checks deferred recovery!
+                _ = stopTcs.Task.ContinueWith(
+                    _ => { if (!_disposed) IdleRecoveryCheckRequested?.Invoke(); },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
         }
 
@@ -1765,8 +1772,6 @@ public sealed class DesktopAgentHost : IDisposable
         TryFlushHtmlReplay();
         if (StillOwnsEpoch())
             RaiseSnapshot("已紧急停止，所有按住的键位已释放");
-        if (!_disposed)
-            IdleRecoveryCheckRequested?.Invoke();
     }
 
     public Task ClearOverlaysAsync()

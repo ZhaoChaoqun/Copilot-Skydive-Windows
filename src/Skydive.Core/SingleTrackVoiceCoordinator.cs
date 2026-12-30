@@ -519,6 +519,13 @@ public interface ISingleTrackVoiceHost
 
     void OnStaleTriggerDiscarded(IReadOnlyList<string> utteranceIds, VoiceRouteTriggerContext? trigger) { }
 
+    /// <summary>
+    /// When <c>true</c>, <see cref="SingleTrackVoiceCoordinator"/> defers consuming <c>TranscriptFeed</c>
+    /// and never pre-binds <c>SingleTrackPlan</c> on <c>Idle.Run</c> until <see cref="StartRunFromIdleAsync"/>
+    /// returns a real adopted turn task (eliminating bogus pre-bound plans and rollback races!).
+    /// </summary>
+    bool UsesTransactionalIdleAdoption => false;
+
     Task OnCompletedFinalSuppressedAsync(string goal, IReadOnlyList<string> utteranceIds, VoiceRouteTriggerContext? trigger, CancellationToken ct) =>
         Task.CompletedTask;
 
@@ -659,42 +666,6 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
             return false;
         lock (_gate)
             return _plan.IsUnconfirmedForEpoch((ulong)turnEpoch);
-    }
-
-    /// <summary>
-    /// P1 #6: Rolls back a speculatively pre-bound Idle plan when host turn adoption fails (e.g. editor gained
-    /// focus / IME started composing between router await and adoption), strictly gated on exact expected epoch,
-    /// and optionally restores unconfirmed/Wait segments into <see cref="_feed"/> when still empty so nothing is lost!
-    /// </summary>
-    public void RollbackUnadoptedIdleRun(
-        long expectedPlanEpoch,
-        IReadOnlyList<SingleTrackPlan.GoalSegment>? segmentsToRestore = null)
-    {
-        if (expectedPlanEpoch < 0)
-            return;
-        ulong expected = (ulong)expectedPlanEpoch;
-        double now = _clock();
-        lock (_gate)
-        {
-            if (_disposed)
-                return;
-            if (_plan.IsActive && _plan.TurnEpoch == expected)
-                _plan.ClearGoal();
-            if (segmentsToRestore is { Count: > 0 } && _feed.IsEmpty)
-            {
-                for (int i = 0; i < segmentsToRestore.Count; i++)
-                {
-                    SingleTrackPlan.GoalSegment seg = segmentsToRestore[i];
-                    if (string.IsNullOrWhiteSpace(seg.Text))
-                        continue;
-                    if (seg.SpeechConfirmed)
-                        _ = _feed.IngestFinal(seg.Text, seg.UtteranceId, now);
-                    else
-                        _ = _feed.IngestPartial(seg.Text, seg.UtteranceId, now);
-                }
-                _feed.MarkEvaluated(_feed.Revision);
-            }
-        }
     }
 
     public void BindActiveTurnPlan(
@@ -1435,6 +1406,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 bool runConfirmPending = false;
                 bool redirectConfirmPending = false;
                 bool runFromIdle = false;
+                bool transactionalIdleRun = false;
                 bool inFlightGoalChanged = false;
                 bool inFlightGoalDirty = false;
                 string inFlightGoalText = string.Empty;
@@ -1536,16 +1508,25 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                 }
                                 else
                                 {
-                                    consumed = _feed.ConsumeAll();
-                                    _latestTriggerContext = null;
-                                    settledWaiters = DetachWaitersUpToLocked(revision);
                                     if (postHost.State == VoiceRouterState.Running)
                                     {
+                                        consumed = _feed.ConsumeAll();
+                                        _latestTriggerContext = null;
+                                        settledWaiters = DetachWaitersUpToLocked(revision);
                                         // Do NOT overwrite _plan.Begin before host verifies ownership & adopts steering/turn!
                                         dispatchConfirmedRedirect = true;
                                     }
+                                    else if (_host.UsesTransactionalIdleAdoption)
+                                    {
+                                        consumed = _feed.PeekAllSnapshot();
+                                        runFromIdle = true;
+                                        transactionalIdleRun = true;
+                                    }
                                     else
                                     {
+                                        consumed = _feed.ConsumeAll();
+                                        _latestTriggerContext = null;
+                                        settledWaiters = DetachWaitersUpToLocked(revision);
                                         _plan.Begin(consumed.Text, (ulong)Math.Max(0, postHost.TurnEpoch + 1), consumed.SpeechConfirmed, consumed.UtteranceIds, consumed.Segments);
                                         runFromIdle = true;
                                     }
@@ -1617,6 +1598,14 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                         _feed.MarkEvaluated(revision);
                                         settledWaiters = DetachWaitersUpToLocked(revision);
                                         shouldReturn = !_drainNeedsRepass && _feed.Revision == revision;
+                                    }
+                                    else if (_host.UsesTransactionalIdleAdoption)
+                                    {
+                                        // R2 P1 #6: Transactional Idle.Run — NEVER consume _feed or pre-bind _plan
+                                        // until StartRunFromIdleAsync actually adopts the turn!
+                                        consumed = _feed.PeekAllSnapshot();
+                                        runFromIdle = true;
+                                        transactionalIdleRun = true;
                                     }
                                     else
                                     {
@@ -1728,6 +1717,33 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 {
                     adoptedTurnTask = await _host.StartRunFromIdleAsync(
                         consumed.Text, consumed.UtteranceIds, consumed.Segments, consumed.SpeechConfirmed, preHost.TurnEpoch, triggerCtx, ct).ConfigureAwait(false);
+                    if (transactionalIdleRun)
+                    {
+                        lock (_gate)
+                        {
+                            if (!_disposed && _drainGeneration == startGeneration)
+                            {
+                                if (adoptedTurnTask is not null || consumed.SpeechConfirmed)
+                                {
+                                    // Consume ONLY the exact adopted segments (key + text + SpeechConfirmed) so a concurrent
+                                    // same-UID Final confirmation/revision or younger utterance stays 100% intact for re-drain!
+                                    _feed.ConsumeAdoptedSnapshot(revision, snapshotSegmentKeys, consumed.Segments);
+                                    if (_feed.IsEmpty)
+                                        _latestTriggerContext = null;
+                                    settledWaiters = DetachWaitersUpToLocked(revision);
+                                    reDrainAfterAction = !_feed.IsEmpty;
+                                }
+                                else
+                                {
+                                    // Unconfirmed partial rejected late (e.g. IsTextComposing flipped true after postHost):
+                                    // _plan was never pre-bound, _feed keeps earlier Wait segments intact, and if mute
+                                    // occurred in the gap, RetireAllWorkAndReset already bumped _drainGeneration and cleared _feed!
+                                    _feed.MarkEvaluated(revision);
+                                    settledWaiters = DetachWaitersUpToLocked(revision);
+                                }
+                            }
+                        }
+                    }
                 }
                 else if (inFlightGoalChanged || inFlightGoalConfirmed)
                 {

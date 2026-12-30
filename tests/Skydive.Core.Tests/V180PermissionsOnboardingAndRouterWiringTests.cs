@@ -267,11 +267,12 @@ internal static class V180PermissionsOnboardingAndRouterWiringTests
                                    busyCoord.Snapshot.Step == OnboardingStep.Recovery &&
                                    busyCoord.Snapshot.MissingPermissions.HasFlag(OnboardingPermissionKind.Microphone);
 
-        // (c) P1 #6: Late IsTextComposing flip during async router await rolls back speculative Idle plan & preserves Wait segment!
+        // (c) R2 P1 #6: True post-postHost late IsTextComposing flip inside StartRunFromIdleAsync (returns false for
+        //     IngestPartial CaptureState + preHost + postHost, then flips true on StartRunFromIdleAsync check!):
+        //     - Case 1 (composing only): 0 LLM calls, NO bogus active Plan, AND earlier Wait + Partial segments stay intact in _feed!
+        //     - Case 2 (composing + mute in the gap): _feed stays empty (ZERO resurrection after mute!)!
         int lateCalls = 0;
-        var lateRouteEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var lateRouteRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        bool lateComposing = false;
+        int composingChecks = 0;
         using var lateSession = new AgentSession(
             new SimpleModel(_ => { Interlocked.Increment(ref lateCalls); return Task.FromResult("say \"OK\"\ndone\n"); }),
             SkydiveWireProtocol.Default,
@@ -281,29 +282,52 @@ internal static class V180PermissionsOnboardingAndRouterWiringTests
             new SimpleArchive(),
             new SimpleMemory(),
             new AgentSessionOptions { EnableInterCommandPacing = false, VoiceHoldEnabled = false });
-        lateSession.IsTextComposingProvider = () => lateComposing;
-        int lateRouteCount = 0;
-        lateSession.VoiceRouterOverrideForTesting = async (_, _, ct) =>
-        {
-            if (Interlocked.Increment(ref lateRouteCount) == 1)
-            {
-                lateRouteEntered.TrySetResult();
-                await lateRouteRelease.Task.WaitAsync(ct).ConfigureAwait(false);
-            }
-            return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0);
-        };
+        // Calls: 1=IngestPartial.CaptureState, 2=preHost.CaptureState, 3=postHost.CaptureState -> all false;
+        // call 4+ inside StartRunFromIdleAsync -> flips true (exercising the real transactional non-adoption path!)
+        lateSession.IsTextComposingProvider = () => Interlocked.Increment(ref composingChecks) >= 4;
+        lateSession.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0));
         lateSession.OnVoiceSessionStarted();
         lateSession.OnVoiceSpeechStarted("u-late-ime");
         lateSession.OnVoicePartialTranscript("帮我查一下", "u-late-ime", Near, identityVerified: true);
-        await lateRouteEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-        lateComposing = true; // User starts typing AFTER CaptureState sampled false, BEFORE adoption!
-        lateRouteRelease.TrySetResult();
         await lateSession.VoiceCoordinatorForTesting.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
         bool lateRejectedAndRolledBack =
+            Volatile.Read(ref composingChecks) >= 4 &&
             Volatile.Read(ref lateCalls) == 0 &&
             !lateSession.HasActiveTurn &&
             string.IsNullOrEmpty(lateSession.VoiceCoordinatorForTesting.ActivePlanGoal) &&
             lateSession.VoiceCoordinatorForTesting.PendingFeedText.Contains("帮我查一下", StringComparison.Ordinal);
+
+        // Case 2: Mute simultaneously with late composing inside StartRunFromIdleAsync -> ZERO resurrection in _feed!
+        int muteComposingChecks = 0;
+        using var muteLateSession = new AgentSession(
+            new SimpleModel(_ => Task.FromResult("say \"OK\"\ndone\n")),
+            SkydiveWireProtocol.Default,
+            new SimpleDesktop(),
+            new SimpleOverlay(),
+            NullTelemetrySink.Instance,
+            new SimpleArchive(),
+            new SimpleMemory(),
+            new AgentSessionOptions { EnableInterCommandPacing = false, VoiceHoldEnabled = false });
+        muteLateSession.IsTextComposingProvider = () =>
+        {
+            if (Interlocked.Increment(ref muteComposingChecks) == 4)
+            {
+                muteLateSession.OnVoiceMutedChanged(true);
+                return true;
+            }
+            return Volatile.Read(ref muteComposingChecks) >= 4;
+        };
+        muteLateSession.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0));
+        muteLateSession.OnVoiceSessionStarted();
+        muteLateSession.OnVoiceSpeechStarted("u-late-mute");
+        muteLateSession.OnVoicePartialTranscript("不要复活这句话", "u-late-mute", Near, identityVerified: true);
+        await muteLateSession.VoiceCoordinatorForTesting.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool lateMuteNoResurrect =
+            !muteLateSession.HasActiveTurn &&
+            string.IsNullOrEmpty(muteLateSession.VoiceCoordinatorForTesting.ActivePlanGoal) &&
+            string.IsNullOrEmpty(muteLateSession.VoiceCoordinatorForTesting.PendingFeedText);
 
         // (d) P1 #7: settings.json and vfs/ directories are recognized as existing user artifacts!
         string migRoot1 = Path.Combine(Path.GetTempPath(), $"skydive-mig-settings-{Guid.NewGuid():N}");
@@ -323,8 +347,8 @@ internal static class V180PermissionsOnboardingAndRouterWiringTests
             try { if (Directory.Exists(migRoot2)) Directory.Delete(migRoot2, true); } catch { }
         }
 
-        check(readyBeforeSwitch && revokedAfterSwitch && busyPreservedDenied && lateRejectedAndRolledBack && recognizedCanonicalPaths,
-            $"v1.80 R1 P1s: displayRevoke={readyBeforeSwitch}/{revokedAfterSwitch}, busyKeepsDenied={busyPreservedDenied}, lateImeRollback={lateRejectedAndRolledBack}, canonicalUpgradePaths={recognizedCanonicalPaths}");
+        check(readyBeforeSwitch && revokedAfterSwitch && busyPreservedDenied && lateRejectedAndRolledBack && lateMuteNoResurrect && recognizedCanonicalPaths,
+            $"v1.80 R1/R2 P1s: displayRevoke={readyBeforeSwitch}/{revokedAfterSwitch}, busyKeepsDenied={busyPreservedDenied}, lateImeTransactional={lateRejectedAndRolledBack}, lateMuteNoResurrect={lateMuteNoResurrect}, canonicalUpgradePaths={recognizedCanonicalPaths}");
     }
 
     private sealed class InMemoryStore : IOnboardingStateStore

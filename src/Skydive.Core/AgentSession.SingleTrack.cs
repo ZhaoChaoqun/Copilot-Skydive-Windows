@@ -144,6 +144,8 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         CancellationToken ct) =>
         ((ISingleTrackVoiceHost)this).StartRunFromIdleAsync(goal, utteranceIds, [], speechConfirmed, preAwaitEpoch, null, ct);
 
+    bool ISingleTrackVoiceHost.UsesTransactionalIdleAdoption => true;
+
     async Task<Task<AgentTurnReport?>?> ISingleTrackVoiceHost.StartRunFromIdleAsync(
         string goal,
         IReadOnlyList<string> utteranceIds,
@@ -163,7 +165,6 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
             blockedByComposing ||
             (trigger?.PreflightTurnEpoch is { } frozenIdleEpoch && frozenIdleEpoch != preAwaitEpoch))
         {
-            RollbackUnadoptedIdlePlanIfStillIdle(preAwaitEpoch, blockedByComposing ? segments : null);
             ReleaseVoiceHoldsForUtterances(utteranceIds, primaryUid);
             return null;
         }
@@ -191,8 +192,6 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         bool adopted = await adoptedSignal.Task.ConfigureAwait(false);
         if (!adopted)
         {
-            bool restoreSegments = !speechConfirmed && IsTextComposingSafe();
-            RollbackUnadoptedIdlePlanIfStillIdle(preAwaitEpoch, restoreSegments ? segments : null);
             _ = await turnTask.ConfigureAwait(false);
             return null;
         }
@@ -204,19 +203,6 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
     {
         try { return IsTextComposingProvider?.Invoke() == true; }
         catch { return false; }
-    }
-
-    private void RollbackUnadoptedIdlePlanIfStillIdle(
-        long preAwaitEpoch,
-        IReadOnlyList<SingleTrackPlan.GoalSegment>? segmentsToRestore)
-    {
-        // P1 #6: Verify under _turnControlGate (canonical order _turnControlGate -> _voiceCoordinator._gate)
-        // that no real turn was adopted on preAwaitEpoch+1 before clearing the speculative Idle plan!
-        lock (_turnControlGate)
-        {
-            if (_activeTurn is null && TurnEpoch == preAwaitEpoch)
-                _voiceCoordinator.RollbackUnadoptedIdleRun(preAwaitEpoch + 1, segmentsToRestore);
-        }
     }
 
     Task ISingleTrackVoiceHost.OnRedirectConfirmedAsync(

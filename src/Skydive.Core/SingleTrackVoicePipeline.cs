@@ -275,6 +275,101 @@ public sealed class TranscriptFeed
             LastEvaluatedRevision = evaluatedRevision;
     }
 
+    public ConsumedSnapshot PeekAllSnapshot() =>
+        new(Text, UtteranceIds, SpeechConfirmed, GoalSegments);
+
+    /// <summary>
+    /// Transactionally consumes ONLY the exact segments adopted from <paramref name="expectedRevision"/>,
+    /// preserving any same-UID Final upgrade, revised partial, or younger utterance that arrived concurrently
+    /// while the host was adopting the turn!
+    /// </summary>
+    public void ConsumeAdoptedSnapshot(
+        ulong expectedRevision,
+        IReadOnlySet<long> snapshotSegmentKeys,
+        IReadOnlyList<SingleTrackPlan.GoalSegment> adoptedSegments)
+    {
+        if (Revision == expectedRevision)
+        {
+            Clear();
+            return;
+        }
+        if (snapshotSegmentKeys is null || snapshotSegmentKeys.Count == 0 || adoptedSegments is null || adoptedSegments.Count == 0)
+            return;
+
+        string beforeText = Text;
+        int beforeCount = _committedSegments.Count;
+        string? beforeUid = ActiveUtteranceId;
+        bool beforeConfirmed = SpeechConfirmed;
+
+        for (int i = _committedSegments.Count - 1; i >= 0; i--)
+        {
+            var cur = _committedSegments[i];
+            if (!snapshotSegmentKeys.Contains(cur.SegmentKey))
+                continue;
+            bool exactAdopted = false;
+            for (int j = 0; j < adoptedSegments.Count; j++)
+            {
+                SingleTrackPlan.GoalSegment a = adoptedSegments[j];
+                if (a.SpeechConfirmed &&
+                    string.Equals(a.UtteranceId, cur.UtteranceId, StringComparison.Ordinal) &&
+                    string.Equals(a.Text, cur.Text, StringComparison.Ordinal))
+                {
+                    exactAdopted = true;
+                    break;
+                }
+            }
+            if (exactAdopted)
+                _committedSegments.RemoveAt(i);
+        }
+
+        if (LivePartialText.Length > 0 && _livePartialSegmentKey != 0 && snapshotSegmentKeys.Contains(_livePartialSegmentKey))
+        {
+            bool exactPartialAdopted = false;
+            for (int j = 0; j < adoptedSegments.Count; j++)
+            {
+                SingleTrackPlan.GoalSegment a = adoptedSegments[j];
+                if (!a.SpeechConfirmed &&
+                    string.Equals(a.UtteranceId, ActiveUtteranceId, StringComparison.Ordinal) &&
+                    string.Equals(a.Text, LivePartialText, StringComparison.Ordinal))
+                {
+                    exactPartialAdopted = true;
+                    break;
+                }
+            }
+            if (exactPartialAdopted)
+            {
+                LivePartialText = string.Empty;
+                _livePartialSegmentKey = 0;
+                ActiveUtteranceId = _committedSegments.Count > 0 ? _committedSegments[^1].UtteranceId : null;
+            }
+        }
+
+        if (_committedSegments.Count == 0 && LivePartialText.Length == 0)
+        {
+            SpeechConfirmed = false;
+            ActiveUtteranceId = null;
+            LastActivityAtMonotonic = null;
+        }
+        else if (LivePartialText.Length == 0)
+        {
+            bool activeIsDistinctPendingNewer = !string.IsNullOrEmpty(ActiveUtteranceId) &&
+                                                !_committedSegments.Any(s => string.Equals(s.UtteranceId, ActiveUtteranceId, StringComparison.Ordinal));
+            SpeechConfirmed = !activeIsDistinctPendingNewer;
+        }
+        else
+        {
+            SpeechConfirmed = false;
+        }
+
+        if (!string.Equals(Text, beforeText, StringComparison.Ordinal) ||
+            _committedSegments.Count != beforeCount ||
+            !string.Equals(ActiveUtteranceId, beforeUid, StringComparison.Ordinal) ||
+            SpeechConfirmed != beforeConfirmed)
+        {
+            Revision = unchecked(Revision + 1);
+        }
+    }
+
     public ConsumedSnapshot ConsumeAll()
     {
         var snapshot = new ConsumedSnapshot(Text, UtteranceIds, SpeechConfirmed, GoalSegments);
