@@ -379,12 +379,14 @@ public sealed class SingleTrackPlan
         public string? UtteranceId { get; }
         public string Text { get; }
         public bool SpeechConfirmed { get; }
+        public bool IsCompositeNamed { get; }
 
-        public GoalSegment(string? utteranceId, string text, bool speechConfirmed)
+        public GoalSegment(string? utteranceId, string text, bool speechConfirmed, bool isCompositeNamed = false)
         {
             UtteranceId = string.IsNullOrEmpty(utteranceId) ? null : utteranceId;
             Text = (text ?? string.Empty).Trim();
             SpeechConfirmed = speechConfirmed;
+            IsCompositeNamed = UtteranceId is null && isCompositeNamed;
         }
     }
 
@@ -518,14 +520,22 @@ public sealed class SingleTrackPlan
             }
             else if (trimmed.Length > 0)
             {
-                _segments.Add(new GoalSegment(cleanUids.Count == 1 ? cleanUids[0] : null, trimmed, speechConfirmed));
+                _segments.Add(new GoalSegment(
+                    cleanUids.Count == 1 ? cleanUids[0] : null,
+                    trimmed,
+                    speechConfirmed,
+                    isCompositeNamed: cleanUids.Count > 1));
                 _trackedAnonymousUtteranceIds.AddRange(cleanUids);
             }
         }
         else if (trimmed.Length > 0)
         {
             string? primaryUid = cleanUids.Count == 1 ? cleanUids[0] : null;
-            _segments.Add(new GoalSegment(primaryUid, trimmed, speechConfirmed));
+            _segments.Add(new GoalSegment(
+                primaryUid,
+                trimmed,
+                speechConfirmed,
+                isCompositeNamed: cleanUids.Count > 1));
             _trackedAnonymousUtteranceIds.AddRange(cleanUids);
         }
 
@@ -581,8 +591,10 @@ public sealed class SingleTrackPlan
         else
         {
             IReadOnlyList<string> existingUids = UtteranceIds;
-            bool hasAnonymousSegment = _segments.Any(static s => s.UtteranceId is null);
-            bool coversAllExisting = !hasAnonymousSegment &&
+            // Distinguish true anonymous segments (UtteranceId == null && !IsCompositeNamed) from composite
+            // multi-UID segments created by Begin(..., ["A","B"]) without explicit per-UID segments.
+            bool hasTrueAnonymousSegment = _segments.Any(static s => s.UtteranceId is null && !s.IsCompositeNamed);
+            bool coversAllExisting = !hasTrueAnonymousSegment &&
                                      existingUids.Count > 0 &&
                                      existingUids.All(u => ContainsOrdinal(cleanIncomingUids, u));
             if (coversAllExisting)
@@ -590,7 +602,11 @@ public sealed class SingleTrackPlan
                 // Multi-UID full revision covering all existing UIDs: replace the rendered goal cleanly
                 // (even when the ASR revision changed the leading prefix) while retaining all UIDs.
                 _segments.Clear();
-                _segments.Add(new GoalSegment(cleanIncomingUids[^1], trimmed, speechConfirmed));
+                _segments.Add(new GoalSegment(
+                    null,
+                    trimmed,
+                    speechConfirmed,
+                    isCompositeNamed: true));
                 for (int i = 0; i < cleanIncomingUids.Count; i++)
                 {
                     if (!ContainsOrdinal(_trackedAnonymousUtteranceIds, cleanIncomingUids[i]))
@@ -795,6 +811,7 @@ public sealed class SingleTrackPlan
         string normCurrent = NormalizeForDedup(ActiveGoal);
         if (_segments.Count == 1 &&
             _segments[0].UtteranceId is null &&
+            !_segments[0].IsCompositeNamed &&
             normCurrent.Length > 0 &&
             (string.Equals(normIncoming, normCurrent, StringComparison.Ordinal) ||
              normIncoming.StartsWith(normCurrent, StringComparison.Ordinal)))
@@ -804,6 +821,7 @@ public sealed class SingleTrackPlan
         }
         if (_segments.Count > 0 &&
             _segments[^1].UtteranceId is null &&
+            !_segments[^1].IsCompositeNamed &&
             !_segments[^1].SpeechConfirmed)
         {
             _segments[^1] = new GoalSegment(null, trimmed, confirmed);
