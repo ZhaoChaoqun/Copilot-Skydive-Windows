@@ -987,19 +987,34 @@ internal static class V167VoiceReliabilityTests
                 $"v1.67 R1 P1#5: ServerVad tracks server consumption without letting late ACK clobber next utterance B (zero={zeroAfterServerStop}, emptyDrop={emptyDroppedAfterServerStop}, bPreserved={bPreservedAcrossLateAck}, bCommit={bCommitted})");
         }
 
-        // 5. P2 #6 + P2 #7: Throwing StablePartialReceived in ServerVad never deadlocks _directSendTail, and throwing
-        //    SpeechStopped during short-tail promotion STILL executes residual clear via finally!
+        // 5. P2 #6 + P2 #7 + R2 P2 #5/#6: Throwing StablePartialReceived in ServerVad (genuinely triggered after >160ms
+        //    clock advance!) runs strictly AFTER waiting for Previous so FIFO order holds & never deadlocks _directSendTail;
+        //    throwing SpeechStopped during short-tail promotion STILL clears residual bytes AND finalizes/emits Ready A1!
         {
-            var sentTypes = new List<string>();
+            double svNow = 900.0;
+            var svGate = new ManualResetEventSlim(false);
+            var svFirstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var svOrder = new ConcurrentQueue<string>();
+            int svAppendIdx = 0;
             using var svClient = new PersistentVoiceClient(
                 vadConfiguration: HybridVadConfiguration.Default,
                 turnDetectionMode: AzureTurnDetectionMode.ServerVad,
                 outboundSenderOverride: json =>
                 {
                     using var doc = JsonDocument.Parse(json);
-                    sentTypes.Add(doc.RootElement.GetProperty("type").GetString()!);
+                    string t = doc.RootElement.GetProperty("type").GetString()!;
+                    if (t == "input_audio_buffer.append")
+                    {
+                        int n = Interlocked.Increment(ref svAppendIdx);
+                        if (n == 1)
+                        {
+                            svFirstEntered.TrySetResult();
+                            svGate.Wait(TimeSpan.FromSeconds(5));
+                        }
+                        svOrder.Enqueue($"append_{n}");
+                    }
                 },
-                nowProvider: () => 900.0);
+                nowProvider: () => svNow);
             await svClient.ConnectDirectAsync();
             svClient.HandleServerEventJson("""{"type":"session.updated"}""");
             svClient.HandleServerEventJson("""{"type":"input_audio_buffer.speech_started","item_id":"sv_throw"}""");
@@ -1007,15 +1022,34 @@ internal static class V167VoiceReliabilityTests
             bool threwOnce = false;
             svClient.StablePartialReceived += (_, _, _) =>
             {
-                if (!threwOnce) { threwOnce = true; throw new InvalidOperationException("subscriber boom"); }
+                if (!threwOnce)
+                {
+                    threwOnce = true;
+                    svOrder.Enqueue("stable_throw");
+                    throw new InvalidOperationException("subscriber boom");
+                }
             };
-            // Trigger stability check via silence frame -> subscriber may throw, then subsequent append MUST NOT hang!
-            try { await svClient.AppendAudioPcm16Async(new byte[4800]); } catch (InvalidOperationException) { }
-            await svClient.AppendAudioPcm16Async(MakePcm(100, 0.12)).WaitAsync(TimeSpan.FromSeconds(2));
-            bool p2_6NotDeadlocked = svClient.DirectOutboundAudioBytesForTesting >= 4800;
+            // Hold append #1 open on _directSendTail, advance clock > 200ms so slot #2 triggers StablePartialReceived,
+            // and queue append #3 behind slot #2: slot #2 MUST wait for append #1 BEFORE invoking StablePartialReceived!
+            Task firstAppend = Task.Run(() => svClient.AppendAudioPcm16Async(MakePcm(100, 0.12)));
+            await svFirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            svNow += 0.25;
+            Task secondThrowingSlot = svClient.AppendAudioPcm16Async(new byte[4800]);
+            Task thirdAppend = svClient.AppendAudioPcm16Async(MakePcm(100, 0.12));
+            svGate.Set();
+            await firstAppend.WaitAsync(TimeSpan.FromSeconds(3));
+            bool secondThrew = false;
+            try { await secondThrowingSlot.WaitAsync(TimeSpan.FromSeconds(3)); }
+            catch (InvalidOperationException) { secondThrew = true; }
+            await thirdAppend.WaitAsync(TimeSpan.FromSeconds(3));
+            string[] observedOrder = svOrder.ToArray();
+            bool p2_6StrictFifoAndNoDeadlock = threwOnce && secondThrew &&
+                                              observedOrder.SequenceEqual(["append_1", "stable_throw", "append_2"]) &&
+                                              svClient.DirectOutboundAudioBytesForTesting == 9600;
 
             double now = 950.0;
             var p27Sent = new List<string>();
+            var p27Finals = new List<string>();
             using var chainClient = new PersistentVoiceClient(
                 vadConfiguration: new HybridVadConfiguration
                 {
@@ -1036,6 +1070,7 @@ internal static class V167VoiceReliabilityTests
                     p27Sent.Add(doc.RootElement.GetProperty("type").GetString()!);
                 },
                 nowProvider: () => now);
+            chainClient.CompletedTranscriptReceived += (_, text, _) => p27Finals.Add(text);
             await chainClient.ConnectDirectAsync();
             chainClient.HandleServerEventJson("""{"type":"session.updated"}""");
             byte[] speech40 = MakePcm(40, 0.12);
@@ -1051,12 +1086,188 @@ internal static class V167VoiceReliabilityTests
             bool stopThrew = false;
             try { await chainClient.CommitAudioBufferAsync(); }
             catch (InvalidOperationException) { stopThrew = true; }
-            bool p2_7ClearedDespiteThrow = stopThrew &&
+            bool p2_7ClearedAndConverged = stopThrew &&
                                            p27Sent.Contains("input_audio_buffer.clear") &&
-                                           chainClient.DirectOutboundAudioBytesForTesting == 0;
+                                           chainClient.DirectOutboundAudioBytesForTesting == 0 &&
+                                           !chainClient.HasActiveContinuationStateForTesting &&
+                                           p27Finals.SequenceEqual(["prefix"]);
 
-            check(p2_6NotDeadlocked && p2_7ClearedDespiteThrow,
-                $"v1.67 R1 P2#6/#7: Subscriber exceptions never deadlock ServerVad send tail or skip residual clear (p2_6={p2_6NotDeadlocked}, p2_7={p2_7ClearedDespiteThrow})");
+            check(p2_6StrictFifoAndNoDeadlock && p2_7ClearedAndConverged,
+                $"v1.67 R1/R2 P2#5/#6: Subscriber exceptions preserve ServerVad FIFO order, clear residual audio, and converge Ready chain without stranding (p2_6={p2_6StrictFifoAndNoDeadlock}, p2_7={p2_7ClearedAndConverged})");
+        }
+
+        // 6. R2 P1 #1 + P1 #2: Delayed ServerVad input_audio_buffer.cleared ACK cannot zero B's bytes or clear B's dirty
+        //    flag, and speech_stopped arriving DURING an in-flight append does not let that append add consumed bytes back!
+        {
+            bool failClear = false;
+            bool triggerStopMidAppend = false;
+            PersistentVoiceClient? svRef = null;
+            var sent = new List<string>();
+            using var sv = new PersistentVoiceClient(
+                vadConfiguration: HybridVadConfiguration.Default,
+                turnDetectionMode: AzureTurnDetectionMode.ServerVad,
+                outboundSenderOverride: json =>
+                {
+                    using var doc = JsonDocument.Parse(json);
+                    string type = doc.RootElement.GetProperty("type").GetString()!;
+                    if (failClear && type == "input_audio_buffer.clear")
+                        throw new InvalidOperationException("clear fail on B");
+                    sent.Add(type);
+                    if (triggerStopMidAppend && type == "input_audio_buffer.append")
+                    {
+                        triggerStopMidAppend = false;
+                        svRef!.HandleServerEventJson("""{"type":"input_audio_buffer.speech_stopped","item_id":"sv_mid"}""");
+                    }
+                });
+            svRef = sv;
+            await sv.ConnectDirectAsync();
+            sv.HandleServerEventJson("""{"type":"session.updated"}""");
+
+            // P1 #1: Clear A succeeds, then B appends 4800 B -> delayed cleared ACK from A MUST NOT zero B!
+            await sv.AppendAudioPcm16Async(MakePcm(100, 0.12));
+            await sv.ClearAudioBufferAsync();
+            await sv.AppendAudioPcm16Async(MakePcm(100, 0.12));
+            sv.HandleServerEventJson("""{"type":"input_audio_buffer.cleared"}""");
+            bool bBytesIntact = sv.DirectOutboundAudioBytesForTesting == 4800;
+
+            // Even if B fails a clear (dirty=true), delayed cleared ACK from A MUST NOT clear B's dirty fence!
+            failClear = true;
+            try { await sv.ClearAudioBufferAsync(); } catch (InvalidOperationException) { }
+            sv.HandleServerEventJson("""{"type":"input_audio_buffer.cleared"}""");
+            bool bStillDirty = sv.IsDirectBufferDirtyForTesting && sv.DirectOutboundAudioBytesForTesting == 4800;
+
+            failClear = false;
+            await sv.ClearAudioBufferAsync();
+
+            // P1 #2: speech_stopped arrives synchronously mid-append -> returning append MUST NOT add consumed bytes back!
+            sent.Clear();
+            triggerStopMidAppend = true;
+            await sv.AppendAudioPcm16Async(MakePcm(120, 0.12));
+            bool zeroAfterMidStop = sv.DirectOutboundAudioBytesForTesting == 0;
+            await sv.CommitAudioBufferAsync();
+            bool emptyRejectedAfterMidStop = !sent.Contains("input_audio_buffer.commit");
+
+            check(bBytesIntact && bStillDirty && zeroAfterMidStop && emptyRejectedAfterMidStop,
+                $"v1.67 R2 P1#1/#2: Delayed cleared ACK preserves B bytes/dirty fence and mid-append speech_stopped epoch prevents consumed bytes from returning (bBytes={bBytesIntact}, bDirty={bStillDirty}, zeroMid={zeroAfterMidStop}, emptyRej={emptyRejectedAfterMidStop})");
+        }
+
+        // 7. R2 P1 #3 + P1 #4:
+        //    (a) Concurrent Flush finalizing chain while short A2 is queued preserves Finalized across ClearAudioBufferAsync!
+        //    (b) Short A2 whose clear fails while queued A3 + Commit were preallocated prunes unsent A3 BEFORE promoting
+        //        Ready A1 so A1 delivers cleanly and A3's PrefixAborted cleanup cannot delete A1!
+        {
+            double now = 1000.0;
+            var gate = new ManualResetEventSlim(false);
+            var holdOnA2Append = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool armHold = false;
+            var finals = new List<string>();
+
+            using var client = new PersistentVoiceClient(
+                vadConfiguration: new HybridVadConfiguration
+                {
+                    SpeechStartThreshold = 0.015,
+                    SpeechStopThreshold = 0.008,
+                    MinOnsetFrames = 1,
+                    MinSpeechMs = 20,
+                    SilenceDurationMs = 120,
+                    SmartTurnProbeSilenceMs = 20,
+                    SmartTurnTentativeCommitMs = 40,
+                    SmartTurnMaxSilenceMs = 120
+                },
+                turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
+                turnPredictor: new ConstantPredictor(0.10f),
+                outboundSenderOverride: json =>
+                {
+                    if (armHold && json.Contains("input_audio_buffer.append", StringComparison.Ordinal))
+                    {
+                        armHold = false;
+                        holdOnA2Append.TrySetResult();
+                        gate.Wait(TimeSpan.FromSeconds(5));
+                    }
+                },
+                nowProvider: () => now);
+            client.CompletedTranscriptReceived += (_, text, _) => finals.Add(text);
+            await client.ConnectDirectAsync();
+            client.HandleServerEventJson("""{"type":"session.updated"}""");
+
+            byte[] speech20 = MakePcm(20, 0.12);
+            byte[] silence20 = new byte[speech20.Length];
+            // Commit A1 (keep Pending so ClearAudioBufferAsync would kill it if Phase regressed to TentativeGuarded!)
+            for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech20); now += 0.02; }
+            for (int i = 0; i < 2; i++) { await client.AppendAudioPcm16Async(silence20); now += 0.02; }
+            client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"r2_p13_a1"}""");
+
+            // Hold A2's speech append on _directSendTail while short A2 tentative + Flush (which sets Finalized!) queue behind it!
+            armHold = true;
+            Task a2Speech = Task.Run(() => client.AppendAudioPcm16Async(speech20));
+            await holdOnA2Append.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Task a2Sil1 = client.AppendAudioPcm16Async(silence20);
+            Task a2Sil2 = client.AppendAudioPcm16Async(silence20); // short 2nd tentative A2 (2880 B)
+            Task flushAfterA2 = client.FlushTurnIfSpeakingAsync(); // sets Phase = Finalized!
+            // Release A2 -> A2 drops short, preserves Phase = Finalized; race ClearAudioBufferAsync right after!
+            gate.Set();
+            await Task.WhenAll(a2Speech, a2Sil1, a2Sil2, flushAfterA2).WaitAsync(TimeSpan.FromSeconds(5));
+            await client.ClearAudioBufferAsync();
+            client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"r2_p13_a1","transcript":"finalized survived clear"}""");
+            bool r2P1_3Ok = finals.SequenceEqual(["finalized survived clear"]);
+
+            // (b) R2 P1 #4: A1 is Ready; short A2 tentative enters residual clear which blocks while A3 + Commit preallocate,
+            //     then clear throws -> A3 pruned BEFORE promotion -> Ready A1 delivers cleanly!
+            var clearGate = new ManualResetEventSlim(false);
+            var enteredA2Clear = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool failOnClear = false;
+            var p14Finals = new List<string>();
+            using var c4 = new PersistentVoiceClient(
+                vadConfiguration: new HybridVadConfiguration
+                {
+                    SpeechStartThreshold = 0.015,
+                    SpeechStopThreshold = 0.008,
+                    MinOnsetFrames = 1,
+                    MinSpeechMs = 20,
+                    SilenceDurationMs = 120,
+                    SmartTurnProbeSilenceMs = 20,
+                    SmartTurnTentativeCommitMs = 40,
+                    SmartTurnMaxSilenceMs = 120
+                },
+                turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
+                turnPredictor: new ConstantPredictor(0.10f),
+                outboundSenderOverride: json =>
+                {
+                    if (failOnClear && json.Contains("input_audio_buffer.clear", StringComparison.Ordinal))
+                    {
+                        failOnClear = false;
+                        enteredA2Clear.TrySetResult();
+                        clearGate.Wait(TimeSpan.FromSeconds(5));
+                        throw new InvalidOperationException("a2 residual clear failed after A3 queued");
+                    }
+                },
+                nowProvider: () => now);
+            c4.CompletedTranscriptReceived += (_, text, _) => p14Finals.Add(text);
+            await c4.ConnectDirectAsync();
+            c4.HandleServerEventJson("""{"type":"session.updated"}""");
+
+            for (int i = 0; i < 6; i++) { await c4.AppendAudioPcm16Async(speech20); now += 0.02; }
+            for (int i = 0; i < 2; i++) { await c4.AppendAudioPcm16Async(silence20); now += 0.02; }
+            c4.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"r2_p14_a1"}""");
+            c4.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"r2_p14_a1","transcript":"ready a1 saved"}""");
+
+            // Feed short A2 (2880 B) where residual clear blocks on background thread
+            await c4.AppendAudioPcm16Async(speech20); now += 0.02;
+            await c4.AppendAudioPcm16Async(silence20); now += 0.02;
+            failOnClear = true;
+            Task a2ClearTrigger = Task.Run(() => c4.AppendAudioPcm16Async(silence20));
+            await enteredA2Clear.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+            // While A2's clear is blocked, queue A3 + Commit so an unsent Pending A3 sits in chain.Segments!
+            Task a3Speech = c4.AppendAudioPcm16Async(speech20);
+            Task a3Commit = c4.CommitAudioBufferAsync();
+
+            clearGate.Set();
+            await Task.WhenAll(a2ClearTrigger, a3Speech, a3Commit).WaitAsync(TimeSpan.FromSeconds(5));
+            bool r2P1_4Ok = p14Finals.SequenceEqual(["ready a1 saved"]) && !c4.HasActiveContinuationStateForTesting;
+
+            check(r2P1_3Ok && r2P1_4Ok,
+                $"v1.67 R2 P1#3/#4: Short A2 drop preserves Finalized phase across Clear and prunes queued unsent A3 before promoting Ready A1 on clear failure (p1_3={r2P1_3Ok}, p1_4={r2P1_4Ok})");
         }
     }
 }

@@ -241,6 +241,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private DirectCapture? _activeDirectCapture;
     private DirectCapture? _clippedPrefix;
     private int _directOutboundAudioBytes;
+    private ulong _directBufferResetEpoch;
     private ulong? _directDirtyBufferGeneration;
     private int _serverVadConsumedBySpeechStoppedCount;
     private string? _lastCommittedItemId;
@@ -1346,9 +1347,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 }
                 try
                 {
+                    await serverSlot.Value.Previous.ConfigureAwait(false);
                     if (stableToEmit is { } st && Volatile.Read(ref _stopped) == 0)
                         StablePartialReceived?.Invoke(st.Text, st.ItemId, st.Metrics);
-                    await serverSlot.Value.Previous.ConfigureAwait(false);
                     bool stillValid;
                     lock (_stateLock)
                         stillValid = _connectionGeneration == startGen &&
@@ -3118,9 +3119,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 _serverVadSpeechActive = false;
                 if (_turnDetectionMode == AzureTurnDetectionMode.ServerVad)
                 {
-                    // P1 #5: Track exact server-VAD consumption boundary so subsequent empty/short commits
-                    // cannot reuse consumed bytes while late committed ACKs never clobber a newer utterance!
-                    _directOutboundAudioBytes = 0;
+                    // P1 #5 + R2 P1 #2: Advance _directBufferResetEpoch at the exact server-VAD consumption
+                    // boundary so in-flight appends never add consumed bytes back and late ACKs never clobber B!
+                    ResetDirectBufferBytesLocked(resetServerVadStopCount: false);
                     _serverVadConsumedBySpeechStoppedCount++;
                 }
                 string? canonicalUid = _activeDirectCapture?.Uid;
@@ -3225,19 +3226,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             lock (_stateLock)
             {
-                if (!IsEventGenerationStaleLocked(eventGeneration))
-                {
-                    if (_turnDetectionMode == AzureTurnDetectionMode.ServerVad)
-                    {
-                        _directOutboundAudioBytes = 0;
-                        _serverVadConsumedBySpeechStoppedCount = 0;
-                        if (_directDirtyBufferGeneration == _connectionGeneration)
-                            _directDirtyBufferGeneration = null;
-                    }
-                    if (eventGeneration.HasValue &&
-                        _activeOutbox?.PendingClear is { Sent: true } clear && clear.Generation == _socketGeneration)
-                        clear.Acknowledged.TrySetResult();
-                }
+                if (eventGeneration.HasValue && !IsEventGenerationStaleLocked(eventGeneration) &&
+                    _activeOutbox?.PendingClear is { Sent: true } clear && clear.Generation == _socketGeneration)
+                    clear.Acknowledged.TrySetResult();
             }
             return false;
         }
@@ -3262,7 +3253,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     if (_serverVadConsumedBySpeechStoppedCount > 0)
                         _serverVadConsumedBySpeechStoppedCount--;
                     else if (boundContext is null)
-                        _directOutboundAudioBytes = 0;
+                        ResetDirectBufferBytesLocked();
                 }
 
                 if (Volatile.Read(ref _running) != 0 && _outboundSenderOverride is null && !IsHybridPredictorLiveMode)
@@ -3983,9 +3974,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 _activeOutbox?.PendingClear?.Acknowledged.TrySetCanceled();
                 _socketGeneration++;
                 _activeConnectionGeneration = null;
-                _directOutboundAudioBytes = 0;
-                _directDirtyBufferGeneration = null;
-                _serverVadConsumedBySpeechStoppedCount = 0;
+                ResetDirectBufferBytesLocked(clearDirty: true);
                 shouldDispose = true;
 
                 // Fail/settle any utterances that were in-flight on this closed socket so nothing hangs
@@ -4462,13 +4451,21 @@ public sealed partial class PersistentVoiceClient : IDisposable
         eventGeneration is { } evGen &&
         (_activeConnectionGeneration is null || evGen != _activeConnectionGeneration.Value);
 
+    private void ResetDirectBufferBytesLocked(bool clearDirty = false, bool resetServerVadStopCount = true)
+    {
+        _directOutboundAudioBytes = 0;
+        unchecked { _directBufferResetEpoch++; }
+        if (resetServerVadStopCount)
+            _serverVadConsumedBySpeechStoppedCount = 0;
+        if (clearDirty)
+            _directDirtyBufferGeneration = null;
+    }
+
     private ulong AllocateConnectionGenerationLocked()
     {
         unchecked { _connectionGeneration++; }
         _activeConnectionGeneration = _connectionGeneration;
-        _directOutboundAudioBytes = 0;
-        _directDirtyBufferGeneration = null;
-        _serverVadConsumedBySpeechStoppedCount = 0;
+        ResetDirectBufferBytesLocked(clearDirty: true);
         return _connectionGeneration;
     }
 
@@ -5743,12 +5740,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 lock (_stateLock)
                 {
                     if (_connectionGeneration == expectedGeneration)
-                    {
-                        _directOutboundAudioBytes = 0;
-                        _serverVadConsumedBySpeechStoppedCount = 0;
-                        if (_directDirtyBufferGeneration == expectedGeneration)
-                            _directDirtyBufferGeneration = null;
-                    }
+                        ResetDirectBufferBytesLocked(clearDirty: _directDirtyBufferGeneration == expectedGeneration);
                 }
             }
         }
@@ -5802,12 +5794,15 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private async Task SendAudioAppendDirectAsync(byte[] pcmBytes, CancellationToken ct, ulong? expectedGeneration = null,
         ManualBatch? manual = null)
     {
-        if (manual is null && expectedGeneration is { } checkGen)
+        ulong bufferEpochBeforeSend = 0;
+        if (manual is null)
         {
             lock (_stateLock)
             {
-                if (_connectionGeneration != checkGen || IsDirectBufferDirtyLocked(checkGen))
+                if (expectedGeneration is { } checkGen &&
+                    (_connectionGeneration != checkGen || IsDirectBufferDirtyLocked(checkGen)))
                     return;
+                bufferEpochBeforeSend = _directBufferResetEpoch;
             }
         }
 
@@ -5821,7 +5816,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             lock (_stateLock)
             {
-                if (expectedGeneration is null || _connectionGeneration == expectedGeneration.Value)
+                if ((expectedGeneration is null || _connectionGeneration == expectedGeneration.Value) &&
+                    _directBufferResetEpoch == bufferEpochBeforeSend)
                 {
                     long updated = (long)_directOutboundAudioBytes + pcmBytes.Length;
                     _directOutboundAudioBytes = updated > int.MaxValue ? int.MaxValue : (int)updated;
@@ -5953,10 +5949,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             lock (_stateLock)
             {
                 if (_connectionGeneration == expectedGeneration)
-                {
-                    _directOutboundAudioBytes = 0;
-                    _serverVadConsumedBySpeechStoppedCount = 0;
-                }
+                    ResetDirectBufferBytesLocked();
             }
         }
 

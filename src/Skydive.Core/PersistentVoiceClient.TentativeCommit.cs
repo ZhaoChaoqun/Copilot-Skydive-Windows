@@ -726,47 +726,54 @@ public sealed partial class PersistentVoiceClient
         if (dispatch.TelemetryFields is not null)
             _telemetry.RecordEvent("smart_turn.tentative_promoted", 0, dispatch.TelemetryFields);
 
-        if (Volatile.Read(ref _stopped) == 0 && Volatile.Read(ref _disposed) == 0)
+        try
         {
-            if (dispatch.Metrics is not null)
+            if (Volatile.Read(ref _stopped) == 0 && Volatile.Read(ref _disposed) == 0)
             {
-                LogUtteranceMetrics(dispatch.Metrics, dispatch.EndpointLatencyMs, dispatch.SmartTurnProbe, dispatch.StoppedUtteranceId);
-                UtteranceMetricsCommitted?.Invoke(dispatch.Metrics);
-            }
-            SpeechStoppedWithContext?.Invoke(
-                dispatch.StoppedUtteranceId,
-                dispatch.StoppedPartial,
-                dispatch.EndpointLatencyMs,
-                dispatch.Metrics,
-                dispatch.SmartTurnProbe);
-            SpeechStopped?.Invoke(dispatch.EndpointLatencyMs, dispatch.Metrics, dispatch.SmartTurnProbe);
-        }
-
-        ChainTerminalEmission? terminalToEmit = null;
-        List<(string Uid, SpeechDiscardReason Reason)>? discards = null;
-        bool shouldIsolateDormancy = false;
-
-        lock (_stateLock)
-        {
-            int idx = FindChainIndexByIdLocked(dispatch.ChainId, dispatch.ExpectedGeneration);
-            if (idx >= 0)
-            {
-                var chain = _continuationChains[idx];
-                chain.SpeechStoppedDispatched = true;
-                if (chain.AllSegmentsResolved && !chain.TerminalEmitted)
+                if (dispatch.Metrics is not null)
                 {
-                    _continuationChains.RemoveAt(idx);
-                    terminalToEmit = BuildTerminalEmissionLocked(chain, emitSpeechStoppedFirst: false, ref discards);
+                    LogUtteranceMetrics(dispatch.Metrics, dispatch.EndpointLatencyMs, dispatch.SmartTurnProbe, dispatch.StoppedUtteranceId);
+                    UtteranceMetricsCommitted?.Invoke(dispatch.Metrics);
                 }
+                SpeechStoppedWithContext?.Invoke(
+                    dispatch.StoppedUtteranceId,
+                    dispatch.StoppedPartial,
+                    dispatch.EndpointLatencyMs,
+                    dispatch.Metrics,
+                    dispatch.SmartTurnProbe);
+                SpeechStopped?.Invoke(dispatch.EndpointLatencyMs, dispatch.Metrics, dispatch.SmartTurnProbe);
             }
-            shouldIsolateDormancy = ShouldIsolateTaintedGenerationIntoDormancyLocked();
         }
+        finally
+        {
+            // R2 P2 #6: Even if a SpeechStopped subscriber throws, always finalize SpeechStoppedDispatched and
+            // converge any already-resolved chain so PromotionPrepared=true can never strand a chain permanently!
+            ChainTerminalEmission? terminalToEmit = null;
+            List<(string Uid, SpeechDiscardReason Reason)>? discards = null;
+            bool shouldIsolateDormancy = false;
 
-        EmitDiscards(discards);
-        if (terminalToEmit is { } terminal)
-            EmitChainTerminalOutcome(terminal);
-        if (shouldIsolateDormancy)
-            TriggerTaintedGenerationDormancyIsolation();
+            lock (_stateLock)
+            {
+                int idx = FindChainIndexByIdLocked(dispatch.ChainId, dispatch.ExpectedGeneration);
+                if (idx >= 0)
+                {
+                    var chain = _continuationChains[idx];
+                    chain.SpeechStoppedDispatched = true;
+                    if (chain.AllSegmentsResolved && !chain.TerminalEmitted)
+                    {
+                        _continuationChains.RemoveAt(idx);
+                        terminalToEmit = BuildTerminalEmissionLocked(chain, emitSpeechStoppedFirst: false, ref discards);
+                    }
+                }
+                shouldIsolateDormancy = ShouldIsolateTaintedGenerationIntoDormancyLocked();
+            }
+
+            EmitDiscards(discards);
+            if (terminalToEmit is { } terminal)
+                EmitChainTerminalOutcome(terminal);
+            if (shouldIsolateDormancy)
+                TriggerTaintedGenerationDormancyIsolation();
+        }
     }
 
     /// <summary>
@@ -1234,7 +1241,9 @@ public sealed partial class PersistentVoiceClient
                     chain.RemovePendingSlotToken(slotToken);
                     if (previousMetadata is { } prev)
                         chain.RestoreTentativeMetadata(prev);
-                    chain.Phase = ContinuationChainPhase.TentativeGuarded;
+                    // R2 P1 #3: Never downgrade an already Finalized/PromotingAfterNoiseClear chain back to TentativeGuarded!
+                    if (chain.Phase == ContinuationChainPhase.SpeakingNextSegment)
+                        chain.Phase = ContinuationChainPhase.TentativeGuarded;
                 }
                 else
                 {
@@ -1261,7 +1270,8 @@ public sealed partial class PersistentVoiceClient
                     chain.RemovePendingSlotToken(slotToken);
                     if (previousMetadata is { } prev)
                         chain.RestoreTentativeMetadata(prev);
-                    chain.Phase = ContinuationChainPhase.TentativeGuarded;
+                    if (chain.Phase == ContinuationChainPhase.SpeakingNextSegment)
+                        chain.Phase = ContinuationChainPhase.TentativeGuarded;
                     retainedPrefixGuardAfterShortDrop = true;
                 }
                 else
@@ -1315,17 +1325,24 @@ public sealed partial class PersistentVoiceClient
                         lock (_stateLock)
                         {
                             int idx = FindChainIndexByIdLocked(chainId, commitGen);
-                            if (idx >= 0 && _continuationChains[idx].Segments.Count > 0)
+                            if (idx >= 0)
                             {
                                 var c = _continuationChains[idx];
+                                // R2 P1 #4: Prune any unsent preallocated trailing segments (e.g. A3 queued behind this
+                                // held _directSendTail slot) BEFORE promoting committed prefix A1 so Ready A1 converges
+                                // immediately and A3's PrefixAborted cleanup cannot delete A1!
+                                c.Segments.RemoveAll(seg => seg.IsPending && !_pendingCommitSlots.Any(s => s.Token == seg.SlotToken));
                                 AbortActiveCaptureOnPrefixLossLocked(c, commitGen);
-                                fallbackPromo = PrepareChainPromotionLocked(
-                                    idx,
-                                    endpointLatencyMs: null,
-                                    fallbackMetrics: null,
-                                    smartTurnProbe: null,
-                                    promotionReason: "continuation_short_tail_dropped",
-                                    now: _nowProvider());
+                                if (c.Segments.Count > 0)
+                                {
+                                    fallbackPromo = PrepareChainPromotionLocked(
+                                        idx,
+                                        endpointLatencyMs: null,
+                                        fallbackMetrics: null,
+                                        smartTurnProbe: null,
+                                        promotionReason: "continuation_short_tail_dropped",
+                                        now: _nowProvider());
+                                }
                             }
                         }
                         if (fallbackPromo is { } fp)
@@ -1382,10 +1399,7 @@ public sealed partial class PersistentVoiceClient
         lock (_stateLock)
         {
             if (_connectionGeneration == commitGen)
-            {
-                _directOutboundAudioBytes = 0;
-                _serverVadConsumedBySpeechStoppedCount = 0;
-            }
+                ResetDirectBufferBytesLocked();
             StartPendingCommitSlotDeadlineLocked(slotToken);
         }
     }
@@ -1570,10 +1584,7 @@ public sealed partial class PersistentVoiceClient
         lock (_stateLock)
         {
             if (_connectionGeneration == commitGen)
-            {
-                _directOutboundAudioBytes = 0;
-                _serverVadConsumedBySpeechStoppedCount = 0;
-            }
+                ResetDirectBufferBytesLocked();
             StartPendingCommitSlotDeadlineLocked(slotToken);
             int idx = FindChainIndexByIdLocked(chainId, commitGen);
             if (idx >= 0)
