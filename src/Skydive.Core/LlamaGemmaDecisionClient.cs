@@ -102,7 +102,10 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
         public string Reason { get; } = reason;
     }
 
-    private sealed record SetupData(int YesTokenId, int NoTokenId, string StartPrefix, string StartSuffix, string CancelPrefix, string CancelSuffix);
+    private sealed record SetupData(Guid SetupId, int YesTokenId, int NoTokenId, string StartPrefix, string StartSuffix, string CancelPrefix, string CancelSuffix);
+
+    private string? _observedModelId;
+    private Guid _observedModelSetupId;
 
     private sealed class WarmUpFlight(Guid id, CancellationTokenSource cts)
     {
@@ -541,6 +544,8 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
                 throw new LocalProtocolException("invalid_local_completion");
             }
 
+            EnsureCompletionModelMatchesSetup(doc.RootElement, setup.SetupId);
+
             double sameProb = Math.Clamp(yesProb / (yesProb + noProb), 0.0, 1.0);
             return sameProb >= HandoffCompatibilityThreshold
                 ? LocalHandoffVerdict.Compatible(sameProb)
@@ -613,6 +618,8 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
                 throw new LocalProtocolException("invalid_local_completion");
             }
 
+            EnsureCompletionModelMatchesSetup(doc.RootElement, setup.SetupId);
+
             lock (_gate)
             {
                 if (!forWarmUp || (_warmUpFlight is { } active && active.Id == warmUpFlightId))
@@ -629,15 +636,53 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
             bool isCancel = ex is OperationCanceledException || ct.IsCancellationRequested;
             if (!forWarmUp && !isCancel)
             {
-                lock (_gate)
-                {
-                    _warmedSlots.Remove(slot);
-                    _setupTask = null;
-                    _handoffTemplateTask = null;
-                }
+                InvalidateCachedStateLocked();
             }
             throw;
         }
+    }
+
+    private void EnsureCompletionModelMatchesSetup(JsonElement root, Guid setupId)
+    {
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("model", out var modelEl) ||
+            modelEl.ValueKind != JsonValueKind.String)
+        {
+            return;
+        }
+        string? model = modelEl.GetString();
+        if (string.IsNullOrWhiteSpace(model))
+            return;
+
+        lock (_gate)
+        {
+            if (_observedModelSetupId != setupId || _observedModelId is null)
+            {
+                _observedModelSetupId = setupId;
+                _observedModelId = model;
+                return;
+            }
+            if (!string.Equals(_observedModelId, model, StringComparison.Ordinal))
+            {
+                InvalidateCachedStateUnsafe();
+                throw new LocalProtocolException("invalid_local_completion");
+            }
+        }
+    }
+
+    private void InvalidateCachedStateLocked()
+    {
+        lock (_gate)
+            InvalidateCachedStateUnsafe();
+    }
+
+    private void InvalidateCachedStateUnsafe()
+    {
+        _warmedSlots.Clear();
+        _setupTask = null;
+        _handoffTemplateTask = null;
+        _observedModelId = null;
+        _observedModelSetupId = Guid.Empty;
     }
 
     private static bool TryExtractBinaryLabelProbs(
@@ -754,7 +799,7 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
         (string cancelPrefix, string cancelSuffix) = await ApplyAxisTemplateAsync(
             "is_cancel_or_correction", CancelInstructions, CancelTrueCriteria, CancelFalseCriteria, ct).ConfigureAwait(false);
 
-        return new SetupData(yesId, noId, startPrefix, startSuffix, cancelPrefix, cancelSuffix);
+        return new SetupData(Guid.NewGuid(), yesId, noId, startPrefix, startSuffix, cancelPrefix, cancelSuffix);
     }
 
     private async Task<int> TokenizeSingleLabelAsync(string label, CancellationToken ct)

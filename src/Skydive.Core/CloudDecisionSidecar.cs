@@ -583,41 +583,60 @@ public sealed class CloudDecisionSidecar : IDisposable
             return;
         }
 
-        double remainingMs = deadlineMs - _nowMs();
-        if (remainingMs <= 0)
-        {
-            Record(sample, "timeout");
-            return;
-        }
-
         using var liveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<LocalDecisionOutcome> flight;
+        bool timedOutBeforeDispatch = false;
         lock (_gate)
         {
             if (!ReferenceEquals(_latest, sample) || sample.Chain.StoppedMs.HasValue)
                 return;
             double now = _nowMs();
-            PruneExpiredPredecessorsLocked(sample.Chain, now);
-            if (!PredecessorsMatchLocked(sample.Chain, sample.Predecessors))
+            if (now >= deadlineMs)
             {
-                _latest = null;
-                QueueLatestLocked(sample.Chain);
-                return;
+                timedOutBeforeDispatch = true;
+                flight = Task.FromResult(LocalDecisionOutcome.Abstain("timeout"));
             }
-            sample.EvalSeq = ++_evalSequence;
-            sample.DeltaChars = Math.Max(1, Math.Abs(sample.Text.Length - (sample.Chain.LastScored?.Length ?? 0)));
-            sample.SentMs = _lastPostMs = now;
-            sample.Chain.LastScored = sample.Text;
-            _inFlight = sample;
+            else
+            {
+                PruneExpiredPredecessorsLocked(sample.Chain, now);
+                if (!PredecessorsMatchLocked(sample.Chain, sample.Predecessors))
+                {
+                    _latest = null;
+                    QueueLatestLocked(sample.Chain);
+                    return;
+                }
+                sample.EvalSeq = ++_evalSequence;
+                sample.DeltaChars = Math.Max(1, Math.Abs(sample.Text.Length - (sample.Chain.LastScored?.Length ?? 0)));
+                sample.SentMs = _lastPostMs = now;
+                sample.Chain.LastScored = sample.Text;
+                _inFlight = sample;
+                // Initiate flight atomically with _inFlight under _gate (mirroring ScoreAsync's _http.SendAsync),
+                // so Stop() can never salvage an un-dispatched sample or let ClassifyAsync launch after SpeechStopped.
+                flight = predictor.ClassifyAsync(sample.Text, app, "idle", liveCts.Token);
+            }
+        }
+
+        if (timedOutBeforeDispatch)
+        {
+            Record(sample, "timeout");
+            return;
         }
 
         try
         {
-            // Invoke external predictor outside _gate to avoid cross-lock nesting.
-            Task<LocalDecisionOutcome> flight = predictor.ClassifyAsync(sample.Text, app, "idle", liveCts.Token);
             LocalDecisionOutcome outcome;
+            double waitMs = deadlineMs - _nowMs();
+            if (waitMs <= 0)
+            {
+                Record(sample, "timeout");
+                try { liveCts.Cancel(); } catch { }
+                try { _ = await flight.WaitAsync(ct).ConfigureAwait(false); }
+                catch { /* drained or shutdown */ }
+                return;
+            }
             try
             {
-                outcome = await flight.WaitAsync(TimeSpan.FromMilliseconds(remainingMs), ct).ConfigureAwait(false);
+                outcome = await flight.WaitAsync(TimeSpan.FromMilliseconds(waitMs), ct).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -627,6 +646,12 @@ public sealed class CloudDecisionSidecar : IDisposable
                 // releasing _inFlight or allowing DrainAsync to dispatch the next pending sample!
                 try { _ = await flight.WaitAsync(ct).ConfigureAwait(false); }
                 catch { /* drained or shutdown */ }
+                return;
+            }
+
+            if (_nowMs() > deadlineMs)
+            {
+                Record(sample, "timeout");
                 return;
             }
 

@@ -433,6 +433,51 @@ internal static class V171LocalGemmaDecisionTests
             check(firstErr == "cancelled" && recoveredOutcome.HasScores && healthAttempt == 2,
                 $"v1.71 P2#4: faulted shared setup after waiter cancellation self-clears so next caller succeeds immediately (firstErr={firstErr}, ok={recoveredOutcome.HasScores}, attempts={healthAttempt})");
         }
+
+        // R2 #1: Deadline exceeded by the time synchronous/fast inference returns MUST still abstain as timeout!
+        double clockR2 = 0;
+        var stubLate = new StubLocalPredictor(
+            classifyAsync: (_, _, _, _) =>
+            {
+                clockR2 += 900; // inference crossed 850ms monotonic deadline!
+                return Task.FromResult(LocalDecisionOutcome.FromScores(0.95, 0.01));
+            });
+        var telR2 = new RecordingTelemetry();
+        int r2Proposals = 0;
+        using (var sidecarR2 = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telR2,
+            () => "Chrome",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                "SKYDIVE_DECISION_TIMEOUT_MS" => "850",
+                _ => null
+            },
+            nowMs: () => clockR2,
+            localPredictor: stubLate))
+        {
+            sidecarR2!.PlanSuggested += _ => Interlocked.Increment(ref r2Proposals);
+            sidecarR2.Start("u_r2", preempted: false);
+            sidecarR2.Partial("u_r2", "打开计算器");
+            await sidecarR2.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+            bool r2TimedOut = telR2.Events.Any(e => e.Name == "voice.cloud_decision_tick" && Equals(e.Fields["abstain_reason"], "timeout"));
+            check(r2Proposals == 0 && r2TimedOut,
+                $"v1.71 R2: inference crossing shared monotonic deadline abstains as timeout and never dispatches (proposals={r2Proposals}, timedOut={r2TimedOut})");
+        }
+
+        // R2 #2: llama-server restarted with a different model ("model" field changed) rejects stale-template score and re-runs setup on next call!
+        var srvSwap = new FakeLlamaServer { Slot0YesProb = 0.999, Slot1YesProb = 1e-9, ModelName = "gemma-4-E2B-v1.gguf" };
+        using (var swapClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), srvSwap.CreateHandler()))
+        {
+            var r1 = await swapClient.ClassifyAsync("打开浏览器", "Explorer", "idle");
+            srvSwap.ModelName = "gemma-4-E4B-v2.gguf"; // server swapped model silently between turns!
+            var r2 = await swapClient.ClassifyAsync("打开设置", "Explorer", "idle");
+            var r3 = await swapClient.ClassifyAsync("打开记事本", "Explorer", "idle");
+            check(r1.HasScores && !r2.HasScores && r2.AbstainReason == "invalid_local_completion" && r3.HasScores && srvSwap.HealthCalls == 2,
+                $"v1.71 R2: silent llama-server model swap invalidates cached setup/slots and re-runs /health+/tokenize+/apply-template (r1={r1.HasScores}, r2={r2.AbstainReason}, r3={r3.HasScores}, health={srvSwap.HealthCalls})");
+        }
     }
 
     private sealed class StubLocalPredictor(Func<string, string, string, CancellationToken, Task<LocalDecisionOutcome>> classifyAsync) : ILocalDecisionPredictor
@@ -451,6 +496,7 @@ internal static class V171LocalGemmaDecisionTests
         public double Slot0YesProb { get; set; } = 0.999;
         public double Slot1YesProb { get; set; } = 1e-9;
         public double HandoffYesProb { get; set; } = 0.90;
+        public string? ModelName { get; set; }
         public Func<CancellationToken, Task>? OnHealthAsync { get; set; }
         public Func<string, CancellationToken, Task>? OnCompletionAsync { get; set; }
 
@@ -513,10 +559,11 @@ internal static class V171LocalGemmaDecisionTests
 
                         double yes = slot == 0 ? Slot0YesProb : (slot == 1 ? Slot1YesProb : HandoffYesProb);
                         double no = 1.0 - yes;
+                        string modelPart = string.IsNullOrEmpty(ModelName) ? "" : $"\"model\":\"{ModelName}\",";
                         string json = string.Format(
                             System.Globalization.CultureInfo.InvariantCulture,
-                            "{{\"tokens_predicted\":1,\"completion_probabilities\":[{{\"top_probs\":[{{\"id\":101,\"prob\":{0:G17}}},{{\"id\":102,\"prob\":{1:G17}}}]}}]}}",
-                            yes, no);
+                            "{{{2}\"tokens_predicted\":1,\"completion_probabilities\":[{{\"top_probs\":[{{\"id\":101,\"prob\":{0:G17}}},{{\"id\":102,\"prob\":{1:G17}}}]}}]}}",
+                            yes, no, modelPart);
                         return JsonOk(json);
                     }
 
