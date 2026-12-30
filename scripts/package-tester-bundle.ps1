@@ -306,6 +306,10 @@ foreach ($rid in $Runtimes) {
     Copy-Item -Path $exeSrc -Destination (Join-Path $stageDir 'Skydive.Windows.exe') -Force
     [System.IO.File]::WriteAllText((Join-Path $stageDir '.env'), $dotEnvContent, $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $stageDir 'README-体验指南.txt'), $readmeContent, $utf8NoBom)
+    $scriptsOutDir = Join-Path $stageDir 'scripts'
+    New-Item -ItemType Directory -Force -Path $scriptsOutDir | Out-Null
+    Copy-Item -Path (Join-Path $repoRoot 'scripts\start-local-gemma-decision.ps1') -Destination (Join-Path $scriptsOutDir 'start-local-gemma-decision.ps1') -Force
+    Copy-Item -Path (Join-Path $repoRoot 'scripts\fetch-speaker-embedding-model.ps1') -Destination (Join-Path $scriptsOutDir 'fetch-speaker-embedding-model.ps1') -Force
 
     # Use ZipFile.CreateFromDirectory directly so dotfiles (`.env`) are ALWAYS preserved cleanly.
     [System.IO.Compression.ZipFile]::CreateFromDirectory(

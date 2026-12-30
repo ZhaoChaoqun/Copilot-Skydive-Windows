@@ -2660,6 +2660,216 @@ internal static class DesktopAgentChecks
         await RunV162TrayVoiceModesAndTapChecksAsync(ct);
         RunV164FocusDispositionWindowsChecks();
         await RunV180PermissionsOnboardingAndLocalAccessChecksAsync(ct);
+        await RunV181OnnxSpeakerEmbeddingBackendChecksAsync(ct);
+    }
+
+    private static async Task RunV181OnnxSpeakerEmbeddingBackendChecksAsync(CancellationToken ct)
+    {
+        // 1. Safe degradation when no model exists in candidate directories (0 exceptions, IsAvailable == false)
+        string emptyDir = Path.Combine(Path.GetTempPath(), $"skydive-v181-empty-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(emptyDir);
+        try
+        {
+            using var missingBackend = OnnxSpeakerEmbeddingBackend.CreateFromFileForTesting(
+                Path.Combine(emptyDir, SpeakerEmbeddingMath.CanonicalOnnxModelFileName),
+                expectedSha256: SpeakerEmbeddingMath.CanonicalOnnxModelSha256);
+            bool degradesCleanly = !missingBackend.IsAvailable && missingBackend.ExtractEmbedding(new float[9600]) is null;
+            Check(degradesCleanly,
+                "v1.81 #136: OnnxSpeakerEmbeddingBackend degrades silently when canonical ONNX model is absent");
+        }
+        finally
+        {
+            try { Directory.Delete(emptyDir, recursive: true); } catch { }
+        }
+
+        // 2. Live System32 inbox onnxruntime.dll end-to-end test using a minimal valid input-dependent ONNX protobuf
+        //    graph: feats[1, T, 80] -> ReduceMean(axis=1, keepdims=0) -> [1, 80] -> MatMul(W[80, 192]) -> embedding[1, 192]!
+        string inboxDll = Path.Combine(Environment.SystemDirectory, "onnxruntime.dll");
+        if (!File.Exists(inboxDll))
+        {
+            Console.WriteLine("v1.81 #136: System32 onnxruntime.dll not present on this host; skipping live ORT probe.");
+            return;
+        }
+
+        byte[] validCamppGraph = BuildMinimalCamppCompatibleOnnxProtobuf(inputMelDim: 80, outputEmbDim: 192);
+        byte[] badDimGraph = BuildMinimalCamppCompatibleOnnxProtobuf(inputMelDim: 80, outputEmbDim: 64);
+
+        // (a) Invalid output dimension (64 != 192) MUST be rejected by metadata validator!
+        using var badBackend = OnnxSpeakerEmbeddingBackend.CreateFromModelBytesForTesting(badDimGraph);
+        bool badModelRejected = !badBackend.IsAvailable;
+
+        // (b) Tampered SHA-256 on disk MUST be rejected before creating OrtSession!
+        string tempModelPath = Path.Combine(Path.GetTempPath(), $"skydive-v181-tamper-{Guid.NewGuid():N}.onnx");
+        bool tamperedRejected;
+        try
+        {
+            await File.WriteAllBytesAsync(tempModelPath, validCamppGraph, ct);
+            using var tamperBackend = OnnxSpeakerEmbeddingBackend.CreateFromFileForTesting(
+                tempModelPath, expectedSha256: new string('f', 64));
+            tamperedRejected = !tamperBackend.IsAvailable;
+        }
+        finally
+        {
+            try { if (File.Exists(tempModelPath)) File.Delete(tempModelPath); } catch { }
+        }
+
+        // (c) Valid input-dependent [1, T, 80] -> [1, 192] model runs LIVE through System32 onnxruntime.dll!
+        using var liveBackend = OnnxSpeakerEmbeddingBackend.CreateFromModelBytesForTesting(validCamppGraph);
+        bool loadedLive = liveBackend.IsAvailable && !string.IsNullOrWhiteSpace(liveBackend.LoadedRuntimeVersion);
+
+        var waveLow = new float[16_000];  // 1.0 s @ 300 Hz
+        var waveHigh = new float[16_000]; // 1.0 s @ 3400 Hz
+        for (int i = 0; i < waveLow.Length; i++)
+        {
+            waveLow[i] = (float)(0.5 * Math.Sin(2.0 * Math.PI * 300.0 * i / 16_000.0));
+            waveHigh[i] = (float)(0.5 * Math.Sin(2.0 * Math.PI * 3400.0 * i / 16_000.0));
+        }
+
+        var engine = new SpeakerEmbeddingEngine(liveBackend);
+        float[]? embLow1 = engine.ExtractEmbedding(waveLow);
+        float[]? embLow2 = engine.ExtractEmbedding(waveLow);
+        float[]? embHigh = engine.ExtractEmbedding(waveHigh);
+
+        float sameCos = embLow1 is not null && embLow2 is not null
+            ? SpeakerEmbeddingMath.CosineSimilarity(embLow1, embLow2)
+            : 0f;
+        float diffCos = embLow1 is not null && embHigh is not null
+            ? SpeakerEmbeddingMath.CosineSimilarity(embLow1, embHigh)
+            : 1f;
+        bool unitNorm = embLow1 is { Length: 192 } &&
+                        Math.Abs(Math.Sqrt(embLow1.Sum(x => (double)x * x)) - 1.0) < 1e-4;
+        bool inferenceDistinct = sameCos > 0.9999f && diffCos < 0.95f && unitNorm;
+
+        // (d) Concurrent inference + Dispose() ref-count barrier stress test (ZERO UAF, ZERO crash, idempotent Dispose!)
+        using var stressBackend = OnnxSpeakerEmbeddingBackend.CreateFromModelBytesForTesting(validCamppGraph);
+        var workers = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
+        {
+            for (int iter = 0; iter < 12; iter++)
+                stressBackend.ExtractEmbedding(waveLow);
+        }, CancellationToken.None)).ToArray();
+        await Task.Delay(5, ct);
+        stressBackend.Dispose();
+        stressBackend.Dispose(); // Idempotent double-Dispose check!
+        await Task.WhenAll(workers);
+        bool disposedCleanly = !stressBackend.IsAvailable && stressBackend.ExtractEmbedding(waveLow) is null;
+
+        Check(
+            badModelRejected && tamperedRejected && loadedLive && inferenceDistinct && disposedCleanly,
+            $"v1.81 #136/#143: live System32 onnxruntime.dll ({liveBackend.LoadedRuntimeVersion}, err={liveBackend.LastInitErrorForTesting}) inference (sameCos={sameCos:F4}, diffCos={diffCos:F4}, unitNorm={unitNorm}), badDimRejected={badModelRejected}, shaRejected={tamperedRejected}, concurrentDisposeSafe={disposedCleanly}");
+    }
+
+    /// <summary>
+    /// Builds a minimal valid ONNX v7 / opset-13 protobuf graph in memory (no NuGet/external tools):
+    /// <c>feats[1, T, inputMelDim] -&gt; ReduceMean(axes=[1], keepdims=0) -&gt; [1, inputMelDim] -&gt; MatMul(W) -&gt; embedding[1, outputEmbDim]</c>.
+    /// </summary>
+    private static byte[] BuildMinimalCamppCompatibleOnnxProtobuf(int inputMelDim, int outputEmbDim)
+    {
+        static void WriteVarint(MemoryStream ms, ulong v)
+        {
+            while (v >= 0x80)
+            {
+                ms.WriteByte((byte)((v & 0x7F) | 0x80));
+                v >>= 7;
+            }
+            ms.WriteByte((byte)v);
+        }
+        static void WriteTag(MemoryStream ms, int field, int wireType) => WriteVarint(ms, (ulong)((field << 3) | wireType));
+        static void WriteInt64(MemoryStream ms, int field, long value) { WriteTag(ms, field, 0); WriteVarint(ms, unchecked((ulong)value)); }
+        static void WriteBytes(MemoryStream ms, int field, byte[] data) { WriteTag(ms, field, 2); WriteVarint(ms, (ulong)data.Length); ms.Write(data); }
+        static void WriteString(MemoryStream ms, int field, string s) => WriteBytes(ms, field, System.Text.Encoding.UTF8.GetBytes(s));
+        static byte[] BuildMsg(Action<MemoryStream> fill) { using var ms = new MemoryStream(); fill(ms); return ms.ToArray(); }
+
+        byte[] BuildDim(long? value, string? param = null) => BuildMsg(m =>
+        {
+            if (value.HasValue) WriteInt64(m, 1, value.Value);
+            else if (param is not null) WriteString(m, 2, param);
+        });
+        byte[] BuildTensorValueInfo(string name, params (long? Val, string? Param)[] dims) => BuildMsg(vi =>
+        {
+            WriteString(vi, 1, name);
+            WriteBytes(vi, 2, BuildMsg(tp =>
+            {
+                WriteBytes(tp, 1, BuildMsg(tt =>
+                {
+                    WriteInt64(tt, 1, 1); // FLOAT
+                    WriteBytes(tt, 2, BuildMsg(sh =>
+                    {
+                        foreach (var d in dims)
+                            WriteBytes(sh, 1, BuildDim(d.Val, d.Param));
+                    }));
+                }));
+            }));
+        });
+
+        // Deterministic input-sensitive weight matrix W[inputMelDim, outputEmbDim]
+        var wBytes = new byte[inputMelDim * outputEmbDim * sizeof(float)];
+        for (int r = 0; r < inputMelDim; r++)
+        {
+            for (int c = 0; c < outputEmbDim; c++)
+            {
+                float w = MathF.Sin((r + 1) * 0.17f + (c + 1) * 0.31f) * 0.1f;
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(
+                    wBytes.AsSpan((r * outputEmbDim + c) * 4, 4), w);
+            }
+        }
+        byte[] wTensor = BuildMsg(t =>
+        {
+            WriteInt64(t, 1, inputMelDim);
+            WriteInt64(t, 1, outputEmbDim);
+            WriteInt64(t, 2, 1); // FLOAT
+            WriteString(t, 8, "W");
+            WriteBytes(t, 9, wBytes);
+        });
+
+        byte[] reduceMeanNode = BuildMsg(n =>
+        {
+            WriteString(n, 1, "feats");
+            WriteString(n, 2, "pooled");
+            WriteString(n, 3, "reduce_mean");
+            WriteString(n, 4, "ReduceMean");
+            WriteBytes(n, 5, BuildMsg(a =>
+            {
+                WriteString(a, 1, "axes");
+                WriteInt64(a, 8, 1); // AttributeProto.ints is field 8: [1]
+                WriteInt64(a, 20, 7); // AttributeType.INTS = 7
+            }));
+            WriteBytes(n, 5, BuildMsg(a =>
+            {
+                WriteString(a, 1, "keepdims");
+                WriteInt64(a, 3, 0); // i: 0
+                WriteInt64(a, 20, 2); // INT
+            }));
+        });
+
+        byte[] matMulNode = BuildMsg(n =>
+        {
+            WriteString(n, 1, "pooled");
+            WriteString(n, 1, "W");
+            WriteString(n, 2, "embedding");
+            WriteString(n, 3, "matmul");
+            WriteString(n, 4, "MatMul");
+        });
+
+        byte[] graph = BuildMsg(g =>
+        {
+            WriteBytes(g, 1, reduceMeanNode);
+            WriteBytes(g, 1, matMulNode);
+            WriteString(g, 2, "skydive_campp_test");
+            WriteBytes(g, 5, wTensor);
+            WriteBytes(g, 11, BuildTensorValueInfo("feats", (1, null), (null, "T"), (inputMelDim, null)));
+            WriteBytes(g, 12, BuildTensorValueInfo("embedding", (1, null), (outputEmbDim, null)));
+        });
+
+        return BuildMsg(model =>
+        {
+            WriteInt64(model, 1, 7); // ir_version = 7
+            WriteBytes(model, 8, BuildMsg(op =>
+            {
+                WriteString(op, 1, string.Empty);
+                WriteInt64(op, 2, 13); // opset 13 (ReduceMean axes attr)
+            }));
+            WriteBytes(model, 7, graph);
+        });
     }
 
     private static async Task RunV180PermissionsOnboardingAndLocalAccessChecksAsync(CancellationToken ct)

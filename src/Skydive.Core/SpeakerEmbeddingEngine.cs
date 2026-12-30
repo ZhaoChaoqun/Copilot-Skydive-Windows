@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Security.Cryptography;
 
 namespace Skydive.Core;
 
@@ -21,7 +22,24 @@ public static class SpeakerEmbeddingMath
     /// <summary>Canonical versioned embedding vector space identifier persisted in speaker profiles.</summary>
     public const string EmbeddingSpaceId = "campplus_v2_192d";
 
-    /// <summary>Frozen CAM++ v2 model tensor contract names for future Windows ONNX Runtime integration.</summary>
+    /// <summary>
+    /// Canonical single-file ONNX CAM++ v2 model (FunASR / 3D-Speaker <c>speech_campplus_sv_zh-cn_16k-common</c>,
+    /// distributed via official <c>k2-fsa/sherpa-onnx</c> <c>speaker-recongition-models</c> release) and its pinned SHA-256.
+    /// </summary>
+    public const string CanonicalOnnxModelFileName = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx";
+    public const string CanonicalOnnxModelSha256 = "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25";
+    public const long CanonicalOnnxModelSizeBytes = 28_281_139L;
+
+    /// <summary>IEEE-754 single-precision machine epsilon (<c>FLT_EPSILON</c>) used as Kaldi Fbank log energy floor (NEVER C# <c>float.Epsilon</c>).</summary>
+    public const float KaldiFbankLogEpsilon = 1.1920929e-7f;
+    public const int KaldiFrameLengthSamples = 400; // 25 ms @ 16 kHz
+    public const int KaldiFrameShiftSamples = 160;  // 10 ms @ 16 kHz
+    public const int KaldiFftSize = 512;
+    public const double KaldiPreemphasisCoefficient = 0.97;
+    public const double KaldiLowFreqHz = 20.0;
+    public const double KaldiHighFreqHz = 8_000.0;
+
+    /// <summary>Frozen CAM++ v2 model tensor contract names for Windows ONNX Runtime integration.</summary>
     public const string PreprocessorInputName = "waveform";
     public const string PreprocessorOutputName = "features";
     public const string EmbedderInputName = "feats";
@@ -150,6 +168,225 @@ public static class SpeakerEmbeddingMath
         for (int i = 0; i < clampedCount; i++)
             scaled[i] = ScalePreprocessorSample(waveform16k[startOffset + i]);
         return scaled;
+    }
+
+    private static readonly double[] PoveyWindow400 = BuildPoveyWindow(KaldiFrameLengthSamples);
+    private static readonly (int StartBin, int EndBin, double[] Weights)[] KaldiMelFilterbank80 = BuildKaldiMelFilterbank();
+    private static readonly int[] FftBitReverse512 = BuildBitReverseTable(KaldiFftSize);
+
+    private static double[] BuildPoveyWindow(int length)
+    {
+        var win = new double[length];
+        double denom = length - 1;
+        for (int i = 0; i < length; i++)
+            win[i] = Math.Pow(0.5 - 0.5 * Math.Cos(2.0 * Math.PI * i / denom), 0.85);
+        return win;
+    }
+
+    private static double HzToHtkMel(double freqHz) =>
+        1127.0 * Math.Log(1.0 + freqHz / 700.0);
+
+    private static (int StartBin, int EndBin, double[] Weights)[] BuildKaldiMelFilterbank()
+    {
+        const int numSpectrumBins = KaldiFftSize / 2 + 1; // 257
+        double melLow = HzToHtkMel(KaldiLowFreqHz);
+        double melHigh = HzToHtkMel(KaldiHighFreqHz);
+        double melDelta = (melHigh - melLow) / (MelBinCount + 1);
+        double fftBinWidth = (double)SampleRate16k / KaldiFftSize;
+
+        var bank = new (int StartBin, int EndBin, double[] Weights)[MelBinCount];
+        for (int b = 0; b < MelBinCount; b++)
+        {
+            double leftMel = melLow + b * melDelta;
+            double centerMel = melLow + (b + 1) * melDelta;
+            double rightMel = melLow + (b + 2) * melDelta;
+            double upDenom = centerMel - leftMel;
+            double downDenom = rightMel - centerMel;
+
+            int first = -1;
+            int last = -1;
+            var full = new double[numSpectrumBins];
+            for (int k = 0; k < numSpectrumBins; k++)
+            {
+                double mel = HzToHtkMel(fftBinWidth * k);
+                double up = (mel - leftMel) / upDenom;
+                double down = (rightMel - mel) / downDenom;
+                double w = Math.Max(0.0, Math.Min(up, down));
+                if (w > 0.0)
+                {
+                    full[k] = w;
+                    if (first < 0) first = k;
+                    last = k;
+                }
+            }
+
+            if (first < 0)
+            {
+                bank[b] = (0, -1, []);
+            }
+            else
+            {
+                int count = last - first + 1;
+                var compact = new double[count];
+                Array.Copy(full, first, compact, 0, count);
+                bank[b] = (first, last, compact);
+            }
+        }
+        return bank;
+    }
+
+    private static int[] BuildBitReverseTable(int n)
+    {
+        var table = new int[n];
+        int j = 0;
+        for (int i = 1; i < n; i++)
+        {
+            int bit = n >> 1;
+            while ((j & bit) != 0)
+            {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+            table[i] = j;
+        }
+        return table;
+    }
+
+    private static void ComputePowerSpectrum512(double[] re, double[] im, double[] powerOut)
+    {
+        const int n = KaldiFftSize;
+        for (int i = 0; i < n; i++)
+        {
+            int rev = FftBitReverse512[i];
+            if (i < rev)
+                (re[i], re[rev]) = (re[rev], re[i]);
+            im[i] = 0.0;
+        }
+
+        for (int len = 2; len <= n; len <<= 1)
+        {
+            double ang = -2.0 * Math.PI / len;
+            double wlenRe = Math.Cos(ang);
+            double wlenIm = Math.Sin(ang);
+            int half = len >> 1;
+            for (int i = 0; i < n; i += len)
+            {
+                double wRe = 1.0;
+                double wIm = 0.0;
+                for (int k = 0; k < half; k++)
+                {
+                    int idxA = i + k;
+                    int idxB = idxA + half;
+                    double uRe = re[idxA];
+                    double uIm = im[idxA];
+                    double vRe = re[idxB] * wRe - im[idxB] * wIm;
+                    double vIm = re[idxB] * wIm + im[idxB] * wRe;
+                    re[idxA] = uRe + vRe;
+                    im[idxA] = uIm + vIm;
+                    re[idxB] = uRe - vRe;
+                    im[idxB] = uIm - vIm;
+                    double nextRe = wRe * wlenRe - wIm * wlenIm;
+                    wIm = wRe * wlenIm + wIm * wlenRe;
+                    wRe = nextRe;
+                }
+            }
+        }
+
+        const int spectrumBins = n / 2 + 1;
+        for (int k = 0; k < spectrumBins; k++)
+            powerOut[k] = re[k] * re[k] + im[k] * im[k];
+    }
+
+    /// <summary>
+    /// Extracts raw Kaldi-compatible 80-bin log-Mel filterbank features (<c>[T, 80]</c> row-major) from
+    /// 16 kHz normalized mono audio in <c>[-1.0, 1.0]</c>, matching FunASR / 3D-Speaker CAM++ v2
+    /// (<c>snip_edges=true</c>, 400-sample frame / 160-sample shift, int16 <c>*32768</c> scale, per-frame DC
+    /// removal, preemphasis <c>0.97</c>, Povey window <c>0.85</c>, 512-point double-precision FFT power spectrum,
+    /// 80 HTK Mel bins 20–8000 Hz, <c>FLT_EPSILON</c> log floor). Rejects clips with <c>&lt; 32</c> frames
+    /// without zero-padding.
+    /// </summary>
+    public static float[]? ExtractKaldiFbank80(ReadOnlySpan<float> waveform16k, out int frameCount)
+    {
+        frameCount = 0;
+        if (waveform16k.Length < KaldiFrameLengthSamples)
+            return null;
+
+        int checkLen = Math.Min(waveform16k.Length, MaxWaveformSamples);
+        int checkStart = waveform16k.Length - checkLen;
+        for (int i = 0; i < checkLen; i++)
+        {
+            if (!float.IsFinite(waveform16k[checkStart + i]))
+                return null;
+        }
+
+        float[]? scaled = BuildPreprocessorWaveform16k(waveform16k);
+        if (scaled is null || scaled.Length < KaldiFrameLengthSamples)
+            return null;
+
+        int rawFrames = 1 + (scaled.Length - KaldiFrameLengthSamples) / KaldiFrameShiftSamples;
+        if (rawFrames < MinFeatureFrames)
+            return null;
+
+        int activeFrames = Math.Min(rawFrames, MaxFeatureFrames);
+        var features = new float[activeFrames * MelBinCount];
+        var fftRe = new double[KaldiFftSize];
+        var fftIm = new double[KaldiFftSize];
+        var power = new double[KaldiFftSize / 2 + 1];
+        const double preemph = KaldiPreemphasisCoefficient;
+        const double oneMinusPreemph = 1.0 - preemph;
+        const double logFloor = KaldiFbankLogEpsilon;
+
+        for (int f = 0; f < activeFrames; f++)
+        {
+            int offset = f * KaldiFrameShiftSamples;
+            double sum = 0.0;
+            for (int i = 0; i < KaldiFrameLengthSamples; i++)
+                sum += scaled[offset + i];
+            double mean = sum / KaldiFrameLengthSamples;
+
+            double prev = scaled[offset] - mean;
+            fftRe[0] = prev * oneMinusPreemph * PoveyWindow400[0];
+            for (int i = 1; i < KaldiFrameLengthSamples; i++)
+            {
+                double cur = scaled[offset + i] - mean;
+                fftRe[i] = (cur - preemph * prev) * PoveyWindow400[i];
+                prev = cur;
+            }
+            Array.Clear(fftRe, KaldiFrameLengthSamples, KaldiFftSize - KaldiFrameLengthSamples);
+
+            ComputePowerSpectrum512(fftRe, fftIm, power);
+
+            int rowOffset = f * MelBinCount;
+            for (int b = 0; b < MelBinCount; b++)
+            {
+                var (startBin, endBin, weights) = KaldiMelFilterbank80[b];
+                double energy = 0.0;
+                for (int k = startBin; k <= endBin; k++)
+                    energy += weights[k - startBin] * power[k];
+                features[rowOffset + b] = (float)Math.Log(energy > logFloor ? energy : logFloor);
+            }
+        }
+
+        frameCount = activeFrames;
+        return features;
+    }
+
+    /// <summary>
+    /// Extracts per-utterance mean-normalized Kaldi 80-bin Fbank features (<c>[T, 80]</c>) ready for CAM++ v2 ONNX input.
+    /// </summary>
+    public static float[]? ExtractMeanNormalizedKaldiFbank80(ReadOnlySpan<float> waveform16k, out int frameCount)
+    {
+        float[]? raw = ExtractKaldiFbank80(waveform16k, out frameCount);
+        if (raw is null || frameCount < MinFeatureFrames)
+        {
+            frameCount = 0;
+            return null;
+        }
+        float[]? norm = MeanNormalizeFbank(raw, frameCount, MelBinCount);
+        if (norm is null)
+            frameCount = 0;
+        return norm;
     }
 
     /// <summary>
@@ -410,6 +647,72 @@ public static class SpeakerModelPaths
             AddUnique(dirs, Path.Combine(profile, ".copilot-skydive", "models"));
 
         return dirs;
+    }
+
+    /// <summary>
+    /// Resolves the first existing canonical single-file CAM++ ONNX model across candidate model directories,
+    /// rejecting relative explicit directory overrides and path traversal. Never downloads files.
+    /// </summary>
+    public static string? ResolveInstalledCanonicalOnnxModelPath(
+        Func<string, string?>? envReader = null,
+        string? localAppDataDir = null,
+        string? userProfileDir = null)
+    {
+        var dirs = new List<string>(3);
+
+        string? explicitDir = SkydiveEnvConfig.ResolveSpeakerEmbeddingModelsDir(envReader);
+        if (!string.IsNullOrWhiteSpace(explicitDir) && Path.IsPathFullyQualified(explicitDir))
+            AddUnique(dirs, explicitDir);
+
+        string localAppData = string.IsNullOrWhiteSpace(localAppDataDir)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+            : localAppDataDir;
+        if (!string.IsNullOrWhiteSpace(localAppData) && Path.IsPathFullyQualified(localAppData))
+            AddUnique(dirs, Path.Combine(localAppData, "CopilotSkydive", "models"));
+
+        string profile = string.IsNullOrWhiteSpace(userProfileDir)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : userProfileDir;
+        if (!string.IsNullOrWhiteSpace(profile) && Path.IsPathFullyQualified(profile))
+            AddUnique(dirs, Path.Combine(profile, ".copilot-skydive", "models"));
+
+        for (int i = 0; i < dirs.Count; i++)
+        {
+            string candidate = Path.Combine(dirs[i], SpeakerEmbeddingMath.CanonicalOnnxModelFileName);
+            try
+            {
+                if (File.Exists(candidate))
+                    return candidate;
+            }
+            catch
+            {
+                // Ignore inaccessible paths.
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Computes SHA-256 of <paramref name="filePath"/> and compares it in constant time against
+    /// <paramref name="expectedHexSha256"/>. Returns <c>false</c> on I/O errors or digest mismatch.
+    /// </summary>
+    public static bool VerifyFileSha256(string filePath, string expectedHexSha256)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || string.IsNullOrWhiteSpace(expectedHexSha256))
+            return false;
+        try
+        {
+            if (!File.Exists(filePath))
+                return false;
+            using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            byte[] actual = SHA256.HashData(fs);
+            byte[] expected = Convert.FromHexString(expectedHexSha256.Trim());
+            return actual.Length == expected.Length && CryptographicOperations.FixedTimeEquals(actual, expected);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static void AddUnique(List<string> list, string candidate)

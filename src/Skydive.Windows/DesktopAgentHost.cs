@@ -48,6 +48,7 @@ public sealed class DesktopAgentHost : IDisposable
     private VFSMemoryStore? _memory;
     private MemoryConsolidator? _memoryConsolidator;
     private MemoryNotesWindowController? _memoryNotesController;
+    private OnnxSpeakerEmbeddingBackend? _onnxSpeakerBackend;
     private AgentSession? _session;
 
     private volatile AudioCaptureEngine? _audioEngine;
@@ -1844,6 +1845,8 @@ public sealed class DesktopAgentHost : IDisposable
 
     private AgentSession EnsureSession()
     {
+        OnnxSpeakerEmbeddingBackend? onnxBackendToInit = null;
+        AgentSession createdOrExisting;
         lock (_sync)
         {
             if (_session != null) return _session;
@@ -1969,7 +1972,17 @@ public sealed class DesktopAgentHost : IDisposable
                 configuration: SpeakerProfileStore.Configuration.FromEnv(),
                 loadFromDisk: _qaConfig is null);
             _activeCallHintDetector ??= new ActiveCallHintDetector(WindowsActiveCallHintSnapshotCollector.CollectLiveSnapshot);
-            var speakerEngine = SpeakerEmbeddingEngine.FromEnv();
+            // v1.81.0 (#136/#143/#187): Lightweight ONNX CAM++ backend constructed inside _sync;
+            // background initialization runs off-lock after _sync exits (zero startup blocking; safe fallback if model/DLL absent).
+            if (_qaConfig is null && SkydiveEnvConfig.ResolveSpeakerEmbeddingEnabled())
+            {
+                if (_onnxSpeakerBackend is null)
+                {
+                    _onnxSpeakerBackend = OnnxSpeakerEmbeddingBackend.CreateFromEnv();
+                    onnxBackendToInit = _onnxSpeakerBackend;
+                }
+            }
+            var speakerEngine = SpeakerEmbeddingEngine.FromEnv(availableBackend: _onnxSpeakerBackend);
             bool dualRailEnabled = SkydiveEnvConfig.ResolveDualRailDiarizationEnabled();
             _speakerAudioTap ??= new VoiceSpeakerAudioTap(
                 speakerEngine,
@@ -2105,8 +2118,12 @@ public sealed class DesktopAgentHost : IDisposable
                 // Best-effort telemetry only; never leave session construction disrupted.
             }
 
-            return _session;
+            createdOrExisting = _session;
         }
+
+        // Kick off CAM++ ONNX background initialization strictly OUTSIDE _sync (never stalls UI or audio startup).
+        onnxBackendToInit?.StartBackgroundInitialize();
+        return createdOrExisting;
     }
 
     private string? TryFlushHtmlReplay()
@@ -2262,6 +2279,7 @@ public sealed class DesktopAgentHost : IDisposable
         try { _voiceClient?.Dispose(); } catch { }
         try { _voiceCts?.Dispose(); } catch { }
         try { _speakerAudioTap?.Dispose(); } catch { }
+        try { _onnxSpeakerBackend?.Dispose(); } catch { }
         try { _dualRailClient?.Dispose(); } catch { }
         try { _voiceCuePlayer.Dispose(); } catch { }
         _partialTranscriptTracker.Reset(clearSpeechActive: true);
