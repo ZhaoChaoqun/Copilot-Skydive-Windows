@@ -2509,6 +2509,7 @@ public sealed partial class AgentSession : IDisposable
             bool isContinuation = false;
             RolledBackRetryStepPayload? pendingRolledBackRetry = null;
             SingleTrackPlan.DirtyGoalSnapshot? queuedDirtyGoalForNextStep = null;
+            long? queuedDirtyGoalVoiceGen = null;
             int maxSteps = _options.MaxStepsPerTurn <= 0 ? int.MaxValue : _options.MaxStepsPerTurn;
             int maxBatchCommands = _options.MaxCommandsPerBatch <= 0 ? int.MaxValue : _options.MaxCommandsPerBatch;
             int consecutiveParseErrorSteps = 0;
@@ -2583,6 +2584,7 @@ public sealed partial class AgentSession : IDisposable
                 {
                     pendingRolledBackRetry = null;
                     queuedDirtyGoalForNextStep = null;
+                    queuedDirtyGoalVoiceGen = null;
                     steeringContinuationPending = false;
                     nextLivePictureTime = null;
                     await currentTurn.PhysicalRelease.ConfigureAwait(false);
@@ -2782,6 +2784,7 @@ public sealed partial class AgentSession : IDisposable
                         }
                         handoff = observation.Fence;
                         queuedDirtyGoalForNextStep = null;
+                        queuedDirtyGoalVoiceGen = null;
                         activeFrame = FinalizeFrame(observation.Frame);
                         SyncTransportPictureGeometryIfNeeded(activeFrame);
                         InvalidateAnchor(ref anchoredPixel, ref anchoredImagePoint, ref anchorApp, ref anchorWindowTitle);
@@ -2958,6 +2961,7 @@ public sealed partial class AgentSession : IDisposable
                 string stepBaseUserText;
                 string? stepFocusedUiSummary = null;
                 SingleTrackPlan.DirtyGoalSnapshot? currentStepDirtyGoalAck = null;
+                long? currentStepDirtyGoalVoiceGen = null;
                 bool stepGoalExplicitlyUnconfirmed = false;
                 if (pendingRolledBackRetry is { } replayStep)
                 {
@@ -2966,7 +2970,13 @@ public sealed partial class AgentSession : IDisposable
                     nextLivePictureTime = replayStep.LivePictureTime;
                     isContinuation = replayStep.IsContinuation;
                     currentStepDirtyGoalAck = replayStep.DirtyGoalAck;
+                    currentStepDirtyGoalVoiceGen = replayStep.DirtyGoalVoiceGeneration;
                     stepGoalExplicitlyUnconfirmed = currentStepDirtyGoalAck is { SpeechConfirmed: false };
+                    if (stepGoalExplicitlyUnconfirmed &&
+                        !VerifyAndDowngradeUnconfirmedDirtyVoice(currentTurn, currentStepDirtyGoalVoiceGen, turnCt))
+                    {
+                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                    }
                     // Codex R2 P1 #2: Atomically rebind the already-in-flight steering batch to this retry's
                     // freshly reserved stepGeneration without absorbing newly arrived pending steering items!
                     lock (_turnControlGate)
@@ -3008,8 +3018,17 @@ public sealed partial class AgentSession : IDisposable
                 else
                 {
                     currentStepDirtyGoalAck = queuedDirtyGoalForNextStep;
+                    currentStepDirtyGoalVoiceGen = queuedDirtyGoalVoiceGen;
                     stepGoalExplicitlyUnconfirmed = currentStepDirtyGoalAck is { SpeechConfirmed: false };
                     queuedDirtyGoalForNextStep = null;
+                    queuedDirtyGoalVoiceGen = null;
+                    // R4 P1: Downgrade turn-level confirmation & verify live voice generation/unmuted/ownership
+                    // BEFORE the very first await (InspectFocusedUiAsync) so mute mid-UIA immediately cancels B!
+                    if (stepGoalExplicitlyUnconfirmed &&
+                        !VerifyAndDowngradeUnconfirmedDirtyVoice(currentTurn, currentStepDirtyGoalVoiceGen, turnCt))
+                    {
+                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                    }
                     string? focusedUiSummary = null;
                     if (ScreenAccessEnabled)
                     {
@@ -3105,18 +3124,6 @@ public sealed partial class AgentSession : IDisposable
                         Images: nextImages,
                         IsContinuation: isContinuation,
                         EphemeralUserContextProvider: stepEphemeralAmbientProvider);
-                }
-
-                // R3 P1 #3: When dispatching an unconfirmed dirty continuation step (e.g. confirmed Turn A absorbing
-                // unconfirmed Partial B), downgrade turn-level SpeechConfirmedForDispatchedGoal synchronously BEFORE
-                // awaiting SSE so mute/disconnect/stop mid-SSE immediately revokes & interrupts B with 0 actions!
-                if (stepGoalExplicitlyUnconfirmed)
-                {
-                    lock (_turnControlGate)
-                    {
-                        if (ReferenceEquals(_activeTurn, currentTurn))
-                            currentTurn.SpeechConfirmedForDispatchedGoal = false;
-                    }
                 }
 
                 IWireStreamParser parser = _wire.CreateResilientStreamParser();
@@ -3681,6 +3688,7 @@ public sealed partial class AgentSession : IDisposable
 
                     nextUserText = string.Empty;
                     queuedDirtyGoalForNextStep = null;
+                    queuedDirtyGoalVoiceGen = null;
                     isContinuation = true;
                     steeringContinuationPending = true;
                     // PR #120 Round-1 P1 #6: Grant 1 step grace if accepted steering yielded the final budget step
@@ -3693,6 +3701,26 @@ public sealed partial class AgentSession : IDisposable
                 // failure or revoked screen access!) and queues a single_track_drain continuation with full ActiveGoal!
                 async Task<AgentTurnReport?> PrepareSingleTrackDirtyGoalContinuationAsync(SingleTrackPlan.DirtyGoalSnapshot dirtyGoal)
                 {
+                    long? dirtyVoiceGen = null;
+                    if (!dirtyGoal.SpeechConfirmed)
+                    {
+                        // R4 P1: Before the very first await (SafeReleaseAllHeldInputsAsync / CaptureAfterInputAsync),
+                        // atomically capture voice generation, verify unmuted/active/owned, and downgrade turn confirmation!
+                        lock (_voiceStateGate)
+                        lock (_turnControlGate)
+                        {
+                            if (!_voiceSessionActive || _voiceMuted ||
+                                !ReferenceEquals(_activeTurn, currentTurn) ||
+                                currentTurn.HardRevoked ||
+                                turnCt.IsCancellationRequested)
+                            {
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                            }
+                            dirtyVoiceGen = _voiceSessionGeneration;
+                            currentTurn.SpeechConfirmedForDispatchedGoal = false;
+                        }
+                    }
+
                     if (_desktop.HeldInputs.Count > 0)
                         await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
 
@@ -3745,6 +3773,12 @@ public sealed partial class AgentSession : IDisposable
                             turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                     }
 
+                    if (!dirtyGoal.SpeechConfirmed &&
+                        !VerifyAndDowngradeUnconfirmedDirtyVoice(currentTurn, dirtyVoiceGen, turnCt))
+                    {
+                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                    }
+
                     activeFrame = freshFrame;
                     int seq = _archive.RecordFrame(
                         freshFrame.Jpeg,
@@ -3758,6 +3792,7 @@ public sealed partial class AgentSession : IDisposable
                     nextImagesAccessRevision = freshAccessRev;
                     nextLivePictureTime = freshFrame.CapturedAtMonotonic;
                     queuedDirtyGoalForNextStep = dirtyGoal;
+                    queuedDirtyGoalVoiceGen = dirtyVoiceGen;
                     nextUserText = $"[Updated goal]\n{dirtyGoal.Goal}";
                     isContinuation = true;
                     if (step + 1 >= maxSteps && maxSteps < int.MaxValue)
@@ -3832,6 +3867,14 @@ public sealed partial class AgentSession : IDisposable
                                 firstTtfbMs: firstTtfbMs,
                                 totalToolExecMs: totalToolExecMs,
                                 turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                        }
+                        // R4 P1: Final atomic re-check of voice generation, unmuted state, and turn ownership
+                        // immediately before StreamTurnAsync for any unconfirmed dirty continuation step!
+                        if (stepGoalExplicitlyUnconfirmed &&
+                            !VerifyAndDowngradeUnconfirmedDirtyVoice(currentTurn, currentStepDirtyGoalVoiceGen, turnCt))
+                        {
+                            currentTurn.PhysicalInput?.FinishPicture(stepGeneration, committed: false);
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                         }
                         outcome = await _model.StreamTurnAsync(
                             request,
@@ -3947,7 +3990,8 @@ public sealed partial class AgentSession : IDisposable
                         IsContinuation: request.IsContinuation,
                         DeliveredHistoricalEpochs: pendingDeliveredHistoricalEpochs,
                         RequiresAuthorizedImage: handoff is not null || currentStepDirtyGoalAck is not null,
-                        DirtyGoalAck: currentStepDirtyGoalAck);
+                        DirtyGoalAck: currentStepDirtyGoalAck,
+                        DirtyGoalVoiceGeneration: currentStepDirtyGoalVoiceGen);
                     return true;
                 }
 
@@ -9401,6 +9445,24 @@ public sealed partial class AgentSession : IDisposable
         _voiceCoordinator.CloseActiveTurnFollowUp(turn.Epoch);
     }
 
+    private bool VerifyAndDowngradeUnconfirmedDirtyVoice(TurnRunState turn, long? expectedVoiceGeneration, CancellationToken turnCt)
+    {
+        lock (_voiceStateGate)
+        lock (_turnControlGate)
+        {
+            if (!_voiceSessionActive || _voiceMuted ||
+                (expectedVoiceGeneration.HasValue && _voiceSessionGeneration != expectedVoiceGeneration.Value) ||
+                !ReferenceEquals(_activeTurn, turn) ||
+                turn.HardRevoked ||
+                turnCt.IsCancellationRequested)
+            {
+                return false;
+            }
+            turn.SpeechConfirmedForDispatchedGoal = false;
+            return true;
+        }
+    }
+
     private sealed record RolledBackRetryStepPayload(
         ModelTurnRequest Request,
         string BaseUserText,
@@ -9410,7 +9472,8 @@ public sealed partial class AgentSession : IDisposable
         bool IsContinuation,
         IReadOnlyList<(long Epoch, long LedgerRevision)>? DeliveredHistoricalEpochs = null,
         bool RequiresAuthorizedImage = false,
-        SingleTrackPlan.DirtyGoalSnapshot? DirtyGoalAck = null);
+        SingleTrackPlan.DirtyGoalSnapshot? DirtyGoalAck = null,
+        long? DirtyGoalVoiceGeneration = null);
 
     private void EmitSay(string text)
     {

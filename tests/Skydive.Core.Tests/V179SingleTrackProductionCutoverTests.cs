@@ -793,6 +793,55 @@ internal static class V179SingleTrackProductionCutoverTests
 
         check(completedTurnRepassedCleanly && midSseMuteCancelledDirtyB,
             $"v1.79 R3 hardening: completedRepass={completedTurnRepassedCleanly}, midSseMuteDirtyB={midSseMuteCancelledDirtyB}");
+
+        // 8. R4 P1: Confirmed Turn A absorbs unconfirmed Partial B -> user mutes DURING InspectFocusedUiAsync
+        //    before Step 2 SSE starts -> turn-level SpeechConfirmedForDispatchedGoal was ALREADY downgraded before
+        //    InspectFocusedUiAsync AND voice generation is re-checked before StreamTurnAsync -> 0 Step-2 LLM calls, 0 actions!
+        var r4Step1Enter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r4Step1Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r4Tools = new ConcurrentQueue<string>();
+        int r4ModelCalls = 0;
+        AgentSession? r4SessionRef = null;
+        int r4InspectCalls = 0;
+        var r4Desktop = new ConfigurableDesktop(r4Tools)
+        {
+            OnInspectFocusedUi = () =>
+            {
+                if (Interlocked.Increment(ref r4InspectCalls) == 2)
+                {
+                    // Mute + unmute right inside Step 2's InspectFocusedUiAsync!
+                    r4SessionRef!.OnVoiceMutedChanged(true);
+                    r4SessionRef!.OnVoiceMutedChanged(false);
+                }
+            }
+        };
+        var r4Model = new ScriptedModel(async (_, ct) =>
+        {
+            int c = Interlocked.Increment(ref r4ModelCalls);
+            if (c == 1)
+            {
+                r4Step1Enter.TrySetResult();
+                await r4Step1Release.Task.WaitAsync(ct).ConfigureAwait(false);
+                return "say \"A done\"\ndone\n";
+            }
+            return "move 10,10\nclick\ndone\n";
+        });
+        using var r4Session = CreateSession(r4Model, r4Desktop);
+        r4SessionRef = r4Session;
+        r4Session.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0));
+        r4Session.OnVoiceSessionStarted();
+        Task<AgentTurnReport> r4Turn = r4Session.SubmitTurnAsync("打开日历", fromVoice: false);
+        await r4Step1Enter.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        r4Session.OnVoiceSpeechStarted("u-r4-b");
+        r4Session.OnVoicePartialTranscript("再删掉会议", "u-r4-b", Near, identityVerified: true);
+        await r4Session.VoiceCoordinatorForTesting.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        r4Step1Release.TrySetResult();
+        AgentTurnReport r4Rep = await r4Turn.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool midInspectMuteBlockedDirtyB = r4Rep.Interrupted && Volatile.Read(ref r4ModelCalls) == 1 && r4Tools.IsEmpty;
+
+        check(midInspectMuteBlockedDirtyB,
+            $"v1.79 R4 hardening: mute/unmute during InspectFocusedUiAsync cancels unconfirmed dirty B before SSE (interrupted={r4Rep.Interrupted}, calls={r4ModelCalls}, tools={r4Tools.Count})");
     }
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, ITelemetrySink? telemetry = null) =>
@@ -829,6 +878,7 @@ internal static class V179SingleTrackProductionCutoverTests
         public string? FocusedUiSummary { get; set; }
         public bool FailNextCapture { get; set; }
         public int CaptureAfterInputCalls;
+        public Action? OnInspectFocusedUi { get; set; }
         public TaskCompletionSource? OnClickEntered { get; set; }
         public TaskCompletionSource? ReleaseClick { get; set; }
 
@@ -838,7 +888,11 @@ internal static class V179SingleTrackProductionCutoverTests
         public CursorSpeedPreset CursorSpeed { get; set; } = CursorSpeedPreset.Fast;
         public uint GetLastInputTick() => 1;
         public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
-        public Task<string> InspectFocusedUiAsync(CancellationToken ct) => Task.FromResult(FocusedUiSummary ?? string.Empty);
+        public Task<string> InspectFocusedUiAsync(CancellationToken ct)
+        {
+            OnInspectFocusedUi?.Invoke();
+            return Task.FromResult(FocusedUiSummary ?? string.Empty);
+        }
         public Task<CapturedFrame> CaptureAfterInputAsync(CancellationToken ct)
         {
             Interlocked.Increment(ref CaptureAfterInputCalls);
