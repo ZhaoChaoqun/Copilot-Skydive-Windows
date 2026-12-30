@@ -79,6 +79,8 @@ public partial class HudWindow : Window
     private int _capsuleDragStartPhysHeight;
     private bool _capsuleHasPhysStartRect;
     private nint _hwnd;
+    private PermissionGuideWindow? _permissionGuideWindow;
+    private bool _pendingOnboardingRecovery;
 
     private static readonly SolidColorBrush IdleBorderBrush = Freeze(new SolidColorBrush(Color.FromArgb(0xE8, 0xFF, 0xFF, 0xFF)));
     private static readonly SolidColorBrush FocusBorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x3B, 0x82, 0xF6)));
@@ -116,12 +118,14 @@ public partial class HudWindow : Window
         {
             UpdateGrowingComposerLayout();
             UpdateActions();
+            SyncTextComposingState();
         };
-        // PR #57 CJK IME guard: track active IME composition so Return/Esc pass through to candidate selection.
-        TextCompositionManager.AddPreviewTextInputStartHandler(Draft, (_, _) => _isImeComposing = true);
-        TextCompositionManager.AddPreviewTextInputUpdateHandler(Draft, (_, e) => _isImeComposing = !string.IsNullOrEmpty(e.TextComposition?.CompositionText));
-        TextCompositionManager.AddPreviewTextInputHandler(Draft, (_, _) => _isImeComposing = false);
-        Draft.LostKeyboardFocus += (_, _) => _isImeComposing = false;
+        // PR #57 CJK IME guard + PR #190 editor focus protection: track active IME composition & Draft focus.
+        TextCompositionManager.AddPreviewTextInputStartHandler(Draft, (_, _) => { _isImeComposing = true; SyncTextComposingState(); });
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(Draft, (_, e) => { _isImeComposing = !string.IsNullOrEmpty(e.TextComposition?.CompositionText); SyncTextComposingState(); });
+        TextCompositionManager.AddPreviewTextInputHandler(Draft, (_, _) => { _isImeComposing = false; SyncTextComposingState(); });
+        Draft.GotKeyboardFocus += (_, _) => SyncTextComposingState();
+        Draft.LostKeyboardFocus += (_, _) => { _isImeComposing = false; SyncTextComposingState(); };
         StateChanged += (_, _) =>
         {
             if (WindowState == WindowState.Minimized)
@@ -295,12 +299,72 @@ public partial class HudWindow : Window
         _tray.DisplaySelectionChanged += hMonitor => Dispatcher.InvokeAsync(() => _agentHost.TargetMonitorHandle = hMonitor);
         _tray.EmergencyStopRequested += () => Dispatcher.InvokeAsync(async () => await HandleStopAsync());
         _tray.ClearOverlaysRequested += () => Dispatcher.InvokeAsync(() => _ = _agentHost.ClearOverlaysAsync());
+        _tray.OpenPermissionGuideRequested += () => Dispatcher.InvokeAsync(() => ShowPermissionGuideWindow(activate: true));
+        _tray.ResetPermissionOnboardingRequested += () => Dispatcher.InvokeAsync(ResetPermissionOnboardingOnUi);
         _tray.OpenMemoryNotesRequested += () => Dispatcher.InvokeAsync(() => _agentHost.OpenMemoryNotesWindow());
         _tray.OpenLogsRequested += () => Dispatcher.InvokeAsync(() => _agentHost.OpenLogsAndReplayFolder());
         _tray.SignInRequested += () => Dispatcher.InvokeAsync(async () => await HandleTraySignInAsync());
         _tray.OpenFullPanelRequested += () => Dispatcher.InvokeAsync(() => OpenPanel());
         _tray.ExitRequested += () => Dispatcher.InvokeAsync(Close);
+
+        _agentHost.Onboarding.RecoveryRequested += OnOnboardingRecoveryRequested;
+        if (_agentHost.Onboarding.Snapshot.ShouldPresentOnStartup && !_agentHost.IsAccessCheckOrRecoveryBlocked)
+            _ = Dispatcher.InvokeAsync(() => ShowPermissionGuideWindow(activate: true), DispatcherPriority.Background);
     }
+
+    private void SyncTextComposingState()
+    {
+        bool composing = _isImeComposing ||
+                         Draft.IsKeyboardFocusWithin ||
+                         (Editor.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(Draft.Text));
+        _agentHost?.SetTextComposing(composing);
+    }
+
+    private void OnOnboardingRecoveryRequested(OnboardingSnapshot snapshot)
+    {
+        if (Dispatcher.HasShutdownStarted)
+            return;
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (_agentHost is null || snapshot.Step != OnboardingStep.Recovery)
+                return;
+            // Codex P1 #5: NEVER steal foreground focus while a turn or voice lifecycle is active; defer until idle!
+            if (_agentHost.IsAccessCheckOrRecoveryBlocked)
+            {
+                _pendingOnboardingRecovery = true;
+                return;
+            }
+            _pendingOnboardingRecovery = false;
+            ShowPermissionGuideWindow(activate: false);
+        });
+    }
+
+    private void ShowPermissionGuideWindow(bool activate)
+    {
+        if (_agentHost is null || Dispatcher.HasShutdownStarted)
+            return;
+        if (_permissionGuideWindow is null)
+        {
+            _permissionGuideWindow = new PermissionGuideWindow(_agentHost, OpenPrivacySettingsAsync);
+            _permissionGuideWindow.Closed += (_, _) => _permissionGuideWindow = null;
+        }
+        _permissionGuideWindow.Present(activate);
+    }
+
+    private void ResetPermissionOnboardingOnUi()
+    {
+        if (_agentHost is null)
+            return;
+        _pendingOnboardingRecovery = false;
+        _ = _agentHost.Onboarding.ResetOnboarding();
+        ShowPermissionGuideWindow(activate: true);
+    }
+
+    private void OpenPermissionGuideFromContext(object sender, RoutedEventArgs e) =>
+        ShowPermissionGuideWindow(activate: true);
+
+    private void ResetPermissionOnboardingFromContext(object sender, RoutedEventArgs e) =>
+        ResetPermissionOnboardingOnUi();
 
     private void ObserveOwnInput(ref MSG message, ref bool handled) =>
         _agentHost?.OwnInput?.ObserveMessage(message, message.hwnd == _hwnd && Draft.IsKeyboardFocusWithin);
@@ -402,6 +466,14 @@ public partial class HudWindow : Window
         bool wasBusy = _agentBusy;
         _agentBusy = snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
         _agentVoiceActive = snapshot.VoiceActive;
+
+        if (_pendingOnboardingRecovery &&
+            _agentHost is { IsAccessCheckOrRecoveryBlocked: false } &&
+            _agentHost.Onboarding.Snapshot.Step == OnboardingStep.Recovery)
+        {
+            _pendingOnboardingRecovery = false;
+            ShowPermissionGuideWindow(activate: false);
+        }
 
         // PR #59 + #65 + #127: Status Pill shows ONLY concise command labels while executing,
         // and clears stale command titles immediately when entering Thinking/Observing (continuation or recheck)
@@ -1373,11 +1445,13 @@ public partial class HudWindow : Window
         Editor.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
         ComposeButton.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
         SyncHudMode();
+        SyncTextComposingState();
         if (!open) return;
         if (IsVisible && !IsActive && !TelemetryLogger.IsRunningUnderTestHarness)
             Activate();
         Draft.Focus();
         Draft.CaretIndex = Draft.Text.Length;
+        SyncTextComposingState();
     }
 
     private void UpdateActions()
@@ -1693,7 +1767,7 @@ public partial class HudWindow : Window
 
     private async Task OpenPrivacySettingsAsync(string uri)
     {
-        if (_agentHost is { IsBusy: true } or { HasActiveWorkForStop: true })
+        if (_agentHost is { IsAccessCheckOrRecoveryBlocked: true })
         {
             ShowMessage("请先结束当前任务和语音，再打开 Windows 隐私设置。");
             return;
@@ -1831,6 +1905,13 @@ public partial class HudWindow : Window
         _tray = null;
         _hotKeys?.Dispose();
         _hotKeys = null;
+        if (_agentHost is not null)
+            _agentHost.Onboarding.RecoveryRequested -= OnOnboardingRecoveryRequested;
+        if (_permissionGuideWindow is not null)
+        {
+            try { _permissionGuideWindow.Close(); } catch { }
+            _permissionGuideWindow = null;
+        }
         _agentHost?.Dispose();
         Assistant.StopVoice();
         Panel.Closed -= PanelClosed;

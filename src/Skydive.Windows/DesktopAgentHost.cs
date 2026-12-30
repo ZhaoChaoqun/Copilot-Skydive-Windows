@@ -26,12 +26,15 @@ public sealed class DesktopAgentHost : IDisposable
     private readonly VoicePartialTranscriptTracker _partialTranscriptTracker = new();
     private readonly VoiceCueSoundPlayer _voiceCuePlayer = new();
     private readonly LocalAccessCheck _accessCheck = new(ScreenCaptureService.VerifyLiveAccessAsync, AudioCaptureEngine.RequireInputDevice);
+    private readonly PermissionOnboardingCoordinator _onboarding;
     private readonly QAAudioFixtureConfiguration? _qaConfig;
     private readonly QAAudioFixtureSource? _qaAudioSource;
     private readonly QASandboxPolicy? _qaSandboxPolicy;
     private readonly string? _qaIsolatedVfsDir;
     private readonly string? _qaIsolatedTelemetryDir;
     private long _voiceCueGeneration;
+    private int _voiceStartingCount;
+    private volatile bool _isTextComposing;
     private Task? _activeEmergencyStopTask;
     private Task _stopVoiceTask = Task.CompletedTask;
 
@@ -85,11 +88,23 @@ public sealed class DesktopAgentHost : IDisposable
     public DesktopAgentHost(
         Dispatcher? dispatcher = null,
         bool telemetryEnabled = true,
-        QAAudioFixtureConfiguration? qaConfig = null)
+        QAAudioFixtureConfiguration? qaConfig = null,
+        IOnboardingStateStore? onboardingStore = null,
+        Func<bool>? hasExistingUserArtifacts = null)
     {
         _dispatcher = dispatcher ?? Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
         _telemetryEnabled = telemetryEnabled;
         _qaConfig = qaConfig;
+        bool bypassOnboarding = qaConfig is not null ||
+                                HasStandaloneQaCliFlag() ||
+                                SkydiveEnvConfig.ResolveSkipOnboarding() ||
+                                TelemetryLogger.IsRunningUnderTestHarness;
+        _onboarding = new PermissionOnboardingCoordinator(
+            store: onboardingStore ?? new FileOnboardingStateStore(),
+            probe: RunOnboardingAccessProbeAsync,
+            cancelActiveProbe: () => _accessCheck.Invalidate(),
+            bypassRequested: bypassOnboarding,
+            hasExistingUserArtifacts: hasExistingUserArtifacts ?? (() => FileOnboardingStateStore.HasExistingUserArtifacts()));
         if (qaConfig is not null)
         {
             _qaAudioSource = new QAAudioFixtureSource();
@@ -103,6 +118,46 @@ public sealed class DesktopAgentHost : IDisposable
         SystemEvents.SessionSwitch += OnSessionSwitch;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
     }
+
+    private static bool HasStandaloneQaCliFlag()
+    {
+        try
+        {
+            string[] args = Environment.GetCommandLineArgs();
+            for (int i = 1; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "--qa", StringComparison.OrdinalIgnoreCase) ||
+                    args[i].StartsWith("--qa-", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    public PermissionOnboardingCoordinator Onboarding => _onboarding;
+
+    public void SetTextComposing(bool composing) => _isTextComposing = composing;
+
+    internal bool IsVoiceStartingOrStopping
+    {
+        get
+        {
+            Task stopTask;
+            lock (_sync)
+                stopTask = _stopVoiceTask;
+            return Volatile.Read(ref _voiceStartingCount) > 0 || !stopTask.IsCompleted;
+        }
+    }
+
+    /// <summary>
+    /// True whenever an agent turn, voice session, voice start/stop transition, or pending stop work is active.
+    /// Guards both local access probes and automatic recovery window presentation (zero focus-stealing).
+    /// </summary>
+    public bool IsAccessCheckOrRecoveryBlocked =>
+        IsBusy || HasActiveWorkForStop || IsVoiceStartingOrStopping;
 
     private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
     {
@@ -146,6 +201,7 @@ public sealed class DesktopAgentHost : IDisposable
     private void InvalidateDesktopFrames()
     {
         _accessCheck.Invalidate();
+        _onboarding.InvalidatePendingVerification();
         ClearDesktopFrames();
     }
 
@@ -158,15 +214,54 @@ public sealed class DesktopAgentHost : IDisposable
 
     internal bool ScreenAccessDenied => _accessCheck.ScreenDenied;
     internal bool MicrophoneAccessDenied => _accessCheck.MicrophoneDenied;
-    internal void CancelAccessCheck() => _accessCheck.Invalidate();
+
+    internal void CancelAccessCheck()
+    {
+        _accessCheck.Invalidate();
+        _onboarding.InvalidatePendingVerification();
+    }
 
     internal async Task<string?> CheckLocalAccessAsync()
     {
         if (_disposed || _qaConfig is not null)
             return null;
-        if (IsBusy || HasActiveWorkForStop)
+        if (IsAccessCheckOrRecoveryBlocked)
             return "请在当前任务和语音结束后再做本机检查。";
-        string? result = await _accessCheck.RunAsync(_screenAccessEnabled, _targetMonitorHandle);
+        LocalAccessProbeResult result = await _accessCheck
+            .RunStructuredAsync(_screenAccessEnabled, _targetMonitorHandle)
+            .ConfigureAwait(false);
+        if (!_disposed && ScreenAccessDenied)
+            ClearDesktopFrames();
+        return result.Superseded ? null : result.SummaryMessage;
+    }
+
+    public Task<OnboardingSnapshot> VerifyOnboardingPermissionsAsync(CancellationToken ct = default)
+    {
+        if (_disposed)
+            return Task.FromResult(_onboarding.Snapshot);
+        return _onboarding.VerifyPermissionsAsync(_screenAccessEnabled, ct);
+    }
+
+    private async Task<LocalAccessProbeResult> RunOnboardingAccessProbeAsync(bool includeScreen, CancellationToken ct)
+    {
+        if (_disposed || _qaConfig is not null)
+        {
+            return new LocalAccessProbeResult(
+                LocalScreenProbeState.Unknown,
+                LocalMicrophoneProbeState.Unknown,
+                string.Empty,
+                Superseded: true);
+        }
+        if (IsAccessCheckOrRecoveryBlocked)
+        {
+            return new LocalAccessProbeResult(
+                LocalScreenProbeState.Unavailable,
+                LocalMicrophoneProbeState.Unavailable,
+                "请在当前任务和语音结束后再做本机检查。");
+        }
+        LocalAccessProbeResult result = await _accessCheck
+            .RunStructuredAsync(includeScreen, _targetMonitorHandle, ct)
+            .ConfigureAwait(false);
         if (!_disposed && ScreenAccessDenied)
             ClearDesktopFrames();
         return result;
@@ -176,9 +271,12 @@ public sealed class DesktopAgentHost : IDisposable
     {
         if (_disposed)
             return;
+        // Codex P0 #2: Synchronous revocation, active-work stop, and frame invalidation stay strictly PRIMARY;
+        // onboarding recovery notification runs ONLY AFTER synchronous teardown is initiated!
         _accessCheck.Invalidate(denied: true);
         _ = StopForUnavailableSessionAsync();
         DispatchError(LocalAccessCheck.ScreenDeniedMessage);
+        _onboarding.ReportRuntimeRevocation(OnboardingPermissionKind.Screen, LocalAccessCheck.ScreenDeniedMessage);
     }
 
     private void RequireDesktopAccess()
@@ -460,6 +558,7 @@ public sealed class DesktopAgentHost : IDisposable
                 _session.ScreenAccessEnabled = value;
                 _session.DesktopControlEnabled = value;
             }
+            _onboarding.ReportScreenAccessModeChanged(value);
             RaiseSnapshot(value ? "桌面 Agent 模式已开启（看屏+控制）" : "已切换为仅对话模式");
         }
     }
@@ -773,6 +872,19 @@ public sealed class DesktopAgentHost : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_voiceActive) return;
+        Interlocked.Increment(ref _voiceStartingCount);
+        try
+        {
+            await StartVoiceCoreAsync(requiredGeneration).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _voiceStartingCount);
+        }
+    }
+
+    private async Task StartVoiceCoreAsync(long? requiredGeneration)
+    {
         RequireDesktopAccess();
         if (PushToTalkEnabled && (!_desktopAgentMode || _registeredHotKeys?.VoiceToggle.Registered != true))
             throw new AssistantException("按住说话需要桌面 Agent 模式和 Ctrl+Alt+Space。请解除快捷键冲突并重启，或改用文字。");
@@ -809,6 +921,7 @@ public sealed class DesktopAgentHost : IDisposable
                 if (!_voiceForwardingGate.IsCurrent(generation))
                     return;
                 _accessCheck.MarkMicrophoneDenied();
+                _onboarding.ReportRuntimeRevocation(OnboardingPermissionKind.Microphone, LocalAccessCheck.MicrophoneDeniedMessage);
                 throw new AssistantException(LocalAccessCheck.MicrophoneDeniedMessage);
             }
         }
@@ -851,7 +964,10 @@ public sealed class DesktopAgentHost : IDisposable
         audio.CaptureStarted += () =>
         {
             if (_voiceForwardingGate.IsEnabled(generation))
+            {
                 _accessCheck.ClearMicrophoneDenied();
+                _onboarding.ReportLiveMicrophoneCaptureStarted();
+            }
         };
 
         // Pre-warm Entra token, Tier-1 KV Cache + HTTP/2 pool, and local WGC D3D11 pool in parallel while connecting STT.
@@ -1228,6 +1344,9 @@ public sealed class DesktopAgentHost : IDisposable
         DispatchError(micDenied
             ? LocalAccessCheck.MicrophoneDeniedMessage
             : (ex is AssistantException ? ex.Message : $"语音连接异常：{ex.Message}"));
+        // Codex P0 #2: Notify onboarding recovery strictly AFTER synchronous teardown + error dispatch!
+        if (micDenied)
+            _onboarding.ReportRuntimeRevocation(OnboardingPermissionKind.Microphone, LocalAccessCheck.MicrophoneDeniedMessage);
     }
 
     internal static AgentHudSnapshot ResolveSnapshotAfterVoiceStop(
@@ -1838,7 +1957,10 @@ public sealed class DesktopAgentHost : IDisposable
                     EnableAutoCaptureOnTurnStart = true
                 },
                 memoryConsolidator: _memoryConsolidator,
-                cloudDecision: _qaConfig is null && _telemetryEnabled
+                // v1.80.0 (#187/#190): Decouple voice router / decision sidecar from _telemetryEnabled so disabling
+                // telemetry never silently drops an explicitly configured local Gemma or cloud voice router
+                // (sink already falls back to NullTelemetrySink.Instance; QA isolation stays intact!).
+                cloudDecision: _qaConfig is null
                     ? CloudDecisionSidecar.FromEnvironment(() => AzureCliSignIn.Connect(cachedOnly: true), sink, _desktop.TryGetDecisionApp)
                     : null,
                 speakerEmbeddingEngine: speakerEngine,
@@ -1847,6 +1969,7 @@ public sealed class DesktopAgentHost : IDisposable
                 dualRailDiarizationClient: _dualRailClient,
                 activeCallHintDetector: _activeCallHintDetector);
 
+            session.IsTextComposingProvider = () => _isTextComposing;
             session.MemoryStoreMutated += () => _memoryNotesController?.RefreshMemoryFromDisk();
             session.ScreenAccessEnabled = _screenAccessEnabled;
             session.DesktopControlEnabled = _desktopControlEnabled;
@@ -2063,6 +2186,7 @@ public sealed class DesktopAgentHost : IDisposable
         if (_disposed) return;
         _disposed = true;
         CancelAccessCheck();
+        _onboarding.Dispose();
         if (_desktop is not null)
             _desktop.CaptureService.AccessDenied -= OnCaptureAccessDenied;
         SystemEvents.SessionSwitch -= OnSessionSwitch;

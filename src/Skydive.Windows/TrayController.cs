@@ -84,6 +84,8 @@ public sealed class TrayController : IDisposable
     public event Action<nint?>? DisplaySelectionChanged;
     public event Action? EmergencyStopRequested;
     public event Action? ClearOverlaysRequested;
+    public event Action? OpenPermissionGuideRequested;
+    public event Action? ResetPermissionOnboardingRequested;
     public event Action? OpenMemoryNotesRequested;
     public event Action? OpenLogsRequested;
     public event Action? SignInRequested;
@@ -228,6 +230,14 @@ public sealed class TrayController : IDisposable
         var clearOverlaysItem = new MenuItem { Header = "清除桌面标注" };
         clearOverlaysItem.Click += (_, _) => ClearOverlaysRequested?.Invoke();
 
+        var permissionsMenu = new MenuItem { Header = "权限与设备" };
+        var openGuideItem = new MenuItem { Header = "权限引导与状态…" };
+        openGuideItem.Click += (_, _) => OpenPermissionGuideRequested?.Invoke();
+        var resetOnboardingItem = new MenuItem { Header = "重置权限引导" };
+        resetOnboardingItem.Click += (_, _) => ResetPermissionOnboardingRequested?.Invoke();
+        permissionsMenu.Items.Add(openGuideItem);
+        permissionsMenu.Items.Add(resetOnboardingItem);
+
         var openMemoryNotesItem = new MenuItem { Header = "历史记录与长期记忆" };
         openMemoryNotesItem.Click += (_, _) => OpenMemoryNotesRequested?.Invoke();
 
@@ -269,6 +279,7 @@ public sealed class TrayController : IDisposable
         _contextMenu.Items.Add(_clickEffectMenuItem);
         _contextMenu.Items.Add(emergencyStopItem);
         _contextMenu.Items.Add(clearOverlaysItem);
+        _contextMenu.Items.Add(permissionsMenu);
         _contextMenu.Items.Add(new Separator());
         _contextMenu.Items.Add(openMemoryNotesItem);
         _contextMenu.Items.Add(openLogsItem);

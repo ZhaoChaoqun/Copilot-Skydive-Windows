@@ -89,6 +89,7 @@ public static class SkydiveEnvConfig
     public const string EnterpriseGuardrailEnvVar = "SKYDIVE_ENTERPRISE_GUARDRAIL";
     public const string OverlayCapturableEnvVar = "SKYDIVE_OVERLAY_CAPTURABLE";
     public const string VoiceHoldEnabledEnvVar = "SKYDIVE_VOICE_HOLD_ENABLED";
+    public const string SkipOnboardingEnvVar = "SKYDIVE_SKIP_ONBOARDING";
     public const string ClickEffectStyleEnvVar = "SKYDIVE_CLICK_EFFECT_STYLE";
     public const string SmartTurnProbeSilenceMsEnvVar = "SKYDIVE_SMART_TURN_PROBE_SILENCE_MS";
     public const string SmartTurnRecheckIntervalMsEnvVar = "SKYDIVE_SMART_TURN_RECHECK_INTERVAL_MS";
@@ -1577,6 +1578,13 @@ public static class SkydiveEnvConfig
     /// </summary>
     public static bool ResolveVoiceHoldEnabled(Func<string, string?>? envReader = null) =>
         ParseBoolDefaultFalse((envReader ?? GetValue)(VoiceHoldEnabledEnvVar));
+
+    /// <summary>
+    /// Opt-in bypass for the first-launch Windows permissions onboarding guide
+    /// (<c>SKYDIVE_SKIP_ONBOARDING</c>, default <c>false</c>; always bypassed in QA and test harnesses).
+    /// </summary>
+    public static bool ResolveSkipOnboarding(Func<string, string?>? envReader = null) =>
+        ParseBoolDefaultFalse((envReader ?? GetValue)(SkipOnboardingEnvVar));
 
     /// <summary>
     /// Runtime mode for speaker verification &amp; addressee admission

@@ -18,6 +18,13 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
     /// </summary>
     internal Func<VoiceRouterInput, string, CancellationToken, Task<VoiceRouterVerdict>>? VoiceRouterOverrideForTesting { get; set; }
 
+    /// <summary>
+    /// Thread-safe editor focus / IME composition state provider supplied by the host UI (macOS PR #190):
+    /// blocks unconfirmed live partial speech from launching <c>Idle.Run</c> while the user is typing
+    /// or composing text in the HUD editor.
+    /// </summary>
+    public Func<bool>? IsTextComposingProvider { get; set; }
+
     internal SingleTrackVoiceCoordinator VoiceCoordinatorForTesting => _voiceCoordinator;
 
     internal bool IsSemanticVoiceRouterActive =>
@@ -86,6 +93,10 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
             }
         }
 
+        bool textComposing = false;
+        try { textComposing = IsTextComposingProvider?.Invoke() == true; }
+        catch { /* Best-effort UI focus probe; never break voice routing. */ }
+
         return new SingleTrackHostState(
             State: routerState,
             TurnEpoch: epoch,
@@ -96,7 +107,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
             FrontmostApp: _desktop.ActiveAppName ?? string.Empty,
             SemanticRouterActive: IsSemanticVoiceRouterActive,
             ActiveForegroundUtteranceId: foregroundUid,
-            IsTextComposing: false,
+            IsTextComposing: textComposing,
             AcceptingFollowUp: acceptingFollowUp);
     }
 
@@ -660,6 +671,17 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
                     if (IsUtteranceRetiredOrCancelled(primaryUid))
                         return false;
                 }
+            }
+            // #190 P1: Re-check live editor focus / IME composition inside SubmitTurnCoreAsync adoption
+            // so a late post-await unconfirmed Partial can NEVER hijack active user typing!
+            if (!speechConfirmed)
+            {
+                try
+                {
+                    if (IsTextComposingProvider?.Invoke() == true)
+                        return false;
+                }
+                catch { }
             }
             return true;
         };

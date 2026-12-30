@@ -2659,6 +2659,48 @@ internal static class DesktopAgentChecks
         await RunV161SpeakerStorageAndWasapiChecksAsync(ct);
         await RunV162TrayVoiceModesAndTapChecksAsync(ct);
         RunV164FocusDispositionWindowsChecks();
+        await RunV180PermissionsOnboardingAndLocalAccessChecksAsync(ct);
+    }
+
+    private static async Task RunV180PermissionsOnboardingAndLocalAccessChecksAsync(CancellationToken ct)
+    {
+        // 1. Structured LocalAccessCheck returns explicit positive evidence (Verified / Denied / Unavailable / SkippedConversationOnly)
+        //    and preserves MicrophoneDenied across enumeration until ClearMicrophoneDenied()!
+        var okProbe = new LocalAccessCheck((_, _) => Task.CompletedTask, () => { });
+        LocalAccessProbeResult okRes = await okProbe.RunStructuredAsync(includeScreen: true, monitor: null, ct);
+        LocalAccessProbeResult convRes = await okProbe.RunStructuredAsync(includeScreen: false, monitor: null, ct);
+        okProbe.MarkMicrophoneDenied();
+        LocalAccessProbeResult afterDenialEnum = await okProbe.RunStructuredAsync(includeScreen: true, monitor: null, ct);
+        okProbe.ClearMicrophoneDenied();
+        LocalAccessProbeResult afterClear = await okProbe.RunStructuredAsync(includeScreen: true, monitor: null, ct);
+
+        var unavailProbe = new LocalAccessCheck((_, _) => throw new InvalidOperationException("Display locked"), () => { });
+        LocalAccessProbeResult unavailRes = await unavailProbe.RunStructuredAsync(includeScreen: true, monitor: null, ct);
+
+        var deniedProbe = new LocalAccessCheck((_, _) => throw new UnauthorizedAccessException("WGC denied"), () => { });
+        LocalAccessProbeResult deniedRes = await deniedProbe.RunStructuredAsync(includeScreen: true, monitor: null, ct);
+
+        Check(
+            okRes is { Screen: LocalScreenProbeState.Verified, Microphone: LocalMicrophoneProbeState.DeviceFoundUnverified, Superseded: false } &&
+            convRes.Screen == LocalScreenProbeState.SkippedConversationOnly &&
+            afterDenialEnum.Microphone == LocalMicrophoneProbeState.Denied &&
+            afterClear.Microphone == LocalMicrophoneProbeState.DeviceFoundUnverified &&
+            unavailRes.Screen == LocalScreenProbeState.Unavailable &&
+            !unavailProbe.ScreenDenied &&
+            deniedRes.Screen == LocalScreenProbeState.Denied &&
+            deniedProbe.ScreenDenied,
+            "v1.80 #138: LocalAccessCheck.RunStructuredAsync distinguishes Verified/Unavailable/Denied/SkippedConversationOnly and preserves MicrophoneDenied across enumeration");
+
+        // 2. DesktopAgentHost under test harness bypasses onboarding without modal/disk I/O and exposes SetTextComposing cleanly
+        using var host = new DesktopAgentHost(telemetryEnabled: false);
+        host.SetTextComposing(true);
+        host.SetTextComposing(false);
+        Check(
+            host.Onboarding.Snapshot.IsBypassed &&
+            host.Onboarding.Snapshot.Step == OnboardingStep.Running &&
+            !host.Onboarding.Snapshot.ShouldPresentOnStartup &&
+            !host.IsAccessCheckOrRecoveryBlocked,
+            "v1.80 #138/#190: DesktopAgentHost bypasses onboarding in test harness and exposes non-blocking idle/composing state");
     }
 
     private static void RunV164FocusDispositionWindowsChecks()

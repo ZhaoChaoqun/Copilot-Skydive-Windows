@@ -1,18 +1,20 @@
 <#
 .SYNOPSIS
 Launches an external loopback-only llama-server instance serving a local Gemma GGUF model
-for Skydive Windows local voice decision scoring (SKYDIVE_DECISION_BACKEND=local).
+for Skydive Windows single-track 5-class semantic voice routing (wait/chat/run/change/stop;
+SKYDIVE_DECISION_BACKEND=local).
 
 .DESCRIPTION
 Aligned 1:1 with macOS Skydive LlamaGemmaDecisionSidecar flags:
   --host 127.0.0.1 --port <Port> --offline -np 2 -c <ContextSize>
   --cache-prompt --swa-full --reasoning off --no-webui
 
-Skydive itself never downloads models or spawns llama-server automatically.
+Skydive itself never downloads models, never spawns llama-server automatically, and never
+silently falls back to cloud routing when loopback inference is unavailable.
 Run this helper manually in a foreground terminal (Ctrl+C to stop), then set:
   SKYDIVE_DECISION_BACKEND=local
   SKYDIVE_DECISION_LOCAL_URL=http://127.0.0.1:<Port>
-  SKYDIVE_CLOUD_DECISION_MODE=shadow   # or active to opt into early planning
+  SKYDIVE_CLOUD_DECISION_MODE=shadow   # shadow/off use 0ms deterministic fallback; set active to opt into 5-class semantic routing
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File scripts\start-local-gemma-decision.ps1 `
@@ -71,7 +73,7 @@ Write-Host "Starting local Gemma llama-server on http://127.0.0.1:$Port (Ctrl+C 
 Write-Host "Configure %LocalAppData%\CopilotSkydive\.env with:"
 Write-Host "  SKYDIVE_DECISION_BACKEND=local"
 Write-Host "  SKYDIVE_DECISION_LOCAL_URL=http://127.0.0.1:$Port"
-Write-Host "  SKYDIVE_CLOUD_DECISION_MODE=shadow   # set to active only to opt into early planning"
+Write-Host "  SKYDIVE_CLOUD_DECISION_MODE=shadow   # shadow/off use 0ms deterministic fallback; set active to opt into 5-class semantic routing"
 
 & $resolvedServer @argsList
 exit $LASTEXITCODE

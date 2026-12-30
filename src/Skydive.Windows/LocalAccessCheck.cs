@@ -52,7 +52,24 @@ internal sealed class LocalAccessCheck(
 
     public async Task<string?> RunAsync(bool includeScreen, nint? monitor)
     {
-        using var check = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        LocalAccessProbeResult result = await RunStructuredAsync(includeScreen, monitor).ConfigureAwait(false);
+        return result.Superseded ? null : result.SummaryMessage;
+    }
+
+    /// <summary>
+    /// Single-flight, generation-fenced structured WGC + WASAPI local probe (5s hard timeout, zero polling).
+    /// Returns explicit positive evidence (<see cref="LocalScreenProbeState.Verified"/>) rather than inferring
+    /// readiness from <c>!ScreenDenied</c>, and never clears a confirmed <see cref="MicrophoneDenied"/> via device enumeration.
+    /// </summary>
+    public async Task<LocalAccessProbeResult> RunStructuredAsync(
+        bool includeScreen,
+        nint? monitor,
+        CancellationToken externalCt = default)
+    {
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var check = externalCt.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, externalCt)
+            : CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token);
         CancellationToken ct = check.Token;
         CancellationTokenSource? previous;
         lock (_gate)
@@ -62,30 +79,63 @@ internal sealed class LocalAccessCheck(
         }
         Cancel(previous);
 
-        string? screen = null;
+        LocalScreenProbeState screenState = includeScreen
+            ? LocalScreenProbeState.Unknown
+            : LocalScreenProbeState.SkippedConversationOnly;
+        string? screenMsg = null;
         try
         {
             // A device driver may ignore cancellation. Wait only for this check's own lifetime.
-            screen = includeScreen
-                ? await Task.Run(() => ProbeScreenAsync(monitor, ct), ct).WaitAsync(ct)
-                : "屏幕：仅对话模式，不检查截图。";
+            if (includeScreen)
+            {
+                (screenState, screenMsg) = await Task.Run(() => ProbeScreenStructuredAsync(monitor, ct), ct).WaitAsync(ct);
+            }
+            else
+            {
+                screenMsg = "屏幕：仅对话模式，不检查截图。";
+            }
+
             ct.ThrowIfCancellationRequested();
-            string microphone = await Task.Run(() => CheckMicrophone(ct), ct).WaitAsync(ct);
+            (LocalMicrophoneProbeState micState, string micMsg) =
+                await Task.Run(() => CheckMicrophoneStructured(ct), ct).WaitAsync(ct);
+
             lock (_gate)
             {
                 if (!ReferenceEquals(check, _pending))
-                    return null;
-                return $"{screen}\n{microphone}\n不使用麦克风也可以输入文字。";
+                {
+                    return new LocalAccessProbeResult(
+                        LocalScreenProbeState.Unknown,
+                        LocalMicrophoneProbeState.Unknown,
+                        string.Empty,
+                        Superseded: true);
+                }
+                return new LocalAccessProbeResult(
+                    screenState,
+                    micState,
+                    $"{screenMsg}\n{micMsg}\n不使用麦克风也可以输入文字。");
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            bool timedOut = timeoutCts.IsCancellationRequested && !externalCt.IsCancellationRequested;
             lock (_gate)
             {
-                if (!ReferenceEquals(check, _pending))
-                    return null;
-                return screen is null ? "本机检查超时，未确认权限。请稍后重试。" :
-                    $"{screen}\n麦克风检查超时，仍可输入文字。";
+                if (!ReferenceEquals(check, _pending) || !timedOut)
+                {
+                    return new LocalAccessProbeResult(
+                        LocalScreenProbeState.Unknown,
+                        LocalMicrophoneProbeState.Unknown,
+                        string.Empty,
+                        Superseded: true);
+                }
+                string msg = screenMsg is null
+                    ? "本机检查超时，未确认权限。请稍后重试。"
+                    : $"{screenMsg}\n麦克风检查超时，仍可输入文字。";
+                return new LocalAccessProbeResult(
+                    screenMsg is null ? LocalScreenProbeState.Unavailable : screenState,
+                    LocalMicrophoneProbeState.Unavailable,
+                    msg,
+                    TimedOut: true);
             }
         }
         finally
@@ -96,7 +146,7 @@ internal sealed class LocalAccessCheck(
         }
     }
 
-    private async Task<string> ProbeScreenAsync(nint? monitor, CancellationToken ct)
+    private async Task<(LocalScreenProbeState State, string Message)> ProbeScreenStructuredAsync(nint? monitor, CancellationToken ct)
     {
         bool denied;
         try
@@ -112,7 +162,8 @@ internal sealed class LocalAccessCheck(
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or HandoffCaptureUnavailableException or
             COMException or NotSupportedException or Win32Exception or TimeoutException)
         {
-            return "屏幕：暂时无法验证截图。请解锁桌面、检查显示器或离开受保护窗口后重试。";
+            return (LocalScreenProbeState.Unavailable,
+                "屏幕：暂时无法验证截图。请解锁桌面、检查显示器或离开受保护窗口后重试。");
         }
 
         // Bind the result before optional microphone enumeration. A stale success must
@@ -122,18 +173,23 @@ internal sealed class LocalAccessCheck(
             if (_pending?.Token == ct && !ct.IsCancellationRequested)
                 _screenDenied = denied;
         }
-        return denied ? ScreenDeniedMessage : "屏幕：已获取并丢弃一帧，未保存或上传。";
+        return denied
+            ? (LocalScreenProbeState.Denied, ScreenDeniedMessage)
+            : (LocalScreenProbeState.Verified, "屏幕：已获取并丢弃一帧，未保存或上传。");
     }
 
-    private string CheckMicrophone(CancellationToken ct)
+    private (LocalMicrophoneProbeState State, string Message) CheckMicrophoneStructured(CancellationToken ct)
     {
         try
         {
+            ct.ThrowIfCancellationRequested();
             checkInputDevice();
             bool previouslyDenied = _microphoneDenied;
             return previouslyDenied
-                ? "麦克风：已找到默认输入设备，但上次录音被系统拒绝。请确认系统麦克风隐私设置后重新开启语音验证。"
-                : "麦克风：已找到默认输入设备，未录音。录音权限在开启语音时验证。";
+                ? (LocalMicrophoneProbeState.Denied,
+                    "麦克风：已找到默认输入设备，但上次录音被系统拒绝。请确认系统麦克风隐私设置后重新开启语音验证。")
+                : (LocalMicrophoneProbeState.DeviceFoundUnverified,
+                    "麦克风：已找到默认输入设备，未录音。录音权限在开启语音时验证。");
         }
         catch (Exception ex) when (AudioCaptureEngine.IsMicrophoneAccessDenied(ex))
         {
@@ -142,11 +198,11 @@ internal sealed class LocalAccessCheck(
                 if (_pending?.Token == ct && !ct.IsCancellationRequested)
                     _microphoneDenied = true;
             }
-            return MicrophoneDeniedMessage;
+            return (LocalMicrophoneProbeState.Denied, MicrophoneDeniedMessage);
         }
         catch (AssistantException ex)
         {
-            return ex.Message;
+            return (LocalMicrophoneProbeState.Unavailable, ex.Message);
         }
     }
 }
