@@ -10,7 +10,7 @@ public sealed class TranscriptFeed
     public const double DefaultTtlSeconds = 12.0;
     public const int DefaultMaxSegments = 4;
 
-    public sealed record Segment(string? UtteranceId, string Text, double CommittedAtMonotonic);
+    public sealed record Segment(string? UtteranceId, string Text, double CommittedAtMonotonic, long SegmentKey = 0);
 
     public readonly record struct ConsumedSnapshot(
         string Text,
@@ -19,6 +19,8 @@ public sealed class TranscriptFeed
         IReadOnlyList<SingleTrackPlan.GoalSegment> Segments);
 
     private readonly List<Segment> _committedSegments = [];
+    private long _nextSegmentKey;
+    private long _livePartialSegmentKey;
 
     public double TtlSeconds { get; }
     public int MaxSegments { get; }
@@ -151,6 +153,7 @@ public sealed class TranscriptFeed
             ActiveUtteranceId = null;
 
         LivePartialText = trimmed;
+        _livePartialSegmentKey = ++_nextSegmentKey;
         SpeechConfirmed = false;
         LastActivityAtMonotonic = now;
 
@@ -193,6 +196,7 @@ public sealed class TranscriptFeed
                 string? prevUid = ActiveUtteranceId;
                 bool prevConfirmed = SpeechConfirmed;
                 LivePartialText = string.Empty;
+                _livePartialSegmentKey = 0;
                 if (_committedSegments.Count == 0)
                 {
                     ActiveUtteranceId = null;
@@ -215,8 +219,9 @@ public sealed class TranscriptFeed
         if (singleUtteranceOnly)
         {
             _committedSegments.Clear();
-            _committedSegments.Add(new Segment(normalizedUid, trimmed, now));
+            _committedSegments.Add(new Segment(normalizedUid, trimmed, now, ++_nextSegmentKey));
             LivePartialText = string.Empty;
+            _livePartialSegmentKey = 0;
             ActiveUtteranceId = normalizedUid;
             SpeechConfirmed = true;
             LastActivityAtMonotonic = now;
@@ -229,11 +234,11 @@ public sealed class TranscriptFeed
             : -1;
         if (existingIndex >= 0)
         {
-            _committedSegments[existingIndex] = new Segment(normalizedUid, trimmed, now);
+            _committedSegments[existingIndex] = new Segment(normalizedUid, trimmed, now, ++_nextSegmentKey);
         }
         else
         {
-            _committedSegments.Add(new Segment(normalizedUid, trimmed, now));
+            _committedSegments.Add(new Segment(normalizedUid, trimmed, now, ++_nextSegmentKey));
             if (_committedSegments.Count > MaxSegments)
                 _committedSegments.RemoveRange(0, _committedSegments.Count - MaxSegments);
         }
@@ -245,13 +250,17 @@ public sealed class TranscriptFeed
             // Keep LivePartialText ONLY if it genuinely belongs to normalizedNewer; NEVER attach
             // the just-finalized older utterance's stale partial text to a newly started younger UID!
             if (!string.Equals(ActiveUtteranceId, normalizedNewer, StringComparison.Ordinal))
+            {
                 LivePartialText = string.Empty;
+                _livePartialSegmentKey = 0;
+            }
             ActiveUtteranceId = normalizedNewer;
             SpeechConfirmed = false;
         }
         else
         {
             LivePartialText = string.Empty;
+            _livePartialSegmentKey = 0;
             ActiveUtteranceId = normalizedUid;
             SpeechConfirmed = true;
         }
@@ -298,6 +307,7 @@ public sealed class TranscriptFeed
         if (!string.IsNullOrEmpty(ActiveUtteranceId) && matchingUids.Contains(ActiveUtteranceId))
         {
             LivePartialText = string.Empty;
+            _livePartialSegmentKey = 0;
             ActiveUtteranceId = _committedSegments.Count > 0 ? _committedSegments[^1].UtteranceId : null;
         }
 
@@ -338,6 +348,7 @@ public sealed class TranscriptFeed
         string? prevUid = ActiveUtteranceId;
         bool prevConfirmed = SpeechConfirmed;
         LivePartialText = string.Empty;
+        _livePartialSegmentKey = 0;
         if (_committedSegments.Count == 0)
         {
             ActiveUtteranceId = null;
@@ -354,11 +365,108 @@ public sealed class TranscriptFeed
             Revision = unchecked(Revision + 1);
     }
 
+    /// <summary>Captures stable internal keys of all committed and live segments (including anonymous segments).</summary>
+    public HashSet<long> SnapshotSegmentKeys()
+    {
+        var keys = new HashSet<long>();
+        for (int i = 0; i < _committedSegments.Count; i++)
+        {
+            if (_committedSegments[i].SegmentKey > 0)
+                keys.Add(_committedSegments[i].SegmentKey);
+        }
+        if (LivePartialText.Length > 0 && _livePartialSegmentKey > 0)
+            keys.Add(_livePartialSegmentKey);
+        return keys;
+    }
+
+    /// <summary>
+    /// Post-<c>speechStopped</c> partial revision (e.g. <c>Alice -&gt; speechStopped -&gt; Bob</c>) for an utterance
+    /// already present in this feed: updates text, bumps <see cref="Revision"/> so any in-flight pre-stop <c>.run</c>
+    /// for stale text is deterministically rejected, and marks evaluated without triggering premature dispatch.
+    /// </summary>
+    public bool UpdatePostStopPartialRevision(string? rawText, string? utteranceId, double now, bool singleUtteranceOnly = false)
+    {
+        if (string.IsNullOrEmpty(utteranceId))
+            return false;
+        bool present = string.Equals(ActiveUtteranceId, utteranceId, StringComparison.Ordinal) ||
+                       _committedSegments.Any(s => string.Equals(s.UtteranceId, utteranceId, StringComparison.Ordinal));
+        if (!present)
+            return false;
+        if (IngestPartial(rawText, utteranceId, now, singleUtteranceOnly))
+        {
+            MarkEvaluated(Revision);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Removes ONLY entries matching <paramref name="matchingKeys"/> or <paramref name="matchingUids"/>,
+    /// safely isolating anonymous segments by their internal <c>SegmentKey</c> so a stale anonymous <c>Stop</c>
+    /// never wipes younger anonymous or named utterances!
+    /// </summary>
+    public void ConsumeMatchingKeys(IReadOnlySet<long>? matchingKeys, IReadOnlySet<string>? matchingUids = null)
+    {
+        bool hasKeys = matchingKeys is { Count: > 0 };
+        bool hasUids = matchingUids is { Count: > 0 };
+        if (!hasKeys && !hasUids)
+            return;
+
+        string beforeText = Text;
+        int beforeCount = _committedSegments.Count;
+        string? beforeUid = ActiveUtteranceId;
+        bool beforeConfirmed = SpeechConfirmed;
+
+        for (int i = _committedSegments.Count - 1; i >= 0; i--)
+        {
+            Segment seg = _committedSegments[i];
+            bool hit = (hasKeys && seg.SegmentKey > 0 && matchingKeys!.Contains(seg.SegmentKey)) ||
+                       (hasUids && !string.IsNullOrEmpty(seg.UtteranceId) && matchingUids!.Contains(seg.UtteranceId));
+            if (hit)
+                _committedSegments.RemoveAt(i);
+        }
+
+        bool liveHit = (hasKeys && _livePartialSegmentKey > 0 && matchingKeys!.Contains(_livePartialSegmentKey)) ||
+                       (hasUids && !string.IsNullOrEmpty(ActiveUtteranceId) && matchingUids!.Contains(ActiveUtteranceId));
+        if (liveHit)
+        {
+            LivePartialText = string.Empty;
+            _livePartialSegmentKey = 0;
+            ActiveUtteranceId = _committedSegments.Count > 0 ? _committedSegments[^1].UtteranceId : null;
+        }
+
+        if (_committedSegments.Count == 0 && LivePartialText.Length == 0)
+        {
+            SpeechConfirmed = false;
+            ActiveUtteranceId = null;
+            LastActivityAtMonotonic = null;
+        }
+        else if (LivePartialText.Length == 0)
+        {
+            bool activeIsDistinctPendingNewer = !string.IsNullOrEmpty(ActiveUtteranceId) &&
+                                                !_committedSegments.Any(s => string.Equals(s.UtteranceId, ActiveUtteranceId, StringComparison.Ordinal));
+            SpeechConfirmed = !activeIsDistinctPendingNewer;
+        }
+        else
+        {
+            SpeechConfirmed = false;
+        }
+
+        if (!string.Equals(Text, beforeText, StringComparison.Ordinal) ||
+            _committedSegments.Count != beforeCount ||
+            !string.Equals(ActiveUtteranceId, beforeUid, StringComparison.Ordinal) ||
+            SpeechConfirmed != beforeConfirmed)
+        {
+            Revision = unchecked(Revision + 1);
+        }
+    }
+
     public void Clear()
     {
         bool hadState = _committedSegments.Count > 0 || LivePartialText.Length > 0 || ActiveUtteranceId is not null || SpeechConfirmed;
         _committedSegments.Clear();
         LivePartialText = string.Empty;
+        _livePartialSegmentKey = 0;
         ActiveUtteranceId = null;
         SpeechConfirmed = false;
         LastActivityAtMonotonic = null;
@@ -555,6 +663,7 @@ public sealed class SingleTrackPlan
         _lastDispatchedUtteranceIds.Clear();
         _lastDispatchedUtteranceIds.AddRange(UtteranceIds);
         _hasFrozenDispatchedSnapshot = IsActive;
+        Revision++;
     }
 
     /// <summary>
@@ -729,7 +838,58 @@ public sealed class SingleTrackPlan
             }
         }
 
+        Revision++;
         return IsDirty;
+    }
+
+    public readonly record struct DirtyGoalSnapshot(string Goal, long PlanRevision, IReadOnlyList<string> UtteranceIds);
+
+    public long Revision { get; private set; }
+
+    public bool IsUnconfirmedForEpoch(ulong epoch) =>
+        IsActive && TurnEpoch == epoch && !SpeechConfirmed;
+
+    /// <summary>
+    /// Non-destructively peeks a pending dirty goal update without advancing <see cref="LastDispatchedGoal"/>,
+    /// so a failed screenshot capture or rolled-back incomplete continuation NEVER loses the update!
+    /// </summary>
+    public DirtyGoalSnapshot? PeekDirtyForDrain(ulong? expectedTurnEpoch = null)
+    {
+        if (!IsActive || !IsDirty)
+            return null;
+        if (expectedTurnEpoch.HasValue && TurnEpoch != expectedTurnEpoch.Value)
+            return null;
+        string rendered = ActiveGoal;
+        if (rendered.Length == 0)
+            return null;
+        return new DirtyGoalSnapshot(rendered, Revision, UtteranceIds);
+    }
+
+    /// <summary>
+    /// Commits a previously peeked dirty goal update ONLY once its fresh screenshot + continuation actually
+    /// succeeded; if a newer in-flight <c>Run</c> mutated the plan in the meantime, <see cref="IsDirty"/>
+    /// remains <c>true</c> for a follow-up drain!
+    /// </summary>
+    public bool AcknowledgeDirtyDispatched(long expectedPlanRevision, string dispatchedGoal, IReadOnlyList<string>? dispatchedUids = null)
+    {
+        if (!IsActive || string.IsNullOrEmpty(dispatchedGoal))
+            return false;
+        LastDispatchedGoal = dispatchedGoal;
+        _lastDispatchedUtteranceIds.Clear();
+        if (dispatchedUids is not null)
+        {
+            for (int i = 0; i < dispatchedUids.Count; i++)
+            {
+                if (!string.IsNullOrEmpty(dispatchedUids[i]))
+                    _lastDispatchedUtteranceIds.Add(dispatchedUids[i]);
+            }
+        }
+        else
+        {
+            _lastDispatchedUtteranceIds.AddRange(UtteranceIds);
+        }
+        _hasFrozenDispatchedSnapshot = true;
+        return Revision == expectedPlanRevision;
     }
 
     /// <summary>Explicitly retires a pending textless utterance ID (e.g. when its empty Final arrives).</summary>
@@ -741,16 +901,10 @@ public sealed class SingleTrackPlan
 
     public string? ConsumeDirtyForDrain()
     {
-        if (!IsActive || !IsDirty)
+        if (PeekDirtyForDrain() is not { } snap)
             return null;
-        string rendered = ActiveGoal;
-        if (rendered.Length == 0)
-            return null;
-        LastDispatchedGoal = rendered;
-        _lastDispatchedUtteranceIds.Clear();
-        _lastDispatchedUtteranceIds.AddRange(UtteranceIds);
-        _hasFrozenDispatchedSnapshot = true;
-        return rendered;
+        _ = AcknowledgeDirtyDispatched(snap.PlanRevision, snap.Goal, snap.UtteranceIds);
+        return snap.Goal;
     }
 
     public void Complete(bool executedExternalOrVisual, bool hadHardRefusal, double now)
@@ -924,6 +1078,7 @@ public sealed class SingleTrackPlan
         _pendingUnconfirmedUtteranceIds.Clear();
         _hasAnonymousUnconfirmedUtterance = false;
         _hasFrozenDispatchedSnapshot = false;
+        Revision++;
     }
 
     private static List<string> Deduplicate(IReadOnlyList<string>? ids)

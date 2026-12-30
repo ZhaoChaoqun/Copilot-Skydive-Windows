@@ -1012,8 +1012,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             session.OnVoiceStablePartialTranscript("bystander", near, "ambient", identityVerified: true);
             session.OnVoiceSpeechStopped(near, "ambient", "bystander");
             check(quiet && session.ActiveUtteranceIdForTesting is null && !session.IsSpeechStoppedWatchdogArmedForTesting &&
-                  !session.HasPendingSpeculativeTurnForTesting && session.UnactedVoiceFragmentCount == 0,
-                "Unheld onset never creates a voice frame ticket, partial, watchdog or speculation; a repeated onset cannot arm it");
+                  !session.VoiceCoordinatorForTesting.HasPendingWork && session.UnactedVoiceFragmentCount == 0,
+                "Unheld onset never creates a voice frame ticket, partial, watchdog or pending single-track work; a repeated onset cannot arm it");
 
             long? accepted = session.OnVoiceSpeechStarted("held", pushToTalkHeld: true);
             session.OnVoiceSpeechStopped(near, "held");
@@ -1363,8 +1363,14 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await step2Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
         long epochBeforeSteer = session.TurnEpoch;
 
-        // Spoken non-brake cooperative steering arrives while step 2 is in flight -> yields step 2, preserves epoch & EffectLedger!
-        // (Compound "别发..." brakes now synchronously hard-revoke ExecutionPermit before admission per PR #190 P0, covered in V178.)
+        // Spoken semantic .redirect arrives while step 2 is in flight -> yields step 2, preserves epoch & EffectLedger!
+        session.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(
+                inp.State == VoiceRouterState.Running
+                    ? SemanticVoiceRouteDecision.Redirect
+                    : SemanticVoiceRouteDecision.Run,
+                new Dictionary<SemanticVoiceRouteDecision, double>(),
+                0.0));
         session.OnVoiceSpeechStarted("u301");
         session.OnVoiceSpeechStopped(itemId: "u301");
         var steerMetrics = new SpeechUtteranceMetrics(0.035, 0.020, 500, 25);
@@ -1481,6 +1487,15 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             double now = 12;
             using var session = CreateSession(model, desktop, clock: scenario == "late" ? () => now : null,
                 mode: mode, telemetry: telemetry);
+            session.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+                new VoiceRouterVerdict(
+                    inp.State == VoiceRouterState.Running
+                        ? (LlamaGemmaDecisionClient.IsPureEmergencyBrake(inp.Text)
+                            ? SemanticVoiceRouteDecision.Stop
+                            : SemanticVoiceRouteDecision.Redirect)
+                        : SemanticVoiceRouteDecision.Run,
+                    new Dictionary<SemanticVoiceRouteDecision, double>(),
+                    0.0));
             session.OnVoiceSessionStarted();
             var work = session.SubmitTurnAsync("Draft a message", fromVoice: true);
             await entered.Task.WaitAsync(timeout);
@@ -2459,191 +2474,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             recallNoReauth = rep.Completed && round2Images == 0;
         }
 
-        // (c) + (d) P1: Promoted speculative frame retains original capture-time revision (catching false->true toggle)
-        //     AND early capture_permission_revoked cancels the unconsumed promoted speculative response before CompleteTurn!
-        bool promotedSpecRevokeCancels;
-        {
-            var desktop = new SteeringTestDesktop { ObserverReady = true };
-            var archive = new SteeringTestArchive();
-            var telemetry = new SteeringTestTelemetry();
-            var model = new SteeringTestModel((_, _) => Task.FromResult("text FallbackShouldNotRun\ndone\n"))
-            {
-                EnableSpeculative = true
-            };
-            AgentSession? sessionRef = null;
-            telemetry.OnEvent = (ev, _) =>
-            {
-                if (ev == "turn.start")
-                {
-                    sessionRef!.ScreenAccessEnabled = false;
-                    sessionRef!.ScreenAccessEnabled = true;
-                }
-            };
-            using var session = CreateSession(model, desktop, captureOnStart: true, telemetry: telemetry, archive: archive, enableSpeculative: true);
-            sessionRef = session;
-            session.OnVoiceSessionStarted();
-            session.OnVoiceSpeechStarted("uSpecRevoke");
-            session.OnVoicePartialTranscript("打开记事本", "uSpecRevoke");
-            session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecRevoke", "打开记事本");
-            await model.SpeculativeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            var rep = await session.HandleVoiceFinalTranscriptAsync("打开记事本", new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecRevoke");
-            promotedSpecRevokeCancels = rep is not null && !rep.Completed &&
-                                        rep.StopReason == "capture_permission_revoked" &&
-                                        archive.RecordedCount == 0 &&
-                                        model.CancelledPromotedIds.Count >= 1 &&
-                                        desktop.ExecutedTools.Count == 0;
-        }
-
-        check(handoffPreSendRevokeClean && recallNoReauth && promotedSpecRevokeCancels,
-            $"v1.56 R4 P0/P1s: handoff pre-StreamTurnAsync revoke guard, recall_screen original-revision binding, and promoted speculative original-revision + cancel-before-CompleteTurn (handoff={handoffPreSendRevokeClean}, recall={recallNoReauth}, spec={promotedSpecRevokeCancels})");
-
-        // 9. Round-5 P1 regression: Revoking ScreenAccessEnabled (even toggled false->true) WHILE awaiting an in-flight
-        //    promoted speculative stream cancels the promoted stream by ID, drops late deltas, and NEVER executes stale commands!
-        bool inFlightPromotedSpecRevokeBlocked;
-        {
-            var desktop = new SteeringTestDesktop { ObserverReady = true };
-            var awaitEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var awaitRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var model = new SteeringTestModel((_, _) => Task.FromResult("done\n"))
-            {
-                EnableSpeculative = true,
-                OnAwaitPromoted = async (onDelta, ct) =>
-                {
-                    awaitEntered.TrySetResult();
-                    await awaitRelease.Task.WaitAsync(ct);
-                    onDelta("text LateStaleAfterToggle\ndone\n");
-                    return "text LateStaleAfterToggle\ndone\n";
-                }
-            };
-            using var session = CreateSession(model, desktop, captureOnStart: true, enableSpeculative: true);
-            session.OnVoiceSessionStarted();
-            session.OnVoiceSpeechStarted("uSpecInFlightRevoke");
-            session.OnVoicePartialTranscript("打开记事本", "uSpecInFlightRevoke");
-            session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecInFlightRevoke", "打开记事本");
-            await model.SpeculativeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            var turnTask = session.HandleVoiceFinalTranscriptAsync("打开记事本", new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecInFlightRevoke");
-            await awaitEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            session.ScreenAccessEnabled = false;
-            session.ScreenAccessEnabled = true;
-            awaitRelease.TrySetResult();
-            var rep = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
-            inFlightPromotedSpecRevokeBlocked = rep is not null && !rep.Completed &&
-                                                rep.StopReason == "capture_permission_revoked" &&
-                                                model.CancelledPromotedIds.Count >= 1 &&
-                                                desktop.ExecutedTools.Count == 0;
-        }
-        check(inFlightPromotedSpecRevokeBlocked,
-            $"v1.56 R5 P1: revoking ScreenAccessEnabled (even false->true) during AwaitPromotedSpeculativeResponseAsync cancels the promoted stream and blocks late stale commands (ok={inFlightPromotedSpecRevokeBlocked})");
-
-        // 10. Round-6 P1 regressions:
-        // (a) Revoking ScreenAccessEnabled right before AwaitPromotedSpeculativeResponseAsync (where Terra removed the ID and throws AssistantException)
-        //     terminates cleanly with capture_permission_revoked without tripping outer error handling or extra epoch advances!
-        bool preAwaitMissingIdHandledCleanly;
-        {
-            var desktop = new SteeringTestDesktop { ObserverReady = true };
-            var telemetry = new SteeringTestTelemetry();
-            AgentSession? sessionRef = null;
-            var model = new SteeringTestModel((_, _) => Task.FromResult("done\n"))
-            {
-                EnableSpeculative = true,
-                OnAwaitPromoted = (_, _) => throw new AssistantException("Promoted speculative stream was not found.")
-            };
-            telemetry.OnEvent = (ev, fields) =>
-            {
-                if (ev == "protocol.timing" && fields?.GetValueOrDefault("stage") as string == "first_token")
-                    sessionRef!.ScreenAccessEnabled = false;
-            };
-            using var session = CreateSession(model, desktop, captureOnStart: true, telemetry: telemetry, enableSpeculative: true);
-            sessionRef = session;
-            long epochBefore = session.TurnEpoch;
-            session.OnVoiceSessionStarted();
-            session.OnVoiceSpeechStarted("uSpecPreAwait");
-            session.OnVoicePartialTranscript("打开记事本", "uSpecPreAwait");
-            session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecPreAwait", "打开记事本");
-            await model.SpeculativeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            var rep = await session.HandleVoiceFinalTranscriptAsync("打开记事本", new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecPreAwait");
-            preAwaitMissingIdHandledCleanly = rep is not null && !rep.Completed &&
-                                              rep.StopReason == "capture_permission_revoked" &&
-                                              session.TurnEpoch == epochBefore + 1 &&
-                                              desktop.ExecutedTools.Count == 0;
-        }
-
-        // (b) Toggling ScreenAccessEnabled false->true during `model.turn` telemetry right before command batch execution
-        //     still blocks every stale promoted speculative command!
-        bool postModelTurnTelemetryRevokeBlocked;
-        {
-            var desktop = new SteeringTestDesktop { ObserverReady = true };
-            var telemetry = new SteeringTestTelemetry();
-            AgentSession? sessionRef = null;
-            var model = new SteeringTestModel((_, _) => Task.FromResult("done\n"))
-            {
-                EnableSpeculative = true
-            };
-            telemetry.OnEvent = (ev, _) =>
-            {
-                if (ev == "model.turn")
-                {
-                    sessionRef!.ScreenAccessEnabled = false;
-                    sessionRef!.ScreenAccessEnabled = true;
-                }
-            };
-            using var session = CreateSession(model, desktop, captureOnStart: true, telemetry: telemetry, enableSpeculative: true);
-            sessionRef = session;
-            session.OnVoiceSessionStarted();
-            session.OnVoiceSpeechStarted("uSpecModelTurnRevoke");
-            session.OnVoicePartialTranscript("打开记事本", "uSpecModelTurnRevoke");
-            session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecModelTurnRevoke", "打开记事本");
-            await model.SpeculativeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            var rep = await session.HandleVoiceFinalTranscriptAsync("打开记事本", new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uSpecModelTurnRevoke");
-            postModelTurnTelemetryRevokeBlocked = rep is not null && !rep.Completed &&
-                                                  rep.StopReason == "capture_permission_revoked" &&
-                                                  desktop.ExecutedTools.Count == 0;
-        }
-
-        check(preAwaitMissingIdHandledCleanly && postModelTurnTelemetryRevokeBlocked,
-            $"v1.56 R6 P1s: pre-await promoted revoke missing-ID handled cleanly without extra epoch advance, and model.turn-telemetry toggle blocks stale promoted batch (preAwait={preAwaitMissingIdHandledCleanly}, postTel={postModelTurnTelemetryRevokeBlocked})");
-
-        // 11. Round-7 P1 regressions:
-        // (a) Streamed overlay cancelled by promoted screen-access revoke returns capture_permission_revoked without advancing extra epoch!
-        bool streamedOverlayRevokeClean;
-        {
-            var desktop = new SteeringTestDesktop { ObserverReady = true };
-            var overlayGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var overlayStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var overlay = new SteeringTestOverlay
-            {
-                OnApplyOverlay = async (cmd, ct) =>
-                {
-                    overlayStarted.TrySetResult();
-                    await overlayGate.Task.WaitAsync(ct);
-                }
-            };
-            var model = new SteeringTestModel((_, _) => Task.FromResult("done\n"))
-            {
-                EnableSpeculative = true,
-                PromotedBufferedDeltas = ["pen 100,100 200,200\npen 300,300 400,400\ndone\n"],
-                PromotedIsCompleted = true
-            };
-            using var session = CreateSession(model, desktop, captureOnStart: true, overlay: overlay, enableSpeculative: true);
-            long epochBefore = session.TurnEpoch;
-            session.OnVoiceSessionStarted();
-            session.OnVoiceSpeechStarted("uOverlayRevoke");
-            session.OnVoicePartialTranscript("画一条线", "uOverlayRevoke");
-            session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uOverlayRevoke", "画一条线");
-            await model.SpeculativeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            var turnTask = session.HandleVoiceFinalTranscriptAsync("画一条线", new SpeechUtteranceMetrics(0.025, 0.015, 350, 18), "uOverlayRevoke");
-            await overlayStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            // Revoke & re-enable while overlay #1 is running so queued overlay #2 cancels via !IsPromotedStepScreenAccessValid()!
-            session.ScreenAccessEnabled = false;
-            session.ScreenAccessEnabled = true;
-            overlayGate.TrySetResult();
-            var rep = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
-            streamedOverlayRevokeClean = rep is not null && !rep.Completed &&
-                                         rep.StopReason == "capture_permission_revoked" &&
-                                         session.TurnEpoch == epochBefore + 1;
-        }
-        check(streamedOverlayRevokeClean,
-            $"v1.56 R7 P1: streamed overlay cancelled by promoted screen-access revoke exits cleanly without extra epoch advance (ok={streamedOverlayRevokeClean})");
+        check(handoffPreSendRevokeClean && recallNoReauth,
+            $"v1.56 R4 P0/P1s: handoff pre-StreamTurnAsync revoke guard and recall_screen original-revision binding (handoff={handoffPreSendRevokeClean}, recall={recallNoReauth})");
     }
 
     private static async Task TestV158AdaptiveSleepAndContinuationSpeechHoldAsync(Action<bool, string> check)
@@ -2795,9 +2627,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             await session.HandleVoiceFinalTranscriptAsync("open calculator", new SpeechUtteranceMetrics(0.030, 0.018, 300, 15), "uFollowCoalesce");
             var rep = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
 
-            // Captures: 1 initial + 1 steering fresh = 2 (NO wasted post-action settle capture before steering!)
+            // Captures: 1 initial + 1 single_track_drain fresh = 2 (NO wasted post-action settle capture!)
             bool coalescedOk = rep.Completed && modelCalls == 2 && round2SawSteerText &&
-                               holdEndOutcome == "coalesced_into_steering" && desktop.Captures == 2;
+                               holdEndOutcome is "coalesced_into_steering" or "coalesced_single_track_update" &&
+                               desktop.Captures == 2;
             check(coalescedOk,
                 $"v1.58 #170: active follow-up speech holds continuation before settle and coalesces into ONE steering round with ONE fresh screenshot (calls={modelCalls}, caps={desktop.Captures}, outcome={holdEndOutcome}, steer={round2SawSteerText})");
         }
@@ -3031,7 +2864,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             bool stillHoldingForA = sessionDbl.IsHoldingContinuationForActiveSpeechForTesting;
             await sessionDbl.HandleVoiceFinalTranscriptAsync("open notepad", new SpeechUtteranceMetrics(0.030, 0.018, 300, 15), "uRealA");
             var repDbl = await taskDbl.WaitAsync(TimeSpan.FromSeconds(2));
-            bool doubleRejectSafe = repDbl.Completed && stillHoldingForA && outcomeDbl == "coalesced_into_steering";
+            bool doubleRejectSafe = repDbl.Completed && stillHoldingForA &&
+                                    outcomeDbl is "coalesced_into_steering" or "coalesced_single_track_update";
 
             // (c) Physical click during continuation hold wakes hold immediately (outcome="physical_input")
             var gatePhys = new PhysicalInputGate(null, () => 1.0);
@@ -3154,6 +2988,13 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                     return Task.FromResult("done\n");
                 });
             using var sessionSt = CreateSession(modelSt, desktopSt, captureOnStart: true, telemetry: telSt);
+            sessionSt.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+                new VoiceRouterVerdict(
+                    inp.State == VoiceRouterState.Running
+                        ? SemanticVoiceRouteDecision.Redirect
+                        : SemanticVoiceRouteDecision.Run,
+                    new Dictionary<SemanticVoiceRouteDecision, double>(),
+                    0.0));
             sessionSt.OnVoiceSessionStarted();
             var taskSt = sessionSt.SubmitTurnAsync("Click button", true);
             await sampleEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));

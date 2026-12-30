@@ -208,23 +208,11 @@ internal static class V165ReplyActionOrderTests
                 var metrics = new SpeechUtteranceMetrics(0.08, 0.04, 450, 15);
                 session.OnVoiceStablePartialTranscript("Check screen", metrics, "u_v165");
                 session.OnVoiceSpeechStopped(metrics, "u_v165");
-                bool preFinalSpeculationMatchesMode;
-                bool finalAdoptedWithoutExtraRequest;
-                if (!includeVoiceRules)
-                {
-                    // Shadow mode MUST dispatch speculative request BEFORE Final arrives, and Final must adopt it (count stays 5).
-                    preFinalSpeculationMatchesMode = await WaitUntilAsync(() => captured.Count >= 5, 2000);
-                    var voiceReportShadow = await session.HandleVoiceFinalTranscriptAsync("Check screen", metrics, "u_v165");
-                    finalAdoptedWithoutExtraRequest = voiceReportShadow is { Completed: true } && captured.Count == 5;
-                }
-                else
-                {
-                    // Active speaker admission intentionally suppresses pre-Final speculation until speaker admission completes at Final.
-                    await Task.Delay(80);
-                    preFinalSpeculationMatchesMode = captured.Count == 4;
-                    var voiceReportActive = await session.HandleVoiceFinalTranscriptAsync("Check screen", metrics, "u_v165");
-                    finalAdoptedWithoutExtraRequest = voiceReportActive is { Completed: true } && captured.Count == 5;
-                }
+                await Task.Delay(50);
+                // v1.79 #190 single-track: zero legacy pre-Final speculative request; Final dispatches cleanly (count 4 -> 5).
+                bool preFinalSpeculationMatchesMode = captured.Count == 4;
+                var voiceReport = await session.HandleVoiceFinalTranscriptAsync("Check screen", metrics, "u_v165");
+                bool finalAdoptedWithoutExtraRequest = voiceReport is { Completed: true } && captured.Count == 5;
 
                 var formalReport = await session.SubmitTurnAsync("Check screen again", fromVoice: false);
 

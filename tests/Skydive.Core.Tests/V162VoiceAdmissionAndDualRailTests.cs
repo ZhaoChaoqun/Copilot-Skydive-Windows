@@ -741,7 +741,7 @@ internal static class V162VoiceAdmissionAndDualRailTests
                     shadowModel.Requests[0].EphemeralUserContextProvider is null &&
                     shadowEvent.Name == "voice.speaker_shadow" &&
                     noRawTextInShadow &&
-                    shadowSession.RecentAmbientBuffer.GetActiveCount(monoNow) == 0 &&
+                    shadowSession.RouterRecentAmbientBuffer.ActiveCount(monoNow) == 0 &&
                     !File.Exists(shadowProfilePath),
                     "v1.62 #139: Default shadow mode preserves Tier-1 prompt byte-identically and logs privacy-safe telemetry without dropping or persisting");
             }
@@ -776,7 +776,7 @@ internal static class V162VoiceAdmissionAndDualRailTests
                 var suppressed = await activeSession.HandleVoiceFinalTranscriptAsync("中午去吃面吗？", null, "u001");
                 bool suppressedOk = suppressed is null &&
                                     activeModel.Requests.Count == 0 &&
-                                    activeSession.RecentAmbientBuffer.GetActiveCount(monoNow) == 1;
+                                    activeSession.RouterRecentAmbientBuffer.ActiveCount(monoNow) == 1;
 
                 // Owner desktop command admits with [Voice admission] in UserText and [Recent ambient] ONLY in EphemeralUserContextProvider!
                 monoNow += 2.0;

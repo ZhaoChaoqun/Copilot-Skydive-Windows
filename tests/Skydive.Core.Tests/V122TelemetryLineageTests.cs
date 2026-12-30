@@ -252,17 +252,20 @@ internal static class V122TelemetryLineageTests
             // B finishes as punctuation-only noise -> clears u002 & starts replaying A(u001)
             Task<AgentTurnReport?> replayTaskA = replaySession.HandleVoiceFinalTranscriptAsync("...", itemId: "u002");
             await turn1Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
-            // C(u003) barges in BEFORE A executes any external action!
+            // C(u003) arrives while A is running: under #190 single-track, non-brake Final updates SingleTrackPlan
+            // in-flight (preserving A's SSE!) and drains via single_track_drain with exact [u001, u003] lineage!
             replaySession.OnVoiceSpeechStarted("u003");
             replaySession.OnVoiceSpeechStopped(itemId: "u003");
             var finalReportC = await replaySession.HandleVoiceFinalTranscriptAsync("and toggle dark mode", itemId: "u003");
             releaseTurn1.TrySetResult();
-            await replayTaskA;
+            var completedReportA = await replayTaskA;
 
-            var lastStart = replayEvents.LastOrDefault(e => e.Event == "turn.start");
-            var uids = lastStart.Fields?.GetValueOrDefault("utterance_ids") as IReadOnlyList<string>;
-            check(finalReportC is { Completed: true } && uids is not null && uids.SequenceEqual(["u001", "u003"]),
-                "v1.22 PR96 R2 P1 #2: replayed deferred A(u001) after noise B(u002) barged-in by C(u003) preserves exact [u001, u003] lineage");
+            var drainEvent = replayEvents.LastOrDefault(e => e.Event == "continuation.input" &&
+                Equals(e.Fields?.GetValueOrDefault("trigger"), "single_track_drain"));
+            var uids = drainEvent.Fields?.GetValueOrDefault("utterance_ids") as IReadOnlyList<string>;
+            check(finalReportC is null && completedReportA is { Completed: true } &&
+                  uids is not null && uids.SequenceEqual(["u001", "u003"]),
+                "v1.22 PR96 + v1.79 #190: replayed deferred A(u001) after noise B(u002) followed by C(u003) drains cleanly with exact [u001, u003] lineage");
         }
 
         // 6. Out-of-order delayed OnVoiceSpeechStopped(u001) after OnVoiceSpeechStarted(u002) MUST emit u001 without clobbering B(u002)!

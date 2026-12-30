@@ -28,7 +28,6 @@ internal static class TPMHardeningAndRateLimitTests
         await TestCompletedTurnCompactionAndImageBudgetCircuitBreakerAsync(check);
         TestSleepScreenSnapshotUnchangedAndLocalizedDiff(check);
         await TestEndToEndPureSleepContinuationDedupAndResetAsync(check);
-        await TestSpeculativeTwoMismatchCircuitBreakerAsync(check);
     }
 
     private static void TestRateLimitGateParsingClampingAndPhrases(Action<bool, string> check)
@@ -455,13 +454,10 @@ internal static class TPMHardeningAndRateLimitTests
                             requests[2].Images.Count == 0 &&
                             requests[2].UserText.Contains("[Screen unchanged after sleep]", StringComparison.Ordinal);
 
-        // Also verify ResetSession resets speculative mismatch backoff cleanly
         session.ResetSession();
-        bool resetClean = session.SpeculativeMismatchStreakForTesting == 0 &&
-                          session.SpeculativeMismatchCooldownUntilForTesting is null;
 
-        check(report.Completed && singleDeduped && multiDeduped && resetClean,
-            "PR62: AgentSession deduplicates unchanged single- & multi-sleep continuation screenshots end-to-end and resets backoff on ResetSession");
+        check(report.Completed && singleDeduped && multiDeduped,
+            "PR62: AgentSession deduplicates unchanged single- & multi-sleep continuation screenshots end-to-end");
     }
 
     private sealed class RecordingModel(Func<ModelTurnRequest, string> responder) : IAgentModelClient
@@ -498,110 +494,6 @@ internal static class TPMHardeningAndRateLimitTests
         public Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<WindowDescriptor>>([]);
     }
 
-    private static async Task TestSpeculativeTwoMismatchCircuitBreakerAsync(Action<bool, string> check)
-    {
-        double now = 500.0;
-        var streamGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        int specStarts = 0;
-
-        using var terra = new TerraResponsesClient(
-            FakeConnection,
-            new TerraClientOptions(EnableChaining: true),
-            streamExecutorOverride: async (_, ct) =>
-            {
-                Interlocked.Increment(ref specStarts);
-                await streamGate.Task.WaitAsync(ct).ConfigureAwait(false);
-                return MakeSse("r_spec", "say \"hi\"\ndone");
-            });
-
-        var session = new AgentSession(
-            terra,
-            SkydiveWireProtocol.Default,
-            new StubEnv(),
-            new StubOverlay(),
-            NullTelemetrySink.Instance,
-            new StubArchive(),
-            new StubMemory(),
-            options: new AgentSessionOptions { EnableAutoCaptureOnTurnStart = false, SpeculativePartialAsrEnabled = true },
-            monotonicNowProvider: () => now);
-
-        session.OnVoiceSessionStarted();
-        var metrics = new SpeechUtteranceMetrics(0.08, 0.05, 400, 10);
-
-        // PR #111: Mismatch strikes count ONLY for genuinely dispatched independent utterances!
-        // Miss 1 (utterance u1): stop -> dispatch -> Final mismatch -> streak == 1
-        session.OnVoiceSpeechStarted("u1");
-        session.OnVoicePartialTranscript("open calc", "u1");
-        session.OnVoiceSpeechStopped(metrics, "u1");
-        var wait1 = DateTime.UtcNow.AddSeconds(2);
-        while (Volatile.Read(ref specStarts) < 1 && DateTime.UtcNow < wait1)
-            await Task.Delay(10);
-        streamGate.TrySetResult();
-        _ = await session.HandleVoiceFinalTranscriptAsync("open notepad", metrics, "u1");
-        bool afterFirst = session.SpeculativeMismatchStreakForTesting == 1 &&
-                          session.SpeculativeMismatchCooldownUntilForTesting is null;
-
-        foreach (var (uid, partial, final) in new[]
-        {
-            ("tail-en", "open Teams", "open Teams and search how to cancel a subscription"),
-            ("tail-zh", "打开 Teams", "打开Teams然后搜索取消订单流程")
-        })
-        {
-            int before = Volatile.Read(ref specStarts);
-            session.OnVoiceSpeechStarted(uid);
-            session.OnVoicePartialTranscript(partial, uid);
-            session.OnVoiceSpeechStopped(metrics, uid);
-            var deadline = DateTime.UtcNow.AddSeconds(2);
-            while (Volatile.Read(ref specStarts) == before && DateTime.UtcNow < deadline)
-                await Task.Delay(10);
-            var report = await session.HandleVoiceFinalTranscriptAsync(final, metrics, uid);
-            check(report is { Completed: true } && Volatile.Read(ref specStarts) == before + 2 &&
-                  session.SpeculativeMismatchStreakForTesting == 1 && session.SpeculativeMismatchCooldownUntilForTesting is null,
-                $"{uid}: discard and rerun an extended transcript without counting or erasing a prior rewrite");
-        }
-        check(PartialASRShadowEvaluator.ClassifySpeculativeMismatch("打开 Teams", "打开 Teams 然后取消吧") == PartialASRStrictDiffKind.LexicalRewrite &&
-              PartialASRShadowEvaluator.ClassifySpeculativeMismatch("打开 Teams", "打开Teams 算了不要开了") == PartialASRStrictDiffKind.LexicalRewrite &&
-              PartialASRShadowEvaluator.ClassifySpeculativeMismatch("Open Teams", "Open Teams cancel that") == PartialASRStrictDiffKind.LexicalRewrite &&
-              PartialASRShadowEvaluator.ClassifySpeculativeMismatch("输入 1.5", "输入 1/5 再保存") == PartialASRStrictDiffKind.LexicalRewrite,
-            "An appended brake, negation, or changed punctuation is not a benign speech continuation");
-        check(PartialASRShadowEvaluator.ClassifySpeculativeMismatch("打开 Teams", "打开 Teams，然后搜索不要打开陌生链接的原因") == PartialASRStrictDiffKind.TailAppend &&
-              PartialASRShadowEvaluator.ClassifySpeculativeMismatch("打开 Teams", "打开 Teams 然后搜索“算了，别发”") == PartialASRStrictDiffKind.TailAppend &&
-              PartialASRShadowEvaluator.ClassifySpeculativeMismatch("Open Teams", "Open Teams and search why we don't open links") == PartialASRStrictDiffKind.TailAppend,
-            "Negation inside quoted examples or a search object does not count as a directive");
-
-        // Miss 2 (utterance u2): stop -> dispatch -> Final mismatch -> streak == 2 -> trips 35s cooldown!
-        int beforeSecond = Volatile.Read(ref specStarts);
-        session.OnVoiceSpeechStarted("u2");
-        session.OnVoicePartialTranscript("open paint", "u2");
-        session.OnVoiceSpeechStopped(metrics, "u2");
-        var wait2 = DateTime.UtcNow.AddSeconds(2);
-        while (Volatile.Read(ref specStarts) == beforeSecond && DateTime.UtcNow < wait2)
-            await Task.Delay(10);
-        _ = await session.HandleVoiceFinalTranscriptAsync("open terminal", metrics, "u2");
-        bool trippedCooldown = session.SpeculativeMismatchStreakForTesting == 2 &&
-                               session.SpeculativeMismatchCooldownUntilForTesting is { } until &&
-                               Math.Abs(until - (now + 35.0)) < 0.01 &&
-                               !session.HasPendingSpeculativeTurnForTesting;
-
-        // During cooldown (utterance u3): skipped without launching
-        session.OnVoiceSpeechStarted("u3");
-        session.OnVoicePartialTranscript("open browser", "u3");
-        session.OnVoiceSpeechStopped(metrics, "u3");
-        bool skippedDuringCooldown = !session.HasPendingSpeculativeTurnForTesting;
-
-        // After 35s passes, cooldown expires cleanly (utterance u4)
-        now += 36.0;
-        session.OnVoiceSpeechStarted("u4");
-        session.OnVoicePartialTranscript("open settings", "u4");
-        session.OnVoiceSpeechStopped(metrics, "u4");
-        bool resumedAfterCooldown = session.HasPendingSpeculativeTurnForTesting &&
-                                    session.SpeculativeMismatchStreakForTesting == 0;
-
-        session.OnVoiceDisconnected("done");
-
-        check(afterFirst && trippedCooldown && skippedDuringCooldown && resumedAfterCooldown,
-            "PR62+PR111: 2 consecutive dispatched independent utterance text_mismatch misses trip 35s cooldown and auto-reset after expiry");
-    }
 
     private static HttpResponseMessage MakeSse(string id, string wireText)
     {

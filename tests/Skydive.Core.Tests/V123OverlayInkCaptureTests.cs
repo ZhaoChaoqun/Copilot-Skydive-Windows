@@ -203,9 +203,17 @@ internal static class V123OverlayInkCaptureTests
             // Voice barge-in while Turn 1 already drew -> PR #120 cooperative voice steering keeps Turn 1 alive,
             // MUST NOT coalesce/replay "Draw a flower", delivers one-shot "Interrupted drawing:", and on transport drop
             // rolls back while preserving provisional visual summary into Turn 3!
+            session.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+                new VoiceRouterVerdict(
+                    inp.State == VoiceRouterState.Running
+                        ? SemanticVoiceRouteDecision.Redirect
+                        : SemanticVoiceRouteDecision.Run,
+                    new Dictionary<SemanticVoiceRouteDecision, double>(),
+                    0.0));
             session.OnVoiceSpeechStarted("u002");
             session.OnVoiceSpeechStopped(itemId: "u002");
             var t2 = await session.HandleVoiceFinalTranscriptAsync("Make it bigger", itemId: "u002");
+            session.VoiceRouterOverrideForTesting = null;
             releaseTurn1.TrySetResult();
             var t1Report = await t1;
 

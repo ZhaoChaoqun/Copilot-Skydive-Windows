@@ -123,6 +123,8 @@ public sealed partial class AgentSession : IDisposable
         /// <c>CanDeliverSteeringLocked</c> from minting an open permit until Final either enqueues
         /// cooperative steering or hard-revokes this turn (zero timers, strictly scoped to this turn!).
         /// </summary>
+        public bool FromVoice { get; init; }
+        public int VoiceCompletionNotified;
         public string? PreflightSteeringBrakeUid { get; set; }
         public PhysicalInputGate? PhysicalInput { get; set; }
         public volatile PhysicalYieldFence? PhysicalYield;
@@ -350,10 +352,10 @@ public sealed partial class AgentSession : IDisposable
     }
 
     /// <summary>
-    /// True when the session has an active turn, an in-flight speculative promotion, or a pending speculative launch
-    /// (unified Stop/Double-Escape busy predicate, macOS PR #129).
+    /// True when the session has an active turn or pending single-track voice work
+    /// (unified Stop/Double-Escape busy predicate, macOS PR #129 + #190).
     /// </summary>
-    public bool HasActiveWorkForStop => HasActiveTurn || IsPromotingSpeculative || HasPendingSpeculativeTurnForTesting;
+    public bool HasActiveWorkForStop => HasActiveTurn || _voiceCoordinator.HasPendingWork;
 
     /// <summary>
     /// True when any desktop overlay annotation or active ink tool/background tint is present outside open floating Canvases.
@@ -410,7 +412,6 @@ public sealed partial class AgentSession : IDisposable
         }
 
         _captureCoordinator.InvalidatePrewarmedFrames();
-        DiscardPendingSpeculative(reason: "user_cleared_annotations");
         return true;
     }
 
@@ -447,10 +448,8 @@ public sealed partial class AgentSession : IDisposable
     private readonly HashSet<Guid> _dismissedStreamingInkTextIds = [];
     private string? _streamedPartialProse;
 
-    // PR #53: Deterministic monotonic responseGeneration tracking & promoted speculative handle scoping
+    // PR #53: Deterministic monotonic responseGeneration tracking
     private ulong? _activeResponseGeneration;
-    private Guid? _activePromotedSpeculativeId;
-    private bool _activePromotedSpeculativeHasFrame;
 
     private readonly ReplyActionOrder _replyActionOrder;
     public ReplyActionOrder ReplyActionOrder => _replyActionOrder;
@@ -512,7 +511,6 @@ public sealed partial class AgentSession : IDisposable
             SpeakerProfileStore.Configuration.FromEnv(),
             loadFromDisk: false);
         _voiceAdmissionPolicy = voiceAdmissionPolicy ?? new VoiceAdmissionPolicy();
-        _recentAmbientBuffer = recentAmbientBuffer ?? new RecentAmbientBuffer(nowProvider: _monotonicNowProvider);
         _routerRecentAmbientBuffer = new RouterRecentAmbientBuffer(clock: _monotonicNowProvider);
         _activeCallHintDetector = activeCallHintDetector ?? new ActiveCallHintDetector();
         if (speakerAudioTap is not null)
@@ -573,8 +571,7 @@ public sealed partial class AgentSession : IDisposable
             VoiceActive: false,
             DesktopControlEnabled: _desktopControlEnabled,
             ScreenAccessEnabled: _screenAccessEnabled);
-        if (_cloudDecision is { IsActive: true })
-            _cloudDecision.PlanSuggested += OnDecisionPlanSuggested;
+        InitializeSingleTrackVoiceCoordinator();
     }
 
     public AgentHudSnapshot Snapshot
@@ -729,9 +726,8 @@ public sealed partial class AgentSession : IDisposable
 
         bool hadActive = HasActiveTurn;
         ResetVoiceAdmissionState(resetSessionClusters: true);
-        DiscardPendingSpeculative(reason: "cancelled");
-        ResetSpeculativeMismatchBackoff();
-        CancelSpeculativePromotionInFlight();
+        IReadOnlyList<string> endedUids = _voiceCoordinator.RetireAllWorkAndReset(clearCompletedAnchor: true, clearAmbient: false);
+        MarkUtterancesResolved(endedUids);
         ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: !hadActive);
 
         // PR #150: Do NOT prematurely record or wipe an active running turn's memory trajectory when the voice
@@ -1042,7 +1038,6 @@ public sealed partial class AgentSession : IDisposable
                 if (!value)
                 {
                     _screenAccessRevision++;
-                    Interlocked.Increment(ref _decisionAccessRevision);
                     _cloudDecision?.Reset();
                     revokedScreenCts = _screenAccessCts;
                     _screenAccessCts = new CancellationTokenSource();
@@ -1055,21 +1050,7 @@ public sealed partial class AgentSession : IDisposable
 
             if (!value)
             {
-                Guid? activePromotedToCancel = null;
-                lock (_turnControlGate)
-                {
-                    if (_activePromotedSpeculativeId is { } promId && _activePromotedSpeculativeHasFrame)
-                    {
-                        activePromotedToCancel = promId;
-                        _activePromotedSpeculativeId = null;
-                        _activePromotedSpeculativeHasFrame = false;
-                    }
-                }
                 InvalidatePendingReviewAndSteering();
-                DiscardPendingSpeculative(reason: "screen_access_changed");
-                CancelSpeculativePromotionInFlight();
-                if (activePromotedToCancel is { } cancelPromId)
-                    _ = _model.CancelPromotedSpeculativeResponseAsync(cancelPromId);
                 _captureCoordinator.InvalidatePrewarmedFrames();
             }
 
@@ -1118,17 +1099,13 @@ public sealed partial class AgentSession : IDisposable
                     return;
                 if (!value)
                 {
-                    Interlocked.Increment(ref _decisionAccessRevision);
                     _cloudDecision?.Reset();
                 }
                 _desktopControlEnabled = value;
             }
 
             if (!value)
-            {
-                DiscardChangedDecision(null, null, verified: false);
                 InvalidatePendingReviewAndSteering();
-            }
             // Changing DesktopControlEnabled alters BuildEnabledTools() and therefore Tier-1 instructions;
             // invalidate any warmed visual KV candidate so no stale-instructions warmup survives.
             ClearWarmedSpeechStartFrame();
@@ -1297,7 +1274,7 @@ public sealed partial class AgentSession : IDisposable
             lock (_turnControlGate)
             {
                 onsetEpoch = TurnEpoch;
-                turnBusy = _activeTurn is not null || IsPromotingSpeculative;
+                turnBusy = _activeTurn is not null;
             }
         }
         if (turnBusy)
@@ -1305,7 +1282,7 @@ public sealed partial class AgentSession : IDisposable
             LogSessionVisualKvWarmupSkipped("active_turn");
             return Task.CompletedTask;
         }
-        if (!voiceEligible || HasPendingSpeculativeTurnForTesting || !IsScreenAccessStillValid(screenAccessRevision))
+        if (!voiceEligible || !IsScreenAccessStillValid(screenAccessRevision))
             return Task.CompletedTask;
 
         IReadOnlyList<StreamThumbnailSample> recentSamples = _desktop.GetRecentStreamThumbnails(
@@ -1369,9 +1346,7 @@ public sealed partial class AgentSession : IDisposable
             _captureCoordinator.VisualWarmupGeneration != visualGeneration ||
             !_captureCoordinator.VerifyOnsetRevisionStillCurrent(onsetRevision) ||
             TurnEpoch != onsetEpoch ||
-            HasActiveTurn ||
-            IsPromotingSpeculative ||
-            HasPendingSpeculativeTurnForTesting)
+            HasActiveTurn)
         {
             return Task.CompletedTask;
         }
@@ -1440,8 +1415,7 @@ public sealed partial class AgentSession : IDisposable
                 if (warmupToken.IsCancellationRequested ||
                     !IsScreenAccessStillValid(screenAccessRevision) ||
                     TurnEpoch != onsetEpoch ||
-                    HasActiveTurn ||
-                    IsPromotingSpeculative)
+                    HasActiveTurn)
                 {
                     _captureCoordinator.ClearInFlightVisualWarmupIfMatching(warmed.FrameHash, visualGeneration, warmupCts);
                     return;
@@ -1458,8 +1432,7 @@ public sealed partial class AgentSession : IDisposable
                     !IsScreenAccessStillValid(screenAccessRevision) ||
                     _desktop.CaptureDesktopRevision != desktopRevision ||
                     TurnEpoch != onsetEpoch ||
-                    HasActiveTurn ||
-                    IsPromotingSpeculative)
+                    HasActiveTurn)
                 {
                     _captureCoordinator.ClearInFlightVisualWarmupIfMatching(warmed.FrameHash, visualGeneration, warmupCts);
                     return;
@@ -1699,13 +1672,15 @@ public sealed partial class AgentSession : IDisposable
     /// logs `transcription.empty_completed`, clears stale prefetched voice frame &amp; TranscriptFeedback,
     /// discards pending speculation with reason <c>"empty_final"</c>, and restores HUD state when idle.
     /// </summary>
-    public void HandleEmptyVoiceTranscript(int rawLength = 0, bool voiceActive = true)
+    public void HandleEmptyVoiceTranscript(int rawLength = 0, bool voiceActive = true, string? utteranceId = null)
     {
         bool hadActiveTurn;
         lock (_turnControlGate)
             hadActiveTurn = _activeTurn is not null;
 
-        DiscardPendingSpeculative(reason: "empty_final");
+        // Route empty Final into SingleTrackVoiceCoordinator so an unconfirmed in-flight turn owned by this
+        // utterance is cleanly cancelled while unrelated turns or younger utterances remain untouched!
+        _voiceCoordinator.IngestFinal(string.Empty, utteranceId);
         CancelSpeechStoppedWatchdog();
         ClearPrefetchedFrame();
         lock (_voiceStateGate)
@@ -2002,34 +1977,31 @@ public sealed partial class AgentSession : IDisposable
         string userInput,
         bool fromVoice,
         CancellationToken externalCt = default) =>
-        SubmitTurnCoreAsync(userInput, fromVoice, externalCt, promotedSpeculative: null, forceFreshCapture: false);
+        SubmitTurnCoreAsync(userInput, fromVoice, externalCt, forceFreshCapture: false);
 
     private async Task<AgentTurnReport> SubmitTurnCoreAsync(
         string userInput,
         bool fromVoice,
         CancellationToken externalCt,
-        PromotedSpeculativeContext? promotedSpeculative,
         bool forceFreshCapture,
         string? voiceUtteranceId = null,
         string? deferredFlushReason = null,
         bool allowCompoundRedirect = false,
         Func<bool>? entryStillValid = null,
         long? expectedEpochForFallback = null,
-        ulong? ownedPromotionTaskId = null,
-        long? expectedSpeculativePublishSequence = null)
+        bool speechConfirmed = true,
+        IReadOnlyList<SingleTrackPlan.GoalSegment>? goalSegments = null,
+        IReadOnlyList<string>? goalUtteranceIds = null,
+        TaskCompletionSource<bool>? adoptedSignal = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         userInput ??= string.Empty;
 
-        // PR #129 R4/R5 P1 #1/#3: Fast-reject ONLY non-promoted callers without owned promotion tokens BEFORE
-        // cancelling prewarm/speculation; promoted callers MUST enter _turnControlGate so any rejection runs
-        // AbortSpeculativePromotionAsync and never leaks Terra's AwaitingAdoption state!
-        if (promotedSpeculative is null &&
-            ownedPromotionTaskId is null &&
-            (externalCt.IsCancellationRequested ||
-             (entryStillValid is not null && !entryStillValid()) ||
-             (expectedEpochForFallback is { } earlyEpoch && TurnEpoch != earlyEpoch)))
+        if (externalCt.IsCancellationRequested ||
+            (entryStillValid is not null && !entryStillValid()) ||
+            (expectedEpochForFallback is { } earlyEpoch && TurnEpoch != earlyEpoch))
         {
+            adoptedSignal?.TrySetResult(false);
             return new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Turn cancelled before adoption.");
         }
 
@@ -2037,17 +2009,13 @@ public sealed partial class AgentSession : IDisposable
         string trimmedInput = userInput.Trim();
         TurnRunState? previousTurn = null;
         TurnRunState currentTurn = null!;
-        Guid? previousPromotedSpeculativeId = null;
         ulong? previousCancelBarrierGeneration = null;
         List<TaskCompletionSource<bool>>? previousPermitWaiters = null;
         string initialActiveApp = _desktop.ActiveAppName;
-        bool earlyContextChanged = promotedSpeculative?.Decision is { } earlyPlan &&
-            !DecisionDesktopCurrent(earlyPlan.Onset, earlyPlan.Proposal);
         bool invalidatedPrewarmedFrame = forceFreshCapture;
         string effectivePrompt = string.Empty;
         IReadOnlyList<string> turnUtteranceIds = [];
 
-        // Read the UID here, but do not retire speech on behalf of a rejected submission.
         string? resolvedVoiceUid = string.IsNullOrWhiteSpace(voiceUtteranceId) ? null : voiceUtteranceId.Trim();
         if (fromVoice && resolvedVoiceUid is null && deferredFlushReason is null)
         {
@@ -2056,8 +2024,6 @@ public sealed partial class AgentSession : IDisposable
             resolvedVoiceUid ??= _telemetry.AllocateUtteranceId();
         }
 
-        bool rejectedPromoted = false;
-        bool rejectedOnlyForClearRevision = false;
         bool rejectedNonPromoted = false;
         CancellationTokenSource? retiredWatchdog = null;
         CancellationTokenSource? previousGateHoldTimer = null;
@@ -2070,87 +2036,27 @@ public sealed partial class AgentSession : IDisposable
         {
             DateTimeOffset nowUtc = _voiceClock();
             bool hadDeferredFragments = fromVoice && HasLiveDeferredFragmentsLocked(nowUtc);
-            bool unresolvedChain = hadDeferredFragments && AwaitingDecisionPredecessorLocked;
-            // PR #111 Round-1/2 P1 #1/#2 + PR #129 R1/R2 P1 #3/#5 + P2 #1:
-            // Atomically verify epoch, no concurrent turn, mute, cancellation, voice entry gate, desktopClearRevision,
-            // and two-phase Terra adoption inside _turnControlGate!
-            if (promotedSpeculative is not null)
-            {
-                bool speculativeFrameRevoked = promotedSpeculative.Frame is not null &&
-                    (promotedSpeculative.FrameScreenAccessRevision is not { } specFrameRev ||
-                     !IsScreenAccessStillValid(specFrameRev));
-                bool hardRejected =
-                    unresolvedChain ||
-                    externalCt.IsCancellationRequested ||
-                    (entryStillValid is not null && !entryStillValid()) ||
-                    _activeTurn is not null ||
-                    TurnEpoch != promotedSpeculative.ExpectedEpoch ||
-                    !IsSpeculativePromotionTaskCurrent(promotedSpeculative.PromotionTaskId) ||
-                    IsVoiceMutedNow ||
-                    speculativeFrameRevoked;
-                // PR #129 R7 P1 #2: Also abort & re-submit formally if deferred preempted fragments arrived
-                // after B started speculating so the merged A+B request is never lost behind B-only speculation!
-                bool clearOrDeferredDrifted = !hardRejected &&
-                    (earlyContextChanged ||
-                     CurrentDesktopClearRevision != promotedSpeculative.ExpectedDesktopClearRevision ||
-                     _desktop.DisplayTopologyRevision != promotedSpeculative.ExpectedDisplayTopologyRevision ||
-                     !DecisionPrefixMatchesLocked(promotedSpeculative.Decision?.Proposal, hadDeferredFragments) ||
-                     (promotedSpeculative.ExpectedInputTick is { } expectedInputTick &&
-                      (_desktop.GetLastInputTick() != expectedInputTick || _desktop.HeldInputs.Count != 0)) ||
-                     (promotedSpeculative.ExpectedDecisionAccessRevision is { } expectedAccessRev &&
-                      expectedAccessRev != Volatile.Read(ref _decisionAccessRevision)) ||
-                     (promotedSpeculative.Decision is { } early &&
-                      (early.Onset.AccessRevision != Volatile.Read(ref _decisionAccessRevision) ||
-                       early.Onset.VoiceGeneration != Volatile.Read(ref _voiceSessionGeneration))));
-                if (hardRejected || clearOrDeferredDrifted ||
-                    (promotedSpeculative.Snapshot.ResponseGeneration is { } confirmGen &&
-                     !_model.TryConfirmPromotedSpeculativeAdoption(confirmGen)))
-                {
-                    rejectedPromoted = true;
-                    rejectedOnlyForClearRevision = clearOrDeferredDrifted;
-                }
-            }
-            else if (unresolvedChain || externalCt.IsCancellationRequested ||
-                     (entryStillValid is not null && !entryStillValid()) ||
-                     (deferredFlushReason is not null && (!hadDeferredFragments || _activeTurn is not null || IsPromotingSpeculative)) ||
-                     (expectedEpochForFallback is { } reqEpoch && TurnEpoch != reqEpoch) ||
-                     (ownedPromotionTaskId is { } ownProm && !IsSpeculativePromotionTaskCurrent(ownProm)) ||
-                     (expectedSpeculativePublishSequence is { } expectedPubSeq &&
-                      IsSpeculativePublishSequenceSupersededLocked(expectedPubSeq)))
+            if (externalCt.IsCancellationRequested ||
+                (entryStillValid is not null && !entryStillValid()) ||
+                (deferredFlushReason is not null && (!hadDeferredFragments || _activeTurn is not null)) ||
+                (expectedEpochForFallback is { } reqEpoch && TurnEpoch != reqEpoch))
             {
                 rejectedNonPromoted = true;
             }
 
-            if (!rejectedPromoted && !rejectedNonPromoted)
+            if (!rejectedNonPromoted)
             {
-                if (!fromVoice || _activeVoiceTelemetryUtteranceId is null || _activeVoiceTelemetryUtteranceId == resolvedVoiceUid)
+                // Only retire/resolve the active voice utterance ID when speech is confirmed; an unconfirmed
+                // Active-mode partial turn MUST keep its UID open so its authoritative Final (confirmation,
+                // revision, or empty-Final cancel) is never falsely rejected as already resolved!
+                if (speechConfirmed &&
+                    (!fromVoice || _activeVoiceTelemetryUtteranceId is null || _activeVoiceTelemetryUtteranceId == resolvedVoiceUid))
                 {
                     RetirePendingSpeechLocked();
                     retiredWatchdog = DetachSpeechStoppedWatchdogLocked();
                 }
-                // PR #129 R2 P2 #1: If a completed speculative response was just confirmed adopted inside _turnControlGate,
-                // atomically consume its revision-matched UserClearedAnnotationsNotice right here so an immediate
-                // interrupt before step 0 can NEVER re-deliver the notice on the next turn!
-                if (promotedSpeculative is { Snapshot.IsCompleted: true, PeekedUserClearedNoticeRevision: > 0 })
-                {
-                    lock (_visualProgressGate)
-                    {
-                        if (_pendingUserClearedNoticeRevision == promotedSpeculative.PeekedUserClearedNoticeRevision)
-                        {
-                            _pendingUserClearedNotice = null;
-                            _pendingUserClearedNoticeRevision = 0;
-                        }
-                    }
-                }
             _hasDeferredPreemptedVoiceFragments = false;
             previousTurn = _activeTurn;
-            previousPromotedSpeculativeId = _activePromotedSpeculativeId;
-            // Atomically register incoming promoted speculative handle so any intervening cancel/new-turn
-            // BEFORE step == 0 ALWAYS cancels the promoted stream and rolls back _window (P0 #3 fix).
-            _activePromotedSpeculativeId = promotedSpeculative is { Snapshot.IsCompleted: false } p
-                ? p.Snapshot.Id
-                : null;
-            _activePromotedSpeculativeHasFrame = _activePromotedSpeculativeId.HasValue && promotedSpeculative?.Frame is not null;
             bool previousWasUnactedVoiceTurn = false;
 
             if (previousTurn is not null)
@@ -2265,15 +2171,15 @@ public sealed partial class AgentSession : IDisposable
                 : (fromVoice ? resolvedVoiceUid : null);
             currentTurn = new TurnRunState(nextEpoch, nextTurnId, cts, _monotonicNowProvider, rawVisualGoal)
             {
+                FromVoice = fromVoice,
                 StartedDesktopClearRevision = CurrentDesktopClearRevision,
                 InitialVoiceUtteranceId = effectiveUtteranceId,
                 EffectiveUserInput = effectivePrompt,
                 EffectiveUtteranceId = effectiveUtteranceId
             };
             previousHoldWaiter = DetachContinuationHoldWaiterLocked(previousTurn, clearFollowUpUids: true);
-            ulong? adoptingPromotionId = promotedSpeculative?.PromotionTaskId ?? ownedPromotionTaskId;
             if (_pendingBargeIns.Count > 0)
-                retiredVoiceTimers = TransferPendingBargeInsOnTurnAdoptLocked(adoptingPromotionId, nextEpoch, currentTurn);
+                retiredVoiceTimers = TransferPendingBargeInsOnTurnAdoptLocked(null, nextEpoch, currentTurn);
             _focusDriftedDuringVoiceHold = false;
             if (HasAnyVoiceHoldsLocked())
             {
@@ -2290,8 +2196,6 @@ public sealed partial class AgentSession : IDisposable
             if (previousTurn is not null)
                 _lateReceiptRouter.RegisterEpoch(previousTurn.Epoch, LateReceiptTarget.ActiveEffectLedger, previousTurn.EffectLedger);
             _lateReceiptRouter.MigrateTargets(LateReceiptTarget.RetainedPostStopLedger, LateReceiptTarget.ActiveEffectLedger);
-            // PR #120 Round-3 P1: Initialize active turn trajectory atomically under `_turnControlGate -> _memoryGate`
-            // right alongside `_activeTurn` so an exiting older turn's CompleteTurn can NEVER record or wipe it!
             lock (_memoryGate)
             {
                 _activeTurnUserPrompt = effectivePrompt;
@@ -2315,142 +2219,19 @@ public sealed partial class AgentSession : IDisposable
 
         if (rejectedNonPromoted)
         {
-            if (ownedPromotionTaskId is { } staleOwnProm)
-            {
-                lock (_speculativeGate)
-                {
-                    if (_speculativePromotionTaskId == staleOwnProm)
-                    {
-                        _isPromotingSpeculative = false;
-                        _speculativePromotionCts = null;
-                    }
-                }
-            }
+            adoptedSignal?.TrySetResult(false);
             return new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Turn cancelled before adoption.");
         }
 
-        if (rejectedPromoted && promotedSpeculative is not null)
-        {
-            ResponseTerminalMetadata? abortedMeta = await _model
-                .AbortSpeculativePromotionWithMetadataAsync(
-                    promotedSpeculative.Snapshot.Id,
-                    promotedSpeculative.Snapshot.ResponseGeneration)
-                .ConfigureAwait(false);
-            ResponseTerminalMetadata? rejectedLiveMeta = promotedSpeculative.Snapshot.TerminalMetadata ?? abortedMeta;
-            if (rejectedOnlyForClearRevision)
-            {
-                ClearPrefetchedFrame();
-                RecordSpeculativeMiss(
-                    promotedSpeculative.Decision is null ? "annotations_cleared" : "decision_context_changed",
-                    promotedSpeculative.TelemetryUtteranceId ?? voiceUtteranceId,
-                    promotedSpeculative.RequestDispatched,
-                    promotedSpeculative.ExpectedEpoch, trigger: promotedSpeculative.Trigger);
-                if (rejectedLiveMeta is { IsHardSafetyOrZeroUsageStop: true } &&
-                    promotedSpeculative.PromotionTaskId is { } hardPromId)
-                {
-                    var syntheticPending = new PendingSpeculativeTurn
-                    {
-                        UtteranceId = promotedSpeculative.TelemetryUtteranceId ?? voiceUtteranceId,
-                        TurnEpoch = promotedSpeculative.ExpectedEpoch,
-                        Decision = promotedSpeculative.Decision
-                    };
-                    try
-                    {
-                        return CompleteHardStoppedSpeculativeWithoutRetry(
-                                   syntheticPending,
-                                   promotedSpeculative.TelemetryUtteranceId ?? voiceUtteranceId,
-                                   userInput,
-                                   rejectedLiveMeta,
-                                   hardPromId,
-                                   externalCt,
-                                   entryStillValid)
-                               ?? new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Speculative promotion cancelled before adoption.");
-                    }
-                    finally
-                    {
-                        lock (_speculativeGate)
-                        {
-                            if (_speculativePromotionTaskId == hardPromId)
-                            {
-                                _isPromotingSpeculative = false;
-                                _speculativePromotionCts = null;
-                            }
-                        }
-                    }
-                }
-                if (!externalCt.IsCancellationRequested &&
-                    (entryStillValid is null || entryStillValid()) &&
-                    !IsVoiceMutedNow &&
-                    TurnEpoch == promotedSpeculative.ExpectedEpoch)
-                {
-                    // PR #129 R2 P1 #3: Keep promotion ownership continuously held across fallback submission so no
-                    // intervening stop/new-turn can slip past between releasing promotion and adopting the fallback turn!
-                    return await SubmitTurnCoreAsync(
-                        userInput,
-                        fromVoice: fromVoice,
-                        externalCt,
-                        promotedSpeculative: null,
-                        forceFreshCapture: true,
-                        voiceUtteranceId: voiceUtteranceId,
-                        entryStillValid: entryStillValid,
-                        expectedEpochForFallback: promotedSpeculative.ExpectedEpoch,
-                        ownedPromotionTaskId: promotedSpeculative.PromotionTaskId).ConfigureAwait(false);
-                }
-                if (promotedSpeculative.PromotionTaskId is { } driftedPromId)
-                {
-                    lock (_speculativeGate)
-                    {
-                        if (_speculativePromotionTaskId == driftedPromId)
-                        {
-                            _isPromotingSpeculative = false;
-                            _speculativePromotionCts = null;
-                        }
-                    }
-                }
-            }
-            return new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Speculative promotion cancelled before adoption.");
-        }
+        // Bind SingleTrackPlan to the REAL allocated TurnEpoch (both voice and text turns) BEFORE releasing
+        // adoptedSignal so the next RouteAndDrain pass observes exact epoch & ActiveGoal with zero guessing!
+        IReadOnlyList<string> planUids = goalUtteranceIds is { Count: > 0 }
+            ? goalUtteranceIds
+            : (turnUtteranceIds.Count > 0 ? turnUtteranceIds : (currentTurn.EffectiveUtteranceId is { } uid0 ? [uid0] : []));
+        _voiceCoordinator.BindActiveTurnPlan(effectivePrompt, currentTurn.Epoch, speechConfirmed, planUids, goalSegments);
+        adoptedSignal?.TrySetResult(true);
 
-        ulong? releasePromId = promotedSpeculative?.PromotionTaskId ?? ownedPromotionTaskId;
-        if (releasePromId is { } adoptedPromId)
-        {
-            lock (_speculativeGate)
-            {
-                if (_speculativePromotionTaskId == adoptedPromId)
-                {
-                    _isPromotingSpeculative = false;
-                    _speculativePromotionCts = null;
-                }
-            }
-        }
-        else if (promotedSpeculative is null)
-        {
-            // PR #129 R4 P1 #3: Only cancel background prewarm & unpromoted speculation AFTER this turn has been
-            // atomically admitted inside _turnControlGate (never from a rejected stale caller!).
-            _model.CancelPrewarmTasks();
-            DiscardPendingSpeculative(reason: "cancelled");
-            CancelSpeculativePromotionInFlight();
-        }
-        else
-        {
-            _model.CancelPrewarmTasks();
-        }
-
-        if (promotedSpeculative is not null)
-        {
-            ResetSpeculativeMismatchBackoff();
-            var specHitFields = new Dictionary<string, object?>
-            {
-                ["hit"] = true,
-                ["trigger_source"] = promotedSpeculative.Trigger,
-                ["request_dispatched"] = promotedSpeculative.RequestDispatched,
-                ["head_start_ms"] = promotedSpeculative.HeadStartMs,
-                ["buffered_chars"] = promotedSpeculative.Snapshot.BufferedCharCount
-            };
-            if (!string.IsNullOrEmpty(promotedSpeculative.TelemetryUtteranceId))
-                specHitFields["utterance_id"] = promotedSpeculative.TelemetryUtteranceId;
-            _telemetry.RecordEvent("speculative.outcome", currentTurn.TurnId, specHitFields);
-        }
+        _model.CancelPrewarmTasks();
         ResetStreamingPreviewState();
         ResetTurnLatencyMilestones(origin: _monotonicNowProvider());
         string turnSource = fromVoice ? "voice" : "text";
@@ -2462,10 +2243,7 @@ public sealed partial class AgentSession : IDisposable
             TryCancel(previousTurn.Cts);
             _overlayProjector.CancelAllStreamingInkTextsSafe();
             FinishTurnVisualActions(previousTurn, interrupted: true);
-            if (previousPromotedSpeculativeId is { } prevPromoted)
-                await _model.CancelPromotedSpeculativeResponseAsync(prevPromoted).ConfigureAwait(false);
-            else
-                _model.CancelInFlightTurn(previousCancelBarrierGeneration);
+            _model.CancelInFlightTurn(previousCancelBarrierGeneration);
             _telemetry.RecordEvent("turn.interrupted", previousTurn.TurnId, new Dictionary<string, object?>
             {
                 ["reason"] = previousTurn.InterruptReason ?? "new_turn",
@@ -2488,25 +2266,6 @@ public sealed partial class AgentSession : IDisposable
         bool? inputObservationStarted = false;
         bool physicalMouseMonitorStarted = false;
         bool turnCompletedCleanly = false;
-        Guid? pendingPromotedCancelId = promotedSpeculative is { Snapshot.IsCompleted: false } adoptedPending
-            ? adoptedPending.Snapshot.Id
-            : null;
-
-        async Task CancelPendingPromotedSpeculativeAsync()
-        {
-            if (pendingPromotedCancelId is not { } cancelId)
-                return;
-            pendingPromotedCancelId = null;
-            lock (_turnControlGate)
-            {
-                if (_activePromotedSpeculativeId == cancelId)
-                {
-                    _activePromotedSpeculativeId = null;
-                    _activePromotedSpeculativeHasFrame = false;
-                }
-            }
-            await _model.CancelPromotedSpeculativeResponseAsync(cancelId).ConfigureAwait(false);
-        }
 
         try
         {
@@ -2548,15 +2307,13 @@ public sealed partial class AgentSession : IDisposable
                 if (turnUtteranceIds.Count > 0)
                     startFields["utterance_ids"] = turnUtteranceIds;
             }
-            if (promotedSpeculative is not null)
-                startFields["speculative"] = true;
             _telemetry.RecordEvent("turn.start", currentTurn.TurnId, startFields);
             EmitTurnTtfAcknowledgeIfNeeded(currentTurn.TurnId, turnSource);
 
             UpdateSnapshot(s => s with
             {
                 State = AgentSessionState.Thinking,
-                StatusText = promotedSpeculative is not null ? "思考中…" : "Preparing turn...",
+                StatusText = "Preparing turn...",
                 LiveSayText = string.Empty,
                 LiveTranscript = fromVoice ? userInput : s.LiveTranscript,
                 TurnId = currentTurn.TurnId,
@@ -2567,7 +2324,7 @@ public sealed partial class AgentSession : IDisposable
 
             // Restore external window focus when the prompt came from the text HUD,
             // or on a voice turn if Skydive's own window still holds foreground focus (e.g. after clicking the HUD mic).
-            if (promotedSpeculative is null && (!fromVoice || _desktop.IsForegroundSelf))
+            if (!fromVoice || _desktop.IsForegroundSelf)
             {
                 await _desktop.RestoreExternalFocusAsync(turnCt).ConfigureAwait(false);
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
@@ -2585,96 +2342,15 @@ public sealed partial class AgentSession : IDisposable
                 if (physical.StopRequested)
                     inputChanged();
             }
-            // The user may have taken over while the promoted turn waited for
-            // execution ownership. Never recapture that input as a clean baseline.
-            uint lastKnownInputTick = promotedSpeculative?.Decision?.Onset.InputTick
-                ?? promotedSpeculative?.ExpectedInputTick
-                ?? _desktop.GetLastInputTick();
-            bool semanticRescuedTakeover = promotedSpeculative?.ExpectedInputTick is { } rescuedTick &&
-                (inputObservationStarted == false || _desktop.HasExternalInput ||
-                 _desktop.HeldInputs.Count != 0 || _desktop.GetLastInputTick() != rescuedTick ||
-                 (promotedSpeculative.ExpectedDecisionAccessRevision is { } rescuedAccessRev &&
-                  rescuedAccessRev != Volatile.Read(ref _decisionAccessRevision)));
-            if (semanticRescuedTakeover ||
-                (promotedSpeculative?.Decision is { } decision &&
-                 (inputObservationStarted == false || _desktop.HasExternalInput ||
-                  !DecisionDesktopCurrent(decision.Onset, decision.Proposal))))
-            {
-                BlockForPhysicalTakeover(currentTurn);
-                _captureCoordinator.InvalidatePrewarmedFrames();
-                _transcriptFeedback.Clear();
-                _telemetry.RecordEvent("voice.early_turn_interrupted", currentTurn.TurnId,
-                    new Dictionary<string, object?> { ["reason"] = "desktop_changed_before_replay" });
-                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-            }
+            uint lastKnownInputTick = _desktop.GetLastInputTick();
 
-            // Capture initial frame (or commit confirmed speculative frame / reuse fresh non-stale prefetched voice frame).
+            // Capture initial frame (or reuse fresh non-stale prefetched voice frame).
             CapturedFrame? activeFrame = null;
             List<FrameAttachment> nextImages = [];
             string? initialFrameSummaryForStep0 = null;
             long? nextImagesAccessRevision = null;
             double? nextLivePictureTime = null;
-            if (promotedSpeculative is not null)
-            {
-                // PR #53 + PR #165 R4 P1 #3/#4: Verify the ORIGINAL capture-time screen-access revision before archiving;
-                // cancel & roll back any in-flight promoted speculative response BEFORE calling CompleteTurn!
-                ClearPrefetchedFrame();
-                if (promotedSpeculative.Frame is { } specFrame)
-                {
-                    if (promotedSpeculative.FrameScreenAccessRevision is not { } specAccessRev ||
-                        !IsScreenAccessStillValid(specAccessRev))
-                    {
-                        await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
-                        const string permMsg = "屏幕访问已关闭，已暂停验证。";
-                        EmitSay(permMsg);
-                        return CompleteTurn(
-                            currentTurn,
-                            completed: false,
-                            budgetExhausted: false,
-                            finalSay: permMsg,
-                            stepsExecuted: stepsExecuted,
-                            totalToolCalls: totalToolCalls,
-                            stopReason: "capture_permission_revoked",
-                            totalCaptureMs: totalCaptureMs,
-                            firstTtfbMs: firstTtfbMs,
-                            totalToolExecMs: totalToolExecMs,
-                            turnDoneMs: turnStopwatch.ElapsedMilliseconds);
-                    }
-                    activeFrame = FinalizeFrame(specFrame);
-                    SyncTransportPictureGeometryIfNeeded(activeFrame);
-                    int seq = _archive.RecordFrame(
-                        activeFrame.Jpeg,
-                        activeFrame.ImageWidth,
-                        activeFrame.ImageHeight,
-                        activeFrame.ActiveApp,
-                        activeFrame.ActiveWindowTitle,
-                        "turn_start",
-                        TruncateHint(userInput));
-                    _telemetry.SaveFrame(currentTurn.TurnId, 0, "initial", activeFrame.Jpeg);
-                    _telemetry.RecordEvent("capture.initial", currentTurn.TurnId, new Dictionary<string, object?>
-                    {
-                        ["capture_ms"] = 0,
-                        ["reused_prefetch"] = true,
-                        ["reused_warmed_screenshot"] = promotedSpeculative.ReusedWarmedScreenshot,
-                        ["speculative"] = true,
-                        ["frame_seq"] = seq,
-                        ["width"] = activeFrame.ImageWidth,
-                        ["height"] = activeFrame.ImageHeight,
-                        ["app"] = activeFrame.ActiveApp,
-                        ["window"] = activeFrame.ActiveWindowTitle
-                    });
-                    nextImagesAccessRevision = specAccessRev;
-                }
-                ConsumePeekedMemoryUpdateNotices(promotedSpeculative.PeekedMemoryNoticeCount);
-                ConsumePeekedInterruptedActionSummary(promotedSpeculative.PeekedInterruptedActionSummary);
-                DeliverVisualSummary(currentTurn, promotedSpeculative.PeekedVisualSummary);
-                RecordStepUserClearedNoticeRevision(currentTurn, promotedSpeculative.PeekedUserClearedNoticeRevision);
-                // If Terra already committed this completed speculative response into history at promotion time,
-                // mark the provisional summary & user-cleared notice committed immediately so a subsequent cancel won't redeliver them!
-                if (promotedSpeculative.Snapshot.IsCompleted)
-                    CommitDeliveredVisualSummary(currentTurn);
-            }
-            else if (TryReadScreenAccessRevision(out long initAccessRev, out CancellationToken initRevokeCt) && _options.EnableAutoCaptureOnTurnStart)
+            if (TryReadScreenAccessRevision(out long initAccessRev, out CancellationToken initRevokeCt) && _options.EnableAutoCaptureOnTurnStart)
             {
                 var captureSw = Stopwatch.StartNew();
                 bool reusedPrefetch = false;
@@ -2803,16 +2479,8 @@ public sealed partial class AgentSession : IDisposable
 
             string nextUserText = effectivePrompt;
             bool isContinuation = false;
-            FrameAttachment[] promotedInitialRetryImages =
-                promotedSpeculative is not null && activeFrame is not null && nextImagesAccessRevision.HasValue
-                    ? [new FrameAttachment(activeFrame.Jpeg, activeFrame.ImageWidth, activeFrame.ImageHeight, string.Empty)]
-                    : Array.Empty<FrameAttachment>();
-            long? promotedInitialRetryAccessRev = promotedSpeculative is not null ? nextImagesAccessRevision : null;
-            string? promotedInitialFrameSummary =
-                promotedSpeculative is not null && activeFrame is not null
-                    ? BuildInitialFrameCaption(activeFrame, seq: 0)
-                    : null;
             RolledBackRetryStepPayload? pendingRolledBackRetry = null;
+            SingleTrackPlan.DirtyGoalSnapshot? pendingDirtyGoalAck = null;
             int maxSteps = _options.MaxStepsPerTurn <= 0 ? int.MaxValue : _options.MaxStepsPerTurn;
             int maxBatchCommands = _options.MaxCommandsPerBatch <= 0 ? int.MaxValue : _options.MaxCommandsPerBatch;
             int consecutiveParseErrorSteps = 0;
@@ -2871,10 +2539,7 @@ public sealed partial class AgentSession : IDisposable
                 if (!stepStillOwned)
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-                // Steering can arrive while finalizing the initial speculative frame. It needs a
-                // new image-bearing request, never the cancelled speculative generation.
-                var promotedStep = step == 0 && !steeringContinuationPending ? promotedSpeculative : null;
-                if (promotedStep is null && !steeringContinuationPending)
+                if (!steeringContinuationPending)
                 {
                     stepGeneration = _model.ReserveResponseGeneration();
                     lock (_turnControlGate)
@@ -3261,7 +2926,8 @@ public sealed partial class AgentSession : IDisposable
                 ModelTurnRequest request;
                 IReadOnlyList<(long Epoch, long LedgerRevision)> pendingDeliveredHistoricalEpochs = [];
                 string stepBaseUserText;
-                if (promotedStep is null && pendingRolledBackRetry is { } replayStep)
+                string? stepFocusedUiSummary = null;
+                if (pendingRolledBackRetry is { } replayStep)
                 {
                     pendingRolledBackRetry = null;
                     handoff = replayStep.Handoff;
@@ -3308,33 +2974,31 @@ public sealed partial class AgentSession : IDisposable
                 else
                 {
                     string? focusedUiSummary = null;
-                    if (ScreenAccessEnabled && promotedStep is null)
+                    if (ScreenAccessEnabled)
                     {
                         try { focusedUiSummary = await _desktop.InspectFocusedUiAsync(turnCt).ConfigureAwait(false); }
                         catch (OperationCanceledException) { throw; }
                         catch { /* Best-effort UIA context; never block the turn. */ }
                     }
+                    stepFocusedUiSummary = focusedUiSummary;
 
                     PixelRect? composerPictureRect = ComputeComposerPictureRect(_desktop.GetComposerExclusionRect(), activeFrame);
                     string? stepInterruptedSummary = step == 0 ? pendingInterruptedSummary : null;
                     pendingInterruptedSummary = null;
                     string? stepInterruptedDrawing = steeringInterruptedDrawing ??
-                        (step == 0 && promotedStep is null ? PeekVisualSummary() : null);
+                        (step == 0 ? PeekVisualSummary() : null);
                     if (steeringInterruptedDrawing is null && stepInterruptedDrawing is not null)
                         DeliverVisualSummary(currentTurn, stepInterruptedDrawing);
                     string? stepUserClearedNotice = null;
-                    if (promotedStep is null)
+                    var (peekedClearNotice, peekedClearRev) = PeekUserClearedNotice();
+                    if (peekedClearNotice is not null)
                     {
-                        var (peekedClearNotice, peekedClearRev) = PeekUserClearedNotice();
-                        if (peekedClearNotice is not null)
-                        {
-                            stepUserClearedNotice = peekedClearNotice;
-                            RecordStepUserClearedNoticeRevision(currentTurn, peekedClearRev);
-                        }
-                        else
-                        {
-                            RecordStepUserClearedNoticeRevision(currentTurn, 0);
-                        }
+                        stepUserClearedNotice = peekedClearNotice;
+                        RecordStepUserClearedNoticeRevision(currentTurn, peekedClearRev);
+                    }
+                    else
+                    {
+                        RecordStepUserClearedNoticeRevision(currentTurn, 0);
                     }
                     IReadOnlyList<string> memoryUpdateNotices = ConsumeMemoryUpdateNotices();
                     (string? stepVoiceAdmissionHeader, Func<string?>? stepEphemeralAmbientProvider) =
@@ -3387,6 +3051,10 @@ public sealed partial class AgentSession : IDisposable
                     string framedUserText = string.IsNullOrWhiteSpace(headerWithFrame)
                         ? nextUserText
                         : $"{headerWithFrame}\n\n{nextUserText}";
+                    // P0 #185/#190 Tier-2 isolation: LivePartialTier2Header is prepended ONLY to dynamic Tier-2
+                    // UserText while live speech is unconfirmed (NEVER mutating Tier-1 system prompt or memory!).
+                    if (_voiceCoordinator.IsUnconfirmedActiveTurn(currentTurn.Epoch))
+                        framedUserText = $"{SingleTrackVoiceCoordinator.LivePartialTier2Header}\n\n{framedUserText}";
 
                     stepBaseUserText = framedUserText;
                     request = new ModelTurnRequest(
@@ -3733,8 +3401,7 @@ public sealed partial class AgentSession : IDisposable
                                         bool aborted;
                                         lock (overlayChainGate)
                                             aborted = liveOverlayChainAborted;
-                                        if (aborted || !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested ||
-                                            !IsPromotedStepScreenAccessValid())
+                                        if (aborted || !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested)
                                         {
                                             tcs.TrySetCanceled(turnCt);
                                             return;
@@ -3860,54 +3527,16 @@ public sealed partial class AgentSession : IDisposable
                 }
 
                 var stepRawWire = new StringBuilder();
-                if (promotedStep is not null)
-                {
-                    stepGeneration = promotedStep.Snapshot.ResponseGeneration;
-                    lock (_turnControlGate)
-                    {
-                        if (!currentTurn.YieldRequested && ReferenceEquals(currentTurn, _activeTurn))
-                            _activeResponseGeneration = stepGeneration;
-                    }
-                }
-                else if (stepGeneration is null)
+                if (stepGeneration is null)
                 {
                     stepGeneration = _model.ReserveResponseGeneration();
                     lock (_turnControlGate)
                         _activeResponseGeneration = stepGeneration;
                 }
 
-                bool IsPromotedStepScreenAccessValid() =>
-                    promotedStep?.Frame is null ||
-                    (promotedStep.FrameScreenAccessRevision is { } rev && IsScreenAccessStillValid(rev));
-
-                async Task<AgentTurnReport> CompletePromotedScreenAccessRevokedAsync()
-                {
-                    lock (overlayChainGate)
-                        liveOverlayChainAborted = true;
-                    ResetStreamingPreviewState();
-                    _overlayProjector.CancelAllStreamingInkTextsSafe();
-                    await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
-                    const string permMsg = "屏幕访问已关闭，已暂停验证。";
-                    EmitSay(permMsg);
-                    return CompleteTurn(
-                        currentTurn,
-                        completed: false,
-                        budgetExhausted: false,
-                        finalSay: permMsg,
-                        stepsExecuted: stepsExecuted,
-                        totalToolCalls: totalToolCalls,
-                        stopReason: "capture_permission_revoked",
-                        totalCaptureMs: totalCaptureMs,
-                        firstTtfbMs: firstTtfbMs,
-                        totalToolExecMs: totalToolExecMs,
-                        turnDoneMs: turnStopwatch.ElapsedMilliseconds);
-                }
-
                 void HandleIncomingModelDelta(string delta)
                 {
                     if (stepGeneration is { } expectedGen && !IsResponseGenerationCurrent(expectedGen))
-                        return;
-                    if (!IsPromotedStepScreenAccessValid())
                         return;
 
                     if (stepTtfbMs < 0 && !string.IsNullOrEmpty(delta))
@@ -4005,134 +3634,125 @@ public sealed partial class AgentSession : IDisposable
                         maxSteps++;
                 }
 
+                // Single-track dirty-goal drain: captures a mandatory fresh screenshot (fail-closed on capture
+                // failure or revoked screen access!) and queues a single_track_drain continuation with full ActiveGoal!
+                async Task<AgentTurnReport?> PrepareSingleTrackDirtyGoalContinuationAsync(SingleTrackPlan.DirtyGoalSnapshot dirtyGoal)
+                {
+                    if (_desktop.HeldInputs.Count > 0)
+                        await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+
+                    CapturedFrame? freshFrame = null;
+                    long? freshAccessRev = null;
+                    if (TryReadScreenAccessRevision(out long dirtyAccessRev, out CancellationToken dirtyRevokeCt))
+                    {
+                        using var dirtyCapCts = CancellationTokenSource.CreateLinkedTokenSource(turnCt, dirtyRevokeCt);
+                        try
+                        {
+                            freshFrame = await _desktop.CaptureScreenAsync(
+                                highDetail: false,
+                                roiOnFullImage: null,
+                                ct: dirtyCapCts.Token).ConfigureAwait(false);
+                            if (freshFrame is not null && IsScreenAccessStillValid(dirtyAccessRev) && freshFrame.Jpeg.Length > 0)
+                            {
+                                freshFrame = FinalizeFrame(freshFrame);
+                                SyncTransportPictureGeometryIfNeeded(freshFrame);
+                                freshAccessRev = dirtyAccessRev;
+                            }
+                            else
+                            {
+                                freshFrame = null;
+                            }
+                        }
+                        catch (OperationCanceledException) when (!turnCt.IsCancellationRequested)
+                        {
+                            freshFrame = null;
+                        }
+                        catch
+                        {
+                            freshFrame = null;
+                        }
+                    }
+
+                    // P0 fail-closed invariant: NEVER dispatch a single_track_drain goal update without a fresh picture!
+                    if (freshFrame is null || !freshAccessRev.HasValue)
+                    {
+                        const string capFailMsg = "无法获取操作后的屏幕画面，已暂停验证。";
+                        EmitSay(capFailMsg);
+                        return CompleteTurn(
+                            currentTurn,
+                            completed: false,
+                            budgetExhausted: false,
+                            finalSay: capFailMsg,
+                            stepsExecuted: stepsExecuted,
+                            totalToolCalls: totalToolCalls,
+                            stopReason: "capture_failed",
+                            totalCaptureMs: totalCaptureMs,
+                            firstTtfbMs: firstTtfbMs,
+                            totalToolExecMs: totalToolExecMs,
+                            turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                    }
+
+                    activeFrame = freshFrame;
+                    int seq = _archive.RecordFrame(
+                        freshFrame.Jpeg,
+                        freshFrame.ImageWidth,
+                        freshFrame.ImageHeight,
+                        freshFrame.ActiveApp,
+                        freshFrame.ActiveWindowTitle,
+                        "single_track_drain",
+                        TruncateHint(dirtyGoal.Goal));
+                    nextImages = [new FrameAttachment(freshFrame.Jpeg, freshFrame.ImageWidth, freshFrame.ImageHeight, string.Empty)];
+                    nextImagesAccessRevision = freshAccessRev;
+                    nextLivePictureTime = freshFrame.CapturedAtMonotonic;
+                    pendingDirtyGoalAck = dirtyGoal;
+                    nextUserText = $"[Updated goal]\n{dirtyGoal.Goal}";
+                    isContinuation = true;
+                    if (step + 1 >= maxSteps && maxSteps < int.MaxValue)
+                        maxSteps++;
+
+                    int nextRound = round + 1;
+                    _telemetry.RecordEvent("continuation.input", currentTurn.TurnId, new Dictionary<string, object?>
+                    {
+                        ["round"] = nextRound,
+                        ["call_id"] = TelemetryLogger.FormatCallId(currentTurn.TurnId, nextRound),
+                        ["trigger"] = "single_track_drain",
+                        ["utterance_ids"] = dirtyGoal.UtteranceIds,
+                        ["screenshot_count"] = 1,
+                        ["frame_seq"] = seq,
+                        ["picture_w"] = freshFrame.ImageWidth,
+                        ["picture_h"] = freshFrame.ImageHeight
+                    });
+                    return null;
+                }
+
                 ModelTurnOutcome outcome;
                 try
                 {
-                    if (promotedStep is not null)
+                    if (!AreOutboundImagesAuthorized(request.Images, nextImagesAccessRevision))
                     {
-                        // PR #165 R4 P1 #3/#4: Re-verify original capture-time screen-access revision before replaying promoted speculative output.
-                        if (promotedStep.Frame is not null &&
-                            (promotedStep.FrameScreenAccessRevision is not { } stepSpecRev ||
-                             !IsScreenAccessStillValid(stepSpecRev)))
-                        {
-                            await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
-                            const string permMsg = "屏幕访问已关闭，已暂停验证。";
-                            EmitSay(permMsg);
-                            return CompleteTurn(
-                                currentTurn,
-                                completed: false,
-                                budgetExhausted: false,
-                                finalSay: permMsg,
-                                stepsExecuted: stepsExecuted,
-                                totalToolCalls: totalToolCalls,
-                                stopReason: "capture_permission_revoked",
-                                totalCaptureMs: totalCaptureMs,
-                                firstTtfbMs: firstTtfbMs,
-                                totalToolExecMs: totalToolExecMs,
-                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
-                        }
-                        var snap = promotedStep.Snapshot;
-                        ResponseTerminalMetadata? livePromotedMeta =
-                            snap.TerminalMetadata ??
-                            _model.TryGetPromotedSpeculativeTerminalMetadata(snap.Id, snap.ResponseGeneration);
-                        bool snapHardStop = livePromotedMeta?.IsHardSafetyOrZeroUsageStop == true;
-                        if (!snapHardStop)
-                        {
-                            foreach (string bufferedDelta in snap.BufferedDeltas)
-                            {
-                                if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || IsSteeringYieldRequested())
-                                    break;
-                                if (_model.TryGetPromotedSpeculativeTerminalMetadata(snap.Id, snap.ResponseGeneration) is { IsHardSafetyOrZeroUsageStop: true } midHard)
-                                {
-                                    livePromotedMeta = midHard;
-                                    snapHardStop = true;
-                                    break;
-                                }
-                                HandleIncomingModelDelta(bufferedDelta);
-                            }
-                            if (!snapHardStop &&
-                                snap.BufferedDeltas.Count == 0 &&
-                                !string.IsNullOrEmpty(snap.FullAssistantTextIfNoDeltas) &&
-                                IsCurrentTurn(currentTurn.Epoch, turnCt) &&
-                                !IsSteeringYieldRequested())
-                            {
-                                if (_model.TryGetPromotedSpeculativeTerminalMetadata(snap.Id, snap.ResponseGeneration) is { IsHardSafetyOrZeroUsageStop: true } midHard2)
-                                {
-                                    livePromotedMeta = midHard2;
-                                    snapHardStop = true;
-                                }
-                                else
-                                {
-                                    HandleIncomingModelDelta(snap.FullAssistantTextIfNoDeltas);
-                                }
-                            }
-                        }
-
-                        if (snap.IsCompleted)
-                        {
-                            string replayedText = snapHardStop ? string.Empty : stepRawWire.ToString();
-                            string snapStatus = snapHardStop && livePromotedMeta is { } snapMeta
-                                ? snapMeta.TelemetryStatus
-                                : (snap.IsIncomplete ? "incomplete" : "completed");
-                            outcome = new ModelTurnOutcome(
-                                FullText: replayedText,
-                                ResponseId: snap.ResponseId,
-                                Status: snapStatus,
-                                CompletedCleanly: !snap.IsIncomplete && !snapHardStop,
-                                Usage: snap.Usage,
-                                ResponseGeneration: snap.ResponseGeneration,
-                                TerminalMetadata: livePromotedMeta);
-                        }
-                        else
-                        {
-                            // PR #165 R6 P1 #1: Re-check original capture revision AFTER replaying BufferedDeltas
-                            // and BEFORE AwaitPromotedSpeculativeResponseAsync (ScreenAccessEnabled=false may already have removed snap.Id).
-                            if (!IsPromotedStepScreenAccessValid())
-                                return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
-
-                            outcome = await _model.AwaitPromotedSpeculativeResponseAsync(
-                                snap.Id,
-                                HandleIncomingModelDelta,
-                                stepGeneration,
-                                stepCt).ConfigureAwait(false);
-                            pendingPromotedCancelId = null;
-                            lock (_turnControlGate)
-                            {
-                                if (_activePromotedSpeculativeId == snap.Id)
-                                {
-                                    _activePromotedSpeculativeId = null;
-                                    _activePromotedSpeculativeHasFrame = false;
-                                }
-                            }
-                        }
+                        const string permMsg = "屏幕访问已关闭，已暂停验证。";
+                        EmitSay(permMsg);
+                        return CompleteTurn(
+                            currentTurn,
+                            completed: false,
+                            budgetExhausted: false,
+                            finalSay: permMsg,
+                            stepsExecuted: stepsExecuted,
+                            totalToolCalls: totalToolCalls,
+                            stopReason: "capture_permission_revoked",
+                            totalCaptureMs: totalCaptureMs,
+                            firstTtfbMs: firstTtfbMs,
+                            totalToolExecMs: totalToolExecMs,
+                            turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                     }
-                    else
+                    if (!StageInputPicture(currentTurn, request, stepGeneration, handoff, activeFrame, nextLivePictureTime, turnCt))
                     {
-                        if (!AreOutboundImagesAuthorized(request.Images, nextImagesAccessRevision))
-                        {
-                            const string permMsg = "屏幕访问已关闭，已暂停验证。";
-                            EmitSay(permMsg);
-                            return CompleteTurn(
-                                currentTurn,
-                                completed: false,
-                                budgetExhausted: false,
-                                finalSay: permMsg,
-                                stepsExecuted: stepsExecuted,
-                                totalToolCalls: totalToolCalls,
-                                stopReason: "capture_permission_revoked",
-                                totalCaptureMs: totalCaptureMs,
-                                firstTtfbMs: firstTtfbMs,
-                                totalToolExecMs: totalToolExecMs,
-                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
-                        }
-                        if (!StageInputPicture(currentTurn, request, stepGeneration, handoff, activeFrame, nextLivePictureTime, turnCt))
-                        {
-                            if (!IsSteeringYieldRequested() && !TryYieldToPhysicalInput(currentTurn, CommandInputScope.MouseButton))
-                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                            await PrepareSteeringYieldContinuationAsync([], 0).ConfigureAwait(false);
-                            continue;
-                        }
-                        if (handoff is not null)
+                        if (!IsSteeringYieldRequested() && !TryYieldToPhysicalInput(currentTurn, CommandInputScope.MouseButton))
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        await PrepareSteeringYieldContinuationAsync([], 0).ConfigureAwait(false);
+                        continue;
+                    }
+                    if (handoff is not null)
                         {
                             _telemetry.RecordEvent("continuation.input", currentTurn.TurnId, new Dictionary<string, object?>
                             {
@@ -4165,11 +3785,6 @@ public sealed partial class AgentSession : IDisposable
                             HandleIncomingModelDelta,
                             stepGeneration,
                             stepCt).ConfigureAwait(false);
-                    }
-                }
-                catch (Exception ex) when ((ex is OperationCanceledException or AssistantException) && !IsPromotedStepScreenAccessValid())
-                {
-                    return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
                 {
@@ -4179,9 +3794,6 @@ public sealed partial class AgentSession : IDisposable
 
                 modelSw.Stop();
                 lastModelRttSeconds = modelSw.Elapsed.TotalSeconds;
-
-                if (!IsPromotedStepScreenAccessValid())
-                    return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
 
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                 {
@@ -4218,6 +3830,12 @@ public sealed partial class AgentSession : IDisposable
                             _lateReceiptRouter.ClearDeliveredEpochs(pendingDeliveredHistoricalEpochs, LateReceiptTarget.ActiveEffectLedger);
                             pendingDeliveredHistoricalEpochs = [];
                         }
+                        // Two-phase single-track dirty-goal acknowledgement: commit ONLY once step history commits!
+                        if (pendingDirtyGoalAck is { } dirtyAck)
+                        {
+                            _ = _voiceCoordinator.AcknowledgeDirtyGoalDispatched(dirtyAck.PlanRevision, dirtyAck.Goal, dirtyAck.UtteranceIds);
+                            pendingDirtyGoalAck = null;
+                        }
                     }
                     stepCommittedHistory = true;
                     return true;
@@ -4250,21 +3868,6 @@ public sealed partial class AgentSession : IDisposable
                     IReadOnlyList<FrameAttachment> replayImages = request.Images;
                     long? replayAccessRev = nextImagesAccessRevision;
                     string baseText = stepBaseUserText;
-                    if (promotedStep is not null)
-                    {
-                        // Codex R2 P1 #6: Preserve the exact speculative header (with consumed one-shot interrupted-action
-                        // / visual / memory notices) + full verified Final prompt + promoted frame & access revision!
-                        if (!string.IsNullOrWhiteSpace(promotedStep.SpeculativeHeaderWithFrame))
-                            baseText = $"{promotedStep.SpeculativeHeaderWithFrame}\n\n{effectivePrompt}";
-                        else if (!string.IsNullOrWhiteSpace(promotedInitialFrameSummary) &&
-                                 !baseText.Contains(promotedInitialFrameSummary, StringComparison.Ordinal))
-                            baseText = $"{promotedInitialFrameSummary}\n\n{baseText}";
-                        if (replayImages.Count == 0 && promotedInitialRetryImages.Length > 0)
-                        {
-                            replayImages = promotedInitialRetryImages;
-                            replayAccessRev = promotedInitialRetryAccessRev;
-                        }
-                    }
                     string replayUserText = string.IsNullOrWhiteSpace(appendSuffix)
                         ? baseText
                         : $"{baseText}\n\n{appendSuffix}";
@@ -4524,9 +4127,6 @@ public sealed partial class AgentSession : IDisposable
                     continue;
                 }
 
-                if (!IsPromotedStepScreenAccessValid())
-                    return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
-
                 bool rejectedText = parsedCommands.Any(c => c.Action is InvalidCommandAction { RejectsText: true });
                 string rawWireFull = _options.KeepTelemetryText && !rejectedText
                     ? stepRawWire.ToString() : $"<redacted:{stepRawWire.Length}>";
@@ -4660,15 +4260,24 @@ public sealed partial class AgentSession : IDisposable
                     holdingPartialRefusalProse = false;
 
                     bool yieldBeforePlainDone;
+                    SingleTrackPlan.DirtyGoalSnapshot? dirtyBeforePlainDone = null;
                     lock (_turnControlGate)
                     {
                         yieldBeforePlainDone = currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending;
-                        if (!yieldBeforePlainDone)
+                        if (!yieldBeforePlainDone && !IsVoiceMutedNow)
+                            dirtyBeforePlainDone = _voiceCoordinator.PeekDirtyGoalForContinuation(currentTurn.Epoch);
+                        if (!yieldBeforePlainDone && dirtyBeforePlainDone is null)
                             currentTurn.AcceptingSteering = false;
                     }
                     if (yieldBeforePlainDone)
                     {
                         await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
+                        continue;
+                    }
+                    if (dirtyBeforePlainDone is { } plainDirtyGoal)
+                    {
+                        if (await PrepareSingleTrackDirtyGoalContinuationAsync(plainDirtyGoal).ConfigureAwait(false) is { } failReport)
+                            return failReport;
                         continue;
                     }
                     if (_desktop.HeldInputs.Count > 0)
@@ -4812,9 +4421,6 @@ public sealed partial class AgentSession : IDisposable
                 {
                     if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                    // PR #165 R6 P1 #2: Re-verify promoted speculative frame's original screen-access revision before every command (covers model.turn telemetry & inter-command windows).
-                    if (!IsPromotedStepScreenAccessValid())
-                        return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
 
                     if (queuedScopes is not null)
                     {
@@ -5134,10 +4740,6 @@ public sealed partial class AgentSession : IDisposable
                             try
                             {
                                 result = await preStarted!.ConfigureAwait(false);
-                            }
-                            catch (OperationCanceledException) when (!IsPromotedStepScreenAccessValid())
-                            {
-                                return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
                             }
                             catch (OperationCanceledException) when (!turnCt.IsCancellationRequested && IsSteeringYieldRequested())
                             {
@@ -6281,8 +5883,6 @@ public sealed partial class AgentSession : IDisposable
                                         currentTurn.InterruptReason ??= "review.target_changed";
                                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                     }
-                                    if (!IsPromotedStepScreenAccessValid())
-                                        return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
                                     if (requiredSearchFocusGeneration is { } finalReqGen && _desktop.FocusGeneration != finalReqGen)
                                     {
                                         RevokeKeyboardFocus("focus_drift", KeyboardDeliveryState.NotStarted);
@@ -6398,17 +5998,18 @@ public sealed partial class AgentSession : IDisposable
                                                     if (newlyPinnedAnchor is { } anchorPx)
                                                         await _overlay.ShowUserCursorAnchorAsync(anchorPx, pointerDismissEpoch, turnCt).ConfigureAwait(false);
 
-                                                    if (!IsPromotedStepScreenAccessValid())
-                                                    {
-                                                        currentTurn.EffectLedger.EndExecutingExternalAction();
-                                                        return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
-                                                    }
-
                                                     if (!cursorSession.IsAuthorized(currentTurn.Epoch, pointerDismissEpoch) || !IsCurrentTurn(currentTurn.Epoch, turnCt))
                                                     {
                                                         result = ToolExecutionResult.Failure(
                                                             "input.user_takeover",
                                                             "Pointer action aborted due to physical user takeover.");
+                                                    }
+                                                    else if (_voiceCoordinator.IsUnconfirmedActiveTurn(currentTurn.Epoch) &&
+                                                             IsBlockedForUnconfirmedPartialTurn(cmd, frameForAction, stepFocusedUiSummary, out string partialBlockReason1))
+                                                    {
+                                                        result = ToolExecutionResult.Failure(
+                                                            "voice.unconfirmed_partial_irreversible_blocked",
+                                                            partialBlockReason1);
                                                     }
                                                     else
                                                     {
@@ -6470,15 +6071,6 @@ public sealed partial class AgentSession : IDisposable
                                                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                                     }
 
-                                                    // PR #120 Round-2 P1 + PR #165 R6/R7 P1: Re-verify permissions, speculative revision, physical takeover, and input tick on each Search clearStep!
-                                                    if (!IsPromotedStepScreenAccessValid())
-                                                    {
-                                                        if (executedAnyOsMutation)
-                                                            currentTurn.EffectLedger.ConvertExecutingExternalToUnknownIfActive();
-                                                        else
-                                                            currentTurn.EffectLedger.EndExecutingExternalAction();
-                                                        return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
-                                                    }
                                                     if (!DesktopControlEnabled || (_options.RequireScreenAccessForDesktop && !ScreenAccessEnabled))
                                                     {
                                                         clearFailure = ToolExecutionResult.Failure("permission.denied", "Desktop control permission was revoked before Search clear step.");
@@ -6492,14 +6084,6 @@ public sealed partial class AgentSession : IDisposable
                                                     }
 
                                                     var (_, liveSnap) = _desktop.CaptureSearchLauncherSnapshot();
-                                                    if (!IsPromotedStepScreenAccessValid())
-                                                    {
-                                                        if (executedAnyOsMutation)
-                                                            currentTurn.EffectLedger.ConvertExecutingExternalToUnknownIfActive();
-                                                        else
-                                                            currentTurn.EffectLedger.EndExecutingExternalAction();
-                                                        return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
-                                                    }
                                                     if (liveSnap?.QueryFocus != reuseFocus)
                                                     {
                                                         clearFailure = ToolExecutionResult.Failure(
@@ -6538,20 +6122,30 @@ public sealed partial class AgentSession : IDisposable
                                         }
                                         else
                                         {
-                                            result = verifiedSearchTargetHwnd != 0
-                                                ? await _desktop.ExecuteFocusedTargetKeyAsync(
-                                                    cmd,
-                                                    verifiedSearchTargetHwnd,
-                                                    frameForAction,
-                                                    anchoredPixel,
-                                                    anchoredImagePoint,
-                                                    turnCt).ConfigureAwait(false)
-                                                : await _desktop.ExecuteDesktopActionAsync(
-                                                    cmd,
-                                                    frameForAction,
-                                                    anchoredPixel,
-                                                    anchoredImagePoint,
-                                                    turnCt).ConfigureAwait(false);
+                                            if (_voiceCoordinator.IsUnconfirmedActiveTurn(currentTurn.Epoch) &&
+                                                IsBlockedForUnconfirmedPartialTurn(cmd, frameForAction, stepFocusedUiSummary, out string partialBlockReason2))
+                                            {
+                                                result = ToolExecutionResult.Failure(
+                                                    "voice.unconfirmed_partial_irreversible_blocked",
+                                                    partialBlockReason2);
+                                            }
+                                            else
+                                            {
+                                                result = verifiedSearchTargetHwnd != 0
+                                                    ? await _desktop.ExecuteFocusedTargetKeyAsync(
+                                                        cmd,
+                                                        verifiedSearchTargetHwnd,
+                                                        frameForAction,
+                                                        anchoredPixel,
+                                                        anchoredImagePoint,
+                                                        turnCt).ConfigureAwait(false)
+                                                    : await _desktop.ExecuteDesktopActionAsync(
+                                                        cmd,
+                                                        frameForAction,
+                                                        anchoredPixel,
+                                                        anchoredImagePoint,
+                                                        turnCt).ConfigureAwait(false);
+                                            }
                                             if (result.Ok)
                                             {
                                                 executedAnyOsMutation = true;
@@ -7256,6 +6850,7 @@ public sealed partial class AgentSession : IDisposable
                 bool terminalAllowed = !shouldContinue && !isZeroActionIncomplete;
 
                 bool shouldYieldBeforeTerminal = yieldedToSteeringInBatch;
+                SingleTrackPlan.DirtyGoalSnapshot? dirtyBeforeTerminal = null;
                 currentTurn.InputDemand = CommandInputScope.Passive;
                 TryYieldToPhysicalInput(currentTurn);
                 if (!shouldYieldBeforeTerminal && terminalAllowed)
@@ -7263,13 +6858,22 @@ public sealed partial class AgentSession : IDisposable
                     lock (_turnControlGate)
                     {
                         shouldYieldBeforeTerminal = currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending;
-                        if (!shouldYieldBeforeTerminal)
+                        if (!shouldYieldBeforeTerminal && !batchHadHangup && !IsVoiceMutedNow)
+                            dirtyBeforeTerminal = _voiceCoordinator.PeekDirtyGoalForContinuation(currentTurn.Epoch);
+                        if (!shouldYieldBeforeTerminal && dirtyBeforeTerminal is null)
                             currentTurn.AcceptingSteering = false;
                     }
                 }
                 else if (!shouldYieldBeforeTerminal)
                 {
                     shouldYieldBeforeTerminal = IsSteeringYieldRequested();
+                }
+
+                if (!shouldYieldBeforeTerminal && dirtyBeforeTerminal is { } terminalDirtyGoal)
+                {
+                    if (await PrepareSingleTrackDirtyGoalContinuationAsync(terminalDirtyGoal).ConfigureAwait(false) is { } failReport)
+                        return failReport;
+                    continue;
                 }
 
                 if (shouldYieldBeforeTerminal)
@@ -7553,6 +7157,13 @@ public sealed partial class AgentSession : IDisposable
                     if (IsSteeringYieldRequested())
                     {
                         await PrepareSteeringYieldContinuationAsync(parsedCommands, parsedCommands.Count).ConfigureAwait(false);
+                        continue;
+                    }
+                    if (!IsVoiceMutedNow &&
+                        _voiceCoordinator.PeekDirtyGoalForContinuation(currentTurn.Epoch) is { } coalescedDirty)
+                    {
+                        if (await PrepareSingleTrackDirtyGoalContinuationAsync(coalescedDirty).ConfigureAwait(false) is { } failReport)
+                            return failReport;
                         continue;
                     }
                 }
@@ -8347,10 +7958,6 @@ public sealed partial class AgentSession : IDisposable
             {
                 _unactedVoiceBuffer.Clear();
                 _focusDriftedDuringVoiceHold = false;
-                // Do NOT null _activePromotedSpeculativeId here if it belongs to this turn's unconsumed
-                // promotedSpeculative; finally inspects & cancels it before clearing.
-                if (promotedSpeculative is null || _activePromotedSpeculativeId != promotedSpeculative.Snapshot.Id)
-                    _activePromotedSpeculativeId = null;
                 _activeResponseGeneration = _model.ReserveResponseGeneration();
                 AdvanceTurnEpoch();
             }
@@ -8371,7 +7978,7 @@ public sealed partial class AgentSession : IDisposable
                 });
             }
 
-            return new AgentTurnReport(
+            var errReport = new AgentTurnReport(
                 TurnId: currentTurn.TurnId,
                 Completed: false,
                 Interrupted: false,
@@ -8379,7 +7986,11 @@ public sealed partial class AgentSession : IDisposable
                 FinalSay: string.Empty,
                 StepsExecuted: stepsExecuted,
                 ToolCallsExecuted: totalToolCalls,
-                StopReason: $"error:{ex.Message}");
+                StopReason: $"error:{ex.Message}",
+                EffectiveUserInput: currentTurn.EffectiveUserInput,
+                EffectiveUtteranceId: currentTurn.EffectiveUtteranceId);
+            RaiseVoiceTurnCompletedOnce(currentTurn, errReport);
+            return errReport;
         }
         finally
         {
@@ -8414,10 +8025,6 @@ public sealed partial class AgentSession : IDisposable
                     try { _desktop.RestoreUserCursorPixel(restorePx); } catch { }
                 }
             }
-
-            // Guarantee any unconsumed promoted speculative handle is ALWAYS cancelled if this turn exited
-            // early (cancelled/thrown/revoked before step == 0 finished consuming it, even if CompleteTurn ran).
-            await CancelPendingPromotedSpeculativeAsync().ConfigureAwait(false);
 
             try
             {
@@ -8494,18 +8101,19 @@ public sealed partial class AgentSession : IDisposable
     public EmergencyInterruptToken BeginEmergencyInterruptSynchronously(string reason = "user_emergency_stop")
     {
         ClearAllPartialBrakes(markResolved: true);
+        IReadOnlyList<string> retiredVoiceUids = _voiceCoordinator.RetireAllWorkAndReset(clearCompletedAnchor: false, clearAmbient: false);
+        MarkUtterancesResolved(retiredVoiceUids);
 
         TurnRunState? active;
         List<TaskCompletionSource<bool>>? permitWaiters = null;
         CancellationTokenSource? stepCtsToCancel = null;
-        Guid? promotedToCancel;
         ulong? cancelBarrierGeneration;
         bool hadActive;
         long newEpoch;
 
         lock (_turnControlGate)
         {
-            hadActive = _activeTurn is not null || IsPromotingSpeculative || HasPendingSpeculativeTurnForTesting;
+            hadActive = _activeTurn is not null || retiredVoiceUids.Count > 0;
             _unactedVoiceBuffer.Clear();
 
             active = _activeTurn;
@@ -8523,8 +8131,6 @@ public sealed partial class AgentSession : IDisposable
                 _activeTurn = null;
             }
 
-            promotedToCancel = _activePromotedSpeculativeId;
-            _activePromotedSpeculativeId = null;
             _focusDriftedDuringVoiceHold = false;
             cancelBarrierGeneration = _model.ReserveResponseGeneration();
             _activeResponseGeneration = cancelBarrierGeneration;
@@ -8536,15 +8142,10 @@ public sealed partial class AgentSession : IDisposable
         TryCancel(stepCtsToCancel);
         if (active is not null)
             TryCancel(active.Cts);
-        CancelSpeculativePromotionInFlight();
 
-        return new EmergencyInterruptToken(hadActive, newEpoch, active, promotedToCancel, cancelBarrierGeneration);
+        return new EmergencyInterruptToken(hadActive, newEpoch, active, null, cancelBarrierGeneration);
     }
 
-    /// <summary>
-    /// Completes asynchronous teardown for a synchronously detached <see cref="EmergencyInterruptToken"/> without
-    /// ever clobbering a newer turn that may have started after <see cref="EmergencyInterruptToken.RevokedEpoch"/>.
-    /// </summary>
     public async Task CompleteEmergencyInterruptAsync(EmergencyInterruptToken token, string reason = "user_emergency_stop")
     {
         ArgumentNullException.ThrowIfNull(token);
@@ -8552,7 +8153,6 @@ public sealed partial class AgentSession : IDisposable
 
         if (TurnEpoch == token.RevokedEpoch)
         {
-            DiscardPendingSpeculative(reason: "cancelled");
             CancelSpeechStoppedWatchdog();
             ResetStreamingPreviewState();
             _overlayProjector.CancelAllStreamingInkTextsSafe();
@@ -8624,7 +8224,6 @@ public sealed partial class AgentSession : IDisposable
         bool preserveAnonymousPartialBrake = false)
     {
         TurnRunState? active;
-        Guid? promotedToCancel;
         bool wasActive;
         List<TaskCompletionSource<bool>>? permitWaiters;
         TaskCompletionSource<bool>? holdWaiter;
@@ -8664,11 +8263,6 @@ public sealed partial class AgentSession : IDisposable
             {
                 _lateReceiptRouter.MigrateTargets(LateReceiptTarget.ActiveEffectLedger, LateReceiptTarget.RetainedPostStopLedger);
                 _lateReceiptRouter.RegisterEpoch(active.Epoch, LateReceiptTarget.RetainedPostStopLedger, active.EffectLedger);
-            }
-            promotedToCancel = _activePromotedSpeculativeId;
-            _activePromotedSpeculativeId = null;
-            if (active is not null)
-            {
                 RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
                 active.InterruptReason ??= reason;
                 _activeTurn = null;
@@ -8683,10 +8277,12 @@ public sealed partial class AgentSession : IDisposable
         holdWaiter?.TrySetResult(true);
         // PR #120: Keep surviving younger voiceHolds and their timers intact when discardSpeechHolds == false!
         if (discardSpeechHolds)
+        {
             ReleaseVoiceHolds(discard: true);
+            IReadOnlyList<string> retiredOnInterrupt = _voiceCoordinator.RetireAllWorkAndReset(clearCompletedAnchor: false, clearAmbient: false);
+            MarkUtterancesResolved(retiredOnInterrupt);
+        }
 
-        DiscardPendingSpeculative(reason: "cancelled");
-        CancelSpeculativePromotionInFlight();
         CancelSpeechStoppedWatchdog();
         TryCancel(stepCtsToCancel);
         if (active is not null)
@@ -8697,10 +8293,7 @@ public sealed partial class AgentSession : IDisposable
         ResetTurnLatencyMilestones();
         ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: discardSpeechHolds && !wasActive);
 
-        if (promotedToCancel is { } promId)
-            await _model.CancelPromotedSpeculativeResponseAsync(promId).ConfigureAwait(false);
-        else
-            _model.CancelInFlightTurn(cancelBarrierGeneration);
+        _model.CancelInFlightTurn(cancelBarrierGeneration);
 
         if (_desktop.HeldInputs.Count > 0)
             await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
@@ -8728,7 +8321,6 @@ public sealed partial class AgentSession : IDisposable
     public async Task FailActiveTurnAsync(string message)
     {
         TurnRunState? active;
-        Guid? promotedToCancel;
         bool wasActive;
         ulong? cancelBarrierGeneration;
         List<TaskCompletionSource<bool>>? permitWaiters;
@@ -8743,8 +8335,6 @@ public sealed partial class AgentSession : IDisposable
                 active.AcceptingSteering = false;
             }
             permitWaiters = active?.Permit.RevokeDetachingWaiters();
-            promotedToCancel = _activePromotedSpeculativeId;
-            _activePromotedSpeculativeId = null;
             if (active is not null)
             {
                 RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
@@ -8758,8 +8348,10 @@ public sealed partial class AgentSession : IDisposable
         ExecutionPermit.ResumeWaiters(permitWaiters);
 
         if (!wasActive)
-            DiscardPendingSpeculative(reason: "cancelled");
-        CancelSpeculativePromotionInFlight();
+        {
+            IReadOnlyList<string> failedUids = _voiceCoordinator.RetireAllWorkAndReset(clearCompletedAnchor: false, clearAmbient: false);
+            MarkUtterancesResolved(failedUids);
+        }
         if (active is not null)
             TryCancel(active.Cts);
         ResetStreamingPreviewState();
@@ -8779,10 +8371,7 @@ public sealed partial class AgentSession : IDisposable
             _activeUtteranceId = null;
         }
 
-        if (promotedToCancel is { } promId)
-            await _model.CancelPromotedSpeculativeResponseAsync(promId).ConfigureAwait(false);
-        else
-            _model.CancelInFlightTurn(cancelBarrierGeneration);
+        _model.CancelInFlightTurn(cancelBarrierGeneration);
 
         if (_desktop.HeldInputs.Count > 0)
             await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
@@ -8810,7 +8399,6 @@ public sealed partial class AgentSession : IDisposable
         {
             _unactedVoiceBuffer.Clear();
             _activeTurnInputSource = null;
-            _activePromotedSpeculativeId = null;
             _activeResponseGeneration = _model.ReserveResponseGeneration();
             AdvanceTurnEpoch();
             active = _activeTurn;
@@ -8825,9 +8413,7 @@ public sealed partial class AgentSession : IDisposable
         }
         resetHoldWaiter?.TrySetResult(true);
 
-        DiscardPendingSpeculative(reason: null);
-        ResetSpeculativeMismatchBackoff();
-        CancelSpeculativePromotionInFlight();
+        _voiceCoordinator.Reset(clearCompletedAnchor: true);
         ResetStreamingPreviewState();
         _overlayProjector.CancelAllStreamingInkTextsSafe();
         _overlayProjector.ClearDesktopInkTextsSafe();
@@ -8949,8 +8535,7 @@ public sealed partial class AgentSession : IDisposable
         ClearAllPartialBrakes(markResolved: false);
         ReleaseVoiceHolds(discard: true);
         CancelSpeechStoppedWatchdog();
-        DiscardPendingSpeculative(reason: null);
-        CancelSpeculativePromotionInFlight();
+        _voiceCoordinator.Dispose();
         _overlayProjector.StreamingInkTextDismissed -= HandleStreamingInkTextDismissed;
         _overlayProjector.CancelAllStreamingInkTextsSafe();
         _overlayProjector.ClearDesktopInkTextsSafe();
@@ -9027,8 +8612,6 @@ public sealed partial class AgentSession : IDisposable
                     RecordActiveTurnTrajectoryIfNonEmpty(interrupted: false);
                     if (!preserveNewerActiveVoice)
                         _unactedVoiceBuffer.Clear();
-                    _activePromotedSpeculativeId = null;
-                    _activePromotedSpeculativeHasFrame = false;
                     _focusDriftedDuringVoiceHold = false;
                     _activeTurn = null;
                 }
@@ -9038,6 +8621,16 @@ public sealed partial class AgentSession : IDisposable
         completedHoldWaiter?.TrySetResult(true);
         if (stillOwner)
         {
+            bool hasVisualProgress;
+            lock (_visualProgressGate)
+                hasVisualProgress = turn.VisualProgress.Count > 0;
+            bool executedExternalOrVisual =
+                turn.EffectLedger.ConfirmedCount > 0 ||
+                turn.EffectLedger.HasExternalSideEffect ||
+                hasVisualProgress;
+            bool hadHardRefusal = stopReason is "content_filter" or "refusal" or "hard_safety_stop" or "empty_output_stop";
+            _voiceCoordinator.NotifyActiveTurnCompleted(executedExternalOrVisual, hadHardRefusal);
+
             ResetStreamingPreviewState();
             _overlayProjector.CancelAllStreamingInkTextsSafe();
             FinishTurnVisualActions(turn, interrupted: !completed);
@@ -9087,7 +8680,7 @@ public sealed partial class AgentSession : IDisposable
                 });
         }
 
-        return new AgentTurnReport(
+        var completedReport = new AgentTurnReport(
             TurnId: turn.TurnId,
             Completed: completed,
             Interrupted: false,
@@ -9098,6 +8691,8 @@ public sealed partial class AgentSession : IDisposable
             StopReason: stopReason,
             EffectiveUserInput: turn.EffectiveUserInput,
             EffectiveUtteranceId: turn.EffectiveUtteranceId);
+        RaiseVoiceTurnCompletedOnce(turn, completedReport);
+        return completedReport;
     }
 
     private AgentTurnReport BuildInterruptedReport(

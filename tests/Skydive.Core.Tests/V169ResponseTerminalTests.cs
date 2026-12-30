@@ -369,14 +369,12 @@ internal static class V169ResponseTerminalTests
             var metrics = new SpeechUtteranceMetrics(0.08, 0.04, 450, 15);
             session.OnVoiceStablePartialTranscript("Open secret page", metrics, "u_spec_filt");
             session.OnVoiceSpeechStopped(metrics, "u_spec_filt");
-            await specStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            await Task.Delay(80); // let speculative HTTP 400 settle before Final promotion
 
             var voiceReport = await session.HandleVoiceFinalTranscriptAsync("Open secret page", metrics, "u_spec_filt");
             check(voiceReport is { Completed: false, StopReason: "filtered" } &&
                   voiceReport.FinalSay == ResponseSafetyHelper.SafetyFilteredNoticeZh &&
                   Volatile.Read(ref httpCalls) == 1,
-                $"v1.69 #179: unpromoted speculative hard-stop returns Chinese safety notice and NEVER falls back to duplicate formal retry (calls={httpCalls}, stop={voiceReport?.StopReason})");
+                $"v1.69 #179: voice hard-stop returns Chinese safety notice and NEVER falls back to duplicate retry (calls={httpCalls}, stop={voiceReport?.StopReason})");
         }
 
         // 2. Budget summary path hits Filtered -> emits SafetyFilteredNoticeZh and never leaks raw refusal text!

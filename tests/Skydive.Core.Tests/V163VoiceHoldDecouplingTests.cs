@@ -342,15 +342,13 @@ internal static class V163VoiceHoldDecouplingTests
         promoSession.OnVoiceSpeechStarted("req_promo", pushToTalkHeld: true);
         promoSession.OnVoicePartialTranscript("打开日历", "req_promo", near, identityVerified: true);
         promoSession.OnVoiceSpeechStopped(near, "req_promo", "打开日历");
-        for (int i = 0; i < 60 && !promoSession.HasPendingSpeculativeTurnForTesting; i++)
-            await Task.Delay(10);
 
         AgentTurnReport? adopted = await promoSession.HandleVoiceFinalTranscriptAsync("打开日历", near, "req_promo");
         bool staleRetired = !promoSession.IsVoiceCommandAdmitted("stale_other");
-        bool matchingTransferredNoHold = wrapper.ConfirmCalled &&
-                                         adopted is { Completed: true } &&
-                                         promoSession.ActiveVoiceHoldCount == 0 &&
-                                         promoSession.PendingBargeInCountForTesting == 1;
+        bool matchingTransferredNoHold = adopted is { Completed: true } &&
+                                         promoSession.ActiveVoiceHoldCount == 0;
+        promoSession.OnVoiceSpeechStarted("next_match", pushToTalkHeld: true);
+        promoSession.OnVoiceSpeechStopped(near, "next_match", "查看明天日程");
         AgentTurnReport? followUp = await promoSession.HandleVoiceFinalTranscriptAsync("查看明天日程", near, "next_match");
         bool followUpCompleted = followUp is { Completed: true } && promoSession.PendingBargeInCountForTesting == 0;
 

@@ -145,6 +145,7 @@ public sealed partial class AgentSession
                 !currentTurn.AcceptingSteering ||
                 currentTurn.YieldRequested ||
                 currentTurn.SteeringInbox.HasPending ||
+                _voiceCoordinator.IsPlanDirty ||
                 currentTurn.PhysicalYield is not null ||
                 currentTurn.PhysicalInput?.Current?.Scope is PhysicalInputScope.Click or PhysicalInputScope.Keyboard ||
                 Volatile.Read(ref _voiceSessionGeneration) != capturedVoiceGen ||
@@ -191,6 +192,11 @@ public sealed partial class AgentSession
                 if (currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending)
                 {
                     outcome = "coalesced_into_steering";
+                    break;
+                }
+                if (_voiceCoordinator.IsPlanDirty)
+                {
+                    outcome = "coalesced_single_track_update";
                     break;
                 }
                 if (currentTurn.PhysicalYield is not null)
@@ -385,18 +391,15 @@ public sealed partial class AgentSession
                     lock (_turnControlGate)
                     {
                         bool epochMatches = expectedTurnEpoch is null ||
-                            (TurnEpoch == expectedTurnEpoch.Value && (_activeTurn is not null || IsPromotingSpeculative));
+                            (TurnEpoch == expectedTurnEpoch.Value && _activeTurn is not null);
                         if (!_disposed && epochMatches)
                         {
                             lock (_speculativeGate)
                             {
                                 if (!_voiceUtteranceLedger.Contains(cleanUid, VoiceUtteranceFlags.Resolved))
                                 {
-                                    ulong? currentPromoId = (_activeTurn is null && _isPromotingSpeculative)
-                                        ? _speculativePromotionTaskId
-                                        : null;
                                     UpsertPendingBargeInLocked(
-                                        cleanUid, voiceGen, TurnEpoch, currentPromoId, recordFollowUpSpeech, timerCts,
+                                        cleanUid, voiceGen, TurnEpoch, promotionTaskId: null, recordFollowUpSpeech, timerCts,
                                         out previousTimer);
                                     if (enableCommitHold)
                                         _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
@@ -635,9 +638,8 @@ public sealed partial class AgentSession
                     goto ExitLock;
                 }
 
-                // Real commit barrier failed closed: synchronously HardRevoke active turn & cancel promotion/semantic verify!
+                // Real commit barrier failed closed: synchronously HardRevoke active turn!
                 emittedFailClosed = true;
-                bool wasPromoting = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel, out semanticCtsToCancel);
                 if (_activeTurn is not null)
                 {
                     _activeTurn.HardRevoked = true;
@@ -646,11 +648,6 @@ public sealed partial class AgentSession
                     holdWaiterToWake = DetachContinuationHoldWaiterLocked(_activeTurn, clearFollowUpUids: true);
                     stepCtsToCancel = _activeTurn.StepCts;
                     capturedEpoch = _activeTurn.Epoch;
-                    shouldInterrupt = true;
-                }
-                else if (wasPromoting)
-                {
-                    capturedEpoch = TurnEpoch;
                     shouldInterrupt = true;
                 }
                 else
@@ -752,7 +749,6 @@ public sealed partial class AgentSession
                 return null;
             }
 
-            _ = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel, out semanticCtsToCancel);
             if (_activeTurn is not null)
             {
                 _activeTurn.HardRevoked = true;
@@ -1240,11 +1236,11 @@ public sealed partial class AgentSession
                 bool pttOk;
                 lock (_speculativeGate)
                 {
-                    hasActive = _activeTurn is not null || _isPromotingSpeculative;
+                    hasActive = _activeTurn is not null;
                     if (!hasActive)
                         return false;
                     // P1 #3: Reuse complete OwnsOnsetLocked verification so stale held onsets from an older turn
-                    // can never revoke a newer promotion or replacement turn!
+                    // can never revoke a replacement turn!
                     pttOk = !_options.PushToTalkEnabled ||
                             (normUid is not null && _voiceUtteranceLedger.Onset(normUid) is { Held: true } onset && OwnsOnsetLocked(onset));
                     pttPreAuthorized = _options.PushToTalkEnabled && pttOk;
@@ -1257,8 +1253,6 @@ public sealed partial class AgentSession
                     return false;
 
                 // P0 #1 + R5 P1 #1: Zero-timer, strictly turn-scoped PreflightSteeringBrakeUid gate!
-                // Idempotent when Host + Core both preflight the same keyUid on the same turn; a distinct second
-                // concurrent BrakeAndSteer UID falls through cleanly to synchronous hard-revoke!
                 if (!isPartial &&
                     keyUid is not null &&
                     brakeIntent.Kind == VoiceBrakeIntentKind.BrakeAndSteer &&
@@ -1271,7 +1265,6 @@ public sealed partial class AgentSession
                     return false;
                 }
 
-                _ = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel, out semanticCtsToCancel);
                 if (_activeTurn is not null)
                 {
                     _activeTurn.HardRevoked = true;
@@ -1438,9 +1431,6 @@ public sealed partial class AgentSession
                 _activeResponseGeneration = null;
                 yieldWaiters = active.Permit.YieldPlanDetachingWaiters();
                 stepCtsToCancel = active.StepCts;
-                promotedToCancel = _activePromotedSpeculativeId;
-                _activePromotedSpeculativeId = null;
-                _activePromotedSpeculativeHasFrame = false;
                 clearDesktopInk = active.EffectLedger.ConfirmedCount == 0 && active.VisualProgress.Count == 0;
             }
         }
@@ -1682,7 +1672,6 @@ public sealed partial class AgentSession
         lock (_voiceStateGate)
         {
             resolvedUid = incomingUid ?? _activeVoiceTelemetryUtteranceId;
-            AbandonFailedDecisionChainLocked(resolvedUid);
             matchesForeground = resolvedUid is not null &&
                                 string.Equals(resolvedUid, _activeVoiceTelemetryUtteranceId, StringComparison.Ordinal);
             activeVoice = _voiceSessionActive;
@@ -1723,7 +1712,7 @@ public sealed partial class AgentSession
                 return;
             _activeVoiceTelemetryUtteranceId = null;
             _voiceUtteranceActive = false;
-            wasIdle = !HasActiveTurn && !IsPromotingSpeculative;
+            wasIdle = !HasActiveTurn;
             if (wasIdle)
             {
                 watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
@@ -1747,7 +1736,6 @@ public sealed partial class AgentSession
             return;
 
         TryCancel(watchdogToCancel);
-        DiscardPendingSpeculative(reason: "cancelled");
         SessionCaptureCoordinator.CancelDetachedPrefetch(discardedPrefetchCts);
         SessionCaptureCoordinator.CancelDetachedPrefetch(discardedVisualCts);
         lock (_latencyGate)

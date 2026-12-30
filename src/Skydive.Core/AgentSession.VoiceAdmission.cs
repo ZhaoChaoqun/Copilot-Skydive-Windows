@@ -18,7 +18,6 @@ public sealed partial class AgentSession
     private readonly SpeakerEmbeddingEngine _speakerEmbeddingEngine;
     private readonly SpeakerProfileStore _speakerProfileStore;
     private readonly VoiceAdmissionPolicy _voiceAdmissionPolicy;
-    private readonly RecentAmbientBuffer _recentAmbientBuffer;
     private readonly RouterRecentAmbientBuffer _routerRecentAmbientBuffer;
     private readonly VoiceSpeakerAudioTap _speakerAudioTap;
     private readonly DualRailDiarizationClient _dualRailClient;
@@ -43,7 +42,6 @@ public sealed partial class AgentSession
     public SpeakerEmbeddingEngine SpeakerEmbeddingEngine => _speakerEmbeddingEngine;
     public SpeakerProfileStore SpeakerProfileStore => _speakerProfileStore;
     public VoiceAdmissionPolicy VoiceAdmissionPolicy => _voiceAdmissionPolicy;
-    public RecentAmbientBuffer RecentAmbientBuffer => _recentAmbientBuffer;
     public RouterRecentAmbientBuffer RouterRecentAmbientBuffer => _routerRecentAmbientBuffer;
     public VoiceSpeakerAudioTap SpeakerAudioTap => _speakerAudioTap;
     public DualRailDiarizationClient DualRailDiarizationClient => _dualRailClient;
@@ -72,7 +70,6 @@ public sealed partial class AgentSession
                     _voiceAdmissionEpoch++;
                     prevCts = _admissionEpochCts;
                     _admissionEpochCts = new CancellationTokenSource();
-                    _recentAmbientBuffer.Clear();
                     _routerRecentAmbientBuffer.Clear();
                     _pendingVoiceAdmissionByUid.Clear();
                     _pendingVoiceAdmissionUidOrder.Clear();
@@ -112,7 +109,6 @@ public sealed partial class AgentSession
             long next = ++_voiceAdmissionEpoch;
             previousCts = _admissionEpochCts;
             _admissionEpochCts = new CancellationTokenSource();
-            _recentAmbientBuffer.Clear();
             _routerRecentAmbientBuffer.Clear();
             _pendingVoiceAdmissionByUid.Clear();
             _pendingVoiceAdmissionUidOrder.Clear();
@@ -230,7 +226,6 @@ public sealed partial class AgentSession
                 _voiceAdmissionEpoch++;
                 prevEpochCts = _admissionEpochCts;
                 _admissionEpochCts = new CancellationTokenSource();
-                _recentAmbientBuffer.Clear();
                 _routerRecentAmbientBuffer.Clear();
                 _pendingVoiceAdmissionByUid.Clear();
                 _pendingVoiceAdmissionUidOrder.Clear();
@@ -398,7 +393,7 @@ public sealed partial class AgentSession
         if (admissionMode == SpeakerAdmissionRuntimeMode.Shadow)
         {
             ClearPendingVoiceAdmissionForUid(utteranceId);
-            bool hasActiveTurnNow = HasActiveTurn || IsPromotingSpeculative;
+            bool hasActiveTurnNow = HasActiveTurn;
             VoiceSpeakerUtteranceEvaluation? readyEval = _speakerAudioTap.LatestEvaluation(utteranceId);
             if (SpeakerMatchOverrideForTesting is not null || readyEval is not null || pureUrgentBrake || string.IsNullOrEmpty(utteranceId))
             {
@@ -495,9 +490,34 @@ public sealed partial class AgentSession
         {
             lock (_voiceAdmissionGate)
             {
-                activeAmbient = _voiceAdmissionEpoch == capturedAdmissionEpoch
-                    ? _recentAmbientBuffer.GetActiveEntries(nowMono)
-                    : [];
+                if (_voiceAdmissionEpoch == capturedAdmissionEpoch)
+                {
+                    IReadOnlyList<RouterRecentAmbientBuffer.Entry> snap = _routerRecentAmbientBuffer.Snapshot(nowMono);
+                    if (snap.Count == 0)
+                    {
+                        activeAmbient = [];
+                    }
+                    else
+                    {
+                        var converted = new List<AmbientUtteranceEntry>(snap.Count);
+                        for (int i = 0; i < snap.Count; i++)
+                        {
+                            RouterRecentAmbientBuffer.Entry e = snap[i];
+                            string tag = e.Speaker switch
+                            {
+                                LiveSpeakerHint.Owner => "owner",
+                                LiveSpeakerHint.Other => "other",
+                                _ => "unknown"
+                            };
+                            converted.Add(new AmbientUtteranceEntry(tag, AcousticProximityBand.Unknown, e.Text, e.CapturedAt));
+                        }
+                        activeAmbient = converted;
+                    }
+                }
+                else
+                {
+                    activeAmbient = [];
+                }
             }
         }
 
@@ -506,7 +526,7 @@ public sealed partial class AgentSession
             match: match,
             recentAmbient: activeAmbient,
             mode: interactionMode,
-            hasActiveTurn: HasActiveTurn || IsPromotingSpeculative,
+            hasActiveTurn: HasActiveTurn,
             nowMonotonicSeconds: nowMono,
             isPushToTalkActive: isPushToTalkHeld,
             includeTier2Header: false);
@@ -607,7 +627,6 @@ public sealed partial class AgentSession
                             ? LiveSpeakerHint.Owner
                             : entry.IsNonOwner ? LiveSpeakerHint.Other : LiveSpeakerHint.Unknown;
                         _routerRecentAmbientBuffer.Append(entry.Text, ambientSpeaker, nowMono, utteranceId);
-                        _recentAmbientBuffer.Append(entry, nowMono);
                     }
                 }
             }
@@ -732,12 +751,7 @@ public sealed partial class AgentSession
                 {
                     return null;
                 }
-                string? routerBlock = _routerRecentAmbientBuffer.FormatTier2Block(liveNow);
-                if (routerBlock is not null)
-                    return routerBlock;
-                // Legacy test compatibility when callers append directly to RecentAmbientBuffer without RouterRecentAmbientBuffer.
-                IReadOnlyList<AmbientUtteranceEntry> legacyEntries = _recentAmbientBuffer.GetActiveEntries(liveNow);
-                return RecentAmbientBuffer.FormatTier2Section(legacyEntries, liveNow, _recentAmbientBuffer.TtlSeconds);
+                return _routerRecentAmbientBuffer.FormatTier2Block(liveNow);
             }
         };
 

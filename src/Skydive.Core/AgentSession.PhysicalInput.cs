@@ -71,8 +71,6 @@ public sealed partial class AgentSession
                         turn.YieldingResponseGeneration ??= _activeResponseGeneration;
                         _activeResponseGeneration = null;
                         toCancel = turn.StepCts;
-                        promoted = _activePromotedSpeculativeId;
-                        _activePromotedSpeculativeId = null;
                     }
                 }
                 dismiss = _desktop.CursorSession?.SuspendForUserInput(turn.Epoch);

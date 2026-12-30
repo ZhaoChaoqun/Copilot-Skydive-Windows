@@ -111,6 +111,7 @@ await Skydive.Core.Tests.V175AsrDormancyKeepaliveWakeTests.RunAsync(Check);
 await Skydive.Core.Tests.V176SemanticGemmaRouterAndSlidingCamppTests.RunAsync(Check);
 await Skydive.Core.Tests.V177SingleTrackCorePrimitivesTests.RunAsync(Check);
 await Skydive.Core.Tests.V178Wave2BProductionSafetyAndCoordinatorTests.RunAsync(Check);
+await Skydive.Core.Tests.V179SingleTrackProductionCutoverTests.RunAsync(Check);
 await Skydive.Core.Tests.ArchitectureContractTests.RunAsync(Check);
 
 // Eval suite dry-run & storage isolation verification

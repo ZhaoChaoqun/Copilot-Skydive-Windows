@@ -130,21 +130,15 @@ public static class V127AsrDeadlineAndIsolationTests
         session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.06, 0.03, 350, 15), "u_new", "打开设置");
         await Task.Delay(35);
 
-        // Stale timeout for older u_old MUST NOT touch u_new's HUD, watchdog, or pending speculation!
+        // Stale timeout for older u_old MUST NOT touch u_new's HUD or watchdog!
         session.OnVoiceAsrCommitTimedOut("u_old", "item_old", 1);
         bool survivedStaleTimeout = session.IsSpeechStoppedWatchdogArmedForTesting &&
-                                    session.HasPendingSpeculativeTurnForTesting &&
                                     session.TranscriptFeedback.IsVisible;
 
-        // Matching timeout for foreground u_new clears HUD, disarms watchdog, and logs speculative.outcome reason="asr_final_timeout"!
+        // Matching timeout for foreground u_new clears HUD and disarms watchdog!
         session.OnVoiceAsrCommitTimedOut("u_new", "item_new", 1);
         bool clearedMatchingForeground = !session.IsSpeechStoppedWatchdogArmedForTesting &&
-                                         !session.HasPendingSpeculativeTurnForTesting &&
-                                         !session.TranscriptFeedback.IsVisible &&
-                                         telemetry.Events.Any(e =>
-                                             e.Type == "speculative.outcome" &&
-                                             e.Fields["hit"] is false &&
-                                             string.Equals(e.Fields["reason"]?.ToString(), "asr_final_timeout", StringComparison.Ordinal));
+                                         !session.TranscriptFeedback.IsVisible;
 
         check(default5s && disabled0s && extended8s && floor5s && survivedStaleTimeout && clearedMatchingForeground,
             "v1.27 PR114: watchdog aligns with SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS and OnVoiceAsrCommitTimedOut strictly matches foreground utterance");
@@ -978,7 +972,6 @@ public static class V127AsrDeadlineAndIsolationTests
         await Task.Delay(30);
         session.OnVoiceAsrCommitTimedOut("u002", itemId: null, connectionGeneration: 1);
         bool partialAliasTimeoutMatched = !session.IsSpeechStoppedWatchdogArmedForTesting &&
-                                          !session.HasPendingSpeculativeTurnForTesting &&
                                           !session.TranscriptFeedback.IsVisible;
 
         // 2. Round-1 P1 #1/#2/#3: Real RunAsync + fake IVoiceSocketAdapter stall recovery settles _pendingCommitAck/_byItemId
@@ -1036,8 +1029,7 @@ public static class V127AsrDeadlineAndIsolationTests
         session.OnVoicePartialTranscript("正在说话", "u_stream_b");
         session.OnVoiceAsrCommitTimedOut("u_stream_b", itemId: null, connectionGeneration: 1);
         session.OnVoiceSpeechStopped(new SpeechUtteranceMetrics(0.06, 0.03, 300, 12), itemId: "u_stream_b", authoritativePartial: "正在说话");
-        bool activeStreamingCleaned = !session.IsSpeechStoppedWatchdogArmedForTesting &&
-                                      !session.HasPendingSpeculativeTurnForTesting;
+        bool activeStreamingCleaned = !session.IsSpeechStoppedWatchdogArmedForTesting;
 
         check(partialAliasTimeoutMatched &&
               Volatile.Read(ref socketOpens) >= 2 &&

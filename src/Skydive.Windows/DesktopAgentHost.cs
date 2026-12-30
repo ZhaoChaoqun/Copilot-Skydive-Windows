@@ -1131,38 +1131,15 @@ public sealed class DesktopAgentHost : IDisposable
                     // voice / minimizing HUD never cancels an already-adopted running turn!
                     if (!CanForwardSpeech() || voiceToken.IsCancellationRequested)
                         return;
-                    var report = await session.HandleVoiceFinalTranscriptAsync(
+                    // Unified UI narration / memory history / HTML replay / error handling flows ONCE per TurnId
+                    // via session.VoiceTurnCompleted (covering both Final-triggered and Active-mode Partial turns!).
+                    _ = await session.HandleVoiceFinalTranscriptAsync(
                         transcript ?? string.Empty,
                         metrics,
                         resolvedUtteranceId,
                         CancellationToken.None,
                         entryStillValid: () => _voiceForwardingGate.IsCurrent(generation) && ActionGate.HasInteractiveDesktop(),
                         preflightTurnEpoch: preflightExpectedEpoch).ConfigureAwait(false);
-                    if (report is null)
-                        return;
-
-                    TryFlushHtmlReplay();
-                    if (report.StopReason is { } reason && reason.StartsWith("error:", StringComparison.Ordinal))
-                    {
-                        DispatchError($"执行失败：{reason[6..]}");
-                    }
-                    else if (!string.IsNullOrWhiteSpace(report.FinalSay))
-                    {
-                        // Pair history strictly with the actually admitted prompt (never a suppressed
-                        // bystander transcript B that merely flushed an admitted predecessor A!).
-                        string admittedUserText = !string.IsNullOrWhiteSpace(report.EffectiveUserInput)
-                            ? report.EffectiveUserInput
-                            : finalTranscript;
-                        _memoryNotesController?.AppendHistory(admittedUserText, report.FinalSay);
-                        if (!string.Equals(report.FinalSay.Trim(), _lastShownNarrationText, StringComparison.Ordinal))
-                        {
-                            bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
-                            byte[]? backdrop = session.LatestBackdropJpeg ?? session.LatestCapturedFrame?.EffectiveBackdropJpeg;
-                            bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
-                            ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false, usesLightPill: usesLightPill, isStreaming: false);
-                            DispatchMessage(report.FinalSay);
-                        }
-                    }
                 }
                 catch (OperationCanceledException) { }
                 catch (Exception ex)
@@ -1886,6 +1863,32 @@ public sealed class DesktopAgentHost : IDisposable
                 SnapshotChanged?.Invoke(merged);
             };
             session.TranscriptFeedback.Changed += feedback => TranscriptFeedbackChanged?.Invoke(feedback);
+            session.VoiceTurnCompleted += report =>
+            {
+                if (report is null || report.TurnId <= 0)
+                    return;
+                TryFlushHtmlReplay();
+                if (report.StopReason is { } reason && reason.StartsWith("error:", StringComparison.Ordinal))
+                {
+                    DispatchError($"执行失败：{reason[6..]}");
+                }
+                else if (!string.IsNullOrWhiteSpace(report.FinalSay))
+                {
+                    string admittedUserText = !string.IsNullOrWhiteSpace(report.EffectiveUserInput)
+                        ? report.EffectiveUserInput
+                        : string.Empty;
+                    if (!string.IsNullOrEmpty(admittedUserText))
+                        _memoryNotesController?.AppendHistory(admittedUserText, report.FinalSay);
+                    if (!string.Equals(report.FinalSay.Trim(), _lastShownNarrationText, StringComparison.Ordinal))
+                    {
+                        bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
+                        byte[]? backdrop = session.LatestBackdropJpeg ?? session.LatestCapturedFrame?.EffectiveBackdropJpeg;
+                        bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
+                        ShowNarration(report.FinalSay, hasVisualAnswer: hasVisualOverlay, isMidTask: false, usesLightPill: usesLightPill, isStreaming: false);
+                        DispatchMessage(report.FinalSay);
+                    }
+                }
+            };
             session.NarrationUpdated += OnSessionNarrationUpdated;
             session.SayUpdated += text =>
             {

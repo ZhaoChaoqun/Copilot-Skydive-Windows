@@ -368,6 +368,11 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
             NullTelemetrySink.Instance, new FakeArchive(), new InMemoryStore(),
             new AgentSessionOptions { VoiceHoldEnabled = false },
             monotonicNowProvider: () => fakeMono);
+        steerSession.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(
+                inp.State == VoiceRouterState.Running ? SemanticVoiceRouteDecision.Redirect : SemanticVoiceRouteDecision.Run,
+                new Dictionary<SemanticVoiceRouteDecision, double>(),
+                0.0));
         steerSession.OnVoiceSessionStarted();
 
         Task<AgentTurnReport> tSteer = steerSession.SubmitTurnAsync("Draft message", fromVoice: false);
@@ -530,6 +535,11 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
             NullTelemetrySink.Instance, new FakeArchive(), new InMemoryStore(),
             new AgentSessionOptions { VoiceHoldEnabled = true },
             monotonicNowProvider: () => dMono);
+        dSession.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(
+                inp.State == VoiceRouterState.Running ? SemanticVoiceRouteDecision.Redirect : SemanticVoiceRouteDecision.Run,
+                new Dictionary<SemanticVoiceRouteDecision, double>(),
+                0.0));
         dSession.OnVoiceSessionStarted();
 
         Task<AgentTurnReport> dTurn = dSession.SubmitTurnAsync("Draft mail", fromVoice: false);
@@ -561,6 +571,11 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
             takeModel, SkydiveWireProtocol.Default, takeDesk, new FakeOverlay(),
             NullTelemetrySink.Instance, new FakeArchive(), new InMemoryStore(),
             new AgentSessionOptions { VoiceHoldEnabled = true });
+        takeSession.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(
+                inp.State == VoiceRouterState.Running ? SemanticVoiceRouteDecision.Redirect : SemanticVoiceRouteDecision.Run,
+                new Dictionary<SemanticVoiceRouteDecision, double>(),
+                0.0));
         takeSession.OnVoiceSessionStarted();
 
         Task<AgentTurnReport> takeA = takeSession.SubmitTurnAsync("Turn A", fromVoice: false);
@@ -694,7 +709,7 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
 
         host.State = VoiceRouterState.Idle;
         host.TurnEpoch = 10;
-        staleCoord.IngestFinal("算了", "u-stale");
+        staleCoord.IngestFinal("不需要继续做了", "u-stale");
         await staleRouteEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
         host.TurnEpoch = 11; // Newer turn started while Stop was in flight!
         releaseStaleRoute.TrySetResult();
