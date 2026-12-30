@@ -67,6 +67,8 @@ public sealed class ClientWebSocketAdapter : IVoiceSocketAdapter
     private readonly HttpMessageInvoker _transport;
     private readonly bool _ownsTransport;
     private readonly Action<string>? _onAuthRejected;
+    private TimeSpan? _keepAliveInterval;
+    private TimeSpan? _keepAliveTimeout;
     private int _disposed;
 
     public ClientWebSocketAdapter(Action<string>? onAuthRejected = null)
@@ -84,9 +86,34 @@ public sealed class ClientWebSocketAdapter : IVoiceSocketAdapter
 
     public WebSocketState State => _socket.State;
 
+    /// <summary>
+    /// Configures native .NET 10 RFC 6455 Ping/Pong keepalive on this socket instance prior to
+    /// <see cref="ConnectAsync"/> (without affecting other callers like DualRailDiarizationClient).
+    /// Non-positive interval disables keepalive.
+    /// </summary>
+    public void ConfigureKeepAlive(TimeSpan interval, TimeSpan timeout)
+    {
+        _keepAliveInterval = interval;
+        _keepAliveTimeout = timeout;
+    }
+
     public async Task ConnectAsync(Uri uri, IReadOnlyDictionary<string, string>? headers, CancellationToken ct)
     {
         _socket.Options.CollectHttpResponseDetails = true;
+        if (_keepAliveInterval is { } kaInterval)
+        {
+            if (kaInterval > TimeSpan.Zero && kaInterval != Timeout.InfiniteTimeSpan)
+            {
+                _socket.Options.KeepAliveInterval = kaInterval;
+                _socket.Options.KeepAliveTimeout = _keepAliveTimeout is { } kt && kt > TimeSpan.Zero && kt != Timeout.InfiniteTimeSpan
+                    ? kt
+                    : TimeSpan.FromSeconds(10);
+            }
+            else
+            {
+                _socket.Options.KeepAliveInterval = Timeout.InfiniteTimeSpan;
+            }
+        }
         if (headers != null)
         {
             foreach (var (key, value) in headers)
@@ -251,6 +278,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private double _localAudioLoopTrailingSilenceMs;
     private SpeechUtteranceMetrics? _localAudioLoopUtteranceMetrics;
     private CancellationTokenSource? _directDormancyCts;
+    private CancellationTokenSource? _socketDormancyCts;
+    private CancellationTokenSource? _keepalivePingCts;
+    private (Guid Id, Task<bool> Task)? _proactiveWake;
+    private long _lastActivityMonoTimestamp;
 
     private UtteranceContext? _activeStreamingUtterance;
     private string? _currentAudioUtteranceId;
@@ -451,13 +482,189 @@ public sealed partial class PersistentVoiceClient : IDisposable
         };
     }
 
+    public const double DefaultIdleDormancySeconds = SkydiveEnvConfig.DefaultTranscriptionIdleDormancySeconds;
+    public const double DefaultKeepalivePingIntervalSeconds = 25.0;
+    public const double DefaultKeepalivePingTimeoutSeconds = 10.0;
+
+    private TimeSpan _idleDormancyTimeout = TimeSpan.FromSeconds(DefaultIdleDormancySeconds);
+
     /// <summary>
-    /// Proactive local idle auto-dormancy timeout (default 60s, aligned with macOS 1747721).
-    /// When connected with no active utterance or pending commits for this duration, closes the STT WebSocket
-    /// cleanly into <see cref="VoiceConnectionState.Hibernating"/> while keeping local VAD + 500ms pre-roll alive.
+    /// Proactive local idle auto-dormancy timeout (default 300s = 5 min, aligned with macOS PR #188).
+    /// When connected with no active utterance, uncommitted manual audio, or pending commits for this duration,
+    /// closes the STT WebSocket cleanly into <see cref="VoiceConnectionState.Hibernating"/> while keeping local
+    /// VAD + 500ms pre-roll alive. Event-driven one-shot timer (zero polling while dormant/disconnected/disabled).
     /// Set to <see cref="TimeSpan.Zero"/> or <see cref="Timeout.InfiniteTimeSpan"/> to disable.
     /// </summary>
-    public TimeSpan IdleDormancyTimeout { get; set; } = TimeSpan.FromSeconds(60);
+    public TimeSpan IdleDormancyTimeout
+    {
+        get { lock (_stateLock) return _idleDormancyTimeout; }
+        set
+        {
+            lock (_stateLock)
+            {
+                _idleDormancyTimeout = value;
+                if (ConnectionState == VoiceConnectionState.Ready && _socket is not null)
+                    ScheduleSocketDormancyTimerLocked();
+                else if (value <= TimeSpan.Zero || value == Timeout.InfiniteTimeSpan)
+                    CancelSocketDormancyTimerLocked();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Native .NET 10 WebSocket RFC 6455 Ping interval while Ready (default 25s, macOS PR #188).
+    /// Set to <see cref="TimeSpan.Zero"/> or <see cref="Timeout.InfiniteTimeSpan"/> to disable.
+    /// </summary>
+    public TimeSpan KeepalivePingInterval { get; set; } = TimeSpan.FromSeconds(DefaultKeepalivePingIntervalSeconds);
+
+    /// <summary>Native .NET 10 WebSocket Pong timeout before aborting a dead idle socket (default 10s).</summary>
+    public TimeSpan KeepalivePingTimeout { get; set; } = TimeSpan.FromSeconds(DefaultKeepalivePingTimeoutSeconds);
+
+    /// <summary>
+    /// Internal test-only keepalive override (mutually exclusive with native socket timers; zero overhead in production).
+    /// </summary>
+    internal Func<CancellationToken, Task>? KeepalivePingOverrideForTesting { get; set; }
+
+    internal bool HasActiveSocketDormancyTimerForTesting { get { lock (_stateLock) return _socketDormancyCts is not null; } }
+    internal bool HasActiveKeepalivePingLoopForTesting { get { lock (_stateLock) return _keepalivePingCts is not null; } }
+
+    /// <summary>
+    /// True whenever a transcription connection or handshake is active or pending (including a running
+    /// <see cref="VoiceConnectionState.Hibernating"/> session or in-flight proactive wake, macOS PR #188).
+    /// </summary>
+    public bool HasActiveOrPendingConnection
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                VoiceConnectionState state = ConnectionState;
+                if (state is VoiceConnectionState.Ready or VoiceConnectionState.Connecting)
+                    return true;
+                if (state == VoiceConnectionState.Hibernating &&
+                    Volatile.Read(ref _running) != 0 &&
+                    Volatile.Read(ref _stopped) == 0 &&
+                    Volatile.Read(ref _disposed) == 0)
+                {
+                    return true;
+                }
+                return _proactiveWake is { Task.IsCompleted: false };
+            }
+        }
+    }
+
+    /// <summary>
+    /// Proactively reconnects a running <see cref="VoiceConnectionState.Hibernating"/> transcription client
+    /// back toward <see cref="VoiceConnectionState.Ready"/> without waiting for incoming speech frames
+    /// (e.g. on Windows <c>PowerModes.Resume</c>, macOS PR #188). Deduplicates concurrent callers into one
+    /// single-flight handshake bound to the run CTS, preserves pre-roll, and degrades silently to
+    /// <see cref="VoiceConnectionState.Hibernating"/> on transient failure without emitting fatal <see cref="Faulted"/>.
+    /// </summary>
+    public async Task<bool> WakeIfDormantAsync(CancellationToken ct = default)
+    {
+        Task<bool> wakeTask;
+        lock (_stateLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 ||
+                Volatile.Read(ref _stopped) != 0 ||
+                Volatile.Read(ref _running) == 0 ||
+                _activeRunCts is not { IsCancellationRequested: false } runCts)
+            {
+                return false;
+            }
+
+            if (_proactiveWake is { Task.IsCompleted: false } existing)
+            {
+                wakeTask = existing.Task;
+            }
+            else if (ConnectionState != VoiceConnectionState.Hibernating)
+            {
+                return false;
+            }
+            else
+            {
+                Guid wakeId = Guid.NewGuid();
+                Task<bool> created = RunProactiveWakeAsync(wakeId, runCts.Token);
+                _proactiveWake = (wakeId, created);
+                wakeTask = created;
+            }
+        }
+
+        try
+        {
+            return await wakeTask.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Caller cancelled only its own wait; shared wake stays governed by run CTS.
+            return false;
+        }
+    }
+
+    private async Task<bool> RunProactiveWakeAsync(Guid wakeId, CancellationToken runToken)
+    {
+        try
+        {
+            if (runToken.IsCancellationRequested ||
+                Volatile.Read(ref _stopped) != 0 ||
+                Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+            if (ConnectionState != VoiceConnectionState.Hibernating)
+                return ConnectionState == VoiceConnectionState.Ready;
+
+            _ = await EnsureConnectedAsync(runToken).ConfigureAwait(false);
+            return ConnectionState == VoiceConnectionState.Ready &&
+                   Volatile.Read(ref _stopped) == 0 &&
+                   Volatile.Read(ref _disposed) == 0;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            // Transient proactive wake failure degrades silently back to Hibernating without tearing down voice.
+            _telemetry.RecordEvent("voice.proactive_wake_deferred", 0, new Dictionary<string, object?>
+            {
+                ["error"] = ex.GetType().Name
+            });
+            if (Volatile.Read(ref _stopped) == 0 && Volatile.Read(ref _disposed) == 0 &&
+                ConnectionState != VoiceConnectionState.Ready)
+            {
+                SetConnectionState(VoiceConnectionState.Hibernating);
+            }
+            return false;
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                if (_proactiveWake is { } current && current.Id == wakeId)
+                    _proactiveWake = null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Disconnects ONLY when <see cref="ActiveConnectionGeneration"/> (or <see cref="CurrentConnectionGeneration"/>)
+    /// still matches <paramref name="expectedGeneration"/>, preventing stale prewarm/wake callers from
+    /// tearing down a newer voice session (macOS PR #188).
+    /// </summary>
+    public async Task DisconnectIfGenerationAsync(ulong expectedGeneration)
+    {
+        if (expectedGeneration == 0)
+            return;
+        await CloseAndDisposeActiveSocketAsync(
+            VoiceConnectionState.Disconnected,
+            explicitDiscardReason: SpeechDiscardReason.Cleared,
+            expectedConnectionGeneration: expectedGeneration).ConfigureAwait(false);
+    }
 
     public bool Muted
     {
@@ -1965,7 +2172,6 @@ public sealed partial class PersistentVoiceClient : IDisposable
         TouchActivity();
 
         Task outboundTask = OutboundLoopAsync(outbound, runToken);
-        Task dormancyTask = IdleDormancyMonitorAsync(runToken);
         bool runFaulted = false;
         try
         {
@@ -2010,12 +2216,24 @@ public sealed partial class PersistentVoiceClient : IDisposable
             outbound.Complete();
             try { runCts.Cancel(); } catch { /* ignore */ }
 
+            Task<bool>? wakeToDrain;
+            lock (_stateLock)
+            {
+                CancelSocketDormancyTimerLocked();
+                CancelKeepalivePingLoopLocked();
+                wakeToDrain = _proactiveWake?.Task;
+                _proactiveWake = null;
+            }
+
             CancelAllUtterancesAndClearPreRoll(shutdownDiscardReason);
 
             try { await outboundTask.ConfigureAwait(false); }
             catch { /* expected on cancellation */ }
-            try { await dormancyTask.ConfigureAwait(false); }
-            catch { /* expected on cancellation */ }
+            if (wakeToDrain is not null)
+            {
+                try { await wakeToDrain.ConfigureAwait(false); }
+                catch { /* expected on cancellation */ }
+            }
 
             await CloseAndDisposeActiveSocketAsync(VoiceConnectionState.Disconnected, shutdownDiscardReason).ConfigureAwait(false);
 
@@ -2040,16 +2258,27 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
         CancellationTokenSource? cts;
         Task? bgTask;
+        Task<bool>? wakeTask;
         lock (_stateLock)
         {
+            CancelSocketDormancyTimerLocked();
+            CancelKeepalivePingLoopLocked();
             cts = _activeRunCts;
             bgTask = _backgroundRunTask;
+            wakeTask = _proactiveWake?.Task;
+            _proactiveWake = null;
         }
 
         CancelAllUtterancesAndClearPreRoll();
         if (cts != null)
         {
             try { cts.Cancel(); } catch { /* ignore */ }
+        }
+
+        if (wakeTask != null)
+        {
+            try { await wakeTask.ConfigureAwait(false); }
+            catch { /* expected on stop */ }
         }
 
         await CloseAndDisposeActiveSocketAsync(VoiceConnectionState.Disconnected).ConfigureAwait(false);
@@ -2071,7 +2300,12 @@ public sealed partial class PersistentVoiceClient : IDisposable
         Interlocked.Exchange(ref _stopped, 1);
         CancellationTokenSource? cts;
         lock (_stateLock)
+        {
+            CancelSocketDormancyTimerLocked();
+            CancelKeepalivePingLoopLocked();
+            _proactiveWake = null;
             cts = _activeRunCts;
+        }
 
         CancelAllUtterancesAndClearPreRoll();
         if (cts != null)
@@ -2850,6 +3084,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
             }
 
             IVoiceSocketAdapter socket = _socketFactory();
+            if (socket is ClientWebSocketAdapter cws)
+                cws.ConfigureKeepAlive(KeepalivePingInterval, KeepalivePingTimeout);
             using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             handshakeCts.CancelAfter(HandshakeTimeout);
             var hToken = handshakeCts.Token;
@@ -2918,16 +3154,26 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 throw new OperationCanceledException(ct);
             }
 
-            SetConnectionState(VoiceConnectionState.Ready);
+            SetConnectionState(VoiceConnectionState.Ready, expectedConnection: wsGeneration);
             if (Volatile.Read(ref _stopped) == 0 && !ct.IsCancellationRequested)
                 TranscriptionConnected?.Invoke(_speechModel, ActiveVadMode);
             TouchActivity();
+            lock (_stateLock)
+            {
+                if (_socketGeneration == generation && _activeConnectionGeneration == wsGeneration &&
+                    ConnectionState == VoiceConnectionState.Ready)
+                {
+                    ScheduleSocketDormancyTimerLocked();
+                    StartKeepalivePingLoopLocked(generation, wsGeneration);
+                }
+            }
             _receiveTask = Task.Run(() => ReceiveLoopAsync(socket, generation, wsGeneration, socketCts.Token), CancellationToken.None);
             return socket;
         }
         finally
         {
-            _socketGate.Release();
+            try { _socketGate.Release(); }
+            catch (ObjectDisposedException) { }
         }
     }
 
@@ -3025,8 +3271,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             // Expected on stop/dispose.
         }
-        catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException)
+        catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException or OperationCanceledException)
         {
+            // PR #188: Includes .NET 10 ManagedWebSocket KeepAliveTimeout aborts surfacing as OperationCanceledException
+            // while ct is NOT cancelled -> silently degrades idle sockets to Hibernating via HandleSocketClosedAsync!
             if (!ct.IsCancellationRequested && Volatile.Read(ref _stopped) == 0)
                 await HandleSocketClosedAsync(socket, generation, isError: true).ConfigureAwait(false);
         }
@@ -4017,6 +4265,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             if (_socketGeneration == generation && ReferenceEquals(_socket, deadSocket))
             {
+                CancelSocketDormancyTimerLocked();
+                CancelKeepalivePingLoopLocked();
                 _socket = null;
                 oldCts = _socketCts;
                 _socketCts = null;
@@ -4060,20 +4310,37 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
     private async Task CloseAndDisposeActiveSocketAsync(
         VoiceConnectionState finalState,
-        SpeechDiscardReason? explicitDiscardReason = null)
+        SpeechDiscardReason? explicitDiscardReason = null,
+        long? expectedSocketGeneration = null,
+        ulong? expectedConnectionGeneration = null,
+        bool requireIdle = false)
     {
         IVoiceSocketAdapter? socketToClose;
         CancellationTokenSource? socketCts;
         Task? receiveTask;
         List<CancellationTokenSource>? toCancel = null;
         List<(string Uid, SpeechDiscardReason Reason)>? stopDiscards = null;
+        long? detachedSocketGen = null;
         SpeechDiscardReason closeReason = explicitDiscardReason ?? (finalState == VoiceConnectionState.Disconnected && Volatile.Read(ref _stopped) != 0
             ? SpeechDiscardReason.Cleared
             : SpeechDiscardReason.Disconnected);
 
         lock (_stateLock)
         {
+            if (expectedSocketGeneration is { } expSock && _socketGeneration != expSock)
+                return;
+            if (expectedConnectionGeneration is { } expConn &&
+                _activeConnectionGeneration != expConn &&
+                _connectionGeneration != expConn)
+            {
+                return;
+            }
+            if (requireIdle && !IsSocketIdleForDormancyLocked())
+                return;
+
             CancelDirectDormancyTimerLocked();
+            CancelSocketDormancyTimerLocked();
+            CancelKeepalivePingLoopLocked();
             CancelStallReconnectLocked(ref toCancel);
             socketToClose = _socket;
             socketCts = _socketCts;
@@ -4081,14 +4348,18 @@ public sealed partial class PersistentVoiceClient : IDisposable
             _socket = null;
             _socketCts = null;
             _receiveTask = null;
+            detachedSocketGen = _socketGeneration;
             _socketGeneration++;
             _activeConnectionGeneration = null;
-            ClearCommitTrackingStateLocked(ref toCancel, ref stopDiscards, closeReason);
-            _serverVadSpeechActive = false;
-            _localAudioLoopSpeaking = false;
-            _localAudioLoopTrailingSilenceMs = 0.0;
-            _localAudioLoopUtteranceMetrics = null;
-            _lastSpeechStoppedMetrics = null;
+            if (!requireIdle)
+            {
+                ClearCommitTrackingStateLocked(ref toCancel, ref stopDiscards, closeReason);
+                _serverVadSpeechActive = false;
+                _localAudioLoopSpeaking = false;
+                _localAudioLoopTrailingSilenceMs = 0.0;
+                _localAudioLoopUtteranceMetrics = null;
+                _lastSpeechStoppedMetrics = null;
+            }
         }
         CancelAllCts(toCancel);
         EmitDiscards(stopDiscards);
@@ -4105,7 +4376,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             {
                 await socketToClose.CloseAsync(
                     WebSocketCloseStatus.NormalClosure,
-                    "Stopped",
+                    requireIdle ? "IdleDormancy" : "Stopped",
                     closeTimeout.Token).ConfigureAwait(false);
             }
             catch { /* ignore close errors during shutdown */ }
@@ -4124,7 +4395,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
             try { socketCts.Dispose(); } catch { /* ignore */ }
         }
 
-        SetConnectionState(finalState);
+        // Guard final state publication by detachedSocketGen so an old async close can NEVER
+        // overwrite a newer Ready connection with Hibernating or Disconnected!
+        SetConnectionState(finalState, closedGeneration: detachedSocketGen);
     }
 
     private async Task DrainPendingUtterancesAsync(CancellationToken ct)
@@ -6219,58 +6492,239 @@ public sealed partial class PersistentVoiceClient : IDisposable
         return result;
     }
 
-    private void TouchActivity() =>
-        Volatile.Write(ref _lastActivityUtcTicks, DateTimeOffset.UtcNow.Ticks);
-
-    private async Task IdleDormancyMonitorAsync(CancellationToken ct)
+    private void TouchActivity()
     {
-        try
+        Volatile.Write(ref _lastActivityUtcTicks, DateTimeOffset.UtcNow.Ticks);
+        Volatile.Write(ref _lastActivityMonoTimestamp, Stopwatch.GetTimestamp());
+    }
+
+    private bool IsSocketIdleForDormancyLocked()
+    {
+        if (_socket is null || ConnectionState != VoiceConnectionState.Ready)
+            return false;
+        if (_manualAudioSent || _manualPrefixBytes != 0 || _manualSetup is not null)
+            return false;
+        return _activeOutbox?.HasWork != true &&
+               _activeStreamingUtterance is null &&
+               _currentAudioUtteranceId is null &&
+               !_serverVadSpeechActive &&
+               !IsLocalVadSpeakingLocked() &&
+               _byItemId.Count == 0 &&
+               _pendingCommitSlots.Count == 0 &&
+               _continuationChains.Count == 0 &&
+               _directSendTail.IsCompleted;
+    }
+
+    private void CancelSocketDormancyTimerLocked()
+    {
+        CancellationTokenSource? old = _socketDormancyCts;
+        _socketDormancyCts = null;
+        if (old is not null)
         {
-            while (!ct.IsCancellationRequested && Volatile.Read(ref _stopped) == 0)
+            try { old.Cancel(); } catch { }
+            try { old.Dispose(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Zero-polling event-driven one-shot monotonic dormancy scheduler (Codex Playbook A P1).
+    /// Arms a single deadline timer ONLY while Ready with a positive finite <see cref="IdleDormancyTimeout"/>;
+    /// zero periodic wakeups when Hibernating, Disconnected, or disabled!
+    /// </summary>
+    private void ScheduleSocketDormancyTimerLocked()
+    {
+        CancelSocketDormancyTimerLocked();
+        TimeSpan timeout = _idleDormancyTimeout;
+        if (_socket is null ||
+            ConnectionState != VoiceConnectionState.Ready ||
+            Volatile.Read(ref _stopped) != 0 ||
+            Volatile.Read(ref _disposed) != 0 ||
+            timeout <= TimeSpan.Zero ||
+            timeout == Timeout.InfiniteTimeSpan)
+        {
+            return;
+        }
+
+        long targetSocketGen = _socketGeneration;
+        ulong? targetConnGen = _activeConnectionGeneration;
+        long lastMono = Volatile.Read(ref _lastActivityMonoTimestamp);
+        if (lastMono == 0)
+        {
+            lastMono = Stopwatch.GetTimestamp();
+            Volatile.Write(ref _lastActivityMonoTimestamp, lastMono);
+        }
+        double elapsedSec = Math.Max(0.0, (Stopwatch.GetTimestamp() - lastMono) / (double)Stopwatch.Frequency);
+        TimeSpan delay = timeout - TimeSpan.FromSeconds(elapsedSec);
+        if (delay < TimeSpan.FromMilliseconds(1))
+            delay = TimeSpan.FromMilliseconds(1);
+
+        var cts = new CancellationTokenSource();
+        _socketDormancyCts = cts;
+        CancellationToken token = cts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
             {
-                TimeSpan timeout = IdleDormancyTimeout;
-                if (timeout <= TimeSpan.Zero || timeout == Timeout.InfiniteTimeSpan)
-                {
-                    await Task.Delay(500, ct).ConfigureAwait(false);
-                    continue;
-                }
-
-                int pollMs = (int)Math.Clamp(timeout.TotalMilliseconds / 4.0, 20.0, 1000.0);
-                await Task.Delay(pollMs, ct).ConfigureAwait(false);
-
-                if (ct.IsCancellationRequested || Volatile.Read(ref _stopped) != 0)
+                await Task.Delay(delay, token).ConfigureAwait(false);
+                if (token.IsCancellationRequested || Volatile.Read(ref _stopped) != 0 || Volatile.Read(ref _disposed) != 0)
                     return;
 
-                if (ConnectionState != VoiceConnectionState.Ready)
-                    continue;
-
-                long elapsedTicks = DateTimeOffset.UtcNow.Ticks - Volatile.Read(ref _lastActivityUtcTicks);
-                if (elapsedTicks < timeout.Ticks)
-                    continue;
-
-                bool isIdle;
+                bool shouldCloseNow = false;
                 lock (_stateLock)
                 {
-                    isIdle = _socket != null &&
-                             _activeOutbox?.HasWork != true &&
-                             _activeStreamingUtterance == null &&
-                             _currentAudioUtteranceId == null &&
-                             !_serverVadSpeechActive &&
-                             !IsLocalVadSpeakingLocked() &&
-                             _byItemId.Count == 0 &&
-                             _pendingCommitSlots.Count == 0 &&
-                             _continuationChains.Count == 0 &&
-                             _directSendTail.IsCompleted;
+                    if (!ReferenceEquals(_socketDormancyCts, cts) ||
+                        _socketGeneration != targetSocketGen ||
+                        _activeConnectionGeneration != targetConnGen ||
+                        ConnectionState != VoiceConnectionState.Ready ||
+                        _socket is null)
+                    {
+                        return;
+                    }
+
+                    TimeSpan currentTimeout = _idleDormancyTimeout;
+                    if (currentTimeout <= TimeSpan.Zero || currentTimeout == Timeout.InfiniteTimeSpan)
+                    {
+                        CancelSocketDormancyTimerLocked();
+                        return;
+                    }
+
+                    double latestElapsedSec = Math.Max(0.0,
+                        (Stopwatch.GetTimestamp() - Volatile.Read(ref _lastActivityMonoTimestamp)) / (double)Stopwatch.Frequency);
+                    if (latestElapsedSec + 0.005 < currentTimeout.TotalSeconds || !IsSocketIdleForDormancyLocked())
+                    {
+                        // Activity occurred or speech/commits are still active: re-arm one-shot timer for remaining window!
+                        if (latestElapsedSec + 0.005 >= currentTimeout.TotalSeconds)
+                            Volatile.Write(ref _lastActivityMonoTimestamp, Stopwatch.GetTimestamp());
+                        ScheduleSocketDormancyTimerLocked();
+                        return;
+                    }
+
+                    shouldCloseNow = true;
                 }
 
-                if (isIdle)
-                    await CloseAndDisposeActiveSocketAsync(VoiceConnectionState.Hibernating).ConfigureAwait(false);
+                if (shouldCloseNow)
+                {
+                    await CloseAndDisposeActiveSocketAsync(
+                        VoiceConnectionState.Hibernating,
+                        expectedSocketGeneration: targetSocketGen,
+                        expectedConnectionGeneration: targetConnGen,
+                        requireIdle: true).ConfigureAwait(false);
+                }
             }
-        }
-        catch (OperationCanceledException)
+            catch (OperationCanceledException)
+            {
+                // Expected on activity, dormancy, or shutdown.
+            }
+        }, CancellationToken.None);
+    }
+
+    private void CancelKeepalivePingLoopLocked()
+    {
+        CancellationTokenSource? old = _keepalivePingCts;
+        _keepalivePingCts = null;
+        if (old is not null)
         {
-            // Normal shutdown.
+            try { old.Cancel(); } catch { }
+            try { old.Dispose(); } catch { }
         }
+    }
+
+    private void StartKeepalivePingLoopLocked(long targetSocketGen, ulong targetConnGen)
+    {
+        CancelKeepalivePingLoopLocked();
+        Func<CancellationToken, Task>? pingOverride = KeepalivePingOverrideForTesting;
+        TimeSpan interval = KeepalivePingInterval;
+        // Real ClientWebSocketAdapter uses native .NET 10 KeepAliveInterval + KeepAliveTimeout (zero duplicate timer);
+        // only spawn an application-level ping loop when a deterministic KeepalivePingOverrideForTesting is injected!
+        if (pingOverride is null || interval <= TimeSpan.Zero || interval == Timeout.InfiniteTimeSpan)
+            return;
+
+        var cts = new CancellationTokenSource();
+        _keepalivePingCts = cts;
+        CancellationToken token = cts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (!token.IsCancellationRequested &&
+                       Volatile.Read(ref _stopped) == 0 &&
+                       Volatile.Read(ref _disposed) == 0)
+                {
+                    await Task.Delay(interval, token).ConfigureAwait(false);
+                    if (token.IsCancellationRequested)
+                        return;
+
+                    IVoiceSocketAdapter? activeSocket;
+                    bool isIdleForPing;
+                    lock (_stateLock)
+                    {
+                        if (!ReferenceEquals(_keepalivePingCts, cts) ||
+                            _socketGeneration != targetSocketGen ||
+                            _activeConnectionGeneration != targetConnGen ||
+                            ConnectionState != VoiceConnectionState.Ready ||
+                            _socket is null)
+                        {
+                            return;
+                        }
+                        activeSocket = _socket;
+                        isIdleForPing = IsSocketIdleForDormancyLocked();
+                    }
+
+                    // Active speech or uncommitted manual audio already keeps the socket active; skip app-level ping.
+                    if (!isIdleForPing)
+                        continue;
+
+                    try
+                    {
+                        await pingOverride(token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        bool stale;
+                        bool idleOnFailure;
+                        lock (_stateLock)
+                        {
+                            stale = !ReferenceEquals(_keepalivePingCts, cts) ||
+                                    _socketGeneration != targetSocketGen ||
+                                    _activeConnectionGeneration != targetConnGen ||
+                                    ConnectionState != VoiceConnectionState.Ready ||
+                                    !ReferenceEquals(_socket, activeSocket);
+                            idleOnFailure = !stale && IsSocketIdleForDormancyLocked();
+                        }
+                        if (stale)
+                            return;
+
+                        _telemetry.RecordEvent("transcription.keepalive_ping_failed", 0, new Dictionary<string, object?>
+                        {
+                            ["error"] = ex.GetType().Name,
+                            ["connection_generation"] = targetConnGen
+                        });
+
+                        if (idleOnFailure)
+                        {
+                            await CloseAndDisposeActiveSocketAsync(
+                                VoiceConnectionState.Hibernating,
+                                expectedSocketGeneration: targetSocketGen,
+                                expectedConnectionGeneration: targetConnGen,
+                                requireIdle: true).ConfigureAwait(false);
+                        }
+                        else if (activeSocket is not null)
+                        {
+                            await HandleSocketClosedAsync(activeSocket, targetSocketGen, isError: true).ConfigureAwait(false);
+                        }
+                        return;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected on dormancy or shutdown.
+            }
+        }, CancellationToken.None);
     }
 
     private void PublishSessionReady(ulong? manualGeneration = null)

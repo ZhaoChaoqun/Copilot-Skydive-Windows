@@ -101,6 +101,35 @@ public sealed class DesktopAgentHost : IDisposable
             _memory = new VFSMemoryStore(_qaIsolatedVfsDir);
         }
         SystemEvents.SessionSwitch += OnSessionSwitch;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+    }
+
+    private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        if (_disposed || e.Mode != PowerModes.Resume)
+            return;
+        PersistentVoiceClient? voice;
+        long generation;
+        lock (_sync)
+        {
+            if (_disposed || !_voiceActive || _voiceClient is null)
+                return;
+            voice = _voiceClient;
+            generation = _voiceForwardingGate.CurrentGeneration;
+        }
+        // PR #188: Only wake an ALREADY-ACTIVE dormant voice session when the desktop is unlocked;
+        // NEVER auto-start stopped voice or open the microphone during text-only mode!
+        if (!ActionGate.HasInteractiveDesktop() || !_voiceForwardingGate.IsEnabled(generation))
+            return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (!_disposed && _voiceForwardingGate.IsEnabled(generation))
+                    _ = await voice.WakeIfDormantAsync().ConfigureAwait(false);
+            }
+            catch { /* best-effort proactive wake */ }
+        }, CancellationToken.None);
     }
 
     private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
@@ -845,7 +874,7 @@ public sealed class DesktopAgentHost : IDisposable
             connectOnStart: true,
             telemetry: _telemetry)
         {
-            IdleDormancyTimeout = TimeSpan.FromSeconds(60),
+            IdleDormancyTimeout = SkydiveEnvConfig.ResolveTranscriptionIdleDormancyTimeout(),
             Muted = _voiceMuted
         };
 
@@ -2020,6 +2049,7 @@ public sealed class DesktopAgentHost : IDisposable
         if (_desktop is not null)
             _desktop.CaptureService.AccessDenied -= OnCaptureAccessDenied;
         SystemEvents.SessionSwitch -= OnSessionSwitch;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _voiceForwardingGate.DisableAndAdvance();
 
         bool wasVoiceActive = _voiceClient != null;

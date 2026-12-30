@@ -97,6 +97,7 @@ public static class SkydiveEnvConfig
     public const string SmartTurnTentativeCommitMsEnvVar = "SKYDIVE_SMART_TURN_TENTATIVE_COMMIT_MS";
     public const string SmartTurnShadowProbesEnvVar = "SKYDIVE_SMART_TURN_SHADOW_PROBES";
     public const string AsrFinalTimeoutSecondsEnvVar = "SKYDIVE_ASR_FINAL_TIMEOUT_SECONDS";
+    public const string TranscriptionIdleDormancySecondsEnvVar = "SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS";
     public const string KvWarmupEnvVar = "SKYDIVE_KV_WARMUP";
     public const string VisualKvWarmupEnvVar = "SKYDIVE_VISUAL_KV_WARMUP";
     public const string SpeculativePartialAsrEnvVar = "SKYDIVE_SPECULATIVE_PARTIAL_ASR";
@@ -161,6 +162,7 @@ public static class SkydiveEnvConfig
     public const bool DefaultSmartTurnShadowProbesEnabled = false;
     /// <summary>Default per-utterance deadline (seconds) waiting for an ASR completed Final after commit (PR #114).</summary>
     public const double DefaultAsrFinalTimeoutSeconds = 3.0;
+    public const double DefaultTranscriptionIdleDormancySeconds = 300.0;
     /// <summary>Consecutive timed-out ASR commits required before triggering bounded WebSocket stall recovery (PR #114).</summary>
     public const int DefaultAsrStallRecoveryTimeoutThreshold = 2;
     /// <summary>Minimum interval (seconds) between bounded ASR stall-recovery reconnect attempts (PR #114).</summary>
@@ -1470,6 +1472,36 @@ public static class SkydiveEnvConfig
 
     public static double ResolveAsrFinalTimeoutSeconds(Func<string, string?>? envReader = null) =>
         ResolveAsrFinalTimeoutSecondsOverride(envReader) ?? DefaultAsrFinalTimeoutSeconds;
+
+    /// <summary>
+    /// Explicit environment override for <c>SKYDIVE_TRANSCRIPTION_IDLE_DORMANCY_SECONDS</c> (<c>&lt;= 0</c> returns
+    /// <c>0.0</c> to disable auto-dormancy), or <c>null</c> when unset/invalid/non-finite (macOS PR #188).
+    /// </summary>
+    public static double? ResolveTranscriptionIdleDormancySecondsOverride(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        string? raw = envReader(TranscriptionIdleDormancySecondsEnvVar);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        if (double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) &&
+            double.IsFinite(parsed))
+        {
+            if (parsed <= 0.0)
+                return 0.0;
+            // Clamp to safe TimeSpan range (24 hours max) to prevent TimeSpan.FromSeconds overflow.
+            return Math.Min(parsed, 86_400.0);
+        }
+        return null;
+    }
+
+    public static double ResolveTranscriptionIdleDormancySeconds(Func<string, string?>? envReader = null) =>
+        ResolveTranscriptionIdleDormancySecondsOverride(envReader) ?? DefaultTranscriptionIdleDormancySeconds;
+
+    public static TimeSpan ResolveTranscriptionIdleDormancyTimeout(Func<string, string?>? envReader = null)
+    {
+        double seconds = ResolveTranscriptionIdleDormancySeconds(envReader);
+        return seconds <= 0.0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(seconds);
+    }
 
     /// <summary>
     /// Enables isolated 1-token Tier-1 KV Prompt Cache warmup on <c>/openai/v1/responses</c>
