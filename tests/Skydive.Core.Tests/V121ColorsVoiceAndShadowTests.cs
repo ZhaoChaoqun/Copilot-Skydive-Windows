@@ -252,7 +252,7 @@ internal static class V121ColorsVoiceAndShadowTests
     private static async Task TestVoiceAdmissionBoundariesAsync(Action<bool, string> check)
     {
         var model = new V121Model((_, _) => Task.FromResult("say \"OK\"\ndone\n"));
-        using var session = CreateSession(model, new V121Desktop(), NullTelemetrySink.Instance);
+        using var session = CreateSession(model, new V121Desktop(), NullTelemetrySink.Instance, voiceHoldEnabled: true);
         session.OnVoiceSessionStarted();
         session.OnVoiceSpeechStarted("pending");
         session.OnVoiceSpeechStopped(itemId: "pending");
@@ -317,7 +317,7 @@ internal static class V121ColorsVoiceAndShadowTests
     }
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, ITelemetrySink telemetry,
-        Func<DateTimeOffset>? clock = null) =>
+        Func<DateTimeOffset>? clock = null, bool voiceHoldEnabled = false) =>
         new(
             model,
             SkydiveWireProtocol.Default,
@@ -326,7 +326,7 @@ internal static class V121ColorsVoiceAndShadowTests
             telemetry,
             new V121Archive(),
             new V121Memory(),
-            new AgentSessionOptions { EnableInterCommandPacing = false }, clock: clock);
+            new AgentSessionOptions { EnableInterCommandPacing = false, VoiceHoldEnabled = voiceHoldEnabled }, clock: clock);
 
     private sealed class V121Desktop : IDesktopEnvironment
     {

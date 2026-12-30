@@ -33,6 +33,8 @@ public sealed class AgentSessionOptions
     public bool SpeculativePartialAsrEnabled { get; set; } = SkydiveEnvConfig.ResolveSpeculativePartialAsrEnabled();
     public JevMode JevMode { get; set; } = SkydiveEnvConfig.ResolveJevMode();
     public bool PushToTalkEnabled { get; set; }
+    /// <summary>Opt-in client-side VAD commit barrier (`SKYDIVE_VOICE_HOLD_ENABLED`, default `false`, macOS PR #150 / #146).</summary>
+    public bool VoiceHoldEnabled { get; set; } = SkydiveEnvConfig.ResolveVoiceHoldEnabled();
     /// <summary>Default voice interaction mode (`SKYDIVE_VOICE_INTERACTION_MODE`, macOS PR #139).</summary>
     public VoiceInteractionMode VoiceInteractionMode { get; set; } = SkydiveEnvConfig.ResolveVoiceInteractionMode();
     /// <summary>Runtime speaker admission enforcement (`SKYDIVE_SPEAKER_ADMISSION_MODE`: off|shadow|active, default shadow, macOS PR #139).</summary>
@@ -701,9 +703,8 @@ public sealed partial class AgentSession : IDisposable
         CancelSpeculativePromotionInFlight();
         ClearPendingVoiceTranscriptionHud(cancelAwaitingFinal: !hadActive);
 
-        if (hadActive)
-            RecordActiveTurnTrajectoryIfNonEmpty(interrupted: true);
-
+        // PR #150: Do NOT prematurely record or wipe an active running turn's memory trajectory when the voice
+        // session stops or faults without cancelling the turn — CompleteTurn / InterruptInternalAsync owns settlement!
         if (triggerConsolidation)
             _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: true);
     }
@@ -2185,27 +2186,14 @@ public sealed partial class AgentSession : IDisposable
                 EffectiveUtteranceId = effectiveUtteranceId
             };
             previousHoldWaiter = DetachContinuationHoldWaiterLocked(previousTurn, clearFollowUpUids: true);
-            if (_options.PushToTalkEnabled && _voiceHolds.Count > 0)
-                retiredVoiceTimers = TransferPushToTalkHoldsLocked(promotedSpeculative?.PromotionTaskId ?? ownedPromotionTaskId, nextEpoch);
+            ulong? adoptingPromotionId = promotedSpeculative?.PromotionTaskId ?? ownedPromotionTaskId;
+            if (_pendingBargeIns.Count > 0)
+                retiredVoiceTimers = TransferPendingBargeInsOnTurnAdoptLocked(adoptingPromotionId, nextEpoch, currentTurn);
             _focusDriftedDuringVoiceHold = false;
-            if (_voiceHolds.Count > 0)
+            if (HasAnyVoiceHoldsLocked())
             {
                 _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
                 currentTurn.Permit.Hold();
-                lock (_speculativeGate)
-                {
-                    foreach (string heldUid in _voiceHolds.Keys)
-                    {
-                        if (string.Equals(heldUid, currentTurn.InitialVoiceUtteranceId, StringComparison.Ordinal))
-                            continue;
-                        if (_voiceUtteranceLedger.Contains(heldUid, VoiceUtteranceFlags.Resolved))
-                            continue;
-                        if (_options.PushToTalkEnabled &&
-                            _voiceUtteranceLedger.Onset(heldUid) is not { Held: true })
-                            continue;
-                        currentTurn.ActiveFollowUpSpeechUids.Add(heldUid);
-                    }
-                }
             }
             else
             {
@@ -2973,7 +2961,7 @@ public sealed partial class AgentSession : IDisposable
                                 preHotkeyLauncherSnapshot = null;
                             }
                             _focusDriftedDuringVoiceHold = false;
-                            if (_voiceHolds.Count > 0)
+                            if (HasAnyVoiceHoldsLocked())
                             {
                                 _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
                                 nextPermit.Hold();

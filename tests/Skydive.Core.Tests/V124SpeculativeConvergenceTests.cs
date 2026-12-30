@@ -628,7 +628,7 @@ public static class V124SpeculativeConvergenceTests
         var desktop = new TestDesktop();
         AgentSession? owner = null;
         var model = new PromoteMutatingWrapper(terra, () => owner!.OnVoiceSpeechStarted("stop"));
-        using var session = CreateSession(model, desktop, new RecordingTelemetry(), pushToTalk: true);
+        using var session = CreateSession(model, desktop, new RecordingTelemetry(), pushToTalk: true, voiceHoldEnabled: true);
         owner = session;
         var near = new SpeechUtteranceMetrics(0.06, 0.03, 350, 15);
         session.OnVoiceSessionStarted();
@@ -665,7 +665,8 @@ public static class V124SpeculativeConvergenceTests
         IDesktopEnvironment desktop,
         ITelemetrySink telemetry,
         Func<DateTimeOffset>? clock = null,
-        bool pushToTalk = false) =>
+        bool pushToTalk = false,
+        bool voiceHoldEnabled = false) =>
         new(
             model,
             SkydiveWireProtocol.Default,
@@ -678,6 +679,7 @@ public static class V124SpeculativeConvergenceTests
             {
                 EnableInterCommandPacing = false,
                 PushToTalkEnabled = pushToTalk,
+                VoiceHoldEnabled = voiceHoldEnabled,
                 SpeculativePartialAsrEnabled = true,
                 VadMinUtterancePeakRms = 0.015
             }, clock: clock);

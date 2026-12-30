@@ -479,16 +479,25 @@ public sealed partial class AgentSession
         bool activeVoice = false;
         bool muted = false;
 
-        // PR #120 Round-2 P1: Synchronously claim UID & revoke permit on event thread (if SpeechDiscarded
-        // already claimed it, FailClosedHoldSyncAndScheduleInterrupt is an atomic no-op!).
-        if (normalizedItemId is not null && HasVoiceHold(normalizedItemId))
-            FailClosedHoldSyncAndScheduleInterrupt(normalizedItemId, "transcription_error");
-        else if (normalizedItemId is null && HasAnyVoiceHolds())
+        // PR #120 + PR #150: Always consume matching PartialBrake, mark correlated UID resolved, and retire
+        // pending barge-in state BEFORE any early return; only fail-closed revoke when a real hold exists!
+        if (normalizedItemId is not null)
+        {
+            _ = MatchPartialBrake(normalizedItemId, normalizedItemId, consume: true);
+            MarkUtteranceResolved(normalizedItemId);
+            if (HasVoiceHold(normalizedItemId))
+                FailClosedHoldSyncAndScheduleInterrupt(normalizedItemId, "transcription_error");
+            else
+                RetirePendingBargeInWithoutHold(normalizedItemId);
+        }
+        else if (HasAnyVoiceHolds())
+        {
             FailClosedHoldSyncAndScheduleInterrupt(null, "uncorrelated_transcription_error");
-        else if (normalizedItemId is not null)
-            ResolveActiveTurnFollowUpSpeech(normalizedItemId);
+        }
         else
+        {
             WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
+        }
 
         lock (_voiceStateGate)
         {
@@ -616,27 +625,65 @@ public sealed partial class AgentSession
     private bool OwnsOnsetLocked(PushToTalkOnset onset) =>
         onset.PromotionId is { } id ? IsSpeculativePromotionTaskCurrent(id) : TurnEpoch == onset.Epoch;
 
-    private List<CancellationTokenSource>? TransferPushToTalkHoldsLocked(ulong? adopting, long nextEpoch)
+    private List<CancellationTokenSource>? TransferPendingBargeInsOnTurnAdoptLocked(
+        ulong? adoptingPromotionId,
+        long nextEpoch,
+        TurnRunState currentTurn)
     {
-        List<CancellationTokenSource>? timers = null;
+        List<CancellationTokenSource>? retiredTimers = null;
+        List<string>? toRemove = null;
         lock (_speculativeGate)
         {
-            foreach (var (uid, timer) in _voiceHolds)
+            foreach (var (uid, entry) in _pendingBargeIns)
             {
-                if (_voiceUtteranceLedger.Onset(uid) is not { } onset)
-                    continue;
-                if (adopting.HasValue && onset.PromotionId == adopting)
+                if (_options.PushToTalkEnabled)
                 {
-                    onset.Epoch = nextEpoch;
-                    onset.PromotionId = null;
-                    continue;
+                    if (_voiceUtteranceLedger.Onset(uid) is { } onset)
+                    {
+                        if (adoptingPromotionId.HasValue && onset.PromotionId == adoptingPromotionId)
+                        {
+                            onset.Epoch = nextEpoch;
+                            onset.PromotionId = null;
+                            entry.TurnEpoch = nextEpoch;
+                            entry.PromotionTaskId = null;
+                        }
+                        else
+                        {
+                            _voiceUtteranceLedger.Insert(uid, VoiceUtteranceFlags.Resolved);
+                            (toRemove ??= []).Add(uid);
+                            if (entry.HoldTimer is { } timer)
+                                (retiredTimers ??= []).Add(timer);
+                            continue;
+                        }
+                    }
                 }
-                _voiceUtteranceLedger.Insert(uid, VoiceUtteranceFlags.Resolved);
-                _voiceHolds.Remove(uid);
-                (timers ??= []).Add(timer);
+                else if (adoptingPromotionId.HasValue && entry.PromotionTaskId == adoptingPromotionId)
+                {
+                    entry.TurnEpoch = nextEpoch;
+                    entry.PromotionTaskId = null;
+                }
+
+                // Seed #170 continuation-boundary follow-up speech strictly for entries belonging to this
+                // adopted promotion/turn (or carrying an active commit hold) so orphan pending UIDs from an
+                // earlier completed turn NEVER stall an unrelated new turn!
+                bool eligibleForFollowUp =
+                    entry.RecordFollowUpSpeech &&
+                    (entry.TurnEpoch == nextEpoch || entry.HasActiveHold) &&
+                    !string.Equals(uid, currentTurn.InitialVoiceUtteranceId, StringComparison.Ordinal) &&
+                    !_voiceUtteranceLedger.Contains(uid, VoiceUtteranceFlags.Resolved) &&
+                    (!_options.PushToTalkEnabled || _voiceUtteranceLedger.Onset(uid) is { Held: true });
+
+                if (eligibleForFollowUp)
+                    currentTurn.ActiveFollowUpSpeechUids.Add(uid);
+            }
+
+            if (toRemove is not null)
+            {
+                foreach (string uid in toRemove)
+                    RemovePendingBargeInLocked(uid, out _);
             }
         }
-        return timers;
+        return retiredTimers;
     }
 
     // An unheld utterance may only stop the turn it actually interrupted. Never put a
@@ -1235,7 +1282,7 @@ public sealed partial class AgentSession
                     {
                         if ((_activeTurn is not null || IsPromotingSpeculative) &&
                             normalizedItemId is not null &&
-                            _voiceHolds.ContainsKey(normalizedItemId))
+                            HasPendingBargeInForCurrentTurnOrHoldLocked(normalizedItemId))
                             stoppedBusyTurnEpoch = TurnEpoch;
                     }
                 }
@@ -1566,7 +1613,7 @@ public sealed partial class AgentSession
             return;
         }
         if (normUtt is not null || normItem is not null)
-            ResolveActiveTurnFollowUpSpeech(normUtt ?? normItem);
+            RetirePendingBargeInWithoutHold(normUtt ?? normItem);
         else
             WakeContinuationSpeechHoldWaiter(clearFollowUpUids: true);
 

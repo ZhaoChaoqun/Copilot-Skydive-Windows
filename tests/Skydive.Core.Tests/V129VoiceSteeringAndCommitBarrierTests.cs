@@ -479,7 +479,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 await finish.Task.WaitAsync(ct);
                 return "done\n";
             });
-        using var session = CreateSession(model, desktop);
+        using var session = CreateSession(model, desktop, voiceHoldEnabled: true);
         session.OnVoiceSessionStarted();
         session.SnapshotChanged += snapshot =>
         {
@@ -1210,7 +1210,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             },
             (_, _) => Task.FromResult("say \"Sent\"\ndone\n"));
 
-        using var session = CreateSession(model, desktop);
+        using var session = CreateSession(model, desktop, voiceHoldEnabled: true);
         session.OnVoiceSessionStarted();
 
         Task<AgentTurnReport> turnTask = session.SubmitTurnAsync("Submit form", fromVoice: false);
@@ -1249,7 +1249,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                     requested.SetResult(req.UserText);
                     return Task.FromResult(scenario == "click" ? "move 100,100\nclick\n" : "press return\n");
                 });
-            using var session = CreateSession(model, desktop, captureOnStart: true);
+            using var session = CreateSession(model, desktop, captureOnStart: true, voiceHoldEnabled: true);
             session.OnVoiceSessionStarted();
             var timeout = TimeSpan.FromSeconds(3);
             var old = session.SubmitTurnAsync("Previous task", fromVoice: false);
@@ -1305,7 +1305,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 return "press return\n";
             });
 
-        using var session = CreateSession(model, desktop);
+        using var session = CreateSession(model, desktop, voiceHoldEnabled: true);
         session.OnVoiceSessionStarted();
 
         Task<AgentTurnReport> turnTask = session.SubmitTurnAsync("Submit form", fromVoice: false);
@@ -1607,7 +1607,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             },
             (_, _) => Task.FromResult("done\n"));
 
-        using var session = CreateSession(model, desktop);
+        using var session = CreateSession(model, desktop, voiceHoldEnabled: true);
         session.OnVoiceSessionStarted();
 
         Task<AgentTurnReport> turn1 = session.SubmitTurnAsync("Working task", fromVoice: false);
@@ -1637,7 +1637,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 return "press return\n";
             });
         var desktop2 = new SteeringTestDesktop { CurrentFocus = new LiveFocusIdentity(100, 1001, 1) };
-        using var session2 = CreateSession(model2, desktop2);
+        using var session2 = CreateSession(model2, desktop2, voiceHoldEnabled: true);
         session2.OnVoiceSessionStarted();
 
         Task<AgentTurnReport> turn2 = session2.SubmitTurnAsync("Send after hold", fromVoice: false);
@@ -1962,7 +1962,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 return "press return\n";
             });
 
-        using var session = CreateSession(model, desktop);
+        using var session = CreateSession(model, desktop, voiceHoldEnabled: true);
         session.OnVoiceSessionStarted();
 
         Task<AgentTurnReport> turnTask = session.SubmitTurnAsync("Confirm send", fromVoice: false);
@@ -2253,7 +2253,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             var model = new SteeringTestModel(
                 (_, _) => Task.FromResult("text ShouldBeWithheld\n"),
                 (_, _) => Task.FromResult("done\n"));
-            using var session = CreateSession(model, desktop, captureOnStart: true);
+            using var session = CreateSession(model, desktop, captureOnStart: true, voiceHoldEnabled: true);
             sessionRef = session;
             session.OnVoiceSessionStarted();
             await session.SubmitTurnAsync("Mid-setup same-window control drift", false);
@@ -2380,7 +2380,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             var model = new SteeringTestModel(
                 async (_, ct) => { entered.TrySetResult(); await release.Task.WaitAsync(ct); return "text DuringActiveVoiceHold\n"; },
                 (_, _) => Task.FromResult("done\n"));
-            using var session = CreateSession(model, desktop, captureOnStart: true);
+            using var session = CreateSession(model, desktop, captureOnStart: true, voiceHoldEnabled: true);
             session.OnVoiceSessionStarted();
             var task = session.SubmitTurnAsync("Active voice hold same-window drift", false);
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -4404,7 +4404,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             await modelRelease.Task.WaitAsync(ct);
             return "press return\n";
         });
-        using var s1 = CreateSession(model1, desktop1);
+        using var s1 = CreateSession(model1, desktop1, voiceHoldEnabled: true);
         s1.OnVoiceSessionStarted();
         Task<AgentTurnReport> t1 = s1.SubmitTurnAsync("Submit", fromVoice: false);
         await modelEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -4426,7 +4426,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             await rel2.Task.WaitAsync(ct);
             return "press return\n";
         }, (_, _) => Task.FromResult("done\n"));
-        using var s2 = CreateSession(model2, desktop2);
+        using var s2 = CreateSession(model2, desktop2, voiceHoldEnabled: true);
         s2.OnVoiceSessionStarted();
         Task<AgentTurnReport> t2 = s2.SubmitTurnAsync("Submit", fromVoice: false);
         await enter2.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -4479,7 +4479,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             await Task.Delay(5000, ct);
             return "press return\n";
         });
-        using var faultSession = CreateSession(faultModel, faultDesktop);
+        using var faultSession = CreateSession(faultModel, faultDesktop, voiceHoldEnabled: true);
         faultSession.OnVoiceSessionStarted();
         Task<AgentTurnReport> faultTurn = faultSession.SubmitTurnAsync("Fault test", fromVoice: false);
         await faultEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -4534,7 +4534,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             await doneRelease.Task.WaitAsync(ct);
             return "say \"Done\"\ndone\n";
         });
-        using var doneSession = CreateSession(doneModel, doneDesktop);
+        using var doneSession = CreateSession(doneModel, doneDesktop, voiceHoldEnabled: true);
         doneSession.OnVoiceSessionStarted();
         Task<AgentTurnReport> doneTurn = doneSession.SubmitTurnAsync("Quick reply", fromVoice: false);
         await doneEnter.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -4565,7 +4565,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 r3Step2Entered = true;
                 return Task.FromResult("click left\ndone\n");
             });
-        using var r3Session = CreateSession(r3Model, r3Desktop);
+        using var r3Session = CreateSession(r3Model, r3Desktop, voiceHoldEnabled: true);
         r3Session.OnVoiceSessionStarted();
         Task<AgentTurnReport> r3Turn = r3Session.SubmitTurnAsync("Do task", fromVoice: false);
         await r3Step1Enter.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -4588,7 +4588,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 return "done\n";
             },
             (_, _) => Task.FromResult("click left\ndone\n"));
-        using var stopSession = CreateSession(stopModel, stopDesktop);
+        using var stopSession = CreateSession(stopModel, stopDesktop, voiceHoldEnabled: true);
         stopSession.OnVoiceSessionStarted();
         Task<AgentTurnReport> t1 = stopSession.SubmitTurnAsync("Voice work", fromVoice: true);
         await stopEnter.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -4936,7 +4936,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, bool guardrail = false,
         Func<double>? clock = null, bool captureOnStart = false, JevMode mode = JevMode.Active,
         ITelemetrySink? telemetry = null, bool ptt = false, IScreenArchive? archive = null, int maxSteps = 6,
-        bool enableSpeculative = false, IOverlayPresenter? overlay = null)
+        bool enableSpeculative = false, IOverlayPresenter? overlay = null, bool voiceHoldEnabled = false)
     {
         var session = new AgentSession(
             model,
@@ -4954,6 +4954,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 EnterpriseGuardrailEnabled = guardrail,
                 JevMode = mode,
                 PushToTalkEnabled = ptt,
+                VoiceHoldEnabled = voiceHoldEnabled,
                 MaxStepsPerTurn = maxSteps
             }, monotonicNowProvider: clock);
         session.ScreenAccessEnabled = true;

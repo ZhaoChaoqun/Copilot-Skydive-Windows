@@ -1693,6 +1693,7 @@ public sealed class DesktopAgentHost : IDisposable
                     AllowDesktopControl = _desktopControlEnabled,
                     VoiceInteractionMode = _voiceInteractionMode,
                     PushToTalkEnabled = _voiceInteractionMode == VoiceInteractionMode.PushToTalk,
+                    VoiceHoldEnabled = SkydiveEnvConfig.ResolveVoiceHoldEnabled(),
                     SpeakerAdmissionMode = SkydiveEnvConfig.ResolveSpeakerAdmissionMode(),
                     DualRailDiarizationEnabled = dualRailEnabled,
                     EnableAutoCaptureOnTurnStart = true

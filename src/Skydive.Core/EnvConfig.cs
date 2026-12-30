@@ -41,6 +41,7 @@ public static class SkydiveEnvConfig
     public const string VadActiveTurnMinPeakRmsEnvVar = "SKYDIVE_VAD_ACTIVE_TURN_MIN_PEAK_RMS";
     public const string EnterpriseGuardrailEnvVar = "SKYDIVE_ENTERPRISE_GUARDRAIL";
     public const string OverlayCapturableEnvVar = "SKYDIVE_OVERLAY_CAPTURABLE";
+    public const string VoiceHoldEnabledEnvVar = "SKYDIVE_VOICE_HOLD_ENABLED";
     public const string ClickEffectStyleEnvVar = "SKYDIVE_CLICK_EFFECT_STYLE";
     public const string SmartTurnProbeSilenceMsEnvVar = "SKYDIVE_SMART_TURN_PROBE_SILENCE_MS";
     public const string SmartTurnRecheckIntervalMsEnvVar = "SKYDIVE_SMART_TURN_RECHECK_INTERVAL_MS";
@@ -799,6 +800,15 @@ public static class SkydiveEnvConfig
 
     public static bool ResolvePushToTalkEnabled(Func<string, string?>? envReader = null) =>
         ResolveVoiceInteractionMode(envReader) == VoiceInteractionMode.PushToTalk;
+
+    /// <summary>
+    /// Opt-in client-side VAD commit barrier (<c>SKYDIVE_VOICE_HOLD_ENABLED</c>, default <c>false</c>) (macOS PR #150 / #146).
+    /// Disabled by default to match Original ChatGPT Skydive and avoid freezing mid-speech execution on background audio;
+    /// partial Fast Brake, Confirm/Review Gate, Physical Input Yield, SteeringInbox, #170 continuation speech coalescing,
+    /// and Double-Escape remain unconditionally active.
+    /// </summary>
+    public static bool ResolveVoiceHoldEnabled(Func<string, string?>? envReader = null) =>
+        ParseBoolDefaultFalse((envReader ?? GetValue)(VoiceHoldEnabledEnvVar));
 
     /// <summary>
     /// Runtime mode for speaker verification &amp; addressee admission

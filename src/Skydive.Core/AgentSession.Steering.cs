@@ -6,8 +6,27 @@ public sealed partial class AgentSession
 
     private readonly record struct PendingPartialBrake(string? Uid, string? ItemId, long BrakingEpoch);
 
-    // Scoped voice commit-barrier holds & focus baseline (guarded under _turnControlGate).
-    private readonly Dictionary<string, CancellationTokenSource> _voiceHolds = new(StringComparer.Ordinal);
+    // Unified pending active-turn barge-in registry (guarded under _turnControlGate) (macOS PR #150 / #146):
+    // every active-turn speech onset/stop is tracked here for Double-Escape/interrupt/stop resolution and
+    // #170 continuation-boundary speech coalescing, while HoldTimer (and ExecutionPermit.Hold / focus baseline)
+    // is populated ONLY when _options.VoiceHoldEnabled == true!
+    private sealed class PendingBargeInEntry(
+        long voiceGeneration,
+        long turnEpoch,
+        ulong? promotionTaskId,
+        bool recordFollowUpSpeech,
+        CancellationTokenSource? holdTimer)
+    {
+        public long VoiceGeneration { get; set; } = voiceGeneration;
+        public long TurnEpoch { get; set; } = turnEpoch;
+        public ulong? PromotionTaskId { get; set; } = promotionTaskId;
+        public bool RecordFollowUpSpeech { get; set; } = recordFollowUpSpeech;
+        public CancellationTokenSource? HoldTimer { get; set; } = holdTimer;
+        public bool HasActiveHold => HoldTimer is not null;
+    }
+
+    private readonly Dictionary<string, PendingBargeInEntry> _pendingBargeIns = new(StringComparer.Ordinal);
+    private int _activeVoiceHoldCount;
     private LiveFocusIdentity? _holdFocusBaseline;
     private bool _focusDriftedDuringVoiceHold;
 
@@ -19,7 +38,8 @@ public sealed partial class AgentSession
     internal VoiceRouter CreateVoiceRouter() =>
         new(new ActiveTurnBargeInGuard(_options.VadMinUtterancePeakRms, _options.VadActiveTurnMinPeakRms));
 
-    internal int ActiveVoiceHoldCount { get { lock (_turnControlGate) return _voiceHolds.Count; } }
+    internal int ActiveVoiceHoldCount { get { lock (_turnControlGate) return _activeVoiceHoldCount; } }
+    internal int PendingBargeInCountForTesting { get { lock (_turnControlGate) return _pendingBargeIns.Count; } }
     internal bool FocusDriftedDuringVoiceHoldForTesting { get { lock (_turnControlGate) return _focusDriftedDuringVoiceHold; } }
     internal EffectLedger? ActiveEffectLedgerForTesting { get { lock (_turnControlGate) return _activeTurn?.EffectLedger; } }
     internal SteeringInbox? ActiveSteeringInboxForTesting { get { lock (_turnControlGate) return _activeTurn?.SteeringInbox; } }
@@ -255,20 +275,77 @@ public sealed partial class AgentSession
     }
 
     private bool HasVoiceHoldLocked(string? uid) =>
-        !string.IsNullOrEmpty(uid) && _voiceHolds.ContainsKey(uid);
+        !string.IsNullOrEmpty(uid) &&
+        _pendingBargeIns.TryGetValue(uid, out var entry) &&
+        entry.HasActiveHold;
+
+    private bool HasPendingBargeInLocked(string? uid) =>
+        !string.IsNullOrEmpty(uid) && _pendingBargeIns.ContainsKey(uid);
+
+    private bool HasPendingBargeInForCurrentTurnOrHoldLocked(string? uid) =>
+        !string.IsNullOrEmpty(uid) &&
+        _pendingBargeIns.TryGetValue(uid, out var entry) &&
+        (entry.HasActiveHold || entry.TurnEpoch == TurnEpoch);
+
+    private bool HasAnyVoiceHoldsLocked() => _activeVoiceHoldCount > 0;
 
     private bool HasVoiceHold(string? uid)
     {
         if (string.IsNullOrEmpty(uid))
             return false;
         lock (_turnControlGate)
-            return _voiceHolds.ContainsKey(uid);
+            return HasVoiceHoldLocked(uid);
     }
 
     private bool HasAnyVoiceHolds()
     {
         lock (_turnControlGate)
-            return _voiceHolds.Count > 0;
+            return _activeVoiceHoldCount > 0;
+    }
+
+    private bool RemovePendingBargeInLocked(string cleanUid, out CancellationTokenSource? timer)
+    {
+        if (_pendingBargeIns.Remove(cleanUid, out var entry))
+        {
+            timer = entry.HoldTimer;
+            if (timer is not null && _activeVoiceHoldCount > 0)
+                _activeVoiceHoldCount--;
+            return true;
+        }
+        timer = null;
+        return false;
+    }
+
+    private void UpsertPendingBargeInLocked(
+        string cleanUid,
+        long voiceGeneration,
+        long turnEpoch,
+        ulong? promotionTaskId,
+        bool recordFollowUpSpeech,
+        CancellationTokenSource? newTimer,
+        out CancellationTokenSource? previousTimer)
+    {
+        if (_pendingBargeIns.TryGetValue(cleanUid, out var existing))
+        {
+            previousTimer = existing.HoldTimer;
+            if (previousTimer is null && newTimer is not null)
+                _activeVoiceHoldCount++;
+            else if (previousTimer is not null && newTimer is null && _activeVoiceHoldCount > 0)
+                _activeVoiceHoldCount--;
+            existing.VoiceGeneration = voiceGeneration;
+            existing.TurnEpoch = turnEpoch;
+            existing.PromotionTaskId = promotionTaskId;
+            existing.RecordFollowUpSpeech = existing.RecordFollowUpSpeech || recordFollowUpSpeech;
+            existing.HoldTimer = newTimer;
+        }
+        else
+        {
+            previousTimer = null;
+            if (newTimer is not null)
+                _activeVoiceHoldCount++;
+            _pendingBargeIns[cleanUid] = new PendingBargeInEntry(
+                voiceGeneration, turnEpoch, promotionTaskId, recordFollowUpSpeech, newTimer);
+        }
     }
 
     internal void HoldVoiceCommit(
@@ -286,15 +363,16 @@ public sealed partial class AgentSession
             ? Math.Max(0.01, timeoutSeconds)
             : 35.0;
 
+        bool enableCommitHold = _options.VoiceHoldEnabled;
         CancellationTokenSource? previousTimer = null;
-        CancellationTokenSource timerCts = new();
-        CancellationToken timerToken = timerCts.Token;
+        CancellationTokenSource? timerCts = enableCommitHold ? new CancellationTokenSource() : null;
+        CancellationToken timerToken = timerCts?.Token ?? CancellationToken.None;
 
-        // PR #120 Round-1 P0 #2 + Round-3 P1 + PR #170 R2 P1 #3:
-        // Linearize voice-session active + generation + turn-epoch + resolved + PTT onset + _voiceHolds +
-        // ActiveFollowUpSpeechUids + ExecutionPermit.Hold() strictly under a SINGLE
-        // `_voiceStateGate -> _turnControlGate -> _speculativeGate` critical section so stale callbacks
-        // can NEVER pollute a newer turn or leak an orphan 90s commit barrier across stop/restart!
+        // PR #120 + PR #150 (#146) + PR #170:
+        // Linearize voice-session active + generation + turn-epoch + resolved + PTT onset + _pendingBargeIns +
+        // ActiveFollowUpSpeechUids + optional ExecutionPermit.Hold() strictly under a SINGLE
+        // `_voiceStateGate -> _turnControlGate -> _speculativeGate` critical section.
+        // When VoiceHoldEnabled == false (default), ZERO timer/CTS/focus-baseline/Permit.Hold is created!
         bool acquired = false;
         if (requireVoiceSessionActive)
         {
@@ -303,6 +381,7 @@ public sealed partial class AgentSession
                 if (_voiceSessionActive && !_voiceMuted &&
                     (expectedVoiceGeneration is null || _voiceSessionGeneration == expectedVoiceGeneration.Value))
                 {
+                    long voiceGen = _voiceSessionGeneration;
                     lock (_turnControlGate)
                     {
                         bool epochMatches = expectedTurnEpoch is null ||
@@ -313,13 +392,18 @@ public sealed partial class AgentSession
                             {
                                 if (!_voiceUtteranceLedger.Contains(cleanUid, VoiceUtteranceFlags.Resolved))
                                 {
-                                    _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
-                                    if (_voiceHolds.TryGetValue(cleanUid, out var existing))
-                                        previousTimer = existing;
-                                    _voiceHolds[cleanUid] = timerCts;
+                                    ulong? currentPromoId = (_activeTurn is null && _isPromotingSpeculative)
+                                        ? _speculativePromotionTaskId
+                                        : null;
+                                    UpsertPendingBargeInLocked(
+                                        cleanUid, voiceGen, TurnEpoch, currentPromoId, recordFollowUpSpeech, timerCts,
+                                        out previousTimer);
+                                    if (enableCommitHold)
+                                        _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
                                     if (_activeTurn is { } turn)
                                     {
-                                        turn.Permit.Hold();
+                                        if (enableCommitHold)
+                                            turn.Permit.Hold();
                                         if (recordFollowUpSpeech &&
                                             !turn.HardRevoked &&
                                             !turn.Permit.IsRevoked &&
@@ -342,15 +426,19 @@ public sealed partial class AgentSession
         }
         else
         {
+            long voiceGen = Volatile.Read(ref _voiceSessionGeneration);
             lock (_turnControlGate)
             {
                 if (!_disposed)
                 {
-                    _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
-                    if (_voiceHolds.TryGetValue(cleanUid, out var existing))
-                        previousTimer = existing;
-                    _voiceHolds[cleanUid] = timerCts;
-                    _activeTurn?.Permit.Hold();
+                    UpsertPendingBargeInLocked(
+                        cleanUid, voiceGen, TurnEpoch, promotionTaskId: null, recordFollowUpSpeech, timerCts,
+                        out previousTimer);
+                    if (enableCommitHold)
+                    {
+                        _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
+                        _activeTurn?.Permit.Hold();
+                    }
                     acquired = true;
                 }
             }
@@ -358,11 +446,14 @@ public sealed partial class AgentSession
 
         if (!acquired)
         {
-            timerCts.Dispose();
+            timerCts?.Dispose();
             return;
         }
 
         TryCancel(previousTimer);
+
+        if (timerCts is null)
+            return;
 
         _ = Task.Run(async () =>
         {
@@ -374,7 +465,10 @@ public sealed partial class AgentSession
 
                 bool stillHeld;
                 lock (_turnControlGate)
-                    stillHeld = _voiceHolds.TryGetValue(cleanUid, out var current) && ReferenceEquals(current, timerCts);
+                {
+                    stillHeld = _pendingBargeIns.TryGetValue(cleanUid, out var current) &&
+                                ReferenceEquals(current.HoldTimer, timerCts);
+                }
                 if (!stillHeld)
                     return;
 
@@ -392,8 +486,8 @@ public sealed partial class AgentSession
             {
                 lock (_turnControlGate)
                 {
-                    if (_voiceHolds.TryGetValue(cleanUid, out var cur) && ReferenceEquals(cur, timerCts))
-                        _voiceHolds.Remove(cleanUid);
+                    if (_pendingBargeIns.TryGetValue(cleanUid, out var cur) && ReferenceEquals(cur.HoldTimer, timerCts))
+                        RemovePendingBargeInLocked(cleanUid, out _);
                 }
                 timerCts.Dispose();
             }
@@ -418,96 +512,148 @@ public sealed partial class AgentSession
     }
 
     /// <summary>
+    /// Atomically removes a pending barge-in UID that has NO active commit hold (never releasing an active
+    /// <see cref="ExecutionPermit"/> hold!) and wakes any #170 continuation speech hold waiter if empty.
+    /// </summary>
+    private void RetirePendingBargeInWithoutHold(string? uid)
+    {
+        if (string.IsNullOrWhiteSpace(uid))
+            return;
+        string cleanUid = uid.Trim();
+        TaskCompletionSource<bool>? holdWaiterToWake = null;
+
+        lock (_turnControlGate)
+        {
+            if (_pendingBargeIns.TryGetValue(cleanUid, out var entry) && !entry.HasActiveHold)
+                _pendingBargeIns.Remove(cleanUid);
+
+            if (_activeTurn is { } turn)
+            {
+                turn.ActiveFollowUpSpeechUids.Remove(cleanUid);
+                if (turn.ActiveFollowUpSpeechUids.Count == 0)
+                    holdWaiterToWake = DetachContinuationHoldWaiterLocked(turn);
+            }
+        }
+
+        holdWaiterToWake?.TrySetResult(true);
+    }
+
+    /// <summary>
     /// Synchronously claims the failed utterance hold(s) and revokes the owning turn's <see cref="ExecutionPermit"/>
-    /// inside a SINGLE <c>_turnControlGate</c> critical section so a newer turn can NEVER inherit a hold
-    /// that an older async callback later silently deletes (PR #120 Round-2 P1). Only teardown runs asynchronously,
-    /// strictly scoped to the captured turn epoch.
+    /// inside a SINGLE atomic <c>_turnControlGate -&gt; _speculativeGate</c> critical section so a newer turn can
+    /// NEVER inherit a hold that an older async callback later silently deletes (PR #120 + PR #150).
+    /// When <c>clearAllHolds == true</c> and NO real commit hold is active (<c>VoiceHoldEnabled == false</c>),
+    /// atomically retires all pending barge-in UIDs and wakes continuation hold WITHOUT revoking a running turn!
     /// </summary>
     internal void FailClosedHoldSyncAndScheduleInterrupt(string? uid, string reason, bool clearAllHolds = false)
     {
         string? cleanUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
-        if (cleanUid is not null)
-            MarkUtteranceResolved(cleanUid);
 
         List<CancellationTokenSource>? timersToCancel = null;
-        List<string>? uidsToResolve = null;
         List<TaskCompletionSource<bool>>? waitersToResume = null;
         TaskCompletionSource<bool>? holdWaiterToWake = null;
         CancellationTokenSource? stepCtsToCancel = null;
         CancellationTokenSource? promoCtsToCancel = null;
-        int remainingHolds;
-        bool shouldInterrupt;
+        int remainingHolds = 0;
+        bool shouldInterrupt = false;
+        bool emittedFailClosed = false;
         long? capturedEpoch = null;
 
         lock (_turnControlGate)
         {
-            if (clearAllHolds)
-            {
-                if (_voiceHolds.Count == 0 && _activeTurn is null && !IsPromotingSpeculative)
-                    return;
-                if (_voiceHolds.Count > 0)
-                {
-                    timersToCancel = new List<CancellationTokenSource>(_voiceHolds.Count);
-                    uidsToResolve = new List<string>(_voiceHolds.Count);
-                    foreach (var (heldUid, cts) in _voiceHolds)
-                    {
-                        timersToCancel.Add(cts);
-                        uidsToResolve.Add(heldUid);
-                    }
-                    _voiceHolds.Clear();
-                }
-            }
-            else if (cleanUid is not null)
-            {
-                if (!_voiceHolds.Remove(cleanUid, out var singleTimer))
-                    return;
-                timersToCancel = [singleTimer];
-            }
-            else if (_voiceHolds.Count == 0)
-            {
-                return;
-            }
-
-            // PR #120 Round-3 P0 + P1: Mark active turn terminally HardRevoked inside `_turnControlGate` so
-            // steering delivery can NEVER mint a new Open permit, AND atomically invalidate any in-flight
-            // speculative promotion under `_turnControlGate -> _speculativeGate` while ALWAYS scoping async
-            // teardown to a concrete non-null TurnEpoch!
-            bool wasPromoting = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel);
-            if (_activeTurn is not null)
-            {
-                _activeTurn.HardRevoked = true;
-                _activeTurn.AcceptingSteering = false;
-                waitersToResume = _activeTurn.Permit.RevokeDetachingWaiters();
-                holdWaiterToWake = DetachContinuationHoldWaiterLocked(_activeTurn, clearFollowUpUids: true);
-                stepCtsToCancel = _activeTurn.StepCts;
-                capturedEpoch = _activeTurn.Epoch;
-                shouldInterrupt = true;
-            }
-            else if (wasPromoting)
-            {
-                capturedEpoch = TurnEpoch;
-                shouldInterrupt = true;
-            }
-            else
-            {
-                shouldInterrupt = false;
-            }
-
-            remainingHolds = _voiceHolds.Count;
-            if (!shouldInterrupt && remainingHolds == 0)
-            {
-                _holdFocusBaseline = null;
-                _focusDriftedDuringVoiceHold = false;
-            }
-        }
-
-        if (uidsToResolve is not null)
-        {
             lock (_speculativeGate)
             {
-                foreach (string resolvedUid in uidsToResolve)
-                    _voiceUtteranceLedger.Insert(resolvedUid, VoiceUtteranceFlags.Resolved);
+                if (cleanUid is not null)
+                    _voiceUtteranceLedger.Insert(cleanUid, VoiceUtteranceFlags.Resolved);
+
+                if (clearAllHolds)
+                {
+                    bool hadRealHolds = _activeVoiceHoldCount > 0;
+                    if (_pendingBargeIns.Count > 0)
+                    {
+                        foreach (var (heldUid, entry) in _pendingBargeIns)
+                        {
+                            _voiceUtteranceLedger.Insert(heldUid, VoiceUtteranceFlags.Resolved);
+                            if (entry.HoldTimer is { } cts)
+                                (timersToCancel ??= []).Add(cts);
+                        }
+                        _pendingBargeIns.Clear();
+                        _activeVoiceHoldCount = 0;
+                    }
+
+                    if (!hadRealHolds)
+                    {
+                        // PR #150: Without an active commit hold, voice transport faults retire all pending
+                        // barge-in UIDs and wake continuation hold while PRESERVING the active desktop turn!
+                        holdWaiterToWake = DetachContinuationHoldWaiterLocked(_activeTurn, clearFollowUpUids: true);
+                        _holdFocusBaseline = null;
+                        if (_activeTurn is null)
+                            _focusDriftedDuringVoiceHold = false;
+                        goto ExitLock;
+                    }
+                }
+                else if (cleanUid is not null)
+                {
+                    if (!RemovePendingBargeInLocked(cleanUid, out var singleTimer))
+                    {
+                        if (_activeTurn is { } t)
+                        {
+                            t.ActiveFollowUpSpeechUids.Remove(cleanUid);
+                            if (t.ActiveFollowUpSpeechUids.Count == 0)
+                                holdWaiterToWake = DetachContinuationHoldWaiterLocked(t);
+                        }
+                        goto ExitLock;
+                    }
+                    if (singleTimer is null)
+                    {
+                        // Pending barge-in without an active commit hold: retired atomically, never revoke turn!
+                        if (_activeTurn is { } t)
+                        {
+                            t.ActiveFollowUpSpeechUids.Remove(cleanUid);
+                            if (t.ActiveFollowUpSpeechUids.Count == 0)
+                                holdWaiterToWake = DetachContinuationHoldWaiterLocked(t);
+                        }
+                        goto ExitLock;
+                    }
+                    timersToCancel = [singleTimer];
+                }
+                else if (_activeVoiceHoldCount == 0)
+                {
+                    holdWaiterToWake = DetachContinuationHoldWaiterLocked(_activeTurn, clearFollowUpUids: true);
+                    goto ExitLock;
+                }
+
+                // Real commit barrier failed closed: synchronously HardRevoke active turn & cancel promotion!
+                emittedFailClosed = true;
+                bool wasPromoting = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel);
+                if (_activeTurn is not null)
+                {
+                    _activeTurn.HardRevoked = true;
+                    _activeTurn.AcceptingSteering = false;
+                    waitersToResume = _activeTurn.Permit.RevokeDetachingWaiters();
+                    holdWaiterToWake = DetachContinuationHoldWaiterLocked(_activeTurn, clearFollowUpUids: true);
+                    stepCtsToCancel = _activeTurn.StepCts;
+                    capturedEpoch = _activeTurn.Epoch;
+                    shouldInterrupt = true;
+                }
+                else if (wasPromoting)
+                {
+                    capturedEpoch = TurnEpoch;
+                    shouldInterrupt = true;
+                }
+                else
+                {
+                    shouldInterrupt = false;
+                }
+
+                remainingHolds = _activeVoiceHoldCount;
+                if (!shouldInterrupt && remainingHolds == 0)
+                {
+                    _holdFocusBaseline = null;
+                    _focusDriftedDuringVoiceHold = false;
+                }
             }
+            ExitLock:;
         }
 
         ExecutionPermit.ResumeWaiters(waitersToResume);
@@ -519,6 +665,9 @@ public sealed partial class AgentSession
             foreach (var cts in timersToCancel)
                 TryCancel(cts);
         }
+
+        if (!emittedFailClosed)
+            return;
 
         _telemetry.RecordEvent("voice.commit_barrier_fail_closed", Snapshot.TurnId, new Dictionary<string, object?>
         {
@@ -596,7 +745,7 @@ public sealed partial class AgentSession
                 capturedEpoch = TurnEpoch;
             }
             if (cleanUid is not null)
-                _voiceHolds.Remove(cleanUid, out timerToCancel);
+                RemovePendingBargeInLocked(cleanUid, out timerToCancel);
         }
 
         ExecutionPermit.ResumeWaiters(waitersToResume);
@@ -626,11 +775,9 @@ public sealed partial class AgentSession
                     holdWaiterToWake = DetachContinuationHoldWaiterLocked(activeForFollowUp);
             }
 
-            if (!_voiceHolds.Remove(cleanUid, out timerToCancel))
-            {
-                // Still wake continuation hold if this UID was tracked without a commit hold (e.g. PTT).
-            }
-            else if (_voiceHolds.Count == 0)
+            if (RemovePendingBargeInLocked(cleanUid, out timerToCancel) &&
+                timerToCancel is not null &&
+                _activeVoiceHoldCount == 0)
             {
                 bool focusDrifted = false;
                 if (_holdFocusBaseline is { } baseline)
@@ -654,10 +801,11 @@ public sealed partial class AgentSession
     internal void ReleaseVoiceHolds(bool discard)
     {
         List<CancellationTokenSource>? timersToCancel = null;
-        List<string>? uidsToResolve = null;
         List<TaskCompletionSource<bool>>? waitersToResume = null;
         TaskCompletionSource<bool>? holdWaiterToWake = null;
 
+        // Atomic terminal cleanup under _turnControlGate -> _speculativeGate: no release gap between
+        // removing pending barge-ins / holds and marking them Resolved in _voiceUtteranceLedger!
         lock (_turnControlGate)
         {
             bool hasActive = _activeTurn is not null;
@@ -668,17 +816,30 @@ public sealed partial class AgentSession
                 focusDrifted = true;
             }
 
-            if (_voiceHolds.Count > 0)
+            if (_pendingBargeIns.Count > 0)
             {
-                timersToCancel = new List<CancellationTokenSource>(_voiceHolds.Count);
                 if (discard)
-                    uidsToResolve = new List<string>(_voiceHolds.Count);
-                foreach (var (uid, cts) in _voiceHolds)
                 {
-                    timersToCancel.Add(cts);
-                    uidsToResolve?.Add(uid);
+                    lock (_speculativeGate)
+                    {
+                        foreach (var (uid, entry) in _pendingBargeIns)
+                        {
+                            _voiceUtteranceLedger.Insert(uid, VoiceUtteranceFlags.Resolved);
+                            if (entry.HoldTimer is { } cts)
+                                (timersToCancel ??= []).Add(cts);
+                        }
+                    }
                 }
-                _voiceHolds.Clear();
+                else
+                {
+                    foreach (var (_, entry) in _pendingBargeIns)
+                    {
+                        if (entry.HoldTimer is { } cts)
+                            (timersToCancel ??= []).Add(cts);
+                    }
+                }
+                _pendingBargeIns.Clear();
+                _activeVoiceHoldCount = 0;
             }
 
             _holdFocusBaseline = null;
@@ -689,15 +850,6 @@ public sealed partial class AgentSession
 
             waitersToResume = _activeTurn?.Permit.ReleaseDetachingWaiters(invalidateInteractive: focusDrifted);
             holdWaiterToWake = DetachContinuationHoldWaiterLocked(_activeTurn, clearFollowUpUids: true);
-        }
-
-        if (uidsToResolve is not null)
-        {
-            lock (_speculativeGate)
-            {
-                foreach (string uid in uidsToResolve)
-                    _voiceUtteranceLedger.Insert(uid, VoiceUtteranceFlags.Resolved);
-            }
         }
 
         if (timersToCancel is not null)
@@ -1202,7 +1354,7 @@ public sealed partial class AgentSession
         }
         else if (resolvedUid is not null)
         {
-            ResolveActiveTurnFollowUpSpeech(resolvedUid);
+            RetirePendingBargeInWithoutHold(resolvedUid);
         }
         else
         {

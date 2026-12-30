@@ -26,6 +26,10 @@
 
 ## 快速上手
 
+**v1.63 默认关闭语音提交阻塞并解耦待决打断语句追踪（#150 / #146）**：
+- **默认关闭盲目语音提交屏障**：新增 `SKYDIVE_VOICE_HOLD_ENABLED`（默认 `false`），与原版 Skydive 和 macOS `#150` 对齐，避免执行中出现环境噪声或短语时冻结提交敏感动作 3.5–5.0 秒；`<40ms` 部分快速刹车、独立高风险操作审批、物理输入接管、协作式 Steering、`#170` 续说边界合并（`ActiveFollowUpSpeechUids`）及双按 `Esc` 急停仍全部无条件生效。
+- **单一 `_pendingBargeIns` 统一注册表与原子终态清理**：将待决打断语句追踪与可选 `ExecutionPermit` 提交阻塞（`HoldTimer`）解耦；默认关闭时零计时器、零 `Permit.Hold()`、零焦点基线冻结；语音传输故障且无真实提交阻塞时保留正在执行的桌面回合及其完整记忆轨迹，仅终止语音并原子退休待决语句；显式设置 `SKYDIVE_VOICE_HOLD_ENABLED=1` 可按需恢复严格提交阻塞屏障。
+
 **v1.62 软标记说话人准入策略、三模式切换、15s 内存环境缓冲与可选双轨云端说话人分离（#139）**：
 - **默认 `shadow` 观察与 Soft-Tag-Only 准入策略**：新增 `SKYDIVE_SPEAKER_ADMISSION_MODE`（`off` / `shadow` 默认 / `active`）与 `SKYDIVE_VOICE_INTERACTION_MODE`（`personal` 默认 / `meeting_assist` / `push_to_talk`）；默认 `shadow` 纯观察仅记录无原始音频、无非机主原文的 `voice.speaker_shadow` 结构化遥测（不丢句、不注入 Tier-2、不写声纹文件）。显式开启 `active` 后启用 `VoiceAdmissionPolicy`（急停短语恒定 `BrakeBypass`；`Personal` 模式下未校准/短句 `<1000ms`/低置信/混说永不硬丢；`MeetingAssist` 仅放行显式唤醒词或明确桌面指令；`Active` 下关闭 Final 前文本投机与 CloudDecision partial 外发），并在真实消费 `BuildTurnHeader` 时注入 `[Voice admission]` 及经克隆窗口 `store: false` 单次发送的 15s 内存 `[Recent ambient]`（绝不写入 `VFSMemoryStore` 或服务端响应链，保持 Tier-1 静态提示词 KV 缓存稳定）。
 - **非阻塞 24kHz PCM 旁路与热插拔路由隔离**：`VoiceSpeakerAudioTap` 通过有界 `Channel` 非阻塞旁路接收 40ms 24kHz PCM，结合 `AudioCaptureEngine.ActiveRouteEpoch` 与 `PersistentVoiceClient.LocalSpeechEnded` 精准冻结每句音频、起声即捕获 `ProfileGenerationAtOnset`；句中发生 WASAPI 热插拔换代或队列溢出时自动重置近场底噪并禁止错误评分/注册/双轨上传。

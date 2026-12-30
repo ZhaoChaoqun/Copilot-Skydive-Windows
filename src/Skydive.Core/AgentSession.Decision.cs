@@ -88,7 +88,7 @@ public sealed partial class AgentSession
         !_disposed && _voiceSessionActive && !_voiceMuted && _voiceSessionGeneration == onset.VoiceGeneration &&
         ReferenceEquals(onset, _decisionOnset) && TurnEpoch == onset.Epoch &&
         onset.AccessRevision == Volatile.Read(ref _decisionAccessRevision) &&
-        _activeTurn is null && !IsPromotingSpeculative && _voiceHolds.Count == 0 &&
+        _activeTurn is null && !IsPromotingSpeculative && !HasAnyVoiceHoldsLocked() &&
         ((_voiceUtteranceActive && !_awaitingVoiceUtteranceFinal) || (allowStopped && _awaitingVoiceUtteranceFinal)) &&
         !AwaitingDecisionPredecessorLocked &&
         _activeVoiceTelemetryUtteranceId == proposal.Uid && _activeUtteranceId == proposal.Uid &&
