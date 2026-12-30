@@ -1136,7 +1136,8 @@ public sealed class DesktopAgentHost : IDisposable
                         metrics,
                         resolvedUtteranceId,
                         CancellationToken.None,
-                        entryStillValid: () => _voiceForwardingGate.IsCurrent(generation) && ActionGate.HasInteractiveDesktop()).ConfigureAwait(false);
+                        entryStillValid: () => _voiceForwardingGate.IsCurrent(generation) && ActionGate.HasInteractiveDesktop(),
+                        preflightTurnEpoch: preflightExpectedEpoch).ConfigureAwait(false);
                     if (report is null)
                         return;
 

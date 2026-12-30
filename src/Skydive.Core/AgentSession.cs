@@ -3208,7 +3208,7 @@ public sealed partial class AgentSession : IDisposable
                 var (reviewSummary, observedRevision) = stepPermit.ObserveReviewForStep();
 
                 ModelTurnRequest request;
-                IReadOnlyList<(long Epoch, int ReceiptCount)> pendingDeliveredHistoricalEpochs = [];
+                IReadOnlyList<(long Epoch, long LedgerRevision)> pendingDeliveredHistoricalEpochs = [];
                 string stepBaseUserText;
                 if (promotedStep is null && pendingRolledBackRetry is { } replayStep)
                 {
@@ -3294,7 +3294,7 @@ public sealed partial class AgentSession : IDisposable
                     // Capture exact delivered epoch snapshots and clear ONLY AFTER StreamTurnAsync succeeds!
                     bool needsLedgerForHandoffOrSteer = deliveredSteeringItems.Count > 0 || handoff is not null;
                     string? stepEffectLedgerBlock = null;
-                    IReadOnlyList<(long Epoch, int ReceiptCount)> stepDeliveredHistoricalEpochs = [];
+                    IReadOnlyList<(long Epoch, long LedgerRevision)> stepDeliveredHistoricalEpochs = [];
                     if (isContinuation || step > 0 || needsLedgerForHandoffOrSteer || _lateReceiptRouter.TrackedCount > 0)
                     {
                         (stepEffectLedgerBlock, stepDeliveredHistoricalEpochs) =
@@ -4113,13 +4113,6 @@ public sealed partial class AgentSession : IDisposable
                             HandleIncomingModelDelta,
                             stepGeneration,
                             stepCt).ConfigureAwait(false);
-                        // P1 #6: Clear ONLY the exact historical receipt epochs that were actually delivered on
-                        // a real completed outbound model call (preserving any newer late receipts added mid-flight!).
-                        if (pendingDeliveredHistoricalEpochs.Count > 0)
-                        {
-                            _lateReceiptRouter.ClearDeliveredEpochs(pendingDeliveredHistoricalEpochs, LateReceiptTarget.ActiveEffectLedger);
-                            pendingDeliveredHistoricalEpochs = [];
-                        }
                     }
                 }
                 catch (Exception ex) when ((ex is OperationCanceledException or AssistantException) && !IsPromotedStepScreenAccessValid())
@@ -4166,6 +4159,13 @@ public sealed partial class AgentSession : IDisposable
                     {
                         requestCommitted = true;
                         CommitDeliveredVisualSummary(currentTurn);
+                        // P1 #5/#6: Clear delivered historical ledger epochs ONLY when step history & picture actually commit
+                        // (never on failed/cancelled/zero-action-incomplete rollbacks!), verified by exact LedgerRevision!
+                        if (pendingDeliveredHistoricalEpochs.Count > 0)
+                        {
+                            _lateReceiptRouter.ClearDeliveredEpochs(pendingDeliveredHistoricalEpochs, LateReceiptTarget.ActiveEffectLedger);
+                            pendingDeliveredHistoricalEpochs = [];
+                        }
                     }
                     stepCommittedHistory = true;
                     return true;

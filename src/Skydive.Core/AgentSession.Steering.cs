@@ -899,6 +899,9 @@ public sealed partial class AgentSession
                 existing = new List<PendingPartialBrake>(_pendingPartialBrakes);
                 _pendingPartialBrakes.Clear();
             }
+            List<string>? preflightUids = markResolved && _preflightFinalBrakes.Count > 0
+                ? new List<string>(_preflightFinalBrakes.Keys)
+                : null;
             _hasAnonymousPartialBrake = false;
             _preflightFinalBrakes.Clear();
             _preflightFinalBrakeOrder.Clear();
@@ -909,6 +912,14 @@ public sealed partial class AgentSession
                 {
                     if (!string.IsNullOrEmpty(brake.ItemId))
                         RecordStoppedOrSupersededUtteranceIdLocked(brake.ItemId);
+                }
+            }
+            if (markResolved && preflightUids is not null)
+            {
+                foreach (string uid in preflightUids)
+                {
+                    RecordStoppedOrSupersededUtteranceIdLocked(uid);
+                    MarkUtteranceResolved(uid);
                 }
             }
         }
@@ -994,7 +1005,7 @@ public sealed partial class AgentSession
         }
     }
 
-    private readonly Dictionary<string, long> _preflightFinalBrakes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (long BrakingEpoch, bool PttPreAuthorized)> _preflightFinalBrakes = new(StringComparer.Ordinal);
     private readonly Queue<string> _preflightFinalBrakeOrder = new();
     private long? _anonymousPreflightFinalBrakeEpoch;
 
@@ -1002,10 +1013,15 @@ public sealed partial class AgentSession
     {
         lock (_voiceStateGate)
         {
-            if (!string.IsNullOrWhiteSpace(uid) &&
-                _preflightFinalBrakes.TryGetValue(uid.Trim(), out brakedEpoch))
+            if (!string.IsNullOrWhiteSpace(uid))
             {
-                return true;
+                if (_preflightFinalBrakes.TryGetValue(uid.Trim(), out var named))
+                {
+                    brakedEpoch = named.BrakingEpoch;
+                    return true;
+                }
+                brakedEpoch = 0;
+                return false;
             }
             if (_anonymousPreflightFinalBrakeEpoch is { } anon)
             {
@@ -1017,6 +1033,14 @@ public sealed partial class AgentSession
         }
     }
 
+    internal bool HasPttPreAuthorizedPreflightBrake(string? uid)
+    {
+        if (string.IsNullOrWhiteSpace(uid))
+            return false;
+        lock (_voiceStateGate)
+            return _preflightFinalBrakes.TryGetValue(uid.Trim(), out var entry) && entry.PttPreAuthorized;
+    }
+
     internal bool HasPreflightFinalBrake(string? uid) => TryPeekPreflightFinalBrake(uid, out _);
 
     private bool HasPreflightFinalBrakeLocked(string? uid)
@@ -1026,7 +1050,7 @@ public sealed partial class AgentSession
         return _anonymousPreflightFinalBrakeEpoch.HasValue;
     }
 
-    private void RecordPreflightFinalBrakeLocked(string? uid, long brakedEpoch)
+    private void RecordPreflightFinalBrakeLocked(string? uid, long brakedEpoch, bool pttPreAuthorized)
     {
         if (!string.IsNullOrWhiteSpace(uid))
         {
@@ -1037,7 +1061,7 @@ public sealed partial class AgentSession
                 while (_preflightFinalBrakeOrder.Count > 32)
                     _preflightFinalBrakes.Remove(_preflightFinalBrakeOrder.Dequeue());
             }
-            _preflightFinalBrakes[key] = brakedEpoch;
+            _preflightFinalBrakes[key] = (brakedEpoch, pttPreAuthorized);
         }
         else
         {
@@ -1051,9 +1075,13 @@ public sealed partial class AgentSession
         {
             if (!string.IsNullOrWhiteSpace(uid))
             {
-                string key = uid.Trim();
-                if (_preflightFinalBrakes.Remove(key, out brakedEpoch))
+                if (_preflightFinalBrakes.Remove(uid.Trim(), out var named))
+                {
+                    brakedEpoch = named.BrakingEpoch;
                     return true;
+                }
+                brakedEpoch = 0;
+                return false;
             }
             if (_anonymousPreflightFinalBrakeEpoch is { } anon)
             {
@@ -1063,28 +1091,6 @@ public sealed partial class AgentSession
             }
             brakedEpoch = 0;
             return false;
-        }
-    }
-
-    private void RecordPreflightFinalBrake(string? uid, long brakedEpoch)
-    {
-        lock (_voiceStateGate)
-        {
-            if (!string.IsNullOrWhiteSpace(uid))
-            {
-                string key = uid.Trim();
-                if (!_preflightFinalBrakes.ContainsKey(key))
-                {
-                    _preflightFinalBrakeOrder.Enqueue(key);
-                    while (_preflightFinalBrakeOrder.Count > 32)
-                        _preflightFinalBrakes.Remove(_preflightFinalBrakeOrder.Dequeue());
-                }
-                _preflightFinalBrakes[key] = brakedEpoch;
-            }
-            else
-            {
-                _anonymousPreflightFinalBrakeEpoch = brakedEpoch;
-            }
         }
     }
 
@@ -1146,15 +1152,17 @@ public sealed partial class AgentSession
                 return false;
             if (HasPreflightFinalBrakeLocked(keyUid))
                 return false;
-            if (_pendingPartialBrakes.Any(b =>
+            bool alreadyPartialBraked = (normUid is null && normItem is null)
+                ? _hasAnonymousPartialBrake
+                : _pendingPartialBrakes.Any(b =>
                     (normUid is not null && string.Equals(b.Uid, normUid, StringComparison.Ordinal)) ||
-                    (normItem is not null && string.Equals(b.ItemId, normItem, StringComparison.Ordinal))))
-            {
+                    (normItem is not null && string.Equals(b.ItemId, normItem, StringComparison.Ordinal)));
+            if (alreadyPartialBraked)
                 return false;
-            }
             if (entryStillValid is not null && !entryStillValid())
                 return false;
 
+            bool pttPreAuthorized = false;
             lock (_turnControlGate)
             {
                 if (expectedTurnEpoch is { } reqEpoch && TurnEpoch != reqEpoch)
@@ -1167,8 +1175,11 @@ public sealed partial class AgentSession
                     hasActive = _activeTurn is not null || _isPromotingSpeculative;
                     if (!hasActive)
                         return false;
+                    // P1 #3: Reuse complete OwnsOnsetLocked verification so stale held onsets from an older turn
+                    // can never revoke a newer promotion or replacement turn!
                     pttOk = !_options.PushToTalkEnabled ||
-                            (normUid is not null && _voiceUtteranceLedger.Onset(normUid)?.Held == true);
+                            (normUid is not null && _voiceUtteranceLedger.Onset(normUid) is { Held: true } onset && OwnsOnsetLocked(onset));
+                    pttPreAuthorized = _options.PushToTalkEnabled && pttOk;
                 }
                 if (!pttOk)
                     return false;
@@ -1177,14 +1188,31 @@ public sealed partial class AgentSession
                 if (_activeTurn?.Review is { Visible: true, Invalidated: false })
                     return false;
 
-                // P0 #1: NEVER exempt isPartial == true (an expiring steering window could mint an open permit before Final!).
-                // Only an authoritative Final (!isPartial) for BrakeAndSteer on an active, un-expired yielding steering window
-                // may bypass hard-revoke to replace the steering inbox directly.
+                // P0 #1: NEVER exempt isPartial == true or anonymous Finals. For a named authoritative Final (!isPartial)
+                // on an active un-expired yielding steering window, synchronously arm a voice hold for keyUid so even if
+                // the steering window expires during 40 ms admission / Task.Run scheduling, nextPermit starts Held
+                // (0 Enter/Send leakage) until Final finishes EnqueueSteering and calls ReleaseVoiceHold!
                 if (!isPartial &&
+                    keyUid is not null &&
                     brakeIntent.Kind == VoiceBrakeIntentKind.BrakeAndSteer &&
                     _activeTurn is { Permit.IsYielding: true, SteeringInbox.Window: { } steerWindow } &&
                     !steerWindow.Ready.Task.IsCompleted)
                 {
+                    lock (_speculativeGate)
+                    {
+                        if (!_pendingBargeIns.TryGetValue(keyUid, out PendingBargeInEntry? existingHold) || existingHold.HoldTimer is null)
+                        {
+                            var holdCts = new CancellationTokenSource();
+                            _pendingBargeIns[keyUid] = new PendingBargeInEntry(
+                                Volatile.Read(ref _voiceSessionGeneration),
+                                _activeTurn.Epoch,
+                                promotionTaskId: null,
+                                recordFollowUpSpeech: existingHold?.RecordFollowUpSpeech ?? false,
+                                holdTimer: holdCts);
+                            _activeVoiceHoldCount++;
+                            _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
+                        }
+                    }
                     return false;
                 }
 
@@ -1220,11 +1248,12 @@ public sealed partial class AgentSession
                 else
                 {
                     _hasAnonymousPartialBrake = true;
+                    _anonymousPartialBrakeEpoch = brakingEpoch.Value;
                 }
             }
             else
             {
-                RecordPreflightFinalBrakeLocked(keyUid, brakingEpoch.Value);
+                RecordPreflightFinalBrakeLocked(keyUid, brakingEpoch.Value, pttPreAuthorized);
             }
         }
 

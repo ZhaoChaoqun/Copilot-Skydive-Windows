@@ -1783,18 +1783,19 @@ public sealed partial class AgentSession
         SpeechUtteranceMetrics? utteranceMetrics = null,
         string? itemId = null,
         CancellationToken ct = default,
-        Func<bool>? entryStillValid = null)
+        Func<bool>? entryStillValid = null,
+        long? preflightTurnEpoch = null)
     {
         if (entryStillValid is not null && !entryStillValid())
             return null;
 
         // PR #129 R4 P1 #1 + PR #190 P0 #2: Freeze TurnEpoch and voiceSessionGeneration on initial route entry,
-        // honoring any synchronous Host preflight-braked epoch so a stale Final for braked turn A can NEVER
-        // re-sample replacement turn B's epoch or steer/merge/preempt turn B!
+        // honoring any synchronous Host preflight-braked epoch or pre-Task.Run epoch so a stale Final for braked
+        // turn A (even across Double-Escape!) can NEVER re-sample replacement turn B's epoch or steer/preempt turn B!
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
         long initialRouteEpoch = TryPeekPreflightFinalBrake(normalizedItemId, out long preflightEntryEpoch)
             ? preflightEntryEpoch
-            : TurnEpoch;
+            : (preflightTurnEpoch ?? TurnEpoch);
         long capturedVoiceGen = Volatile.Read(ref _voiceSessionGeneration);
         ulong initialWatchdogGen;
         lock (_voiceStateGate)
@@ -1807,9 +1808,13 @@ public sealed partial class AgentSession
             Volatile.Read(ref _voiceSessionGeneration) == capturedVoiceGen &&
             (entryStillValid is null || entryStillValid());
         string text = rawText ?? string.Empty;
-        if (SuppressPushToTalkInput(normalizedItemId, text, utteranceMetrics, final: true,
+        bool pttPreAuthorized = HasPttPreAuthorizedPreflightBrake(normalizedItemId);
+        if (!pttPreAuthorized &&
+            SuppressPushToTalkInput(normalizedItemId, text, utteranceMetrics, final: true,
                 identityVerified: normalizedItemId is not null, EffectiveEntryStillValid))
+        {
             return null;
+        }
         // Unheld PTT speech must settle its own hold or brake above. It never
         // admits a command or opens the gate for a lost chain's anonymous tail.
         bool pttHeldAtOnset = false;
@@ -2685,13 +2690,6 @@ public sealed partial class AgentSession
             return null;
 
         // 6. TTFT-4 Final Verification Gate when a pending speculative turn exists!
-        if (!HasActiveTurn && !IsPromotingSpeculative && HasPendingSpeculativeTurnForTesting)
-        {
-            // P1 #6: When post-stop 4-state receipts are waiting for lazy delivery, NEVER adopt a pre-stop
-            // speculative response that lacks the [EffectLedger] block!
-            if (_lateReceiptRouter.HasAnyReceipts())
-                DiscardPendingSpeculative(reason: "retained_effect_ledger_sync");
-        }
         if (!HasActiveTurn && !IsPromotingSpeculative && HasPendingSpeculativeTurnForTesting)
         {
             return await HandleFinalTranscriptWithPendingSpeculativeAsync(finalPrompt, ct, immutableTelemetryUid,
@@ -3634,6 +3632,22 @@ public sealed partial class AgentSession
             // PR #129 R3/R6 P1 #3: An intervening turn/stop already advanced TurnEpoch — discard ONLY this pending cleanly!
             DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid, onlyIfSameInstance: pending);
             return null;
+        }
+
+        // P1 #7: Only AFTER verifying pending belongs to THIS Final's epoch & utterance identity, reject pre-stop
+        // speculative adoption scoped strictly to `onlyIfSameInstance: pending` when retained 4-state receipts wait!
+        if (_lateReceiptRouter.HasAnyReceipts())
+        {
+            DiscardPendingSpeculative(reason: "retained_effect_ledger_sync", utteranceId: effectiveUid, onlyIfSameInstance: pending);
+            return await SubmitTurnCoreAsync(
+                finalPrompt,
+                fromVoice: true,
+                ct,
+                promotedSpeculative: null,
+                forceFreshCapture: false,
+                voiceUtteranceId: effectiveUid,
+                entryStillValid: entryStillValid,
+                expectedEpochForFallback: expectedRouteEpoch).ConfigureAwait(false);
         }
 
         if (pending.Decision is not null &&

@@ -59,6 +59,26 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
               !fifoRouter.IsEpochTracked(1) &&
               fifoRouter.IsEpochTracked(LateReceiptEpochRouter.MaxTrackedEpochs + 1),
             "v1.78: LateReceiptEpochRouter enforces bounded 16-epoch FIFO eviction");
+
+        // R2 P1#6: In-place count mutation (1 event -> 2 events, same ReceiptCount=1) bumps LedgerRevision so
+        // ClearDeliveredEpochs with old snapshot preserves epoch 1 until the updated count is delivered!
+        var revRouter = new LateReceiptEpochRouter();
+        var revLedger = new EffectLedger();
+        var revCounter = new CommandDispatchCounter();
+        string revCmd = revLedger.BeginExecutingExternalAction("hotkey ctrl+s", revCounter);
+        revCounter.AddPostedEvents(1);
+        revLedger.CompleteExecutingExternalAsUnknown("hotkey ctrl+s", expectedCommandId: revCmd);
+        revRouter.RegisterEpoch(10, LateReceiptTarget.ActiveEffectLedger, revLedger);
+        var (_, snap1) = revRouter.RenderTier2BlockWithSnapshot(null, LateReceiptTarget.ActiveEffectLedger);
+        // Late UP arrives BEFORE CommitStepHistoryAndPicture -> updates 1 event -> 2 events in place!
+        revRouter.RecordLateReceipt(10, revCmd, "hotkey ctrl+s", CommandExecutionStatus.Interrupted, postedEvents: 2);
+        revRouter.ClearDeliveredEpochs(snap1, LateReceiptTarget.ActiveEffectLedger);
+        bool preservedAfterInPlaceMutation = revRouter.IsEpochTracked(10);
+        var (_, snap2) = revRouter.RenderTier2BlockWithSnapshot(null, LateReceiptTarget.ActiveEffectLedger);
+        revRouter.ClearDeliveredEpochs(snap2, LateReceiptTarget.ActiveEffectLedger);
+        bool clearedAfterLatestDelivery = !revRouter.IsEpochTracked(10);
+        check(preservedAfterInPlaceMutation && clearedAfterLatestDelivery,
+            "v1.78 R2: LateReceiptEpochRouter tracks LedgerRevision so in-place 1->2 event updates are never dropped by stale ClearDeliveredEpochs");
     }
 
     private static void TestVoiceTelemetryPrivacyWhitelist(Action<bool, string> check)
@@ -521,6 +541,46 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
 
         check(host.RunGoals.Contains("重置后的新句") && !leakedUpgradedBystander,
             $"v1.78 R1: Coordinator Reset() during blocked await unblocks fresh drains (runs=[{string.Join(",", host.RunGoals)}]) and post-await Unknown->Other upgrade strips text_preview");
+
+        // 6. R2 P1#9: Multi-UID per-UID speaker downgrade (u1: Owner -> Unknown while u2 stays Owner) strips text_preview!
+        var multiUidEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseMultiUid = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.State = VoiceRouterState.Idle;
+        host.TurnEpoch = 60;
+        host.SpeakerAdmissionActive = true;
+        host.SpeakerHints["u-m1"] = LiveSpeakerHint.Owner;
+        host.SpeakerHints["u-m2"] = LiveSpeakerHint.Owner;
+        int multiCall = 0;
+
+        using var multiUidCoord = new SingleTrackVoiceCoordinator(
+            host,
+            async (_, _, ct) =>
+            {
+                if (Interlocked.Increment(ref multiCall) == 1)
+                    return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, new Dictionary<SemanticVoiceRouteDecision, double>(), 1.0);
+                multiUidEntered.TrySetResult();
+                await releaseMultiUid.Task.WaitAsync(ct).ConfigureAwait(false);
+                return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 1.0);
+            },
+            telemetry: telemetry,
+            clock: () => now);
+
+        multiUidCoord.IngestFinal("MULTI_UID_SECRET_PREFIX", "u-m1");
+        await multiUidCoord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        multiUidCoord.IngestFinal("打开计算器", "u-m2");
+        await multiUidEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        host.SpeakerHints["u-m1"] = LiveSpeakerHint.Unknown; // Earlier UID changes while trailing UID stays Owner!
+        releaseMultiUid.TrySetResult();
+        await multiUidCoord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+
+        bool leakedMultiUidChanged = telemetry.Events.Any(e =>
+            e.Properties is not null &&
+            e.Properties.TryGetValue("text_preview", out object? p) &&
+            p is string s &&
+            s.Contains("MULTI_UID_SECRET_PREFIX", StringComparison.Ordinal) &&
+            s.Contains("打开计算器", StringComparison.Ordinal));
+        check(!leakedMultiUidChanged,
+            "v1.78 R2: SingleTrackVoiceCoordinator compares speaker hints per-UID and strips text_preview when an earlier stitched UID changes");
     }
 
     private static float[] MakeUnitVector(int hotIndex)

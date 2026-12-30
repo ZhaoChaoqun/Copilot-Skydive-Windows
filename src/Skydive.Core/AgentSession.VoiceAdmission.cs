@@ -38,6 +38,7 @@ public sealed partial class AgentSession
     private int _enrollmentPausedForClear;
     private VoiceInteractionMode _voiceInteractionMode;
     private int _speakerAdmissionModeRaw = (int)SpeakerAdmissionRuntimeMode.Shadow;
+    private readonly object _admissionModeSyncGate = new();
 
     public SpeakerEmbeddingEngine SpeakerEmbeddingEngine => _speakerEmbeddingEngine;
     public SpeakerProfileStore SpeakerProfileStore => _speakerProfileStore;
@@ -84,14 +85,20 @@ public sealed partial class AgentSession
             if (!changed)
                 return;
 
-            // Cancel previous epoch CTS and toggle tap sliding window strictly OUTSIDE _voiceAdmissionGate!
+            // Cancel previous epoch CTS strictly outside _voiceAdmissionGate, then serialize external
+            // tap/model sync under _admissionModeSyncGate reading the LATEST mode so concurrent setters
+            // can NEVER apply Active/Shadow out of order!
             if (prevCts is not null)
             {
                 try { prevCts.Cancel(); } catch { }
                 try { prevCts.Dispose(); } catch { }
             }
-            _speakerAudioTap.SetLiveSlidingWindowEnabled(value == SpeakerAdmissionRuntimeMode.Active);
-            _model.SyncSystemPromptOptions(_replyActionOrder, value == SpeakerAdmissionRuntimeMode.Active);
+            lock (_admissionModeSyncGate)
+            {
+                bool latestActive = Volatile.Read(ref _speakerAdmissionModeRaw) == (int)SpeakerAdmissionRuntimeMode.Active;
+                _speakerAudioTap.SetLiveSlidingWindowEnabled(latestActive);
+                _model.SyncSystemPromptOptions(_replyActionOrder, latestActive);
+            }
         }
     }
 
@@ -327,6 +334,17 @@ public sealed partial class AgentSession
     /// Evaluates Soft-Tag-Only voice admission &amp; addressee gating once for a validated, claimed Final transcript
     /// BEFORE any executable, buffering, speculative, or memory side effect (macOS PR #139).
     /// </summary>
+    private (SpeakerAdmissionRuntimeMode Mode, long Epoch, CancellationToken Token) CaptureVoiceAdmissionModeAndEpoch()
+    {
+        lock (_voiceAdmissionGate)
+        {
+            return (
+                (SpeakerAdmissionRuntimeMode)_speakerAdmissionModeRaw,
+                _voiceAdmissionEpoch,
+                _admissionEpochCts.Token);
+        }
+    }
+
     internal async Task<VoiceAdmissionEvaluationOutcome> EvaluateVoiceAdmissionForFinalAsync(
         string finalPrompt,
         SpeechUtteranceMetrics? utteranceMetrics,
@@ -335,10 +353,14 @@ public sealed partial class AgentSession
         Func<bool> entryStillValid,
         CancellationToken ct = default)
     {
-        SpeakerAdmissionRuntimeMode admissionMode = SpeakerAdmissionMode;
         VoiceInteractionMode interactionMode;
         lock (_voiceStateGate)
             interactionMode = _voiceInteractionMode;
+
+        // Atomically snapshot Mode + Epoch + CancellationToken under _voiceAdmissionGate so concurrent
+        // Active -> Off/Shadow switches can NEVER leave an old Final holding a newer epoch's token!
+        (SpeakerAdmissionRuntimeMode admissionMode, long capturedAdmissionEpoch, CancellationToken epochToken) =
+            CaptureVoiceAdmissionModeAndEpoch();
 
         if (admissionMode == SpeakerAdmissionRuntimeMode.Off)
         {
@@ -346,7 +368,6 @@ public sealed partial class AgentSession
             return new VoiceAdmissionEvaluationOutcome(true, VoiceAdmissionDecision.Admit(), utteranceId, BrakeOnly: false);
         }
 
-        (long capturedAdmissionEpoch, CancellationToken epochToken) = CaptureVoiceAdmissionEpoch();
         bool pureUrgentBrake = VoiceAdmissionPolicy.IsUrgentBrakePhrase(finalPrompt);
 
         // Shadow mode is strictly observation-only and non-blocking: it NEVER delays or drops a Final

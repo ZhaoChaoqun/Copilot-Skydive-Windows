@@ -474,6 +474,7 @@ public sealed class EffectLedger
     private readonly List<string> _recentExternalUnknown = [];
     private int _confirmedCount;
     private int _cancelledCount;
+    private long _revision;
     private bool _hasAnyConfirmedExternal;
     private bool _hasAnyUnknownExternal;
     private bool _hasAnyDispatchedInterrupted;
@@ -699,6 +700,7 @@ public sealed class EffectLedger
                         existing.IsExternalAction,
                         existing.IsVisualAction);
                     _receipts[i] = updated;
+                    _revision++;
                     if (updated.HasDispatchedOutput)
                         _hasAnyDispatchedInterrupted = true;
                 }
@@ -740,6 +742,7 @@ public sealed class EffectLedger
 
     public int ConfirmedCount { get { lock (_gate) return _confirmedCount; } }
     public int CancelledCount { get { lock (_gate) return _cancelledCount; } }
+    public long Revision { get { lock (_gate) return _revision; } }
 
     public IReadOnlyList<CommandReceipt> Receipts { get { lock (_gate) return _receipts.ToArray(); } }
 
@@ -1078,6 +1081,7 @@ public sealed class EffectLedger
         }
 
         _receipts.Add(receipt);
+        _revision++;
         int statusCount = 0;
         for (int i = 0; i < _receipts.Count; i++)
         {

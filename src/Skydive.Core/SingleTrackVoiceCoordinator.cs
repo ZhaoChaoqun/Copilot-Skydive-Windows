@@ -190,10 +190,11 @@ public sealed class LateReceiptEpochRouter
     /// <summary>
     /// Renders a read-only chronological Tier-2 <c>[EffectLedger]</c> block merging tracked source ledgers
     /// matching <paramref name="targetFilter"/> together with <paramref name="currentTurnLedger"/>,
-    /// returning the exact delivered <c>(Epoch, ReceiptCount)</c> snapshot so callers clear ONLY
-    /// actually-delivered epochs AFTER outbound send succeeds (never losing late receipts arriving mid-send!).
+    /// returning the exact delivered <c>(Epoch, LedgerRevision)</c> snapshot so callers clear ONLY
+    /// actually-delivered epochs whose content revision has NOT mutated since capture (preserving
+    /// in-place Interrupted count updates such as 1 event -&gt; 2 events!).
     /// </summary>
-    public (string? Block, IReadOnlyList<(long Epoch, int ReceiptCount)> DeliveredEpochs) RenderTier2BlockWithSnapshot(
+    public (string? Block, IReadOnlyList<(long Epoch, long LedgerRevision)> DeliveredEpochs) RenderTier2BlockWithSnapshot(
         EffectLedger? currentTurnLedger,
         LateReceiptTarget targetFilter = LateReceiptTarget.ActiveEffectLedger)
     {
@@ -214,15 +215,16 @@ public sealed class LateReceiptEpochRouter
         }
 
         var lines = new List<string>();
-        var delivered = new List<(long Epoch, int ReceiptCount)>(sources.Count);
+        var delivered = new List<(long Epoch, long LedgerRevision)>(sources.Count);
         bool anyDispatchedInterrupted = false;
 
         for (int s = 0; s < sources.Count; s++)
         {
             (long ep, EffectLedger src) = sources[s];
+            long rev = src.Revision;
             IReadOnlyList<CommandReceipt> receipts = src.Receipts;
             if (receipts.Count > 0)
-                delivered.Add((ep, receipts.Count));
+                delivered.Add((ep, rev));
             for (int i = 0; i < receipts.Count; i++)
             {
                 CommandReceipt r = receipts[i];
@@ -258,11 +260,12 @@ public sealed class LateReceiptEpochRouter
         RenderTier2BlockWithSnapshot(currentTurnLedger, targetFilter).Block;
 
     /// <summary>
-    /// Removes ONLY the exact historical epochs whose receipts were actually delivered in a completed outbound
-    /// model call AND have not accumulated additional late receipts since the snapshot was taken.
+    /// Removes ONLY the exact historical epochs whose receipts were actually committed AND whose
+    /// <see cref="EffectLedger.Revision"/> has NOT changed since the snapshot was captured (including
+    /// in-place count merges like 1 event -&gt; 2 events on an existing Interrupted receipt).
     /// </summary>
     public void ClearDeliveredEpochs(
-        IReadOnlyList<(long Epoch, int ReceiptCount)> deliveredEpochs,
+        IReadOnlyList<(long Epoch, long LedgerRevision)> deliveredEpochs,
         LateReceiptTarget expectedTarget = LateReceiptTarget.ActiveEffectLedger)
     {
         if (deliveredEpochs is null || deliveredEpochs.Count == 0)
@@ -272,10 +275,10 @@ public sealed class LateReceiptEpochRouter
         {
             for (int i = 0; i < deliveredEpochs.Count; i++)
             {
-                (long ep, int count) = deliveredEpochs[i];
+                (long ep, long capturedRev) = deliveredEpochs[i];
                 if (_entriesByEpoch.TryGetValue(ep, out EpochEntry? entry) &&
                     entry.Target == expectedTarget &&
-                    entry.Ledger.Receipts.Count <= count)
+                    entry.Ledger.Revision == capturedRev)
                 {
                     _entriesByEpoch.Remove(ep);
                     _epochOrder.Remove(ep);
@@ -708,25 +711,36 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 if (suppressedByCompletedAnchor)
                     continue;
 
-                LiveSpeakerHint ResolveSpeakerAcrossUids(bool admissionActive)
+                Dictionary<string, LiveSpeakerHint> CaptureSpeakersByUid(bool admissionActive, out LiveSpeakerHint aggregate)
                 {
+                    var map = new Dictionary<string, LiveSpeakerHint>(StringComparer.Ordinal);
                     if (!admissionActive)
-                        return LiveSpeakerHint.Unknown;
-                    LiveSpeakerHint primary = _host.GetLiveSpeakerHint(activeUid);
-                    if (primary == LiveSpeakerHint.Other)
-                        return LiveSpeakerHint.Other;
-                    for (int i = 0; i < uids.Count; i++)
                     {
-                        LiveSpeakerHint h = _host.GetLiveSpeakerHint(uids[i]);
-                        if (h == LiveSpeakerHint.Other)
-                            return LiveSpeakerHint.Other;
-                        if (h == LiveSpeakerHint.Overlap)
-                            primary = LiveSpeakerHint.Overlap;
+                        aggregate = LiveSpeakerHint.Unknown;
+                        return map;
                     }
-                    return primary;
+                    LiveSpeakerHint best = LiveSpeakerHint.Unknown;
+                    void RecordHint(string? id)
+                    {
+                        if (string.IsNullOrEmpty(id) || map.ContainsKey(id))
+                            return;
+                        LiveSpeakerHint h = _host.GetLiveSpeakerHint(id);
+                        map[id] = h;
+                        if (h == LiveSpeakerHint.Other)
+                            best = LiveSpeakerHint.Other;
+                        else if (best != LiveSpeakerHint.Other && h == LiveSpeakerHint.Overlap)
+                            best = LiveSpeakerHint.Overlap;
+                        else if (best == LiveSpeakerHint.Unknown && h == LiveSpeakerHint.Owner)
+                            best = LiveSpeakerHint.Owner;
+                    }
+                    for (int i = 0; i < uids.Count; i++)
+                        RecordHint(uids[i]);
+                    RecordHint(activeUid);
+                    aggregate = best;
+                    return map;
                 }
 
-                LiveSpeakerHint preSpeaker = ResolveSpeakerAcrossUids(preHost.SpeakerAdmissionActive);
+                Dictionary<string, LiveSpeakerHint> preSpeakersByUid = CaptureSpeakersByUid(preHost.SpeakerAdmissionActive, out LiveSpeakerHint preSpeaker);
 
                 var routerInput = new VoiceRouterInput(
                     preHost.State,
@@ -761,16 +775,30 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 if (ct.IsCancellationRequested)
                     return;
 
-                // 3. Re-capture live host state & multi-UID speaker hints AFTER await!
+                // 3. Re-capture live host state & per-UID speaker hints AFTER await!
                 SingleTrackHostState postHost = _host.CaptureState();
                 if (postHost.IsMutedOrUnavailable)
                     return;
 
-                LiveSpeakerHint postSpeaker = ResolveSpeakerAcrossUids(postHost.SpeakerAdmissionActive);
+                Dictionary<string, LiveSpeakerHint> postSpeakersByUid = CaptureSpeakersByUid(postHost.SpeakerAdmissionActive, out LiveSpeakerHint postSpeaker);
                 bool speakerChangedOrBystander =
+                    preHost.SpeakerAdmissionActive != postHost.SpeakerAdmissionActive ||
                     preSpeaker == LiveSpeakerHint.Other ||
                     postSpeaker == LiveSpeakerHint.Other ||
-                    postSpeaker != preSpeaker;
+                    preSpeakersByUid.Count != postSpeakersByUid.Count;
+                if (!speakerChangedOrBystander)
+                {
+                    foreach (var (uidKey, preHint) in preSpeakersByUid)
+                    {
+                        if (!postSpeakersByUid.TryGetValue(uidKey, out LiveSpeakerHint postHint) ||
+                            preHint != postHint ||
+                            postHint == LiveSpeakerHint.Other)
+                        {
+                            speakerChangedOrBystander = true;
+                            break;
+                        }
+                    }
+                }
 
                 // 4. Unconditional epoch & review staleness guards across ALL verdicts (P1 #11)!
                 if (postHost.TurnEpoch != preHost.TurnEpoch)
