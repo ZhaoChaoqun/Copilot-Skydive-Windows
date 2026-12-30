@@ -581,6 +581,32 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
             s.Contains("打开计算器", StringComparison.Ordinal));
         check(!leakedMultiUidChanged,
             "v1.78 R2: SingleTrackVoiceCoordinator compares speaker hints per-UID and strips text_preview when an earlier stitched UID changes");
+
+        // 7. R3 P1#9: Earlier Owner UID + current Unknown trailing UID MUST NOT promote routerInput.LiveSpeaker to Owner!
+        LiveSpeakerHint? observedTrailingSpeaker = null;
+        host.State = VoiceRouterState.Idle;
+        host.TurnEpoch = 70;
+        host.SpeakerAdmissionActive = true;
+        host.SpeakerHints["u-s1"] = LiveSpeakerHint.Owner;
+        host.SpeakerHints["u-s2"] = LiveSpeakerHint.Unknown;
+        int sCall = 0;
+        using var unknownTrailCoord = new SingleTrackVoiceCoordinator(
+            host,
+            (inp, _, _) =>
+            {
+                if (Interlocked.Increment(ref sCall) == 1)
+                    return Task.FromResult(new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, new Dictionary<SemanticVoiceRouteDecision, double>(), 1.0));
+                observedTrailingSpeaker = inp.LiveSpeaker;
+                return Task.FromResult(new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 1.0));
+            },
+            telemetry: telemetry,
+            clock: () => now);
+        unknownTrailCoord.IngestFinal("打开", "u-s1");
+        await unknownTrailCoord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        unknownTrailCoord.IngestFinal("计算器", "u-s2");
+        await unknownTrailCoord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        check(observedTrailingSpeaker == LiveSpeakerHint.Unknown,
+            $"v1.78 R3: earlier Owner UID does NOT promote Unknown trailing UID to Owner (got {observedTrailingSpeaker})");
     }
 
     private static float[] MakeUnitVector(int hotIndex)

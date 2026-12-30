@@ -3247,6 +3247,7 @@ public sealed partial class AgentSession : IDisposable
                     nextImages = [.. replayImages];
                     nextImagesAccessRevision = replayAccessRev;
                     stepBaseUserText = replayStep.BaseUserText;
+                    pendingDeliveredHistoricalEpochs = replayStep.DeliveredHistoricalEpochs ?? [];
                     request = replayStep.Request with
                     {
                         Instructions = instructions,
@@ -4223,7 +4224,8 @@ public sealed partial class AgentSession : IDisposable
                         ImagesAccessRevision: replayAccessRev,
                         Handoff: handoff,
                         LivePictureTime: nextLivePictureTime,
-                        IsContinuation: request.IsContinuation);
+                        IsContinuation: request.IsContinuation,
+                        DeliveredHistoricalEpochs: pendingDeliveredHistoricalEpochs);
                     return true;
                 }
 
@@ -9606,7 +9608,8 @@ public sealed partial class AgentSession : IDisposable
         long? ImagesAccessRevision,
         PhysicalYieldFence? Handoff,
         double? LivePictureTime,
-        bool IsContinuation);
+        bool IsContinuation,
+        IReadOnlyList<(long Epoch, long LedgerRevision)>? DeliveredHistoricalEpochs = null);
 
     private void EmitSay(string text)
     {

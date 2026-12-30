@@ -345,22 +345,45 @@ public sealed partial class AgentSession
         }
     }
 
+    internal (bool Claimed, SpeakerAdmissionRuntimeMode Mode, long Epoch, CancellationToken Token) TryClaimUtteranceAndCaptureAdmissionModeEpoch(string? utteranceId)
+    {
+        lock (_voiceAdmissionGate)
+        {
+            if (!string.IsNullOrEmpty(utteranceId))
+            {
+                if (!_claimedVoiceAdmissionUids.Add(utteranceId))
+                    return (false, (SpeakerAdmissionRuntimeMode)_speakerAdmissionModeRaw, _voiceAdmissionEpoch, _admissionEpochCts.Token);
+                _claimedVoiceAdmissionUidOrder.Enqueue(utteranceId);
+                while (_claimedVoiceAdmissionUidOrder.Count > 64)
+                {
+                    string evicted = _claimedVoiceAdmissionUidOrder.Dequeue();
+                    _claimedVoiceAdmissionUids.Remove(evicted);
+                }
+            }
+            return (
+                true,
+                (SpeakerAdmissionRuntimeMode)_speakerAdmissionModeRaw,
+                _voiceAdmissionEpoch,
+                _admissionEpochCts.Token);
+        }
+    }
+
     internal async Task<VoiceAdmissionEvaluationOutcome> EvaluateVoiceAdmissionForFinalAsync(
         string finalPrompt,
         SpeechUtteranceMetrics? utteranceMetrics,
         string? utteranceId,
         bool isPushToTalkHeld,
         Func<bool> entryStillValid,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        (SpeakerAdmissionRuntimeMode Mode, long Epoch, CancellationToken Token)? preCapturedAdmission = null)
     {
         VoiceInteractionMode interactionMode;
         lock (_voiceStateGate)
             interactionMode = _voiceInteractionMode;
 
-        // Atomically snapshot Mode + Epoch + CancellationToken under _voiceAdmissionGate so concurrent
-        // Active -> Off/Shadow switches can NEVER leave an old Final holding a newer epoch's token!
+        // Use the atomically claimed Mode + Epoch + CancellationToken captured alongside UID claim under _voiceAdmissionGate!
         (SpeakerAdmissionRuntimeMode admissionMode, long capturedAdmissionEpoch, CancellationToken epochToken) =
-            CaptureVoiceAdmissionModeAndEpoch();
+            preCapturedAdmission ?? CaptureVoiceAdmissionModeAndEpoch();
 
         if (admissionMode == SpeakerAdmissionRuntimeMode.Off)
         {

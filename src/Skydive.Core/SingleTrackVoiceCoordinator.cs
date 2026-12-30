@@ -119,55 +119,56 @@ public sealed class LateReceiptEpochRouter
         bool isExternalAction = true,
         bool isVisualAction = false)
     {
-        EffectLedger? sourceLedger;
+        // Serialize lookup + source-ledger mutation with ClearDeliveredEpochs under _gate
+        // (strict lock order: LateReceiptEpochRouter._gate -> EffectLedger._gate; EffectLedger never calls back).
         lock (_gate)
         {
             if (!_entriesByEpoch.TryGetValue(epoch, out EpochEntry? entry))
                 return false;
-            sourceLedger = entry.Ledger;
-        }
+            EffectLedger sourceLedger = entry.Ledger;
 
-        string cleanCmdId = string.IsNullOrWhiteSpace(commandId) ? string.Empty : commandId.Trim();
-        if (status == CommandExecutionStatus.Interrupted)
-        {
-            sourceLedger.CompleteExecutingExternalAsUnknown(
-                kind,
-                postedEvents: postedEvents,
-                deliveredUtf16Units: deliveredUtf16Units,
-                detail: detail,
-                expectedCommandId: cleanCmdId.Length > 0 ? cleanCmdId : null);
+            string cleanCmdId = string.IsNullOrWhiteSpace(commandId) ? string.Empty : commandId.Trim();
+            if (status == CommandExecutionStatus.Interrupted)
+            {
+                sourceLedger.CompleteExecutingExternalAsUnknown(
+                    kind,
+                    postedEvents: postedEvents,
+                    deliveredUtf16Units: deliveredUtf16Units,
+                    detail: detail,
+                    expectedCommandId: cleanCmdId.Length > 0 ? cleanCmdId : null);
+            }
+            else if (status == CommandExecutionStatus.Failed)
+            {
+                _ = sourceLedger.CompleteExecutingExternalAsFailed(
+                    kind,
+                    detail: detail,
+                    expectedCommandId: cleanCmdId.Length > 0 ? cleanCmdId : null,
+                    postedEvents: postedEvents,
+                    deliveredUtf16Units: deliveredUtf16Units);
+            }
+            else if (status == CommandExecutionStatus.Succeeded)
+            {
+                _ = sourceLedger.CompleteExecutingExternalAsExecuted(
+                    kind,
+                    postedEvents: postedEvents,
+                    deliveredUtf16Units: deliveredUtf16Units,
+                    detail: detail,
+                    expectedCommandId: cleanCmdId.Length > 0 ? cleanCmdId : null);
+            }
+            else
+            {
+                sourceLedger.RecordReceipt(
+                    kind,
+                    status,
+                    postedEvents: postedEvents,
+                    deliveredUtf16Units: deliveredUtf16Units,
+                    detail: detail,
+                    isExternalAction: isExternalAction,
+                    isVisualAction: isVisualAction,
+                    commandId: cleanCmdId.Length > 0 ? cleanCmdId : null);
+            }
+            return true;
         }
-        else if (status == CommandExecutionStatus.Failed)
-        {
-            _ = sourceLedger.CompleteExecutingExternalAsFailed(
-                kind,
-                detail: detail,
-                expectedCommandId: cleanCmdId.Length > 0 ? cleanCmdId : null,
-                postedEvents: postedEvents,
-                deliveredUtf16Units: deliveredUtf16Units);
-        }
-        else if (status == CommandExecutionStatus.Succeeded)
-        {
-            _ = sourceLedger.CompleteExecutingExternalAsExecuted(
-                kind,
-                postedEvents: postedEvents,
-                deliveredUtf16Units: deliveredUtf16Units,
-                detail: detail,
-                expectedCommandId: cleanCmdId.Length > 0 ? cleanCmdId : null);
-        }
-        else
-        {
-            sourceLedger.RecordReceipt(
-                kind,
-                status,
-                postedEvents: postedEvents,
-                deliveredUtf16Units: deliveredUtf16Units,
-                detail: detail,
-                isExternalAction: isExternalAction,
-                isVisualAction: isVisualAction,
-                commandId: cleanCmdId.Length > 0 ? cleanCmdId : null);
-        }
-        return true;
     }
 
     public bool HasAnyReceipts(LateReceiptTarget? targetFilter = null)
@@ -719,24 +720,27 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                         aggregate = LiveSpeakerHint.Unknown;
                         return map;
                     }
-                    LiveSpeakerHint best = LiveSpeakerHint.Unknown;
-                    void RecordHint(string? id)
-                    {
-                        if (string.IsNullOrEmpty(id) || map.ContainsKey(id))
-                            return;
-                        LiveSpeakerHint h = _host.GetLiveSpeakerHint(id);
-                        map[id] = h;
-                        if (h == LiveSpeakerHint.Other)
-                            best = LiveSpeakerHint.Other;
-                        else if (best != LiveSpeakerHint.Other && h == LiveSpeakerHint.Overlap)
-                            best = LiveSpeakerHint.Overlap;
-                        else if (best == LiveSpeakerHint.Unknown && h == LiveSpeakerHint.Owner)
-                            best = LiveSpeakerHint.Owner;
-                    }
+                    // Anchor aggregate strictly to the current active UID (never promoting an Unknown trailing
+                    // utterance to Owner just because an earlier stitched UID was Owner!), while still honoring
+                    // Other / Overlap vetoes across all contributing UIDs.
+                    LiveSpeakerHint primary = _host.GetLiveSpeakerHint(activeUid);
+                    if (!string.IsNullOrEmpty(activeUid))
+                        map[activeUid] = primary;
+
                     for (int i = 0; i < uids.Count; i++)
-                        RecordHint(uids[i]);
-                    RecordHint(activeUid);
-                    aggregate = best;
+                    {
+                        string uid = uids[i];
+                        if (string.IsNullOrEmpty(uid))
+                            continue;
+                        LiveSpeakerHint h = map.TryGetValue(uid, out LiveSpeakerHint existing)
+                            ? existing
+                            : (map[uid] = _host.GetLiveSpeakerHint(uid));
+                        if (h == LiveSpeakerHint.Other)
+                            primary = LiveSpeakerHint.Other;
+                        else if (primary != LiveSpeakerHint.Other && h == LiveSpeakerHint.Overlap)
+                            primary = LiveSpeakerHint.Overlap;
+                    }
+                    aggregate = primary;
                     return map;
                 }
 
