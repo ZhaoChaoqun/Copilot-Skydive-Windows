@@ -2148,6 +2148,14 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             CancellationToken token = timeoutCts.Token;
 
             Uri visualWarmupUri = _prewarmConnection.ResponsesUri;
+            Uri formalResponsesUri = _connection.ResponsesUri;
+            if (!ReferenceEquals(_prewarmConnection, _connection) &&
+                !SkydiveEnvConfig.AreSameNormalizedResource(visualWarmupUri.AbsoluteUri, formalResponsesUri.AbsoluteUri) &&
+                !string.Equals(visualWarmupUri.AbsoluteUri, formalResponsesUri.AbsoluteUri, StringComparison.OrdinalIgnoreCase))
+            {
+                LogVisualKvWarmupSkipped("cross_resource_prewarm", startedAt);
+                return TerraKvWarmupOutcome.SkippedDisabled;
+            }
             var authHeaders = await _prewarmConnection.GetWebSocketAuthHeadersForTargetAsync(visualWarmupUri, token).ConfigureAwait(false);
 
             byte[] bodyBytes;

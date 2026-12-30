@@ -261,13 +261,19 @@ public sealed class AzureConnection(
         PooledConnectionLifetime = TimeSpan.FromMinutes(5)
     };
 
-    private static bool MatchesConfiguredEndpoint(Uri? targetUri, string? configuredEndpointRaw, Uri resolvedFallbackUri)
+    private static bool MatchesConfiguredEndpoint(Uri? targetUri, string? configuredEndpointRaw, Uri resolvedCanonicalUri)
     {
         if (targetUri is null)
             return true;
         if (!string.IsNullOrWhiteSpace(configuredEndpointRaw))
-            return SkydiveEnvConfig.AreSameNormalizedResource(targetUri.AbsoluteUri, configuredEndpointRaw);
-        return string.Equals(targetUri.Host, resolvedFallbackUri.Host, StringComparison.OrdinalIgnoreCase);
+        {
+            if (SkydiveEnvConfig.NormalizeEndpointComparisonKey(configuredEndpointRaw) is null)
+                return false;
+            // Compare normalized target URI against the canonical resolved URI so non-Azure proxy base URLs
+            // (which append /openai/v1/responses or /voice-live/realtime) match while cross-host/cross-path targets fail closed.
+            return SkydiveEnvConfig.AreSameNormalizedResource(targetUri.AbsoluteUri, resolvedCanonicalUri.AbsoluteUri);
+        }
+        return string.Equals(targetUri.Host, resolvedCanonicalUri.Host, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

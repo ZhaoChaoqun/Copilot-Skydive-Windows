@@ -458,7 +458,11 @@ internal static class V168EnvConfigIsolationTests
             capturedTerraBody is not null &&
             capturedTerraBody.Contains("\"model\":\"custom-chat-model\"", StringComparison.Ordinal);
 
-        // 6. R1 P1 #3: Separate _prewarmConnection uses its OWN ResponsesUri and auth headers during KV warmup!
+        // 6. R1 P1 #3 + R2 P1/P2:
+        //    (a) Separate _prewarmConnection uses its OWN ResponsesUri and auth headers during text KV warmup,
+        //        and skips Visual KV warmup when targeting a different resource (never sending formal A's previous_response_id to B)!
+        //    (b) Non-Azure custom proxy base URLs (e.g. https://proxy.example.com/team-a) still attach api-key to their
+        //        canonical /openai/v1/responses URI while rejecting different paths (/team-b)!
         var prewarmConn = new AzureConnection(
             _ => ValueTask.FromResult("prewarm-entra-token"),
             k => k switch
@@ -469,11 +473,21 @@ internal static class V168EnvConfigIsolationTests
             });
         Uri? capturedWarmupUri = null;
         string? capturedWarmupKey = null;
+        int warmupPostCount = 0;
         using var terraSplitPrewarm = new TerraResponsesClient(
             conn,
             prewarmConnection: prewarmConn,
+            streamExecutorOverride: (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"done\\n\"}\n\n" +
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_formal_a\",\"status\":\"completed\"}}\n\n",
+                    System.Text.Encoding.UTF8,
+                    "text/event-stream")
+            }),
             kvWarmupExecutorOverride: (req, _) =>
             {
+                Interlocked.Increment(ref warmupPostCount);
                 capturedWarmupUri = req.RequestUri;
                 capturedWarmupKey = req.Headers.TryGetValues("api-key", out var kv) ? kv.FirstOrDefault() : null;
                 return Task.FromResult(("{\"id\":\"w1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}", 200));
@@ -482,7 +496,34 @@ internal static class V168EnvConfigIsolationTests
         _ = await terraSplitPrewarm.PrewarmKvCacheAsync(ct: CancellationToken.None);
         bool prewarmMatchedOwnConnection =
             capturedWarmupUri?.AbsoluteUri == "https://prewarm-res.openai.azure.com/openai/v1/responses" &&
-            capturedWarmupKey == "prewarm-key-only";
+            capturedWarmupKey == "prewarm-key-only" &&
+            warmupPostCount == 1;
+
+        // Establish formal conversation history on primary resource A (sets previous_response_id = resp_formal_a),
+        // then request Visual KV warmup -> MUST skip cleanly instead of sending resp_formal_a to prewarm resource B!
+        _ = await terraSplitPrewarm.StreamTurnAsync(new ModelTurnRequest("sys", "hi", []), _ => { }, CancellationToken.None);
+        TerraKvWarmupOutcome crossResVisualOutcome = await terraSplitPrewarm.PrewarmVisualKvCacheAsync(
+            new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 },
+            instructions: null,
+            ct: CancellationToken.None);
+        bool crossResVisualSkipped = crossResVisualOutcome == TerraKvWarmupOutcome.SkippedDisabled && warmupPostCount == 1;
+
+        // Non-Azure proxy base URL preserves api-key on canonical /openai/v1/responses while blocking sibling path /team-b!
+        var proxyConn = new AzureConnection(
+            _ => ValueTask.FromResult("proxy-entra-token"),
+            k => k switch
+            {
+                SkydiveEnvConfig.AzureEndpointEnvVar => "https://proxy.example.com/team-a",
+                SkydiveEnvConfig.AzureApiKeyEnvVar => "proxy-team-a-key",
+                _ => null
+            });
+        var proxyValidHeaders = await proxyConn.GetWebSocketAuthHeadersForTargetAsync(proxyConn.ResponsesUri, CancellationToken.None);
+        var proxyCrossPathHeaders = await proxyConn.GetWebSocketAuthHeadersForTargetAsync(
+            new Uri("https://proxy.example.com/team-b/openai/v1/responses"), CancellationToken.None);
+        bool proxyPathGuardOk =
+            proxyValidHeaders.TryGetValue("api-key", out var paKey) && paKey == "proxy-team-a-key" &&
+            !proxyCrossPathHeaders.ContainsKey("api-key") &&
+            proxyCrossPathHeaders.TryGetValue("Authorization", out var pbAuth) && pbAuth == "Bearer proxy-entra-token";
 
         // 7. R1 P2 #5 & #6: Case-insensitive Windows env var keys + dynamic CreateReader updates for both tracked and model keys!
         string dynTmp = Path.Combine(Path.GetTempPath(), $"skydive-v168-dyn-{Guid.NewGuid():N}");
@@ -526,7 +567,7 @@ internal static class V168EnvConfigIsolationTests
         }
 
         check(instanceUrisOk && primaryGotKey && otherGotEntra && sttNoSplice && dualRailNoSplice &&
-              terraUsesInstanceUriAndModel && prewarmMatchedOwnConnection && caseInsensitiveAndDynamicOk,
-            $"v1.68 #179: AzureConnection instance URIs/model, prewarm connection isolation, target-matched auth, case-insensitivity, and dynamic CreateReader all pass (uris={instanceUrisOk}, priKey={primaryGotKey}, othEntra={otherGotEntra}, stt={sttNoSplice}, dual={dualRailNoSplice}, terra={terraUsesInstanceUriAndModel}, prewarm={prewarmMatchedOwnConnection}, ciDyn={caseInsensitiveAndDynamicOk})");
+              terraUsesInstanceUriAndModel && prewarmMatchedOwnConnection && crossResVisualSkipped && proxyPathGuardOk && caseInsensitiveAndDynamicOk,
+            $"v1.68 #179: AzureConnection instance URIs/model, prewarm isolation, cross-res visual skip, proxy base URL auth, case-insensitivity, and dynamic CreateReader pass (uris={instanceUrisOk}, priKey={primaryGotKey}, othEntra={otherGotEntra}, stt={sttNoSplice}, dual={dualRailNoSplice}, terra={terraUsesInstanceUriAndModel}, prewarm={prewarmMatchedOwnConnection}, xVis={crossResVisualSkipped}, proxy={proxyPathGuardOk}, ciDyn={caseInsensitiveAndDynamicOk})");
     }
 }
