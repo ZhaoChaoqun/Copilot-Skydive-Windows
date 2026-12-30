@@ -659,10 +659,13 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
                 model = candidate;
         }
 
-        // Single atomic lock: verify this setup generation is STILL current before updating model ID or _warmedSlots,
-        // preventing a late sibling slot or superseded warmup from writing stale state back after invalidation!
+        // Single atomic lock: reject superseded warmups FIRST, then verify setup generation is STILL current
+        // before updating model ID or _warmedSlots so late sibling/warmup responses can never mutate live state!
         lock (_gate)
         {
+            if (forWarmUp && (_warmUpFlight is not { } active || active.Id != warmUpFlightId))
+                return;
+
             bool isCurrentSetup = _setupTask is { } cur &&
                                   cur.Task.IsCompletedSuccessfully &&
                                   cur.Task.Result.SetupId == setupId;
@@ -687,8 +690,7 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
                 }
             }
 
-            if (slotToMarkWarmed is { } slot &&
-                (!forWarmUp || (_warmUpFlight is { } active && active.Id == warmUpFlightId)))
+            if (slotToMarkWarmed is { } slot)
             {
                 _warmedSlots.Add(slot);
             }
