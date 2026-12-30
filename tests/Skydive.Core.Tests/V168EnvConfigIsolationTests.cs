@@ -582,6 +582,50 @@ internal static class V168EnvConfigIsolationTests
             dynBodies.Count == 2 &&
             !dynBodies[1].Contains("resp_on_a", StringComparison.Ordinal);
 
+        // R4 P2 #1/#2:
+        //  (a) Visual KV warmup dedup/cooldown is scoped by target resource: warming identical frame on A (no prior formal turn)
+        //      then switching dynamically to B warms B freshly instead of hitting A's cooldown cache!
+        //  (b) Speculative turn freezes TargetUri at serialization time so flipping env A->B mid-flight still posts to A!
+        string dyn2Ep = "https://vis-a.cognitiveservices.azure.com";
+        var dyn2Conn = new AzureConnection(_ => ValueTask.FromResult("dyn2-token"),
+            k => k == SkydiveEnvConfig.AzureEndpointEnvVar ? dyn2Ep : null);
+        var dyn2WarmupHosts = new List<string>();
+        var specUriObserved = new TaskCompletionSource<Uri?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var dyn2Terra = new TerraResponsesClient(
+            dyn2Conn,
+            streamExecutorOverride: (req, _) =>
+            {
+                specUriObserved.TrySetResult(req.RequestUri);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"done\\n\"}\n\n" +
+                        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"spec_a\",\"status\":\"completed\"}}\n\n",
+                        System.Text.Encoding.UTF8,
+                        "text/event-stream")
+                });
+            },
+            kvWarmupExecutorOverride: (req, _) =>
+            {
+                dyn2WarmupHosts.Add(req.RequestUri!.Host);
+                return Task.FromResult(("{\"id\":\"vw2\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}", 200));
+            },
+            telemetry: NullTelemetrySink.Instance);
+        byte[] sameJpeg = [0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9];
+        TerraKvWarmupOutcome warmA = await dyn2Terra.PrewarmVisualKvCacheAsync(sameJpeg, frameHash: "same-hash", ct: CancellationToken.None);
+        dyn2Ep = "https://vis-b.cognitiveservices.azure.com";
+        TerraKvWarmupOutcome warmB = await dyn2Terra.PrewarmVisualKvCacheAsync(sameJpeg, frameHash: "same-hash", ct: CancellationToken.None);
+        bool visualKeyScopedByResource =
+            warmA == TerraKvWarmupOutcome.Warmed &&
+            warmB == TerraKvWarmupOutcome.Warmed &&
+            dyn2WarmupHosts.SequenceEqual(["vis-a.openai.azure.com", "vis-b.openai.azure.com"]);
+
+        // Start speculative on vis-b, immediately flip dyn2Ep to vis-c -> speculative MUST still hit vis-b!
+        Guid? specId = await dyn2Terra.StartSpeculativeResponseAsync(new ModelTurnRequest("sys", "go", []), utteranceId: "u_spec", attempt: null, ct: CancellationToken.None);
+        dyn2Ep = "https://vis-c.cognitiveservices.azure.com";
+        Uri? actualSpecUri = await specUriObserved.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        bool specFrozenToStartUri = specId.HasValue && actualSpecUri?.Host == "vis-b.openai.azure.com";
+
         // Non-Azure proxy base URL preserves api-key on canonical /openai/v1/responses while blocking sibling path /team-b!
         var proxyConn = new AzureConnection(
             _ => ValueTask.FromResult("proxy-entra-token"),
@@ -642,7 +686,8 @@ internal static class V168EnvConfigIsolationTests
 
         check(instanceUrisOk && primaryGotKey && otherGotEntra && sttNoSplice && dualRailNoSplice &&
               terraUsesInstanceUriAndModel && prewarmMatchedOwnConnection && crossResVisualSkipped &&
-              dynamicChainIsolated && proxyPathGuardOk && caseInsensitiveAndDynamicOk,
-            $"v1.68 #179: AzureConnection instance URIs/model, prewarm isolation, non-cancelling cross-res visual skip, dynamic chain isolation, proxy base URL auth, case-insensitivity, and dynamic CreateReader pass (uris={instanceUrisOk}, priKey={primaryGotKey}, othEntra={otherGotEntra}, stt={sttNoSplice}, dual={dualRailNoSplice}, terra={terraUsesInstanceUriAndModel}, prewarm={prewarmMatchedOwnConnection}, xVis={crossResVisualSkipped}, dynChain={dynamicChainIsolated}, proxy={proxyPathGuardOk}, ciDyn={caseInsensitiveAndDynamicOk})");
+              dynamicChainIsolated && visualKeyScopedByResource && specFrozenToStartUri &&
+              proxyPathGuardOk && caseInsensitiveAndDynamicOk,
+            $"v1.68 #179: AzureConnection instance URIs/model, prewarm isolation, non-cancelling cross-res visual skip, dynamic chain/key/spec isolation, proxy base URL auth, case-insensitivity, and dynamic CreateReader pass (uris={instanceUrisOk}, priKey={primaryGotKey}, othEntra={otherGotEntra}, stt={sttNoSplice}, dual={dualRailNoSplice}, terra={terraUsesInstanceUriAndModel}, prewarm={prewarmMatchedOwnConnection}, xVis={crossResVisualSkipped}, dynChain={dynamicChainIsolated}, visKey={visualKeyScopedByResource}, specFreeze={specFrozenToStartUri}, proxy={proxyPathGuardOk}, ciDyn={caseInsensitiveAndDynamicOk})");
     }
 }

@@ -708,14 +708,16 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
     private readonly record struct VisualKvWarmupScope(
         KvWarmupPrefixKey PrefixKey,
-        ulong ConversationStateVersion);
+        ulong ConversationStateVersion,
+        string TargetResourceKey);
 
     private readonly record struct VisualKvWarmupKey(
         KvWarmupPrefixKey PrefixKey,
         string? PreviousResponseId,
         ulong ConversationStateVersion,
         TerraImageDetail ImageDetail,
-        string FrameHash);
+        string FrameHash,
+        string TargetResourceKey);
 
     private readonly AzureConnection _connection;
     private readonly AzureConnection _prewarmConnection;
@@ -1938,18 +1940,23 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             maxOutputTokensOverride: KvWarmupMaxOutputTokens);
     }
 
-    private VisualKvWarmupKey CurrentVisualKvWarmupKeyLocked(string? instructions, string frameHash)
+    private static string CanonicalResponsesTargetKey(Uri uri) =>
+        SkydiveEnvConfig.NormalizeEndpointComparisonKey(uri.AbsoluteUri) ?? uri.AbsoluteUri.ToLowerInvariant();
+
+    private VisualKvWarmupKey CurrentVisualKvWarmupKeyLocked(string? instructions, string frameHash, Uri? targetUri = null)
     {
         string effectiveInstructions = string.IsNullOrEmpty(instructions) ? _currentInstructions : instructions;
         string? effectiveEffort = NormalizeReasoningEffort(_reasoningEffort ?? _options.DefaultReasoningEffort);
         KvWarmupPrefixKey prefix = BuildPrefixKey(effectiveInstructions, _window.PromptCacheKey, effectiveEffort);
         string? prevRespId = _options.EnableChaining && !_window.ChainInvalidated ? _window.PreviousResponseId : null;
+        string resourceKey = CanonicalResponsesTargetKey(targetUri ?? _prewarmConnection.ResponsesUri);
         return new VisualKvWarmupKey(
             prefix,
             prevRespId,
             _conversationStateVersion,
             _options.ImageDetail,
-            frameHash);
+            frameHash,
+            resourceKey);
     }
 
     public Task<TerraKvWarmupOutcome> PrewarmVisualKvCacheAsync(
@@ -2047,7 +2054,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 return TerraKvWarmupOutcome.SkippedDisabled;
             }
 
-            VisualKvWarmupKey visualKey = CurrentVisualKvWarmupKeyLocked(instructions, resolvedHash);
+            VisualKvWarmupKey visualKey = CurrentVisualKvWarmupKeyLocked(instructions, resolvedHash, visualWarmupUri);
             double now = _nowProvider();
             if (_visualKvWarmupLastWarmedAt.TryGetValue(visualKey, out double last) &&
                 dedupSeconds > 0.0 &&
@@ -2068,7 +2075,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             }
             else
             {
-                var scope = new VisualKvWarmupScope(visualKey.PrefixKey, visualKey.ConversationStateVersion);
+                var scope = new VisualKvWarmupScope(visualKey.PrefixKey, visualKey.ConversationStateVersion, visualKey.TargetResourceKey);
                 if (_visualKvWarmupLastAttempt is { } lastAttempt &&
                     lastAttempt.Scope == scope &&
                     minIntervalSeconds > 0.0 &&
@@ -2412,7 +2419,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             _visualKvWarmupLastWarmedAt.Remove(oldestKey);
         }
         // Only arm flicker cooldown upon completed visual warmup responses — NEVER on cancelled attempts (macOS PR #168).
-        _visualKvWarmupLastAttempt = (new VisualKvWarmupScope(key.PrefixKey, key.ConversationStateVersion), finishedAt);
+        _visualKvWarmupLastAttempt = (new VisualKvWarmupScope(key.PrefixKey, key.ConversationStateVersion, key.TargetResourceKey), finishedAt);
 
         // Visual KV warmup also warms Tier-1 instructions and the shared HTTP/2 socket.
         _kvWarmupLastWarmedAt[key.PrefixKey] = finishedAt;
@@ -3268,10 +3275,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             replacedSpecCts = DetachUnpromotedSpeculativeLocked(out rollbackCancels, out abortedUsages);
 
             // Strictly immutable snapshot of the formal conversation window — NEVER mutates _window!
+            // Freeze speculativeUri at serialization time so RunSpeculativeStreamAsync cannot send A's chain to B!
+            Uri speculativeUri = _connection.ResponsesUri;
             TerraConversationWindow snapshotWindow = _window.CloneSnapshot();
             if (snapshotWindow.PreviousResponseId is not null &&
                 snapshotWindow.PreviousResponseUri is { } prevSpecUri &&
-                !IsSameResponsesTarget(_connection.ResponsesUri, prevSpecUri))
+                !IsSameResponsesTarget(speculativeUri, prevSpecUri))
             {
                 snapshotWindow.InvalidateChain();
             }
@@ -3301,7 +3310,10 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 reasoningEffort,
                 specCts,
                 utteranceId,
-                attempt ?? new SpeculativeAttemptState());
+                attempt ?? new SpeculativeAttemptState())
+            {
+                TargetUri = speculativeUri
+            };
             _activeSpeculativeEntry = entry;
         }
 
@@ -3665,7 +3677,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         double startedAt = _nowProvider();
         try
         {
-            Uri turnUri = _connection.ResponsesUri;
+            Uri turnUri = entry.TargetUri ?? _connection.ResponsesUri;
             entry.TargetUri = turnUri;
             var authHeaders = await _connection.GetWebSocketAuthHeadersForTargetAsync(turnUri, linkedToken).ConfigureAwait(false);
             linkedToken.ThrowIfCancellationRequested();
