@@ -23,13 +23,13 @@ internal static class V175AsrDormancyKeepaliveWakeTests
         double zero = SkydiveEnvConfig.ResolveTranscriptionIdleDormancySeconds(_ => "0");
         double neg = SkydiveEnvConfig.ResolveTranscriptionIdleDormancySeconds(_ => "-10");
         double custom = SkydiveEnvConfig.ResolveTranscriptionIdleDormancySeconds(_ => "45.5");
-        double clamped = SkydiveEnvConfig.ResolveTranscriptionIdleDormancySeconds(_ => "9999999");
+        double clamped = SkydiveEnvConfig.ResolveTranscriptionIdleDormancySeconds(_ => "99999999");
         TimeSpan zeroTimeout = SkydiveEnvConfig.ResolveTranscriptionIdleDormancyTimeout(_ => "0");
         TimeSpan defaultTimeout = SkydiveEnvConfig.ResolveTranscriptionIdleDormancyTimeout(_ => null);
 
         using var defaultClient = new PersistentVoiceClient(() => new HandshakeVoiceSocket());
         check(def == 300.0 && invalid == 300.0 && nan == 300.0 && inf == 300.0 &&
-              zero == 0.0 && neg == 0.0 && custom == 45.5 && clamped == 86_400.0 &&
+              zero == 0.0 && neg == 0.0 && custom == 45.5 && clamped == 2_147_483.0 &&
               zeroTimeout == Timeout.InfiniteTimeSpan && defaultTimeout == TimeSpan.FromSeconds(300) &&
               defaultClient.IdleDormancyTimeout == TimeSpan.FromSeconds(300) &&
               defaultClient.KeepalivePingInterval == TimeSpan.FromSeconds(25),
@@ -228,13 +228,17 @@ internal static class V175AsrDormancyKeepaliveWakeTests
         ulong gen1 = client.CurrentConnectionGeneration;
 
         await WaitUntilAsync(() => client.ConnectionState == VoiceConnectionState.Hibernating);
+        // Codex R1 P1#1: DisconnectIfGenerationAsync(gen1) while ALREADY Hibernating MUST be a no-op (never turn Hibernating -> Disconnected)!
+        await client.DisconnectIfGenerationAsync(gen1);
+        bool dormantProtected = client.ConnectionState == VoiceConnectionState.Hibernating;
+
         bool woke = await client.WakeIfDormantAsync();
         await WaitUntilAsync(() => client.ConnectionState == VoiceConnectionState.Ready);
         ulong gen2 = client.CurrentConnectionGeneration;
 
-        // Disconnecting stale gen1 MUST be a no-op!
+        // Disconnecting stale gen1 while gen2 is Ready MUST be a no-op!
         await client.DisconnectIfGenerationAsync(gen1);
-        bool gen2Untouched = woke && gen2 > gen1 && client.ConnectionState == VoiceConnectionState.Ready;
+        bool gen2Untouched = dormantProtected && woke && gen2 > gen1 && client.ConnectionState == VoiceConnectionState.Ready;
 
         // Disconnecting matching gen2 cleanly closes it!
         await client.DisconnectIfGenerationAsync(gen2);

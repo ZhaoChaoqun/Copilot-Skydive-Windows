@@ -584,7 +584,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
             else
             {
                 Guid wakeId = Guid.NewGuid();
-                Task<bool> created = RunProactiveWakeAsync(wakeId, runCts.Token);
+                // Launch via Task.Run so _proactiveWake is published BEFORE RunProactiveWakeAsync executes
+                // and no _socketGate/event callback ever runs synchronously under _stateLock!
+                Task<bool> created = Task.Run(() => RunProactiveWakeAsync(wakeId, runCts.Token), CancellationToken.None);
                 _proactiveWake = (wakeId, created);
                 wakeTask = created;
             }
@@ -629,16 +631,12 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
         catch (Exception ex)
         {
-            // Transient proactive wake failure degrades silently back to Hibernating without tearing down voice.
+            // EnsureConnectedAsync already transitioned state cleanly inside _socketGate; never write
+            // Hibernating unguarded outside _socketGate where a concurrent speech onset may already be Connecting/Ready!
             _telemetry.RecordEvent("voice.proactive_wake_deferred", 0, new Dictionary<string, object?>
             {
                 ["error"] = ex.GetType().Name
             });
-            if (Volatile.Read(ref _stopped) == 0 && Volatile.Read(ref _disposed) == 0 &&
-                ConnectionState != VoiceConnectionState.Ready)
-            {
-                SetConnectionState(VoiceConnectionState.Hibernating);
-            }
             return false;
         }
         finally
@@ -3084,7 +3082,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             }
 
             IVoiceSocketAdapter socket = _socketFactory();
-            if (socket is ClientWebSocketAdapter cws)
+            if (KeepalivePingOverrideForTesting is null && socket is ClientWebSocketAdapter cws)
                 cws.ConfigureKeepAlive(KeepalivePingInterval, KeepalivePingTimeout);
             using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             handshakeCts.CancelAfter(HandshakeTimeout);
@@ -3158,16 +3156,20 @@ public sealed partial class PersistentVoiceClient : IDisposable
             if (Volatile.Read(ref _stopped) == 0 && !ct.IsCancellationRequested)
                 TranscriptionConnected?.Invoke(_speechModel, ActiveVadMode);
             TouchActivity();
+            // Capture socketToken and publish _receiveTask BEFORE arming dormancy/keepalive timers so an
+            // ultra-short timeout can never dispose socketCts before ReceiveLoopAsync reads socketCts.Token!
+            CancellationToken socketToken = socketCts.Token;
+            Task receiveTask = Task.Run(() => ReceiveLoopAsync(socket, generation, wsGeneration, socketToken), CancellationToken.None);
             lock (_stateLock)
             {
                 if (_socketGeneration == generation && _activeConnectionGeneration == wsGeneration &&
-                    ConnectionState == VoiceConnectionState.Ready)
+                    ReferenceEquals(_socket, socket) && ConnectionState == VoiceConnectionState.Ready)
                 {
+                    _receiveTask = receiveTask;
                     ScheduleSocketDormancyTimerLocked();
                     StartKeepalivePingLoopLocked(generation, wsGeneration);
                 }
             }
-            _receiveTask = Task.Run(() => ReceiveLoopAsync(socket, generation, wsGeneration, socketCts.Token), CancellationToken.None);
             return socket;
         }
         finally
@@ -4329,38 +4331,76 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             if (expectedSocketGeneration is { } expSock && _socketGeneration != expSock)
                 return;
+            // Codex R1 P1#1: Strictly require matching ACTIVE live generation (_activeConnectionGeneration == expConn && _socket != null)
+            // so a stale DisconnectIfGenerationAsync(gen1) while Hibernating or while gen2 is Connecting is a 100% no-op!
             if (expectedConnectionGeneration is { } expConn &&
-                _activeConnectionGeneration != expConn &&
-                _connectionGeneration != expConn)
+                (_activeConnectionGeneration != expConn || _socket is null))
             {
                 return;
             }
             if (requireIdle && !IsSocketIdleForDormancyLocked())
                 return;
 
-            CancelDirectDormancyTimerLocked();
-            CancelSocketDormancyTimerLocked();
-            CancelKeepalivePingLoopLocked();
-            CancelStallReconnectLocked(ref toCancel);
-            socketToClose = _socket;
-            socketCts = _socketCts;
-            receiveTask = _receiveTask;
-            _socket = null;
-            _socketCts = null;
-            _receiveTask = null;
-            detachedSocketGen = _socketGeneration;
-            _socketGeneration++;
-            _activeConnectionGeneration = null;
-            if (!requireIdle)
-            {
-                ClearCommitTrackingStateLocked(ref toCancel, ref stopDiscards, closeReason);
-                _serverVadSpeechActive = false;
-                _localAudioLoopSpeaking = false;
-                _localAudioLoopTrailingSilenceMs = 0.0;
-                _localAudioLoopUtteranceMetrics = null;
-                _lastSpeechStoppedMetrics = null;
-            }
+            DetachActiveSocketCoreLocked(
+                closeReason,
+                clearTracking: !requireIdle,
+                out socketToClose,
+                out socketCts,
+                out receiveTask,
+                out long genDetached,
+                ref toCancel,
+                ref stopDiscards);
+            detachedSocketGen = genDetached;
         }
+        await FinishDetachedSocketCloseAsync(
+            socketToClose, socketCts, receiveTask, detachedSocketGen,
+            finalState, requireIdle ? "IdleDormancy" : "Stopped", toCancel, stopDiscards).ConfigureAwait(false);
+    }
+
+    private void DetachActiveSocketCoreLocked(
+        SpeechDiscardReason closeReason,
+        bool clearTracking,
+        out IVoiceSocketAdapter? socketToClose,
+        out CancellationTokenSource? socketCts,
+        out Task? receiveTask,
+        out long detachedSocketGen,
+        ref List<CancellationTokenSource>? toCancel,
+        ref List<(string Uid, SpeechDiscardReason Reason)>? stopDiscards)
+    {
+        CancelDirectDormancyTimerLocked();
+        CancelSocketDormancyTimerLocked();
+        CancelKeepalivePingLoopLocked();
+        CancelStallReconnectLocked(ref toCancel);
+        socketToClose = _socket;
+        socketCts = _socketCts;
+        receiveTask = _receiveTask;
+        _socket = null;
+        _socketCts = null;
+        _receiveTask = null;
+        detachedSocketGen = _socketGeneration;
+        _socketGeneration++;
+        _activeConnectionGeneration = null;
+        if (clearTracking)
+        {
+            ClearCommitTrackingStateLocked(ref toCancel, ref stopDiscards, closeReason);
+            _serverVadSpeechActive = false;
+            _localAudioLoopSpeaking = false;
+            _localAudioLoopTrailingSilenceMs = 0.0;
+            _localAudioLoopUtteranceMetrics = null;
+            _lastSpeechStoppedMetrics = null;
+        }
+    }
+
+    private async Task FinishDetachedSocketCloseAsync(
+        IVoiceSocketAdapter? socketToClose,
+        CancellationTokenSource? socketCts,
+        Task? receiveTask,
+        long? detachedSocketGen,
+        VoiceConnectionState finalState,
+        string closeDescription,
+        List<CancellationTokenSource>? toCancel,
+        List<(string Uid, SpeechDiscardReason Reason)>? stopDiscards)
+    {
         CancelAllCts(toCancel);
         EmitDiscards(stopDiscards);
 
@@ -4376,7 +4416,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             {
                 await socketToClose.CloseAsync(
                     WebSocketCloseStatus.NormalClosure,
-                    requireIdle ? "IdleDormancy" : "Stopped",
+                    closeDescription,
                     closeTimeout.Token).ConfigureAwait(false);
             }
             catch { /* ignore close errors during shutdown */ }
@@ -6569,7 +6609,15 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 if (token.IsCancellationRequested || Volatile.Read(ref _stopped) != 0 || Volatile.Read(ref _disposed) != 0)
                     return;
 
-                bool shouldCloseNow = false;
+                // Codex R1 P1#2: Atomically verify CTS identity, generation, current timeout, monotonic elapsed,
+                // idle invariants, AND detach the socket inside ONE SINGLE _stateLock (zero two-lock TOCTOU!).
+                IVoiceSocketAdapter? socketToClose = null;
+                CancellationTokenSource? socketCts = null;
+                Task? receiveTask = null;
+                long? detachedSocketGen = null;
+                List<CancellationTokenSource>? toCancel = null;
+                List<(string Uid, SpeechDiscardReason Reason)>? stopDiscards = null;
+                bool detached = false;
                 lock (_stateLock)
                 {
                     if (!ReferenceEquals(_socketDormancyCts, cts) ||
@@ -6592,23 +6640,30 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         (Stopwatch.GetTimestamp() - Volatile.Read(ref _lastActivityMonoTimestamp)) / (double)Stopwatch.Frequency);
                     if (latestElapsedSec + 0.005 < currentTimeout.TotalSeconds || !IsSocketIdleForDormancyLocked())
                     {
-                        // Activity occurred or speech/commits are still active: re-arm one-shot timer for remaining window!
                         if (latestElapsedSec + 0.005 >= currentTimeout.TotalSeconds)
                             Volatile.Write(ref _lastActivityMonoTimestamp, Stopwatch.GetTimestamp());
                         ScheduleSocketDormancyTimerLocked();
                         return;
                     }
 
-                    shouldCloseNow = true;
+                    DetachActiveSocketCoreLocked(
+                        SpeechDiscardReason.Disconnected,
+                        clearTracking: false,
+                        out socketToClose,
+                        out socketCts,
+                        out receiveTask,
+                        out long genDetached,
+                        ref toCancel,
+                        ref stopDiscards);
+                    detachedSocketGen = genDetached;
+                    detached = true;
                 }
 
-                if (shouldCloseNow)
+                if (detached)
                 {
-                    await CloseAndDisposeActiveSocketAsync(
-                        VoiceConnectionState.Hibernating,
-                        expectedSocketGeneration: targetSocketGen,
-                        expectedConnectionGeneration: targetConnGen,
-                        requireIdle: true).ConfigureAwait(false);
+                    await FinishDetachedSocketCloseAsync(
+                        socketToClose, socketCts, receiveTask, detachedSocketGen,
+                        VoiceConnectionState.Hibernating, "IdleDormancy", toCancel, stopDiscards).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException)

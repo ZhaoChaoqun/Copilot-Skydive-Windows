@@ -1488,8 +1488,8 @@ public static class SkydiveEnvConfig
         {
             if (parsed <= 0.0)
                 return 0.0;
-            // Clamp to safe TimeSpan range (24 hours max) to prevent TimeSpan.FromSeconds overflow.
-            return Math.Min(parsed, 86_400.0);
+            // Clamp to Task.Delay(TimeSpan) representable range (~24.85 days) to prevent overflow.
+            return Math.Min(parsed, 2_147_483.0);
         }
         return null;
     }
