@@ -624,6 +624,83 @@ internal static class V169ResponseTerminalTests
                   awaitingCalls == 1,
                 $"v1.69 R2 (P1 #4): AwaitingAdoption hard stop is readable atomically and skips PostPromoteDeltas replay (live={liveMeta?.Outcome}, deltas={replayedDeltas}, calls={awaitingCalls})");
         }
+
+        // 8. Codex R2 P1 #2: SteeringInbox.RebindInFlightGeneration rebinds B without absorbing new pending C, and ACK clears only B!
+        {
+            var inbox = new SteeringInbox();
+            inbox.Enqueue(new SteeringInboxItem("uB", "Steer B"), SteeringFragment.Redirect, 1.0, () => true);
+            var deliveredB = inbox.Deliver(forGeneration: 10);
+            inbox.Enqueue(new SteeringInboxItem("uC", "Steer C"), SteeringFragment.Redirect, 2.0, () => true);
+            inbox.RebindInFlightGeneration(newGeneration: 11);
+            string? ackOld = inbox.Acknowledge(forGeneration: 10);
+            string? ackNew = inbox.Acknowledge(forGeneration: 11);
+            var deliveredC = inbox.Deliver(forGeneration: 12);
+            check(deliveredB.Count == 1 &&
+                  ackOld is null &&
+                  ackNew == "Steer B" &&
+                  deliveredC.Count == 1 &&
+                  deliveredC[0].Text == "Steer C",
+                "v1.69 R3 (P1 #2): SteeringInbox.RebindInFlightGeneration rebinds in-flight batch without absorbing new pending items");
+        }
+
+        // 9. Codex R2 P1 #3: Failed zero-action incomplete (DesktopControlEnabled=false, MaxStepsPerTurn=0) is strictly capped at 3 calls!
+        {
+            int failIncCalls = 0;
+            var failIncModel = new DelegateModelClient((req, onDelta, gen, ct) =>
+            {
+                failIncCalls++;
+                onDelta("press return\ndone\n");
+                return Task.FromResult(new ModelTurnOutcome(
+                    "press return\ndone\n",
+                    $"r_fi_{failIncCalls}",
+                    "incomplete",
+                    CompletedCleanly: false,
+                    ResponseGeneration: gen,
+                    TerminalMetadata: new ResponseTerminalMetadata(
+                        Outcome: ResponseOutcomeKind.OutputLimit,
+                        IncompleteReason: "max_output_tokens",
+                        UsagePresent: true,
+                        InputTokensPresent: true,
+                        OutputTokensPresent: true,
+                        InputTokens: 40,
+                        OutputTokens: 10)));
+            });
+            using var failIncSession = CreateSession(failIncModel, new FakeDesktop(), NullTelemetrySink.Instance, maxSteps: 0);
+            failIncSession.DesktopControlEnabled = false;
+            var rFailInc = await failIncSession.SubmitTurnAsync("Press enter", fromVoice: false);
+            check(!rFailInc.Completed &&
+                  rFailInc.StopReason == "incomplete_response" &&
+                  failIncCalls == 3,
+                $"v1.69 R3 (P1 #3): failed zero-action incomplete with unlimited MaxStepsPerTurn is strictly bounded to 3 calls (completed={rFailInc.Completed}, stop={rFailInc.StopReason}, calls={failIncCalls})");
+        }
+
+        // 10. Codex R2 P1 #4 & P2 #1: Stale AbortSpeculativePromotionAsync does NOT clear another generation's zero-action rollback!
+        {
+            var qStaleAbort = new ConcurrentQueue<Func<HttpRequestMessage, HttpResponseMessage>>();
+            qStaleAbort.Enqueue(_ => MakeSseResponse(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Thinking.\\n\"}\n\n" +
+                "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_keep_rb\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":30,\"output_tokens\":5}}}\n\n"));
+            using var tStale = CreateTerra(qStaleAbort, NullTelemetrySink.Instance);
+            var oKeep = await tStale.StreamTurnAsync(new ModelTurnRequest("sys", "keep", [], false), _ => { }, CancellationToken.None);
+            var staleMeta = await tStale.AbortSpeculativePromotionWithMetadataAsync(Guid.NewGuid(), responseGeneration: 99999);
+            bool stillRolledBack = tStale.RollbackUncommittedZeroActionGeneration(oKeep.ResponseGeneration);
+            check(staleMeta is null && stillRolledBack,
+                "v1.69 R3 (P2 #1): stale AbortSpeculativePromotionAsync is a no-op and preserves active zero-action rollback record");
+        }
+
+        // 11. Codex R2 P2 #2: Mixed content_filters entry with both results map AND direct sibling filtered category merges both!
+        {
+            var qMix = new ConcurrentQueue<Func<HttpRequestMessage, HttpResponseMessage>>();
+            qMix.Enqueue(_ => MakeSseResponse(
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_mix\",\"status\":\"completed\"," +
+                "\"content_filters\":[{\"results\":{\"jailbreak\":{\"filtered\":false,\"detected\":true}},\"violence\":{\"filtered\":true}}]," +
+                "\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"));
+            using var tMix = CreateTerra(qMix, NullTelemetrySink.Instance);
+            int mixDeltas = 0;
+            var oMix = await tMix.StreamTurnAsync(new ModelTurnRequest("sys", "mix", [], false), _ => mixDeltas++, CancellationToken.None);
+            check(oMix.TerminalMetadata?.Outcome == ResponseOutcomeKind.Filtered && mixDeltas == 0,
+                $"v1.69 R3 (P2 #2): mixed results + sibling category content_filters classifies Filtered with 0 deltas (outcome={oMix.TerminalMetadata?.Outcome}, deltas={mixDeltas})");
+        }
     }
 
     private sealed class PipedSseStream : Stream

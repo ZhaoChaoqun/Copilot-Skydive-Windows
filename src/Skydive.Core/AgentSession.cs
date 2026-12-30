@@ -2260,14 +2260,12 @@ public sealed partial class AgentSession : IDisposable
 
         if (rejectedPromoted && promotedSpeculative is not null)
         {
-            ResponseTerminalMetadata? rejectedLiveMeta =
-                promotedSpeculative.Snapshot.TerminalMetadata ??
-                _model.TryGetPromotedSpeculativeTerminalMetadata(
+            ResponseTerminalMetadata? abortedMeta = await _model
+                .AbortSpeculativePromotionWithMetadataAsync(
                     promotedSpeculative.Snapshot.Id,
-                    promotedSpeculative.Snapshot.ResponseGeneration);
-            await _model.AbortSpeculativePromotionAsync(
-                promotedSpeculative.Snapshot.Id,
-                promotedSpeculative.Snapshot.ResponseGeneration).ConfigureAwait(false);
+                    promotedSpeculative.Snapshot.ResponseGeneration)
+                .ConfigureAwait(false);
+            ResponseTerminalMetadata? rejectedLiveMeta = promotedSpeculative.Snapshot.TerminalMetadata ?? abortedMeta;
             if (rejectedOnlyForClearRevision)
             {
                 ClearPrefetchedFrame();
@@ -3146,12 +3144,17 @@ public sealed partial class AgentSession : IDisposable
                 var (reviewSummary, observedRevision) = stepPermit.ObserveReviewForStep();
 
                 ModelTurnRequest request;
+                string stepBaseUserText;
                 if (promotedStep is null && pendingRolledBackRetry is { } replayStep)
                 {
                     pendingRolledBackRetry = null;
                     handoff = replayStep.Handoff;
                     nextLivePictureTime = replayStep.LivePictureTime;
                     isContinuation = replayStep.IsContinuation;
+                    // Codex R2 P1 #2: Atomically rebind the already-in-flight steering batch to this retry's
+                    // freshly reserved stepGeneration without absorbing newly arrived pending steering items!
+                    lock (_turnControlGate)
+                        currentTurn.SteeringInbox.RebindInFlightGeneration(stepGeneration);
                     IReadOnlyList<FrameAttachment> replayImages = replayStep.Request.Images;
                     long? replayAccessRev = replayStep.ImagesAccessRevision;
                     if (replayImages.Count > 0 && !AreOutboundImagesAuthorized(replayImages, replayAccessRev))
@@ -3178,6 +3181,7 @@ public sealed partial class AgentSession : IDisposable
                     }
                     nextImages = [.. replayImages];
                     nextImagesAccessRevision = replayAccessRev;
+                    stepBaseUserText = replayStep.BaseUserText;
                     request = replayStep.Request with
                     {
                         Instructions = instructions,
@@ -3249,6 +3253,7 @@ public sealed partial class AgentSession : IDisposable
                         ? nextUserText
                         : $"{headerWithFrame}\n\n{nextUserText}";
 
+                    stepBaseUserText = framedUserText;
                     request = new ModelTurnRequest(
                         Instructions: instructions,
                         UserText: framedUserText,
@@ -3902,14 +3907,29 @@ public sealed partial class AgentSession : IDisposable
                             {
                                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || IsSteeringYieldRequested())
                                     break;
+                                if (_model.TryGetPromotedSpeculativeTerminalMetadata(snap.Id, snap.ResponseGeneration) is { IsHardSafetyOrZeroUsageStop: true } midHard)
+                                {
+                                    livePromotedMeta = midHard;
+                                    snapHardStop = true;
+                                    break;
+                                }
                                 HandleIncomingModelDelta(bufferedDelta);
                             }
-                            if (snap.BufferedDeltas.Count == 0 &&
+                            if (!snapHardStop &&
+                                snap.BufferedDeltas.Count == 0 &&
                                 !string.IsNullOrEmpty(snap.FullAssistantTextIfNoDeltas) &&
                                 IsCurrentTurn(currentTurn.Epoch, turnCt) &&
                                 !IsSteeringYieldRequested())
                             {
-                                HandleIncomingModelDelta(snap.FullAssistantTextIfNoDeltas);
+                                if (_model.TryGetPromotedSpeculativeTerminalMetadata(snap.Id, snap.ResponseGeneration) is { IsHardSafetyOrZeroUsageStop: true } midHard2)
+                                {
+                                    livePromotedMeta = midHard2;
+                                    snapHardStop = true;
+                                }
+                                else
+                                {
+                                    HandleIncomingModelDelta(snap.FullAssistantTextIfNoDeltas);
+                                }
                             }
                         }
 
@@ -4072,6 +4092,12 @@ public sealed partial class AgentSession : IDisposable
                         stepPictureFinished = true;
                         currentTurn.PhysicalInput?.FinishPicture(outcome.ResponseGeneration, committed: false);
                     }
+                    else if (handoff is not null)
+                    {
+                        // Codex R2 P1 #1: Picture presentation was cleared before running the batch so commands
+                        // never deadlocked on pending_presentation; restore the physical handoff fence on zero-action rollback!
+                        currentTurn.PhysicalInput?.RestoreRolledBackFence(handoff);
+                    }
                     if (!captureReplayPayload)
                     {
                         pendingRolledBackRetry = null;
@@ -4080,27 +4106,43 @@ public sealed partial class AgentSession : IDisposable
 
                     IReadOnlyList<FrameAttachment> replayImages = request.Images;
                     long? replayAccessRev = nextImagesAccessRevision;
-                    string replayUserText = request.UserText;
-                    if (promotedStep is not null && replayImages.Count == 0 && promotedInitialRetryImages.Length > 0)
+                    string baseText = stepBaseUserText;
+                    if (promotedStep is not null)
                     {
-                        replayImages = promotedInitialRetryImages;
-                        replayAccessRev = promotedInitialRetryAccessRev;
-                        if (!string.IsNullOrWhiteSpace(promotedInitialFrameSummary) &&
-                            !replayUserText.Contains(promotedInitialFrameSummary, StringComparison.Ordinal))
+                        // Codex R2 P1 #6: Preserve the exact speculative header (with consumed one-shot interrupted-action
+                        // / visual / memory notices) + full verified Final prompt + promoted frame & access revision!
+                        if (!string.IsNullOrWhiteSpace(promotedStep.SpeculativeHeaderWithFrame))
+                            baseText = $"{promotedStep.SpeculativeHeaderWithFrame}\n\n{effectivePrompt}";
+                        else if (!string.IsNullOrWhiteSpace(promotedInitialFrameSummary) &&
+                                 !baseText.Contains(promotedInitialFrameSummary, StringComparison.Ordinal))
+                            baseText = $"{promotedInitialFrameSummary}\n\n{baseText}";
+                        if (replayImages.Count == 0 && promotedInitialRetryImages.Length > 0)
                         {
-                            replayUserText = $"{promotedInitialFrameSummary}\n\n{replayUserText}";
+                            replayImages = promotedInitialRetryImages;
+                            replayAccessRev = promotedInitialRetryAccessRev;
                         }
                     }
-                    if (!string.IsNullOrWhiteSpace(appendSuffix))
-                        replayUserText = $"{replayUserText}\n\n{appendSuffix}";
+                    string replayUserText = string.IsNullOrWhiteSpace(appendSuffix)
+                        ? baseText
+                        : $"{baseText}\n\n{appendSuffix}";
 
                     pendingRolledBackRetry = new RolledBackRetryStepPayload(
                         Request: request with { UserText = replayUserText, Images = replayImages },
+                        BaseUserText: baseText,
                         ImagesAccessRevision: replayAccessRev,
                         Handoff: handoff,
                         LivePictureTime: nextLivePictureTime,
                         IsContinuation: request.IsContinuation);
                     return true;
+                }
+
+                async Task DrainLiveOverlaysBeforeIncompleteSettlementAsync()
+                {
+                    lock (overlayChainGate)
+                        liveOverlayChainAborted = true;
+                    CancelActiveStreamingInkPreviewIfAny();
+                    _overlayProjector.CancelAllStreamingInkTextsSafe();
+                    try { await liveOverlayChain.ConfigureAwait(false); } catch { }
                 }
 
                 // PR #179: Unified hard safety / native refusal / explicit 0/0 incomplete cutoff gate.
@@ -4241,6 +4283,7 @@ public sealed partial class AgentSession : IDisposable
                 {
                     if (outcome.IsIncomplete)
                     {
+                        await DrainLiveOverlaysBeforeIncompleteSettlementAsync().ConfigureAwait(false);
                         bool anyStreamedOverlayOk = streamedOverlayResults.Values.Any(static t => t.IsCompletedSuccessfully && t.Result.Ok);
                         if (anyStreamedOverlayOk || !TryRollbackZeroActionIncompleteAndCaptureRetry(null, captureReplayPayload: false))
                             _ = CommitStepHistoryAndPicture();
@@ -4321,6 +4364,7 @@ public sealed partial class AgentSession : IDisposable
                 {
                     if (outcome.IsIncomplete)
                     {
+                        await DrainLiveOverlaysBeforeIncompleteSettlementAsync().ConfigureAwait(false);
                         bool anyStreamedOverlayOk = streamedOverlayResults.Values.Any(static t => t.IsCompletedSuccessfully && t.Result.Ok);
                         if (anyStreamedOverlayOk || !TryRollbackZeroActionIncompleteAndCaptureRetry(null, captureReplayPayload: false))
                             _ = CommitStepHistoryAndPicture();
@@ -4512,6 +4556,18 @@ public sealed partial class AgentSession : IDisposable
                         totalToolExecMs: totalToolExecMs,
                         turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                 }
+
+                    // Codex R2 P1 #1: Clear physical picture presentation barrier BEFORE entering command batch
+                    // execution so interactive commands in a non-hard incomplete response never spin on pending_presentation!
+                    if (outcome.IsIncomplete && !stepPictureFinished)
+                    {
+                        stepPictureFinished = true;
+                        if (currentTurn.PhysicalInput?.FinishPicture(outcome.ResponseGeneration, committed: true) == false)
+                        {
+                            _overlayProjector.CancelAllStreamingInkTextsSafe();
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        }
+                    }
 
                 // Execute parsed commands serially in FIFO order.
                 var executedCommands = new List<WireCommand>(parsedCommands.Count);
@@ -7003,88 +7059,169 @@ public sealed partial class AgentSession : IDisposable
 
                 if (shouldYieldBeforeTerminal)
                 {
-                    if (isZeroActionIncomplete)
+                    if (outcome.IsIncomplete)
                     {
-                        if (!TryRollbackZeroActionIncompleteAndCaptureRetry(null, captureReplayPayload: false))
+                        // Codex R2 P1 #8: Drain in-flight liveOverlayChain BEFORE settling zero-action vs committed history!
+                        await DrainLiveOverlaysBeforeIncompleteSettlementAsync().ConfigureAwait(false);
+                        if (streamedOverlayResults.Values.Any(static t => t.IsCompletedSuccessfully && t.Result.Ok))
+                            stepHadPartialOrUnknownSideEffect = true;
+                        bool stillZeroAction = effectiveCompletedCommandCount == 0 && !stepHadPartialOrUnknownSideEffect;
+                        if (!stillZeroAction || !TryRollbackZeroActionIncompleteAndCaptureRetry(null, captureReplayPayload: false))
                             _ = CommitStepHistoryAndPicture();
                     }
                     await PrepareSteeringYieldContinuationAsync(parsedCommands, steeringYieldCommandIndex).ConfigureAwait(false);
                     continue;
                 }
 
-                if (isZeroActionIncomplete && !anyFailed && !batchTruncated)
+                if (isZeroActionIncomplete)
                 {
-                    // Zero-action response.incomplete containing only say/done/hangup/prose MUST NOT complete cleanly;
-                    // roll back uncommitted generation, release held inputs, and retry boundedly or fail closed!
-                    bool rolledBackMetaIncomplete = TryRollbackZeroActionIncompleteAndCaptureRetry(
-                        "[INCOMPLETE_RESPONSE] Your previous response was truncated before completing. Continue from the current screen.");
-                    if (!rolledBackMetaIncomplete)
-                    {
-                        if (!CommitStepHistoryAndPicture())
-                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                    }
+                    // Codex R2 P1 #3 & #9: ALL zero-action incomplete branches (meta-only say/done/hangup AND
+                    // failed/blocked command batches) share the bounded 2-retry no-progress counter and honor
+                    // late-arriving steering atomically under _turnControlGate before stopping!
+                    bool canRetryZeroActionBatch = step + 1 < maxSteps && ++consecutiveIncompleteProseSteps <= 2;
 
-                    bool metaHeldFailed = false;
-                    if (_desktop.HeldInputs.Count > 0)
+                    if (!anyFailed && !batchTruncated)
                     {
-                        await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
-                        lastKnownInputTick = _desktop.GetLastInputTick();
-                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
-                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                        metaHeldFailed = _desktop.HeldInputs.Count > 0;
-                    }
-
-                    if (!metaHeldFailed && step + 1 < maxSteps && ++consecutiveIncompleteProseSteps <= 2)
-                    {
-                        if (liveSayEmittedInStep && IsCurrentTurn(currentTurn.Epoch, turnCt))
-                            EmitSay(string.Empty);
-                        FinalizeIncompleteNarration(turnContinuing: true);
-                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
-                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                        if (IsSteeringYieldRequested())
+                        bool rolledBackMetaIncomplete = TryRollbackZeroActionIncompleteAndCaptureRetry(
+                            "[INCOMPLETE_RESPONSE] Your previous response was truncated before completing. Continue from the current screen.");
+                        if (!rolledBackMetaIncomplete)
                         {
-                            pendingRolledBackRetry = null;
+                            if (!CommitStepHistoryAndPicture())
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        }
+
+                        bool metaHeldFailed = false;
+                        if (_desktop.HeldInputs.Count > 0)
+                        {
+                            await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                            lastKnownInputTick = _desktop.GetLastInputTick();
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                            metaHeldFailed = _desktop.HeldInputs.Count > 0;
+                        }
+
+                        if (!metaHeldFailed && canRetryZeroActionBatch)
+                        {
+                            if (liveSayEmittedInStep && IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                EmitSay(string.Empty);
+                            FinalizeIncompleteNarration(turnContinuing: true);
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                            if (IsSteeringYieldRequested())
+                            {
+                                pendingRolledBackRetry = null;
+                                consecutiveIncompleteProseSteps = 0;
+                                await PrepareSteeringYieldContinuationAsync(parsedCommands, steeringYieldCommandIndex).ConfigureAwait(false);
+                                continue;
+                            }
+                            if (!rolledBackMetaIncomplete)
+                            {
+                                nextUserText = "[INCOMPLETE_RESPONSE] Your previous response was truncated before completing. Continue from the current screen.";
+                                nextImages = [];
+                                nextImagesAccessRevision = null;
+                                isContinuation = true;
+                            }
+                            continue;
+                        }
+
+                        pendingRolledBackRetry = null;
+                        bool yieldBeforeMetaStop;
+                        lock (_turnControlGate)
+                        {
+                            yieldBeforeMetaStop = !metaHeldFailed &&
+                                                  (currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending);
+                            if (!yieldBeforeMetaStop)
+                                currentTurn.AcceptingSteering = false;
+                        }
+                        if (yieldBeforeMetaStop)
+                        {
+                            FinalizeIncompleteNarration(turnContinuing: true);
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                             consecutiveIncompleteProseSteps = 0;
                             await PrepareSteeringYieldContinuationAsync(parsedCommands, steeringYieldCommandIndex).ConfigureAwait(false);
                             continue;
                         }
-                        if (!rolledBackMetaIncomplete)
-                        {
-                            nextUserText = "[INCOMPLETE_RESPONSE] Your previous response was truncated before completing. Continue from the current screen.";
-                            nextImages = [];
-                            nextImagesAccessRevision = null;
-                            isContinuation = true;
-                        }
-                        continue;
+
+                        FinalizeIncompleteNarration(turnContinuing: false);
+                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        string metaIncompleteNotice = metaHeldFailed
+                            ? string.Empty
+                            : ResponseSafetyHelper.IncompleteResponseNoticeZh;
+                        if (!string.IsNullOrEmpty(metaIncompleteNotice))
+                            EmitSay(metaIncompleteNotice);
+                        else if (liveSayEmittedInStep)
+                            EmitSay(string.Empty);
+                        return CompleteTurn(
+                            currentTurn,
+                            completed: false,
+                            budgetExhausted: false,
+                            finalSay: metaIncompleteNotice,
+                            stepsExecuted: stepsExecuted,
+                            totalToolCalls: totalToolCalls,
+                            stopReason: metaHeldFailed ? "held_input_release_failed" : "incomplete_response",
+                            totalCaptureMs: totalCaptureMs,
+                            firstTtfbMs: firstTtfbMs,
+                            totalToolExecMs: totalToolExecMs,
+                            turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                     }
 
-                    pendingRolledBackRetry = null;
-                    FinalizeIncompleteNarration(turnContinuing: false);
-                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
-                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                    string metaIncompleteNotice = metaHeldFailed
-                        ? string.Empty
-                        : ResponseSafetyHelper.IncompleteResponseNoticeZh;
-                    if (!string.IsNullOrEmpty(metaIncompleteNotice))
-                        EmitSay(metaIncompleteNotice);
-                    else if (liveSayEmittedInStep)
-                        EmitSay(string.Empty);
-                    return CompleteTurn(
-                        currentTurn,
-                        completed: false,
-                        budgetExhausted: false,
-                        finalSay: metaIncompleteNotice,
-                        stepsExecuted: stepsExecuted,
-                        totalToolCalls: totalToolCalls,
-                        stopReason: metaHeldFailed ? "held_input_release_failed" : "incomplete_response",
-                        totalCaptureMs: totalCaptureMs,
-                        firstTtfbMs: firstTtfbMs,
-                        totalToolExecMs: totalToolExecMs,
-                        turnDoneMs: turnStopwatch.ElapsedMilliseconds);
-                }
+                    // Failed/blocked zero-action incomplete batch:
+                    if (!canRetryZeroActionBatch && step + 1 < maxSteps)
+                    {
+                        // Retry cap exhausted while still within step budget: roll back, release held keys, honor late steering, or fail closed!
+                        _ = TryRollbackZeroActionIncompleteAndCaptureRetry(null, captureReplayPayload: false);
+                        bool failZeroHeldFailed = false;
+                        if (_desktop.HeldInputs.Count > 0)
+                        {
+                            await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                            lastKnownInputTick = _desktop.GetLastInputTick();
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                            failZeroHeldFailed = _desktop.HeldInputs.Count > 0;
+                        }
+                        bool yieldBeforeFailedZeroStop;
+                        lock (_turnControlGate)
+                        {
+                            yieldBeforeFailedZeroStop = !failZeroHeldFailed &&
+                                                        (currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending);
+                            if (!yieldBeforeFailedZeroStop)
+                                currentTurn.AcceptingSteering = false;
+                        }
+                        if (yieldBeforeFailedZeroStop)
+                        {
+                            FinalizeIncompleteNarration(turnContinuing: true);
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                            consecutiveIncompleteProseSteps = 0;
+                            await PrepareSteeringYieldContinuationAsync(parsedCommands, steeringYieldCommandIndex).ConfigureAwait(false);
+                            continue;
+                        }
+                        FinalizeIncompleteNarration(turnContinuing: false);
+                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        string failedZeroNotice = failZeroHeldFailed
+                            ? string.Empty
+                            : ResponseSafetyHelper.IncompleteResponseNoticeZh;
+                        if (!string.IsNullOrEmpty(failedZeroNotice))
+                            EmitSay(failedZeroNotice);
+                        else if (liveSayEmittedInStep)
+                            EmitSay(string.Empty);
+                        return CompleteTurn(
+                            currentTurn,
+                            completed: false,
+                            budgetExhausted: false,
+                            finalSay: failedZeroNotice,
+                            stepsExecuted: stepsExecuted,
+                            totalToolCalls: totalToolCalls,
+                            stopReason: failZeroHeldFailed ? "held_input_release_failed" : "incomplete_response",
+                            totalCaptureMs: totalCaptureMs,
+                            firstTtfbMs: firstTtfbMs,
+                            totalToolExecMs: totalToolExecMs,
+                            turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                    }
 
-                if (isZeroActionIncomplete)
-                {
                     rolledBackZeroActionBatch = TryRollbackZeroActionIncompleteAndCaptureRetry(null);
                     if (!rolledBackZeroActionBatch)
                     {
@@ -7731,7 +7868,7 @@ public sealed partial class AgentSession : IDisposable
                     {
                         Request = rolledBatchReplay.Request with
                         {
-                            UserText = $"{rolledBatchReplay.Request.UserText}\n\n{nextUserText}",
+                            UserText = $"{rolledBatchReplay.BaseUserText}\n\n{nextUserText}",
                             Images = mergedImages
                         },
                         ImagesAccessRevision = mergedAccessRev,
@@ -7801,16 +7938,38 @@ public sealed partial class AgentSession : IDisposable
                 includeVoiceAdmissionRules: false,
                 replyActionOrder: _replyActionOrder);
 
+            // Codex R2 P2 #3: If the final step rolled back zero-action, carry its merged prompt & still-authorized
+            // images into the budget summary so the model never loses the rolled-back user goal/context!
+            string summaryContextText = nextUserText;
+            IReadOnlyList<FrameAttachment> summaryImages = nextImages;
+            long? summaryImagesAccessRev = nextImagesAccessRevision;
+            if (pendingRolledBackRetry is { } budgetRollbackPayload)
+            {
+                pendingRolledBackRetry = null;
+                summaryContextText = budgetRollbackPayload.Request.UserText;
+                if (budgetRollbackPayload.Request.Images.Count > 0 &&
+                    AreOutboundImagesAuthorized(budgetRollbackPayload.Request.Images, budgetRollbackPayload.ImagesAccessRevision))
+                {
+                    summaryImages = budgetRollbackPayload.Request.Images;
+                    summaryImagesAccessRev = budgetRollbackPayload.ImagesAccessRevision;
+                }
+                else
+                {
+                    summaryImages = Array.Empty<FrameAttachment>();
+                    summaryImagesAccessRev = null;
+                }
+            }
+
             string summaryUserPrompt =
-                $"{nextUserText}\n\n[BUDGET_EXHAUSTED] Maximum step budget ({maxSteps}) reached. Do NOT emit any desktop, screen, overlay, memory, or recall tools. Summarize what was done and what remains using only `say` and `done`.";
+                $"{summaryContextText}\n\n[BUDGET_EXHAUSTED] Maximum step budget ({maxSteps}) reached. Do NOT emit any desktop, screen, overlay, memory, or recall tools. Summarize what was done and what remains using only `say` and `done`.";
 
             var summaryRequest = new ModelTurnRequest(
                 Instructions: summaryInstructions,
                 UserText: summaryUserPrompt,
-                Images: nextImages,
+                Images: summaryImages,
                 IsContinuation: true);
 
-            if (!AreOutboundImagesAuthorized(summaryRequest.Images, nextImagesAccessRevision))
+            if (!AreOutboundImagesAuthorized(summaryRequest.Images, summaryImagesAccessRev))
             {
                 const string permMsg = "屏幕访问已关闭，已暂停验证。";
                 EmitSay(permMsg);
@@ -9267,6 +9426,7 @@ public sealed partial class AgentSession : IDisposable
 
     private sealed record RolledBackRetryStepPayload(
         ModelTurnRequest Request,
+        string BaseUserText,
         long? ImagesAccessRevision,
         PhysicalYieldFence? Handoff,
         double? LivePictureTime,

@@ -914,6 +914,17 @@ public interface IAgentModelClient
     ResponseTerminalMetadata? TryGetPromotedSpeculativeTerminalMetadata(Guid id, ulong? expectedGeneration = null) => null;
 
     /// <summary>
+    /// Atomically aborts an unadopted speculative promotion AND returns any terminal metadata already settled
+    /// for that matching <paramref name="id"/>/<paramref name="responseGeneration"/> inside the same lock (PR #179 R3).
+    /// </summary>
+    async Task<ResponseTerminalMetadata?> AbortSpeculativePromotionWithMetadataAsync(Guid id, ulong? responseGeneration = null)
+    {
+        ResponseTerminalMetadata? meta = TryGetPromotedSpeculativeTerminalMetadata(id, responseGeneration);
+        await AbortSpeculativePromotionAsync(id, responseGeneration).ConfigureAwait(false);
+        return meta;
+    }
+
+    /// <summary>
     /// Rolls back a non-hard incomplete generation confirmed to have executed zero effective actions so
     /// uncommitted <c>[user, assistant]</c> items never poison subsequent turns (macOS PR #179 Round-2 P1).
     /// Returns <see langword="true"/> when the exact matching generation was rolled back.

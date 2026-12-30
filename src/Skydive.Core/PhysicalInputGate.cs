@@ -288,6 +288,22 @@ public sealed class PhysicalInputGate
         }
     }
 
+    internal void RestoreRolledBackFence(PhysicalYieldFence old)
+    {
+        lock (_gate)
+        {
+            _fence = _fence is not { } newer ? old : newer with
+            {
+                Since = old.Since,
+                Scope = old.Scope > newer.Scope ? old.Scope : newer.Scope,
+                ResumeAfter = Math.Max(old.ResumeAfter, newer.ResumeAfter),
+                Reason = old.Scope > newer.Scope
+                    ? (!string.IsNullOrEmpty(old.Reason) ? old.Reason : newer.Reason)
+                    : newer.Reason
+            };
+        }
+    }
+
     internal bool FinishPicture(ulong? generation, bool committed)
     {
         lock (_gate)

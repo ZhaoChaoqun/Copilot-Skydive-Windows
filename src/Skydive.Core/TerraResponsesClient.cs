@@ -3624,25 +3624,45 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     /// </summary>
     public Task AbortSpeculativePromotionAsync(Guid id, ulong? responseGeneration = null)
     {
+        _ = AbortSpeculativePromotionCore(id, responseGeneration);
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task<ResponseTerminalMetadata?> AbortSpeculativePromotionWithMetadataAsync(Guid id, ulong? responseGeneration = null) =>
+        Task.FromResult(AbortSpeculativePromotionCore(id, responseGeneration));
+
+    private ResponseTerminalMetadata? AbortSpeculativePromotionCore(Guid id, ulong? responseGeneration)
+    {
         CancellationTokenSource? unpromotedCancel = null;
         List<CancellationTokenSource>? rollbackCancels = null;
         PromotedSpeculativeRollbackSnapshot? aborted = null;
         SpeculativeEntry? leakedPromoted = null;
+        ResponseTerminalMetadata? capturedTerminalMeta = null;
         lock (_turnGate)
         {
-            _uncommittedZeroActionRollback = null;
             if (_activeSpeculativeEntry is { } unpromoted && unpromoted.Id == id)
             {
+                capturedTerminalMeta = unpromoted.TerminalMetadata;
                 unpromoted.IsDiscarded = true;
                 _activeSpeculativeEntry = null;
                 unpromotedCancel = unpromoted.Cts;
             }
+            if (_promotedEntries.TryGetValue(id, out var livePromoted) &&
+                (!responseGeneration.HasValue || livePromoted.PromotedGeneration == responseGeneration.Value))
+            {
+                capturedTerminalMeta ??= livePromoted.TerminalMetadata;
+            }
             aborted = _promotedAdoptionGate.AbortAdoption(responseGeneration, id);
             if (aborted is not null)
+            {
+                _uncommittedZeroActionRollback = null;
                 RestorePromotedSpeculativeRollbackLocked(aborted, ref rollbackCancels);
+            }
             // Always clean up _promotedEntries even if a hard-stop during AwaitingAdoption already rolled back _window!
             if (aborted is not null && _promotedEntries.Remove(id, out var residual))
             {
+                capturedTerminalMeta ??= residual.TerminalMetadata;
                 leakedPromoted = residual;
                 _ = residual.Attempt.CancelAndQueryDispatched();
                 rollbackCancels ??= [];
@@ -3658,7 +3678,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         leakedPromoted?.CompletionTcs.TrySetCanceled();
         if (aborted?.CompletedUsage is { } usage)
             EmitSpeculativeUsage(usage, aborted.ReasoningEffort, aborted.RetainedImagesAfterCommit, promoted: false);
-        return Task.CompletedTask;
+        return capturedTerminalMeta;
     }
 
     public async Task<ModelTurnOutcome> AwaitPromotedSpeculativeResponseAsync(
@@ -3673,7 +3693,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
         // Strictly drain PostPromoteDeltas in FIFO order BEFORE installing LiveDeltaCallback inside the same
         // _turnGate acquisition so the SSE thread and caller thread NEVER invoke onTextDelta concurrently or out of order.
-        // If a hard safety/zero-usage stop already settled during AwaitingAdoption, skip ALL delta replay immediately!
+        // Re-check hard safety/zero-usage stop before EVERY delta so a mid-replay terminal hard stop halts immediately!
         while (true)
         {
             string[]? queuedBatch = null;
@@ -3701,15 +3721,15 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 }
                 else
                 {
+                    SpeculativeEntry liveEntry = entry;
                     entry.LiveDeltaCallback = delta =>
                     {
-                        if (expectedGeneration is { } gen)
+                        lock (_turnGate)
                         {
-                            lock (_turnGate)
-                            {
-                                if (_activeStreamGeneration != gen)
-                                    return;
-                            }
+                            if (expectedGeneration is { } gen && _activeStreamGeneration != gen)
+                                return;
+                            if (liveEntry.TerminalMetadata?.IsHardSafetyOrZeroUsageStop == true)
+                                return;
                         }
                         onTextDelta(delta);
                     };
@@ -3717,19 +3737,26 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 }
             }
 
+            bool hardStoppedMidBatch = false;
             foreach (string delta in queuedBatch)
             {
                 ct.ThrowIfCancellationRequested();
-                if (expectedGeneration is { } gen)
+                lock (_turnGate)
                 {
-                    lock (_turnGate)
+                    if (expectedGeneration is { } gen && _activeStreamGeneration != gen)
+                        throw new OperationCanceledException(ct);
+                    if (entry.TerminalMetadata?.IsHardSafetyOrZeroUsageStop == true)
                     {
-                        if (_activeStreamGeneration != gen)
-                            throw new OperationCanceledException(ct);
+                        entry.PostPromoteDeltas.Clear();
+                        hardStoppedMidBatch = true;
                     }
                 }
+                if (hardStoppedMidBatch)
+                    break;
                 onTextDelta(delta);
             }
+            if (hardStoppedMidBatch)
+                break;
         }
 
         using var reg = ct.Register(() =>
@@ -3775,7 +3802,6 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
         lock (_turnGate)
         {
-            _uncommittedZeroActionRollback = null;
             if (_activeSpeculativeEntry is { } unpromoted && unpromoted.Id == id)
             {
                 unpromoted.IsDiscarded = true;
@@ -3786,11 +3812,13 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             {
                 // PR #111 Round-1 P1: If still awaiting formal adoption, atomically restore pre-promote snapshot
                 // and clear HasAwaitingRollback so CompactAfterCompletedTurnAsync is never permanently blocked!
+                _uncommittedZeroActionRollback = null;
                 abortedAwaiting = awaitingRb;
                 RestorePromotedSpeculativeRollbackLocked(awaitingRb, ref rollbackCancels);
             }
             else if (_activePromotedSpeculativeId == id)
             {
+                _uncommittedZeroActionRollback = null;
                 if (_window.HasPendingTurn)
                     rollbackStats = RollbackPendingTurnLocked();
                 _activeStreamGeneration = NextGeneration();
@@ -3805,6 +3833,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             }
             else if (_promotedEntries.Remove(id, out var orphan))
             {
+                if (_uncommittedZeroActionRollback is { } rec && rec.Generation == orphan.PromotedGeneration)
+                    _uncommittedZeroActionRollback = null;
                 removedPromoted = orphan;
                 toCancel = orphan.Cts;
             }
@@ -5700,32 +5730,39 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             var filtered = new List<string>();
             var detected = new List<string>();
 
-            void ParseCategoryMap(JsonElement map)
+            var filteredSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var detectedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void ParseCategoryMap(JsonElement map, bool skipKnownWrappers)
             {
                 if (map.ValueKind != JsonValueKind.Object)
                     return;
                 foreach (var prop in map.EnumerateObject())
                 {
+                    if (skipKnownWrappers &&
+                        prop.Name is "content_filter_results" or "content_filter_result" or "results")
+                    {
+                        continue;
+                    }
                     if (prop.Value.ValueKind != JsonValueKind.Object)
                         continue;
                     bool isFiltered = (prop.Value.TryGetProperty("filtered", out var fProp) && fProp.ValueKind == JsonValueKind.True) ||
                                       (prop.Value.TryGetProperty("blocked", out var bProp) && bProp.ValueKind == JsonValueKind.True);
                     bool isDetected = prop.Value.TryGetProperty("detected", out var dProp) && dProp.ValueKind == JsonValueKind.True;
-                    if (isFiltered)
+                    if (isFiltered && filteredSet.Add(prop.Name))
                         filtered.Add(prop.Name);
-                    if (isDetected)
+                    if (isDetected && detectedSet.Add(prop.Name))
                         detected.Add(prop.Name);
                 }
             }
 
             if (entry.TryGetProperty("content_filter_results", out var cfr))
-                ParseCategoryMap(cfr);
-            else if (entry.TryGetProperty("content_filter_result", out var cfrSingle))
-                ParseCategoryMap(cfrSingle);
-            else if (entry.TryGetProperty("results", out var cfrResults))
-                ParseCategoryMap(cfrResults);
-            else
-                ParseCategoryMap(entry);
+                ParseCategoryMap(cfr, skipKnownWrappers: false);
+            if (entry.TryGetProperty("content_filter_result", out var cfrSingle))
+                ParseCategoryMap(cfrSingle, skipKnownWrappers: false);
+            if (entry.TryGetProperty("results", out var cfrResults))
+                ParseCategoryMap(cfrResults, skipKnownWrappers: false);
+            ParseCategoryMap(entry, skipKnownWrappers: true);
 
             if (!blocked.HasValue && string.IsNullOrWhiteSpace(sourceType) && filtered.Count == 0 && detected.Count == 0)
                 return null;

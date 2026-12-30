@@ -101,6 +101,7 @@ public sealed partial class AgentSession
         public string? PeekedVisualSummary { get; set; }
         public string? PeekedUserClearedNotice { get; set; }
         public long PeekedUserClearedNoticeRevision { get; set; }
+        public string? SpeculativeHeaderWithFrame { get; set; }
         public SpeculativeLaunchStatus LaunchStatus { get; set; } = SpeculativeLaunchStatus.Launching;
         public Guid? HandleId { get; set; }
         public string? FailureReason { get; set; }
@@ -124,7 +125,8 @@ public sealed partial class AgentSession
         long ExpectedDesktopClearRevision = 0,
         DecisionPlan? Decision = null,
         long? FrameScreenAccessRevision = null,
-        bool ReusedWarmedScreenshot = false)
+        bool ReusedWarmedScreenshot = false,
+        string? SpeculativeHeaderWithFrame = null)
     {
         public string Trigger => Decision is null ? SpeculativeTriggerSourceTag : DecisionTrigger;
     }
@@ -3256,6 +3258,7 @@ public sealed partial class AgentSession
             pending.PeekedVisualSummary = peekedVisual;
             pending.PeekedUserClearedNotice = peekedClearNotice;
             pending.PeekedUserClearedNoticeRevision = peekedClearRev;
+            pending.SpeculativeHeaderWithFrame = specHeaderWithFrame;
 
             var specRequest = new ModelTurnRequest(
                 Instructions: instructions,
@@ -3636,18 +3639,18 @@ public sealed partial class AgentSession
                 return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: contextDrifted, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: verifyEpoch, ownedPromotionTaskId: promotionTaskId).ConfigureAwait(false);
             }
 
-            // PR #111 + PR #179: Fail-closed post-await context re-verification AFTER PromoteSpeculativeResponseAsync
-            // BEFORE confirming formal adoption; if hard safety/zero-usage stop already settled during AwaitingAdoption,
-            // abort promotion and stop cleanly WITHOUT falling back to a duplicate formal POST!
+            // PR #111 + PR #179 R3: Fail-closed post-await context re-verification AFTER PromoteSpeculativeResponseAsync
+            // BEFORE confirming formal adoption; atomically abort AND read terminal metadata under the SAME lock so a hard
+            // stop settling in the window can NEVER fall through to a duplicate formal POST!
             if (VerifySpeculativeContextInvariants(resolved) is { } postPromoteContextMiss)
             {
                 bool dispatched = resolved.Attempt.CancelAndQueryDispatched() ||
                                   snapshot.ReceivedResponseCreated ||
                                   snapshot.IsCompleted;
-                ResponseTerminalMetadata? liveTermMeta =
-                    snapshot.TerminalMetadata ??
-                    _model.TryGetPromotedSpeculativeTerminalMetadata(handleId, snapshot.ResponseGeneration);
-                await _model.AbortSpeculativePromotionAsync(handleId, snapshot.ResponseGeneration).ConfigureAwait(false);
+                ResponseTerminalMetadata? abortedMeta = await _model
+                    .AbortSpeculativePromotionWithMetadataAsync(handleId, snapshot.ResponseGeneration)
+                    .ConfigureAwait(false);
+                ResponseTerminalMetadata? liveTermMeta = snapshot.TerminalMetadata ?? abortedMeta;
                 resolvedHandleIdForCleanup = null;
                 promotedGenerationForCleanup = null;
                 RecordSpeculativeMiss(postPromoteContextMiss, effectiveUid, dispatched, resolved.TurnEpoch,
@@ -3685,7 +3688,8 @@ public sealed partial class AgentSession
                 ExpectedDesktopClearRevision: resolved.DesktopClearRevision,
                 Decision: resolved.Decision,
                 FrameScreenAccessRevision: resolved.FrameScreenAccessRevision,
-                ReusedWarmedScreenshot: resolved.ReusedWarmedScreenshot);
+                ReusedWarmedScreenshot: resolved.ReusedWarmedScreenshot,
+                SpeculativeHeaderWithFrame: resolved.SpeculativeHeaderWithFrame);
 
             // Ownership transfers into SubmitTurnCoreAsync (which unconditionally aborts if rejected before adoption).
             resolvedHandleIdForCleanup = null;
@@ -3722,9 +3726,6 @@ public sealed partial class AgentSession
         {
             voiceSessionLive = _voiceSessionActive;
             voiceMutedLive = _voiceMuted;
-            // Ban further Early-Planner re-dispatch on this chain without breaking future utterances.
-            _cloudDecision?.Reset();
-            _decisionOnset = null;
 
             string? liveUid = _activeVoiceTelemetryUtteranceId ?? _activeUtteranceId;
             bool hasActiveIdleSpeech = _voiceSessionActive && (_voiceUtteranceActive || _awaitingVoiceUtteranceFinal);
@@ -3732,27 +3733,40 @@ public sealed partial class AgentSession
             bool matchesThisUtterance = !string.IsNullOrEmpty(effectiveUid) &&
                                         !string.IsNullOrEmpty(liveUid) &&
                                         string.Equals(liveUid, effectiveUid, StringComparison.Ordinal);
-            if (matchesThisUtterance || !hasActiveIdleSpeech)
-            {
-                _voiceUtteranceActive = false;
-                _awaitingVoiceUtteranceFinal = false;
-                _activeUtteranceId = null;
-                _activeVoiceTelemetryUtteranceId = null;
-                _transcriptBuffer = string.Empty;
-                watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
-            }
-            else
-            {
-                preserveNewerActiveVoice = true;
-            }
 
             lock (_turnControlGate)
             {
-                // Codex R1 P1 #5: Rebind any newer unresolved PTT/busy speech onsets bound to this promotionTaskId
-                // to the current idle TurnEpoch so clearing promotion state never orphans newer utterance B!
                 long currentEpoch = TurnEpoch;
                 lock (_speculativeGate)
                 {
+                    bool ownsPromotionNow = _speculativePromotionTaskId == promotionTaskId && currentEpoch == resolved.TurnEpoch;
+                    if (ownsPromotionNow)
+                    {
+                        // Ban further Early-Planner re-dispatch on this chain only while still owning this promotion/epoch.
+                        _cloudDecision?.Reset();
+                        _decisionOnset = null;
+                        // Codex R2 P1 #7: Clear promotion ownership atomically inside the EXACT SAME lock as PTT/busy rebinding
+                        // so no new speech onset can slip between rebinding and finally { ReleasePromotionState(); }!
+                        _isPromotingSpeculative = false;
+                        _speculativePromotionCts = null;
+                    }
+
+                    if (matchesThisUtterance || !hasActiveIdleSpeech)
+                    {
+                        _voiceUtteranceActive = false;
+                        _awaitingVoiceUtteranceFinal = false;
+                        _activeUtteranceId = null;
+                        _activeVoiceTelemetryUtteranceId = null;
+                        _transcriptBuffer = string.Empty;
+                        watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
+                    }
+                    else
+                    {
+                        preserveNewerActiveVoice = true;
+                    }
+
+                    // Codex R1 P1 #5: Rebind any newer unresolved PTT/busy speech onsets bound to this promotionTaskId
+                    // to the current idle TurnEpoch so clearing promotion state never orphans newer utterance B!
                     foreach (var (uid, entry) in _pendingBargeIns)
                     {
                         if (!string.IsNullOrEmpty(effectiveUid) && string.Equals(uid, effectiveUid, StringComparison.Ordinal))

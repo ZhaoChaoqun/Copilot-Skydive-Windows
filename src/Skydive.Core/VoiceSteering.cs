@@ -288,6 +288,16 @@ public sealed class SteeringInbox
     }
 
     /// <summary>
+    /// Rebinds the already-in-flight steering batch to <paramref name="newGeneration"/> when a rolled-back
+    /// zero-action incomplete step replays the same request, without absorbing newly arrived pending items.
+    /// </summary>
+    public void RebindInFlightGeneration(ulong? newGeneration)
+    {
+        if (_inFlight.Count > 0)
+            InFlightGeneration = newGeneration;
+    }
+
+    /// <summary>
     /// Acknowledges <see cref="InFlight"/> steering strictly when <paramref name="forGeneration"/>
     /// matches <see cref="InFlightGeneration"/> (rejecting untagged <c>null</c> acks when versioned).
     /// </summary>
