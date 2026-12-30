@@ -4316,7 +4316,9 @@ public sealed partial class AgentSession : IDisposable
                         fallbackExpectedPid: keyboardTarget?.ProcessId ?? pendingSubmitTarget?.ProcessId,
                         fallbackExpectedWindowHandle: verifiedSearchTargetHwnd != 0
                             ? verifiedSearchTargetHwnd
-                            : (keyboardTarget?.WindowHandle ?? pendingSubmitTarget?.WindowHandle ?? 0)).ConfigureAwait(false);
+                            : (keyboardTarget?.WindowHandle ?? pendingSubmitTarget?.WindowHandle ?? 0),
+                        isVerifiedSearchTarget: verifiedSearchTargetHwnd != 0,
+                        allowPendingSearchSelfHeal: revokedSearchRecoveryCandidate is not null).ConfigureAwait(false);
                     if (preStepInterrupted)
                     {
                         if (!turnCt.IsCancellationRequested &&
@@ -5324,9 +5326,49 @@ public sealed partial class AgentSession : IDisposable
                                                 expectedPreflightPid > 0 ? expectedPreflightPid : null,
                                                 expectedPreflightHwnd != 0 ? expectedPreflightHwnd : null) is { } preflightObs)
                                         {
+                                            if (preflightObs.Disposition == FocusDisposition.InteractiveOrSensitive &&
+                                                FocusDispositionClassifier.IsInteractiveOrSensitiveSystemProcess(preflightObs.RawFrontmost.ProcessName))
+                                            {
+                                                _telemetry.RecordEvent("keyboard.target_guard_blocked", currentTurn.TurnId, new Dictionary<string, object?>
+                                                {
+                                                    ["step"] = step + 1,
+                                                    ["gate"] = "preflight",
+                                                    ["command"] = cmd.ToolName,
+                                                    ["reason"] = "sensitive_overlay_active",
+                                                    ["focus_disposition"] = preflightObs.Disposition.ToWireValue(),
+                                                    ["observed_pid"] = preflightObs.RawFrontmost.Pid,
+                                                    ["observed_process"] = preflightObs.RawFrontmost.ProcessName
+                                                });
+                                                RevokeKeyboardFocus("sensitive_overlay_active", KeyboardDeliveryState.NotStarted);
+                                                revokedFocusForCurrentCommand = true;
+                                                result = ToolExecutionResult.Failure("input.keyboard_target_changed",
+                                                    "Sensitive or interactive system overlay is active. Keyboard input was blocked.");
+                                                break;
+                                            }
                                             if (preflightObs.Disposition is FocusDisposition.PassiveOverlay or FocusDisposition.Unknown ||
                                                 preflightObs.RawFrontmost.Pid <= 0)
                                             {
+                                                // Codex R1 P1 #1: Without a concrete trusted original HWND, NEVER wait and
+                                                // confirm an arbitrary window B as a keyboard target — fail closed immediately!
+                                                if (expectedPreflightHwnd == 0)
+                                                {
+                                                    _telemetry.RecordEvent("keyboard.target_guard_blocked", currentTurn.TurnId, new Dictionary<string, object?>
+                                                    {
+                                                        ["step"] = step + 1,
+                                                        ["gate"] = "preflight",
+                                                        ["command"] = cmd.ToolName,
+                                                        ["reason"] = "unconfirmed_target_ownership",
+                                                        ["focus_disposition"] = preflightObs.Disposition.ToWireValue(),
+                                                        ["observed_pid"] = preflightObs.RawFrontmost.Pid,
+                                                        ["observed_process"] = preflightObs.RawFrontmost.ProcessName
+                                                    });
+                                                    RevokeKeyboardFocus("unconfirmed_target_ownership", KeyboardDeliveryState.NotStarted);
+                                                    revokedFocusForCurrentCommand = true;
+                                                    result = ToolExecutionResult.Failure("input.keyboard_target_changed",
+                                                        "Keyboard target ownership could not be confirmed. Inspect the fresh screen before continuing.");
+                                                    break;
+                                                }
+
                                                 var (confirmed, finalObs) = await _waitController.WaitForTransientOverlayClearIfNeededAsync(
                                                     expectedPreflightPid,
                                                     expectedPreflightHwnd,
@@ -5374,25 +5416,6 @@ public sealed partial class AgentSession : IDisposable
                                                             : "Keyboard target could not be confirmed after transient overlay. Inspect the fresh screen before continuing.");
                                                     break;
                                                 }
-                                            }
-                                            else if (preflightObs.Disposition == FocusDisposition.InteractiveOrSensitive &&
-                                                     FocusDispositionClassifier.IsInteractiveOrSensitiveSystemProcess(preflightObs.RawFrontmost.ProcessName))
-                                            {
-                                                _telemetry.RecordEvent("keyboard.target_guard_blocked", currentTurn.TurnId, new Dictionary<string, object?>
-                                                {
-                                                    ["step"] = step + 1,
-                                                    ["gate"] = "preflight",
-                                                    ["command"] = cmd.ToolName,
-                                                    ["reason"] = "sensitive_overlay_active",
-                                                    ["focus_disposition"] = preflightObs.Disposition.ToWireValue(),
-                                                    ["observed_pid"] = preflightObs.RawFrontmost.Pid,
-                                                    ["observed_process"] = preflightObs.RawFrontmost.ProcessName
-                                                });
-                                                RevokeKeyboardFocus("sensitive_overlay_active", KeyboardDeliveryState.NotStarted);
-                                                revokedFocusForCurrentCommand = true;
-                                                result = ToolExecutionResult.Failure("input.keyboard_target_changed",
-                                                    "Sensitive or interactive system overlay is active. Keyboard input was blocked.");
-                                                break;
                                             }
                                         }
                                     }

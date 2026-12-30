@@ -866,17 +866,40 @@ public sealed class AdaptiveWaitController
     /// <summary>
     /// Positively verifies that <paramref name="obs"/> confirms live non-overlay focus on
     /// <c>(expectedPid, expectedWindowHandle)</c> (or any real non-overlay external app when <c>expectedPid &lt;= 0</c>).
+    /// Rejects contradictory/unavailable evidence and unconditionally rejects sensitive OS overlays unless
+    /// <paramref name="allowVerifiedSearchPanel"/> is explicitly authorized for the exact verified Search HWND.
     /// </summary>
-    public static bool IsFocusConfirmed(int expectedPid, nint expectedWindowHandle, ForegroundFocusObservation obs)
+    public static bool IsFocusConfirmed(
+        int expectedPid,
+        nint expectedWindowHandle,
+        ForegroundFocusObservation obs,
+        bool allowVerifiedSearchPanel = false)
     {
-        if (obs.RawFrontmost.Pid <= 0 || obs.Disposition == FocusDisposition.Unknown)
+        if (obs.RawFrontmost.Pid <= 0 ||
+            obs.Disposition == FocusDisposition.Unknown ||
+            obs.Disposition == FocusDisposition.PassiveOverlay ||
+            obs.Evidence.ContradictoryEvidence ||
+            !obs.Evidence.EvidenceAvailable)
+        {
             return false;
+        }
+
+        bool isVerifiedSearchException =
+            allowVerifiedSearchPanel &&
+            expectedWindowHandle != 0 &&
+            obs.RawFrontmost.WindowHandle == expectedWindowHandle &&
+            FocusDispositionClassifier.IsSearchOverlayProcess(obs.RawFrontmost.ProcessName);
+
+        if (!isVerifiedSearchException &&
+            (FocusDispositionClassifier.IsInteractiveOrSensitiveSystemProcess(obs.RawFrontmost.ProcessName) ||
+             FocusDispositionClassifier.IsPassiveOverlayCandidate(obs.RawFrontmost.ProcessName, obs.RawFrontmost.WindowClassName)))
+        {
+            return false;
+        }
 
         if (expectedPid > 0)
         {
             if (obs.RawFrontmost.Pid != expectedPid)
-                return false;
-            if (obs.Disposition == FocusDisposition.PassiveOverlay)
                 return false;
             if (expectedWindowHandle != 0)
             {
@@ -889,16 +912,15 @@ public sealed class AdaptiveWaitController
         if (expectedWindowHandle != 0 && obs.RawFrontmost.WindowHandle != expectedWindowHandle)
             return false;
 
-        return obs.Disposition != FocusDisposition.PassiveOverlay &&
-               !FocusDispositionClassifier.IsPassiveOverlayCandidate(obs.RawFrontmost.ProcessName, obs.RawFrontmost.WindowClassName) &&
-               !FocusDispositionClassifier.IsInteractiveOrSensitiveSystemProcess(obs.RawFrontmost.ProcessName);
+        return true;
     }
 
     /// <summary>
     /// Shared bounded, monotonic-deadline, epoch-/steering-/physical-input-aware transient overlay re-verifier
     /// (macOS PR #142): fails closed in 0ms on <see cref="FocusDisposition.InteractiveOrSensitive"/> mismatch,
     /// polls briefly only while <see cref="FocusDisposition.PassiveOverlay"/> or <see cref="FocusDisposition.Unknown"/>
-    /// flickers, and resumes ONLY after positively confirming expected focus. Zero idle polling, zero UIA.
+    /// flickers, re-checks absolute deadline &amp; abort conditions AFTER every probe, and resumes ONLY after
+    /// positively confirming expected focus. Zero idle polling, zero UIA.
     /// </summary>
     public async Task<(bool Confirmed, ForegroundFocusObservation FinalObservation)> WaitForTransientOverlayClearIfNeededAsync(
         int expectedPid,
@@ -906,33 +928,35 @@ public sealed class AdaptiveWaitController
         ForegroundFocusObservation initialObservation,
         long epoch,
         CancellationToken ct,
-        Func<bool>? shouldAbort = null)
+        Func<bool>? shouldAbort = null,
+        bool allowVerifiedSearchPanel = false)
     {
-        if (IsFocusConfirmed(expectedPid, expectedWindowHandle, initialObservation))
+        if (IsFocusConfirmed(expectedPid, expectedWindowHandle, initialObservation, allowVerifiedSearchPanel))
             return (true, initialObservation);
 
         bool IsImmediateMismatch(ForegroundFocusObservation obs)
         {
-            if (expectedPid > 0)
-            {
-                if (obs.Disposition == FocusDisposition.InteractiveOrSensitive)
-                {
-                    if (obs.RawFrontmost.Pid != expectedPid)
-                        return true;
-                    if (expectedWindowHandle != 0 &&
-                        obs.RawFrontmost.WindowHandle != 0 &&
-                        obs.RawFrontmost.WindowHandle != expectedWindowHandle)
-                        return true;
-                }
-            }
-            else if (obs.RawFrontmost.Pid > 0 &&
-                     (FocusDispositionClassifier.IsInteractiveOrSensitiveSystemProcess(obs.RawFrontmost.ProcessName) ||
-                      (expectedWindowHandle != 0 &&
-                       obs.Disposition == FocusDisposition.InteractiveOrSensitive &&
-                       obs.RawFrontmost.WindowHandle != 0 &&
-                       obs.RawFrontmost.WindowHandle != expectedWindowHandle)))
+            bool isVerifiedSearchException =
+                allowVerifiedSearchPanel &&
+                expectedWindowHandle != 0 &&
+                obs.RawFrontmost.WindowHandle == expectedWindowHandle &&
+                FocusDispositionClassifier.IsSearchOverlayProcess(obs.RawFrontmost.ProcessName);
+
+            if (!isVerifiedSearchException &&
+                obs.RawFrontmost.Pid > 0 &&
+                FocusDispositionClassifier.IsInteractiveOrSensitiveSystemProcess(obs.RawFrontmost.ProcessName))
             {
                 return true;
+            }
+
+            if (obs.Disposition == FocusDisposition.InteractiveOrSensitive)
+            {
+                if (expectedPid > 0 && obs.RawFrontmost.Pid != expectedPid)
+                    return true;
+                if (expectedWindowHandle != 0 &&
+                    obs.RawFrontmost.WindowHandle != 0 &&
+                    obs.RawFrontmost.WindowHandle != expectedWindowHandle)
+                    return true;
             }
             return false;
         }
@@ -969,6 +993,10 @@ public sealed class AdaptiveWaitController
                 return (false, latest);
             }
 
+            // Re-check absolute monotonic deadline after wake BEFORE probing!
+            if (Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds > timeoutMs)
+                return (false, latest);
+
             ForegroundFocusObservation? observed = _desktop.ObserveLiveForegroundFocus(
                 expectedPid > 0 ? expectedPid : null,
                 expectedWindowHandle != 0 ? expectedWindowHandle : null);
@@ -976,7 +1004,17 @@ public sealed class AdaptiveWaitController
                 return (false, latest);
 
             latest = observed.Value;
-            if (IsFocusConfirmed(expectedPid, expectedWindowHandle, latest))
+
+            // Re-check abort conditions and absolute monotonic deadline AFTER probe completion!
+            if (ct.IsCancellationRequested ||
+                _epochCoordinator.CurrentEpoch != epoch ||
+                (shouldAbort?.Invoke() == true) ||
+                Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds > timeoutMs)
+            {
+                return (false, latest);
+            }
+
+            if (IsFocusConfirmed(expectedPid, expectedWindowHandle, latest, allowVerifiedSearchPanel))
                 return (true, latest);
             if (IsImmediateMismatch(latest))
                 return (false, latest);
@@ -1032,7 +1070,9 @@ public sealed class AdaptiveWaitController
         CancellationToken ct,
         Func<bool>? shouldAbort = null,
         int? fallbackExpectedPid = null,
-        nint fallbackExpectedWindowHandle = 0)
+        nint fallbackExpectedWindowHandle = 0,
+        bool isVerifiedSearchTarget = false,
+        bool allowPendingSearchSelfHeal = false)
     {
         bool isRapidPress = PressPacingProfile.IsRapidUnmodifiedPress(command.Action, heldInputs);
         if (!isRapidPress)
@@ -1063,9 +1103,15 @@ public sealed class AdaptiveWaitController
         if (state.ConsecutiveRapidPressCount == 0)
         {
             bool allowVerifiedSearchPanel =
+                isVerifiedSearchTarget &&
                 fallbackExpectedWindowHandle != 0 &&
-                focusObs.RawFrontmost.WindowHandle == fallbackExpectedWindowHandle;
-            if (!allowVerifiedSearchPanel &&
+                focusObs.RawFrontmost.WindowHandle == fallbackExpectedWindowHandle &&
+                FocusDispositionClassifier.IsSearchOverlayProcess(focusObs.RawFrontmost.ProcessName);
+            bool deferSearchToSelfHeal =
+                allowPendingSearchSelfHeal &&
+                FocusDispositionClassifier.IsSearchOverlayProcess(focusObs.RawFrontmost.ProcessName);
+
+            if (!allowVerifiedSearchPanel && !deferSearchToSelfHeal &&
                 focusObs.RawFrontmost.Pid > 0 &&
                 FocusDispositionClassifier.IsInteractiveOrSensitiveSystemProcess(focusObs.RawFrontmost.ProcessName))
             {
@@ -1081,16 +1127,16 @@ public sealed class AdaptiveWaitController
             if (focusObs.RawFrontmost.Pid <= 0 ||
                 focusObs.Disposition is FocusDisposition.PassiveOverlay or FocusDisposition.Unknown)
             {
-                int recoveryPid = probePid > 0
-                    ? probePid
-                    : (_desktop.ActiveExternalProcessId is > 0 and var liveExtPid ? liveExtPid : 0);
+                // NEVER synthesize recoveryPid from live ActiveExternalProcessId (which could bind a newly popped
+                // IME/overlay!). Use ONLY trusted probePid/probeHwnd, and enforce sensitive-process rejection!
                 var (confirmed, finalObs) = await WaitForTransientOverlayClearIfNeededAsync(
-                    recoveryPid,
+                    probePid,
                     probeHwnd,
                     focusObs,
                     epoch,
                     ct,
-                    shouldAbort).ConfigureAwait(false);
+                    shouldAbort,
+                    allowVerifiedSearchPanel: isVerifiedSearchTarget).ConfigureAwait(false);
                 if (ct.IsCancellationRequested || _epochCoordinator.CurrentEpoch != epoch || (shouldAbort?.Invoke() == true))
                     return (null, true);
                 focusObs = finalObs;
@@ -1147,7 +1193,8 @@ public sealed class AdaptiveWaitController
                     focusObs,
                     epoch,
                     ct,
-                    shouldAbort).ConfigureAwait(false);
+                    shouldAbort,
+                    allowVerifiedSearchPanel: isVerifiedSearchTarget).ConfigureAwait(false);
                 if (ct.IsCancellationRequested || _epochCoordinator.CurrentEpoch != epoch || (shouldAbort?.Invoke() == true))
                     return (null, true);
                 if (!confirmed)
@@ -1249,9 +1296,32 @@ public sealed class AdaptiveWaitController
 
         int remainingRapid = RapidPressBurstWatchdog.CountLeadingRapidUnmodifiedPresses(
             batchCommands, currentIndex + 1, heldInputs);
-        nint postHwnd = _desktop.TryCaptureLiveFocus(out var postFocus) ? postFocus.WindowHandle : 0;
+        int postPid;
+        nint postHwnd;
+        if (_desktop.ObserveLiveForegroundFocus(state.Watchdog.InitialPid, state.Watchdog.InitialWindowHandle) is { } postObs)
+        {
+            // Defer transient PassiveOverlay / Unknown post-step flickers to the next step's mandatory
+            // PrepareRapidPressPreStepAsync re-verification instead of prematurely aborting the burst,
+            // while still aborting immediately on InteractiveOrSensitive app/window switches!
+            if (postObs.RawFrontmost.Pid <= 0 ||
+                postObs.Disposition is FocusDisposition.PassiveOverlay or FocusDisposition.Unknown)
+            {
+                postPid = state.Watchdog.InitialPid;
+                postHwnd = state.Watchdog.InitialWindowHandle;
+            }
+            else
+            {
+                postPid = postObs.RawFrontmost.Pid;
+                postHwnd = postObs.RawFrontmost.WindowHandle;
+            }
+        }
+        else
+        {
+            postPid = _desktop.ActiveExternalProcessId;
+            postHwnd = _desktop.TryCaptureLiveFocus(out var postFocus) ? postFocus.WindowHandle : 0;
+        }
         return state.Watchdog.RecordExecutedStep(
-            currentPid: _desktop.ActiveExternalProcessId,
+            currentPid: postPid,
             reading: SampleWatchdogThumbnail(),
             stepStartedAtSeconds: stepStartedAtSeconds,
             nowSeconds: StreamThumbnailBuffer.MonotonicNowSeconds(),

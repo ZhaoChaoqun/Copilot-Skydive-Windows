@@ -218,8 +218,17 @@ public sealed class ExternalAppTracker : IDisposable
             _ = GetWindowThreadProcessId(remembered.Hwnd, out int currentPid);
             if (currentPid == remembered.Pid && TryDescribeWindow(remembered.Hwnd, out var refreshed))
             {
+                // Only refresh _lastExternal if it STILL points to the same remembered instance (never overwriting
+                // a concurrent newer foreground B or mutating _lastEmittedExternalPid!).
                 lock (_gate)
-                    _ = RecordTrackedWindowLocked(refreshed, trackFocusGeneration: false);
+                {
+                    if (ReferenceEquals(_lastExternal, remembered) &&
+                        !FocusDispositionClassifier.IsNonRecordableSystemOverlay(refreshed.App))
+                    {
+                        _lastExternal = new TrackedWindow(
+                            refreshed.Hwnd, refreshed.Pid, refreshed.App, refreshed.Title, refreshed.Bounds);
+                    }
+                }
                 return refreshed;
             }
         }

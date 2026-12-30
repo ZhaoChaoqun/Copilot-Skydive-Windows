@@ -174,6 +174,14 @@ public static class FocusDispositionClassifier
         return normalized.Length > 0 && InteractiveOrSensitiveSystemProcesses.Contains(normalized);
     }
 
+    public static bool IsSearchOverlayProcess(string? processName)
+    {
+        string normalized = NormalizeProcessName(processName);
+        return normalized.Equals("SearchHost", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Equals("SearchApp", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Equals("SearchUI", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static bool IsPassiveOverlayCandidateProcess(string? processName)
     {
         string normalized = NormalizeProcessName(processName);
@@ -208,25 +216,26 @@ public static class FocusDispositionClassifier
         if (candidate.Pid <= 0 || candidate.WindowHandle == 0)
             return FocusDisposition.Unknown;
 
+        // Known sensitive/interactive OS prompts & IME ALWAYS fail closed as InteractiveOrSensitive.
         if (IsInteractiveOrSensitiveSystemProcess(candidate.ProcessName))
             return FocusDisposition.InteractiveOrSensitive;
+
+        // For all non-sensitive windows, missing or contradictory Win32 evidence (e.g. mid-probe foreground
+        // flip) MUST yield Unknown — never overridden by CandidateIsInteractive == true!
+        if (evidence.ContradictoryEvidence || !evidence.EvidenceAvailable)
+            return FocusDisposition.Unknown;
 
         if (evidence.CandidateIsInteractive == true)
             return FocusDisposition.InteractiveOrSensitive;
 
         if (IsPassiveOverlayCandidate(candidate.ProcessName, candidate.WindowClassName))
         {
-            if (evidence.ContradictoryEvidence || !evidence.EvidenceAvailable)
-                return FocusDisposition.Unknown;
             if (evidence.CandidateIsInteractive == false && evidence.OriginalWindowUnchanged == true)
                 return FocusDisposition.PassiveOverlay;
             if (evidence.OriginalWindowUnchanged == false)
                 return FocusDisposition.InteractiveOrSensitive;
             return FocusDisposition.Unknown;
         }
-
-        if (evidence.ContradictoryEvidence)
-            return FocusDisposition.Unknown;
 
         return FocusDisposition.InteractiveOrSensitive;
     }

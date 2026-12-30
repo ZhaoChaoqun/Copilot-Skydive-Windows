@@ -54,12 +54,20 @@ internal static class V164FocusDispositionAndOverlayTests
             !FocusDispositionClassifier.IsNonRecordableSystemOverlay("Notepad") &&
             FocusDispositionClassifier.IsNonRecordableSystemOverlay("ShellExperienceHost");
 
-        // 3. Invalid PID / HWND or contradictory normal app -> Unknown
+        // 3. Invalid PID / HWND or contradictory normal app (even with CandidateIsInteractive=true!) -> Unknown
+        var interactiveContradictory = new FocusOverlayEvidence(EvidenceAvailable: true, CandidateIsInteractive: true, OriginalWindowUnchanged: true, ContradictoryEvidence: true);
+        var normalFlippedObs = new ForegroundFocusObservation(
+            new FocusAppIdentity(100, "Notepad", "Notepad", 0x1001),
+            FocusDispositionClassifier.Classify(new FocusAppIdentity(100, "Notepad", "Notepad", 0x1001), interactiveContradictory),
+            interactiveContradictory,
+            ExpectedAppWindowHandle: 0x1001);
         bool unknownMatrixOk =
             FocusDispositionClassifier.Classify(new FocusAppIdentity(0, "Notepad", "Notepad", 0x1001), passiveEvidence) == FocusDisposition.Unknown &&
             FocusDispositionClassifier.Classify(new FocusAppIdentity(-1, "Notepad", "Notepad", 0x1001), passiveEvidence) == FocusDisposition.Unknown &&
             FocusDispositionClassifier.Classify(new FocusAppIdentity(100, "Notepad", "Notepad", 0), passiveEvidence) == FocusDisposition.Unknown &&
-            FocusDispositionClassifier.Classify(new FocusAppIdentity(100, "Notepad", "Notepad", 0x1001), contradictoryEvidence) == FocusDisposition.Unknown;
+            FocusDispositionClassifier.Classify(new FocusAppIdentity(100, "Notepad", "Notepad", 0x1001), contradictoryEvidence) == FocusDisposition.Unknown &&
+            normalFlippedObs.Disposition == FocusDisposition.Unknown &&
+            !AdaptiveWaitController.IsFocusConfirmed(100, 0x1001, normalFlippedObs);
 
         check(allSensitiveClassified && passiveMatrixOk && unknownMatrixOk,
             "v1.64 #142: FocusDispositionClassifier enforces strict 3-state Windows passive/sensitive/unknown matrix including IME and SystemSettingsBroker");
@@ -219,9 +227,12 @@ internal static class V164FocusDispositionAndOverlayTests
                               state.RunInitialPid == 101 &&
                               state.RunInitialWindowHandle == 0x1001;
 
-        // Simulate Step 1 executed via real RecordRapidPressPostStep
-        desktop.CurrentFocus = new LiveFocusIdentity(101, 0x1001, 1);
-        _ = wait.RecordRapidPressPostStep(state, batch[0], batch, 0, [], StreamThumbnailBuffer.MonotonicNowSeconds());
+        // Simulate Step 1 executed via real RecordRapidPressPostStep while a transient PassiveOverlay OSD appears:
+        // Codex R1 P2 #2: post-step MUST NOT immediately truncate the burst on transient PassiveOverlay (defer to Step 2 re-verify!)
+        desktop.CurrentFocus = new LiveFocusIdentity(500, 0x5001, 1);
+        desktop.ObserveFocusOverride = (_, _) => passiveObs;
+        var postPassiveAbort = wait.RecordRapidPressPostStep(state, batch[0], batch, 0, [], StreamThumbnailBuffer.MonotonicNowSeconds());
+        bool postPassiveDeferredToPreStep = postPassiveAbort is null;
 
         // 2. Step 2 sees SAME PID (101) but DIFFERENT HWND (0x1002) -> MUST abort immediately!
         desktop.ObserveFocusOverride = (_, _) => appWin2SamePid;
@@ -229,20 +240,20 @@ internal static class V164FocusDispositionAndOverlayTests
             state, batch[1], batch, 1, [], ep, CancellationToken.None);
         bool samePidOtherHwndAborted = abort2 is { Reason: RapidPressBurstAbortReason.ForegroundAppChanged } && !int2;
 
-        // 3. Step 1 under persistent Unknown (Pid=0) -> fails closed BEFORE firing a single key!
+        // 3. Step 1 under persistent Unknown (Pid=0) with live ActiveExternalProcessId pointing at IME (888)
+        //    MUST NOT synthesize recoveryPid from live foreground or confirm TextInputHost!
         var stateUnknown = new AdaptiveWaitController.RapidPressBurstBatchState();
-        desktop.ObserveFocusOverride = (_, _) => new ForegroundFocusObservation(
-            new FocusAppIdentity(0, string.Empty, string.Empty, 0),
-            FocusDisposition.Unknown,
-            new FocusOverlayEvidence(false),
-            ExpectedAppWindowHandle: 0);
+        desktop.ActiveExternalProcessIdValue = 888;
+        int imeStep1Calls = 0;
+        desktop.ObserveFocusOverride = (_, _) => ++imeStep1Calls == 1
+            ? new ForegroundFocusObservation(new FocusAppIdentity(0, string.Empty, string.Empty, 0), FocusDisposition.Unknown, new FocusOverlayEvidence(false), 0)
+            : new ForegroundFocusObservation(new FocusAppIdentity(888, "TextInputHost", "Windows.UI.Core.CoreWindow", 0x8881), FocusDisposition.InteractiveOrSensitive, new FocusOverlayEvidence(true, true, true), 0x8881);
         var (abortUnknown, intUnknown) = await wait.PrepareRapidPressPreStepAsync(
-            stateUnknown, batch[0], batch, 0, [], ep, CancellationToken.None,
-            fallbackExpectedPid: 101, fallbackExpectedWindowHandle: 0x1001);
+            stateUnknown, batch[0], batch, 0, [], ep, CancellationToken.None);
         bool step1UnknownAborted = abortUnknown is { Reason: RapidPressBurstAbortReason.ForegroundAppChanged, ExecutedInBurst: 0 } && !intUnknown;
 
-        check(step1Recovered && samePidOtherHwndAborted && step1UnknownAborted,
-            "v1.64 #142: PrepareRapidPressPreStepAsync protects Step 1 passive/unknown focus without counting pauses and aborts same-PID different-HWND switches");
+        check(step1Recovered && postPassiveDeferredToPreStep && samePidOtherHwndAborted && step1UnknownAborted,
+            "v1.64 #142: PrepareRapidPressPreStepAsync protects Step 1 passive/unknown/IME focus, defers post-step passive OSD to pre-step re-verify, and aborts same-PID different-HWND switches");
     }
 
     private static async Task TestAgentSessionKeyboardPreflightOverlayRecoveryChildDriftImeAndTakeoverAsync(Action<bool, string> check)
@@ -378,8 +389,38 @@ internal static class V164FocusDispositionAndOverlayTests
             physicalTakeoverAbortedWait = !desktop.ExecutedTools.Contains("press");
         }
 
-        check(passiveRecoveredOk && childControlDriftStillBlocked && imeBlockedImmediately && physicalTakeoverAbortedWait,
-            $"v1.64 #142: AgentSession keyboard preflight recovers after passive toast, blocks child-control drift after recovery, immediately blocks TextInputHost IME, and aborts on physical takeover (rec={passiveRecoveredOk}, child={childControlDriftStillBlocked}, ime={imeBlockedImmediately}, takeover={physicalTakeoverAbortedWait})");
+        // Case 5 (Codex R1 P1 #1): No trusted original HWND (observedWindow == 0, no coupledTarget) + Unknown initial focus
+        // MUST fail closed immediately (`unconfirmed_target_ownership`) without waiting and accepting arbitrary window B!
+        bool noTrustedHwndBlockedImmediately;
+        {
+            var desktop = new FocusTestDesktop
+            {
+                CurrentFocus = default, // Pid=0, WindowHandle=0 -> observedWindow == 0 & preCommandFocus invalid!
+                ActiveExternalProcessIdValue = 0,
+                PhysicalInput = new PhysicalInputGate(new(0, 0, 0)),
+                ObserverReady = true
+            };
+            var telemetry = new RecordingTelemetry();
+            int obsCalls = 0;
+            desktop.ObserveFocusOverride = (_, _) => ++obsCalls == 1
+                ? new ForegroundFocusObservation(new FocusAppIdentity(0, string.Empty, string.Empty, 0), FocusDisposition.Unknown, new FocusOverlayEvidence(false), 0)
+                : new ForegroundFocusObservation(new FocusAppIdentity(202, "ArbitraryB", "WndB", 0x2002), FocusDisposition.InteractiveOrSensitive, new FocusOverlayEvidence(true, true, true), 0x2002);
+            var model = new ScriptedModel(
+                (_, _) => Task.FromResult("text NeverSendToB\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, telemetry);
+            await session.SubmitTurnAsync("No trusted HWND", fromVoice: false);
+            noTrustedHwndBlockedImmediately = obsCalls == 1 &&
+                                              !desktop.ExecutedTools.Contains("text") &&
+                                              telemetry.Events.Any(e =>
+                                                  e.Name == "keyboard.target_guard_blocked" &&
+                                                  e.Fields.TryGetValue("reason", out var r) &&
+                                                  string.Equals(r?.ToString(), "unconfirmed_target_ownership", StringComparison.Ordinal));
+        }
+
+        check(passiveRecoveredOk && childControlDriftStillBlocked && imeBlockedImmediately &&
+              physicalTakeoverAbortedWait && noTrustedHwndBlockedImmediately,
+            $"v1.64 #142: AgentSession keyboard preflight recovers after passive toast, blocks child-control drift, blocks IME, aborts on takeover, and refuses Unknown without trusted HWND (rec={passiveRecoveredOk}, child={childControlDriftStillBlocked}, ime={imeBlockedImmediately}, takeover={physicalTakeoverAbortedWait}, noHwnd={noTrustedHwndBlockedImmediately})");
     }
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, ITelemetrySink? telemetry = null) =>
@@ -428,6 +469,8 @@ internal static class V164FocusDispositionAndOverlayTests
         public LiveFocusIdentity CurrentFocus { get; set; } = new(101, 0x1001, 1);
         public int ActiveExternalProcessIdValue { get; set; } = 101;
         public PhysicalInputGate? PhysicalInput { get; set; }
+        public bool ObserverReady { get; set; }
+        public bool? TryStartInputObservation(long turnEpoch) => ObserverReady ? true : null;
         public Func<int?, nint?, ForegroundFocusObservation?>? ObserveFocusOverride { get; set; }
         public Action<WireCommand>? OnExecute { get; set; }
         public ConcurrentQueue<string> ExecutedTools { get; } = new();
