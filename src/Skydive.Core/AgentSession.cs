@@ -1974,7 +1974,8 @@ public sealed partial class AgentSession : IDisposable
             _lastSyncedPictureHeight == h &&
             _lastSyncedPointsPerPixel is { } prevPpp &&
             Math.Abs(prevPpp - ppp) < 0.01 &&
-            _lastSyncedCursorSpeedPreset == speed)
+            _lastSyncedCursorSpeedPreset == speed &&
+            _model.MatchesSyncedPictureGeometry(w, h, ppp, speed))
         {
             return;
         }

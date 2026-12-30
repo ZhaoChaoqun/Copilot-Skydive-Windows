@@ -90,6 +90,7 @@ public sealed partial class AgentSession
         public int FrontmostPid { get; init; }
         public nint FrontmostWindowHandle { get; init; }
         public nint DisplayHandle { get; set; }
+        public long DisplayTopologyRevision { get; init; }
         public ulong MemoryRevision { get; init; }
         public long DesktopClearRevision { get; init; }
         public double LaunchedAtMonotonic { get; init; }
@@ -3048,6 +3049,7 @@ public sealed partial class AgentSession
                 FrontmostPid = frontPid,
                 FrontmostWindowHandle = frontWindow,
                 DisplayHandle = initialDisplay,
+                DisplayTopologyRevision = _desktop.DisplayTopologyRevision,
                 MemoryRevision = snapshotMemoryRevision,
                 DesktopClearRevision = CurrentDesktopClearRevision,
                 LaunchCursorSpeed = _desktop.CursorSpeed,
@@ -3348,6 +3350,8 @@ public sealed partial class AgentSession
             return "decision_context_changed";
         if (_desktop.IsInUnstableDisplayTransition)
             return "display_transition";
+        if (_desktop.DisplayTopologyRevision != pending.DisplayTopologyRevision)
+            return "display_changed";
         if (pending.Frame is not null && !ScreenAccessEnabled)
             return "screen_access_changed";
         // Codex R1 P1 #1: Re-verify cursor speed preset & picture geometry at promotion time now that

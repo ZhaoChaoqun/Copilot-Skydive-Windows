@@ -441,19 +441,20 @@ public sealed class ScreenCaptureService : IDisposable
 
         PixelRect bounds = default;
         nint resolvedMon = 0;
-        if (GetCursorPos(out var cursorPt))
+        // Codex R3 P2: Match ScreenCaptureService capture priority (pinned targetMonitorHandle -> cursor -> primary)!
+        if (targetMonitorHandle is { } pinned && pinned != 0)
+        {
+            bounds = GetMonitorBounds(pinned);
+            if (bounds.IsValid)
+                resolvedMon = pinned;
+        }
+
+        if (!bounds.IsValid && GetCursorPos(out var cursorPt))
         {
             nint cursorMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
             bounds = GetMonitorBounds(cursorMon);
             if (bounds.IsValid)
                 resolvedMon = cursorMon;
-        }
-
-        if (!bounds.IsValid && targetMonitorHandle is { } pinned && pinned != 0)
-        {
-            bounds = GetMonitorBounds(pinned);
-            if (bounds.IsValid)
-                resolvedMon = pinned;
         }
 
         if (!bounds.IsValid)

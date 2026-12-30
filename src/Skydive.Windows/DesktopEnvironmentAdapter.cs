@@ -134,6 +134,12 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     public nint ActiveExternalWindowHandle => AppTracker.GetCurrentForegroundInfo().Hwnd;
 
+    private long _displayTopologyRevision;
+
+    public long DisplayTopologyRevision => Volatile.Read(ref _displayTopologyRevision);
+
+    public void NotifyDisplayTopologyChanged() => Interlocked.Increment(ref _displayTopologyRevision);
+
     public nint ActiveDisplayHandle =>
         ScreenCaptureService.GetActiveMonitorHandle(CaptureService.TargetMonitorHandle, AppTracker.GetCurrentForegroundInfo().Hwnd);
 

@@ -1656,6 +1656,7 @@ public sealed class DesktopAgentHost : IDisposable
             _overlay.AnswerStyleChanged += style => AnswerStyleChanged?.Invoke(style);
             _overlay.SystemEnvironmentCursorDismissed += reason =>
             {
+                _desktop?.NotifyDisplayTopologyChanged();
                 if (_desktop?.CursorSession is { } cs)
                 {
                     long ep = cs.Dismiss(reason, out _);

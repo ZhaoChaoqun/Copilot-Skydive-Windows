@@ -563,6 +563,8 @@ public interface IDesktopEnvironment
     long FocusGeneration => 0;
     /// <summary>True when a multi-display transition/peek is currently in progress so speculative launches skip safely (PR #53).</summary>
     bool IsInUnstableDisplayTransition => false;
+    /// <summary>Monotonic OS display settings/topology change revision so same-handle resolution changes invalidate speculative promotion.</summary>
+    long DisplayTopologyRevision => 0;
     bool IsForegroundSelf => false;
     /// <summary>
     /// Atomically captures the live frontmost <c>(pid, hwnd, displayHandle)</c> focus snapshot for commit-barrier

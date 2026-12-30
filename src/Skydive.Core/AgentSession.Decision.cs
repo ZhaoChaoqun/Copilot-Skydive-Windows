@@ -126,6 +126,7 @@ public sealed partial class AgentSession
                 FrontmostPid = onset.Focus.ProcessId,
                 FrontmostWindowHandle = onset.Focus.WindowHandle,
                 DisplayHandle = onset.Focus.DisplayHandle,
+                DisplayTopologyRevision = _desktop.DisplayTopologyRevision,
                 MemoryRevision = onset.MemoryRevision,
                 DesktopClearRevision = onset.ClearRevision,
                 LaunchCursorSpeed = _desktop.CursorSpeed,
