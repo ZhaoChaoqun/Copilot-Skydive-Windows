@@ -242,6 +242,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private DirectCapture? _clippedPrefix;
     private int _directOutboundAudioBytes;
     private ulong? _directDirtyBufferGeneration;
+    private int _serverVadConsumedBySpeechStoppedCount;
     private string? _lastCommittedItemId;
     private bool _serverVadSpeechActive;
     private bool _localAudioLoopSpeaking;
@@ -834,7 +835,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 (Guid ChainId, Guid Token, string UtteranceId, TentativeChainMetadata? PreviousMetadata)? preallocatedTentative = null;
                 (Guid ChainId, Guid Token, string UtteranceId)? preallocatedFinalSeg = null;
                 Guid? noiseClearChainId = null;
-                ChainPromotionDispatch? promotionDispatch = null;
+                Guid? pendingPromotionChainId = null;
                 bool orphanedPromotionDropped = false;
                 bool neededWakeConnect = false;
                 ulong startClearEpoch;
@@ -898,13 +899,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             _activeShadow.Reset();
                             if (activeIdx >= 0)
                             {
-                                promotionDispatch = PrepareChainPromotionLocked(
-                                    activeIdx,
-                                    decision.EndpointLatencyMs,
-                                    decision.UtteranceMetrics,
-                                    decision.SmartTurnProbe,
-                                    ResolvePromotionReason(decision),
-                                    now);
+                                var chain = _continuationChains[activeIdx];
+                                chain.Phase = ContinuationChainPhase.Finalized;
+                                pendingPromotionChainId = chain.Id;
                             }
                             else
                             {
@@ -1027,7 +1024,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         : _audioBufferClearEpoch == startClearEpoch;
                     if (_outboundSenderOverride is null &&
                         (decision.ChunksToSend.Count > 0 || decision.ShouldTentativeCommit ||
-                         (decision.ShouldCommit && promotionDispatch is null)))
+                         (decision.ShouldCommit && pendingPromotionChainId is null)))
                     {
                         bool socketMissingNow;
                         lock (_stateLock)
@@ -1147,13 +1144,16 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             commitReason: $"tentative_{vad.Configuration.ClampedSmartTurnTentativeCommitMs}ms",
                             ct).ConfigureAwait(false);
                     }
-                    else if (promotionDispatch is { } promo)
+                    else if (pendingPromotionChainId is { } promoChainId)
                     {
-                        bool genValid;
-                        lock (_stateLock)
-                            genValid = _connectionGeneration == startConnectionGen;
-                        if (genValid)
-                            CompleteChainPromotionDispatch(promo);
+                        PromoteFinalizedChainIfAlive(
+                            promoChainId,
+                            startConnectionGen,
+                            decision.EndpointLatencyMs,
+                            decision.UtteranceMetrics,
+                            decision.SmartTurnProbe,
+                            ResolvePromotionReason(decision),
+                            now);
 
                         lock (_stateLock)
                         {
@@ -1344,10 +1344,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     }
                     serverSlot = ReserveDirectSendSlotLocked();
                 }
-                if (stableToEmit is { } st && Volatile.Read(ref _stopped) == 0)
-                    StablePartialReceived?.Invoke(st.Text, st.ItemId, st.Metrics);
                 try
                 {
+                    if (stableToEmit is { } st && Volatile.Read(ref _stopped) == 0)
+                        StablePartialReceived?.Invoke(st.Text, st.ItemId, st.Metrics);
                     await serverSlot.Value.Previous.ConfigureAwait(false);
                     bool stillValid;
                     lock (_stateLock)
@@ -1386,7 +1386,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         SmartTurnShadowTelemetry? manualShadowTelemetry = null;
         string? shadowItemId = null;
         DirectCapture? capture;
-        ChainPromotionDispatch? manualPromotion = null;
+        Guid? manualPromotionChainId = null;
         (Guid ChainId, Guid Token, string UtteranceId)? manualFinalSeg = null;
         ulong startGen;
         ulong startClearEpoch;
@@ -1409,13 +1409,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 _hybridVad.Reset();
                 _activeShadow.Reset();
                 _activeDirectCapture = null;
-                manualPromotion = PrepareChainPromotionLocked(
-                    activeChainIdx,
-                    stopLatencyMs,
-                    stopMetrics,
-                    smartTurnProbe: null,
-                    promotionReason: "manual_commit",
-                    now);
+                var chain = _continuationChains[activeChainIdx];
+                chain.Phase = ContinuationChainPhase.Finalized;
+                manualPromotionChainId = chain.Id;
                 sendSlot = ReserveDirectSendSlotLocked();
             }
             else
@@ -1458,15 +1454,17 @@ public sealed partial class PersistentVoiceClient : IDisposable
             await sendSlot.Previous.ConfigureAwait(false);
             if (capture is { Phrase.WakeFailed: true } or { Phrase.PrefixAborted: true })
                 return;
-            if (manualPromotion is { } promo)
+            if (manualPromotionChainId is { } promoChainId)
             {
-                // PR #125 R1 P1 #5: Promoted Finalized chains are preserved across ClearAudioBufferAsync —
-                // gate ONLY on connectionGeneration, never stranding on active-capture clearEpoch!
-                bool genOk;
-                lock (_stateLock)
-                    genOk = _connectionGeneration == startGen;
-                if (genOk)
-                    CompleteChainPromotionDispatch(promo);
+                // PR #125 R1 P1 #5 + v1.67 P1 #2: Re-verify chain & segments AFTER sendSlot.Previous completes!
+                PromoteFinalizedChainIfAlive(
+                    promoChainId,
+                    startGen,
+                    stopLatencyMs,
+                    stopMetrics,
+                    smartTurnProbe: null,
+                    promotionReason: "manual_commit",
+                    now);
                 return;
             }
             if (manualFinalSeg is { } mSeg)
@@ -1629,7 +1627,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         PartialASRShadowSnapshot? preCommitSnapshot = null;
         string? shadowItemId = null;
         string? flushedTelemetryUid = null;
-        ChainPromotionDispatch? flushPromotion = null;
+        Guid? flushPromotionChainId = null;
         (Guid ChainId, Guid Token, string UtteranceId)? flushFinalSeg = null;
         Guid? noiseClearChainId = null;
         ulong startGen;
@@ -1657,13 +1655,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     _activeShadow.Reset();
                     if (activeChainIdx >= 0)
                     {
-                        flushPromotion = PrepareChainPromotionLocked(
-                            activeChainIdx,
-                            decision.EndpointLatencyMs,
-                            decision.UtteranceMetrics,
-                            decision.SmartTurnProbe,
-                            promotionReason: "flush",
-                            now);
+                        var chain = _continuationChains[activeChainIdx];
+                        chain.Phase = ContinuationChainPhase.Finalized;
+                        flushPromotionChainId = chain.Id;
                         sendSlot = ReserveDirectSendSlotLocked();
                     }
                     // else: PR #125 R1 P1 #7: Orphaned promotion without owning chain -> drop cleanly!
@@ -1737,15 +1731,17 @@ public sealed partial class PersistentVoiceClient : IDisposable
             {
                 await slot.Previous.ConfigureAwait(false);
 
-                if (flushPromotion is { } promo)
+                if (flushPromotionChainId is { } promoChainId)
                 {
-                    // PR #125 R1 P1 #5: Promoted Finalized chains survive ClearAudioBufferAsync —
-                    // complete dispatch whenever connectionGeneration still matches!
-                    bool genOk;
-                    lock (_stateLock)
-                        genOk = _connectionGeneration == startGen;
-                    if (genOk)
-                        CompleteChainPromotionDispatch(promo);
+                    // PR #125 R1 P1 #5 + v1.67 P1 #2: Re-verify chain & segments AFTER sendSlot.Previous completes!
+                    PromoteFinalizedChainIfAlive(
+                        promoChainId,
+                        startGen,
+                        decision.EndpointLatencyMs,
+                        decision.UtteranceMetrics,
+                        decision.SmartTurnProbe,
+                        promotionReason: "flush",
+                        now);
                 }
                 else if (decision.ShouldCommit)
                 {
@@ -3120,6 +3116,13 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     _hybridVad is { IsDiscardingInterruptedSpeech: true })
                     return false;
                 _serverVadSpeechActive = false;
+                if (_turnDetectionMode == AzureTurnDetectionMode.ServerVad)
+                {
+                    // P1 #5: Track exact server-VAD consumption boundary so subsequent empty/short commits
+                    // cannot reuse consumed bytes while late committed ACKs never clobber a newer utterance!
+                    _directOutboundAudioBytes = 0;
+                    _serverVadConsumedBySpeechStoppedCount++;
+                }
                 string? canonicalUid = _activeDirectCapture?.Uid;
                 _activeDirectCapture = null;
                 string? serverItemId = rawServerItemId ?? _activeShadow.LatestItemId;
@@ -3222,9 +3225,19 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             lock (_stateLock)
             {
-                if (eventGeneration.HasValue && !IsEventGenerationStaleLocked(eventGeneration) &&
-                    _activeOutbox?.PendingClear is { Sent: true } clear && clear.Generation == _socketGeneration)
-                    clear.Acknowledged.TrySetResult();
+                if (!IsEventGenerationStaleLocked(eventGeneration))
+                {
+                    if (_turnDetectionMode == AzureTurnDetectionMode.ServerVad)
+                    {
+                        _directOutboundAudioBytes = 0;
+                        _serverVadConsumedBySpeechStoppedCount = 0;
+                        if (_directDirtyBufferGeneration == _connectionGeneration)
+                            _directDirtyBufferGeneration = null;
+                    }
+                    if (eventGeneration.HasValue &&
+                        _activeOutbox?.PendingClear is { Sent: true } clear && clear.Generation == _socketGeneration)
+                        clear.Acknowledged.TrySetResult();
+                }
             }
             return false;
         }
@@ -3244,6 +3257,13 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     (_hybridVad is { IsDiscardingInterruptedSpeech: true } && _pendingCommitSlots.Count == 0))
                     return false;
                 CommittedTurnContext? boundContext = RecordCommittedItemIdLocked(itemId, ref evictedCts);
+                if (_turnDetectionMode == AzureTurnDetectionMode.ServerVad)
+                {
+                    if (_serverVadConsumedBySpeechStoppedCount > 0)
+                        _serverVadConsumedBySpeechStoppedCount--;
+                    else if (boundContext is null)
+                        _directOutboundAudioBytes = 0;
+                }
 
                 if (Volatile.Read(ref _running) != 0 && _outboundSenderOverride is null && !IsHybridPredictorLiveMode)
                 {
@@ -3965,6 +3985,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 _activeConnectionGeneration = null;
                 _directOutboundAudioBytes = 0;
                 _directDirtyBufferGeneration = null;
+                _serverVadConsumedBySpeechStoppedCount = 0;
                 shouldDispose = true;
 
                 // Fail/settle any utterances that were in-flight on this closed socket so nothing hangs
@@ -4447,7 +4468,18 @@ public sealed partial class PersistentVoiceClient : IDisposable
         _activeConnectionGeneration = _connectionGeneration;
         _directOutboundAudioBytes = 0;
         _directDirtyBufferGeneration = null;
+        _serverVadConsumedBySpeechStoppedCount = 0;
         return _connectionGeneration;
+    }
+
+    private void MarkDirectBufferDirtyIfUnflushedLocked(ulong generation)
+    {
+        if (_outboundSenderOverride is not null &&
+            _connectionGeneration == generation &&
+            _directOutboundAudioBytes > 0)
+        {
+            _directDirtyBufferGeneration = generation;
+        }
     }
 
     private void CancelStallReconnectLocked(ref List<CancellationTokenSource>? toCancel)
@@ -5590,7 +5622,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         ex is WebSocketException or IOException or ObjectDisposedException or OperationCanceledException;
 
     private async Task<bool> SendRawJsonDirectAsync(string json, CancellationToken ct, ulong? expectedGeneration = null,
-        ManualBatch? manual = null)
+        ManualBatch? manual = null, bool closeLiveSocketOnError = true)
     {
         if (_outboundSenderOverride is not null)
         {
@@ -5667,13 +5699,17 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
         catch (Exception ex) when (IsDirectTransportFailure(ex))
         {
-            if (Volatile.Read(ref _stopped) == 0)
+            if (closeLiveSocketOnError && Volatile.Read(ref _stopped) == 0)
                 await HandleSocketClosedAsync(socket, generation, isError: true).ConfigureAwait(false);
             throw;
         }
     }
 
-    private async Task SendDirectResidualClearAsync(ulong expectedGeneration, string reason, CancellationToken ct)
+    private async Task SendDirectResidualClearAsync(
+        ulong expectedGeneration,
+        string reason,
+        CancellationToken ct,
+        Func<Task>? onFailureBeforeLiveClose = null)
     {
         bool hasUnflushedAudio;
         lock (_stateLock)
@@ -5681,10 +5717,15 @@ public sealed partial class PersistentVoiceClient : IDisposable
         if (!hasUnflushedAudio)
             return;
 
-        await SendDirectClearCoreAsync(expectedGeneration, ct, reason, rethrowOnFailure: false).ConfigureAwait(false);
+        await SendDirectClearCoreAsync(expectedGeneration, ct, reason, rethrowOnFailure: false, onFailureBeforeLiveClose).ConfigureAwait(false);
     }
 
-    private async Task SendDirectClearCoreAsync(ulong expectedGeneration, CancellationToken ct, string reason, bool rethrowOnFailure)
+    private async Task SendDirectClearCoreAsync(
+        ulong expectedGeneration,
+        CancellationToken ct,
+        string reason,
+        bool rethrowOnFailure,
+        Func<Task>? onFailureBeforeLiveClose = null)
     {
         int bytesBeforeClear;
         lock (_stateLock)
@@ -5692,7 +5733,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
         try
         {
-            bool sent = await SendRawJsonDirectAsync("""{"type":"input_audio_buffer.clear"}""", ct, expectedGeneration).ConfigureAwait(false);
+            bool sent = await SendRawJsonDirectAsync(
+                """{"type":"input_audio_buffer.clear"}""",
+                ct,
+                expectedGeneration,
+                closeLiveSocketOnError: onFailureBeforeLiveClose is null).ConfigureAwait(false);
             if (sent)
             {
                 lock (_stateLock)
@@ -5700,6 +5745,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     if (_connectionGeneration == expectedGeneration)
                     {
                         _directOutboundAudioBytes = 0;
+                        _serverVadConsumedBySpeechStoppedCount = 0;
                         if (_directDirtyBufferGeneration == expectedGeneration)
                             _directDirtyBufferGeneration = null;
                     }
@@ -5708,37 +5754,45 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
         catch (Exception ex)
         {
-            int remainingBytes = 0;
-            IVoiceSocketAdapter? dirtyLiveSocket = null;
-            long dirtySocketGen = 0;
-            lock (_stateLock)
+            try
             {
-                if (_connectionGeneration == expectedGeneration && _directOutboundAudioBytes > 0)
+                if (onFailureBeforeLiveClose is not null)
+                    await onFailureBeforeLiveClose().ConfigureAwait(false);
+            }
+            finally
+            {
+                int remainingBytes = 0;
+                IVoiceSocketAdapter? dirtyLiveSocket = null;
+                long dirtySocketGen = 0;
+                lock (_stateLock)
                 {
-                    remainingBytes = _directOutboundAudioBytes;
-                    if (_outboundSenderOverride is not null)
+                    if (_connectionGeneration == expectedGeneration && _directOutboundAudioBytes > 0)
                     {
-                        _directDirtyBufferGeneration = expectedGeneration;
-                    }
-                    else if (_socket is not null && _activeConnectionGeneration == expectedGeneration)
-                    {
-                        dirtyLiveSocket = _socket;
-                        dirtySocketGen = _socketGeneration;
+                        remainingBytes = _directOutboundAudioBytes;
+                        if (_outboundSenderOverride is not null)
+                        {
+                            _directDirtyBufferGeneration = expectedGeneration;
+                        }
+                        else if (_socket is not null && _activeConnectionGeneration == expectedGeneration)
+                        {
+                            dirtyLiveSocket = _socket;
+                            dirtySocketGen = _socketGeneration;
+                        }
                     }
                 }
-            }
-            if (dirtyLiveSocket is not null && Volatile.Read(ref _stopped) == 0)
-                await HandleSocketClosedAsync(dirtyLiveSocket, dirtySocketGen, isError: true).ConfigureAwait(false);
-            int reportedBytes = remainingBytes > 0 ? remainingBytes : bytesBeforeClear;
-            if (reportedBytes > 0)
-            {
-                _telemetry.RecordEvent("voice.asr_residual_clear_failed", 0, new Dictionary<string, object?>
+                if (dirtyLiveSocket is not null && Volatile.Read(ref _stopped) == 0)
+                    await HandleSocketClosedAsync(dirtyLiveSocket, dirtySocketGen, isError: true).ConfigureAwait(false);
+                int reportedBytes = remainingBytes > 0 ? remainingBytes : bytesBeforeClear;
+                if (reportedBytes > 0)
                 {
-                    ["buffered_bytes"] = reportedBytes,
-                    ["reason"] = reason,
-                    ["connection_generation"] = expectedGeneration,
-                    ["error"] = ex.GetType().Name
-                });
+                    _telemetry.RecordEvent("voice.asr_residual_clear_failed", 0, new Dictionary<string, object?>
+                    {
+                        ["buffered_bytes"] = reportedBytes,
+                        ["reason"] = reason,
+                        ["connection_generation"] = expectedGeneration,
+                        ["error"] = ex.GetType().Name
+                    });
+                }
             }
             if (rethrowOnFailure)
                 throw;
@@ -5871,7 +5925,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
             RemovePendingCommitEntryByToken(token);
             List<(string Uid, SpeechDiscardReason Reason)>? commitErrDiscards = null;
             lock (_stateLock)
+            {
                 QueueDiscardLocked(ref commitErrDiscards, utteranceId, SpeechDiscardReason.CommitFailed);
+                if (manual is null)
+                    MarkDirectBufferDirtyIfUnflushedLocked(expectedGeneration);
+            }
             EmitDiscards(commitErrDiscards);
             throw;
         }
@@ -5881,7 +5939,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
             RemovePendingCommitEntryByToken(token);
             List<(string Uid, SpeechDiscardReason Reason)>? unsentDiscards = null;
             lock (_stateLock)
+            {
                 QueueDiscardLocked(ref unsentDiscards, utteranceId, SpeechDiscardReason.CommitFailed);
+                if (manual is null)
+                    MarkDirectBufferDirtyIfUnflushedLocked(expectedGeneration);
+            }
             EmitDiscards(unsentDiscards);
             return;
         }
@@ -5891,7 +5953,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
             lock (_stateLock)
             {
                 if (_connectionGeneration == expectedGeneration)
+                {
                     _directOutboundAudioBytes = 0;
+                    _serverVadConsumedBySpeechStoppedCount = 0;
+                }
             }
         }
 

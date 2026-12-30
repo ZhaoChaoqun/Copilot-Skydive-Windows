@@ -62,10 +62,12 @@ public sealed partial class PersistentVoiceClient
         Guid id,
         string? telemetryUtteranceId,
         ulong connectionGeneration,
-        ContinuationChainPhase phase)
+        ContinuationChainPhase phase,
+        DirectCapture? ownerCapture = null)
     {
         public Guid Id { get; } = id;
         public string? TelemetryUtteranceId { get; } = telemetryUtteranceId;
+        public DirectCapture? OwnerCapture { get; } = ownerCapture;
         public ulong ConnectionGeneration { get; set; } = connectionGeneration;
         public ContinuationChainPhase Phase { get; set; } = phase;
         public List<ContinuationSegment> Segments { get; } = [];
@@ -100,17 +102,23 @@ public sealed partial class PersistentVoiceClient
             LatestTentativeMetrics = metadata.Metrics;
         }
 
-        public bool RemovePendingSlotToken(Guid slotToken)
+        public int FindPendingSlotIndex(Guid slotToken)
         {
-            for (int i = Segments.Count - 1; i >= 0; i--)
+            for (int i = 0; i < Segments.Count; i++)
             {
                 if (Segments[i].IsPending && Segments[i].SlotToken == slotToken)
-                {
-                    Segments.RemoveAt(i);
-                    return true;
-                }
+                    return i;
             }
-            return false;
+            return -1;
+        }
+
+        public bool RemovePendingSlotToken(Guid slotToken)
+        {
+            int idx = FindPendingSlotIndex(slotToken);
+            if (idx < 0)
+                return false;
+            Segments.RemoveAt(idx);
+            return true;
         }
 
         public bool IsActiveCapture =>
@@ -547,7 +555,8 @@ public sealed partial class PersistentVoiceClient
                 chainId,
                 telemetryUtteranceId,
                 _connectionGeneration,
-                ContinuationChainPhase.TentativeGuarded)
+                ContinuationChainPhase.TentativeGuarded,
+                _activeDirectCapture)
             {
                 LatestTentativeCommittedAt = committedAt,
                 LatestSpeechEndAt = speechEndAt,
@@ -1092,9 +1101,13 @@ public sealed partial class PersistentVoiceClient
 
     private void AbortActiveCaptureOnPrefixLossLocked(ContinuationUtteranceChain chain, ulong expectedGen)
     {
+        if (chain.OwnerCapture is { } owner)
+            owner.Phrase.PrefixAborted = true;
+
         if (_connectionGeneration == expectedGen &&
             _activeDirectCapture is { } activeCapture &&
-            string.Equals(activeCapture.Uid, chain.TelemetryUtteranceId, StringComparison.Ordinal))
+            (string.Equals(activeCapture.Uid, chain.TelemetryUtteranceId, StringComparison.Ordinal) ||
+             (chain.OwnerCapture is not null && ReferenceEquals(activeCapture.Phrase, chain.OwnerCapture.Phrase))))
         {
             // #148: Suppress remaining spoken tail until real VAD silence & cancel already-queued phrase frames.
             activeCapture.Phrase.PrefixAborted = true;
@@ -1102,6 +1115,36 @@ public sealed partial class PersistentVoiceClient
             _activeShadow.Reset();
             _activeDirectCapture = null;
         }
+    }
+
+    private void PromoteFinalizedChainIfAlive(
+        Guid chainId,
+        ulong expectedGen,
+        double? endpointLatencyMs,
+        SpeechUtteranceMetrics? fallbackMetrics,
+        SmartTurnProbeResult? smartTurnProbe,
+        string promotionReason,
+        double promotionNow)
+    {
+        ChainPromotionDispatch? promo = null;
+        lock (_stateLock)
+        {
+            if (_connectionGeneration != expectedGen)
+                return;
+            int idx = FindChainIndexByIdLocked(chainId, expectedGen);
+            if (idx >= 0 && _continuationChains[idx].Segments.Count > 0)
+            {
+                promo = PrepareChainPromotionLocked(
+                    idx,
+                    endpointLatencyMs,
+                    fallbackMetrics,
+                    smartTurnProbe,
+                    promotionReason,
+                    promotionNow);
+            }
+        }
+        if (promo is { } p)
+            CompleteChainPromotionDispatch(p);
     }
 
     private async Task PromoteChainAndClearResidualAsync(
@@ -1120,7 +1163,7 @@ public sealed partial class PersistentVoiceClient
         lock (_stateLock)
         {
             int idx = FindChainIndexByIdLocked(chainId, expectedGen);
-            if (idx >= 0)
+            if (idx >= 0 && _continuationChains[idx].Segments.Count > 0)
             {
                 promo = PrepareChainPromotionLocked(
                     idx,
@@ -1132,10 +1175,16 @@ public sealed partial class PersistentVoiceClient
                     preservedLatencyMs: preservedLatencyMs);
             }
         }
-        if (promo is { } p)
-            CompleteChainPromotionDispatch(p);
-
-        await SendDirectResidualClearAsync(expectedGen, clearReason, ct).ConfigureAwait(false);
+        try
+        {
+            if (promo is { } p)
+                CompleteChainPromotionDispatch(p);
+        }
+        finally
+        {
+            // P2 #7: Subscriber exceptions during promotion dispatch MUST NOT skip residual clear/dirty isolation!
+            await SendDirectResidualClearAsync(expectedGen, clearReason, ct).ConfigureAwait(false);
+        }
     }
 
     private async Task SendTentativeCommitDirectAsync(
@@ -1157,6 +1206,7 @@ public sealed partial class PersistentVoiceClient
         List<CancellationTokenSource>? evictedCts = null;
         List<(string Uid, SpeechDiscardReason Reason)>? shortDiscards = null;
         int? droppedShortBytes = null;
+        bool retainedPrefixGuardAfterShortDrop = false;
         bool dirtyRejected = false;
         string? dropTelemetryUid = null;
         bool registered = false;
@@ -1165,16 +1215,23 @@ public sealed partial class PersistentVoiceClient
         {
             commitGen = _connectionGeneration;
             int chainIdx = FindChainIndexByIdLocked(chainId, expectedGen);
-            if (chainIdx < 0 || commitGen != expectedGen || !_continuationChains[chainIdx].ContainsSlotToken(slotToken))
+            if (chainIdx < 0 || commitGen != expectedGen)
                 return;
 
             var chain = _continuationChains[chainIdx];
+            int segIdx = chain.FindPendingSlotIndex(slotToken);
+            if (segIdx < 0)
+                return;
+
+            // P1 #1: Only segments strictly BEFORE slotToken (segIdx > 0) constitute a valid committed prefix;
+            // if segIdx == 0 (first segment A1) is dropped, any later preallocated A2 MUST be aborted with the chain!
+            bool hasEarlierPrefix = segIdx > 0;
             if (IsDirectBufferDirtyLocked(commitGen))
             {
                 dirtyRejected = true;
-                chain.RemovePendingSlotToken(slotToken);
-                if (chain.Segments.Count > 0)
+                if (hasEarlierPrefix)
                 {
+                    chain.RemovePendingSlotToken(slotToken);
                     if (previousMetadata is { } prev)
                         chain.RestoreTentativeMetadata(prev);
                     chain.Phase = ContinuationChainPhase.TentativeGuarded;
@@ -1182,6 +1239,11 @@ public sealed partial class PersistentVoiceClient
                 else
                 {
                     _continuationChains.RemoveAt(chainIdx);
+                    foreach (Guid otherToken in chain.PendingSlotTokens())
+                    {
+                        if (otherToken != slotToken)
+                            QuarantinePendingCommitSlotLocked(otherToken, ref evictedCts);
+                    }
                     AbortActiveCaptureOnPrefixLossLocked(chain, commitGen);
                     if (!chain.TerminalEmitted)
                     {
@@ -1194,16 +1256,22 @@ public sealed partial class PersistentVoiceClient
             {
                 droppedShortBytes = _directOutboundAudioBytes;
                 dropTelemetryUid = chain.TelemetryUtteranceId ?? telemetryUtteranceId ?? utteranceId;
-                chain.RemovePendingSlotToken(slotToken);
-                if (chain.Segments.Count > 0)
+                if (hasEarlierPrefix)
                 {
+                    chain.RemovePendingSlotToken(slotToken);
                     if (previousMetadata is { } prev)
                         chain.RestoreTentativeMetadata(prev);
                     chain.Phase = ContinuationChainPhase.TentativeGuarded;
+                    retainedPrefixGuardAfterShortDrop = true;
                 }
                 else
                 {
                     _continuationChains.RemoveAt(chainIdx);
+                    foreach (Guid otherToken in chain.PendingSlotTokens())
+                    {
+                        if (otherToken != slotToken)
+                            QuarantinePendingCommitSlotLocked(otherToken, ref evictedCts);
+                    }
                     AbortActiveCaptureOnPrefixLossLocked(chain, commitGen);
                     if (!chain.TerminalEmitted)
                     {
@@ -1237,7 +1305,36 @@ public sealed partial class PersistentVoiceClient
         {
             RecordDroppedEmptyCommitTelemetry(shortBytes, commitReason, dropTelemetryUid);
             if (shortBytes > 0)
-                await SendDirectResidualClearAsync(commitGen, "short_tentative_commit", ct).ConfigureAwait(false);
+            {
+                // P1 #3: If clearing a dropped 2nd tentative segment fails (override or live socket), converge the
+                // already-committed prefix A1 BEFORE marking dirty / closing the live socket so A1 is never stranded or lost!
+                Func<Task>? promotePrefixOnClearFailure = retainedPrefixGuardAfterShortDrop
+                    ? () =>
+                    {
+                        ChainPromotionDispatch? fallbackPromo = null;
+                        lock (_stateLock)
+                        {
+                            int idx = FindChainIndexByIdLocked(chainId, commitGen);
+                            if (idx >= 0 && _continuationChains[idx].Segments.Count > 0)
+                            {
+                                var c = _continuationChains[idx];
+                                AbortActiveCaptureOnPrefixLossLocked(c, commitGen);
+                                fallbackPromo = PrepareChainPromotionLocked(
+                                    idx,
+                                    endpointLatencyMs: null,
+                                    fallbackMetrics: null,
+                                    smartTurnProbe: null,
+                                    promotionReason: "continuation_short_tail_dropped",
+                                    now: _nowProvider());
+                            }
+                        }
+                        if (fallbackPromo is { } fp)
+                            CompleteChainPromotionDispatch(fp);
+                        return Task.CompletedTask;
+                    }
+                    : null;
+                await SendDirectResidualClearAsync(commitGen, "short_tentative_commit", ct, promotePrefixOnClearFailure).ConfigureAwait(false);
+            }
             return;
         }
         if (!registered)
@@ -1259,6 +1356,7 @@ public sealed partial class PersistentVoiceClient
             {
                 var failed = RemovePendingCommitSlotByTokenLocked(slotToken, ref failCancels, expectedGeneration: commitGen);
                 HandleCommitSendFailureLocked(slotToken, commitGen, failed, ref failCancels, ref failDiscards);
+                MarkDirectBufferDirtyIfUnflushedLocked(commitGen);
             }
             CancelAllCts(failCancels);
             EmitDiscards(failDiscards);
@@ -1273,6 +1371,7 @@ public sealed partial class PersistentVoiceClient
             {
                 var unsent = RemovePendingCommitSlotByTokenLocked(slotToken, ref unsentCancels, expectedGeneration: commitGen);
                 HandleCommitSendFailureLocked(slotToken, commitGen, unsent, ref unsentCancels, ref unsentDiscards);
+                MarkDirectBufferDirtyIfUnflushedLocked(commitGen);
             }
             CancelAllCts(unsentCancels);
             EmitDiscards(unsentDiscards);
@@ -1283,7 +1382,10 @@ public sealed partial class PersistentVoiceClient
         lock (_stateLock)
         {
             if (_connectionGeneration == commitGen)
+            {
                 _directOutboundAudioBytes = 0;
+                _serverVadConsumedBySpeechStoppedCount = 0;
+            }
             StartPendingCommitSlotDeadlineLocked(slotToken);
         }
     }
@@ -1317,16 +1419,21 @@ public sealed partial class PersistentVoiceClient
         {
             commitGen = _connectionGeneration;
             int idx = FindChainIndexByIdLocked(chainId, expectedGen);
-            if (idx < 0 || commitGen != expectedGen || !_continuationChains[idx].ContainsSlotToken(slotToken))
+            if (idx < 0 || commitGen != expectedGen)
                 return;
 
             var chain = _continuationChains[idx];
+            int segIdx = chain.FindPendingSlotIndex(slotToken);
+            if (segIdx < 0)
+                return;
+
+            bool hasEarlierPrefix = segIdx > 0;
             if (IsDirectBufferDirtyLocked(commitGen))
             {
                 dirtyRejected = true;
-                chain.RemovePendingSlotToken(slotToken);
-                if (chain.Segments.Count > 0)
+                if (hasEarlierPrefix)
                 {
+                    chain.RemovePendingSlotToken(slotToken);
                     shortTailPromotion = PrepareChainPromotionLocked(
                         idx,
                         endpointLatencyMs,
@@ -1338,6 +1445,7 @@ public sealed partial class PersistentVoiceClient
                 else
                 {
                     _continuationChains.RemoveAt(idx);
+                    AbortActiveCaptureOnPrefixLossLocked(chain, commitGen);
                     if (!chain.TerminalEmitted)
                     {
                         chain.TerminalEmitted = true;
@@ -1349,9 +1457,9 @@ public sealed partial class PersistentVoiceClient
             {
                 droppedShortBytes = _directOutboundAudioBytes;
                 dropTelemetryUid = chain.TelemetryUtteranceId ?? telemetryUtteranceId ?? utteranceId;
-                chain.RemovePendingSlotToken(slotToken);
-                if (chain.Segments.Count > 0)
+                if (hasEarlierPrefix)
                 {
+                    chain.RemovePendingSlotToken(slotToken);
                     shortTailPromotion = PrepareChainPromotionLocked(
                         idx,
                         endpointLatencyMs,
@@ -1363,6 +1471,7 @@ public sealed partial class PersistentVoiceClient
                 else
                 {
                     _continuationChains.RemoveAt(idx);
+                    AbortActiveCaptureOnPrefixLossLocked(chain, commitGen);
                     if (!chain.TerminalEmitted)
                     {
                         chain.TerminalEmitted = true;
@@ -1402,11 +1511,18 @@ public sealed partial class PersistentVoiceClient
         if (droppedShortBytes is { } shortBytes)
         {
             RecordDroppedEmptyCommitTelemetry(shortBytes, commitReason, dropTelemetryUid);
-            // Converge valid prefix A1 FIRST while still holding _directSendTail, then clear residual <100ms tail.
-            if (shortTailPromotion is { } shortPromo)
-                CompleteChainPromotionDispatch(shortPromo);
-            if (shortBytes > 0)
-                await SendDirectResidualClearAsync(commitGen, "short_continuation_final_commit", ct).ConfigureAwait(false);
+            // Converge valid prefix A1 FIRST while still holding _directSendTail, and guarantee residual clear
+            // via finally even if a SpeechStopped/Final subscriber throws (P2 #7).
+            try
+            {
+                if (shortTailPromotion is { } shortPromo)
+                    CompleteChainPromotionDispatch(shortPromo);
+            }
+            finally
+            {
+                if (shortBytes > 0)
+                    await SendDirectResidualClearAsync(commitGen, "short_continuation_final_commit", ct).ConfigureAwait(false);
+            }
             return;
         }
         if (!registered)
@@ -1428,6 +1544,7 @@ public sealed partial class PersistentVoiceClient
             {
                 var failed = RemovePendingCommitSlotByTokenLocked(slotToken, ref failCancels, expectedGeneration: commitGen);
                 HandleCommitSendFailureLocked(slotToken, commitGen, failed, ref failCancels, ref failDiscards);
+                MarkDirectBufferDirtyIfUnflushedLocked(commitGen);
             }
             CancelAllCts(failCancels);
             EmitDiscards(failDiscards);
@@ -1442,6 +1559,7 @@ public sealed partial class PersistentVoiceClient
             {
                 var unsent = RemovePendingCommitSlotByTokenLocked(slotToken, ref unsentCancels, expectedGeneration: commitGen);
                 HandleCommitSendFailureLocked(slotToken, commitGen, unsent, ref unsentCancels, ref unsentDiscards);
+                MarkDirectBufferDirtyIfUnflushedLocked(commitGen);
             }
             CancelAllCts(unsentCancels);
             EmitDiscards(unsentDiscards);
@@ -1452,7 +1570,10 @@ public sealed partial class PersistentVoiceClient
         lock (_stateLock)
         {
             if (_connectionGeneration == commitGen)
+            {
                 _directOutboundAudioBytes = 0;
+                _serverVadConsumedBySpeechStoppedCount = 0;
+            }
             StartPendingCommitSlotDeadlineLocked(slotToken);
             int idx = FindChainIndexByIdLocked(chainId, commitGen);
             if (idx >= 0)

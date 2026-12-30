@@ -463,12 +463,14 @@ internal static class V131TentativeAsrCommitTests
         for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
         for (int i = 0; i < 20; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
 
-        // #148: Immediate tail speech after A's tentative commit send failure is suppressed until real silence!
+        // #148: Immediate tail speech after A's tentative commit send failure is suppressed until real silence,
+        // and the uncommitted override buffer stays fenced dirty until explicitly cleared before B!
         for (int i = 0; i < 4; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
         for (int i = 0; i < 30; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
-        bool suppressedTailSentZeroCommits = Volatile.Read(ref commitSendCount) == 1;
+        bool suppressedTailSentZeroCommits = Volatile.Read(ref commitSendCount) == 1 && client.IsDirectBufferDirtyForTesting;
+        await client.ClearAudioBufferAsync();
 
-        // Next utterance B starts cleanly after real silence completes!
+        // Next utterance B starts cleanly after real silence + explicit buffer clear!
         string? bFinal = null;
         client.CompletedTranscriptReceived += (_, text, _) => bFinal = text;
         for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
