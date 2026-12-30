@@ -4486,8 +4486,12 @@ internal static class DesktopAgentChecks
         await Draw("ink pen down id=mark 100,100 180,100", "ink pen up");
         Switch(101, 6101);
         await Draw("ink eraser down 140,100", "ink eraser up");
+        var survivingMarks = canvas.GetVisibleShapeSummariesForTesting().Where(s => s.Id == "mark").ToArray();
         bool p3EraserScopedOk =
-            canvas.GetVisibleShapeIds().Count(id => id == "mark") == 2 &&
+            survivingMarks.Length == 2 &&
+            survivingMarks.Any(s => s.OwnerPid == 7202) &&
+            survivingMarks.Any(s => s.OwnerPid is null) &&
+            !survivingMarks.Any(s => s.OwnerPid == 6101) &&
             overlay.InkLayer.Strokes.Count(s => s.Id == "mark" && s.OwnerPid == 7202) == 1 &&
             overlay.InkLayer.Strokes.Count(s => s.Id == "mark" && s.OwnerPid is null) == 1 &&
             !overlay.InkLayer.Strokes.Any(s => s.Id == "mark" && s.OwnerPid == 6101);
@@ -4611,8 +4615,11 @@ internal static class DesktopAgentChecks
             "ink pen down canvas=board id=cx 720,360 760,360", "ink pen up",
             "ink pen down canvas=board id=cx 720,390 780,390");
         _ = overlay.ClearDesktopAnnotationsPreservingCanvases();
+        var sealedCx = overlay.InkLayer.Strokes.Where(s => s.Id == "cx" && s.CanvasId == "board").ToArray();
         bool r2DesktopClearUnifiedSeal =
-            overlay.InkLayer.Strokes.Count(s => s.Id == "cx" && s.CanvasId == "board") == 1 &&
+            sealedCx.Length == 1 &&
+            sealedCx[0].Points.Count >= 2 &&
+            Math.Abs(sealedCx[0].Points[0].Y - 390.0) <= 1.0 &&
             canvas.GetVisibleShapeIds().Count(id => id == "cx") == 1 &&
             canvas.ActivePreviewShapeCountForTesting == 0;
 
@@ -4634,6 +4641,76 @@ internal static class DesktopAgentChecks
         Check(r2NoGhostPreview && r2UndoClean && r2ClearShapesAbortsSeal &&
               r2DesktopClearUnifiedSeal && r2ExplicitNullOwnerSparedAppA,
             $"v1.66 R2 regressions: no-ghost={r2NoGhostPreview}, undo-clean={r2UndoClean}, clear-aborts-seal={r2ClearShapesAbortsSeal}, desktop-clear-seal={r2DesktopClearUnifiedSeal}, null-owner-clear={r2ExplicitNullOwnerSparedAppA}");
+
+        // 6. v1.66 R3 Codex P1 #1-#4 & P2 #1 regressions:
+        //    (a) R3 P1 #1: `pen down x -> clear x` terminates engine & preview so late `pen up` cannot resurrect; `clear id x` repaints preview!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen down id=px 120,120 180,180", "clear px");
+        bool lateUpRejected = false;
+        try
+        {
+            var lateUpRes = await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen up"), frame, ct);
+            lateUpRejected = !lateUpRes.Ok;
+        }
+        catch (AssistantException)
+        {
+            lateUpRejected = true;
+        }
+        bool r3ClearLegacyTerminatedPreview =
+            lateUpRejected &&
+            !canvas.GetVisibleShapeIds().Contains("px") &&
+            canvas.ActivePreviewShapeCountForTesting == 0 &&
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "px");
+        await Draw("ink pen down id=px2 120,120 180,180");
+        long revBeforeClearIdPreview = canvas.PersistentVisualRevisionForTesting;
+        await Draw("clear id px2");
+        bool r3ClearIdRepaintedPreview =
+            canvas.PersistentVisualRevisionForTesting > revBeforeClearIdPreview &&
+            canvas.ActivePreviewShapeCountForTesting == 0 &&
+            !canvas.GetVisibleShapeIds().Contains("px2");
+
+        //    (b) R3 P1 #2: Gesture eraser erases one-shot WPF-only `ink pen` AND `undo_shape`-restored strokes!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen red 3 100,100 180,100", "ink eraser down 140,100", "ink eraser up");
+        bool r3OneShotPenErased = canvas.GetVisibleShapeIds().Count == 0;
+        await Draw("ink pen down id=u_pen 100,150 180,150", "ink pen up",
+                   "ink eraser down 140,150", "ink eraser up",
+                   "undo_shape",
+                   "ink eraser down 140,150", "ink eraser up");
+        bool r3UndoRestoredPenErased = !canvas.GetVisibleShapeIds().Contains("u_pen");
+
+        //    (c) R3 P1 #3: `rect y -> multi-point pen down px3 -> undo_shape -> Cancel` preserves & seals px3 in BOTH WPF and InkLayer!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("rect 300,100,400,200 blue id y", "ink pen down id=px3 120,120 180,180", "undo_shape");
+        overlay.CancelActiveInkTools();
+        bool r3UndoKeptLivePreviewAndSealed =
+            !canvas.GetVisibleShapeIds().Contains("y") &&
+            canvas.GetVisibleShapeIds().Contains("px3") &&
+            canvas.ActivePreviewShapeCountForTesting == 0 &&
+            overlay.InkLayer.Strokes.Count(s => s.Id == "px3") == 1;
+
+        //    (d) R3 P2 #1: Eraser gesture pins (CanvasId, OwnerPid) at Down so switching App A -> App B before Move spares App B!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen down id=p_a 100,100 180,100", "ink pen up");
+        Switch(101, 7202);
+        await Draw("ink pen down id=p_b 200,100 280,100", "ink pen up");
+        Switch(101, 6101);
+        await Draw("ink eraser down 140,100");
+        Switch(101, 7202);
+        await Draw("ink eraser move 240,100", "ink eraser up");
+        bool r3EraserPinnedOwnerAtDown =
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "p_a") &&
+            overlay.InkLayer.Strokes.Count(s => s.Id == "p_b" && s.OwnerPid == 7202) == 1 &&
+            canvas.GetVisibleShapeIds().SequenceEqual(["p_b"]);
+
+        Check(r3ClearLegacyTerminatedPreview && r3ClearIdRepaintedPreview &&
+              r3OneShotPenErased && r3UndoRestoredPenErased &&
+              r3UndoKeptLivePreviewAndSealed && r3EraserPinnedOwnerAtDown,
+            $"v1.66 R3 regressions: clear-prev={r3ClearLegacyTerminatedPreview}, clear-id-prev={r3ClearIdRepaintedPreview}, one-shot-erase={r3OneShotPenErased}, undo-erase={r3UndoRestoredPenErased}, undo-seal={r3UndoKeptLivePreviewAndSealed}, pin-eraser={r3EraserPinnedOwnerAtDown}");
     }
 
     private static async Task CheckReviewHudAsync()

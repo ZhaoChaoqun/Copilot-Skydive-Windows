@@ -328,8 +328,7 @@ public static class ArchitectureContractTests
         {
             var commentStripper = new Regex(@"//[^\r\n]*|/\*[\s\S]*?\*/", RegexOptions.Compiled);
             var bannedLegacyApi = new Regex(@"\b(?:keybd_event|mouse_event)\s*\(", RegexOptions.Compiled);
-            var bannedEntryPointAlias = new Regex(@"EntryPoint\s*=\s*""(?:SendInput|keybd_event|mouse_event)""", RegexOptions.Compiled);
-            var user32EntryPointAttr = new Regex(@"\[(?:DllImport|LibraryImport)\s*\([^\]]*user32[^\]]*EntryPoint\s*=", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            var bannedEntryPointAlias = new Regex(@"EntryPoint\s*=\s*(?:""(?:SendInput|keybd_event|mouse_event)""|[^""\s,)]+)", RegexOptions.Compiled);
             var sendInputRegex = new Regex(@"\bSendInput\s*\(", RegexOptions.Compiled);
 
             int desktopActionSendInputCount = 0;
@@ -349,8 +348,6 @@ public static class ArchitectureContractTests
                     violations.Add($"banned-legacy-input:{rel}");
                 if (bannedEntryPointAlias.IsMatch(code))
                     violations.Add($"banned-pinvoke-alias:{rel}");
-                if (!isDesktopActions && user32EntryPointAttr.IsMatch(code))
-                    violations.Add($"banned-user32-entrypoint:{rel}");
 
                 int sendMatches = sendInputRegex.Matches(code).Count;
                 if (sendMatches > 0)
@@ -366,14 +363,19 @@ public static class ArchitectureContractTests
                             int openBraceIdx = invokeBody.IndexOf('{');
                             int tagDeclIdx = invokeBody.IndexOf("PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag", StringComparison.Ordinal);
                             int loopIdx = invokeBody.IndexOf("for (int i = 0; i < inputs.Length; i++)", StringComparison.Ordinal);
-                            int mouseStampIdx = invokeBody.IndexOf(".Mouse.ExtraInfo = tag", StringComparison.Ordinal);
-                            int kbStampIdx = invokeBody.IndexOf(".Keyboard.ExtraInfo = tag", StringComparison.Ordinal);
                             int testHookIdx = invokeBody.IndexOf("if (SendInputInvokerForTesting", StringComparison.Ordinal);
                             int prodCallIdx = invokeBody.IndexOf("return SendInput(", StringComparison.Ordinal);
 
-                            // No `if (` or early `return` may appear before the unconditional tagging loop,
-                            // and tagging MUST precede BOTH the test hook branch AND the production SendInput call!
+                            // No `if` or early `return` may appear before the tagging loop, and the loop body itself
+                            // must consist strictly of unconditional INPUT_MOUSE/INPUT_KEYBOARD ExtraInfo = tag assignments!
                             string preamble = openBraceIdx >= 0 && loopIdx > openBraceIdx ? invokeBody[openBraceIdx..loopIdx] : string.Empty;
+                            string loopSection = loopIdx >= 0 && testHookIdx > loopIdx ? invokeBody[loopIdx..testHookIdx] : string.Empty;
+                            string normalizedLoop = Regex.Replace(loopSection, @"\s+", " ").Trim();
+                            const string expectedTagLoop =
+                                "for (int i = 0; i < inputs.Length; i++) { " +
+                                "if (inputs[i].Type == INPUT_MOUSE) inputs[i].Union.Mouse.ExtraInfo = tag; " +
+                                "else if (inputs[i].Type == INPUT_KEYBOARD) inputs[i].Union.Keyboard.ExtraInfo = tag; }";
+
                             bool preambleUnconditional =
                                 preamble.Length > 0 &&
                                 !preamble.Contains("if (", StringComparison.Ordinal) &&
@@ -384,10 +386,7 @@ public static class ArchitectureContractTests
                                 preambleUnconditional &&
                                 tagDeclIdx > openBraceIdx &&
                                 loopIdx > tagDeclIdx &&
-                                mouseStampIdx > loopIdx &&
-                                kbStampIdx > loopIdx &&
-                                testHookIdx > mouseStampIdx &&
-                                testHookIdx > kbStampIdx &&
+                                string.Equals(normalizedLoop, expectedTagLoop, StringComparison.Ordinal) &&
                                 prodCallIdx > testHookIdx &&
                                 sendInputRegex.Matches(invokeBody).Count == 1;
                         }

@@ -1079,30 +1079,28 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (_disposed)
             return new CancelActiveInkOutcome(false, false);
 
-        var outcome = _inkLayer.CancelActiveTools();
-        bool hasDiscarded = outcome.DiscardedStrokeKeys is { Count: > 0 };
-        bool hasSealed = outcome.SealedStrokeKeys is { Count: > 0 };
-        if ((hasDiscarded || hasSealed) &&
-            _canvas is { } canvas &&
-            !_dispatcher.HasShutdownStarted &&
-            !_dispatcher.HasShutdownFinished)
+        CancelActiveInkOutcome Execute()
         {
-            void ReconcileCancelledTools()
+            if (_disposed)
+                return new CancelActiveInkOutcome(false, false);
+            var outcome = _inkLayer.CancelActiveTools();
+            if (_canvas is { } canvas)
             {
-                if (_disposed)
-                    return;
-                if (hasDiscarded)
-                    canvas.RemovePreviewShapesBySemanticKeysOnUi(outcome.DiscardedStrokeKeys!);
-                if (hasSealed)
-                    canvas.FinalizeSealedStrokeKeysOnUi(outcome.SealedStrokeKeys!);
+                if (outcome.DiscardedStrokeKeys is { Count: > 0 } discardKeys)
+                    canvas.RemovePreviewShapesBySemanticKeysOnUi(discardKeys);
+                if (outcome.SealedStrokeKeys is { Count: > 0 } sealedKeys)
+                    canvas.FinalizeSealedStrokeKeysOnUi(sealedKeys);
             }
-            if (_dispatcher.CheckAccess())
-                ReconcileCancelledTools();
-            else
-                _dispatcher.Invoke(ReconcileCancelledTools);
+            return new CancelActiveInkOutcome(outcome.HadActiveGesture, outcome.HasCommittedStrokes);
         }
 
-        return new CancelActiveInkOutcome(outcome.HadActiveGesture, outcome.HasCommittedStrokes);
+        if (_dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+        {
+            var fallback = _inkLayer.CancelActiveTools();
+            return new CancelActiveInkOutcome(fallback.HadActiveGesture, fallback.HasCommittedStrokes);
+        }
+
+        return _dispatcher.CheckAccess() ? Execute() : _dispatcher.Invoke(Execute);
     }
 
     public bool RemovePlatter(string platterId)
@@ -1495,13 +1493,20 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 if (eraser.Gesture != InkGestureKind.Stroke)
                 {
                     var inkPts = eraser.InkPoints ?? eraser.Points.Select(static p => new InkPoint(p.X, p.Y)).ToArray();
-                    int? eraserOwner = string.IsNullOrWhiteSpace(eraser.CanvasId) ? ResolveDesktopOwnerPid() : null;
+                    string? resolvedEraserCanvas = !string.IsNullOrWhiteSpace(eraser.CanvasId) ? eraser.CanvasId.Trim() : null;
+                    if (eraser.Gesture == InkGestureKind.Down && resolvedEraserCanvas is null &&
+                        inkPts.Count > 0 && inkPts[0].IsAbsolute && _canvas is { } existingBoard)
+                    {
+                        var firstPhys = MapPoint(inkPts[0].X, inkPts[0].Y, map);
+                        resolvedEraserCanvas = existingBoard.FindEnclosingCanvasId(firstPhys.X, firstPhys.Y);
+                    }
+                    int? eraserOwner = resolvedEraserCanvas is null ? ResolveDesktopOwnerPid() : null;
                     var outcome = _inkLayer.Execute(new InkCommandRequest(
                         InkToolKind.Eraser,
                         eraser.Gesture,
                         inkPts,
                         Size: eraser.Width,
-                        CanvasId: eraser.CanvasId,
+                        CanvasId: resolvedEraserCanvas,
                         OwnerPid: eraserOwner));
                     int removedCount = 0;
                     if (outcome.ErasedStrokeKeys is { Count: > 0 } erasedKeys)
@@ -1519,11 +1524,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     {
                         var mappedEraserPts = eraser.Points.Select(p => MapPoint(p.X, p.Y, map)).ToList();
                         double mappedW = MapScalarLength(eraser.Width, map);
+                        // Skip only strokes actively managed by InkLayerEngine (already tested above);
+                        // one-shot WPF pen shapes and undo_shape-restored strokes remain erasable in pinned scope.
+                        var managedKeys = _inkLayer.GetCommittedStrokeKeysSnapshot();
                         removedCount += _canvas?.Erase(
-                            eraser with { Points = mappedEraserPts, Width = mappedW },
-                            ownerPid: eraserOwner,
+                            eraser with { Points = mappedEraserPts, Width = mappedW, CanvasId = outcome.ResolvedEraserCanvasId },
+                            ownerPid: outcome.ResolvedEraserOwnerPid,
                             hasExplicitOwner: true,
-                            skipPenStrokes: true) ?? 0;
+                            skipManagedStrokeKeys: managedKeys) ?? 0;
                     }
                     return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                     {
@@ -1676,7 +1684,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                             toFrame,
                             nextCanvas.DisplayHandle ?? _inkLayer.ActiveDisplayHandle);
                         if (migOutcome.DiscardedStrokeKeys.Count > 0)
-                            EnsureCanvasOnUi().RemoveShapesBySemanticKeys(migOutcome.DiscardedStrokeKeys, pushUndo: false);
+                            EnsureCanvasOnUi().RemovePreviewShapesBySemanticKeysOnUi(migOutcome.DiscardedStrokeKeys);
+                        if (migOutcome.SealedStrokeKeys is { Count: > 0 } migSealed)
+                            EnsureCanvasOnUi().FinalizeSealedStrokeKeysOnUi(migSealed);
                     }
                 }
 

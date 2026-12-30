@@ -894,21 +894,24 @@ public sealed class DesktopCanvasWindow : Window
         return (changed, removed, (IReadOnlyList<string>)removedLabelIds, (IReadOnlyList<string>)removedStreamingIds);
     });
 
-    private bool PrunePreviewShapesOnUi(Predicate<ShapeSceneItem> matches)
+    private int PrunePreviewShapesCountOnUi(Predicate<ShapeSceneItem> matches)
     {
         if (_previewShapesByKey.Count == 0)
-            return false;
-        bool changed = false;
+            return 0;
+        int removed = 0;
         foreach (var kv in _previewShapesByKey.ToArray())
         {
             if (matches(kv.Value))
             {
                 _previewShapesByKey.Remove(kv.Key);
-                changed = true;
+                removed++;
             }
         }
-        return changed;
+        return removed;
     }
+
+    private bool PrunePreviewShapesOnUi(Predicate<ShapeSceneItem> matches) =>
+        PrunePreviewShapesCountOnUi(matches) > 0;
 
     private bool PruneShapeHistoryOnUi(Predicate<ShapeSceneItem> clearShape)
     {
@@ -3064,7 +3067,11 @@ public sealed class DesktopCanvasWindow : Window
         }
     });
 
-    public int Erase(EraserAction action, int? ownerPid = null, bool hasExplicitOwner = false, bool skipPenStrokes = false) => RunOnUi(() =>
+    public int Erase(
+        EraserAction action,
+        int? ownerPid = null,
+        bool hasExplicitOwner = false,
+        IReadOnlySet<DrawnShapeSemanticKey>? skipManagedStrokeKeys = null) => RunOnUi(() =>
     {
         int removed = 0;
         string? canvasFilter = string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim();
@@ -3080,7 +3087,7 @@ public sealed class DesktopCanvasWindow : Window
             string target = action.TargetIdOrGroup.Trim();
             bool ShapeMatches(ShapeSceneItem s) =>
                 InScope(s.CanvasId, s.DisplayHandle, s.OwnerPid) &&
-                (!skipPenStrokes || !s.IsPenStroke) &&
+                !(skipManagedStrokeKeys is not null && skipManagedStrokeKeys.Contains(s.SemanticKey)) &&
                 MatchesTarget(s, target);
             bool hasMatchingShapes = _shapes.Any(ShapeMatches);
             if (hasMatchingShapes)
@@ -3130,7 +3137,7 @@ public sealed class DesktopCanvasWindow : Window
         var toRemove = new List<ShapeSceneItem>();
         foreach (var shape in _shapes)
         {
-            if (skipPenStrokes && shape.IsPenStroke)
+            if (skipManagedStrokeKeys is not null && skipManagedStrokeKeys.Contains(shape.SemanticKey))
                 continue;
             if (!InScope(shape.CanvasId, shape.DisplayHandle, shape.OwnerPid))
                 continue;
@@ -3257,7 +3264,6 @@ public sealed class DesktopCanvasWindow : Window
 
         var snapshot = _shapeUndoStack.Pop();
         _shapes.Clear();
-        _previewShapesByKey.Clear();
         _shapes.AddRange(snapshot);
         CommitSceneChangeOnUi();
         return true;
@@ -3353,11 +3359,16 @@ public sealed class DesktopCanvasWindow : Window
                 bool MatchesLabel(LabelSceneItem l) => OnDesktop(l.DisplayHandle, l.CanvasId) &&
                     (MatchesId(l.Id) || MatchesId(l.PersistentName)) &&
                     MatchesOwner(l.AttachedAppPid);
-                var shapeIds = _shapes.Where(MatchesShape).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var shapeIds = _shapes.Where(MatchesShape)
+                    .Concat(_previewShapesByKey.Values.Where(MatchesShape))
+                    .Select(s => s.Id)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
                 if (shapeIds.Count > 0)
                 {
-                    PushShapeUndoSnapshotOnUi();
+                    if (_shapes.Any(MatchesShape))
+                        PushShapeUndoSnapshotOnUi();
                     removed += _shapes.RemoveAll(MatchesShape);
+                    removed += PrunePreviewShapesCountOnUi(MatchesShape);
                     DesktopStrokesDismissed?.Invoke(_activeDisplayHandle, effectiveOwner, shapeIds);
                 }
                 PruneShapeHistoryOnUi(MatchesShape);
@@ -3398,7 +3409,7 @@ public sealed class DesktopCanvasWindow : Window
         bool MatchesOwner(int? pid) => canvasId is not null || pid == ownerPid;
         bool MatchesShape(ShapeSceneItem s) => InScope(s.CanvasId, s.DisplayHandle) &&
             MatchesId(s.Id) && MatchesOwner(s.OwnerPid);
-        int removed = _shapes.RemoveAll(MatchesShape);
+        int removed = _shapes.RemoveAll(MatchesShape) + PrunePreviewShapesCountOnUi(MatchesShape);
         PruneShapeHistoryOnUi(MatchesShape);
 
         var platter = _platters.Find(p => InScope(p.CanvasId, p.DisplayHandle) && MatchesId(p.Id) && MatchesOwner(p.OwnerPid));
