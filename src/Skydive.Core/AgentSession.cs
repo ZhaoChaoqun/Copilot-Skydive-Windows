@@ -2016,7 +2016,7 @@ public sealed partial class AgentSession : IDisposable
         Func<bool>? entryStillValid = null,
         long? expectedEpochForFallback = null,
         ulong? ownedPromotionTaskId = null,
-        bool rejectIfNewerSpeculativePending = false)
+        long? expectedSpeculativePublishSequence = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         userInput ??= string.Empty;
@@ -2114,7 +2114,8 @@ public sealed partial class AgentSession : IDisposable
                      (deferredFlushReason is not null && (!hadDeferredFragments || _activeTurn is not null || IsPromotingSpeculative)) ||
                      (expectedEpochForFallback is { } reqEpoch && TurnEpoch != reqEpoch) ||
                      (ownedPromotionTaskId is { } ownProm && !IsSpeculativePromotionTaskCurrent(ownProm)) ||
-                     (rejectIfNewerSpeculativePending && HasPendingSpeculativeLocked()))
+                     (expectedSpeculativePublishSequence is { } expectedPubSeq &&
+                      IsSpeculativePublishSequenceSupersededLocked(expectedPubSeq)))
             {
                 rejectedNonPromoted = true;
             }
@@ -8169,27 +8170,51 @@ public sealed partial class AgentSession : IDisposable
             var summarySayLines = new List<string>();
             int summaryNonSayCommands = 0;
             ulong? summaryGen = _model.ReserveResponseGeneration();
+            using var summaryCts = CancellationTokenSource.CreateLinkedTokenSource(turnCt);
+            CancellationToken summaryCt = summaryCts.Token;
             lock (_turnControlGate)
-                _activeResponseGeneration = summaryGen;
-            ModelTurnOutcome summaryOutcome = await _model.StreamTurnAsync(
-                summaryRequest,
-                delta =>
+            {
+                if (!ReferenceEquals(_activeTurn, currentTurn) ||
+                    !IsCurrentTurn(currentTurn.Epoch, turnCt) ||
+                    currentTurn.HardRevoked ||
+                    currentTurn.Permit.IsRevoked)
                 {
-                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
-                        return;
-
-                    foreach (WireCommand cmd in summaryParser.Feed(delta))
+                    return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                }
+                _activeResponseGeneration = summaryGen;
+                currentTurn.StepCts = summaryCts;
+            }
+            ModelTurnOutcome summaryOutcome;
+            try
+            {
+                summaryOutcome = await _model.StreamTurnAsync(
+                    summaryRequest,
+                    delta =>
                     {
-                        if (cmd.Action is SayAction say)
-                            summarySayLines.Add(say.Text);
-                        else
-                            summaryNonSayCommands++;
-                    }
-                },
-                summaryGen,
-                turnCt).ConfigureAwait(false);
+                        if (!IsCurrentTurn(currentTurn.Epoch, summaryCt) || IsTurnHardRevoked(currentTurn))
+                            return;
 
-            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                        foreach (WireCommand cmd in summaryParser.Feed(delta))
+                        {
+                            if (cmd.Action is SayAction say)
+                                summarySayLines.Add(say.Text);
+                            else
+                                summaryNonSayCommands++;
+                        }
+                    },
+                    summaryGen,
+                    summaryCt).ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_turnControlGate)
+                {
+                    if (ReferenceEquals(currentTurn.StepCts, summaryCts))
+                        currentTurn.StepCts = null;
+                }
+            }
+
+            if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || IsTurnHardRevoked(currentTurn))
                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
             if (summaryOutcome.IsHardSafetyOrZeroUsageStop)
@@ -9042,12 +9067,24 @@ public sealed partial class AgentSession : IDisposable
     {
         string reason = turn.InterruptReason ?? "cancelled";
 
+        CancellationTokenSource? expiredGateHoldTimer = null;
         lock (_turnControlGate)
         {
-            // A hook or the caller can cancel directly during a drag, without going through InterruptAsync.
+            // A hook, steering window expiry under PreflightSteeringBrakeUid, or caller can interrupt directly
+            // without going through InterruptAsync: always retain executed EffectLedger and detach any gated hold!
             if (ReferenceEquals(_activeTurn, turn) && turn.Epoch == TurnEpoch)
+            {
                 HandleInterruptedExternalActionsIfNeeded(turn);
+                _lateReceiptRouter.MigrateTargets(LateReceiptTarget.ActiveEffectLedger, LateReceiptTarget.RetainedPostStopLedger);
+                _lateReceiptRouter.RegisterEpoch(turn.Epoch, LateReceiptTarget.RetainedPostStopLedger, turn.EffectLedger);
+                if (turn.PreflightSteeringBrakeUid is { } gateUid)
+                {
+                    turn.PreflightSteeringBrakeUid = null;
+                    RemovePendingBargeInLocked(gateUid, out expiredGateHoldTimer);
+                }
+            }
         }
+        TryCancel(expiredGateHoldTimer);
 
         _telemetry.RecordEvent("turn.done", turn.TurnId, new Dictionary<string, object?>
         {

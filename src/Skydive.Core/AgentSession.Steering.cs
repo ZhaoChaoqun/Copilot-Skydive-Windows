@@ -1031,6 +1031,7 @@ public sealed partial class AgentSession
         List<TaskCompletionSource<bool>>? waitersToResume = null;
         TaskCompletionSource<bool>? holdWaiter = null;
         CancellationTokenSource? stepCtsToCancel = null;
+        CancellationTokenSource? holdTimerToCancel = null;
         long? revokedEpoch = null;
 
         lock (_turnControlGate)
@@ -1044,6 +1045,7 @@ public sealed partial class AgentSession
                 holdWaiter = DetachContinuationHoldWaiterLocked(turn, clearFollowUpUids: true);
                 stepCtsToCancel = turn.StepCts;
                 revokedEpoch = turn.Epoch;
+                RemovePendingBargeInLocked(key, out holdTimerToCancel);
                 _lateReceiptRouter.MigrateTargets(LateReceiptTarget.ActiveEffectLedger, LateReceiptTarget.RetainedPostStopLedger);
                 _lateReceiptRouter.RegisterEpoch(turn.Epoch, LateReceiptTarget.RetainedPostStopLedger, turn.EffectLedger);
             }
@@ -1052,6 +1054,7 @@ public sealed partial class AgentSession
         ExecutionPermit.ResumeWaiters(waitersToResume);
         holdWaiter?.TrySetResult(true);
         TryCancel(stepCtsToCancel);
+        TryCancel(holdTimerToCancel);
         return revokedEpoch;
     }
 
@@ -1093,11 +1096,11 @@ public sealed partial class AgentSession
 
     internal bool HasPreflightFinalBrake(string? uid) => TryPeekPreflightFinalBrake(uid, out _);
 
-    private bool HasPreflightFinalBrakeLocked(string? uid)
+    private bool HasPreflightFinalBrakeLocked(string? uid, long currentEpoch)
     {
         if (!string.IsNullOrWhiteSpace(uid))
             return _preflightFinalBrakes.ContainsKey(uid.Trim());
-        return _anonymousPreflightFinalBrakeEpoch.HasValue;
+        return _anonymousPreflightFinalBrakeEpoch is { } anonEpoch && anonEpoch == currentEpoch;
     }
 
     private void RecordPreflightFinalBrakeLocked(string? uid, long brakedEpoch, bool pttPreAuthorized)
@@ -1204,8 +1207,6 @@ public sealed partial class AgentSession
                 return false;
             if (normUid is not null && (IsUtteranceResolved(normUid) || _cancelledUtteranceIds.Contains(normUid)))
                 return false;
-            if (HasPreflightFinalBrakeLocked(keyUid))
-                return false;
             bool alreadyPartialBraked = (normUid is null && normItem is null)
                 ? (_hasAnonymousPartialBrake &&
                    (expectedTurnEpoch is null ||
@@ -1223,6 +1224,8 @@ public sealed partial class AgentSession
             lock (_turnControlGate)
             {
                 if (expectedTurnEpoch is { } reqEpoch && TurnEpoch != reqEpoch)
+                    return false;
+                if (HasPreflightFinalBrakeLocked(keyUid, TurnEpoch))
                     return false;
 
                 bool hasActive;
@@ -1245,16 +1248,16 @@ public sealed partial class AgentSession
                 if (_activeTurn?.Review is { Visible: true, Invalidated: false })
                     return false;
 
-                // P0 #1 (Design Subtraction): Zero-timer, strictly turn-scoped PreflightSteeringBrakeUid gate!
-                // For a named authoritative BrakeAndSteer Final hitting an un-expired yielding steering window,
-                // stamp THIS exact TurnRunState instance so CanDeliverSteeringLocked refuses to mint an open permit
-                // if the window expires before Final settles — ZERO timers, ZERO _pendingBargeIns interference,
-                // ZERO successor turn risk!
+                // P0 #1 + R5 P1 #1: Zero-timer, strictly turn-scoped PreflightSteeringBrakeUid gate!
+                // Idempotent when Host + Core both preflight the same keyUid on the same turn; a distinct second
+                // concurrent BrakeAndSteer UID falls through cleanly to synchronous hard-revoke!
                 if (!isPartial &&
                     keyUid is not null &&
                     brakeIntent.Kind == VoiceBrakeIntentKind.BrakeAndSteer &&
-                    _activeTurn is { Permit.IsYielding: true, PreflightSteeringBrakeUid: null, SteeringInbox.Window: { } steerWindow } &&
-                    !steerWindow.Ready.Task.IsCompleted)
+                    _activeTurn is { Permit.IsYielding: true, SteeringInbox.Window: { } steerWindow } &&
+                    !steerWindow.Ready.Task.IsCompleted &&
+                    (_activeTurn.PreflightSteeringBrakeUid is null ||
+                     string.Equals(_activeTurn.PreflightSteeringBrakeUid, keyUid, StringComparison.Ordinal)))
                 {
                     _activeTurn.PreflightSteeringBrakeUid = keyUid;
                     return false;

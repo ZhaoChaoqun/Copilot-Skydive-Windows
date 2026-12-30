@@ -81,6 +81,7 @@ public sealed partial class AgentSession
     private sealed class PendingSpeculativeTurn
     {
         public Guid Token { get; init; }
+        public long PublishSequence { get; set; }
         public string? UtteranceId { get; init; }
         public SpeculativeAttemptState Attempt { get; init; } = new();
         public DecisionPlan? Decision { get; init; }
@@ -269,7 +270,12 @@ public sealed partial class AgentSession
     private ulong _speculativeSemanticVerifyGeneration;
 
     internal bool HasPendingSpeculativeTurnForTesting { get { lock (_speculativeGate) return _pendingSpeculativeTurn is not null; } }
-    private bool HasPendingSpeculativeLocked() { lock (_speculativeGate) return _pendingSpeculativeTurn is not null; }
+    private long _speculativePublishSequence;
+    private bool IsSpeculativePublishSequenceSupersededLocked(long expectedPublishSequence)
+    {
+        lock (_speculativeGate)
+            return _pendingSpeculativeTurn is not null || _speculativePublishSequence != expectedPublishSequence;
+    }
     internal bool HasActiveSpeculativeTurnForTesting { get { lock (_speculativeGate) return _pendingSpeculativeTurn?.LaunchStatus == SpeculativeLaunchStatus.Active; } }
     internal bool IsVerifyingSpeculativeSemanticForTesting { get { lock (_speculativeGate) return _pendingSemanticVerify is not null; } }
     internal bool IsSpeechStoppedWatchdogArmedForTesting { get { lock (_voiceStateGate) return _speechStoppedWatchdogCts is not null; } }
@@ -3270,6 +3276,7 @@ public sealed partial class AgentSession
                 !_voiceUtteranceLedger.Insert(pending.UtteranceId, VoiceUtteranceFlags.Speculated))
                 return false;
             var cts = pending.LaunchCts = new CancellationTokenSource();
+            pending.PublishSequence = ++_speculativePublishSequence;
             _pendingSpeculativeTurn = pending;
             pending.LaunchTask = Task.Run(() => RunSpeculativeLaunchAsync(pending, cts.Token), CancellationToken.None);
             return true;
@@ -3698,7 +3705,7 @@ public sealed partial class AgentSession
                 voiceUtteranceId: effectiveUid,
                 entryStillValid: entryStillValid,
                 expectedEpochForFallback: expectedRouteEpoch,
-                rejectIfNewerSpeculativePending: true).ConfigureAwait(false);
+                expectedSpeculativePublishSequence: pending.PublishSequence).ConfigureAwait(false);
         }
 
         if (pending.Decision is not null &&

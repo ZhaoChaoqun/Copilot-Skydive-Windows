@@ -481,6 +481,72 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
               summaryGotLedger &&
               !turn3ReplayedLedger,
             $"v1.78 R4 P1#5: budget summary clears rolled-back delivered historical ledger (t2Budget={t2.BudgetExhausted}, t3Comp={t3.Completed}, summaryGot={summaryGotLedger}, turn3Replayed={turn3ReplayedLedger}, prompts={bPrompts.Length})");
+
+        // 4. R5 P0#2/#4: Unconsumed anonymous preflight from Turn A MUST NOT suppress anonymous preflight on Turn B!
+        var r5AEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r5ARelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r5BEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r5BRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r5Desk = new TwoTurnBlockingDesktop(r5AEntered, r5ARelease, r5BEntered, r5BRelease);
+        var r5Model = new FakeModelClient(req =>
+            Task.FromResult(!req.IsContinuation ? "move 100,200\nclick\npress return\ndone\n" : "done\n"));
+        using var r5Session = new AgentSession(
+            r5Model, SkydiveWireProtocol.Default, r5Desk, new FakeOverlay(),
+            NullTelemetrySink.Instance, new FakeArchive(), new InMemoryStore(),
+            new AgentSessionOptions { VoiceHoldEnabled = true });
+        r5Session.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> r5A = r5Session.SubmitTurnAsync("R5 Turn A", fromVoice: false);
+        await r5AEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        // Anonymous preflight on Turn A (deliberately NEVER consumed by a Final!)
+        bool anonPreflightA = r5Session.TryPreflightSyncBrakeRevoke("别发", goodMetrics, uid: null, itemId: null, expectedTurnEpoch: r5Session.TurnEpoch);
+        r5ARelease.TrySetResult();
+        _ = await r5A.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+
+        Task<AgentTurnReport> r5B = r5Session.SubmitTurnAsync("R5 Turn B", fromVoice: false);
+        await r5BEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        // Anonymous preflight on Turn B MUST still revoke Turn B!
+        bool anonPreflightB = r5Session.TryPreflightSyncBrakeRevoke("别发", goodMetrics, uid: null, itemId: null, expectedTurnEpoch: r5Session.TurnEpoch);
+        r5BRelease.TrySetResult();
+        AgentTurnReport r5BRep = await r5B.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        check(anonPreflightA && anonPreflightB && r5BRep.Interrupted,
+            $"v1.78 R5 P0#2/#4: unconsumed anonymous preflight from Turn A does NOT block Turn B anonymous preflight (A={anonPreflightA}, B={anonPreflightB}, B.Interrupted={r5BRep.Interrupted})");
+
+        // 5. R5 P1#1a + #1c: Host + Core double preflight on SAME UID is idempotent (cooperative steer succeeds),
+        //    and VoiceHoldEnabled=true speech_stopped hold is cleanly detached when preflight gate revokes on drop!
+        var dEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dDesk = new BlockingToolDesktop(dEntered, dRelease);
+        int dCalls = 0;
+        var dPrompts = new ConcurrentQueue<string>();
+        var dModel = new FakeModelClient(req =>
+        {
+            dPrompts.Enqueue(req.UserText);
+            return Task.FromResult(Interlocked.Increment(ref dCalls) == 1 ? "move 100,200\nclick\ndone\n" : "say \"Steered\"\ndone\n");
+        });
+        double dMono = 10.0;
+        using var dSession = new AgentSession(
+            dModel, SkydiveWireProtocol.Default, dDesk, new FakeOverlay(),
+            NullTelemetrySink.Instance, new FakeArchive(), new InMemoryStore(),
+            new AgentSessionOptions { VoiceHoldEnabled = true },
+            monotonicNowProvider: () => dMono);
+        dSession.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> dTurn = dSession.SubmitTurnAsync("Draft mail", fromVoice: false);
+        await dEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        long dEpoch = dSession.TurnEpoch;
+        _ = await dSession.HandleVoiceFinalTranscriptAsync("然后帮我", goodMetrics, "u-d1").ConfigureAwait(false);
+        // Simulate Host preflight followed by Core preflight on the exact SAME UID ("u-d2"):
+        bool hostPf = dSession.TryPreflightSyncBrakeRevoke("别发，改给小林", goodMetrics, "u-d2", expectedTurnEpoch: dEpoch, isPartial: false);
+        bool corePf = dSession.TryPreflightSyncBrakeRevoke("别发，改给小林", goodMetrics, "u-d2", expectedTurnEpoch: dEpoch, isPartial: false);
+        dSession.OnVoiceSpeechStopped(itemId: "u-d2");
+        _ = await dSession.HandleVoiceFinalTranscriptAsync("别发，改给小林", goodMetrics, "u-d2", preflightTurnEpoch: dEpoch).ConfigureAwait(false);
+        dMono += 10.0; // expire window cleanly
+        dRelease.TrySetResult();
+        AgentTurnReport dRep = await dTurn.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool steeredGotRedirect = dPrompts.Any(p => p.Contains("别发，改给小林", StringComparison.Ordinal));
+        check(!hostPf && !corePf && dRep.Completed && steeredGotRedirect,
+            $"v1.78 R5 P1#1: Host+Core double preflight on same UID is idempotent and delivers steering cleanly (completed={dRep.Completed}, gotRedirect={steeredGotRedirect})");
     }
 
     private sealed class TwoTurnBlockingDesktop(
