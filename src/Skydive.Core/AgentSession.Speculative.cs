@@ -1752,7 +1752,15 @@ public sealed partial class AgentSession
                 bool ownsForegroundWatchdog = false;
                 bool activeVoiceNow = false;
                 bool mutedNow = false;
+                bool epochStillMatches = false;
+                ulong postDetachWatchdogGen = initialWatchdogGen;
+                long targetBrakeEpoch = matchedPartialBrake ? partialBrakedEpoch : initialRouteEpoch;
                 CancellationTokenSource? suppressedWatchdog = null;
+                List<string>? retiredForBrake = null;
+
+                // Evaluate foreground ownership, watchdog detachment, AND compound-brake predecessor retirement
+                // atomically in ONE single _voiceStateGate (-> _turnControlGate) critical section so no successor
+                // B/C can interleave between foreground ownership check and RetireThroughDecisionBrakeLocked!
                 lock (_voiceStateGate)
                 {
                     if (normalizedItemId is not null)
@@ -1774,26 +1782,12 @@ public sealed partial class AgentSession
                         _activeVoiceTelemetryUtteranceId = null;
                         _transcriptBuffer = string.Empty;
                         suppressedWatchdog = DetachSpeechStoppedWatchdogLocked();
+                        postDetachWatchdogGen = _speechStoppedWatchdogGeneration;
                     }
                     activeVoiceNow = _voiceSessionActive;
                     mutedNow = _voiceMuted;
-                }
-                TryCancel(suppressedWatchdog);
-                DiscardPendingSpeculative(
-                    reason: "voice_admission_suppressed",
-                    utteranceId: normalizedItemId,
-                    onlyIfMatchesUtteranceId: normalizedItemId);
 
-                // Compound urgent brake from a suppressed non-owner (e.g. "别发，改给玉林"):
-                // Retire ONLY predecessors strictly up through this utterance in speech-onset order (preserving
-                // any newer successor B/C that already started in the same TurnEpoch!), and touch watchdog,
-                // prefetched frame, or HUD ONLY when this utterance still owns the foreground UID & watchdog generation!
-                if (admission.BrakeOnly)
-                {
-                    long targetBrakeEpoch = matchedPartialBrake ? partialBrakedEpoch : initialRouteEpoch;
-                    bool epochStillMatches = false;
-                    List<string>? retiredForBrake = null;
-                    lock (_voiceStateGate)
+                    if (admission.BrakeOnly)
                     {
                         lock (_turnControlGate)
                         {
@@ -1802,7 +1796,6 @@ public sealed partial class AgentSession
                             if (epochStillMatches && (ownsForegroundWatchdog || inOrderChain))
                             {
                                 retiredForBrake = [];
-                                // Snapshot buffered UIDs before RetireThroughDecisionBrakeLocked trims older fragments
                                 List<string>? beforeBufferedUids = _unactedVoiceBuffer.IsEmpty
                                     ? null
                                     : _unactedVoiceBuffer.Entries
@@ -1831,6 +1824,18 @@ public sealed partial class AgentSession
                             }
                         }
                     }
+                }
+                TryCancel(suppressedWatchdog);
+                DiscardPendingSpeculative(
+                    reason: "voice_admission_suppressed",
+                    utteranceId: normalizedItemId,
+                    onlyIfMatchesUtteranceId: normalizedItemId);
+
+                // Compound urgent brake from a suppressed non-owner (e.g. "别发，改给玉林"):
+                // predecessor retirement already happened atomically above; now brake active turn or reset HUD
+                // strictly when this utterance still owns postDetachWatchdogGen and TurnEpoch == targetBrakeEpoch!
+                if (admission.BrakeOnly)
+                {
                     if (retiredForBrake is { Count: > 0 })
                     {
                         foreach (string predUid in retiredForBrake)
@@ -1857,7 +1862,8 @@ public sealed partial class AgentSession
                     {
                         ReleaseVoiceHold(normalizedItemId);
                         if (epochStillMatches && ownsForegroundWatchdog &&
-                            Volatile.Read(ref _speechStoppedWatchdogGeneration) == initialWatchdogGen)
+                            Volatile.Read(ref _speechStoppedWatchdogGeneration) == postDetachWatchdogGen &&
+                            TurnEpoch == targetBrakeEpoch)
                         {
                             ClearPrefetchedFrame(preserveVisualWarmup: true);
                             _transcriptFeedback.Clear();
@@ -1874,7 +1880,8 @@ public sealed partial class AgentSession
                 }
 
                 ReleaseVoiceHold(normalizedItemId);
-                if (ownsForegroundWatchdog && !HasActiveTurn && !IsPromotingSpeculative)
+                if (ownsForegroundWatchdog && !HasActiveTurn && !IsPromotingSpeculative &&
+                    Volatile.Read(ref _speechStoppedWatchdogGeneration) == postDetachWatchdogGen)
                 {
                     ClearPrefetchedFrame(preserveVisualWarmup: true);
                     var flushed = await FlushDeferredVoiceFragmentsIfNeededAsync(
