@@ -963,7 +963,23 @@ public sealed class EffectLedger
             return null;
 
         string? cleanId = string.IsNullOrWhiteSpace(commandId) ? null : commandId.Trim();
-        string resolvedId = cleanId ?? $"#{_nextCommandSequence++}";
+        string resolvedId;
+        if (cleanId is not null)
+        {
+            resolvedId = cleanId;
+            // Codex R2 P2#2: Always advance _nextCommandSequence past any explicit "#N" receipt ID
+            // so a pre-dispatch rewind + explicit Failed settlement can never produce a duplicate #1!
+            if (cleanId.Length > 1 && cleanId[0] == '#' &&
+                int.TryParse(cleanId[1..], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int seq) &&
+                seq >= _nextCommandSequence)
+            {
+                _nextCommandSequence = seq + 1;
+            }
+        }
+        else
+        {
+            resolvedId = $"#{_nextCommandSequence++}";
+        }
         string? cleanDetail = SanitizeDetail(detail);
 
         var receipt = new CommandReceipt(

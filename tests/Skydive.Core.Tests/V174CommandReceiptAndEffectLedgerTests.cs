@@ -96,11 +96,21 @@ internal static class V174CommandReceiptAndEffectLedgerTests
         // AND monotonically merges the late UP event count (1 -> 2) onto the existing #1 receipt!
         bool lateSettled = ledger.CompleteExecutingExternalAsExecuted("press enter", postedEvents: 2, expectedCommandId: id1Retry);
 
-        // Pre-dispatch yield before any OS output rewinds unused #1 so RecordCancelled starts cleanly at #1 (Codex R1 P2#6):
+        // Pre-dispatch yield before any OS output rewinds unused #1 so RecordCancelled starts cleanly at #1 (Codex R1 P2#6),
+        // AND if a retried command fails preflight using explicit #1, the next receipt advances cleanly to #2 (Codex R2 P2#2)!
         var yieldLedger = new EffectLedger();
-        _ = yieldLedger.BeginExecutingExternalAction("click 10,10");
+        string reservedId = yieldLedger.BeginExecutingExternalAction("click 10,10");
         yieldLedger.EndExecutingExternalAction();
         yieldLedger.RecordCancelled("click 10,10", isExternalAction: true, isVisualAction: false);
+
+        var retryFailLedger = new EffectLedger();
+        string rId = retryFailLedger.BeginExecutingExternalAction("hotkey ctrl+c");
+        retryFailLedger.EndExecutingExternalAction(); // rewound #1 on Withheld
+        retryFailLedger.CompleteExecutingExternalAsFailed("hotkey ctrl+c", detail: "focus_drift", expectedCommandId: rId);
+        retryFailLedger.RecordCancelled("press enter", isExternalAction: true, isVisualAction: false);
+
+        // Late CompleteExecutingExternalAsUnknown with same commandId also merges monotonic counts (Codex R2 P2#1):
+        ledger.CompleteExecutingExternalAsUnknown("press enter", postedEvents: 3, deliveredUtf16Units: 0, expectedCommandId: id1Retry);
 
         check(id1 == "#1" &&
               id1Retry == "#1" &&
@@ -108,12 +118,16 @@ internal static class V174CommandReceiptAndEffectLedgerTests
               ledger.Receipts.Count == 1 &&
               ledger.Receipts[0].CommandId == "#1" &&
               ledger.Receipts[0].Status == CommandExecutionStatus.Interrupted &&
-              ledger.Receipts[0].PostedEvents == 2 &&
+              ledger.Receipts[0].PostedEvents == 3 &&
               !ledger.HasConfirmedExternalExecution &&
+              reservedId == "#1" &&
               yieldLedger.Receipts.Count == 1 &&
               yieldLedger.Receipts[0].CommandId == "#1" &&
-              yieldLedger.Receipts[0].Status == CommandExecutionStatus.Skipped,
-            $"v1.74 #189: single-settlement returns false on late complete, merges late UP count (1->2) on Interrupted, reuses #N on retry, and rewinds unused #1 on pre-dispatch yield (count={ledger.Receipts.Count}, status={ledger.Receipts[0].Status}, posted={ledger.Receipts[0].PostedEvents}, yieldId={yieldLedger.Receipts[0].CommandId})");
+              yieldLedger.Receipts[0].Status == CommandExecutionStatus.Skipped &&
+              retryFailLedger.Receipts.Count == 2 &&
+              retryFailLedger.Receipts[0].CommandId == "#1" &&
+              retryFailLedger.Receipts[1].CommandId == "#2",
+            $"v1.74 #189: single-settlement returns false on late complete, merges late UP/unknown counts (1->2->3), rewinds unused #1, and advances sequence past explicit #1 on preflight fail (count={ledger.Receipts.Count}, posted={ledger.Receipts[0].PostedEvents}, nextAfterFail={retryFailLedger.Receipts[1].CommandId})");
     }
 
     private static void TestCommandDispatchCounterScopeAndSuppression(Action<bool, string> check)

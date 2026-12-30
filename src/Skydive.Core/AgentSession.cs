@@ -6507,15 +6507,18 @@ public sealed partial class AgentSession : IDisposable
                                     {
                                         int exPosted = partialEx is PartiallyDispatchedOutcomeUnknownException p ? p.PostedEvents : 0;
                                         int exUnits = partialEx is PartiallyDispatchedOutcomeUnknownException p2 ? p2.DeliveredUtf16Units : 0;
-                                        currentTurn.EffectLedger.ConvertExecutingExternalToUnknownIfActive(
-                                            Math.Max(exPosted, activeCmdCounter?.PostedEvents ?? 0),
-                                            Math.Max(exUnits, activeCmdCounter?.DeliveredUtf16Units ?? 0));
+                                        int mergedPosted = Math.Max(exPosted, activeCmdCounter?.PostedEvents ?? 0);
+                                        int mergedUnits = Math.Max(exUnits, activeCmdCounter?.DeliveredUtf16Units ?? 0);
+                                        if (isExternalOsAction)
+                                            currentTurn.EffectLedger.CompleteExecutingExternalAsUnknown(cmdDesc, mergedPosted, mergedUnits, expectedCommandId: activeCmdId);
+                                        else
+                                            currentTurn.EffectLedger.ConvertExecutingExternalToUnknownIfActive(mergedPosted, mergedUnits);
                                         TryYieldToPhysicalInput(currentTurn, commandScope);
                                         dispatchUnknownOutcome = true;
                                         result = ToolExecutionResult.Failure("input.partially_dispatched_outcome_unknown", partialEx.Message) with
                                         {
-                                            PostedEvents = Math.Max(exPosted, activeCmdCounter?.PostedEvents ?? 0),
-                                            DeliveredUtf16Units = Math.Max(exUnits, activeCmdCounter?.DeliveredUtf16Units ?? 0)
+                                            PostedEvents = mergedPosted,
+                                            DeliveredUtf16Units = mergedUnits
                                         };
                                         break;
                                     }
@@ -6593,8 +6596,14 @@ public sealed partial class AgentSession : IDisposable
                                     currentTurn.EffectLedger.RecordExecuted(cmdDesc, isExternalAction: false, isVisualAction: false);
                                 }
 
-                                // Codex R1 P1#3: If an interrupt already settled this command as Interrupted, do NOT
-                                // run post-success side effects or clear a newer turn's _unactedVoiceBuffer!
+                                // Codex R1 P1#3 + R2 P1: If an interrupt already settled this command as Interrupted, exit
+                                // immediately without running post-success side effects, clearing _unactedVoiceBuffer,
+                                // or recording into a newer turn's _activeTurnExecutedMemoryCommands!
+                                if (isExternalOsAction && !settledExternalExecuted)
+                                {
+                                    return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                }
+
                                 if (isExternalOsAction && settledExternalExecuted)
                                 {
                                     // PR #50 + PR #170 R2 P2 #6: Count each completed external OS action strictly ONCE (never per retry)!
@@ -6613,9 +6622,14 @@ public sealed partial class AgentSession : IDisposable
                             else
                             {
                                 if (isExternalOsAction)
-                                    currentTurn.EffectLedger.CompleteExecutingExternalAsFailed(cmdDesc, detail: result.Code, expectedCommandId: activeCmdId);
+                                {
+                                    if (!currentTurn.EffectLedger.CompleteExecutingExternalAsFailed(cmdDesc, detail: result.Code, expectedCommandId: activeCmdId))
+                                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                }
                                 else
+                                {
                                     currentTurn.EffectLedger.RecordFailed(cmdDesc, isExternalAction: false, isVisualAction: false, detail: result.Code);
+                                }
                             }
 
                             // Record tick immediately after real OS actions (never on pure virtual moves so user input is never swallowed, PR #91).
@@ -6908,19 +6922,27 @@ public sealed partial class AgentSession : IDisposable
                     if (result.MutatesDesktop)
                         stepHadPartialOrUnknownSideEffect = true;
 
-                    lock (_memoryGate)
+                    // Codex R2 P1: Verify active turn identity & epoch under canonical _turnControlGate -> _memoryGate
+                    // so a superseded turn can never append commands into a newer turn's memory trajectory!
+                    string appAfter = _desktop.ActiveAppName;
+                    lock (_turnControlGate)
                     {
-                        string appAfter = _desktop.ActiveAppName;
-                        if (!string.IsNullOrWhiteSpace(appAfter) &&
-                            (_activeTurnFrontmostApps.Count == 0 || !string.Equals(_activeTurnFrontmostApps[^1], appAfter, StringComparison.Ordinal)))
+                        if (ReferenceEquals(_activeTurn, currentTurn) && TurnEpoch == currentTurn.Epoch)
                         {
-                            _activeTurnFrontmostApps.Add(appAfter);
+                            lock (_memoryGate)
+                            {
+                                if (!string.IsNullOrWhiteSpace(appAfter) &&
+                                    (_activeTurnFrontmostApps.Count == 0 || !string.Equals(_activeTurnFrontmostApps[^1], appAfter, StringComparison.Ordinal)))
+                                {
+                                    _activeTurnFrontmostApps.Add(appAfter);
+                                }
+                                _activeTurnExecutedMemoryCommands.Add(new MemoryExecutedCommand(
+                                    Tool: cmd.ToolName,
+                                    RawLine: cmd.RawLine,
+                                    Ok: result.Ok,
+                                    Error: result.Ok ? null : result.SummaryJson));
+                            }
                         }
-                        _activeTurnExecutedMemoryCommands.Add(new MemoryExecutedCommand(
-                            Tool: cmd.ToolName,
-                            RawLine: cmd.RawLine,
-                            Ok: result.Ok,
-                            Error: result.Ok ? null : result.SummaryJson));
                     }
 
                     _telemetry.RecordEvent("tool.exec", currentTurn.TurnId, new Dictionary<string, object?>
