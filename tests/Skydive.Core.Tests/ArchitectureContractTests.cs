@@ -329,10 +329,11 @@ public static class ArchitectureContractTests
             var commentStripper = new Regex(@"//[^\r\n]*|/\*[\s\S]*?\*/", RegexOptions.Compiled);
             var bannedLegacyApi = new Regex(@"\b(?:keybd_event|mouse_event)\s*\(", RegexOptions.Compiled);
             var bannedEntryPointAlias = new Regex(@"EntryPoint\s*=\s*""(?:SendInput|keybd_event|mouse_event)""", RegexOptions.Compiled);
+            var user32EntryPointAttr = new Regex(@"\[(?:DllImport|LibraryImport)\s*\([^\]]*user32[^\]]*EntryPoint\s*=", RegexOptions.Compiled | RegexOptions.IgnoreCase);
             var sendInputRegex = new Regex(@"\bSendInput\s*\(", RegexOptions.Compiled);
 
             int desktopActionSendInputCount = 0;
-            bool invokeStampsBeforeBothPaths = false;
+            bool invokeStampsUnconditionally = false;
             var violations = new List<string>();
 
             foreach (string file in Directory.EnumerateFiles(srcRoot!, "*.cs", SearchOption.AllDirectories))
@@ -343,15 +344,18 @@ public static class ArchitectureContractTests
                     continue;
 
                 string code = commentStripper.Replace(File.ReadAllText(file), string.Empty);
+                bool isDesktopActions = string.Equals(Path.GetFileName(file), "DesktopActions.cs", StringComparison.OrdinalIgnoreCase);
                 if (bannedLegacyApi.IsMatch(code))
                     violations.Add($"banned-legacy-input:{rel}");
                 if (bannedEntryPointAlias.IsMatch(code))
                     violations.Add($"banned-pinvoke-alias:{rel}");
+                if (!isDesktopActions && user32EntryPointAttr.IsMatch(code))
+                    violations.Add($"banned-user32-entrypoint:{rel}");
 
                 int sendMatches = sendInputRegex.Matches(code).Count;
                 if (sendMatches > 0)
                 {
-                    if (string.Equals(Path.GetFileName(file), "DesktopActions.cs", StringComparison.OrdinalIgnoreCase))
+                    if (isDesktopActions)
                     {
                         desktopActionSendInputCount += sendMatches;
                         int invokeIdx = code.IndexOf("private uint InvokeSendInput(", StringComparison.Ordinal);
@@ -359,17 +363,29 @@ public static class ArchitectureContractTests
                         if (invokeIdx >= 0 && nextMethodIdx > invokeIdx)
                         {
                             string invokeBody = code[invokeIdx..nextMethodIdx];
+                            int openBraceIdx = invokeBody.IndexOf('{');
                             int tagDeclIdx = invokeBody.IndexOf("PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag", StringComparison.Ordinal);
+                            int loopIdx = invokeBody.IndexOf("for (int i = 0; i < inputs.Length; i++)", StringComparison.Ordinal);
                             int mouseStampIdx = invokeBody.IndexOf(".Mouse.ExtraInfo = tag", StringComparison.Ordinal);
                             int kbStampIdx = invokeBody.IndexOf(".Keyboard.ExtraInfo = tag", StringComparison.Ordinal);
                             int testHookIdx = invokeBody.IndexOf("if (SendInputInvokerForTesting", StringComparison.Ordinal);
                             int prodCallIdx = invokeBody.IndexOf("return SendInput(", StringComparison.Ordinal);
 
-                            // Tag stamping MUST unconditionally precede BOTH the test hook branch AND the production SendInput call!
-                            invokeStampsBeforeBothPaths =
-                                tagDeclIdx >= 0 &&
-                                mouseStampIdx > tagDeclIdx &&
-                                kbStampIdx > tagDeclIdx &&
+                            // No `if (` or early `return` may appear before the unconditional tagging loop,
+                            // and tagging MUST precede BOTH the test hook branch AND the production SendInput call!
+                            string preamble = openBraceIdx >= 0 && loopIdx > openBraceIdx ? invokeBody[openBraceIdx..loopIdx] : string.Empty;
+                            bool preambleUnconditional =
+                                preamble.Length > 0 &&
+                                !preamble.Contains("if (", StringComparison.Ordinal) &&
+                                !preamble.Contains("if(", StringComparison.Ordinal) &&
+                                !preamble.Contains("return", StringComparison.Ordinal);
+
+                            invokeStampsUnconditionally =
+                                preambleUnconditional &&
+                                tagDeclIdx > openBraceIdx &&
+                                loopIdx > tagDeclIdx &&
+                                mouseStampIdx > loopIdx &&
+                                kbStampIdx > loopIdx &&
                                 testHookIdx > mouseStampIdx &&
                                 testHookIdx > kbStampIdx &&
                                 prodCallIdx > testHookIdx &&
@@ -384,8 +400,8 @@ public static class ArchitectureContractTests
             }
 
             // DesktopActions.cs must contain strictly 2 SendInput( tokens: P/Invoke declaration + InvokeSendInput call.
-            fenceOk = violations.Count == 0 && desktopActionSendInputCount == 2 && invokeStampsBeforeBothPaths;
-            diag = $"sendCount={desktopActionSendInputCount}, stampsOrdered={invokeStampsBeforeBothPaths}, violations=[{string.Join(',', violations)}]";
+            fenceOk = violations.Count == 0 && desktopActionSendInputCount == 2 && invokeStampsUnconditionally;
+            diag = $"sendCount={desktopActionSendInputCount}, stampsUnconditional={invokeStampsUnconditionally}, violations=[{string.Join(',', violations)}]";
         }
 
         check(fenceOk,

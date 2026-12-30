@@ -4475,17 +4475,21 @@ internal static class DesktopAgentChecks
                    "ink pen down id=dup 230,230 270,270", "ink pen up");
         bool p2NoDuplicateStrokes = overlay.InkLayer.Strokes.Count(s => s.Id == "dup") == 1;
 
-        //    (c) P1 #3: Eraser deletes ONLY App A's `mark` by full semantic key; App B's `mark` survives in BOTH WPF and InkLayer!
+        //    (c) P1 #3 + R2 P1 #1: Overlapping same-coordinate strokes across App A (6101), App B (7202), and unowned (null):
+        //        App A erasing at (140,100) removes ONLY App A's `mark` in BOTH WPF and InkLayer; App B and unowned survive in BOTH!
         await Draw("clear all");
+        Switch(101, null);
+        await Draw("ink pen down id=mark 100,100 180,100", "ink pen up");
         Switch(101, 6101);
         await Draw("ink pen down id=mark 100,100 180,100", "ink pen up");
         Switch(101, 7202);
-        await Draw("ink pen down id=mark 600,400 680,400", "ink pen up");
+        await Draw("ink pen down id=mark 100,100 180,100", "ink pen up");
         Switch(101, 6101);
         await Draw("ink eraser down 140,100", "ink eraser up");
         bool p3EraserScopedOk =
-            canvas.GetVisibleShapeIds().Count(id => id == "mark") == 1 &&
+            canvas.GetVisibleShapeIds().Count(id => id == "mark") == 2 &&
             overlay.InkLayer.Strokes.Count(s => s.Id == "mark" && s.OwnerPid == 7202) == 1 &&
+            overlay.InkLayer.Strokes.Count(s => s.Id == "mark" && s.OwnerPid is null) == 1 &&
             !overlay.InkLayer.Strokes.Any(s => s.Id == "mark" && s.OwnerPid == 6101);
 
         //    (d) P1 #4: `rect id=ghost -> clear shapes -> label id=ghost -> undo_shape` MUST NOT resurrect `ghost` rect!
@@ -4563,6 +4567,73 @@ internal static class DesktopAgentChecks
               p6LegacyClearScoped && p6LiteralClearScoped && p2CapacityEvictionClean &&
               streamRemovedFromBothStores,
             $"v1.66 R1 regressions: preview-restore={p1PreviewRestoreOk}, seal-replace={p2SealedReplacedPlatter}, no-dup={p2NoDuplicateStrokes}, eraser={p3EraserScopedOk}, no-undo={p4NoUndoResurrect}, unowned-platter={p5UnownedPlatterSparedAppA}, clear-legacy={p6LegacyClearScoped}, clear-id={p6LiteralClearScoped}, cap-evict={p2CapacityEvictionClean}, stream-sync={streamRemovedFromBothStores}");
+
+        // 5. v1.66 R2 Codex P1 #2-#5 & P2 #2 regressions:
+        //    (a) R2 P1 #2: Empty scene `pen down id=x 120,120 -> pen move 120,120 -> Cancel` leaves ZERO ghost shape!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen down id=x 120,120", "ink pen move 120,120");
+        overlay.CancelActiveInkTools();
+        bool r2NoGhostPreview =
+            canvas.GetVisibleShapeIds().Count == 0 &&
+            canvas.ActivePreviewShapeCountForTesting == 0 &&
+            overlay.InkLayer.Strokes.Count == 0;
+
+        //    (b) R2 P1 #3: `rect x -> pen down x -> rect y -> Cancel -> undo_shape` restores original `rect x` (NOT preview)!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("rect 100,100,200,200 red id x", "ink pen down id=x 120,120", "rect 300,100,400,200 blue id y");
+        overlay.CancelActiveInkTools();
+        await Draw("undo_shape");
+        var afterUndo = canvas.GetVisibleShapeSummariesForTesting();
+        bool r2UndoClean =
+            afterUndo.Count == 1 &&
+            afterUndo[0].Id == "x" &&
+            afterUndo[0].Kind == "rect" &&
+            afterUndo[0].OwnerPid == 6101 &&
+            canvas.ActivePreviewShapeCountForTesting == 0;
+
+        //    (c) R2 P1 #4: `platter x -> multi-point pen down x -> clear shapes -> Cancel` spares `platter x` with zero strokes!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("platter 100,100,300,220 id x", "ink pen down id=x 120,120 180,180", "clear shapes");
+        overlay.CancelActiveInkTools();
+        bool r2ClearShapesAbortsSeal =
+            canvas.GetVisiblePlatterIds().Contains("x") &&
+            canvas.GetVisibleShapeIds().Count == 0 &&
+            canvas.ActivePreviewShapeCountForTesting == 0 &&
+            overlay.InkLayer.Strokes.Count == 0;
+
+        //    (d) R2 P1 #5: Canvas-preserving desktop clear uses unified UpsertStrokeLocked + FinalizeSealedStrokeKeysOnUi (zero duplicates)!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("canvas open id=board title=\"Board\" 700 300 360 220",
+            "ink pen down canvas=board id=cx 720,360 760,360", "ink pen up",
+            "ink pen down canvas=board id=cx 720,390 780,390");
+        _ = overlay.ClearDesktopAnnotationsPreservingCanvases();
+        bool r2DesktopClearUnifiedSeal =
+            overlay.InkLayer.Strokes.Count(s => s.Id == "cx" && s.CanvasId == "board") == 1 &&
+            canvas.GetVisibleShapeIds().Count(id => id == "cx") == 1 &&
+            canvas.ActivePreviewShapeCountForTesting == 0;
+
+        //    (e) R2 P2 #2: Explicit null owner from ExternalAppPidProvider does NOT fall back to stale _activeExternalAppPid on `clear mark`!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("rect 100,100,200,200 red id mark");
+        overlay.ExternalAppPidProvider = () => null;
+        try
+        {
+            await Draw("clear mark");
+        }
+        finally
+        {
+            overlay.ExternalAppPidProvider = null;
+        }
+        bool r2ExplicitNullOwnerSparedAppA = canvas.GetVisibleShapeIds().Contains("mark");
+
+        Check(r2NoGhostPreview && r2UndoClean && r2ClearShapesAbortsSeal &&
+              r2DesktopClearUnifiedSeal && r2ExplicitNullOwnerSparedAppA,
+            $"v1.66 R2 regressions: no-ghost={r2NoGhostPreview}, undo-clean={r2UndoClean}, clear-aborts-seal={r2ClearShapesAbortsSeal}, desktop-clear-seal={r2DesktopClearUnifiedSeal}, null-owner-clear={r2ExplicitNullOwnerSparedAppA}");
     }
 
     private static async Task CheckReviewHudAsync()

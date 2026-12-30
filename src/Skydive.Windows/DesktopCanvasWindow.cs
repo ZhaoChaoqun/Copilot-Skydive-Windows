@@ -41,7 +41,9 @@ public sealed class DesktopCanvasWindow : Window
     private readonly HashSet<FloatingLabelSemanticKey> _animatedLabelKeys = new();
     private readonly Dictionary<FloatingLabelSemanticKey, double> _labelAppearTimesSec = new();
     private readonly Dictionary<string, List<LabelSceneItem>> _stashedFormalLabelsByStreamingId = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<DrawnShapeSemanticKey, ShapeSceneItem> _stashedShapesByPreviewKey = [];
+    // Uncommitted ink pen previews live strictly outside `_shapes` so they never pollute Undo snapshots,
+    // never overwrite committed shapes on cancel, and never evict committed shapes at the 512 cap.
+    private readonly Dictionary<DrawnShapeSemanticKey, ShapeSceneItem> _previewShapesByKey = [];
     private readonly KeyedLayerCache<string> _canvasLayerCache = new();
     private readonly KeyedLayerCache<GlassPlatterSemanticKey> _platterLayerCache = new();
     private readonly KeyedLayerCache<DrawnShapeSemanticKey> _shapeLayerCache = new();
@@ -452,36 +454,41 @@ public sealed class DesktopCanvasWindow : Window
 
     public bool RemoveShapesBySemanticKeys(
         IReadOnlyCollection<DrawnShapeSemanticKey> keys,
-        bool pushUndo = false,
-        bool restoreStashedPreviews = false) => RunOnUi(() =>
+        bool pushUndo = false) => RunOnUi(() =>
     {
         if (keys is null || keys.Count == 0)
             return false;
 
         var keySet = keys is HashSet<DrawnShapeSemanticKey> hs ? hs : new HashSet<DrawnShapeSemanticKey>(keys);
-        bool anyMatch = _shapes.Any(s => keySet.Contains(s.SemanticKey)) ||
-                        keySet.Any(_stashedShapesByPreviewKey.ContainsKey);
-        if (!anyMatch)
+        bool hasCommitted = _shapes.Any(s => keySet.Contains(s.SemanticKey));
+        bool hasPreview = keySet.Any(_previewShapesByKey.ContainsKey);
+        if (!hasCommitted && !hasPreview)
             return false;
 
-        if (pushUndo)
+        if (pushUndo && hasCommitted)
             PushShapeUndoSnapshotOnUi();
-        int removed = _shapes.RemoveAll(s => keySet.Contains(s.SemanticKey));
-        bool restored = false;
+        int removed = hasCommitted ? _shapes.RemoveAll(s => keySet.Contains(s.SemanticKey)) : 0;
+        bool removedPreview = false;
         foreach (var key in keySet)
-        {
-            if (_stashedShapesByPreviewKey.Remove(key, out var prior) && restoreStashedPreviews)
-            {
-                _shapes.Add(prior);
-                restored = true;
-            }
-        }
-        if (removed > 0 || restored)
+            removedPreview |= _previewShapesByKey.Remove(key);
+        if (removed > 0 || removedPreview)
         {
             CommitSceneChangeOnUi();
             return true;
         }
         return false;
+    });
+
+    internal bool RemovePreviewShapesBySemanticKeysOnUi(IReadOnlyCollection<DrawnShapeSemanticKey> keys) => RunOnUi(() =>
+    {
+        if (keys is null || keys.Count == 0 || _previewShapesByKey.Count == 0)
+            return false;
+        bool removed = false;
+        foreach (var key in keys)
+            removed |= _previewShapesByKey.Remove(key);
+        if (removed)
+            CommitSceneChangeOnUi();
+        return removed;
     });
 
     internal void FinalizeSealedStrokeKeysOnUi(IReadOnlyCollection<DrawnShapeSemanticKey> sealedKeys) => RunOnUi(() =>
@@ -490,27 +497,50 @@ public sealed class DesktopCanvasWindow : Window
             return;
 
         var discarded = new List<LabelSceneItem>();
+        bool anyCommitted = false;
         foreach (var key in sealedKeys)
         {
-            _stashedShapesByPreviewKey.Remove(key);
-            if (!string.IsNullOrWhiteSpace(key.ShapeId))
+            // Seal ONLY if the live preview still exists in `_previewShapesByKey` (never resurrect cleared strokes!).
+            if (!_previewShapesByKey.Remove(key, out var sealedShape))
+                continue;
+            if (!anyCommitted)
+                PushShapeUndoSnapshotOnUi();
+            anyCommitted = true;
+
+            if (!string.IsNullOrWhiteSpace(sealedShape.Id))
             {
                 ReplaceCrossKindSameIdOnUi(
-                    key.ShapeId,
-                    key.CanvasId,
-                    key.DisplayHandle,
-                    key.OwnerPid,
+                    sealedShape.Id,
+                    sealedShape.CanvasId,
+                    sealedShape.DisplayHandle,
+                    sealedShape.OwnerPid,
                     removeShapes: false,
                     removeLabels: true,
                     removePlatters: true,
                     notifyStroke: false,
                     discarded: discarded);
             }
+
+            int existingIndex = _shapes.FindIndex(s => s.SemanticKey == sealedShape.SemanticKey);
+            if (existingIndex >= 0)
+            {
+                var existing = _shapes[existingIndex];
+                if (sealedShape.Group is null && existing.Group is not null)
+                    sealedShape.Group = existing.Group;
+                _shapes.RemoveAt(existingIndex);
+            }
+            _shapes.Add(sealedShape);
+            TrimCanonicalListByActiveScope(_shapes,
+                s => SameScope(s.CanvasId, s.DisplayHandle, sealedShape.CanvasId, sealedShape.DisplayHandle),
+                OverlayCollectionReconciler.MaxDrawnShapes);
         }
 
-        CommitSceneChangeOnUi();
-        if (discarded.Count > 0)
-            NotifyRemovedInkOnUi(discarded);
+        if (anyCommitted)
+        {
+            CommitSceneChangeOnUi();
+            if (discarded.Count > 0)
+                NotifyRemovedInkOnUi(discarded);
+        }
     });
 
     public void SyncOverlayState() => RunOnUi(() => CommitSceneChangeOnUi());
@@ -864,16 +894,16 @@ public sealed class DesktopCanvasWindow : Window
         return (changed, removed, (IReadOnlyList<string>)removedLabelIds, (IReadOnlyList<string>)removedStreamingIds);
     });
 
-    private bool PruneStashedPreviewShapesOnUi(Predicate<ShapeSceneItem> matches)
+    private bool PrunePreviewShapesOnUi(Predicate<ShapeSceneItem> matches)
     {
-        if (_stashedShapesByPreviewKey.Count == 0)
+        if (_previewShapesByKey.Count == 0)
             return false;
         bool changed = false;
-        foreach (var kv in _stashedShapesByPreviewKey.ToArray())
+        foreach (var kv in _previewShapesByKey.ToArray())
         {
             if (matches(kv.Value))
             {
-                _stashedShapesByPreviewKey.Remove(kv.Key);
+                _previewShapesByKey.Remove(kv.Key);
                 changed = true;
             }
         }
@@ -883,7 +913,7 @@ public sealed class DesktopCanvasWindow : Window
     private bool PruneShapeHistoryOnUi(Predicate<ShapeSceneItem> clearShape)
     {
         bool changed = _shapeClipboard.RemoveAll(clearShape) > 0;
-        changed |= PruneStashedPreviewShapesOnUi(clearShape);
+        changed |= PrunePreviewShapesOnUi(clearShape);
 
         // PR #129 R2 P2 #4: Filter undo stack by full geometry/style/arc fingerprint and retain ALL intermediate
         // empty-canvas snapshots (folding ONLY consecutive identical states) so multi-step Canvas Undo never skips empty states!
@@ -1014,8 +1044,34 @@ public sealed class DesktopCanvasWindow : Window
         return new WindowInteropHelper(this).Handle;
     });
 
+    internal int ActivePreviewShapeCountForTesting => RunOnUi(() => _previewShapesByKey.Count);
+
     internal IReadOnlyList<string> GetVisibleShapeIds() => RunOnUi(() =>
-        _shapes.Where(IsShapeVisibleForActiveDisplay).Select(static s => s.Id).ToArray());
+        EnumerateEffectiveShapesOnUi().Where(IsShapeVisibleForActiveDisplay).Select(static s => s.Id).ToArray());
+
+    internal IReadOnlyList<(string Id, string Kind, int? OwnerPid)> GetVisibleShapeSummariesForTesting() => RunOnUi(() =>
+        EnumerateEffectiveShapesOnUi().Where(IsShapeVisibleForActiveDisplay).Select(static s => (s.Id, s.Kind, s.OwnerPid)).ToArray());
+
+    private IEnumerable<ShapeSceneItem> EnumerateEffectiveShapesOnUi()
+    {
+        if (_previewShapesByKey.Count == 0)
+        {
+            foreach (var s in _shapes)
+                yield return s;
+            yield break;
+        }
+        var yielded = new HashSet<DrawnShapeSemanticKey>();
+        foreach (var s in _shapes)
+        {
+            yielded.Add(s.SemanticKey);
+            yield return _previewShapesByKey.TryGetValue(s.SemanticKey, out var preview) ? preview : s;
+        }
+        foreach (var kv in _previewShapesByKey)
+        {
+            if (!yielded.Contains(kv.Key))
+                yield return kv.Value;
+        }
+    }
 
     internal IReadOnlyList<string> GetVisibleLabelIds() => RunOnUi(() =>
         _labels.Where(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)).Select(static l => l.Id).ToArray());
@@ -1155,7 +1211,9 @@ public sealed class DesktopCanvasWindow : Window
         var ids = target.CanonicalIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
         bool Matches(ShapeSceneItem s) => s.CanvasId is null && s.DisplayHandle == target.DisplayHandle &&
             s.OwnerPid == target.OwnerPid && ids.Contains(s.Id);
-        if (_shapes.RemoveAll(Matches) == 0)
+        int removedCommitted = _shapes.RemoveAll(Matches);
+        bool removedPreview = PrunePreviewShapesOnUi(Matches);
+        if (removedCommitted == 0 && !removedPreview)
             return;
         PruneShapeHistoryOnUi(Matches);
         DesktopStrokesDismissed?.Invoke(target.DisplayHandle ?? 0, target.OwnerPid, ids);
@@ -1244,10 +1302,25 @@ public sealed class DesktopCanvasWindow : Window
     {
         var (m11, m22) = GetDeviceToDipScaleOnUi();
         double dpiScale = SurfacePixelsPerDip(m11, m22);
-        return GetReconciledVisibleShapesOnUi()
-            .Where(CanDismissShape)
-            .Select(s => s.ToCloseDescriptor(dpiScale))
-            .ToArray();
+        var reconciled = GetReconciledVisibleShapesOnUi();
+        if (_previewShapesByKey.Count == 0)
+            return reconciled.Where(CanDismissShape).Select(s => s.ToCloseDescriptor(dpiScale)).ToArray();
+
+        var result = new List<InkCloseShapeDescriptor>(reconciled.Count + _previewShapesByKey.Count);
+        var seen = new HashSet<DrawnShapeSemanticKey>();
+        foreach (var shape in reconciled)
+        {
+            seen.Add(shape.SemanticKey);
+            var effective = _previewShapesByKey.TryGetValue(shape.SemanticKey, out var preview) ? preview : shape;
+            if (CanDismissShape(effective))
+                result.Add(effective.ToCloseDescriptor(dpiScale));
+        }
+        foreach (var kv in _previewShapesByKey)
+        {
+            if (!seen.Contains(kv.Key) && CanDismissShape(kv.Value))
+                result.Add(kv.Value.ToCloseDescriptor(dpiScale));
+        }
+        return result;
     }
 
     private bool CanDismissShape(ShapeSceneItem s) => s.CanvasId is null && (s.DisplayHandle ?? 0) == _activeDisplayHandle &&
@@ -2103,8 +2176,18 @@ public sealed class DesktopCanvasWindow : Window
             displayHandle: canvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null,
             ownerPid: canvasId is null ? ownerPid : null);
 
+        if (isPreview)
+        {
+            // Keep uncommitted ink previews isolated from `_shapes` and `_shapeUndoStack` until commit/seal.
+            _previewShapesByKey[item.SemanticKey] = item;
+            CommitSceneChangeOnUi();
+            return item;
+        }
+
+        _previewShapesByKey.Remove(item.SemanticKey);
+
         var crossKindDiscarded = new List<LabelSceneItem>();
-        if (!isPreview && !string.IsNullOrWhiteSpace(action.Id))
+        if (!string.IsNullOrWhiteSpace(action.Id))
         {
             ReplaceCrossKindSameIdOnUi(
                 action.Id.Trim(),
@@ -2122,24 +2205,14 @@ public sealed class DesktopCanvasWindow : Window
         if (existingIndex >= 0)
         {
             var existing = _shapes[existingIndex];
-            if (isPreview)
-                _stashedShapesByPreviewKey.TryAdd(item.SemanticKey, existing);
-            else
-                _stashedShapesByPreviewKey.Remove(item.SemanticKey);
             if (item.Group is null && existing.Group is not null)
                 item.Group = existing.Group;
             _shapes.RemoveAt(existingIndex);
         }
-        else if (!isPreview)
-        {
-            _stashedShapesByPreviewKey.Remove(item.SemanticKey);
-        }
         _shapes.Add(item);
-        // Codex R2 P1: Unclosed active gesture previews must NEVER evict committed shapes at the 512 cap!
-        if (!isPreview)
-            TrimCanonicalListByActiveScope(_shapes,
-                s => SameScope(s.CanvasId, s.DisplayHandle, item.CanvasId, item.DisplayHandle),
-                OverlayCollectionReconciler.MaxDrawnShapes);
+        TrimCanonicalListByActiveScope(_shapes,
+            s => SameScope(s.CanvasId, s.DisplayHandle, item.CanvasId, item.DisplayHandle),
+            OverlayCollectionReconciler.MaxDrawnShapes);
 
         CommitSceneChangeOnUi();
         if (crossKindDiscarded.Count > 0)
@@ -2590,6 +2663,12 @@ public sealed class DesktopCanvasWindow : Window
                     s.Points[p] = (newX + (s.Points[p].X - target.X) * sx, newY + (s.Points[p].Y - target.Y) * sy);
                 s.MarkMutated();
             }
+            foreach (var s in _previewShapesByKey.Values.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
+            {
+                for (int p = 0; p < s.Points.Count; p++)
+                    s.Points[p] = (newX + (s.Points[p].X - target.X) * sx, newY + (s.Points[p].Y - target.Y) * sy);
+                s.MarkMutated();
+            }
             for (int l = 0; l < _labels.Count; l++)
             {
                 if (string.Equals(_labels[l].CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
@@ -2712,7 +2791,7 @@ public sealed class DesktopCanvasWindow : Window
                     if (_shapes.Any(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
                         PushShapeUndoSnapshotOnUi();
                     _shapes.RemoveAll(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
-                    PruneStashedPreviewShapesOnUi(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
+                    PrunePreviewShapesOnUi(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
                     var removedLabels = _labels
                         .Where(l => string.Equals(l.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
                         .ToList();
@@ -2953,7 +3032,7 @@ public sealed class DesktopCanvasWindow : Window
                         PushShapeUndoSnapshotOnUi();
                     _canvases.Clear();
                     _shapes.RemoveAll(s => s.CanvasId != null);
-                    PruneStashedPreviewShapesOnUi(static s => s.CanvasId != null);
+                    PrunePreviewShapesOnUi(static s => s.CanvasId != null);
                     _labels.RemoveAll(l => l.CanvasId != null);
                     _platters.RemoveAll(p => p.CanvasId != null);
                     CommitSceneChangeOnUi();
@@ -2968,7 +3047,7 @@ public sealed class DesktopCanvasWindow : Window
                         PushShapeUndoSnapshotOnUi();
                     _canvases.Remove(target);
                     _shapes.RemoveAll(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
-                    PruneStashedPreviewShapesOnUi(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
+                    PrunePreviewShapesOnUi(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
                     _labels.RemoveAll(l => string.Equals(l.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
                     _platters.RemoveAll(p => string.Equals(p.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
                     if (_canvases.Count > 0 && !_canvases.Any(c => c.IsFocused))
@@ -2985,18 +3064,29 @@ public sealed class DesktopCanvasWindow : Window
         }
     });
 
-    public int Erase(EraserAction action) => RunOnUi(() =>
+    public int Erase(EraserAction action, int? ownerPid = null, bool hasExplicitOwner = false, bool skipPenStrokes = false) => RunOnUi(() =>
     {
         int removed = 0;
+        string? canvasFilter = string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim();
+        int? effectiveOwner = hasExplicitOwner ? ownerPid : _activeExternalAppPid;
+
+        bool InScope(string? itemCanvas, nint? itemDisplay, int? itemOwner) =>
+            canvasFilter is not null
+                ? string.Equals(itemCanvas, canvasFilter, StringComparison.OrdinalIgnoreCase)
+                : itemCanvas is null && (itemDisplay ?? 0) == _activeDisplayHandle && itemOwner == effectiveOwner;
 
         if (!string.IsNullOrWhiteSpace(action.TargetIdOrGroup))
         {
             string target = action.TargetIdOrGroup.Trim();
-            bool hasMatchingShapes = _shapes.Any(s => MatchesTarget(s, target));
+            bool ShapeMatches(ShapeSceneItem s) =>
+                InScope(s.CanvasId, s.DisplayHandle, s.OwnerPid) &&
+                (!skipPenStrokes || !s.IsPenStroke) &&
+                MatchesTarget(s, target);
+            bool hasMatchingShapes = _shapes.Any(ShapeMatches);
             if (hasMatchingShapes)
             {
                 PushShapeUndoSnapshotOnUi();
-                removed += _shapes.RemoveAll(s => MatchesTarget(s, target));
+                removed += _shapes.RemoveAll(ShapeMatches);
             }
 
             if (removed == 0)
@@ -3004,17 +3094,22 @@ public sealed class DesktopCanvasWindow : Window
                 List<LabelSceneItem>? removedLabels = null;
                 for (int i = _labels.Count - 1; i >= 0; i--)
                 {
-                    if (string.Equals(_labels[i].Id, target, StringComparison.OrdinalIgnoreCase))
+                    var lbl = _labels[i];
+                    if (InScope(lbl.CanvasId, lbl.DisplayHandle, lbl.AttachedAppPid) &&
+                        (string.Equals(lbl.Id, target, StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(lbl.PersistentName, target, StringComparison.OrdinalIgnoreCase)))
                     {
                         removedLabels ??= [];
-                        DiscardLabelOnUi(_labels[i], removedLabels);
-                        _animatedLabelKeys.Remove(_labels[i].SemanticKey);
+                        DiscardLabelOnUi(lbl, removedLabels);
+                        _animatedLabelKeys.Remove(lbl.SemanticKey);
                         _labels.RemoveAt(i);
                         removed++;
                     }
                 }
-                removed += _platters.RemoveAll(p => string.Equals(p.Id, target, StringComparison.OrdinalIgnoreCase));
-                removed += _highlights.RemoveAll(h => string.Equals(h.Id, target, StringComparison.OrdinalIgnoreCase));
+                removed += _platters.RemoveAll(p => InScope(p.CanvasId, p.DisplayHandle, p.OwnerPid) &&
+                    string.Equals(p.Id, target, StringComparison.OrdinalIgnoreCase));
+                removed += _highlights.RemoveAll(h => InScope(null, h.DisplayHandle, h.OwnerPid) &&
+                    string.Equals(h.Id, target, StringComparison.OrdinalIgnoreCase));
                 if (removed > 0)
                     CommitSceneChangeOnUi();
                 if (removedLabels is { Count: > 0 })
@@ -3031,12 +3126,13 @@ public sealed class DesktopCanvasWindow : Window
             return 0;
 
         double radius = action.Width > 0 && double.IsFinite(action.Width) ? action.Width * 0.5 : 9.0;
-        string? canvasFilter = string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim();
 
         var toRemove = new List<ShapeSceneItem>();
         foreach (var shape in _shapes)
         {
-            if (canvasFilter != null && !string.Equals(shape.CanvasId, canvasFilter, StringComparison.OrdinalIgnoreCase))
+            if (skipPenStrokes && shape.IsPenStroke)
+                continue;
+            if (!InScope(shape.CanvasId, shape.DisplayHandle, shape.OwnerPid))
                 continue;
             if (IntersectsEraserStroke(shape, action.Points, radius))
                 toRemove.Add(shape);
@@ -3161,13 +3257,13 @@ public sealed class DesktopCanvasWindow : Window
 
         var snapshot = _shapeUndoStack.Pop();
         _shapes.Clear();
-        _stashedShapesByPreviewKey.Clear();
+        _previewShapesByKey.Clear();
         _shapes.AddRange(snapshot);
         CommitSceneChangeOnUi();
         return true;
     });
 
-    public int ClearOverlay(string? scope, int? ownerPid = null) => RunOnUi(() =>
+    public int ClearOverlay(string? scope, int? ownerPid = null, bool hasExplicitOwner = false) => RunOnUi(() =>
     {
         if (string.IsNullOrWhiteSpace(scope))
             return 0;
@@ -3187,7 +3283,7 @@ public sealed class DesktopCanvasWindow : Window
                 _animatedLabelKeys.Clear();
                 _labelAppearTimesSec.Clear();
                 _stashedFormalLabelsByStreamingId.Clear();
-                _stashedShapesByPreviewKey.Clear();
+                _previewShapesByKey.Clear();
                 _shapes.Clear();
                 _platters.Clear();
                 _canvases.Clear();
@@ -3201,9 +3297,9 @@ public sealed class DesktopCanvasWindow : Window
             case "draw":
                 if (_shapes.Count > 0)
                     PushShapeUndoSnapshotOnUi();
-                removed = _shapes.Count;
+                removed = _shapes.Count + _previewShapesByKey.Count;
                 _shapes.Clear();
-                _stashedShapesByPreviewKey.Clear();
+                _previewShapesByKey.Clear();
                 break;
 
             case "labels":
@@ -3231,7 +3327,7 @@ public sealed class DesktopCanvasWindow : Window
                 removed = _canvases.Count;
                 _canvases.Clear();
                 removed += _shapes.RemoveAll(s => s.CanvasId != null);
-                PruneStashedPreviewShapesOnUi(static s => s.CanvasId != null);
+                PrunePreviewShapesOnUi(static s => s.CanvasId != null);
                 removed += _labels.RemoveAll(l => l.CanvasId != null);
                 removed += _platters.RemoveAll(p => p.CanvasId != null);
                 break;
@@ -3249,7 +3345,7 @@ public sealed class DesktopCanvasWindow : Window
 
             default:
                 string target = scope!.Trim();
-                int? effectiveOwner = ownerPid ?? _activeExternalAppPid;
+                int? effectiveOwner = hasExplicitOwner ? ownerPid : _activeExternalAppPid;
                 bool MatchesId(string? id) => string.Equals(id, target, StringComparison.OrdinalIgnoreCase);
                 bool OnDesktop(nint? display, string? canvas = null) => canvas is null && (display ?? 0) == _activeDisplayHandle;
                 bool MatchesOwner(int? pid) => pid == effectiveOwner;
@@ -3360,6 +3456,7 @@ public sealed class DesktopCanvasWindow : Window
         _cards.Any(IsCardVisible) ||
         _labels.Any(l => IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)) ||
         _shapes.Any(IsShapeVisibleForActiveDisplay) ||
+        _previewShapesByKey.Values.Any(IsShapeVisibleForActiveDisplay) ||
         _platters.Any(IsPlatterVisibleForActiveDisplay) ||
         _canvases.Count > 0;
 
@@ -3375,6 +3472,7 @@ public sealed class DesktopCanvasWindow : Window
     {
         bool hasHoverCloseTargets =
             _shapes.Any(CanDismissShape) ||
+            _previewShapesByKey.Values.Any(CanDismissShape) ||
             _labels.Any(l => string.IsNullOrWhiteSpace(l.CanvasId) && IsLabelVisibleForActiveApp(l) && IsLabelVisibleForActiveDisplay(l)) ||
             _platters.Any(p => string.IsNullOrWhiteSpace(p.CanvasId) && IsPlatterVisibleForActiveDisplay(p));
         _inkCloseController.SyncMonitor(hasHoverCloseTargets);
@@ -3615,14 +3713,26 @@ public sealed class DesktopCanvasWindow : Window
         }
         _platterLayerCache.Reconcile(_platterLayer, platterDesired);
 
-        // 3. Incrementally reconcile shapes & ink strokes (512-item deterministic latest suffix cap, PR #109)
+        // 3. Incrementally reconcile shapes & ink strokes (512-item deterministic latest suffix cap, PR #109),
+        //    overlaying active uncommitted previews without displacing committed shapes in `_shapes`.
         var visibleShapes = GetReconciledVisibleShapesOnUi();
-        var shapeDesired = new List<(DrawnShapeSemanticKey, string, Func<bool, UIElement>)>(visibleShapes.Count);
+        var shapeDesired = new List<(DrawnShapeSemanticKey, string, Func<bool, UIElement>)>(visibleShapes.Count + _previewShapesByKey.Count);
+        var renderedShapeKeys = new HashSet<DrawnShapeSemanticKey>();
         foreach (var shape in visibleShapes)
         {
-            if (shape.Points.Count == 0)
+            var effective = _previewShapesByKey.TryGetValue(shape.SemanticKey, out var preview) ? preview : shape;
+            renderedShapeKeys.Add(shape.SemanticKey);
+            if (effective.Points.Count == 0)
                 continue;
-            var captured = shape;
+            var captured = effective;
+            string fp = BuildShapeFingerprint(captured, surfaceFp);
+            shapeDesired.Add((captured.SemanticKey, fp, _ => BuildShapeElement(captured, m11, m22)));
+        }
+        foreach (var kv in _previewShapesByKey)
+        {
+            if (renderedShapeKeys.Contains(kv.Key) || !IsShapeVisibleForActiveDisplay(kv.Value) || kv.Value.Points.Count == 0)
+                continue;
+            var captured = kv.Value;
             string fp = BuildShapeFingerprint(captured, surfaceFp);
             shapeDesired.Add((captured.SemanticKey, fp, _ => BuildShapeElement(captured, m11, m22)));
         }

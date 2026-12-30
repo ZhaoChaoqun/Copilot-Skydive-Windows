@@ -136,7 +136,9 @@ public sealed record InkDesktopClearResult(
     bool Changed,
     IReadOnlyList<string> RemovedStreamingIds,
     IReadOnlyList<string> RemovedTextSyncIds,
-    IReadOnlyList<string> RemovedStrokeIds);
+    IReadOnlyList<string> RemovedStrokeIds,
+    IReadOnlyList<DrawnShapeSemanticKey>? SealedCanvasStrokeKeys = null,
+    IReadOnlyList<DrawnShapeSemanticKey>? DiscardedStrokeKeys = null);
 
 /// <summary>
 /// Pure, thread-safe ink gesture state machine aligned 1:1 with macOS PR #44 + PR #47 `InkLayer`:
@@ -1198,6 +1200,8 @@ public sealed class InkLayerEngine
             var removedStreamingIds = new List<string>();
             var removedTextSyncIds = new List<string>();
             var removedStrokeIds = new List<string>();
+            var sealedCanvasStrokeKeys = new List<DrawnShapeSemanticKey>();
+            var discardedStrokeKeys = new List<DrawnShapeSemanticKey>();
 
             foreach (var (display, st) in _statesByDisplay)
             {
@@ -1218,19 +1222,23 @@ public sealed class InkLayerEngine
                 }
 
                 // Preserve an already-drawn active stroke if it belongs to a preserved floating Canvas;
-                // otherwise discard desktop/unmoved active strokes.
+                // otherwise discard desktop/unmoved active strokes using the unified upsert & semantic-key contract.
                 if (st.ActiveStroke is { } active)
                 {
                     var finalized = st.ActiveStrokePoints.Count > 0
                         ? active with { Points = st.ActiveStrokePoints.ToArray() }
                         : active;
+                    nint? disp = string.IsNullOrWhiteSpace(finalized.CanvasId) && display != 0 ? display : null;
+                    var key = DrawnShapeSemanticKey.Create(finalized.Id, finalized.CanvasId, disp, finalized.OwnerPid);
                     if (IsPreservedCanvas(finalized.CanvasId, preservingCanvasIds) && finalized.HasDrawnPath)
                     {
-                        st.Strokes.Add(finalized);
+                        UpsertStrokeLocked(st, finalized);
+                        sealedCanvasStrokeKeys.Add(key);
                     }
                     else
                     {
                         removedStrokeIds.Add(finalized.Id);
+                        discardedStrokeKeys.Add(key);
                     }
                 }
 
@@ -1289,7 +1297,31 @@ public sealed class InkLayerEngine
                 }
             }
 
-            return new InkDesktopClearResult(changed, removedStreamingIds, removedTextSyncIds, removedStrokeIds);
+            return new InkDesktopClearResult(
+                changed,
+                removedStreamingIds,
+                removedTextSyncIds,
+                removedStrokeIds,
+                sealedCanvasStrokeKeys,
+                discardedStrokeKeys);
+        }
+    }
+
+    public void ClearAllStrokesAndActiveTools()
+    {
+        lock (_gate)
+        {
+            foreach (var st in _statesByDisplay.Values)
+            {
+                st.Strokes.Clear();
+                st.SelectedStrokeIds.Clear();
+                st.DiscardActiveStroke();
+                st.ActiveTool = null;
+                st.SelectionStartPoint = null;
+                st.SelectionRect = null;
+                st.BgPositionedPoint = null;
+                st.Cursor = st.Cursor with { ActiveTool = null };
+            }
         }
     }
 
@@ -1868,7 +1900,8 @@ public sealed class InkLayerEngine
             var stroke = strokes[i];
             if (!string.Equals(stroke.CanvasId, canvasId, StringComparison.OrdinalIgnoreCase))
                 continue;
-            if (string.IsNullOrWhiteSpace(stroke.CanvasId) && ownerPid is { } ep && stroke.OwnerPid is { } sp && sp != ep)
+            // Strict nullable PID isolation on desktop: App A/B and unowned (null) strokes never erase each other.
+            if (string.IsNullOrWhiteSpace(stroke.CanvasId) && stroke.OwnerPid != ownerPid)
                 continue;
             bool hit = false;
             foreach (var p in eraserPoints)

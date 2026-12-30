@@ -1092,7 +1092,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 if (_disposed)
                     return;
                 if (hasDiscarded)
-                    canvas.RemoveShapesBySemanticKeys(outcome.DiscardedStrokeKeys!, pushUndo: false, restoreStashedPreviews: true);
+                    canvas.RemovePreviewShapesBySemanticKeysOnUi(outcome.DiscardedStrokeKeys!);
                 if (hasSealed)
                     canvas.FinalizeSealedStrokeKeysOnUi(outcome.SealedStrokeKeys!);
             }
@@ -1163,6 +1163,13 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (displayHandle is null)
             Interlocked.Increment(ref _desktopClearEpoch);
         var ink = _inkLayer.ClearDesktopInkAndResetTools(_canvas?.GetOpenCanvasIds(), displayHandle);
+        if (_canvas is { } c)
+        {
+            if (ink.DiscardedStrokeKeys is { Count: > 0 } discarded)
+                c.RemovePreviewShapesBySemanticKeysOnUi(discarded);
+            if (ink.SealedCanvasStrokeKeys is { Count: > 0 } sealedCanvas)
+                c.FinalizeSealedStrokeKeysOnUi(sealedCanvas);
+        }
         var scene = _canvas?.ClearDesktopAnnotations(displayHandle);
         removed = scene?.Removed ?? 0;
         bool changed = ink.Changed || scene?.Changed == true;
@@ -1176,7 +1183,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
     private int? ResolveDesktopOwnerPid()
     {
-        int? pid = ExternalAppPidProvider?.Invoke() ?? _activeExternalAppPid;
+        int? pid = ExternalAppPidProvider is { } provider ? provider() : _activeExternalAppPid;
         return pid is > 0 && pid != Environment.ProcessId ? pid : null;
     }
 
@@ -1488,13 +1495,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 if (eraser.Gesture != InkGestureKind.Stroke)
                 {
                     var inkPts = eraser.InkPoints ?? eraser.Points.Select(static p => new InkPoint(p.X, p.Y)).ToArray();
+                    int? eraserOwner = string.IsNullOrWhiteSpace(eraser.CanvasId) ? ResolveDesktopOwnerPid() : null;
                     var outcome = _inkLayer.Execute(new InkCommandRequest(
                         InkToolKind.Eraser,
                         eraser.Gesture,
                         inkPts,
                         Size: eraser.Width,
                         CanvasId: eraser.CanvasId,
-                        OwnerPid: string.IsNullOrWhiteSpace(eraser.CanvasId) ? ResolveDesktopOwnerPid() : null));
+                        OwnerPid: eraserOwner));
                     int removedCount = 0;
                     if (outcome.ErasedStrokeKeys is { Count: > 0 } erasedKeys)
                     {
@@ -1511,7 +1519,11 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     {
                         var mappedEraserPts = eraser.Points.Select(p => MapPoint(p.X, p.Y, map)).ToList();
                         double mappedW = MapScalarLength(eraser.Width, map);
-                        removedCount += _canvas?.Erase(eraser with { Points = mappedEraserPts, Width = mappedW }) ?? 0;
+                        removedCount += _canvas?.Erase(
+                            eraser with { Points = mappedEraserPts, Width = mappedW },
+                            ownerPid: eraserOwner,
+                            hasExplicitOwner: true,
+                            skipPenStrokes: true) ?? 0;
                     }
                     return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                     {
@@ -1529,7 +1541,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
 
                 double mappedWidth = MapScalarLength(eraser.Width, map);
                 var translated = eraser with { Points = mappedPoints, Width = mappedWidth };
-                int erased = _canvas?.Erase(translated) ?? 0;
+                int? directOwner = string.IsNullOrWhiteSpace(eraser.CanvasId) ? ResolveDesktopOwnerPid() : null;
+                int erased = _canvas?.Erase(translated, ownerPid: directOwner, hasExplicitOwner: true) ?? 0;
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "eraser", erased }));
             }
 
@@ -1765,7 +1778,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         ResetInkBackground();
                     else if (norm is "labels" or "text")
                         _inkLayer.ClearTexts(allDisplays: true);
-                    removed = _canvas?.ClearOverlay(clear.Scope, ResolveDesktopOwnerPid()) ?? 0;
+                    else if (norm is "shapes" or "drawings" or "draw")
+                        _inkLayer.ClearAllStrokesAndActiveTools();
+                    removed = _canvas?.ClearOverlay(clear.Scope, ResolveDesktopOwnerPid(), hasExplicitOwner: true) ?? 0;
                 }
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                 {
