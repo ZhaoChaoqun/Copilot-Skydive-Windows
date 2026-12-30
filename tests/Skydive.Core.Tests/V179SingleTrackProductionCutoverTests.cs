@@ -88,6 +88,12 @@ internal static class V179SingleTrackProductionCutoverTests
             holdEnterCmd, edgeFrame, "App: Teams | Window: Chat\nFocused: Edit \"Message compose box\"", out _);
         bool altSendBlocked = session.IsBlockedForUnconfirmedPartialTurn(
             altSendCmd, edgeFrame, "App: Outlook | Window: Compose\nFocused: Edit \"Body\"", out _);
+        var fwdDelCmd = new WireCommand(0, "press forwarddelete", "press", new PressKeysAction("forwarddelete", 1));
+        var holdFwdDelCmd = new WireCommand(0, "hold forwarddelete", "hold", new HoldAction("forwarddelete"));
+        var optSendCmd = new WireCommand(0, "hotkey opt+s", "hotkey", new HotkeyAction("opt+s"));
+        bool forwardDeleteBlocked = session.IsBlockedForUnconfirmedPartialTurn(fwdDelCmd, edgeFrame, null, out _) &&
+                                    session.IsBlockedForUnconfirmedPartialTurn(holdFwdDelCmd, edgeFrame, null, out _) &&
+                                    session.IsBlockedForUnconfirmedPartialTurn(optSendCmd, edgeFrame, null, out _);
 
         check(hasTier2PartialHeader &&
               tier1ByteIdentical &&
@@ -97,8 +103,9 @@ internal static class V179SingleTrackProductionCutoverTests
               webmailBlocked &&
               deceptiveTitleBlocked &&
               holdReturnBlocked &&
-              altSendBlocked,
-            $"v1.79 #184/#185/#190: Tier2={hasTier2PartialHeader}/{tier1ByteIdentical}, blocked={allIrreversibleBlocked}, urlBar={urlBarAllowed}, webmail={webmailBlocked}, deceptiveTitle={deceptiveTitleBlocked}, holdReturn={holdReturnBlocked}, altS={altSendBlocked}");
+              altSendBlocked &&
+              forwardDeleteBlocked,
+            $"v1.79 #184/#185/#190: Tier2={hasTier2PartialHeader}/{tier1ByteIdentical}, blocked={allIrreversibleBlocked}, urlBar={urlBarAllowed}, webmail={webmailBlocked}, deceptiveTitle={deceptiveTitleBlocked}, holdReturn={holdReturnBlocked}, altS={altSendBlocked}, fwdDel={forwardDeleteBlocked}");
     }
 
     private static async Task TestInFlightRunNonPreemptiveAndPicturelessFailClosedAsync(Action<bool, string> check)
@@ -620,6 +627,100 @@ internal static class V179SingleTrackProductionCutoverTests
               errorRetiredFeed &&
               postStopPartialBraked,
             $"v1.79 R1 hardening: muteUnconf={muteCancelledUnconfirmed}, revBlockOld={revisedOldStepBlockedAndNewAllowed}({revDiag}), staleEpoch={staleEpochIgnored}, staleAck={staleAckRejected}, frozenEpoch={staleEpochNotPolluting}, closingDefer={bufferedWhileClosing}/{drainedCleanlyAfterComplete}, emptyNotWedged={emptyFinalNotWedged}, pttMigrated={pttConfirmedOwnFinal}, errRetire={errorRetiredFeed}, postStopBrake={postStopPartialBraked}");
+
+        // 6. R2 P0 #1 + P0 #2 + P1 #4:
+        //    (a) Confirmed Turn A -> unconfirmed Partial B dirty step downgrades true -> false (gets Tier-2 header + #184 blocks press return!)
+        //    (b) DirtyGoalSnapshot freezes SpeechConfirmed at Peek time (subsequent Final revision cannot retroactively mark old snapshot confirmed)
+        //    (c) PeekDirtyGoalOrCloseFollowUp atomically blocks Running.Run even if postHost sampled AcceptingFollowUp == true!
+        var r2Step1Enter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r2Step1Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r2Tools = new ConcurrentQueue<string>();
+        var r2Reqs = new ConcurrentQueue<ModelTurnRequest>();
+        int r2Step = 0;
+        var r2Model = new ScriptedModel(async (req, ct) =>
+        {
+            r2Reqs.Enqueue(req);
+            int c = Interlocked.Increment(ref r2Step);
+            if (c == 1)
+            {
+                r2Step1Enter.TrySetResult();
+                await r2Step1Release.Task.WaitAsync(ct).ConfigureAwait(false);
+                return "say \"A done\"\ndone\n";
+            }
+            if (c == 2)
+                return "move 100,200\nclick\npress return\ndone\n";
+            return "say \"Deferred B\"\ndone\n";
+        });
+        var r2Desktop = new ConfigurableDesktop(r2Tools)
+        {
+            AppName = "Teams",
+            WindowTitle = "Chat",
+            FocusedUiSummary = "App: Teams | Window: Chat\nFocused: Edit \"Message compose box\""
+        };
+        using var r2Session = CreateSession(r2Model, r2Desktop);
+        r2Session.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0));
+        r2Session.OnVoiceSessionStarted();
+        // Start CONFIRMED Turn A:
+        Task<AgentTurnReport> confirmedTurnA = r2Session.SubmitTurnAsync("打开 Teams", fromVoice: false);
+        await r2Step1Enter.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        // Inject UNCONFIRMED Partial B during confirmed Turn A:
+        r2Session.OnVoiceSpeechStarted("u-r2-unconf-b");
+        r2Session.OnVoicePartialTranscript("再给老板发消息", "u-r2-unconf-b", Near, identityVerified: true);
+        await r2Session.VoiceCoordinatorForTesting.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        r2Step1Release.TrySetResult();
+        AgentTurnReport r2Rep = await confirmedTurnA.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        ModelTurnRequest[] r2Sent = r2Reqs.ToArray();
+        bool r2DowngradedTrueToFalse =
+            r2Rep.Completed &&
+            r2Sent.Length >= 2 &&
+            !r2Sent[0].UserText.Contains(SingleTrackVoiceCoordinator.LivePartialTier2Header, StringComparison.Ordinal) &&
+            r2Sent[1].UserText.Contains(SingleTrackVoiceCoordinator.LivePartialTier2Header, StringComparison.Ordinal) &&
+            !r2Tools.Contains("press", StringComparer.Ordinal);
+
+        // Frozen DirtyGoalSnapshot.SpeechConfirmed + atomic PeekDirtyGoalOrCloseFollowUp:
+        var snapPlan = new SingleTrackPlan();
+        snapPlan.Begin("A", turnEpoch: 9, speechConfirmed: true, ["u-a"]);
+        snapPlan.ApplyInFlightRun("B partial", speechConfirmed: false, ["u-b"]);
+        SingleTrackPlan.DirtyGoalSnapshot? peekedB = snapPlan.PeekDirtyForDrain(9);
+        snapPlan.ApplyInFlightRun("C final", speechConfirmed: true, ["u-b"]);
+        bool frozenBitPreserved = peekedB is { SpeechConfirmed: false } &&
+                                  !snapPlan.AcknowledgeDirtyDispatched(peekedB.Value.PlanRevision, peekedB.Value.Goal, peekedB.Value.UtteranceIds);
+
+        var atomicHost = new SimpleFakeHost { State = VoiceRouterState.Running, TurnEpoch = 11, AcceptingFollowUp = true };
+        var atomicRuns = new ConcurrentQueue<string>();
+        atomicHost.OnRunGoal = g => atomicRuns.Enqueue(g);
+        var routerWaitEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var routerWaitRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int atomicRouteCalls = 0;
+        using var atomicCoord = new SingleTrackVoiceCoordinator(
+            atomicHost,
+            async (_, _, ct) =>
+            {
+                if (Interlocked.Increment(ref atomicRouteCalls) == 1)
+                {
+                    routerWaitEntered.TrySetResult();
+                    await routerWaitRelease.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+                return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0);
+            });
+        atomicCoord.BindActiveTurnPlan("Turn 11", 11, speechConfirmed: true, ["u-11"]);
+        atomicCoord.IngestFinal("late follow up", "u-12");
+        await routerWaitEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        // Simulate TOCTOU: host STILL reports AcceptingFollowUp=true on postHost, EXCEPT Turn 11 atomically called PeekDirtyGoalOrCloseFollowUp!
+        SingleTrackPlan.DirtyGoalSnapshot? closedDirty = atomicCoord.PeekDirtyGoalOrCloseFollowUp(11, allowDirty: true);
+        routerWaitRelease.TrySetResult();
+        await atomicCoord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool notSwallowedAfterClose = closedDirty is null &&
+                                      atomicCoord.PendingFeedText.Contains("late follow up", StringComparison.Ordinal) &&
+                                      atomicRuns.IsEmpty;
+        atomicHost.State = VoiceRouterState.Idle;
+        atomicCoord.NotifyActiveTurnCompleted(executedExternalOrVisual: true, hadHardRefusal: false, completedTurnEpoch: 11);
+        await atomicCoord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool reDrainedCleanly = atomicRuns.Contains("late follow up", StringComparer.Ordinal);
+
+        check(r2DowngradedTrueToFalse && frozenBitPreserved && notSwallowedAfterClose && reDrainedCleanly,
+            $"v1.79 R2 hardening: trueToFalse={r2DowngradedTrueToFalse}, frozenSnap={frozenBitPreserved}, atomicClose={notSwallowedAfterClose}/{reDrainedCleanly}");
     }
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, ITelemetrySink? telemetry = null) =>

@@ -657,6 +657,7 @@ public sealed class SingleTrackPlan
         string rendered = ActiveGoal;
         IsActive = rendered.Length > 0;
         TurnEpoch = turnEpoch;
+        FollowUpClosed = false;
         LastDispatchedGoal = rendered;
         if (IsActive && !speechConfirmed)
             TrackUnconfirmedUtterances(cleanUids, validIncoming);
@@ -842,16 +843,31 @@ public sealed class SingleTrackPlan
         return IsDirty;
     }
 
-    public readonly record struct DirtyGoalSnapshot(string Goal, long PlanRevision, IReadOnlyList<string> UtteranceIds);
+    public readonly record struct DirtyGoalSnapshot(
+        string Goal,
+        long PlanRevision,
+        IReadOnlyList<string> UtteranceIds,
+        bool SpeechConfirmed = true);
 
     public long Revision { get; private set; }
+    public bool FollowUpClosed { get; private set; }
 
     public bool IsUnconfirmedForEpoch(ulong epoch) =>
         IsActive && TurnEpoch == epoch && !SpeechConfirmed;
 
+    public void CloseFollowUp(ulong expectedTurnEpoch)
+    {
+        if (IsActive && TurnEpoch == expectedTurnEpoch)
+            FollowUpClosed = true;
+    }
+
+    public bool IsFollowUpClosedForEpoch(ulong turnEpoch) =>
+        IsActive && TurnEpoch == turnEpoch && FollowUpClosed;
+
     /// <summary>
     /// Non-destructively peeks a pending dirty goal update without advancing <see cref="LastDispatchedGoal"/>,
-    /// so a failed screenshot capture or rolled-back incomplete continuation NEVER loses the update!
+    /// freezing <see cref="SpeechConfirmed"/> alongside <see cref="Revision"/> so concurrent revisions can never
+    /// bleed confirmation across plan versions.
     /// </summary>
     public DirtyGoalSnapshot? PeekDirtyForDrain(ulong? expectedTurnEpoch = null)
     {
@@ -862,7 +878,7 @@ public sealed class SingleTrackPlan
         string rendered = ActiveGoal;
         if (rendered.Length == 0)
             return null;
-        return new DirtyGoalSnapshot(rendered, Revision, UtteranceIds);
+        return new DirtyGoalSnapshot(rendered, Revision, UtteranceIds, SpeechConfirmed);
     }
 
     /// <summary>
@@ -1074,6 +1090,7 @@ public sealed class SingleTrackPlan
     {
         IsActive = false;
         TurnEpoch = 0;
+        FollowUpClosed = false;
         _segments.Clear();
         LastDispatchedGoal = string.Empty;
         _trackedAnonymousUtteranceIds.Clear();

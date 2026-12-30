@@ -685,6 +685,38 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
             return _plan.PeekDirtyForDrain((ulong)expectedTurnEpoch);
     }
 
+    /// <summary>
+    /// P1 #4: Atomically peeks a dirty goal OR closes follow-up admission inside the SAME <c>_gate</c> lock
+    /// that <see cref="RunDrainLoopAsync"/> holds when consuming <c>Running.Run</c>, eliminating the terminal-window TOCTOU!
+    /// </summary>
+    public SingleTrackPlan.DirtyGoalSnapshot? PeekDirtyGoalOrCloseFollowUp(long expectedTurnEpoch, bool allowDirty)
+    {
+        if (expectedTurnEpoch < 0)
+            return null;
+        ulong ep = (ulong)expectedTurnEpoch;
+        lock (_gate)
+        {
+            if (_disposed || !_plan.IsActive || _plan.TurnEpoch != ep)
+                return null;
+            if (allowDirty && _plan.PeekDirtyForDrain(ep) is { } dirty)
+                return dirty;
+            _plan.CloseFollowUp(ep);
+            return null;
+        }
+    }
+
+    public void CloseActiveTurnFollowUp(long expectedTurnEpoch)
+    {
+        if (expectedTurnEpoch < 0)
+            return;
+        ulong ep = (ulong)expectedTurnEpoch;
+        lock (_gate)
+        {
+            if (!_disposed)
+                _plan.CloseFollowUp(ep);
+        }
+    }
+
     public bool AcknowledgeDirtyGoalDispatched(long expectedPlanRevision, string dispatchedGoal, IReadOnlyList<string>? dispatchedUids = null)
     {
         lock (_gate)
@@ -1491,9 +1523,11 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                 }
                                 else if (postHost.State == VoiceRouterState.Running)
                                 {
-                                    // P1 #6: If the active turn already closed AcceptingSteering in its terminal CompleteTurn
-                                    // window, keep follow-up B intact in _feed so NotifyActiveTurnCompleted re-drains it cleanly from Idle!
-                                    if (!postHost.AcceptingFollowUp)
+                                    // P1 #4/#6: Atomically check BOTH captured AcceptingFollowUp AND _plan.FollowUpClosed
+                                    // inside _gate (serialized with PeekDirtyGoalOrCloseFollowUp!) so a concurrent
+                                    // terminal close can NEVER lose follow-up B!
+                                    ulong liveEpochU = (ulong)Math.Max(0, postHost.TurnEpoch);
+                                    if (!postHost.AcceptingFollowUp || _plan.IsFollowUpClosedForEpoch(liveEpochU))
                                     {
                                         _feed.MarkEvaluated(revision);
                                         deferredForClosingTurn = true;

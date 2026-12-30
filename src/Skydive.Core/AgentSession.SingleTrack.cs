@@ -165,7 +165,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
             externalCt: CancellationToken.None,
             forceFreshCapture: false,
             voiceUtteranceId: primaryUid,
-            entryStillValid: BuildEffectiveEntryGuard(trigger),
+            entryStillValid: BuildEffectiveEntryGuard(trigger, primaryUid, speechConfirmed),
             expectedEpochForFallback: expectedSubmitEpoch,
             speechConfirmed: speechConfirmed,
             goalSegments: segments,
@@ -201,7 +201,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         CancellationToken ct)
     {
         string? primaryUid = trigger?.TriggerUid ?? (utteranceIds.Count > 0 ? utteranceIds[^1] : null);
-        Func<bool> effectiveValid = BuildEffectiveEntryGuard(trigger);
+        Func<bool> effectiveValid = BuildEffectiveEntryGuard(trigger, primaryUid, speechConfirmed: true);
         long targetEpoch = trigger?.PreflightTurnEpoch ?? preAwaitEpoch;
         if (!IsTriggerStillValid(trigger) ||
             IsUtteranceCancelled(primaryUid) ||
@@ -266,8 +266,13 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         if (steered)
         {
             ClearPendingVoiceAdmissionForUid(primaryUid);
-            // Update active SingleTrackPlan to reflect the accepted replacement goal strictly on targetEpoch.
-            _voiceCoordinator.BindActiveTurnPlan(replacementGoal, targetEpoch, speechConfirmed: true, utteranceIds, segments);
+            // P1 #6: Re-verify active turn ownership inside _turnControlGate (canonical lock order
+            // _turnControlGate -> _voiceCoordinator._gate) so a superseded Turn A can NEVER overwrite Turn B's plan!
+            lock (_turnControlGate)
+            {
+                if (_activeTurn is { } cur && cur.Epoch == targetEpoch)
+                    _voiceCoordinator.BindActiveTurnPlan(replacementGoal, targetEpoch, speechConfirmed: true, utteranceIds, segments);
+            }
             return null;
         }
         if (!effectiveValid())
@@ -622,13 +627,38 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         return trigger.EntryStillValid is null || trigger.EntryStillValid();
     }
 
-    private Func<bool> BuildEffectiveEntryGuard(VoiceRouteTriggerContext? trigger)
+    private Func<bool> BuildEffectiveEntryGuard(
+        VoiceRouteTriggerContext? trigger,
+        string? primaryUid = null,
+        bool speechConfirmed = true)
     {
         long capturedGen = trigger is { VoiceGeneration: > 0 }
             ? trigger.VoiceGeneration
             : Volatile.Read(ref _voiceSessionGeneration);
         Func<bool>? inner = trigger?.EntryStillValid;
-        return () => Volatile.Read(ref _voiceSessionGeneration) == capturedGen && (inner is null || inner());
+        return () =>
+        {
+            if (Volatile.Read(ref _voiceSessionGeneration) != capturedGen)
+                return false;
+            if (inner is not null && !inner())
+                return false;
+            // P1 #5: Re-verify UID retirement/cancellation INSIDE SubmitTurnCoreAsync's adoption critical section
+            // (respecting canonical lock order _voiceStateGate -> _turnControlGate -> _speculativeGate)!
+            if (!string.IsNullOrEmpty(primaryUid))
+            {
+                if (speechConfirmed)
+                {
+                    if (IsUtteranceCancelled(primaryUid))
+                        return false;
+                }
+                else
+                {
+                    if (IsUtteranceRetiredOrCancelled(primaryUid))
+                        return false;
+                }
+            }
+            return true;
+        };
     }
 
     private static async Task<AgentTurnReport?> WrapNullableTurnTask(Task<AgentTurnReport> task) =>
@@ -647,8 +677,9 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
     {
         reason = string.Empty;
         IReadOnlyCollection<string> held = _desktop.HeldInputs;
-        bool altHeld = HasHeldModifier(held, "alt", "lalt", "ralt", "menu");
-        bool ctrlHeld = HasHeldModifier(held, "ctrl", "control", "lctrl", "rctrl", "lcontrol", "rcontrol");
+        bool altHeld = HasHeldNormalizedModifier(held, "alt");
+        bool ctrlHeld = HasHeldNormalizedModifier(held, "ctrl");
+        bool shiftHeld = HasHeldNormalizedModifier(held, "shift");
 
         switch (command.Action)
         {
@@ -662,11 +693,11 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
                 return false;
 
             case PressKeysAction press:
-                return IsIrreversibleSingleKey(press.Key, altHeld, ctrlHeld, activeFrame, focusedUiSummary, out reason);
+                return IsIrreversibleSingleKey(press.Key, altHeld, ctrlHeld, shiftHeld, activeFrame, focusedUiSummary, out reason);
 
             case HoldAction hold:
                 // P0 #4: HoldAction on Return/Enter/Delete/irreversible chord keys must be gated identically to PressKeysAction!
-                return IsIrreversibleSingleKey(hold.Target, altHeld, ctrlHeld, activeFrame, focusedUiSummary, out reason);
+                return IsIrreversibleSingleKey(hold.Target, altHeld, ctrlHeld, shiftHeld, activeFrame, focusedUiSummary, out reason);
 
             case HotkeyAction hotkey:
             {
@@ -676,7 +707,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
                 string[] parts = rawChord.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                 bool hasAlt = altHeld;
                 bool hasCtrl = ctrlHeld;
-                bool hasShift = HasHeldModifier(held, "shift", "lshift", "rshift");
+                bool hasShift = shiftHeld;
                 string? mainKey = null;
                 for (int i = 0; i < parts.Length; i++)
                 {
@@ -684,7 +715,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
                     if (tok == "alt") hasAlt = true;
                     else if (tok == "ctrl") hasCtrl = true;
                     else if (tok == "shift") hasShift = true;
-                    else if (tok is not ("win" or "meta" or "cmd" or "super")) mainKey = tok;
+                    else if (tok != "win") mainKey = tok;
                 }
 
                 if (mainKey is "return" or "delete")
@@ -712,6 +743,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         string? rawKey,
         bool altHeld,
         bool ctrlHeld,
+        bool shiftHeld,
         CapturedFrame? activeFrame,
         string? focusedUiSummary,
         out string reason)
@@ -720,7 +752,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         string k = NormalizeKeyToken(rawKey);
         if (k == "return")
         {
-            if (!altHeld && !ctrlHeld && IsVerifiedBrowserAddressBarContext(activeFrame, focusedUiSummary))
+            if (!altHeld && !ctrlHeld && !shiftHeld && IsVerifiedBrowserAddressBarContext(activeFrame, focusedUiSummary))
                 return false;
             reason = "Enter/Return submission is deferred while live speech is still unconfirmed.";
             return true;
@@ -738,32 +770,31 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         return false;
     }
 
+    // P0 #3: Mirrors DesktopActions.TryResolveKey (DesktopActions.cs:2564-2595) 1:1 so NO alias (e.g. forwarddelete,
+    // opt, roption, rcontrol) can ever bypass the unconfirmed partial irreversible action gate!
     private static string NormalizeKeyToken(string? raw)
     {
         string k = (raw ?? string.Empty).Trim().ToLowerInvariant();
         return k switch
         {
             "enter" or "return" or "numpadenter" or "kp_enter" or "kpenter" => "return",
-            "del" or "delete" or "kp_delete" => "delete",
-            "alt" or "lalt" or "ralt" or "menu" or "lmenu" or "rmenu" or "option" => "alt",
+            "del" or "delete" or "forwarddelete" or "kp_delete" => "delete",
+            "alt" or "lalt" or "ralt" or "menu" or "lmenu" or "rmenu" or "option" or "opt" or "roption" => "alt",
             "ctrl" or "control" or "lctrl" or "rctrl" or "lcontrol" or "rcontrol" => "ctrl",
             "shift" or "lshift" or "rshift" => "shift",
+            "win" or "windows" or "cmd" or "command" or "meta" or "super" or "lwin" or "rwin" => "win",
             _ => k
         };
     }
 
-    private static bool HasHeldModifier(IReadOnlyCollection<string> held, params string[] names)
+    private static bool HasHeldNormalizedModifier(IReadOnlyCollection<string> held, string canonicalModifier)
     {
         if (held is null || held.Count == 0)
             return false;
         foreach (string item in held)
         {
-            string norm = (item ?? string.Empty).Trim().ToLowerInvariant();
-            for (int i = 0; i < names.Length; i++)
-            {
-                if (string.Equals(norm, names[i], StringComparison.Ordinal))
-                    return true;
-            }
+            if (string.Equals(NormalizeKeyToken(item), canonicalModifier, StringComparison.Ordinal))
+                return true;
         }
         return false;
     }
