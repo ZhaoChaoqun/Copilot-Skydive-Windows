@@ -1681,9 +1681,19 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             {
                 abortSlot = true;
             }
-            else if (_activeUtteranceId is not null && !string.Equals(_activeUtteranceId, uid, StringComparison.Ordinal))
+            else
             {
-                abortSlot = true;
+                // Always retire uid on the worker (including out-of-order Stops that abort without matching
+                // _activeUtteranceId!) so a later stale SpeechStarted(uid) can NEVER reactivate an already-stopped UID.
+                if (_handledStoppedUtteranceIds.Add(uid))
+                {
+                    _handledStoppedUtteranceOrder.Enqueue(uid);
+                    while (_handledStoppedUtteranceOrder.Count > 64)
+                        _handledStoppedUtteranceIds.Remove(_handledStoppedUtteranceOrder.Dequeue());
+                }
+
+                if (_activeUtteranceId is not null && !string.Equals(_activeUtteranceId, uid, StringComparison.Ordinal))
+                    abortSlot = true;
             }
 
             if (abortSlot)
@@ -1708,12 +1718,6 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
                 _activeUtteranceId = null;
                 _activeUtteranceCrossRouteOrIncomplete = false;
                 _activePcm.Clear();
-                if (_handledStoppedUtteranceIds.Add(uid))
-                {
-                    _handledStoppedUtteranceOrder.Enqueue(uid);
-                    while (_handledStoppedUtteranceOrder.Count > 64)
-                        _handledStoppedUtteranceIds.Remove(_handledStoppedUtteranceOrder.Dequeue());
-                }
                 evalToken = evalCts.Token;
             }
         }

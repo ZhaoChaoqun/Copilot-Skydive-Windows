@@ -159,6 +159,7 @@ public sealed class AudioCaptureEngine
                 await foreach (byte[] chunk in _chunkSourceOverride(ct).WithCancellation(ct).ConfigureAwait(false))
                 {
                     ct.ThrowIfCancellationRequested();
+                    long chunkMuteEpoch = Volatile.Read(ref _muteEpoch);
                     if (_isMutedForTap)
                     {
                         overrideSmoothed = 0f;
@@ -169,7 +170,15 @@ public sealed class AudioCaptureEngine
                     overrideSmoothed = StepSmoothedVisualLevel(overrideSmoothed, (float)rms);
                     double peakOut = Math.Min(1.0, peak * 1.4);
                     LevelChanged?.Invoke(overrideSmoothed, peakOut);
+                    if (_isMutedForTap || Volatile.Read(ref _muteEpoch) != chunkMuteEpoch)
+                    {
+                        overrideSmoothed = 0f;
+                        LevelChanged?.Invoke(0, 0);
+                        continue;
+                    }
                     PcmChunkTap?.Invoke(chunk, qaEpoch, AudioDeviceBucket.Unknown);
+                    if (_isMutedForTap || Volatile.Read(ref _muteEpoch) != chunkMuteEpoch)
+                        continue;
                     yield return chunk;
                 }
             }
@@ -404,7 +413,17 @@ public sealed class AudioCaptureEngine
                         smoothedVisualLevel = StepSmoothedVisualLevel(smoothedVisualLevel, (float)rms);
                         double peakOut = Math.Min(1.0, peak * 1.4);
                         LevelChanged?.Invoke(smoothedVisualLevel, peakOut);
+                        // Re-verify original mute epoch AFTER LevelChanged callback and right BEFORE tap & ASR yield
+                        // so a mute->unmute toggle during LevelChanged can NEVER leak an older-epoch frame!
+                        if (_isMutedForTap || item.MuteEpoch != Volatile.Read(ref _muteEpoch))
+                        {
+                            smoothedVisualLevel = 0f;
+                            LevelChanged?.Invoke(0, 0);
+                            continue;
+                        }
                         PcmChunkTap?.Invoke(chunk, sessionRouteEpoch, resolvedBucket);
+                        if (_isMutedForTap || item.MuteEpoch != Volatile.Read(ref _muteEpoch))
+                            continue;
                         yield return chunk;
                     }
                 }

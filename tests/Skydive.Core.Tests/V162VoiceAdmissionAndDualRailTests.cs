@@ -412,12 +412,23 @@ internal static class V162VoiceAdmissionAndDualRailTests
                 VoiceSpeakerUtteranceEvaluation? evalOvfA = await tapDual.GetEvaluationAsync("u_ovf_A", maxWaitMs: 1_000.0);
                 VoiceSpeakerUtteranceEvaluation? evalOvfB = await tapDual.GetEvaluationAsync("u_ovf_B", maxWaitMs: 1_000.0);
 
+                // Codex R3 P2 #2: Out-of-order Stop while another utterance is active retires that UID on worker
+                tapDual.MarkSpeechStarted("u_live_keep", routeEpoch: 5, AudioDeviceBucket.BuiltInMic);
+                tapDual.MarkSpeechStopped("u_ooo_stop", 100); // aborted (mismatch), must retire u_ooo_stop
+                VoiceSpeakerUtteranceEvaluation? oooRes = await tapDual.GetEvaluationAsync("u_ooo_stop", maxWaitMs: 500.0);
+                tapDual.MarkSpeechStarted("u_ooo_stop", routeEpoch: 5, AudioDeviceBucket.BuiltInMic); // stale Start ignored
+                tapDual.AppendPcm24kChunk(MakeSine24kPcmBytes(300), routeEpoch: 5, AudioDeviceBucket.BuiltInMic);
+                tapDual.MarkSpeechStopped("u_live_keep", 300); // u_live_keep must STILL be active and complete cleanly!
+                VoiceSpeakerUtteranceEvaluation? liveKeepEval = await tapDual.GetEvaluationAsync("u_live_keep", maxWaitMs: 1_000.0);
+
                 check(
                     fastEval is { IsCrossRouteOrIncomplete: false } &&
                     evalOvfA is { IsCrossRouteOrIncomplete: false } &&
                     evalOvfB is not null &&
-                    (!evalOvfB.IsCrossRouteOrIncomplete || tapDual.ConsumeRetainedPcm("u_ovf_B") is null),
-                    "v1.62 #139: VoiceSpeakerAudioTap pre-registers Stop slot for immediate fast Finals and attributes overflow in FIFO order");
+                    (!evalOvfB.IsCrossRouteOrIncomplete || tapDual.ConsumeRetainedPcm("u_ovf_B") is null) &&
+                    oooRes is null &&
+                    liveKeepEval is { IsCrossRouteOrIncomplete: false },
+                    "v1.62 #139: VoiceSpeakerAudioTap pre-registers Stop slot, attributes overflow in FIFO order, and retires out-of-order Stops");
             }
         }
         finally
@@ -787,16 +798,23 @@ internal static class V162VoiceAdmissionAndDualRailTests
                 var flushedBySuppressedB = await activeSession.HandleVoiceFinalTranscriptAsync("今天天气不错", null, "u004");
                 ModelTurnRequest? flushedReqA = activeModel.Requests.LastOrDefault();
 
-                // Codex R2 P1 #1: Idle buffered Owner A ("发送草稿") + compound brake B ("别发，改给玉林") from high-conf other_1
-                // MUST retire A and NEVER replay A!
-                activeSession.SpeakerMatchOverrideForTesting = (uid, _) => uid == "u006" ? highOther : highOwner;
+                // Codex R2 P1 #1 + R3 P1 #1: Compound brake B ("别发，改给玉林") retires BOTH already-buffered A
+                // AND a preempted A whose Final arrives AFTER B's brake!
+                activeSession.SpeakerMatchOverrideForTesting = (uid, _) => uid is "u006" or "u008" ? highOther : highOwner;
                 activeSession.OnVoiceSpeechStarted("u005");
                 activeSession.OnVoiceSpeechStarted("u006"); // preempts u005
                 _ = await activeSession.HandleVoiceFinalTranscriptAsync("发送草稿", null, "u005");
                 int reqCountBeforeCompoundBrake = activeModel.Requests.Count;
                 var compoundIdleResult = await activeSession.HandleVoiceFinalTranscriptAsync("别发，改给玉林", null, "u006");
+                // B's compound brake arrives BEFORE u007's Final -> u007's late Final MUST ALSO be retired!
+                activeSession.OnVoiceSpeechStarted("u007");
+                activeSession.OnVoiceSpeechStarted("u008"); // preempts u007
+                var compoundBeforeA = await activeSession.HandleVoiceFinalTranscriptAsync("别发，改给玉林", null, "u008");
+                var lateRetiredA = await activeSession.HandleVoiceFinalTranscriptAsync("发送草稿", null, "u007");
                 bool compoundRetiredPredecessor =
                     compoundIdleResult is null &&
+                    compoundBeforeA is null &&
+                    lateRetiredA is null &&
                     activeModel.Requests.Count == reqCountBeforeCompoundBrake;
 
                 // Codex R2 P1 #4: Cancelled UID is terminally resolved — 1st late Final emits cancelled telemetry,

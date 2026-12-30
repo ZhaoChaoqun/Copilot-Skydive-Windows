@@ -68,6 +68,7 @@ public sealed class DesktopAgentHost : IDisposable
     private bool _voiceActive;
     private bool _voiceMuted;
     private readonly object _voiceMuteApplyGate = new();
+    private readonly object _voiceModeCommitGate = new();
     private bool _disposed;
 
     public event Action<AgentHudSnapshot>? SnapshotChanged;
@@ -296,20 +297,25 @@ public sealed class DesktopAgentHost : IDisposable
 
     private bool TryCommitVoiceInteractionModeState(VoiceInteractionMode mode, long expectedToken)
     {
-        AgentSession? session;
-        lock (_sync)
+        // Strictly serialize commit + Core/UI publication under _voiceModeCommitGate (outermost, never acquired
+        // inside _sync) so an older mode-switch token can NEVER publish out-of-order after a newer token!
+        lock (_voiceModeCommitGate)
         {
-            if (_disposed || _voiceTransitionToken != expectedToken || _desiredVoiceInteractionMode != mode)
-                return false;
-            _voiceInteractionMode = mode;
-            if (_desktop is not null)
-                _desktop.OwnInput.TrackVoiceShortcut = mode == VoiceInteractionMode.PushToTalk;
-            session = _session;
+            AgentSession? session;
+            lock (_sync)
+            {
+                if (_disposed || _voiceTransitionToken != expectedToken || _desiredVoiceInteractionMode != mode)
+                    return false;
+                _voiceInteractionMode = mode;
+                if (_desktop is not null)
+                    _desktop.OwnInput.TrackVoiceShortcut = mode == VoiceInteractionMode.PushToTalk;
+                session = _session;
+            }
+            _voiceShortcut.Reset();
+            session?.SetVoiceInteractionMode(mode);
+            VoiceInteractionModeChanged?.Invoke(mode);
+            return true;
         }
-        _voiceShortcut.Reset();
-        session?.SetVoiceInteractionMode(mode);
-        VoiceInteractionModeChanged?.Invoke(mode);
-        return true;
     }
 
     /// <summary>

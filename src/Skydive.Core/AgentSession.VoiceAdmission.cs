@@ -240,13 +240,19 @@ public sealed partial class AgentSession
         }
     }
 
-    private bool IsUtteranceStillEligibleForAdmission(string? utteranceId, bool hasPendingPartialBrake)
+    private bool IsUtteranceStillEligibleForAdmission(string? utteranceId)
     {
-        if (hasPendingPartialBrake || string.IsNullOrEmpty(utteranceId))
+        if (string.IsNullOrEmpty(utteranceId))
             return true;
         lock (_voiceStateGate)
         {
-            return !IsUtteranceResolved(utteranceId) && !_cancelledUtteranceIds.Contains(utteranceId);
+            // Cancelled utterances ALWAYS terminate eligibility (even if an earlier PartialBrake existed).
+            if (_cancelledUtteranceIds.Contains(utteranceId))
+                return false;
+            // Re-verify live PartialBrake state (never trusting a stale pre-await boolean!).
+            if (MatchPartialBrake(utteranceId, utteranceId, consume: false))
+                return true;
+            return !IsUtteranceResolved(utteranceId);
         }
     }
 
@@ -289,7 +295,6 @@ public sealed partial class AgentSession
         string? utteranceId,
         bool isPushToTalkHeld,
         Func<bool> entryStillValid,
-        bool hasPendingPartialBrake = false,
         CancellationToken ct = default)
     {
         SpeakerAdmissionRuntimeMode admissionMode = SpeakerAdmissionMode;
@@ -379,20 +384,20 @@ public sealed partial class AgentSession
             tapEvaluation = await _speakerAudioTap.GetEvaluationAsync(utteranceId, maxWaitMs: 40.0, ct).ConfigureAwait(false);
         }
 
-        // Re-check session validity and utterance terminal/cancel eligibility after bounded async wait
-        // BEFORE triggering any telemetry, enrollment, Dual-Rail, ambient, or admission side effect!
+        // Re-check session validity and live utterance terminal/cancel/PartialBrake eligibility after bounded
+        // async wait BEFORE triggering any telemetry, enrollment, Dual-Rail, ambient, or admission side effect!
         if (!entryStillValid())
             return new VoiceAdmissionEvaluationOutcome(false, VoiceAdmissionDecision.IgnoreAmbient(null), utteranceId, BrakeOnly: false);
-        if (!IsUtteranceStillEligibleForAdmission(utteranceId, hasPendingPartialBrake))
+        if (!IsUtteranceStillEligibleForAdmission(utteranceId))
             return new VoiceAdmissionEvaluationOutcome(false, VoiceAdmissionDecision.IgnoreAmbient(null), utteranceId, BrakeOnly: false, BypassAsTerminal: true);
 
         bool admissionEpochInvalidated = Volatile.Read(ref _voiceAdmissionEpoch) != capturedAdmissionEpoch;
         if (admissionEpochInvalidated)
         {
             // E.g. ClearSpeakerProfilesAsync ran mid-utterance while the voice session remained active:
-            // discard any pre-clear biometric score and re-anchor to the new epoch without stale side effects.
+            // discard any pre-clear biometric score and forbid ALL writes back into ambient/pending state
+            // (never re-anchoring an older pre-clear utterance onto the freshly cleared epoch!).
             tapEvaluation = null;
-            (capturedAdmissionEpoch, epochToken) = CaptureVoiceAdmissionEpoch();
         }
 
         SpeakerMatchResult? match = admissionEpochInvalidated
@@ -400,11 +405,18 @@ public sealed partial class AgentSession
             : (SpeakerMatchOverrideForTesting?.Invoke(utteranceId, finalPrompt) ?? tapEvaluation?.Match);
         double nowMono = _monotonicNowProvider();
         IReadOnlyList<AmbientUtteranceEntry> activeAmbient;
-        lock (_voiceAdmissionGate)
+        if (admissionEpochInvalidated)
         {
-            activeAmbient = _voiceAdmissionEpoch == capturedAdmissionEpoch
-                ? _recentAmbientBuffer.GetActiveEntries(nowMono)
-                : [];
+            activeAmbient = [];
+        }
+        else
+        {
+            lock (_voiceAdmissionGate)
+            {
+                activeAmbient = _voiceAdmissionEpoch == capturedAdmissionEpoch
+                    ? _recentAmbientBuffer.GetActiveEntries(nowMono)
+                    : [];
+            }
         }
 
         VoiceAdmissionDecision decision = _voiceAdmissionPolicy.EvaluateAddressee(
@@ -495,7 +507,7 @@ public sealed partial class AgentSession
             // Compound brake phrase from a suppressed speaker (e.g. high-conf other_1 saying "别发，改给玉林"):
             // honor the urgent brake-only safety stop without admitting or executing the replacement target!
             bool brakeOnly = VoiceAdmissionPolicy.HasUrgentBrakePrefix(finalPrompt);
-            if (!brakeOnly && decision.AmbientEntry is { } entry)
+            if (!admissionEpochInvalidated && !brakeOnly && decision.AmbientEntry is { } entry)
             {
                 // Atomically verify admission epoch & non-clearing state under _voiceAdmissionGate so
                 // ClearSpeakerProfiles / ResetVoiceAdmissionState can NEVER race and retain stale ambient!
@@ -512,7 +524,7 @@ public sealed partial class AgentSession
             return new VoiceAdmissionEvaluationOutcome(false, decision, utteranceId, BrakeOnly: brakeOnly);
         }
 
-        if (decision.Kind == VoiceAdmissionDecisionKind.BrakeBypass)
+        if (admissionEpochInvalidated || decision.Kind == VoiceAdmissionDecisionKind.BrakeBypass)
         {
             ClearPendingVoiceAdmissionForUid(utteranceId);
         }

@@ -1736,7 +1736,6 @@ public sealed partial class AgentSession
                 normalizedItemId,
                 pttHeldAtOnset,
                 EffectiveEntryStillValid,
-                hasPendingPartialBrake: hasPendingPartialBrake,
                 ct: ct).ConfigureAwait(false);
             if (!EffectiveEntryStillValid())
                 return null;
@@ -1782,19 +1781,30 @@ public sealed partial class AgentSession
                     onlyIfMatchesUtteranceId: normalizedItemId);
 
                 // Compound urgent brake from a suppressed non-owner (e.g. "别发，改给玉林"):
-                // ALWAYS retire any deferred predecessor chain (never fall through to replay A!),
-                // and brake only the matching turn epoch (preserving original PartialBrake epoch when present).
+                // ALWAYS atomically retire any same-epoch deferred/preempted predecessor chain (including
+                // preempted UIDs whose Final hasn't arrived yet — never replay A!), and brake/reset ONLY
+                // when TurnEpoch still matches targetBrakeEpoch!
                 if (admission.BrakeOnly)
                 {
                     long targetBrakeEpoch = matchedPartialBrake ? partialBrakedEpoch : initialRouteEpoch;
                     bool shouldClearDeferred = false;
+                    bool epochStillMatches = false;
                     CancellationTokenSource? brakeWatchdog = null;
                     lock (_voiceStateGate)
                     {
                         lock (_turnControlGate)
                         {
-                            if (!matchedPartialBrake || TurnEpoch == partialBrakedEpoch)
+                            epochStillMatches = TurnEpoch == targetBrakeEpoch;
+                            if (epochStillMatches)
                             {
+                                foreach (var buffered in _unactedVoiceBuffer.Entries)
+                                {
+                                    if (!string.IsNullOrEmpty(buffered.UtteranceId))
+                                    {
+                                        MarkUtteranceResolved(buffered.UtteranceId);
+                                        RecordStoppedOrSupersededUtteranceIdLocked(buffered.UtteranceId);
+                                    }
+                                }
                                 _unactedVoiceBuffer.Clear();
                                 _hasDeferredPreemptedVoiceFragments = false;
                                 shouldClearDeferred = true;
@@ -1802,6 +1812,11 @@ public sealed partial class AgentSession
                         }
                         if (shouldClearDeferred)
                         {
+                            foreach (string predUid in _preemptedUtteranceIds)
+                            {
+                                MarkUtteranceResolved(predUid);
+                                RecordStoppedOrSupersededUtteranceIdLocked(predUid);
+                            }
                             _preemptedUtteranceIds.Clear();
                             brakeWatchdog = DetachSpeechStoppedWatchdogLocked();
                         }
@@ -1824,7 +1839,7 @@ public sealed partial class AgentSession
                     else
                     {
                         ReleaseVoiceHold(normalizedItemId);
-                        if (matchesForeground || shouldClearDeferred)
+                        if (epochStillMatches && (matchesForeground || shouldClearDeferred))
                         {
                             ClearPrefetchedFrame(preserveVisualWarmup: true);
                             _transcriptFeedback.Clear();
