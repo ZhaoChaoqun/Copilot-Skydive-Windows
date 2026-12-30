@@ -18,6 +18,44 @@ public enum JevMode
 }
 
 /// <summary>
+/// Controls narration vs. executable desktop action ordering in the system prompt
+/// (<c>SKYDIVE_REPLY_ACTION_ORDER</c>, macOS PR #175).
+/// </summary>
+public enum ReplyActionOrder
+{
+    /// <summary>Default: emit executable desktop action lines first; optional brief progress narration after.</summary>
+    ActionBeforeReply = 0,
+
+    /// <summary>Allow a single brief progress narration line before the first desktop command.</summary>
+    ReplyBeforeAction = 1
+}
+
+public static class ReplyActionOrderExtensions
+{
+    public static string ToWireValue(this ReplyActionOrder order) => order switch
+    {
+        ReplyActionOrder.ReplyBeforeAction => "reply_before_action",
+        _ => "action_before_reply"
+    };
+
+    public static ReplyActionOrder Parse(string? raw)
+    {
+        string? normalized = raw?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(normalized))
+            return ReplyActionOrder.ActionBeforeReply;
+
+        return normalized switch
+        {
+            "reply_before_action" or "reply-before-action" or "reply_first" or "reply-first" or "reply"
+                => ReplyActionOrder.ReplyBeforeAction,
+            "action_before_reply" or "action-before-reply" or "action_first" or "action-first" or "action"
+                => ReplyActionOrder.ActionBeforeReply,
+            _ => ReplyActionOrder.ActionBeforeReply
+        };
+    }
+}
+
+/// <summary>
 /// Centralized, testable runtime environment configuration &amp; <c>.env</c> loader aligned 1:1 with macOS <c>EnvConfig</c>
 /// (dotenv parsing &amp; search-path precedence, <c>AZURE_OPENAI_ENDPOINT</c> / <c>AZURE_OPENAI_API_KEY</c>,
 /// PR #33 capture width &amp; image detail, PR #39 far-field/active-turn VAD floors, PR #42 pointer marker &amp; overlay capturable,
@@ -30,6 +68,7 @@ public static class SkydiveEnvConfig
     public const string AzureTenantIdEnvVar = "SKYDIVE_AZURE_TENANT_ID";
     public const string TerraModelEnvVar = "SKYDIVE_TERRA_MODEL";
     public const string TerraMaxOutputTokensEnvVar = "SKYDIVE_TERRA_MAX_OUTPUT_TOKENS";
+    public const string ReplyActionOrderEnvVar = "SKYDIVE_REPLY_ACTION_ORDER";
     public const string MaxContinuationTurnsEnvVar = "SKYDIVE_MAX_CONTINUATION_TURNS";
     public const string ContinuationSpeechHoldMsEnvVar = "SKYDIVE_CONTINUATION_SPEECH_HOLD_MS";
     public const string TranscriptionModelEnvVar = "SKYDIVE_TRANSCRIPTION_MODEL";
@@ -800,6 +839,13 @@ public static class SkydiveEnvConfig
 
     public static bool ResolvePushToTalkEnabled(Func<string, string?>? envReader = null) =>
         ResolveVoiceInteractionMode(envReader) == VoiceInteractionMode.PushToTalk;
+
+    /// <summary>
+    /// Controls narration vs. executable action ordering in the system prompt
+    /// (<c>SKYDIVE_REPLY_ACTION_ORDER</c>: <c>action_before_reply</c> default | <c>reply_before_action</c>) (macOS PR #175).
+    /// </summary>
+    public static ReplyActionOrder ResolveReplyActionOrder(Func<string, string?>? envReader = null) =>
+        ReplyActionOrderExtensions.Parse((envReader ?? GetValue)(ReplyActionOrderEnvVar));
 
     /// <summary>
     /// Opt-in client-side VAD commit barrier (<c>SKYDIVE_VOICE_HOLD_ENABLED</c>, default <c>false</c>) (macOS PR #150 / #146).

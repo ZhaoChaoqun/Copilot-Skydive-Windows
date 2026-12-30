@@ -26,6 +26,10 @@
 
 ## 快速上手
 
+**v1.65 可配置动作与旁白顺序开关 `SKYDIVE_REPLY_ACTION_ORDER` 及全链路 Prompt Cache 前缀一致（#175）**：
+- **双模式配置与兼容别名**：新增 `ReplyActionOrder`（`action_before_reply` 默认 / `reply_before_action`）与 `SKYDIVE_REPLY_ACTION_ORDER`，完整支持 10 个别名及空白/大小写容错（未知值安全回退 `action_before_reply`），默认提示词与此前逐字节一致，不破坏既有 Prompt Cache；并在 `session.start` 与 `voice_session_started` 遥测记录规范蛇形 `reply_action_order`。
+- **全链路 Prompt Cache 前缀一致与截断保护**：Host 冻结单次解析值共享给 `TerraClientOptions`（初始化、记忆刷新、`SyncPictureGeometry`）与 `AgentSessionOptions`（正式回合、视觉 KV 预热、投机推理、预算摘要），确保同上下文下 Tier-1 预热、起声视觉 KV 预热与真实回合前缀逐字节一致；`response.incomplete` 在仅输出前置旁白且首条动作被截断时不再误判为任务完成，而是自动续轮或以 `incomplete_response` 收敛。
+
 **v1.64 三态焦点覆盖层分类、系统覆盖层恢复隔离与有界短暂覆盖层复核（#142）**：
 - **纯 Win32 三态 `FocusDisposition`（零 UIA、零空闲轮询）**：新增 `FocusDisposition`（`PassiveOverlay` / `InteractiveOrSensitive` / `Unknown`）与 `FocusDispositionClassifier`（与 `ActionGate.IsProcessForbidden` 共享唯一安全进程黑名单）。UAC（`consent`）、凭据/锁屏（`CredentialUIBroker`/`LogonUI`/`LockApp`）、开始菜单、Windows Search、输入法候选窗（`TextInputHost`/`InputApp`）、`SystemSettingsBroker` 与密码管理器一律强制归类 `InteractiveOrSensitive`；仅 `ShellExperienceHost` 配合已确认 OSD/Toast 窗口类在 Win32 证据同时证实非交互且原应用窗口有效未变时归类 `PassiveOverlay`，证据缺失或矛盾一律降级 `Unknown`。
 - **统一 `ExternalAppTracker` 恢复缓存过滤**：合并 `_lastExternal` 三处写入为单一入口，任何原始 HWND 变更仍推进 `_focusGeneration`，实时 `GetCurrentForegroundInfo()` 保留 `SearchHost` 等真实前台身份，同时禁止系统覆盖层写入 `_lastExternal` 以防 `RestoreExternalFocusAsync` 误激活系统弹窗或后台覆盖层。

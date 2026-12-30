@@ -127,7 +127,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         int imageWidth,
         int imageHeight,
         string? visibleOverlaysSummary = null) =>
-        BuildSystemPrompt(enabledTools, imageWidth, imageHeight, visibleOverlaysSummary, memorySnapshot: null, userCustomInstructions: null, includeVoiceAdmissionRules: false);
+        BuildSystemPrompt(enabledTools, imageWidth, imageHeight, visibleOverlaysSummary, memorySnapshot: null, userCustomInstructions: null, includeVoiceAdmissionRules: false, replyActionOrder: ReplyActionOrder.ActionBeforeReply);
 
     public string BuildSystemPrompt(
         IReadOnlyCollection<string> enabledTools,
@@ -136,7 +136,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? visibleOverlaysSummary,
         string? memorySnapshot,
         string? userCustomInstructions = null,
-        bool includeVoiceAdmissionRules = false)
+        bool includeVoiceAdmissionRules = false,
+        ReplyActionOrder replyActionOrder = ReplyActionOrder.ActionBeforeReply)
     {
         var enabled = enabledTools is HashSet<string> hs && hs.Comparer == StringComparer.Ordinal
             ? hs
@@ -255,17 +256,32 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         sb.AppendLine("- Workspace notes (`notes.md`, `memory.md`, `preferences.md`, `taskN/notes.md`) use `*** Begin Patch` / `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** End Patch`; when the user explicitly asks to remember a preference or durable fact, update `memory.md` or `preferences.md` via `*** Begin Patch`.");
         sb.AppendLine("- Visual replies: avoid `Composer rect`; default to ONE `ink text1 [COLOR] [SIZE] X,Y:TEXT` command for BOTH single-line and multi-line visual answers, lists, and meeting summaries using escaped \\n between lines (auto fit-content pill/rounded card; unnamed desktop `ink text1` auto-dismisses after reading dwell or next turn). Reserve explicit `platter` + `label` strictly for diagram/canvas layouts — never for text replies or meeting lists. A substantially overlapping desktop platter replaces the old card and its labels. Reuse a label ID for in-place edits; avoid clearing unrelated marks.");
         sb.AppendLine("- Visible overlays & canvases: floating canvases, glass platters, and committed desktop drawings (including answers) are visible in screenshots. Check existing marks and text before drawing to avoid duplicates. Never click your own decorations or labels, and never click your Canvas title bar, header, or close/clear buttons — use `canvas close`, `canvas clear`, `canvas move`, or `canvas resize` instead.");
-        sb.AppendLine("- Action-first & brief progress narration: when a turn executes desktop actions, emit executable action lines FIRST (NEVER emit natural-language narration before the first action command). Omit narration during action-only rounds, or place at most one short progress sentence AFTER the action batch (before `done`, if any) on its own separate line followed by a newline (\\n) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; never emit multi-paragraph prose.");
+        sb.AppendLine(replyActionOrder == ReplyActionOrder.ReplyBeforeAction
+            ? "- Brief progress narration: put any brief natural-language progress narration on its own separate line followed by a newline (\\n) before the first command (e.g., `Checking the window.`) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; keep it to one short sentence, never multi-paragraph prose."
+            : "- Action-first & brief progress narration: when a turn executes desktop actions, emit executable action lines FIRST (NEVER emit natural-language narration before the first action command). Omit narration during action-only rounds, or place at most one short progress sentence AFTER the action batch (before `done`, if any) on its own separate line followed by a newline (\\n) — it streams into the auto-fading bottom narration capsule. NEVER place a command on the same line as narration; never emit multi-paragraph prose.");
         sb.AppendLine("- Direct action first: inspect the current screenshot. Use the active window or a clearly visible tab, item, button, or field directly instead of navigating again. Only if the target is not visible, use in-app search, Windows Search (hotkey search / sleep 250 / text AppName / press return / sleep 800), or the browser address bar (hotkey ctrl+l / text https://... / press return). Never emit backticks, code fences, or deprecated open_app/open_url/drag.");
         sb.AppendLine();
         sb.AppendLine("Examples:");
-        sb.AppendLine("Launch Calculator (actions first, optional narration on its own line after batch, continue — no `done`):");
-        sb.AppendLine("hotkey search");
-        sb.AppendLine("sleep 250");
-        sb.AppendLine("text Calculator");
-        sb.AppendLine("press return");
-        sb.AppendLine("sleep 800");
-        sb.AppendLine("Opening Calculator.");
+        if (replyActionOrder == ReplyActionOrder.ReplyBeforeAction)
+        {
+            sb.AppendLine("Launch Calculator (continue — no `done`):");
+            sb.AppendLine("Opening Calculator.");
+            sb.AppendLine("hotkey search");
+            sb.AppendLine("sleep 250");
+            sb.AppendLine("text Calculator");
+            sb.AppendLine("press return");
+            sb.AppendLine("sleep 800");
+        }
+        else
+        {
+            sb.AppendLine("Launch Calculator (actions first, optional narration on its own line after batch, continue — no `done`):");
+            sb.AppendLine("hotkey search");
+            sb.AppendLine("sleep 250");
+            sb.AppendLine("text Calculator");
+            sb.AppendLine("press return");
+            sb.AppendLine("sleep 800");
+            sb.AppendLine("Opening Calculator.");
+        }
         sb.AppendLine();
         sb.AppendLine("Multi-line visual reply or list (one `ink text1` with escaped \\n):");
         sb.AppendLine("ink text1 white 20 400,130:Tomorrow's schedule:\\n10:00 Design sync\\n14:30 Project review");

@@ -35,6 +35,8 @@ public sealed class AgentSessionOptions
     public bool PushToTalkEnabled { get; set; }
     /// <summary>Opt-in client-side VAD commit barrier (`SKYDIVE_VOICE_HOLD_ENABLED`, default `false`, macOS PR #150 / #146).</summary>
     public bool VoiceHoldEnabled { get; set; } = SkydiveEnvConfig.ResolveVoiceHoldEnabled();
+    /// <summary>Controls narration vs. action ordering in system prompt (`SKYDIVE_REPLY_ACTION_ORDER`, default `action_before_reply`, macOS PR #175).</summary>
+    public ReplyActionOrder ReplyActionOrder { get; set; } = SkydiveEnvConfig.ResolveReplyActionOrder();
     /// <summary>Default voice interaction mode (`SKYDIVE_VOICE_INTERACTION_MODE`, macOS PR #139).</summary>
     public VoiceInteractionMode VoiceInteractionMode { get; set; } = SkydiveEnvConfig.ResolveVoiceInteractionMode();
     /// <summary>Runtime speaker admission enforcement (`SKYDIVE_SPEAKER_ADMISSION_MODE`: off|shadow|active, default shadow, macOS PR #139).</summary>
@@ -1148,7 +1150,8 @@ public sealed partial class AgentSession : IDisposable
             _overlayProjector.DescribeVisibleOverlays(),
             memorySnapshot: FrozenMemorySnapshot,
             userCustomInstructions: _userCustomInstructions,
-            includeVoiceAdmissionRules: IsActiveSpeakerAdmissionEnabled);
+            includeVoiceAdmissionRules: IsActiveSpeakerAdmissionEnabled,
+            replyActionOrder: _options.ReplyActionOrder);
     }
 
     private void LogSessionVisualKvWarmupSkipped(string reason)
@@ -3966,6 +3969,36 @@ public sealed partial class AgentSession : IDisposable
                 bool hasNonProseCommands = parsedCommands.Any(static c => c.Action is not ProseNarrationAction);
                 if (!hasNonProseCommands)
                 {
+                    // PR #175 (Playbook C Codex #4): Any response.incomplete without non-prose commands
+                    // (including reply_before_action truncated after a leading progress narration line, whether
+                    // cut off mid-command or right on a newline) MUST NEVER be misclassified as completed!
+                    if (outcome.IsIncomplete)
+                    {
+                        if (step + 1 < maxSteps)
+                        {
+                            nextUserText = "[INCOMPLETE_RESPONSE] Your previous response was truncated before completing. Continue from the current screen.";
+                            nextImages = [];
+                            nextImagesAccessRevision = null;
+                            isContinuation = true;
+                            continue;
+                        }
+
+                        if (_desktop.HeldInputs.Count > 0)
+                            await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                        return CompleteTurn(
+                            currentTurn,
+                            completed: false,
+                            budgetExhausted: false,
+                            finalSay: string.Empty,
+                            stepsExecuted: stepsExecuted,
+                            totalToolCalls: totalToolCalls,
+                            stopReason: "incomplete_response",
+                            totalCaptureMs: totalCaptureMs,
+                            firstTtfbMs: firstTtfbMs,
+                            totalToolExecMs: totalToolExecMs,
+                            turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                    }
+
                     bool yieldBeforePlainDone;
                     lock (_turnControlGate)
                     {
@@ -7153,7 +7186,11 @@ public sealed partial class AgentSession : IDisposable
                 BuildEnabledTools(summaryOnly: true),
                 activeFrame?.ImageWidth ?? 0,
                 activeFrame?.ImageHeight ?? 0,
-                _overlayProjector.DescribeVisibleOverlays());
+                _overlayProjector.DescribeVisibleOverlays(),
+                memorySnapshot: null,
+                userCustomInstructions: null,
+                includeVoiceAdmissionRules: false,
+                replyActionOrder: _options.ReplyActionOrder);
 
             string summaryUserPrompt =
                 $"{nextUserText}\n\n[BUDGET_EXHAUSTED] Maximum step budget ({maxSteps}) reached. Do NOT emit any desktop, screen, overlay, memory, or recall tools. Summarize what was done and what remains using only `say` and `done`.";

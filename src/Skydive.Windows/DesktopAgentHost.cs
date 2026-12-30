@@ -778,7 +778,8 @@ public sealed class DesktopAgentHost : IDisposable
         _telemetry?.RecordEvent("voice_session_started", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
         {
             ["screen_access"] = _screenAccessEnabled,
-            ["desktop_control"] = _desktopControlEnabled
+            ["desktop_control"] = _desktopControlEnabled,
+            ["reply_action_order"] = (_model?.Options.ReplyActionOrder ?? SkydiveEnvConfig.ResolveReplyActionOrder()).ToWireValue()
         });
 
         _audioMeterDispatchGate.Reset();
@@ -1694,6 +1695,7 @@ public sealed class DesktopAgentHost : IDisposable
                     VoiceInteractionMode = _voiceInteractionMode,
                     PushToTalkEnabled = _voiceInteractionMode == VoiceInteractionMode.PushToTalk,
                     VoiceHoldEnabled = SkydiveEnvConfig.ResolveVoiceHoldEnabled(),
+                    ReplyActionOrder = _model.Options.ReplyActionOrder,
                     SpeakerAdmissionMode = SkydiveEnvConfig.ResolveSpeakerAdmissionMode(),
                     DualRailDiarizationEnabled = dualRailEnabled,
                     EnableAutoCaptureOnTurnStart = true
@@ -1709,6 +1711,13 @@ public sealed class DesktopAgentHost : IDisposable
                 activeCallHintDetector: _activeCallHintDetector);
 
             _session.MemoryStoreMutated += () => _memoryNotesController?.RefreshMemoryFromDisk();
+
+            _telemetry?.RecordEvent("session.start", 0, new Dictionary<string, object?>
+            {
+                ["backend"] = "terra_responses",
+                ["model"] = _model.Options.Model,
+                ["reply_action_order"] = _model.Options.ReplyActionOrder.ToWireValue()
+            });
 
             _session.ScreenAccessEnabled = _screenAccessEnabled;
             _session.DesktopControlEnabled = _desktopControlEnabled;

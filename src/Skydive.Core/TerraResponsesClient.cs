@@ -26,7 +26,8 @@ public sealed record TerraClientOptions(
     int? MaxRetainedScreenshots = null,
     TerraImageDetail ImageDetail = TerraImageDetail.Auto,
     bool KvWarmupEnabled = true,
-    bool VisualKvWarmupEnabled = true)
+    bool VisualKvWarmupEnabled = true,
+    ReplyActionOrder ReplyActionOrder = ReplyActionOrder.ActionBeforeReply)
 {
     public const string ImageWatermarkThresholdEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD";
     public const string ImageWatermarkRetainEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN";
@@ -60,6 +61,7 @@ public sealed record TerraClientOptions(
         TerraImageDetail imageDetail = SkydiveEnvConfig.ResolveImageDetail(envReader);
         bool kvWarmupEnabled = SkydiveEnvConfig.ResolveKvWarmupEnabled(envReader);
         bool visualKvWarmupEnabled = SkydiveEnvConfig.ResolveVisualKvWarmupEnabled(envReader);
+        ReplyActionOrder replyActionOrder = SkydiveEnvConfig.ResolveReplyActionOrder(envReader);
         return new TerraClientOptions(
             EnableChaining: enableChaining,
             Model: resolvedModel,
@@ -72,7 +74,8 @@ public sealed record TerraClientOptions(
             MaxRetainedScreenshots: maxRetainedScreenshots,
             ImageDetail: imageDetail,
             KvWarmupEnabled: kvWarmupEnabled,
-            VisualKvWarmupEnabled: visualKvWarmupEnabled);
+            VisualKvWarmupEnabled: visualKvWarmupEnabled,
+            ReplyActionOrder: replyActionOrder);
     }
 
     public static int ResolveWatermarkThreshold(string? raw)
@@ -1084,7 +1087,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             defaultHeight,
             visibleOverlaysSummary: null,
             memorySnapshot: _frozenMemorySnapshot,
-            userCustomInstructions: _userCustomInstructions);
+            userCustomInstructions: _userCustomInstructions,
+            replyActionOrder: _options.ReplyActionOrder);
 
         _window = new TerraConversationWindow(
             _options.ImageHighWatermark,
@@ -1360,7 +1364,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         height,
                         visibleOverlaysSummary: null,
                         memorySnapshot: _frozenMemorySnapshot,
-                        userCustomInstructions: _userCustomInstructions);
+                        userCustomInstructions: _userCustomInstructions,
+                        replyActionOrder: _options.ReplyActionOrder);
                     if (kvToCancel is null &&
                         _kvWarmupInFlightPrefix is { } inFlightMem &&
                         inFlightMem != CurrentKvWarmupPrefixKeyLocked())
@@ -1414,7 +1419,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     _syncedPictureHeight,
                     visibleOverlaysSummary: null,
                     memorySnapshot: _frozenMemorySnapshot,
-                    userCustomInstructions: _userCustomInstructions);
+                    userCustomInstructions: _userCustomInstructions,
+                    replyActionOrder: _options.ReplyActionOrder);
                 if (!string.Equals(updated, _currentInstructions, StringComparison.Ordinal))
                 {
                     // PR #111 P0 fix: restore any awaiting pre-adoption promotion BEFORE bumping _conversationStateVersion!

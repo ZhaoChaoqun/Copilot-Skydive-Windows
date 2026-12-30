@@ -1064,7 +1064,8 @@ public interface IWireProtocol
         string? visibleOverlaysSummary,
         string? memorySnapshot,
         string? userCustomInstructions = null,
-        bool includeVoiceAdmissionRules = false) =>
+        bool includeVoiceAdmissionRules = false,
+        ReplyActionOrder replyActionOrder = ReplyActionOrder.ActionBeforeReply) =>
         BuildSystemPrompt(enabledTools, imageWidth, imageHeight, visibleOverlaysSummary);
     string BuildTurnHeader(
         DateTimeOffset nowUtc,
