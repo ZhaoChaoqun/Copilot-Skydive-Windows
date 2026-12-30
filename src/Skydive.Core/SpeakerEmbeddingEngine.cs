@@ -1379,8 +1379,10 @@ public sealed class SpeakerEmbeddingEngine
             return LiveSpeakerHint.Unknown;
         }
 
-        // Preserve SpeakerProfileStore's 1000 ms floor before classifying high-confidence Other.
-        bool allowOtherByDuration = totalDurationMs >= SpeakerProfileStore.Configuration.HardFloorMinReliableVoicedMs;
+        // Preserve SpeakerProfileStore's 1000 ms floor based on the actual analyzed trailing duration
+        // (so a short custom windowSeconds < 1.0 s cannot classify high-confidence Other from < 1000 ms of speech).
+        double analyzedTrailingMs = (trailingSamples24k * 1000.0) / SpeakerEmbeddingMath.SampleRate24k;
+        bool allowOtherByDuration = analyzedTrailingMs >= SpeakerProfileStore.Configuration.HardFloorMinReliableVoicedMs;
 
         // Multi-window overlap check when accumulated audio reaches SlidingWindowActivationMs (>= 2.0 s).
         if (totalDurationMs >= Config.SlidingWindowActivationMs)
@@ -1446,6 +1448,12 @@ public sealed class SpeakerEmbeddingEngine
                         }
                     }
 
+                    // Fail closed to Unknown FIRST if the trailing window itself failed extraction
+                    // (never fall back to an earlier window's embedding or report Overlap when the tail failed).
+                    float[]? trailingEmbedding = slotted[^1];
+                    if (trailingEmbedding is null)
+                        return LiveSpeakerHint.Unknown;
+
                     float? minAdjacent = null;
                     for (int i = 0; i < slotted.Length - 1; i++)
                     {
@@ -1460,12 +1468,6 @@ public sealed class SpeakerEmbeddingEngine
 
                     if (minAdjacent.HasValue && minAdjacent.Value < safeOverlapThreshold)
                         return LiveSpeakerHint.Overlap;
-
-                    // Fail closed to Unknown if the trailing window itself failed extraction
-                    // (never fall back to an earlier window's embedding).
-                    float[]? trailingEmbedding = slotted[^1];
-                    if (trailingEmbedding is null)
-                        return LiveSpeakerHint.Unknown;
 
                     bool hasCompleteCoverage = validCount == ranges.Count;
                     return ClassifyLiveSpeakerHint(

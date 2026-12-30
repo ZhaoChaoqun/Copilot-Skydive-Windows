@@ -70,6 +70,7 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
     public const double RouterLogitBias = 75.0;
     public const double RouterStopSafetyThreshold = 0.25;
     public const double RouterRedirectSafetyThreshold = 0.30;
+    private const double SafetyThresholdEpsilon = 1e-12;
     private const int MaxResponseBytes = 64 * 1024;
 
     private const double Slot0PlattA = 0.1538982287277053;
@@ -490,7 +491,15 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
                 "cancelled");
         }
         string trimmed = (input.Text ?? string.Empty).Trim();
-        if (trimmed.Length > 0 && IsPureEmergencyBrake(trimmed))
+        if (trimmed.Length == 0)
+        {
+            return new VoiceRouterVerdict(
+                SemanticVoiceRouteDecision.Wait,
+                OneHotProbabilities(SemanticVoiceRouteDecision.Wait),
+                0.0,
+                "empty_input");
+        }
+        if (IsPureEmergencyBrake(trimmed))
         {
             return new VoiceRouterVerdict(
                 SemanticVoiceRouteDecision.Stop,
@@ -607,7 +616,7 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
             ];
             SemanticVoiceRouteDecision rawAllArgmax = SelectMaxByOrder(allOrder, probabilities);
 
-            if (pStop >= RouterStopSafetyThreshold)
+            if (pStop + SafetyThresholdEpsilon >= RouterStopSafetyThreshold)
             {
                 return new VoiceRouterVerdict(
                     SemanticVoiceRouteDecision.Stop,
@@ -638,12 +647,12 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
 
         SemanticVoiceRouteDecision decision;
         string? reason;
-        if (pStop >= RouterStopSafetyThreshold)
+        if (pStop + SafetyThresholdEpsilon >= RouterStopSafetyThreshold)
         {
             decision = SemanticVoiceRouteDecision.Stop;
             reason = rawArgmax == SemanticVoiceRouteDecision.Stop ? null : "safety_stop_threshold";
         }
-        else if (input.State == VoiceRouterState.Running && pRedirect >= RouterRedirectSafetyThreshold)
+        else if (input.State == VoiceRouterState.Running && pRedirect + SafetyThresholdEpsilon >= RouterRedirectSafetyThreshold)
         {
             decision = SemanticVoiceRouteDecision.Redirect;
             reason = rawArgmax == SemanticVoiceRouteDecision.Redirect ? null : "safety_redirect_threshold";
@@ -960,29 +969,48 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
                 ["stream"] = false
             };
 
-            // `id_slot: -1` may evict slot 0 on llama-server, so invalidate slot-0 router warm state.
-            lock (_gate)
-                _routerWarmed = false;
-
-            using JsonDocument doc = await SendJsonRequestAsync(
-                HttpMethod.Post, "completion", body, invalidReason: "invalid_local_completion",
-                timeout: _handoffTimeout, handoffCts.Token).ConfigureAwait(false);
-
-            lock (_gate)
-                _routerWarmed = false;
-
-            if (!TryExtractBinaryLabelProbs(doc.RootElement, setup.YesTokenId, setup.NoTokenId, requireExactPairCount: false, sumTolerance: 1e-3,
-                    out double yesProb, out double noProb))
+            // `id_slot: -1` may select/evict Slot 0 (or Slot 1) on llama-server, so coordinate via `_slot0Gate`
+            // within the 350 ms handoff budget and clear potentially evicted warm markers before and after.
+            bool slot0Acquired = false;
+            await _slot0Gate.WaitAsync(handoffCts.Token).ConfigureAwait(false);
+            slot0Acquired = true;
+            try
             {
-                throw new LocalProtocolException("invalid_local_completion");
+                handoffCts.Token.ThrowIfCancellationRequested();
+                lock (_gate)
+                {
+                    _routerWarmed = false;
+                    _warmedSlots.Clear();
+                }
+
+                using JsonDocument doc = await SendJsonRequestAsync(
+                    HttpMethod.Post, "completion", body, invalidReason: "invalid_local_completion",
+                    timeout: _handoffTimeout, handoffCts.Token).ConfigureAwait(false);
+
+                lock (_gate)
+                {
+                    _routerWarmed = false;
+                    _warmedSlots.Clear();
+                }
+
+                if (!TryExtractBinaryLabelProbs(doc.RootElement, setup.YesTokenId, setup.NoTokenId, requireExactPairCount: false, sumTolerance: 1e-3,
+                        out double yesProb, out double noProb))
+                {
+                    throw new LocalProtocolException("invalid_local_completion");
+                }
+
+                CommitCompletionForSetup(doc.RootElement, setup.SetupId, slotToMarkWarmed: null, forWarmUp: false, warmUpFlightId: null);
+
+                double sameProb = Math.Clamp(yesProb / (yesProb + noProb), 0.0, 1.0);
+                return sameProb >= HandoffCompatibilityThreshold
+                    ? LocalHandoffVerdict.Compatible(sameProb)
+                    : LocalHandoffVerdict.Incompatible(sameProb);
             }
-
-            CommitCompletionForSetup(doc.RootElement, setup.SetupId, slotToMarkWarmed: null, forWarmUp: false, warmUpFlightId: null);
-
-            double sameProb = Math.Clamp(yesProb / (yesProb + noProb), 0.0, 1.0);
-            return sameProb >= HandoffCompatibilityThreshold
-                ? LocalHandoffVerdict.Compatible(sameProb)
-                : LocalHandoffVerdict.Incompatible(sameProb);
+            finally
+            {
+                if (slot0Acquired)
+                    _slot0Gate.Release();
+            }
         }
         catch (LocalProtocolException ex)
         {
@@ -1570,67 +1598,92 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
         Guid? warmUpFlightId,
         CancellationToken ct)
     {
-        int classCount = VoiceSemanticRouterExtensions.AllDecisions.Length;
-        var logitBias = new object[classCount];
-        for (int i = 0; i < classCount; i++)
+        RouterSetupData activeSetup = setup;
+        bool refreshedOnce = false;
+
+        while (true)
         {
-            SemanticVoiceRouteDecision decision = VoiceSemanticRouterExtensions.AllDecisions[i];
-            if (!setup.TokenIds.TryGetValue(decision, out int id))
-                throw new LocalProtocolException("invalid_label_tokens");
-            logitBias[i] = new object[] { id, RouterLogitBias };
-        }
-
-        bool slot0Acquired = false;
-        await _slot0Gate.WaitAsync(ct).ConfigureAwait(false);
-        slot0Acquired = true;
-        try
-        {
-            ct.ThrowIfCancellationRequested();
-
-            var body = new Dictionary<string, object>(StringComparer.Ordinal)
-            {
-                ["prompt"] = setup.Prefix + encodedState + setup.Suffix,
-                ["id_slot"] = RouterSlot,
-                ["cache_prompt"] = true,
-                ["n_predict"] = 1,
-                ["n_probs"] = classCount,
-                ["post_sampling_probs"] = true,
-                ["temperature"] = 1.0,
-                ["top_k"] = classCount,
-                ["top_p"] = 1.0,
-                ["min_p"] = 0.0,
-                ["repeat_penalty"] = 1.0,
-                ["logit_bias"] = logitBias,
-                ["seed"] = 83,
-                ["stream"] = false
-            };
-
+            bool slot0Acquired = false;
+            await _slot0Gate.WaitAsync(ct).ConfigureAwait(false);
+            slot0Acquired = true;
             try
             {
-                using JsonDocument doc = await SendJsonRequestAsync(
-                    HttpMethod.Post, "completion", body, invalidReason: "invalid_local_completion",
-                    timeout: forWarmUp ? _warmUpTimeout : _liveHardTimeout, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
 
-                if (!TryExtractRouterLabelProbs(doc.RootElement, setup.TokenIds, out Dictionary<SemanticVoiceRouteDecision, double> normalized))
-                    throw new LocalProtocolException("invalid_local_completion");
-
-                CommitRouterCompletionForSetup(doc.RootElement, setup.SetupId, forWarmUp: forWarmUp, warmUpFlightId: warmUpFlightId);
-                return normalized;
-            }
-            catch (Exception ex)
-            {
-                bool isCancel = ex is OperationCanceledException || ct.IsCancellationRequested;
-                if (!forWarmUp && !isCancel)
+                // Re-verify router setup generation AFTER acquiring Slot-0: if an earlier queued caller
+                // observed a server model swap and invalidated the cache, release Slot-0 and refresh once
+                // within the caller's remaining deadline instead of sending stale template/tokens!
+                bool setupStale;
+                lock (_gate)
                 {
-                    InvalidateRouterSetupGenerationLocked(setup.SetupId);
+                    setupStale = _cachedRouterSetup is not { } cur || cur.SetupId != activeSetup.SetupId;
                 }
-                throw;
+                if (setupStale)
+                {
+                    if (forWarmUp || refreshedOnce)
+                        throw new LocalProtocolException("invalid_local_completion");
+                    refreshedOnce = true;
+                    _slot0Gate.Release();
+                    slot0Acquired = false;
+                    activeSetup = await GetOrCreateRouterSetupAsync(ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                int classCount = VoiceSemanticRouterExtensions.AllDecisions.Length;
+                var logitBias = new object[classCount];
+                for (int i = 0; i < classCount; i++)
+                {
+                    SemanticVoiceRouteDecision decision = VoiceSemanticRouterExtensions.AllDecisions[i];
+                    if (!activeSetup.TokenIds.TryGetValue(decision, out int id))
+                        throw new LocalProtocolException("invalid_label_tokens");
+                    logitBias[i] = new object[] { id, RouterLogitBias };
+                }
+
+                var body = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["prompt"] = activeSetup.Prefix + encodedState + activeSetup.Suffix,
+                    ["id_slot"] = RouterSlot,
+                    ["cache_prompt"] = true,
+                    ["n_predict"] = 1,
+                    ["n_probs"] = classCount,
+                    ["post_sampling_probs"] = true,
+                    ["temperature"] = 1.0,
+                    ["top_k"] = classCount,
+                    ["top_p"] = 1.0,
+                    ["min_p"] = 0.0,
+                    ["repeat_penalty"] = 1.0,
+                    ["logit_bias"] = logitBias,
+                    ["seed"] = 83,
+                    ["stream"] = false
+                };
+
+                try
+                {
+                    using JsonDocument doc = await SendJsonRequestAsync(
+                        HttpMethod.Post, "completion", body, invalidReason: "invalid_local_completion",
+                        timeout: forWarmUp ? _warmUpTimeout : _liveHardTimeout, ct).ConfigureAwait(false);
+
+                    if (!TryExtractRouterLabelProbs(doc.RootElement, activeSetup.TokenIds, out Dictionary<SemanticVoiceRouteDecision, double> normalized))
+                        throw new LocalProtocolException("invalid_local_completion");
+
+                    CommitRouterCompletionForSetup(doc.RootElement, activeSetup.SetupId, forWarmUp: forWarmUp, warmUpFlightId: warmUpFlightId);
+                    return normalized;
+                }
+                catch (Exception ex)
+                {
+                    bool isCancel = ex is OperationCanceledException || ct.IsCancellationRequested;
+                    if (!forWarmUp && !isCancel)
+                    {
+                        InvalidateRouterSetupGenerationLocked(activeSetup.SetupId);
+                    }
+                    throw;
+                }
             }
-        }
-        finally
-        {
-            if (slot0Acquired)
-                _slot0Gate.Release();
+            finally
+            {
+                if (slot0Acquired)
+                    _slot0Gate.Release();
+            }
         }
     }
 

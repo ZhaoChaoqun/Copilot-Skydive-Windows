@@ -163,35 +163,47 @@ public sealed class RouterRecentAmbientBuffer
             return;
 
         lock (_sync)
+            AppendLocked(text, speaker, now);
+    }
+
+    /// <summary>Convenience overload reading the injected monotonic clock inside <c>_sync</c>.</summary>
+    public void Append(string? text, LiveSpeakerHint speaker)
+    {
+        lock (_sync)
         {
-            PruneExpiredLocked(now);
-            string sanitized = Sanitize(text);
-            if (sanitized.Length == 0)
+            double now = _clock();
+            if (!double.IsFinite(now))
                 return;
-
-            string boundedText = TruncateSafely(sanitized, MaxTotalChars);
-            if (boundedText.Length == 0)
-                return;
-
-            _entries.Add(new Entry(boundedText, speaker, now));
-
-            if (_entries.Count > MaxEntries)
-                _entries.RemoveRange(0, _entries.Count - MaxEntries);
-
-            int totalChars = 0;
-            for (int i = 0; i < _entries.Count; i++)
-                totalChars += _entries[i].Text.Length;
-
-            while (totalChars > MaxTotalChars && _entries.Count > 1)
-            {
-                totalChars -= _entries[0].Text.Length;
-                _entries.RemoveAt(0);
-            }
+            AppendLocked(text, speaker, now);
         }
     }
 
-    /// <summary>Convenience overload reading the injected monotonic clock.</summary>
-    public void Append(string? text, LiveSpeakerHint speaker) => Append(text, speaker, _clock());
+    private void AppendLocked(string? text, LiveSpeakerHint speaker, double now)
+    {
+        PruneExpiredLocked(now);
+        string sanitized = Sanitize(text);
+        if (sanitized.Length == 0)
+            return;
+
+        string boundedText = TruncateSafely(sanitized, MaxTotalChars);
+        if (boundedText.Length == 0)
+            return;
+
+        _entries.Add(new Entry(boundedText, speaker, now));
+
+        if (_entries.Count > MaxEntries)
+            _entries.RemoveRange(0, _entries.Count - MaxEntries);
+
+        int totalChars = 0;
+        for (int i = 0; i < _entries.Count; i++)
+            totalChars += _entries[i].Text.Length;
+
+        while (totalChars > MaxTotalChars && _entries.Count > 1)
+        {
+            totalChars -= _entries[0].Text.Length;
+            _entries.RemoveAt(0);
+        }
+    }
 
     /// <summary>
     /// Returns all non-expired entries visible at <paramref name="now"/> in chronological order
@@ -203,26 +215,36 @@ public sealed class RouterRecentAmbientBuffer
             return [];
 
         lock (_sync)
+            return SnapshotLocked(now);
+    }
+
+    /// <summary>Convenience overload reading the injected monotonic clock inside <c>_sync</c>.</summary>
+    public IReadOnlyList<Entry> Snapshot()
+    {
+        lock (_sync)
         {
-            var result = new List<Entry>(_entries.Count);
-            for (int i = 0; i < _entries.Count; i++)
-            {
-                Entry entry = _entries[i];
-                if (IsActive(entry, now, TtlSeconds))
-                    result.Add(entry);
-            }
-            return result;
+            double now = _clock();
+            return double.IsFinite(now) ? SnapshotLocked(now) : [];
         }
     }
 
-    /// <summary>Convenience overload reading the injected monotonic clock.</summary>
-    public IReadOnlyList<Entry> Snapshot() => Snapshot(_clock());
+    private List<Entry> SnapshotLocked(double now)
+    {
+        var result = new List<Entry>(_entries.Count);
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            Entry entry = _entries[i];
+            if (IsActive(entry, now, TtlSeconds))
+                result.Add(entry);
+        }
+        return result;
+    }
 
     /// <summary>Number of non-expired entries active at <paramref name="now"/>.</summary>
     public int ActiveCount(double now) => Snapshot(now).Count;
 
-    /// <summary>Convenience overload reading the injected monotonic clock.</summary>
-    public int ActiveCount() => ActiveCount(_clock());
+    /// <summary>Convenience overload reading the injected monotonic clock inside <c>_sync</c>.</summary>
+    public int ActiveCount() => Snapshot().Count;
 
     /// <summary>Evicts entries outside <c>[0, TtlSeconds]</c> relative to <paramref name="now"/>.</summary>
     public void PruneExpired(double now)
@@ -234,16 +256,28 @@ public sealed class RouterRecentAmbientBuffer
             PruneExpiredLocked(now);
     }
 
-    /// <summary>Convenience overload reading the injected monotonic clock.</summary>
-    public void PruneExpired() => PruneExpired(_clock());
+    /// <summary>Convenience overload reading the injected monotonic clock inside <c>_sync</c>.</summary>
+    public void PruneExpired()
+    {
+        lock (_sync)
+        {
+            double now = _clock();
+            if (double.IsFinite(now))
+                PruneExpiredLocked(now);
+        }
+    }
 
     /// <summary>
     /// Formats active ambient entries as a bounded read-only <c>[Recent ambient]</c> Tier-2 context block
     /// with escaped quotes and bracket/BiDi neutralization, or returns <c>null</c> when none remain.
     /// </summary>
-    public string? FormatTier2Block(double now)
+    public string? FormatTier2Block(double now) => FormatEntries(Snapshot(now));
+
+    /// <summary>Convenience overload reading the injected monotonic clock inside <c>_sync</c>.</summary>
+    public string? FormatTier2Block() => FormatEntries(Snapshot());
+
+    private static string? FormatEntries(IReadOnlyList<Entry> active)
     {
-        IReadOnlyList<Entry> active = Snapshot(now);
         if (active.Count == 0)
             return null;
 
@@ -257,9 +291,6 @@ public sealed class RouterRecentAmbientBuffer
         }
         return sb.ToString();
     }
-
-    /// <summary>Convenience overload reading the injected monotonic clock.</summary>
-    public string? FormatTier2Block() => FormatTier2Block(_clock());
 
     /// <summary>Removes all buffered ambient entries.</summary>
     public void Clear()

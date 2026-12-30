@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -256,6 +257,39 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
               Math.Abs(liveVerdict.Probabilities[SemanticVoiceRouteDecision.Run] - 0.80) < 1e-6,
             "v1.76: live RouteAsync parses and normalizes all 5 semantic classes");
 
+        // Regression test (P1): IEEE-754 sum 0.56+0.05+0.07+0.07+0.25 == 1.0000000000000002
+        // must NOT drop P(stop)=0.25 below RouterStopSafetyThreshold and flip via anti-drop to Run!
+        using var fpBoundaryHandler = new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            string reqBody = req.Content is null ? string.Empty : await req.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (path == "/health") return JsonResponse("{\"status\":\"ok\"}");
+            if (path == "/tokenize")
+            {
+                using var doc = JsonDocument.Parse(reqBody);
+                string c = doc.RootElement.GetProperty("content").GetString() ?? "";
+                int id = c switch { "wait" => TokenWait, "chat" => TokenChat, "run" => TokenRun, "change" => TokenChange, "stop" => TokenStop, _ => 1 };
+                return JsonResponse($"{{\"tokens\":[{id}]}}");
+            }
+            if (path == "/apply-template") return JsonResponse("{\"prompt\":\"P$STATE$S\"}");
+            return JsonResponse(BuildRouterCompletionJson(0.56, 0.05, 0.07, 0.07, 0.25));
+        });
+        using var fpClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), fpBoundaryHandler);
+        VoiceRouterVerdict fpBoundaryVerdict = await fpClient.RouteAsync(new VoiceRouterInput(
+            VoiceRouterState.Idle, "", SpeechConfirmed: true, Text: "不要再继续了", LiveSpeakerHint.Owner));
+        check(fpBoundaryVerdict.Decision == SemanticVoiceRouteDecision.Stop &&
+              fpBoundaryVerdict.ShortCircuitedReason == "safety_stop_threshold",
+            $"v1.76: IEEE-754 normalized 0.25 Stop probability never flips to Run (got {fpBoundaryVerdict.Decision}/{fpBoundaryVerdict.ShortCircuitedReason})");
+
+        // Regression test (P2 #7): default ILocalDecisionPredictor.RouteAsync returns Wait(empty_input) for whitespace.
+        VoiceRouterVerdict defaultEmpty = LlamaGemmaDecisionClient.BuildUnimplementedRouteVerdict(
+            new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: true, Text: "   "),
+            CancellationToken.None);
+        check(defaultEmpty.Decision == SemanticVoiceRouteDecision.Wait &&
+              defaultEmpty.ShortCircuitedReason == "empty_input" &&
+              !defaultEmpty.IsFallback,
+            $"v1.76: default ILocalDecisionPredictor.RouteAsync short-circuits whitespace to Wait(empty_input) (got {defaultEmpty.Decision}/{defaultEmpty.ShortCircuitedReason})");
+
         check(capturedCompletionBody is not null, "v1.76: completion request body captured");
         if (capturedCompletionBody is not null)
         {
@@ -369,9 +403,11 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
         int activeSlot0 = 0;
         int peakSlot0 = 0;
         int routerWarmUpCompletions = 0;
+        int barrierArmed = 0;
+        int barrierTriggered = 0;
+        var slot0EntryOrder = new ConcurrentQueue<string>();
         var slot0Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirstSlot0 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        int slot0Seq = 0;
 
         using var slotHandler = new DelegateHttpMessageHandler(async (req, ct) =>
         {
@@ -408,14 +444,22 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
                     do { prev = peakSlot0; } while (cur > prev && Interlocked.CompareExchange(ref peakSlot0, cur, prev) != prev);
                     try
                     {
-                        if (Interlocked.Increment(ref slot0Seq) == 1)
+                        if (Volatile.Read(ref barrierArmed) == 1)
                         {
-                            slot0Entered.TrySetResult();
-                            await releaseFirstSlot0.Task.WaitAsync(ct).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            await Task.Delay(25, ct).ConfigureAwait(false);
+                            string tag = prompt.Contains("打开计算器", StringComparison.Ordinal) ? "route1"
+                                : prompt.Contains("打开画图", StringComparison.Ordinal) ? "route2"
+                                : prompt.Contains("打开浏览器", StringComparison.Ordinal) ? "legacy"
+                                : "other";
+                            slot0EntryOrder.Enqueue(tag);
+                            if (Interlocked.Exchange(ref barrierTriggered, 1) == 0)
+                            {
+                                slot0Entered.TrySetResult();
+                                await releaseFirstSlot0.Task.WaitAsync(ct).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await Task.Delay(15, ct).ConfigureAwait(false);
+                            }
                         }
                     }
                     finally
@@ -432,29 +476,33 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
         });
 
         using var slotClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), slotHandler);
-        // Pre-setup both legacy and router before racing on Slot-0.
+        // Pre-setup both legacy and router cleanly BEFORE arming the Slot-0 barrier (no timeout!).
         _ = await slotClient.EnsureSetupAsync().ConfigureAwait(false);
         await slotClient.WarmUpRouterAsync().ConfigureAwait(false);
-        // Reset sequence gate so the concurrent race blocks the first Slot-0 completion cleanly.
-        Interlocked.Exchange(ref slot0Seq, 0);
+        Volatile.Write(ref barrierArmed, 1);
 
         Task<VoiceRouterVerdict> routeTask = slotClient.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", false, "打开计算器"));
         await slot0Entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
 
-        // Launch another RouteAsync AND a legacy ClassifyAsync (which also uses id_slot=0!) concurrently.
+        // Enqueue route2 FIRST, then legacy ClassifyAsync (slot 0), verifying strict FIFO order after route1 releases.
         Task<VoiceRouterVerdict> routeTask2 = slotClient.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", false, "打开画图"));
+        await Task.Delay(25).ConfigureAwait(false);
         Task<LocalDecisionOutcome> legacyTask = slotClient.ClassifyAsync("打开浏览器", "Desktop", "idle");
-        await Task.Delay(40).ConfigureAwait(false);
+        await Task.Delay(25).ConfigureAwait(false);
         releaseFirstSlot0.TrySetResult();
 
         await Task.WhenAll(routeTask, routeTask2, legacyTask).ConfigureAwait(false);
+        string[] fifoObserved = slot0EntryOrder.ToArray();
         check(peakSlot0 == 1 &&
+              fifoObserved.Length == 3 &&
+              fifoObserved[0] == "route1" && fifoObserved[1] == "route2" && fifoObserved[2] == "legacy" &&
               routeTask.Result.Decision == SemanticVoiceRouteDecision.Run &&
               routeTask2.Result.Decision == SemanticVoiceRouteDecision.Run &&
               legacyTask.Result.HasScores,
-            $"v1.76: Slot-0 FIFO gate serializes concurrent RouteAsync and legacy ClassifyAsync (peakSlot0={peakSlot0})");
+            $"v1.76: Slot-0 FIFO gate serializes concurrent RouteAsync and legacy ClassifyAsync in FIFO order (peak={peakSlot0}, order=[{string.Join(",", fifoObserved)}])");
 
-        // Legacy ClassifyAsync touched Slot-0 (or completed after), so explicitly running ClassifyAsync then WarmUpRouterAsync MUST re-warm router Slot-0!
+        // Legacy ClassifyAsync touched Slot-0, so WarmUpRouterAsync MUST re-warm router Slot-0!
+        Volatile.Write(ref barrierArmed, 0);
         int warmBefore = Volatile.Read(ref routerWarmUpCompletions);
         LocalDecisionOutcome legacyAfter = await slotClient.ClassifyAsync("打开记事本", "Desktop", "idle").ConfigureAwait(false);
         await slotClient.WarmUpRouterAsync().ConfigureAwait(false);
@@ -500,6 +548,76 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
               recovered.Decision == SemanticVoiceRouteDecision.Run && !recovered.IsFallback &&
               healthCount == 2,
             $"v1.76: model swap on /completion invalidates router setup cache and forces fresh re-setup (healthCount={healthCount})");
+
+        // Regression test (P2 #2): queued Slot-0 waiter whose cached setup was invalidated by an earlier
+        // caller's model swap refreshes setup once after acquiring Slot-0 instead of sending stale tokens!
+        string queuedModel = "model-A";
+        int swapFirstCompletionEntered = 0;
+        var swapEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSwap = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int stalePromptsSentAfterSwap = 0;
+
+        using var queuedSwapHandler = new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            string reqBody = req.Content is null ? string.Empty : await req.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (path == "/health") return JsonResponse("{\"status\":\"ok\"}");
+            if (path == "/tokenize")
+            {
+                using var doc = JsonDocument.Parse(reqBody);
+                string c = doc.RootElement.GetProperty("content").GetString() ?? "";
+                int offset = queuedModel == "model-A" ? 0 : 500;
+                int id = c switch { "wait" => TokenWait + offset, "chat" => TokenChat + offset, "run" => TokenRun + offset, "change" => TokenChange + offset, "stop" => TokenStop + offset, _ => 1 };
+                return JsonResponse($"{{\"tokens\":[{id}]}}");
+            }
+            if (path == "/apply-template")
+                return JsonResponse($"{{\"prompt\":\"{queuedModel}:$STATE$:END\"}}");
+            if (path == "/completion")
+            {
+                using var doc = JsonDocument.Parse(reqBody);
+                string prompt = doc.RootElement.GetProperty("prompt").GetString() ?? "";
+                if (queuedModel == "model-B" && prompt.StartsWith("model-A:", StringComparison.Ordinal) &&
+                    prompt.Contains("打开画图", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref stalePromptsSentAfterSwap);
+                }
+
+                if (prompt.Contains("触发换模", StringComparison.Ordinal) &&
+                    Interlocked.Exchange(ref swapFirstCompletionEntered, 1) == 0)
+                {
+                    swapEntered.TrySetResult();
+                    await releaseSwap.Task.WaitAsync(ct).ConfigureAwait(false);
+                    queuedModel = "model-B";
+                    return JsonResponse(BuildRouterCompletionJson(0.05, 0.05, 0.80, 0.05, 0.05, model: "model-B"));
+                }
+
+                int off = queuedModel == "model-A" ? 0 : 500;
+                string json = $"{{\"model\":\"{queuedModel}\",\"tokens_predicted\":1,\"completion_probabilities\":[{{\"top_probs\":[" +
+                    $"{{\"id\":{TokenWait + off},\"prob\":0.05}},{{\"id\":{TokenChat + off},\"prob\":0.05}},{{\"id\":{TokenRun + off},\"prob\":0.80}},{{\"id\":{TokenChange + off},\"prob\":0.05}},{{\"id\":{TokenStop + off},\"prob\":0.05}}" +
+                    "]}]}" ;
+                return JsonResponse(json);
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var queuedSwapClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), queuedSwapHandler);
+        VoiceRouterVerdict warmBaseline = await queuedSwapClient.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", false, "打开计算器")).ConfigureAwait(false);
+        check(warmBaseline.Decision == SemanticVoiceRouteDecision.Run && !warmBaseline.IsFallback,
+            "v1.76: queued model-swap test establishes model-A baseline cleanly");
+
+        Task<VoiceRouterVerdict> callerA = queuedSwapClient.RouteAsync(new VoiceRouterInput(VoiceRouterState.Running, "打开计算器", false, "触发换模"));
+        await swapEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+        // Caller B acquires cached model-A setup and queues behind caller A on Slot-0.
+        Task<VoiceRouterVerdict> callerB = queuedSwapClient.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", false, "打开画图"));
+        await Task.Delay(30).ConfigureAwait(false);
+        releaseSwap.TrySetResult();
+
+        await Task.WhenAll(callerA, callerB).ConfigureAwait(false);
+        check(callerA.Result.IsFallback &&
+              callerB.Result.Decision == SemanticVoiceRouteDecision.Run && !callerB.Result.IsFallback &&
+              stalePromptsSentAfterSwap == 0,
+            $"v1.76: queued Slot-0 caller refreshes invalidated setup once after model swap and never sends stale prompt (stale={stalePromptsSentAfterSwap}, B={callerB.Result.Decision}/{callerB.Result.ShortCircuitedReason})");
     }
 
     private static void TestRouterRecentAmbientBuffer(Action<bool, string> check)
@@ -610,17 +728,19 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
         check(r750Owner == LiveSpeakerHint.Owner && r750OtherBlocked == LiveSpeakerHint.Unknown,
             $"v1.76: 750ms allows Owner ({r750Owner}) and blocks Other below 1000ms floor ({r750OtherBlocked})");
 
-        // 3. 1200ms (>=1000ms, <2000ms): Owner / Other / mid-band Unknown.
+        // 3. 1200ms (>=1000ms, <2000ms): Owner / Other / mid-band Unknown; short windowSeconds=0.5s blocks Other (<1000ms analyzed!).
         nextExtractor = _ => ownerVec;
         LiveSpeakerHint r1200Owner = engine.EvaluateLiveWindow(voiced1200ms, profile);
         nextExtractor = _ => otherVec;
         LiveSpeakerHint r1200Other = engine.EvaluateLiveWindow(voiced1200ms, profile);
+        LiveSpeakerHint r1200ShortWindowOtherBlocked = engine.EvaluateLiveWindow(voiced1200ms, profile, minDurationMs: 600.0, windowSeconds: 0.5);
         nextExtractor = _ => midVec;
         LiveSpeakerHint r1200Mid = engine.EvaluateLiveWindow(voiced1200ms, profile);
         check(r1200Owner == LiveSpeakerHint.Owner &&
               r1200Other == LiveSpeakerHint.Other &&
+              r1200ShortWindowOtherBlocked == LiveSpeakerHint.Unknown &&
               r1200Mid == LiveSpeakerHint.Unknown,
-            $"v1.76: 1200ms classifies Owner ({r1200Owner}), Other ({r1200Other}), and mid-band Unknown ({r1200Mid})");
+            $"v1.76: 1200ms classifies Owner ({r1200Owner}), Other ({r1200Other}), short-window 0.5s Unknown ({r1200ShortWindowOtherBlocked}), and mid-band Unknown ({r1200Mid})");
 
         // 4. Non-zero-offset ReadOnlySpan<byte> slice safety (simulating dropFirst(2)).
         byte[] prefixed = new byte[voiced1200ms.Length + 2];
@@ -637,12 +757,12 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
         check(rOverlap == LiveSpeakerHint.Overlap,
             $"v1.76: 2500ms multi-window detects speaker switch as Overlap (got {rOverlap})");
 
-        // 6. Multi-window trailing extraction failure fails closed to Unknown (never reuses earlier Owner window!).
+        // 6. Multi-window trailing extraction failure fails closed to Unknown (even if earlier two windows switched owner->other!).
         int winFailIdx = 0;
-        nextExtractor = _ => (winFailIdx++ == 0) ? ownerVec : null;
+        nextExtractor = _ => (winFailIdx++) switch { 0 => ownerVec, 1 => otherVec, _ => null };
         LiveSpeakerHint rTailFail = engine.EvaluateLiveWindow(voiced2500ms, profile);
         check(rTailFail == LiveSpeakerHint.Unknown,
-            $"v1.76: failed trailing window extraction fails closed to Unknown (got {rTailFail})");
+            $"v1.76: failed trailing window extraction fails closed to Unknown instead of Overlap/Owner (got {rTailFail})");
 
         // 7. Incomplete earlier window coverage blocks Other classification (hasCompleteCoverage == false -> Unknown).
         int winIncompleteIdx = 0;
