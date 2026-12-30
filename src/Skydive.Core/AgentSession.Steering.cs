@@ -899,15 +899,13 @@ public sealed partial class AgentSession
                 existing = new List<PendingPartialBrake>(_pendingPartialBrakes);
                 _pendingPartialBrakes.Clear();
             }
-            List<string>? preflightUids = markResolved && (_preflightFinalBrakes.Count > 0 || _preflightSteeringHoldEpochs.Count > 0)
-                ? [.. _preflightFinalBrakes.Keys, .. _preflightSteeringHoldEpochs.Keys]
+            List<string>? preflightUids = markResolved && _preflightFinalBrakes.Count > 0
+                ? new List<string>(_preflightFinalBrakes.Keys)
                 : null;
             _hasAnonymousPartialBrake = false;
             _preflightFinalBrakes.Clear();
             _preflightFinalBrakeOrder.Clear();
             _anonymousPreflightFinalBrakeEpoch = null;
-            _preflightSteeringHoldEpochs.Clear();
-            _preflightSteeringHoldOrder.Clear();
             if (markResolved && existing is not null)
             {
                 foreach (var brake in existing)
@@ -963,10 +961,10 @@ public sealed partial class AgentSession
         }
     }
 
-    private bool MatchPartialBrake(string? uid, string? itemId, bool consume) =>
-        MatchPartialBrake(uid, itemId, consume, out _);
+    private bool MatchPartialBrake(string? uid, string? itemId, bool consume, long? maxEpoch = null, long? minEpoch = null) =>
+        MatchPartialBrake(uid, itemId, consume, out _, maxEpoch, minEpoch);
 
-    private bool MatchPartialBrake(string? uid, string? itemId, bool consume, out long brakingEpoch)
+    private bool MatchPartialBrake(string? uid, string? itemId, bool consume, out long brakingEpoch, long? maxEpoch = null, long? minEpoch = null)
     {
         string? normUid = string.IsNullOrWhiteSpace(uid) ? null : uid.Trim();
         string? normItem = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
@@ -974,11 +972,14 @@ public sealed partial class AgentSession
 
         lock (_voiceStateGate)
         {
-            // PR #120 + PR #129 R6 P1 #2: Require positive ID correlation whenever an ID is present and return the
-            // exact BrakingEpoch recorded when turn A was braked (never re-sampling a replacement turn B's epoch!).
+            // PR #120 + PR #129 R6 P1 #2 + PR #190 P0 #2/#4: Require positive ID correlation whenever an ID is
+            // present and enforce [minEpoch, maxEpoch] bounds so a stale anonymous Final for turn A can NEVER
+            // steal turn B's anonymous partial brake (and a newer turn B is never swallowed by stale turn A's brake!).
             if (normUid is not null)
             {
-                int idx = _pendingPartialBrakes.FindIndex(b => string.Equals(b.Uid, normUid, StringComparison.Ordinal));
+                int idx = _pendingPartialBrakes.FindIndex(b =>
+                    string.Equals(b.Uid, normUid, StringComparison.Ordinal) &&
+                    (maxEpoch is null || b.BrakingEpoch <= maxEpoch.Value));
                 if (idx < 0)
                     return false;
                 brakingEpoch = _pendingPartialBrakes[idx].BrakingEpoch;
@@ -989,7 +990,9 @@ public sealed partial class AgentSession
 
             if (normItem is not null)
             {
-                int idx = _pendingPartialBrakes.FindIndex(b => string.Equals(b.ItemId, normItem, StringComparison.Ordinal));
+                int idx = _pendingPartialBrakes.FindIndex(b =>
+                    string.Equals(b.ItemId, normItem, StringComparison.Ordinal) &&
+                    (maxEpoch is null || b.BrakingEpoch <= maxEpoch.Value));
                 if (idx < 0)
                     return false;
                 brakingEpoch = _pendingPartialBrakes[idx].BrakingEpoch;
@@ -999,6 +1002,10 @@ public sealed partial class AgentSession
             }
 
             if (!_hasAnonymousPartialBrake)
+                return false;
+            if (maxEpoch is { } max && _anonymousPartialBrakeEpoch > max)
+                return false;
+            if (minEpoch is { } min && _anonymousPartialBrakeEpoch < min)
                 return false;
             brakingEpoch = _anonymousPartialBrakeEpoch;
             if (consume)
@@ -1010,29 +1017,42 @@ public sealed partial class AgentSession
     private readonly Dictionary<string, (long BrakingEpoch, bool PttPreAuthorized)> _preflightFinalBrakes = new(StringComparer.Ordinal);
     private readonly Queue<string> _preflightFinalBrakeOrder = new();
     private long? _anonymousPreflightFinalBrakeEpoch;
-    private readonly Dictionary<string, long> _preflightSteeringHoldEpochs = new(StringComparer.Ordinal);
-    private readonly Queue<string> _preflightSteeringHoldOrder = new();
 
-    internal bool TryConsumePreflightSteeringHold(string? uid, out long heldEpoch)
+    /// <summary>
+    /// Atomically hard-revokes the active turn iff its <c>PreflightSteeringBrakeUid</c> matches <paramref name="uid"/>
+    /// (bound strictly to that turn instance's epoch, independent of desktop validity or voice holds!).
+    /// Returns the revoked turn's epoch so callers can unwind via <see cref="InterruptInternalAsync"/>.
+    /// </summary>
+    internal long? TryRevokePreflightSteeringBrake(string? uid)
     {
         if (string.IsNullOrWhiteSpace(uid))
-        {
-            heldEpoch = 0;
-            return false;
-        }
-        lock (_voiceStateGate)
-            return _preflightSteeringHoldEpochs.Remove(uid.Trim(), out heldEpoch);
-    }
+            return null;
+        string key = uid.Trim();
+        List<TaskCompletionSource<bool>>? waitersToResume = null;
+        TaskCompletionSource<bool>? holdWaiter = null;
+        CancellationTokenSource? stepCtsToCancel = null;
+        long? revokedEpoch = null;
 
-    private void RecordPreflightSteeringHoldLocked(string uid, long epoch)
-    {
-        if (!_preflightSteeringHoldEpochs.ContainsKey(uid))
+        lock (_turnControlGate)
         {
-            _preflightSteeringHoldOrder.Enqueue(uid);
-            while (_preflightSteeringHoldOrder.Count > 32)
-                _preflightSteeringHoldEpochs.Remove(_preflightSteeringHoldOrder.Dequeue());
+            if (_activeTurn is { } turn && string.Equals(turn.PreflightSteeringBrakeUid, key, StringComparison.Ordinal))
+            {
+                turn.PreflightSteeringBrakeUid = null;
+                turn.HardRevoked = true;
+                turn.AcceptingSteering = false;
+                waitersToResume = turn.Permit.RevokeDetachingWaiters();
+                holdWaiter = DetachContinuationHoldWaiterLocked(turn, clearFollowUpUids: true);
+                stepCtsToCancel = turn.StepCts;
+                revokedEpoch = turn.Epoch;
+                _lateReceiptRouter.MigrateTargets(LateReceiptTarget.ActiveEffectLedger, LateReceiptTarget.RetainedPostStopLedger);
+                _lateReceiptRouter.RegisterEpoch(turn.Epoch, LateReceiptTarget.RetainedPostStopLedger, turn.EffectLedger);
+            }
         }
-        _preflightSteeringHoldEpochs[uid] = epoch;
+
+        ExecutionPermit.ResumeWaiters(waitersToResume);
+        holdWaiter?.TrySetResult(true);
+        TryCancel(stepCtsToCancel);
+        return revokedEpoch;
     }
 
     internal bool TryPeekPreflightFinalBrake(string? uid, out long brakedEpoch, long? requiredEpoch = null)
@@ -1187,7 +1207,10 @@ public sealed partial class AgentSession
             if (HasPreflightFinalBrakeLocked(keyUid))
                 return false;
             bool alreadyPartialBraked = (normUid is null && normItem is null)
-                ? _hasAnonymousPartialBrake
+                ? (_hasAnonymousPartialBrake &&
+                   (expectedTurnEpoch is null ||
+                    (_anonymousPartialBrakeEpoch <= expectedTurnEpoch.Value &&
+                     _anonymousPartialBrakeEpoch >= Math.Max(0, expectedTurnEpoch.Value - 1))))
                 : _pendingPartialBrakes.Any(b =>
                     (normUid is not null && string.Equals(b.Uid, normUid, StringComparison.Ordinal)) ||
                     (normItem is not null && string.Equals(b.ItemId, normItem, StringComparison.Ordinal)));
@@ -1222,67 +1245,18 @@ public sealed partial class AgentSession
                 if (_activeTurn?.Review is { Visible: true, Invalidated: false })
                     return false;
 
-                // P0 #1 + P1 #1: NEVER exempt isPartial == true or anonymous Finals. For a named authoritative Final (!isPartial)
-                // on an active un-expired yielding steering window, synchronously arm a bounded fail-closed hold timer for keyUid
-                // AND record _preflightSteeringHoldEpochs so: (a) if the window expires during admission, nextPermit starts Held
-                // (0 Enter/Send leakage); (b) if desktop fails/Final never arrives, timeout fails closed cleanly; and (c) if
-                // Final takes Ignore / non-Steer exit, it hard-revokes BEFORE releasing the hold!
+                // P0 #1 (Design Subtraction): Zero-timer, strictly turn-scoped PreflightSteeringBrakeUid gate!
+                // For a named authoritative BrakeAndSteer Final hitting an un-expired yielding steering window,
+                // stamp THIS exact TurnRunState instance so CanDeliverSteeringLocked refuses to mint an open permit
+                // if the window expires before Final settles — ZERO timers, ZERO _pendingBargeIns interference,
+                // ZERO successor turn risk!
                 if (!isPartial &&
                     keyUid is not null &&
                     brakeIntent.Kind == VoiceBrakeIntentKind.BrakeAndSteer &&
-                    _activeTurn is { Permit.IsYielding: true, SteeringInbox.Window: { } steerWindow } &&
+                    _activeTurn is { Permit.IsYielding: true, PreflightSteeringBrakeUid: null, SteeringInbox.Window: { } steerWindow } &&
                     !steerWindow.Ready.Task.IsCompleted)
                 {
-                    CancellationTokenSource? spawnedHoldTimer = null;
-                    lock (_speculativeGate)
-                    {
-                        if (!_pendingBargeIns.TryGetValue(keyUid, out PendingBargeInEntry? existingHold) || existingHold.HoldTimer is null)
-                        {
-                            spawnedHoldTimer = new CancellationTokenSource();
-                            _pendingBargeIns[keyUid] = new PendingBargeInEntry(
-                                Volatile.Read(ref _voiceSessionGeneration),
-                                _activeTurn.Epoch,
-                                promotionTaskId: null,
-                                recordFollowUpSpeech: existingHold?.RecordFollowUpSpeech ?? false,
-                                holdTimer: spawnedHoldTimer);
-                            _activeVoiceHoldCount++;
-                            _holdFocusBaseline ??= TryCaptureHoldFocusBaseline();
-                        }
-                    }
-                    RecordPreflightSteeringHoldLocked(keyUid, _activeTurn.Epoch);
-                    if (spawnedHoldTimer is not null)
-                    {
-                        CancellationToken timerToken = spawnedHoldTimer.Token;
-                        string capturedUid = keyUid;
-                        _ = Task.Run(async () =>
-                        {
-                            try
-                            {
-                                await Task.Delay(TimeSpan.FromSeconds(5.0), timerToken).ConfigureAwait(false);
-                                if (timerToken.IsCancellationRequested || _disposed)
-                                    return;
-                                _ = TryConsumePreflightSteeringHold(capturedUid, out _);
-                                FailClosedHoldSyncAndScheduleInterrupt(
-                                    capturedUid,
-                                    "preflight_steering_hold_timeout",
-                                    clearAllHolds: false,
-                                    expectedTimer: spawnedHoldTimer,
-                                    emitTimeoutTelemetry: true);
-                            }
-                            catch (OperationCanceledException)
-                            {
-                            }
-                            finally
-                            {
-                                lock (_turnControlGate)
-                                {
-                                    if (_pendingBargeIns.TryGetValue(capturedUid, out var cur) && ReferenceEquals(cur.HoldTimer, spawnedHoldTimer))
-                                        RemovePendingBargeInLocked(capturedUid, out _);
-                                }
-                                try { spawnedHoldTimer.Dispose(); } catch { }
-                            }
-                        }, CancellationToken.None);
-                    }
+                    _activeTurn.PreflightSteeringBrakeUid = keyUid;
                     return false;
                 }
 
@@ -1384,6 +1358,7 @@ public sealed partial class AgentSession
     private bool CanDeliverSteeringLocked(TurnRunState turn, CancellationToken ct) =>
         ReferenceEquals(_activeTurn, turn) && IsCurrentTurn(turn.Epoch, ct) &&
         turn.AcceptingSteering && !turn.HardRevoked && turn.Permit.IsYielding &&
+        turn.PreflightSteeringBrakeUid is null &&
         (turn.SteeringInbox.Window is not { } window || (!IsVoiceMutedNow && window.StillValid()));
 
     /// <summary>
@@ -1429,11 +1404,16 @@ public sealed partial class AgentSession
             alreadyYielding = active.YieldRequested;
             // Start a window only with the yield that owns it. A handoff already taking its
             // fresh picture cannot safely acquire a new delay behind the runner's back.
-            if (!active.SteeringInbox.Enqueue(
-                    new SteeringInboxItem(cleanUid, trimmed, voiceAdmissionHeader, ephemeralAmbientProvider),
-                    fragment,
-                    _monotonicNowProvider(),
-                    mode == JevMode.Active && !alreadyYielding ? entryStillValid : null))
+            bool enqueued = active.SteeringInbox.Enqueue(
+                new SteeringInboxItem(cleanUid, trimmed, voiceAdmissionHeader, ephemeralAmbientProvider),
+                fragment,
+                _monotonicNowProvider(),
+                mode == JevMode.Active && !alreadyYielding ? entryStillValid : null);
+            // Atomically release this turn's preflight steering brake gate inside _turnControlGate now that
+            // cleanUid is guaranteed to be inside SteeringInbox (either freshly enqueued or duplicate)!
+            if (string.Equals(active.PreflightSteeringBrakeUid, cleanUid, StringComparison.Ordinal))
+                active.PreflightSteeringBrakeUid = null;
+            if (!enqueued)
                 return true; // Duplicate UID already enqueued
 
             queueDepth = active.SteeringInbox.Pending.Count;

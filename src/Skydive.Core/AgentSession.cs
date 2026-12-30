@@ -117,6 +117,13 @@ public sealed partial class AgentSession : IDisposable
         public EffectLedger EffectLedger { get; } = new();
         public ExecutionPermit Permit { get; set; } = new(epoch, monotonicNow);
         public PendingActionReview? Review { get; set; }
+        /// <summary>
+        /// Non-null while a named <see cref="VoiceBrakeIntentKind.BrakeAndSteer"/> Final preflight is
+        /// gating an active yielding steering window on THIS exact turn instance: blocks
+        /// <c>CanDeliverSteeringLocked</c> from minting an open permit until Final either enqueues
+        /// cooperative steering or hard-revokes this turn (zero timers, strictly scoped to this turn!).
+        /// </summary>
+        public string? PreflightSteeringBrakeUid { get; set; }
         public PhysicalInputGate? PhysicalInput { get; set; }
         public volatile PhysicalYieldFence? PhysicalYield;
         public volatile CommandInputScope InputDemand;
@@ -2008,7 +2015,8 @@ public sealed partial class AgentSession : IDisposable
         bool allowCompoundRedirect = false,
         Func<bool>? entryStillValid = null,
         long? expectedEpochForFallback = null,
-        ulong? ownedPromotionTaskId = null)
+        ulong? ownedPromotionTaskId = null,
+        bool rejectIfNewerSpeculativePending = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         userInput ??= string.Empty;
@@ -2105,7 +2113,8 @@ public sealed partial class AgentSession : IDisposable
                      (entryStillValid is not null && !entryStillValid()) ||
                      (deferredFlushReason is not null && (!hadDeferredFragments || _activeTurn is not null || IsPromotingSpeculative)) ||
                      (expectedEpochForFallback is { } reqEpoch && TurnEpoch != reqEpoch) ||
-                     (ownedPromotionTaskId is { } ownProm && !IsSpeculativePromotionTaskCurrent(ownProm)))
+                     (ownedPromotionTaskId is { } ownProm && !IsSpeculativePromotionTaskCurrent(ownProm)) ||
+                     (rejectIfNewerSpeculativePending && HasPendingSpeculativeLocked()))
             {
                 rejectedNonPromoted = true;
             }
@@ -8076,7 +8085,7 @@ public sealed partial class AgentSession : IDisposable
             lock (_turnControlGate)
                 currentTurn.AcceptingSteering = false;
 
-            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+            if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || IsTurnHardRevoked(currentTurn))
                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
             _telemetry.RecordEvent("turn.budget_exhausted", currentTurn.TurnId, new Dictionary<string, object?>
@@ -8110,10 +8119,12 @@ public sealed partial class AgentSession : IDisposable
             string summaryContextText = nextUserText;
             IReadOnlyList<FrameAttachment> summaryImages = nextImages;
             long? summaryImagesAccessRev = nextImagesAccessRevision;
+            IReadOnlyList<(long Epoch, long LedgerRevision)> summaryDeliveredEpochs = [];
             if (pendingRolledBackRetry is { } budgetRollbackPayload)
             {
                 pendingRolledBackRetry = null;
                 summaryContextText = budgetRollbackPayload.Request.UserText;
+                summaryDeliveredEpochs = budgetRollbackPayload.DeliveredHistoricalEpochs ?? [];
                 if (budgetRollbackPayload.Request.Images.Count > 0 &&
                     AreOutboundImagesAuthorized(budgetRollbackPayload.Request.Images, budgetRollbackPayload.ImagesAccessRevision))
                 {
@@ -8205,6 +8216,8 @@ public sealed partial class AgentSession : IDisposable
 
             if (summaryOutcome.CompletedCleanly)
             {
+                if (summaryDeliveredEpochs.Count > 0 && (!summaryGen.HasValue || summaryOutcome.ResponseGeneration == summaryGen))
+                    _lateReceiptRouter.ClearDeliveredEpochs(summaryDeliveredEpochs, LateReceiptTarget.ActiveEffectLedger);
                 foreach (WireCommand cmd in summaryParser.Finish())
                 {
                     if (cmd.Action is SayAction say)

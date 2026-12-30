@@ -269,6 +269,7 @@ public sealed partial class AgentSession
     private ulong _speculativeSemanticVerifyGeneration;
 
     internal bool HasPendingSpeculativeTurnForTesting { get { lock (_speculativeGate) return _pendingSpeculativeTurn is not null; } }
+    private bool HasPendingSpeculativeLocked() { lock (_speculativeGate) return _pendingSpeculativeTurn is not null; }
     internal bool HasActiveSpeculativeTurnForTesting { get { lock (_speculativeGate) return _pendingSpeculativeTurn?.LaunchStatus == SpeculativeLaunchStatus.Active; } }
     internal bool IsVerifyingSpeculativeSemanticForTesting { get { lock (_speculativeGate) return _pendingSemanticVerify is not null; } }
     internal bool IsSpeechStoppedWatchdogArmedForTesting { get { lock (_voiceStateGate) return _speechStoppedWatchdogCts is not null; } }
@@ -1787,17 +1788,28 @@ public sealed partial class AgentSession
         long? preflightTurnEpoch = null)
     {
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
-        if (entryStillValid is not null && !entryStillValid())
+        try
         {
-            if (TryConsumePreflightSteeringHold(normalizedItemId, out long earlyDropHoldEpoch))
-            {
-                long? revoked = RevokePermitAndDetachBrakingHold(normalizedItemId, expectedTurnEpoch: earlyDropHoldEpoch);
-                if (revoked is { } validRevoked)
-                    await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: validRevoked).ConfigureAwait(false);
-                ReleaseVoiceHold(normalizedItemId);
-            }
-            return null;
+            return await HandleVoiceFinalTranscriptCoreAsync(
+                rawText, utteranceMetrics, normalizedItemId, ct, entryStillValid, preflightTurnEpoch).ConfigureAwait(false);
         }
+        finally
+        {
+            if (TryRevokePreflightSteeringBrake(normalizedItemId) is { } residualRevoked)
+                await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: residualRevoked).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<AgentTurnReport?> HandleVoiceFinalTranscriptCoreAsync(
+        string rawText,
+        SpeechUtteranceMetrics? utteranceMetrics,
+        string? normalizedItemId,
+        CancellationToken ct,
+        Func<bool>? entryStillValid,
+        long? preflightTurnEpoch)
+    {
+        if (entryStillValid is not null && !entryStillValid())
+            return null;
 
         // PR #129 R4 P1 #1 + PR #190 P0 #2/#4: Freeze TurnEpoch and voiceSessionGeneration on initial route entry,
         // strictly scoping preflight lookup to preflightTurnEpoch when provided so a stale anonymous Final for
@@ -1828,7 +1840,9 @@ public sealed partial class AgentSession
         // admits a command or opens the gate for a lost chain's anonymous tail.
         bool pttHeldAtOnset = false;
         bool alreadyResolvedOrCancelledForAdmission = false;
-        bool hasPendingPartialBrake = MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false);
+        bool hasPendingPartialBrake = MatchPartialBrake(
+            normalizedItemId, normalizedItemId, consume: false,
+            maxEpoch: initialRouteEpoch, minEpoch: Math.Max(0, initialRouteEpoch - 1));
         lock (_voiceStateGate)
         {
             if (_requireFreshDecisionOnset || _voiceSessionGeneration != capturedVoiceGen || _voiceMuted || !_voiceSessionActive)
@@ -1878,13 +1892,8 @@ public sealed partial class AgentSession
                 preCapturedAdmission: (claimedMode, claimedEpoch, claimedToken)).ConfigureAwait(false);
             if (!EffectiveEntryStillValid())
             {
-                if (TryConsumePreflightSteeringHold(normalizedItemId, out long invalidHoldEpoch))
-                {
-                    long? revoked = RevokePermitAndDetachBrakingHold(normalizedItemId, expectedTurnEpoch: invalidHoldEpoch);
-                    if (revoked is { } validRevoked)
-                        await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: validRevoked).ConfigureAwait(false);
-                    ReleaseVoiceHold(normalizedItemId);
-                }
+                if (TryRevokePreflightSteeringBrake(normalizedItemId) is { } invalidRevoked)
+                    await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: invalidRevoked).ConfigureAwait(false);
                 return null;
             }
 
@@ -1892,9 +1901,11 @@ public sealed partial class AgentSession
             {
                 // Preserve the original brakedTurnEpoch if this Final matched an earlier PartialBrake or Final preflight
                 // revoke so a late revised Final can NEVER revoke a newer replacement turn or wipe its deferred chain!
-                bool matchedPartialBrake = MatchPartialBrake(normalizedItemId, normalizedItemId, consume: true, out long partialBrakedEpoch);
+                bool matchedPartialBrake = MatchPartialBrake(
+                    normalizedItemId, normalizedItemId, consume: true, out long partialBrakedEpoch,
+                    maxEpoch: initialRouteEpoch, minEpoch: Math.Max(0, initialRouteEpoch - 1));
                 bool matchedPreflightBrake = TryConsumePreflightFinalBrake(normalizedItemId, out long admPreflightEpoch, requiredEpoch: preflightTurnEpoch);
-                bool matchedSteeringHold = TryConsumePreflightSteeringHold(normalizedItemId, out long admSteeringHoldEpoch);
+                long? steeringGateRevokedEpoch = TryRevokePreflightSteeringBrake(normalizedItemId);
 
                 bool matchesForeground = false;
                 bool ownsForegroundWatchdog = false;
@@ -1906,11 +1917,11 @@ public sealed partial class AgentSession
                     ? partialBrakedEpoch
                     : matchedPreflightBrake
                         ? admPreflightEpoch
-                        : matchedSteeringHold ? admSteeringHoldEpoch : initialRouteEpoch;
+                        : steeringGateRevokedEpoch ?? initialRouteEpoch;
                 CancellationTokenSource? suppressedWatchdog = null;
                 List<string>? retiredForBrake = null;
 
-                bool effectiveBrakeOnly = admission.BrakeOnly || matchedPreflightBrake || matchedSteeringHold;
+                bool effectiveBrakeOnly = admission.BrakeOnly || matchedPreflightBrake || steeringGateRevokedEpoch.HasValue;
                 // Evaluate foreground ownership, watchdog detachment, AND compound-brake predecessor retirement
                 // atomically in ONE single _voiceStateGate (-> _turnControlGate) critical section so no successor
                 // B/C can interleave between foreground ownership check and RetireThroughDecisionBrakeLocked!
@@ -2091,10 +2102,12 @@ public sealed partial class AgentSession
             initialRouteEpoch = preflightBrakedEpoch;
         }
 
-        // 0. PR #120 + PR #129 R6 P1 #2: Partial-brake revised-Final promotion (must run BEFORE cancelled/superseded filtering!).
-        // Bind the exact brakedTurnEpoch stored on PendingPartialBrake when turn A was braked (never re-sampling a
-        // replacement turn B's epoch!) so a late revised Final can NEVER steer or preempt turn B!
-        if (MatchPartialBrake(normalizedItemId, normalizedItemId, consume: true, out long brakedTurnEpoch))
+        // 0. PR #120 + PR #129 R6 P1 #2 + PR #190 P0 #2/#4: Partial-brake revised-Final promotion (must run BEFORE
+        // cancelled/superseded filtering!). Bind the exact brakedTurnEpoch bounded by [initialRouteEpoch - 1, initialRouteEpoch]
+        // so a stale anonymous Final for turn A can NEVER steal turn B's anonymous partial brake!
+        if (MatchPartialBrake(
+                normalizedItemId, normalizedItemId, consume: true, out long brakedTurnEpoch,
+                maxEpoch: initialRouteEpoch, minEpoch: Math.Max(0, initialRouteEpoch - 1)))
         {
             if (normalizedItemId is not null)
             {
@@ -2599,15 +2612,10 @@ public sealed partial class AgentSession
                         ignoredSpeaker,
                         _telemetry.KeepText);
                     _telemetry.RecordEvent("voice.barge_in_ignored", Snapshot.TurnId, ignoreFields);
-                    // P0 #1: If preflight armed a temporary steering hold for this BrakeAndSteer Final and
-                    // acoustic routing subsequently chose Ignore, hard-revoke FIRST BEFORE releasing the hold
-                    // so queued Enter/Send on the old turn can NEVER slip out!
-                    if (TryConsumePreflightSteeringHold(normalizedItemId ?? immutableTelemetryUid, out long ignoredSteeringHoldEpoch))
-                    {
-                        long? revoked = RevokePermitAndDetachBrakingHold(normalizedItemId ?? immutableTelemetryUid, EffectiveEntryStillValid, expectedTurnEpoch: ignoredSteeringHoldEpoch);
-                        if (revoked is { } validRevoked)
-                            await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: validRevoked).ConfigureAwait(false);
-                    }
+                    // P0 #1: If preflight stamped this exact turn's PreflightSteeringBrakeUid and acoustic routing
+                    // subsequently chose Ignore, atomically hard-revoke that turn regardless of desktop validity!
+                    if (TryRevokePreflightSteeringBrake(normalizedItemId ?? immutableTelemetryUid) is { } ignoredRevoked)
+                        await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: ignoredRevoked).ConfigureAwait(false);
                     ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
                     if (TryConsumePreflightFinalBrake(normalizedItemId ?? immutableTelemetryUid, out long ignorePreflightEpoch, requiredEpoch: preflightTurnEpoch))
                         await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: ignorePreflightEpoch).ConfigureAwait(false);
@@ -2617,13 +2625,15 @@ public sealed partial class AgentSession
                 case VoiceRouteDecisionKind.Brake:
                 {
                     ClearPendingVoiceAdmissionForUid(normalizedItemId ?? immutableTelemetryUid);
-                    _ = TryConsumePreflightSteeringHold(normalizedItemId ?? immutableTelemetryUid, out _);
-                    long brakeTargetEpoch = TryConsumePreflightFinalBrake(normalizedItemId ?? immutableTelemetryUid, out long preflightEpoch, requiredEpoch: preflightTurnEpoch)
-                        ? preflightEpoch
-                        : initialRouteEpoch;
+                    long? steeringGateRevoked = TryRevokePreflightSteeringBrake(normalizedItemId ?? immutableTelemetryUid);
+                    long brakeTargetEpoch = steeringGateRevoked
+                        ?? (TryConsumePreflightFinalBrake(normalizedItemId ?? immutableTelemetryUid, out long preflightEpoch, requiredEpoch: preflightTurnEpoch)
+                            ? preflightEpoch
+                            : initialRouteEpoch);
                     // PR #120 Round-1 P0 #1 + PR #129 R3/R4 P1 #1: Re-verify BOTH voice generation AND frozen
                     // brakeTargetEpoch inside _turnControlGate so a stale Final can NEVER brake a newer turn!
-                    long? brakingEpoch = RevokePermitAndDetachBrakingHold(normalizedItemId ?? immutableTelemetryUid, EffectiveEntryStillValid, expectedTurnEpoch: brakeTargetEpoch);
+                    long? brakingEpoch = steeringGateRevoked
+                        ?? RevokePermitAndDetachBrakingHold(normalizedItemId ?? immutableTelemetryUid, EffectiveEntryStillValid, expectedTurnEpoch: brakeTargetEpoch);
                     if (brakingEpoch is { } validEpoch)
                         await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: validEpoch).ConfigureAwait(false);
                     return null;
@@ -2632,7 +2642,6 @@ public sealed partial class AgentSession
                 case VoiceRouteDecisionKind.Steer:
                 {
                     _ = TryConsumePreflightFinalBrake(normalizedItemId ?? immutableTelemetryUid, out _, requiredEpoch: preflightTurnEpoch);
-                    bool hadSteeringHold = TryConsumePreflightSteeringHold(normalizedItemId ?? immutableTelemetryUid, out long steerHoldEpoch);
                     // Yield the active plan FIRST so releasing the hold can never race a queued commit-risk action!
                     // Keep raw user text separate from [Voice admission] metadata so VoiceRouter.ClassifySteering,
                     // coalescing, and HUD feedback always see pure user text!
@@ -2642,12 +2651,8 @@ public sealed partial class AgentSession
                         expectedTurnEpoch: initialRouteEpoch, mode: _options.JevMode,
                         voiceAdmissionHeader: steerAdmissionHeader,
                         ephemeralAmbientProvider: steerAmbientProvider);
-                    if (!steered && hadSteeringHold)
-                    {
-                        long? revoked = RevokePermitAndDetachBrakingHold(normalizedItemId ?? immutableTelemetryUid, EffectiveEntryStillValid, expectedTurnEpoch: steerHoldEpoch);
-                        if (revoked is { } validRevoked)
-                            await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: validRevoked).ConfigureAwait(false);
-                    }
+                    if (!steered && TryRevokePreflightSteeringBrake(normalizedItemId ?? immutableTelemetryUid) is { } failedSteerRevoked)
+                        await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: failedSteerRevoked).ConfigureAwait(false);
                     ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
                     if (steered)
                     {
@@ -3692,7 +3697,8 @@ public sealed partial class AgentSession
                 forceFreshCapture: false,
                 voiceUtteranceId: effectiveUid,
                 entryStillValid: entryStillValid,
-                expectedEpochForFallback: expectedRouteEpoch).ConfigureAwait(false);
+                expectedEpochForFallback: expectedRouteEpoch,
+                rejectIfNewerSpeculativePending: true).ConfigureAwait(false);
         }
 
         if (pending.Decision is not null &&

@@ -10,6 +10,7 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
         TestVoiceTelemetryPrivacyWhitelist(check);
         await TestDynamicAmbientProviderAndModeToggleAsync(check).ConfigureAwait(false);
         await TestSyncBrakeAndSteerPreflightRevocationAsync(check).ConfigureAwait(false);
+        await TestR4PreflightSteeringGateAnonymousBrakeAndBudgetLedgerAsync(check).ConfigureAwait(false);
         await TestSingleTrackVoiceCoordinatorConcurrencyAsync(check).ConfigureAwait(false);
     }
 
@@ -344,6 +345,190 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
               Volatile.Read(ref multiRound) == modelCallsBeforePureBrake &&
               Volatile.Read(ref pureBrakeModelCalls) == 1,
             $"v1.78 R1: stale preflight Final cannot hijack Turn B (B.Completed={reportB.Completed}), Turn B receives A's [EffectLedger] ({turnBReceivedTurnALedger}), and pure BrakeOnly after unwind triggers 0 Idle model calls (calls={pureBrakeModelCalls})");
+    }
+
+    private static async Task TestR4PreflightSteeringGateAnonymousBrakeAndBudgetLedgerAsync(Action<bool, string> check)
+    {
+        var goodMetrics = new SpeechUtteranceMetrics(0.035, 0.020, 500, 20);
+
+        // 1. P0 #1a + #1b + P1 #1: PreflightSteeringBrakeUid blocks CanDeliverSteeringLocked with ZERO timers/holds,
+        // is immune to late speech_stopped when VoiceHoldEnabled=false, and revokes cleanly even if desktop validity drops!
+        var stepEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStep = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int steerModelCalls = 0;
+        var steerDesktop = new BlockingToolDesktop(stepEntered, releaseStep);
+        var steerModel = new FakeModelClient(_ =>
+        {
+            int c = Interlocked.Increment(ref steerModelCalls);
+            return Task.FromResult(c == 1 ? "move 100,200\nclick\ndone\n" : "press return\ndone\n");
+        });
+        double fakeMono = 10.0;
+        using var steerSession = new AgentSession(
+            steerModel, SkydiveWireProtocol.Default, steerDesktop, new FakeOverlay(),
+            NullTelemetrySink.Instance, new FakeArchive(), new InMemoryStore(),
+            new AgentSessionOptions { VoiceHoldEnabled = false },
+            monotonicNowProvider: () => fakeMono);
+        steerSession.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> tSteer = steerSession.SubmitTurnAsync("Draft message", fromVoice: false);
+        await stepEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        long steerEpoch = steerSession.TurnEpoch;
+        // Open yielding steering window via first fragment
+        _ = await steerSession.HandleVoiceFinalTranscriptAsync("然后帮我", goodMetrics, "u-frag1").ConfigureAwait(false);
+        // Preflight BrakeAndSteer Final stamps turn-scoped PreflightSteeringBrakeUid (no hold timer!)
+        bool preflightGated = steerSession.TryPreflightSyncBrakeRevoke("别发，改给小林", goodMetrics, "u-steer2", expectedTurnEpoch: steerEpoch, isPartial: false);
+        // Late speech_stopped / HoldVoiceCommit MUST NOT interfere with PreflightSteeringBrakeUid!
+        steerSession.OnVoiceSpeechStopped(itemId: "u-steer2");
+        // Final drops due to desktop invalidation -> finally MUST atomically hard-revoke the turn!
+        AgentTurnReport? dropped = await steerSession.HandleVoiceFinalTranscriptAsync(
+            "别发，改给小林", goodMetrics, "u-steer2", entryStillValid: () => false, preflightTurnEpoch: steerEpoch).ConfigureAwait(false);
+        releaseStep.TrySetResult();
+        AgentTurnReport steerRep = await tSteer.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+
+        check(!preflightGated &&
+              dropped is null &&
+              steerRep.Interrupted &&
+              !steerDesktop.ExecutedTools.Contains("press") &&
+              Volatile.Read(ref steerModelCalls) == 1,
+            $"v1.78 R4 P0#1: PreflightSteeringBrakeUid immune to speech_stopped & desktop loss, hard-revokes turn with 0 Enter leakage (interrupted={steerRep.Interrupted}, calls={steerModelCalls})");
+
+        // 2. P0 #2/#4: Stale anonymous Final frozen at epoch A MUST NOT consume turn B's anonymous partial brake!
+        var turn1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTurn1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var turn2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTurn2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var anonPrompts = new ConcurrentQueue<string>();
+        var anonDesktop = new TwoTurnBlockingDesktop(turn1Entered, releaseTurn1, turn2Entered, releaseTurn2);
+        var anonModel = new FakeModelClient(req =>
+        {
+            anonPrompts.Enqueue(req.UserText);
+            if (!req.IsContinuation && (req.UserText.Contains("Turn A", StringComparison.Ordinal) || req.UserText.Contains("Turn B", StringComparison.Ordinal)))
+                return Task.FromResult("move 100,200\nclick\n");
+            return Task.FromResult("say \"Done\"\ndone\n");
+        });
+        using var anonSession = new AgentSession(
+            anonModel, SkydiveWireProtocol.Default, anonDesktop, new FakeOverlay(),
+            NullTelemetrySink.Instance, new FakeArchive(), new InMemoryStore(),
+            new AgentSessionOptions { VoiceHoldEnabled = false });
+        anonSession.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> tA = anonSession.SubmitTurnAsync("Turn A", fromVoice: false);
+        await turn1Entered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        long epochTurnA = anonSession.TurnEpoch;
+        releaseTurn1.TrySetResult();
+        _ = await tA.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+
+        Task<AgentTurnReport> tB = anonSession.SubmitTurnAsync("Turn B", fromVoice: false);
+        await turn2Entered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        long epochTurnB = anonSession.TurnEpoch;
+        // Turn B gets an anonymous partial brake!
+        anonSession.OnVoicePartialTranscript("停一下", itemId: null, utteranceMetrics: goodMetrics);
+        // Stale anonymous Final from Turn A (frozen at epochTurnA) arrives -> MUST NOT steal B's partial brake!
+        AgentTurnReport? staleAnonA = await anonSession.HandleVoiceFinalTranscriptAsync(
+            "停一下，去改 A", goodMetrics, itemId: null, preflightTurnEpoch: epochTurnA).ConfigureAwait(false);
+        releaseTurn2.TrySetResult();
+        _ = await tB.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        // Turn B's own revised anonymous Final arrives -> MUST still match B's partial brake and run!
+        AgentTurnReport? validAnonB = await anonSession.HandleVoiceFinalTranscriptAsync(
+            "停一下，改给小王", goodMetrics, itemId: null, preflightTurnEpoch: epochTurnB).ConfigureAwait(false);
+
+        string[] anonPromptArr = anonPrompts.ToArray();
+        check((staleAnonA is null || staleAnonA.Interrupted) &&
+              validAnonB is { Completed: true } &&
+              !anonPromptArr.Any(p => p.Contains("去改 A", StringComparison.Ordinal)) &&
+              anonPromptArr.Any(p => p.Contains("改给小王", StringComparison.Ordinal)),
+            $"v1.78 R4 P0#2/#4: stale anonymous Final (e{epochTurnA}) cannot steal Turn B (e{epochTurnB}) anonymous partial brake (staleNull={staleAnonA is null}, staleInt={staleAnonA?.Interrupted}, validB={validAnonB?.Completed}, prompts={anonPromptArr.Length})");
+
+        // 3. P1 #5: Budget-summary fallback after zero-action incomplete final step clears delivered historical ledger!
+        var prevEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePrev = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var budgetDesktop = new BlockingToolDesktop(prevEntered, releasePrev);
+        var budgetPrompts = new ConcurrentQueue<string>();
+        int budgetCall = 0;
+        var budgetModel = new IncompleteThenCompleteModelClient(req =>
+        {
+            budgetPrompts.Enqueue(req.UserText);
+            int c = Interlocked.Increment(ref budgetCall);
+            if (c == 1)
+                return ("move 100,200\nclick\ndone\n", true, false); // Turn 1: executes click then gets braked
+            if (req.UserText.Contains("[BUDGET_EXHAUSTED]", StringComparison.Ordinal))
+                return ("say \"budget summarized\"\ndone\n", true, false); // Turn 2 budget summary: succeeds!
+            if (req.UserText.Contains("Clean follow-up turn", StringComparison.Ordinal))
+                return ("say \"turn 3 clean\"\ndone\n", true, false); // Turn 3: MUST NOT re-receive Turn 1's [EffectLedger]!
+            return ("bogus_bad_cmd 123\n", false, true); // Turn 2 final step: failed zero-action Incomplete -> rolls back into [BUDGET_EXHAUSTED]!
+        });
+        using var budgetSession = new AgentSession(
+            budgetModel, SkydiveWireProtocol.Default, budgetDesktop, new FakeOverlay(),
+            NullTelemetrySink.Instance, new FakeArchive(), new InMemoryStore(),
+            new AgentSessionOptions { VoiceHoldEnabled = false, MaxStepsPerTurn = 1 });
+        budgetSession.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> t1 = budgetSession.SubmitTurnAsync("Seed click", fromVoice: false);
+        await prevEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        _ = budgetSession.TryPreflightSyncBrakeRevoke("别发", goodMetrics, "u-b1", expectedTurnEpoch: budgetSession.TurnEpoch);
+        releasePrev.TrySetResult();
+        _ = await t1.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+
+        AgentTurnReport t2 = await budgetSession.SubmitTurnAsync("Single step budget turn", fromVoice: false).ConfigureAwait(false);
+        AgentTurnReport t3 = await budgetSession.SubmitTurnAsync("Clean follow-up turn", fromVoice: false).ConfigureAwait(false);
+        string[] bPrompts = budgetPrompts.ToArray();
+        string? summaryPrompt = bPrompts.FirstOrDefault(p => p.Contains("[BUDGET_EXHAUSTED]", StringComparison.Ordinal));
+        string? turn3Prompt = bPrompts.LastOrDefault();
+        bool summaryGotLedger = summaryPrompt is not null && summaryPrompt.Contains("[EffectLedger]", StringComparison.Ordinal);
+        bool turn3ReplayedLedger = turn3Prompt is not null && turn3Prompt.Contains("[EffectLedger]", StringComparison.Ordinal);
+        check(t2.BudgetExhausted &&
+              t3.Completed &&
+              summaryGotLedger &&
+              !turn3ReplayedLedger,
+            $"v1.78 R4 P1#5: budget summary clears rolled-back delivered historical ledger (t2Budget={t2.BudgetExhausted}, t3Comp={t3.Completed}, summaryGot={summaryGotLedger}, turn3Replayed={turn3ReplayedLedger}, prompts={bPrompts.Length})");
+    }
+
+    private sealed class TwoTurnBlockingDesktop(
+        TaskCompletionSource turn1Entered,
+        TaskCompletionSource releaseTurn1,
+        TaskCompletionSource turn2Entered,
+        TaskCompletionSource releaseTurn2) : FakeDesktopEnv
+    {
+        private int _clicks;
+        public override async Task<ToolExecutionResult> ExecuteDesktopActionAsync(
+            WireCommand command, CapturedFrame activeFrame, DesktopPixel? anchoredPixel, (double X, double Y)? anchoredImagePoint, CancellationToken ct)
+        {
+            if (command.Action is ClickAction)
+            {
+                int c = Interlocked.Increment(ref _clicks);
+                if (c == 1)
+                {
+                    turn1Entered.TrySetResult();
+                    await releaseTurn1.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+                else if (c == 2)
+                {
+                    turn2Entered.TrySetResult();
+                    await releaseTurn2.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+            }
+            return ToolExecutionResult.Success("{\"ok\":true}", visualChange: true, mutatesDesktop: true);
+        }
+    }
+
+    private sealed class IncompleteThenCompleteModelClient(Func<ModelTurnRequest, (string Text, bool CompletedCleanly, bool IsIncomplete)> handler) : IAgentModelClient
+    {
+        private ulong _gen;
+        public ulong? ReserveResponseGeneration() => Interlocked.Increment(ref _gen);
+        public bool RollbackUncommittedZeroActionGeneration(ulong? responseGeneration) => true;
+        public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct)
+        {
+            var (text, completedCleanly, isIncomplete) = handler(request);
+            onTextDelta(text);
+            ulong gen = Volatile.Read(ref _gen);
+            return Task.FromResult(new ModelTurnOutcome(
+                text,
+                $"resp_{gen}",
+                completedCleanly ? "completed" : (isIncomplete ? "incomplete" : "failed"),
+                CompletedCleanly: completedCleanly,
+                ResponseGeneration: gen));
+        }
+        public void ResetConversation() { }
     }
 
     private static async Task TestSingleTrackVoiceCoordinatorConcurrencyAsync(Action<bool, string> check)
