@@ -4796,6 +4796,54 @@ internal static class DesktopAgentChecks
               r4ClearOldSparedNewPreview && r4CanvasCloseCancelledEraser && r4CrossingSegmentErased &&
               r4CompiledImplMapFenceOk,
             $"v1.66 R4 regressions: undo-sync={r4OldPenPosSparedRect}/{r4ErasingRectRemovedIt}, rel-erase={r4RelativeEraserExact}, group-clear={r4ClearOldSparedNewPreview}, close-eraser={r4CanvasCloseCancelledEraser}, cross-seg={r4CrossingSegmentErased}, pe-implmap={r4CompiledImplMapFenceOk} ({string.Join(',', compiledInputImports)})");
+
+        // 8. v1.66 R5 Codex P1 #1-#3 & P2 #1 regressions:
+        //    (a) R5 P1 #1: Same-ID pen stroke at pos A replaced by pen stroke at pos B then `undo_shape`:
+        //        erasing pos B spares restored stroke at pos A; erasing pos A deletes it cleanly!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen down id=p_same 100,100 180,100", "ink pen up",
+                   "ink pen down id=p_same 600,400 680,400", "ink pen up",
+                   "undo_shape");
+        await Draw("ink eraser down 640,400", "ink eraser up");
+        bool r5UndoSameIdSparedA = canvas.GetVisibleShapeIds().Contains("p_same");
+        await Draw("ink eraser down 140,100", "ink eraser up");
+        bool r5UndoSameIdErasedA = !canvas.GetVisibleShapeIds().Contains("p_same");
+
+        //    (b) R5 P1 #2: `clear canvases` cancels an active canvas-pinned eraser so reopen + late `move` cannot erase new content!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("canvas open id=b_all title=\"BAll\" 700 300 360 220",
+                   "ink eraser down 740,360",
+                   "clear canvases",
+                   "canvas open id=b_all title=\"BAll2\" 700 300 360 220",
+                   "ink pen down canvas=b_all id=fresh_all 740,360 800,360", "ink pen up");
+        bool r5ClearCanvasesRejectedMove = false;
+        try { await Draw("ink eraser move 760,360"); }
+        catch (AssistantException) { r5ClearCanvasesRejectedMove = true; }
+        bool r5ClearCanvasesSafe = r5ClearCanvasesRejectedMove &&
+            overlay.InkLayer.Strokes.Count(s => s.Id == "fresh_all" && s.CanvasId == "b_all") == 1;
+
+        //    (c) R5 P1 #3: Normalized `eraser down 0.5,0.5 -> move 740,360` on 1280x720 starts at (640,360), sparing top-left (50,50) stroke!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen down id=tl_keep 40,40 80,40", "ink pen up",
+                   "ink pen down id=mid_hit 680,360 720,360", "ink pen up",
+                   "ink eraser down 0.5,0.5", "ink eraser move 740,360", "ink eraser up");
+        bool r5NormalizedEraserAligned =
+            overlay.InkLayer.Strokes.Count(s => s.Id == "tl_keep") == 1 &&
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "mid_hit") &&
+            canvas.GetVisibleShapeIds().SequenceEqual(["tl_keep"]);
+
+        //    (d) R5 P2 #1: Single-point WPF stroke (`ink pen red 3 140,100`) crossed by eraser segment (140,50)->(140,150) IS erased!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen red 3 140,100", "ink eraser down 140,50 140,150", "ink eraser up");
+        bool r5SinglePointCrossErased = canvas.GetVisibleShapeIds().Count == 0;
+
+        Check(r5UndoSameIdSparedA && r5UndoSameIdErasedA && r5ClearCanvasesSafe &&
+              r5NormalizedEraserAligned && r5SinglePointCrossErased,
+            $"v1.66 R5 regressions: undo-same-pen={r5UndoSameIdSparedA}/{r5UndoSameIdErasedA}, clear-canvases={r5ClearCanvasesSafe}, norm-eraser={r5NormalizedEraserAligned}, dot-cross={r5SinglePointCrossErased}");
     }
 
     private static async Task CheckReviewHudAsync()

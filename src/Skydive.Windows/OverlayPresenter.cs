@@ -1492,12 +1492,28 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             {
                 if (eraser.Gesture != InkGestureKind.Stroke)
                 {
-                    var inkPts = eraser.InkPoints ?? eraser.Points.Select(static p => new InkPoint(p.X, p.Y)).ToArray();
+                    var rawInkPts = eraser.InkPoints ?? eraser.Points.Select(static p => new InkPoint(p.X, p.Y)).ToArray();
+                    // Normalize fractional [0,1] absolute coordinates once into picture-pixel space BEFORE InkLayerEngine
+                    // so engine sweep paths and WPF Erase coordinates stay 100% aligned (macOS #141 / R5 P1 #3).
+                    var inkPts = new InkPoint[rawInkPts.Count];
+                    for (int i = 0; i < rawInkPts.Count; i++)
+                    {
+                        var rp = rawInkPts[i];
+                        if (rp.IsAbsolute)
+                        {
+                            var (nx, ny) = NormalizePictureCoordinates(rp.X, rp.Y, map);
+                            inkPts[i] = new InkPoint(nx, ny);
+                        }
+                        else
+                        {
+                            inkPts[i] = rp;
+                        }
+                    }
                     string? resolvedEraserCanvas = !string.IsNullOrWhiteSpace(eraser.CanvasId) ? eraser.CanvasId.Trim() : null;
                     if (eraser.Gesture == InkGestureKind.Down && resolvedEraserCanvas is null &&
-                        inkPts.Count > 0 && inkPts[0].IsAbsolute && _canvas is { } existingBoard)
+                        inkPts.Length > 0 && inkPts[0].IsAbsolute && _canvas is { } existingBoard)
                     {
-                        var firstPhys = MapPoint(inkPts[0].X, inkPts[0].Y, map);
+                        var firstPhys = MapPoint(inkPts[0].X, inkPts[0].Y, map, alreadyNormalized: true);
                         resolvedEraserCanvas = existingBoard.FindEnclosingCanvasId(firstPhys.X, firstPhys.Y);
                     }
                     int? eraserOwner = resolvedEraserCanvas is null ? ResolveDesktopOwnerPid() : null;
@@ -1522,16 +1538,16 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     }
                     if (outcome.ResolvedEraserPoints is { Count: > 0 } resolvedPts)
                     {
-                        var mappedEraserPts = resolvedPts.Select(p => MapPoint(p.X, p.Y, map)).ToList();
+                        var mappedEraserPts = resolvedPts.Select(p => MapPoint(p.X, p.Y, map, alreadyNormalized: true)).ToList();
                         double mappedW = MapScalarLength(eraser.Width, map);
-                        // Skip only strokes actively managed by InkLayerEngine (already tested above);
+                        // Skip only exact stroke instances currently managed by InkLayerEngine (already tested above);
                         // one-shot WPF pen shapes and undo_shape-restored strokes remain erasable in pinned scope.
-                        var managedKeys = _inkLayer.GetCommittedStrokeKeysSnapshot();
+                        var managedIds = _inkLayer.GetCommittedStrokeInstanceIdsSnapshot();
                         removedCount += _canvas?.Erase(
                             eraser with { Points = mappedEraserPts, Width = mappedW, CanvasId = outcome.ResolvedEraserCanvasId },
                             ownerPid: outcome.ResolvedEraserOwnerPid,
                             hasExplicitOwner: true,
-                            skipManagedStrokeKeys: managedKeys) ?? 0;
+                            skipManagedStrokeInstanceIds: managedIds) ?? 0;
                     }
                     return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                     {
@@ -1753,7 +1769,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             {
                 bool undone = _canvas?.UndoShape() ?? false;
                 if (undone && _canvas is { } c)
-                    _inkLayer.SyncCommittedStrokesWithScene(c.GetCommittedPenStrokeKeysSnapshot());
+                    _inkLayer.SyncCommittedStrokesWithScene(c.GetCommittedStrokeInstanceIdsSnapshot());
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "undo_shape", undone }));
             }
 
@@ -1792,6 +1808,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         _inkLayer.ClearTexts(allDisplays: true);
                     else if (norm is "shapes" or "drawings" or "draw")
                         _inkLayer.ClearAllStrokesAndActiveTools();
+                    else if (norm is "canvases" or "whiteboards" or "canvas")
+                        _inkLayer.ClearAllCanvasInk();
                     removed = _canvas?.ClearOverlay(clear.Scope, ResolveDesktopOwnerPid(), hasExplicitOwner: true) ?? 0;
                 }
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new

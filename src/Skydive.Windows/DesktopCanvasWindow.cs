@@ -2135,7 +2135,7 @@ public sealed class DesktopCanvasWindow : Window
 
     // A resolved null is the desktop, not a request to hit-test again after a board moves.
     internal string ProjectStrokeOnUi(DrawShapeAction action, InkStrokeRecord stroke, bool committed) =>
-        DrawShapeOnUi(action, committed, !committed, stroke.OwnerPid, stroke.CanvasId).Id;
+        DrawShapeOnUi(action, committed, !committed, stroke.OwnerPid, stroke.CanvasId, stroke.InstanceId).Id;
 
     internal ShapeSceneItem? DrawAnimationFrameOnUi(DrawShapeAction action, ShapeSceneItem? previous, int? ownerPid)
     {
@@ -2147,7 +2147,7 @@ public sealed class DesktopCanvasWindow : Window
         return DrawShapeOnUi(action, pushUndo: previous is null, isPreview: false, ownerPid, canvasId);
     }
 
-    private ShapeSceneItem DrawShapeOnUi(DrawShapeAction action, bool pushUndo, bool isPreview, int? ownerPid, string? canvasId)
+    private ShapeSceneItem DrawShapeOnUi(DrawShapeAction action, bool pushUndo, bool isPreview, int? ownerPid, string? canvasId, Guid? inkStrokeInstanceId = null)
     {
         string kind = string.IsNullOrWhiteSpace(action.Kind) ? "line" : action.Kind.Trim().ToLowerInvariant();
         var pts = action.Points is { Count: > 0 } ? new List<(double X, double Y)>(action.Points) : new List<(double X, double Y)>();
@@ -2177,7 +2177,8 @@ public sealed class DesktopCanvasWindow : Window
             string.IsNullOrWhiteSpace(action.Group) ? null : action.Group.Trim(),
             canvasId,
             displayHandle: canvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null,
-            ownerPid: canvasId is null ? ownerPid : null);
+            ownerPid: canvasId is null ? ownerPid : null,
+            inkStrokeInstanceId: inkStrokeInstanceId);
 
         if (isPreview)
         {
@@ -3071,7 +3072,7 @@ public sealed class DesktopCanvasWindow : Window
         EraserAction action,
         int? ownerPid = null,
         bool hasExplicitOwner = false,
-        IReadOnlySet<DrawnShapeSemanticKey>? skipManagedStrokeKeys = null) => RunOnUi(() =>
+        IReadOnlySet<Guid>? skipManagedStrokeInstanceIds = null) => RunOnUi(() =>
     {
         int removed = 0;
         string? canvasFilter = string.IsNullOrWhiteSpace(action.CanvasId) ? null : action.CanvasId.Trim();
@@ -3082,12 +3083,17 @@ public sealed class DesktopCanvasWindow : Window
                 ? string.Equals(itemCanvas, canvasFilter, StringComparison.OrdinalIgnoreCase)
                 : itemCanvas is null && (itemDisplay ?? 0) == _activeDisplayHandle && itemOwner == effectiveOwner;
 
+        bool IsManagedByEngine(ShapeSceneItem s) =>
+            s.InkStrokeInstanceId is { } sid &&
+            skipManagedStrokeInstanceIds is not null &&
+            skipManagedStrokeInstanceIds.Contains(sid);
+
         if (!string.IsNullOrWhiteSpace(action.TargetIdOrGroup))
         {
             string target = action.TargetIdOrGroup.Trim();
             bool ShapeMatches(ShapeSceneItem s) =>
                 InScope(s.CanvasId, s.DisplayHandle, s.OwnerPid) &&
-                !(s.IsPenStroke && skipManagedStrokeKeys is not null && skipManagedStrokeKeys.Contains(s.SemanticKey)) &&
+                !IsManagedByEngine(s) &&
                 MatchesTarget(s, target);
             bool hasMatchingShapes = _shapes.Any(ShapeMatches);
             if (hasMatchingShapes)
@@ -3137,7 +3143,7 @@ public sealed class DesktopCanvasWindow : Window
         var toRemove = new List<ShapeSceneItem>();
         foreach (var shape in _shapes)
         {
-            if (shape.IsPenStroke && skipManagedStrokeKeys is not null && skipManagedStrokeKeys.Contains(shape.SemanticKey))
+            if (IsManagedByEngine(shape))
                 continue;
             if (!InScope(shape.CanvasId, shape.DisplayHandle, shape.OwnerPid))
                 continue;
@@ -3269,15 +3275,15 @@ public sealed class DesktopCanvasWindow : Window
         return true;
     });
 
-    internal HashSet<DrawnShapeSemanticKey> GetCommittedPenStrokeKeysSnapshot() => RunOnUi(() =>
+    internal HashSet<Guid> GetCommittedStrokeInstanceIdsSnapshot() => RunOnUi(() =>
     {
-        var keys = new HashSet<DrawnShapeSemanticKey>();
+        var ids = new HashSet<Guid>();
         foreach (var s in _shapes)
         {
-            if (s.IsPenStroke)
-                keys.Add(s.SemanticKey);
+            if (s.InkStrokeInstanceId is { } sid)
+                ids.Add(sid);
         }
-        return keys;
+        return ids;
     });
 
     public int ClearOverlay(string? scope, int? ownerPid = null, bool hasExplicitOwner = false) => RunOnUi(() =>
@@ -5121,15 +5127,9 @@ public sealed class DesktopCanvasWindow : Window
 
         if (shapeSegments.Count == 0)
         {
-            var pt = shape.Points[0];
-            foreach (var ep in eraserPts)
-            {
-                double dx = ep.X - pt.X;
-                double dy = ep.Y - pt.Y;
-                if (dx * dx + dy * dy <= threshold * threshold)
-                    return true;
-            }
-            return false;
+            var pt = new OverlayPoint(shape.Points[0].X, shape.Points[0].Y);
+            var eraserPoly = eraserPts.Select(static ep => new OverlayPoint(ep.X, ep.Y)).ToArray();
+            return InkCloseHitTester.PointToPolylineDistanceSquared(pt, eraserPoly) <= threshold * threshold;
         }
 
         if (eraserPts.Count == 1)

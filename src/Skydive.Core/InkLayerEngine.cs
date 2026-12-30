@@ -47,6 +47,8 @@ public sealed record InkStrokeRecord(
     double? Speed = null,
     int? OwnerPid = null)
 {
+    /// <summary>Stable per-stroke instance identity preserved across Down/Move/Up/Seal and distinct across same-ID replacements.</summary>
+    public Guid InstanceId { get; init; } = Guid.NewGuid();
     /// <summary>
     /// Returns <c>true</c> only when the stroke moved away from its starting point (preserving drawn paths
     /// on gesture interruption while discarding lone unmoved pen-downs, macOS PR #108).
@@ -1359,35 +1361,27 @@ public sealed class InkLayerEngine
         }
     }
 
-    public HashSet<DrawnShapeSemanticKey> GetCommittedStrokeKeysSnapshot()
+    public HashSet<Guid> GetCommittedStrokeInstanceIdsSnapshot()
     {
         lock (_gate)
         {
-            var keys = new HashSet<DrawnShapeSemanticKey>();
-            foreach (var (display, st) in _statesByDisplay)
+            var ids = new HashSet<Guid>();
+            foreach (var st in _statesByDisplay.Values)
             {
                 foreach (var stroke in st.Strokes)
-                {
-                    nint? disp = string.IsNullOrWhiteSpace(stroke.CanvasId) && display != 0 ? display : null;
-                    keys.Add(DrawnShapeSemanticKey.Create(stroke.Id, stroke.CanvasId, disp, stroke.OwnerPid));
-                }
+                    ids.Add(stroke.InstanceId);
             }
-            return keys;
+            return ids;
         }
     }
 
-    public void SyncCommittedStrokesWithScene(IReadOnlySet<DrawnShapeSemanticKey> liveCommittedPenKeys)
+    public void SyncCommittedStrokesWithScene(IReadOnlySet<Guid> liveCommittedStrokeInstanceIds)
     {
         lock (_gate)
         {
-            foreach (var (display, st) in _statesByDisplay)
+            foreach (var st in _statesByDisplay.Values)
             {
-                bool removed = st.Strokes.RemoveAll(s =>
-                {
-                    nint? disp = string.IsNullOrWhiteSpace(s.CanvasId) && display != 0 ? display : null;
-                    var key = DrawnShapeSemanticKey.Create(s.Id, s.CanvasId, disp, s.OwnerPid);
-                    return !liveCommittedPenKeys.Contains(key);
-                }) > 0;
+                bool removed = st.Strokes.RemoveAll(s => !liveCommittedStrokeInstanceIds.Contains(s.InstanceId)) > 0;
                 if (removed && st.SelectedStrokeIds.Count > 0)
                     st.SelectedStrokeIds.IntersectWith(st.Strokes.Select(static s => s.Id));
             }
