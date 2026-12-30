@@ -1334,11 +1334,11 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             {
                 if (inkBg.Gesture is InkGestureKind.Down or InkGestureKind.Move or InkGestureKind.Up)
                 {
-                    var bgPoints = inkBg.InkPoints ?? [];
+                    var bgPoints = NormalizeAbsoluteInkPoints(inkBg.InkPoints ?? [], map);
                     string? bgCanvasId = null;
-                    if (inkBg.Gesture == InkGestureKind.Down && bgPoints.Count > 0 && bgPoints[0].IsAbsolute && _canvas is { } existingBgCanvas)
+                    if (inkBg.Gesture == InkGestureKind.Down && bgPoints.Length > 0 && bgPoints[0].IsAbsolute && _canvas is { } existingBgCanvas)
                     {
-                        var firstPhys = MapPoint(bgPoints[0].X, bgPoints[0].Y, map);
+                        var firstPhys = MapPoint(bgPoints[0].X, bgPoints[0].Y, map, alreadyNormalized: true);
                         bgCanvasId = existingBgCanvas.FindEnclosingCanvasId(firstPhys.X, firstPhys.Y);
                     }
                     var outcome = _inkLayer.Execute(new InkCommandRequest(
@@ -1353,7 +1353,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     var strokeToProject = outcome.CommittedStroke ?? outcome.ActiveStroke;
                     if (strokeToProject is not null && strokeToProject.Points.Count > 0)
                     {
-                        var mappedPts = strokeToProject.Points.Select(p => MapPoint(p.X, p.Y, map)).ToList();
+                        var mappedPts = strokeToProject.Points.Select(p => MapPoint(p.X, p.Y, map, alreadyNormalized: true)).ToList();
                         var shapeAction = new DrawShapeAction(
                             Kind: "pen",
                             Points: mappedPts,
@@ -1389,7 +1389,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 var outcome = _inkLayer.Execute(new InkCommandRequest(
                     InkToolKind.Selection,
                     selection.Gesture,
-                    selection.Points));
+                    NormalizeAbsoluteInkPoints(selection.Points, map)));
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new
                 {
                     ok = true,
@@ -1414,14 +1414,15 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             {
                 if (shape.Gesture != InkGestureKind.Stroke && InkLayerEngine.TryParsePenTool(shape.Kind, out var penTool))
                 {
-                    var inkPoints = shape.InkPoints ?? shape.Points.Select(static p => new InkPoint(p.X, p.Y)).ToArray();
+                    var rawInkPoints = shape.InkPoints ?? shape.Points.Select(static p => new InkPoint(p.X, p.Y)).ToArray();
+                    var inkPoints = NormalizeAbsoluteInkPoints(rawInkPoints, map);
                     // PR #108: Resolve spatial canvas ownership ONCE before calling InkLayerEngine so
                     // active gestures migrate and clear identically in both InkLayerEngine and DesktopCanvasWindow!
                     string? resolvedCanvasId = !string.IsNullOrWhiteSpace(shape.CanvasId) ? shape.CanvasId.Trim() : null;
                     if (shape.Gesture == InkGestureKind.Down && resolvedCanvasId is null &&
-                        inkPoints.Count > 0 && inkPoints[0].IsAbsolute && _canvas is { } existingCanvas)
+                        inkPoints.Length > 0 && inkPoints[0].IsAbsolute && _canvas is { } existingCanvas)
                     {
-                        var firstPhys = MapPoint(inkPoints[0].X, inkPoints[0].Y, map);
+                        var firstPhys = MapPoint(inkPoints[0].X, inkPoints[0].Y, map, alreadyNormalized: true);
                         resolvedCanvasId = existingCanvas.FindEnclosingCanvasId(firstPhys.X, firstPhys.Y);
                     }
 
@@ -1444,7 +1445,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     {
                         var mappedStrokePts = new List<(double X, double Y)>(stroke.Points.Count);
                         foreach (var pt in stroke.Points)
-                            mappedStrokePts.Add(MapPoint(pt.X, pt.Y, map));
+                            mappedStrokePts.Add(MapPoint(pt.X, pt.Y, map, alreadyNormalized: true));
 
                         var translatedStroke = new DrawShapeAction(
                             Kind: InkLayerEngine.ToolName(stroke.Tool),
@@ -1493,22 +1494,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 if (eraser.Gesture != InkGestureKind.Stroke)
                 {
                     var rawInkPts = eraser.InkPoints ?? eraser.Points.Select(static p => new InkPoint(p.X, p.Y)).ToArray();
-                    // Normalize fractional [0,1] absolute coordinates once into picture-pixel space BEFORE InkLayerEngine
-                    // so engine sweep paths and WPF Erase coordinates stay 100% aligned (macOS #141 / R5 P1 #3).
-                    var inkPts = new InkPoint[rawInkPts.Count];
-                    for (int i = 0; i < rawInkPts.Count; i++)
-                    {
-                        var rp = rawInkPts[i];
-                        if (rp.IsAbsolute)
-                        {
-                            var (nx, ny) = NormalizePictureCoordinates(rp.X, rp.Y, map);
-                            inkPts[i] = new InkPoint(nx, ny);
-                        }
-                        else
-                        {
-                            inkPts[i] = rp;
-                        }
-                    }
+                    var inkPts = NormalizeAbsoluteInkPoints(rawInkPts, map);
                     string? resolvedEraserCanvas = !string.IsNullOrWhiteSpace(eraser.CanvasId) ? eraser.CanvasId.Trim() : null;
                     if (eraser.Gesture == InkGestureKind.Down && resolvedEraserCanvas is null &&
                         inkPts.Length > 0 && inkPts[0].IsAbsolute && _canvas is { } existingBoard)
@@ -1525,7 +1511,12 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         CanvasId: resolvedEraserCanvas,
                         OwnerPid: eraserOwner));
                     int removedCount = 0;
-                    if (outcome.ErasedStrokeKeys is { Count: > 0 } erasedKeys)
+                    if (outcome.ErasedStrokeInstanceIds is { Count: > 0 } erasedInstanceIds)
+                    {
+                        if (_canvas?.RemoveShapesByStrokeInstanceIds(erasedInstanceIds, pushUndo: true) == true)
+                            removedCount += erasedInstanceIds.Count;
+                    }
+                    else if (outcome.ErasedStrokeKeys is { Count: > 0 } erasedKeys)
                     {
                         if (_canvas?.RemoveShapesBySemanticKeys(erasedKeys, pushUndo: true) == true)
                             removedCount += erasedKeys.Count;
@@ -1769,7 +1760,7 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             {
                 bool undone = _canvas?.UndoShape() ?? false;
                 if (undone && _canvas is { } c)
-                    _inkLayer.SyncCommittedStrokesWithScene(c.GetCommittedStrokeInstanceIdsSnapshot());
+                    _inkLayer.SyncCommittedStrokesWithScene(c.GetCommittedInkStrokesSnapshot());
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "undo_shape", undone }));
             }
 
@@ -2358,6 +2349,27 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         }
 
         return activeFrame.ToScreenshotMap();
+    }
+
+    private InkPoint[] NormalizeAbsoluteInkPoints(IReadOnlyList<InkPoint> raw, ScreenshotMap? map)
+    {
+        if (raw.Count == 0)
+            return [];
+        var normalized = new InkPoint[raw.Count];
+        for (int i = 0; i < raw.Count; i++)
+        {
+            var rp = raw[i];
+            if (rp.IsAbsolute)
+            {
+                var (nx, ny) = NormalizePictureCoordinates(rp.X, rp.Y, map);
+                normalized[i] = new InkPoint(nx, ny);
+            }
+            else
+            {
+                normalized[i] = rp;
+            }
+        }
+        return normalized;
     }
 
     private static (double X, double Y) MapPoint(double x, double y, ScreenshotMap? map, bool alreadyNormalized = false)

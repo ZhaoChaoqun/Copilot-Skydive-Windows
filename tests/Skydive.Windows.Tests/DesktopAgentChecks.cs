@@ -4844,6 +4844,43 @@ internal static class DesktopAgentChecks
         Check(r5UndoSameIdSparedA && r5UndoSameIdErasedA && r5ClearCanvasesSafe &&
               r5NormalizedEraserAligned && r5SinglePointCrossErased,
             $"v1.66 R5 regressions: undo-same-pen={r5UndoSameIdSparedA}/{r5UndoSameIdErasedA}, clear-canvases={r5ClearCanvasesSafe}, norm-eraser={r5NormalizedEraserAligned}, dot-cross={r5SinglePointCrossErased}");
+
+        // 9. v1.66 R6 Codex P1 #1-#2 & P2 #1 regressions:
+        //    (a) R6 P1 #1: Normalized `ink pen down id=nx 0.5,0.5 0.6,0.5 -> up -> ink eraser down 0.5,0.5` erases center stroke (not (2,2))!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen down id=nx 0.5,0.5 0.6,0.5", "ink pen up",
+                   "ink eraser down 2,2", "ink eraser up");
+        bool r6CornerMissPreservedCenter = overlay.InkLayer.Strokes.Count(s => s.Id == "nx") == 1;
+        await Draw("ink eraser down 0.5,0.5", "ink eraser up");
+        bool r6NormalizedCenterErased =
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "nx") &&
+            !canvas.GetVisibleShapeIds().Contains("nx");
+
+        //    (b) R6 P1 #2: Gesture pen `x` overwritten by one-shot `ink pen` far away cleans old engine stroke so erasing old pos spares new pen!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen down id=ox 100,100 180,100", "ink pen up",
+                   "ink pen blue 3 600,400 680,400 id ox",
+                   "ink eraser down 140,100", "ink eraser up");
+        bool r6OneShotOverwriteCleanedEngine =
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "ox") &&
+            canvas.GetVisibleShapeIds().SequenceEqual(["ox"]);
+
+        //    (c) R6 P2 #1: Two same-ID pen strokes followed by `undo_shape` restores stroke A in BOTH WPF AND InkLayerEngine (`ink selection` selects it)!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen down id=sel_x 100,100 180,100", "ink pen up",
+                   "ink pen down id=sel_x 600,400 680,400", "ink pen up",
+                   "undo_shape",
+                   "ink selection down 80,80", "ink selection move 200,120", "ink selection up");
+        bool r6UndoRestoredEngineStrokeForSelection =
+            overlay.InkLayer.Strokes.Count(s => s.Id == "sel_x") == 1 &&
+            overlay.InkLayer.Selection.SelectedStrokeIds.Contains("sel_x");
+
+        Check(r6CornerMissPreservedCenter && r6NormalizedCenterErased &&
+              r6OneShotOverwriteCleanedEngine && r6UndoRestoredEngineStrokeForSelection,
+            $"v1.66 R6 regressions: norm-pen+erase={r6CornerMissPreservedCenter}/{r6NormalizedCenterErased}, one-shot-clean={r6OneShotOverwriteCleanedEngine}, undo-select={r6UndoRestoredEngineStrokeForSelection}");
     }
 
     private static async Task CheckReviewHudAsync()

@@ -479,6 +479,29 @@ public sealed class DesktopCanvasWindow : Window
         return false;
     });
 
+    internal bool RemoveShapesByStrokeInstanceIds(
+        IReadOnlyCollection<Guid> instanceIds,
+        bool pushUndo = true) => RunOnUi(() =>
+    {
+        if (instanceIds is null || instanceIds.Count == 0)
+            return false;
+
+        var idSet = instanceIds is HashSet<Guid> hs ? hs : new HashSet<Guid>(instanceIds);
+        bool hasCommitted = _shapes.Any(s => s.InkStrokeInstanceId is { } sid && idSet.Contains(sid));
+        if (!hasCommitted)
+            return false;
+
+        if (pushUndo)
+            PushShapeUndoSnapshotOnUi();
+        int removed = _shapes.RemoveAll(s => s.InkStrokeInstanceId is { } sid && idSet.Contains(sid));
+        if (removed > 0)
+        {
+            CommitSceneChangeOnUi();
+            return true;
+        }
+        return false;
+    });
+
     internal bool RemovePreviewShapesBySemanticKeysOnUi(IReadOnlyCollection<DrawnShapeSemanticKey> keys) => RunOnUi(() =>
     {
         if (keys is null || keys.Count == 0 || _previewShapesByKey.Count == 0)
@@ -2135,7 +2158,7 @@ public sealed class DesktopCanvasWindow : Window
 
     // A resolved null is the desktop, not a request to hit-test again after a board moves.
     internal string ProjectStrokeOnUi(DrawShapeAction action, InkStrokeRecord stroke, bool committed) =>
-        DrawShapeOnUi(action, committed, !committed, stroke.OwnerPid, stroke.CanvasId, stroke.InstanceId).Id;
+        DrawShapeOnUi(action, committed, !committed, stroke.OwnerPid, stroke.CanvasId, stroke).Id;
 
     internal ShapeSceneItem? DrawAnimationFrameOnUi(DrawShapeAction action, ShapeSceneItem? previous, int? ownerPid)
     {
@@ -2147,7 +2170,7 @@ public sealed class DesktopCanvasWindow : Window
         return DrawShapeOnUi(action, pushUndo: previous is null, isPreview: false, ownerPid, canvasId);
     }
 
-    private ShapeSceneItem DrawShapeOnUi(DrawShapeAction action, bool pushUndo, bool isPreview, int? ownerPid, string? canvasId, Guid? inkStrokeInstanceId = null)
+    private ShapeSceneItem DrawShapeOnUi(DrawShapeAction action, bool pushUndo, bool isPreview, int? ownerPid, string? canvasId, InkStrokeRecord? sourceInkStroke = null)
     {
         string kind = string.IsNullOrWhiteSpace(action.Kind) ? "line" : action.Kind.Trim().ToLowerInvariant();
         var pts = action.Points is { Count: > 0 } ? new List<(double X, double Y)>(action.Points) : new List<(double X, double Y)>();
@@ -2178,7 +2201,7 @@ public sealed class DesktopCanvasWindow : Window
             canvasId,
             displayHandle: canvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null,
             ownerPid: canvasId is null ? ownerPid : null,
-            inkStrokeInstanceId: inkStrokeInstanceId);
+            sourceInkStroke: sourceInkStroke);
 
         if (isPreview)
         {
@@ -2201,7 +2224,7 @@ public sealed class DesktopCanvasWindow : Window
                 removeShapes: false,
                 removeLabels: true,
                 removePlatters: true,
-                notifyStroke: !item.IsPenStroke,
+                notifyStroke: sourceInkStroke is null,
                 discarded: crossKindDiscarded);
         }
 
@@ -3275,15 +3298,20 @@ public sealed class DesktopCanvasWindow : Window
         return true;
     });
 
-    internal HashSet<Guid> GetCommittedStrokeInstanceIdsSnapshot() => RunOnUi(() =>
+    internal List<(nint DisplayHandle, InkStrokeRecord Stroke)> GetCommittedInkStrokesSnapshot() => RunOnUi(() =>
     {
-        var ids = new HashSet<Guid>();
+        var list = new List<(nint DisplayHandle, InkStrokeRecord Stroke)>();
         foreach (var s in _shapes)
         {
-            if (s.InkStrokeInstanceId is { } sid)
-                ids.Add(sid);
+            if (s.SourceInkStroke is { } stroke)
+            {
+                nint disp = s.CanvasId is null
+                    ? (s.DisplayHandle ?? _activeDisplayHandle)
+                    : (_canvases.FirstOrDefault(c => string.Equals(c.Id, s.CanvasId, StringComparison.OrdinalIgnoreCase))?.DisplayHandle ?? _activeDisplayHandle);
+                list.Add((disp, stroke));
+            }
         }
-        return ids;
+        return list;
     });
 
     public int ClearOverlay(string? scope, int? ownerPid = null, bool hasExplicitOwner = false) => RunOnUi(() =>

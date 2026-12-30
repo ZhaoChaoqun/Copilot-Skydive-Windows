@@ -270,7 +270,7 @@ internal sealed class ShapeSceneItem(
     string? canvasId,
     nint? displayHandle = null,
     int? ownerPid = null,
-    Guid? inkStrokeInstanceId = null)
+    InkStrokeRecord? sourceInkStroke = null)
 {
     public string Id { get; } = id;
     public string Kind { get; } = kind;
@@ -285,7 +285,8 @@ internal sealed class ShapeSceneItem(
     public string? CanvasId { get; } = canvasId;
     public nint? DisplayHandle { get; } = displayHandle;
     public int? OwnerPid { get; } = ownerPid;
-    public Guid? InkStrokeInstanceId { get; } = inkStrokeInstanceId;
+    public InkStrokeRecord? SourceInkStroke { get; } = sourceInkStroke;
+    public Guid? InkStrokeInstanceId => SourceInkStroke?.InstanceId;
     public long Revision { get; private set; } = 1;
     private InkCloseShapeDescriptor? _closeDescriptor;
     private double _closeScale;
@@ -404,7 +405,7 @@ internal sealed class ShapeSceneItem(
         CanvasId,
         DisplayHandle,
         OwnerPid,
-        InkStrokeInstanceId);
+        SourceInkStroke);
 
     public ShapeSceneItem CloneWithId(string newId) => new(
         newId,
@@ -420,5 +421,5 @@ internal sealed class ShapeSceneItem(
         CanvasId,
         DisplayHandle,
         OwnerPid,
-        inkStrokeInstanceId: null);
+        sourceInkStroke: null);
 }
