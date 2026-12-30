@@ -1324,6 +1324,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 (string Text, string? ItemId, SpeechUtteranceMetrics? Metrics)? stableToEmit = null;
                 ulong startGen;
                 ulong startClearEpoch;
+                DirectCapture? startCapture;
                 (Task Previous, TaskCompletionSource Gate)? serverSlot = null;
                 lock (_stateLock)
                 {
@@ -1331,6 +1332,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         return;
                     startGen = _connectionGeneration;
                     startClearEpoch = _audioBufferClearEpoch;
+                    startCapture = _activeDirectCapture;
                     if (IsDirectBufferDirtyLocked(startGen))
                         return;
                     if (standbySpeech)
@@ -1350,15 +1352,31 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 {
                     await serverSlot.Value.Previous.ConfigureAwait(false);
                     bool stillValid;
+                    bool sameCapture;
                     lock (_stateLock)
+                    {
                         stillValid = _connectionGeneration == startGen &&
                                      _audioBufferClearEpoch == startClearEpoch &&
                                      !IsDirectBufferDirtyLocked(startGen) &&
                                      !Muted && Volatile.Read(ref _stopped) == 0;
+                        sameCapture = startCapture is not null && ReferenceEquals(_activeDirectCapture, startCapture);
+                    }
                     if (!stillValid)
                         return;
-                    if (stableToEmit is { } st && Volatile.Read(ref _stopped) == 0)
+                    if (sameCapture && stableToEmit is { } st && Volatile.Read(ref _stopped) == 0)
+                    {
                         StablePartialReceived?.Invoke(st.Text, st.ItemId, st.Metrics);
+                        // R4 P2 #4: Re-verify mute/clear/gen after external subscriber returns before sending audio!
+                        lock (_stateLock)
+                        {
+                            stillValid = _connectionGeneration == startGen &&
+                                         _audioBufferClearEpoch == startClearEpoch &&
+                                         !IsDirectBufferDirtyLocked(startGen) &&
+                                         !Muted && Volatile.Read(ref _stopped) == 0;
+                        }
+                        if (!stillValid)
+                            return;
+                    }
                     await SendAudioAppendDirectAsync(pcmData, ct, startGen).ConfigureAwait(false);
                 }
                 finally
@@ -5230,6 +5248,13 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 return existingBound;
             }
         }
+
+        // R4 P1 #2: Deduplicate already-committed/finished/timed-out unbound itemIds BEFORE consuming any
+        // suppressed placeholder or binding a newer utterance B's unbound FIFO commit slot!
+        if (_committedItemIds.Contains(itemId) ||
+            _recentlyFinishedItemIds.Contains(itemId) ||
+            _timedOutItemIds.Contains(itemId))
+            return null;
 
         // PR #125 R1 P1 #1: Exact ordered merge between quarantined unbound commits and live unbound slots —
         // supports arbitrary interleaved non-contiguous mutes (A, B-muted, C, D-muted) without ever swallowing C!

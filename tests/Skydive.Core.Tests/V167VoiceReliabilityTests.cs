@@ -1401,5 +1401,147 @@ internal static class V167VoiceReliabilityTests
             check(r3P1_1Ok && r3P1_2Ok && r3P2_4Ok,
                 $"v1.67 R3 P1#1/#2 & P2#4: Duplicate ServerVad ACK preserves B bytes, failed prefix mid-A3 clears residual audio, and racing Clear suppresses stale StablePartial (p1_1={r3P1_1Ok}, p1_2={r3P1_2Ok}, p2_4={r3P2_4Ok})");
         }
+
+        // 9. R4 P1 #1 + P1 #2 + P2 #3 + P2 #4:
+        //    (a) R4 P1 #1: A1 fails synchronously DURING first resumed continuation append (while byte count is still 0!) ->
+        //        ordered clear waits behind that in-flight append and clears its credited bytes!
+        //    (b) R4 P1 #2: Duplicate ACK for unbound A (whose Final has not arrived yet) MUST NOT bind B's pending commit slot!
+        //    (c) R4 P2 #3: ServerVad queued StablePartial for A is suppressed when speech_started(B) replaces A before Previous finishes!
+        //    (d) R4 P2 #4: ServerVad StablePartial subscriber synchronously muting prevents current frame from appending!
+        {
+            double now = 1300.0;
+            var r4Cleared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            PersistentVoiceClient? r4cRef = null;
+            bool injectFailDuringFirstResumedAppend = false;
+            using var r4c = new PersistentVoiceClient(
+                vadConfiguration: new HybridVadConfiguration
+                {
+                    SpeechStartThreshold = 0.015,
+                    SpeechStopThreshold = 0.008,
+                    MinOnsetFrames = 1,
+                    MinSpeechMs = 40,
+                    SilenceDurationMs = 1200,
+                    SmartTurnProbeSilenceMs = 400,
+                    SmartTurnTentativeCommitMs = 800,
+                    SmartTurnMaxSilenceMs = 1200
+                },
+                turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
+                turnPredictor: new ConstantPredictor(0.10f),
+                outboundSenderOverride: json =>
+                {
+                    using var doc = JsonDocument.Parse(json);
+                    string type = doc.RootElement.GetProperty("type").GetString()!;
+                    if (injectFailDuringFirstResumedAppend && type == "input_audio_buffer.append")
+                    {
+                        injectFailDuringFirstResumedAppend = false;
+                        // At this exact moment _directOutboundAudioBytes == 0 (first resumed append is mid-send)!
+                        r4cRef!.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.failed","item_id":"r4_a1","error":{"code":"asr_fail","message":"mid first resumed append"}}""");
+                    }
+                    else if (type == "input_audio_buffer.clear")
+                    {
+                        r4Cleared.TrySetResult();
+                    }
+                },
+                nowProvider: () => now);
+            r4cRef = r4c;
+            await r4c.ConnectDirectAsync();
+            r4c.HandleServerEventJson("""{"type":"session.updated"}""");
+            byte[] speech40 = MakePcm(40, 0.12);
+            byte[] silence40 = new byte[speech40.Length];
+            for (int i = 0; i < 6; i++) { await r4c.AppendAudioPcm16Async(speech40); now += 0.04; }
+            for (int i = 0; i < 20; i++) { await r4c.AppendAudioPcm16Async(silence40); now += 0.04; }
+            r4c.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"r4_a1"}""");
+
+            // Resume with 120ms speech (5760 B) while injecting A1 failure synchronously mid-append!
+            injectFailDuringFirstResumedAppend = true;
+            await r4c.AppendAudioPcm16Async(MakePcm(120, 0.12));
+            await r4Cleared.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            var clearDeadline = DateTime.UtcNow.AddSeconds(2);
+            while (r4c.DirectOutboundAudioBytesForTesting != 0 && DateTime.UtcNow < clearDeadline)
+                await Task.Delay(10);
+            bool r4P1_1Ok = r4c.DirectOutboundAudioBytesForTesting == 0 && !r4c.HasActiveContinuationStateForTesting;
+
+            // (b) R4 P1 #2: Duplicate ACK for unbound A (not yet completed) MUST NOT steal B's pending commit slot!
+            using var dupSv = new PersistentVoiceClient(
+                vadConfiguration: HybridVadConfiguration.Default,
+                turnDetectionMode: AzureTurnDetectionMode.ServerVad,
+                outboundSenderOverride: _ => { });
+            await dupSv.ConnectDirectAsync();
+            dupSv.HandleServerEventJson("""{"type":"session.updated"}""");
+            // A auto-commits with no pending slot (not yet completed!)
+            dupSv.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"unbound_a"}""");
+            // B appends 4800 B and commits explicitly (creating unbound slot for B!)
+            await dupSv.AppendAudioPcm16Async(MakePcm(100, 0.12));
+            await dupSv.CommitAudioBufferAsync();
+            // Duplicate ACK for unbound_a arrives -> MUST NOT bind B's slot!
+            dupSv.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"unbound_a"}""");
+            bool bSlotStillUnbound = dupSv.PendingAsrCommits.Count == 1 && dupSv.PendingAsrCommits[0].ItemId is null;
+            dupSv.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"real_b"}""");
+            bool bBoundProperly = dupSv.PendingAsrCommits.Count == 1 && dupSv.PendingAsrCommits[0].ItemId == "real_b";
+            bool r4P1_2Ok = bSlotStillUnbound && bBoundProperly;
+
+            // (c) R4 P2 #3: ServerVad queued StablePartial for A suppressed when speech_started(B) replaces A!
+            double p23Now = 1400.0;
+            var p23Gate = new ManualResetEventSlim(false);
+            var p23Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int p23Appends = 0;
+            int p23StableFired = 0;
+            using var p23Sv = new PersistentVoiceClient(
+                vadConfiguration: HybridVadConfiguration.Default,
+                turnDetectionMode: AzureTurnDetectionMode.ServerVad,
+                outboundSenderOverride: json =>
+                {
+                    if (json.Contains("input_audio_buffer.append", StringComparison.Ordinal) &&
+                        Interlocked.Increment(ref p23Appends) == 1)
+                    {
+                        p23Entered.TrySetResult();
+                        p23Gate.Wait(TimeSpan.FromSeconds(5));
+                    }
+                },
+                nowProvider: () => p23Now);
+            p23Sv.StablePartialReceived += (_, _, _) => Interlocked.Increment(ref p23StableFired);
+            await p23Sv.ConnectDirectAsync();
+            p23Sv.HandleServerEventJson("""{"type":"session.updated"}""");
+            p23Sv.HandleServerEventJson("""{"type":"input_audio_buffer.speech_started","item_id":"sv_cap_a"}""");
+            p23Sv.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"sv_cap_a","intermediate":"old a"}""");
+            Task p23First = Task.Run(() => p23Sv.AppendAudioPcm16Async(MakePcm(100, 0.12)));
+            await p23Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            p23Now += 0.25;
+            Task p23Second = p23Sv.AppendAudioPcm16Async(new byte[4800]); // queues stable partial for A
+            // Replace capture A with new speech_started(B) without changing gen or clearEpoch!
+            p23Sv.HandleServerEventJson("""{"type":"input_audio_buffer.speech_started","item_id":"sv_cap_b"}""");
+            p23Gate.Set();
+            await Task.WhenAll(p23First, p23Second).WaitAsync(TimeSpan.FromSeconds(5));
+            bool r4P2_3Ok = Volatile.Read(ref p23StableFired) == 0;
+
+            // (d) R4 P2 #4: ServerVad StablePartial subscriber synchronously muting skips sending current frame!
+            double p24bNow = 1500.0;
+            int p24bAppends = 0;
+            using var p24bSv = new PersistentVoiceClient(
+                vadConfiguration: HybridVadConfiguration.Default,
+                turnDetectionMode: AzureTurnDetectionMode.ServerVad,
+                outboundSenderOverride: json =>
+                {
+                    if (json.Contains("input_audio_buffer.append", StringComparison.Ordinal))
+                        Interlocked.Increment(ref p24bAppends);
+                },
+                nowProvider: () => p24bNow);
+            bool mutedInsideCallback = false;
+            p24bSv.StablePartialReceived += (_, _, _) =>
+            {
+                mutedInsideCallback = true;
+                p24bSv.Muted = true;
+            };
+            await p24bSv.ConnectDirectAsync();
+            p24bSv.HandleServerEventJson("""{"type":"session.updated"}""");
+            p24bSv.HandleServerEventJson("""{"type":"input_audio_buffer.speech_started","item_id":"sv_mute_cb"}""");
+            p24bSv.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.intermediate","item_id":"sv_mute_cb","intermediate":"mute now"}""");
+            p24bNow += 0.25;
+            await p24bSv.AppendAudioPcm16Async(new byte[4800]);
+            bool r4P2_4Ok = mutedInsideCallback && Volatile.Read(ref p24bAppends) == 0 && p24bSv.DirectOutboundAudioBytesForTesting == 0;
+
+            check(r4P1_1Ok && r4P1_2Ok && r4P2_3Ok && r4P2_4Ok,
+                $"v1.67 R4 P1#1/#2 & P2#3/#4: In-flight resumed append cleared after A1 fail, duplicate unbound ACK spares B slot, replaced capture suppresses stale StablePartial, and mute inside callback stops frame send (p1_1={r4P1_1Ok}, p1_2={r4P1_2Ok}, p2_3={r4P2_3Ok}, p2_4={r4P2_4Ok})");
+        }
     }
 }

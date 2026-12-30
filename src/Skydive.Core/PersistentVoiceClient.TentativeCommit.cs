@@ -1191,12 +1191,13 @@ public sealed partial class PersistentVoiceClient
     {
         if (_activeOutbox is not null ||
             Volatile.Read(ref _stopped) != 0 ||
-            _connectionGeneration != expectedGeneration ||
-            _directOutboundAudioBytes <= 0)
+            _connectionGeneration != expectedGeneration)
         {
             return;
         }
 
+        // R4 P1 #1: Always enqueue behind _directSendTail without early byte-count short-circuit so an
+        // in-flight continuation append whose bytes credit after SendRawJsonDirectAsync returns is still cleared!
         var clearSlot = ReserveDirectSendSlotLocked();
         _ = Task.Run(async () =>
         {
