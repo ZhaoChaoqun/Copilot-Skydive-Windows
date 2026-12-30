@@ -474,6 +474,9 @@ public sealed class AcousticProximityEstimator
 {
     public sealed record Configuration
     {
+        public const double DefaultInitialNoiseFloorRms = 0.002;
+        public const double DefaultMidMinSnrDb = 8.0;
+
         public double NoiseFloorDownAlpha { get; init; }
         public double NoiseFloorUpAlpha { get; init; }
         public double InitialNoiseFloorRms { get; init; }
@@ -489,12 +492,12 @@ public sealed class AcousticProximityEstimator
         public Configuration(
             double noiseFloorDownAlpha = 0.20,
             double noiseFloorUpAlpha = 0.04,
-            double initialNoiseFloorRms = 0.002,
+            double initialNoiseFloorRms = DefaultInitialNoiseFloorRms,
             double minNumericFloorRms = 1e-5,
             double nearMinSnrDb = 15.0,
             double nearStrongSnrDb = 22.0,
             double nearMinDrrProxyDb = 4.0,
-            double midMinSnrDb = 8.0,
+            double midMinSnrDb = DefaultMidMinSnrDb,
             double midMinDrrProxyDb = 2.0)
         {
             double safeMinFloor = double.IsFinite(minNumericFloorRms) ? Math.Clamp(minNumericFloorRms, 1e-7, 1.0) : 1e-5;
@@ -1158,6 +1161,358 @@ public sealed class SpeakerEmbeddingEngine
             }
         }
         return ranges;
+    }
+
+    // ── Streaming Sliding-Window Live Speaker Hint (PR #187) ──
+
+    /// <summary>
+    /// Lightweight immutable snapshot of enrolled Owner voiceprints and acoustic thresholds
+    /// consumed by <see cref="EvaluateLiveWindow(ReadOnlySpan{byte}, LiveOwnerSpeakerProfile, double, double)"/>
+    /// without locking <see cref="SpeakerProfileStore"/> during inference.
+    /// </summary>
+    public sealed record LiveOwnerSpeakerProfile
+    {
+        public IReadOnlyList<float[]> Prototypes { get; }
+        public float OwnerMediumThreshold { get; }
+        public float NonOwnerHighConfidenceUpperBound { get; }
+        public float? OverlapCosineThreshold { get; }
+        public double NoiseFloorRms { get; }
+        public double MinValidSnrDb { get; }
+
+        public LiveOwnerSpeakerProfile(
+            IReadOnlyList<float[]> prototypes,
+            float ownerMediumThreshold = SkydiveEnvConfig.DefaultSpeakerOwnerMediumThreshold,
+            float nonOwnerHighConfidenceUpperBound = 0.35f,
+            float? overlapCosineThreshold = null,
+            double noiseFloorRms = AcousticProximityEstimator.Configuration.DefaultInitialNoiseFloorRms,
+            double minValidSnrDb = AcousticProximityEstimator.Configuration.DefaultMidMinSnrDb)
+        {
+            Prototypes = prototypes is null
+                ? []
+                : prototypes.Select(static p => p is null ? [] : p.ToArray()).ToArray();
+            OwnerMediumThreshold = ownerMediumThreshold;
+            NonOwnerHighConfidenceUpperBound = nonOwnerHighConfidenceUpperBound;
+            OverlapCosineThreshold = overlapCosineThreshold;
+            NoiseFloorRms = noiseFloorRms;
+            MinValidSnrDb = minValidSnrDb;
+        }
+
+        public static LiveOwnerSpeakerProfile FromPrototypes(
+            IReadOnlyList<OwnerVoicePrototype> ownerPrototypes,
+            float ownerMediumThreshold = SkydiveEnvConfig.DefaultSpeakerOwnerMediumThreshold,
+            float nonOwnerHighConfidenceUpperBound = 0.35f,
+            float? overlapCosineThreshold = null,
+            double noiseFloorRms = AcousticProximityEstimator.Configuration.DefaultInitialNoiseFloorRms,
+            double minValidSnrDb = AcousticProximityEstimator.Configuration.DefaultMidMinSnrDb)
+        {
+            float[][] vectors = ownerPrototypes is null
+                ? []
+                : ownerPrototypes.Select(static p => p.Embedding).ToArray();
+            return new LiveOwnerSpeakerProfile(
+                vectors,
+                ownerMediumThreshold,
+                nonOwnerHighConfidenceUpperBound,
+                overlapCosineThreshold,
+                noiseFloorRms,
+                minValidSnrDb);
+        }
+
+        public static LiveOwnerSpeakerProfile From(
+            SpeakerProfileStore store,
+            AudioDeviceBucket deviceBucket,
+            float? overlapCosineThreshold = null,
+            double noiseFloorRms = AcousticProximityEstimator.Configuration.DefaultInitialNoiseFloorRms,
+            double minValidSnrDb = AcousticProximityEstimator.Configuration.DefaultMidMinSnrDb)
+        {
+            ArgumentNullException.ThrowIfNull(store);
+            return FromPrototypes(
+                store.GetOwnerPrototypes(deviceBucket),
+                store.Config.OwnerMediumThreshold,
+                store.Config.NonOwnerHighConfidenceUpperBound,
+                overlapCosineThreshold,
+                noiseFloorRms,
+                minValidSnrDb);
+        }
+    }
+
+    /// <summary>
+    /// Lightweight, thread-safe streaming speaker evaluator operating on accumulated 24 kHz mono PCM16
+    /// (aligned 1:1 with macOS PR #187 <c>SpeakerEmbeddingEngine.evaluateLiveWindow</c>):
+    /// <list type="bullet">
+    /// <item>Uncalibrated (no valid 192-d owner prototypes), <c>&lt; minDurationMs</c>, or trailing SNR <c>&lt; MinValidSnrDb</c> -&gt; <see cref="LiveSpeakerHint.Unknown"/> (0 backend calls)</item>
+    /// <item>Multi-window cosine drop (<c>minAdjacent &lt; overlapCosineThreshold</c>) when <c>&gt;= SlidingWindowActivationMs</c> -&gt; <see cref="LiveSpeakerHint.Overlap"/></item>
+    /// <item>Trailing window extraction failure -&gt; <see cref="LiveSpeakerHint.Unknown"/> (never falls back to stale earlier windows)</item>
+    /// <item>Max cosine similarity against enrolled owner prototypes <c>&gt;= OwnerMediumThreshold</c> -&gt; <see cref="LiveSpeakerHint.Owner"/></item>
+    /// <item>High-confidence non-owner (<c>&gt;= 1000 ms</c>, complete multi-window coverage, <c>similarity &lt; NonOwnerHighConfidenceUpperBound</c>, valid SNR) -&gt; <see cref="LiveSpeakerHint.Other"/></item>
+    /// <item>Otherwise -&gt; <see cref="LiveSpeakerHint.Unknown"/></item>
+    /// </list>
+    /// </summary>
+    public LiveSpeakerHint EvaluateLiveWindow(
+        ReadOnlySpan<byte> pcm24kMono,
+        LiveOwnerSpeakerProfile ownerProfile,
+        double minDurationMs = 600.0,
+        double windowSeconds = 1.5)
+    {
+        ArgumentNullException.ThrowIfNull(ownerProfile);
+        return EvaluateLiveWindowCore(pcm24kMono, ownerProfile, minDurationMs, windowSeconds, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Convenience overload reading enrolled prototypes and thresholds from <see cref="SpeakerProfileStore"/>.
+    /// </summary>
+    public LiveSpeakerHint EvaluateLiveWindow(
+        ReadOnlySpan<byte> pcm24kMono,
+        SpeakerProfileStore store,
+        AudioDeviceBucket deviceBucket,
+        double minDurationMs = 600.0,
+        double windowSeconds = 1.5,
+        double noiseFloorRms = AcousticProximityEstimator.Configuration.DefaultInitialNoiseFloorRms)
+    {
+        LiveOwnerSpeakerProfile snapshot = LiveOwnerSpeakerProfile.From(
+            store,
+            deviceBucket,
+            noiseFloorRms: noiseFloorRms);
+        return EvaluateLiveWindow(pcm24kMono, snapshot, minDurationMs, windowSeconds);
+    }
+
+    /// <summary>
+    /// Non-blocking serial background-queue variant of <see cref="EvaluateLiveWindow(ReadOnlySpan{byte}, LiveOwnerSpeakerProfile, double, double)"/>.
+    /// </summary>
+    public Task<LiveSpeakerHint> EvaluateLiveWindowAsync(
+        ReadOnlyMemory<byte> pcm24kMono,
+        LiveOwnerSpeakerProfile ownerProfile,
+        double minDurationMs = 600.0,
+        double windowSeconds = 1.5,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(ownerProfile);
+        if (ct.IsCancellationRequested)
+            return Task.FromCanceled<LiveSpeakerHint>(ct);
+        if (!_backend.IsAvailable || pcm24kMono.Length < 2)
+            return Task.FromResult(LiveSpeakerHint.Unknown);
+
+        byte[] ownedCopy = pcm24kMono.ToArray();
+        return _asyncQueue.EnqueueAsync(
+            token => EvaluateLiveWindowCore(ownedCopy, ownerProfile, minDurationMs, windowSeconds, token),
+            ct);
+    }
+
+    private LiveSpeakerHint EvaluateLiveWindowCore(
+        ReadOnlySpan<byte> pcm24kMono,
+        LiveOwnerSpeakerProfile ownerProfile,
+        double minDurationMs,
+        double windowSeconds,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!_backend.IsAvailable)
+            return LiveSpeakerHint.Unknown;
+
+        // Pre-check enrolled Owner prototypes FIRST before any resampling or backend inference.
+        var normalizedPrototypes = new List<float[]>(ownerProfile.Prototypes.Count);
+        for (int i = 0; i < ownerProfile.Prototypes.Count; i++)
+        {
+            float[] vec = ownerProfile.Prototypes[i];
+            if (vec.Length != SpeakerEmbeddingMath.EmbeddingDimension)
+                continue;
+            float[]? normalized = SpeakerEmbeddingMath.L2Normalize(vec);
+            if (normalized is not null)
+                normalizedPrototypes.Add(normalized);
+        }
+        if (normalizedPrototypes.Count == 0)
+            return LiveSpeakerHint.Unknown;
+
+        int totalSamples24k = pcm24kMono.Length / 2;
+        if (totalSamples24k <= 0)
+            return LiveSpeakerHint.Unknown;
+
+        double totalDurationMs = (totalSamples24k * 1000.0) / SpeakerEmbeddingMath.SampleRate24k;
+        double effectiveMinMs = double.IsFinite(minDurationMs) ? Math.Max(0.0, minDurationMs) : 600.0;
+        if (totalDurationMs < effectiveMinMs)
+            return LiveSpeakerHint.Unknown;
+
+        double safeWindowSec = Configuration.ClampDurationSeconds(
+            windowSeconds,
+            min: 0.5,
+            max: Configuration.MaxWindowSeconds,
+            fallback: Configuration.DefaultWindowDurationSeconds);
+
+        float safeOwnerMedium = float.IsFinite(ownerProfile.OwnerMediumThreshold)
+            ? Math.Clamp(ownerProfile.OwnerMediumThreshold, 0.0f, SpeakerProfileStore.Configuration.MaxOwnerMediumThreshold)
+            : SkydiveEnvConfig.DefaultSpeakerOwnerMediumThreshold;
+
+        float rawOverlap = ownerProfile.OverlapCosineThreshold ?? Config.OverlapCosineThreshold;
+        float safeOverlapThreshold = float.IsFinite(rawOverlap)
+            ? Math.Clamp(rawOverlap, -1.0f, 1.0f)
+            : SkydiveEnvConfig.DefaultSpeakerOverlapCosineThreshold;
+
+        float rawNonOwner = float.IsFinite(ownerProfile.NonOwnerHighConfidenceUpperBound)
+            ? ownerProfile.NonOwnerHighConfidenceUpperBound
+            : SpeakerProfileStore.Configuration.Default.NonOwnerHighConfidenceUpperBound;
+        float nonOwnerUpperBound = SpeakerProfileStore.Configuration.ClampNonOwnerUpperBound(rawNonOwner, safeOwnerMedium);
+
+        double safeNoiseFloor = double.IsFinite(ownerProfile.NoiseFloorRms) && ownerProfile.NoiseFloorRms >= 0.0
+            ? ownerProfile.NoiseFloorRms
+            : AcousticProximityEstimator.Configuration.DefaultInitialNoiseFloorRms;
+
+        double safeMinValidSnrDb = double.IsFinite(ownerProfile.MinValidSnrDb)
+            ? ownerProfile.MinValidSnrDb
+            : AcousticProximityEstimator.Configuration.DefaultMidMinSnrDb;
+
+        int alignedEndBytes = totalSamples24k * 2;
+        int trailingSamples24k = Math.Min(
+            totalSamples24k,
+            Math.Max(1, (int)Math.Round(safeWindowSec * SpeakerEmbeddingMath.SampleRate24k)));
+        int trailingStartBytes = alignedEndBytes - (trailingSamples24k * 2);
+        ReadOnlySpan<byte> trailingSlice = pcm24kMono.Slice(trailingStartBytes, trailingSamples24k * 2);
+        float[] trailing16k = SpeakerEmbeddingMath.Resample24kPcm16To16kFloat(trailingSlice);
+
+        // Pre-check trailing dynamic SNR BEFORE multi-window overlap detection so room noise
+        // never triggers false Overlap or wastes backend inference calls.
+        AcousticProximityMetrics trailingProximity = AcousticProximityEstimator.ComputeMetrics(
+            trailing16k,
+            safeNoiseFloor);
+        if (trailingProximity.Proximity == AcousticProximityBand.Unknown ||
+            !double.IsFinite(trailingProximity.SnrDb) ||
+            trailingProximity.SnrDb < safeMinValidSnrDb)
+        {
+            return LiveSpeakerHint.Unknown;
+        }
+
+        // Preserve SpeakerProfileStore's 1000 ms floor before classifying high-confidence Other.
+        bool allowOtherByDuration = totalDurationMs >= SpeakerProfileStore.Configuration.HardFloorMinReliableVoicedMs;
+
+        // Multi-window overlap check when accumulated audio reaches SlidingWindowActivationMs (>= 2.0 s).
+        if (totalDurationMs >= Config.SlidingWindowActivationMs)
+        {
+            double maxSpanSeconds = Math.Max(
+                safeWindowSec * 2.0,
+                Config.SlidingWindowActivationMs / 1000.0);
+            int spanSamples24k = Math.Min(
+                totalSamples24k,
+                Math.Max(trailingSamples24k, (int)Math.Round(maxSpanSeconds * SpeakerEmbeddingMath.SampleRate24k)));
+            int spanStartBytes = alignedEndBytes - (spanSamples24k * 2);
+            ReadOnlySpan<byte> spanSlice = pcm24kMono.Slice(spanStartBytes, spanSamples24k * 2);
+            float[] span16k = SpeakerEmbeddingMath.Resample24kPcm16To16kFloat(spanSlice);
+
+            int windowSamples16k = Math.Max(
+                SpeakerEmbeddingMath.MinWaveformSamples,
+                (int)Math.Round(safeWindowSec * SpeakerEmbeddingMath.SampleRate16k));
+            int strideSamples16k = Math.Max(1, windowSamples16k / 2);
+            double safeTailSec = Configuration.ClampDurationSeconds(
+                Config.MinTailCoverageSeconds,
+                min: 0.1,
+                max: Configuration.MaxWindowSeconds,
+                fallback: Configuration.DefaultMinTailCoverageSeconds);
+            int minTailSamples16k = Math.Max(
+                1,
+                (int)Math.Round(safeTailSec * SpeakerEmbeddingMath.SampleRate16k));
+
+            if (span16k.Length > windowSamples16k)
+            {
+                List<(int Start, int Length)> ranges = ComputeSlidingWindowRanges(
+                    span16k.Length,
+                    windowSamples16k,
+                    strideSamples16k,
+                    minTailSamples16k);
+
+                // Always align the final window strictly to the trailing `windowSeconds` (1.5 s).
+                (int Start, int Length) strictTailRange = (span16k.Length - windowSamples16k, windowSamples16k);
+                if (ranges.Count == 0 || ranges[^1] != strictTailRange)
+                    ranges.Add(strictTailRange);
+
+                if (ranges.Count >= 2)
+                {
+                    var slotted = new float[]?[ranges.Count];
+                    int validCount = 0;
+
+                    lock (_inferenceLock)
+                    {
+                        for (int i = 0; i < ranges.Count; i++)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            (int start, int length) = ranges[i];
+                            float[]? raw = _backend.ExtractEmbedding(span16k.AsSpan(start, length));
+                            ct.ThrowIfCancellationRequested();
+                            if (raw is not null && raw.Length == SpeakerEmbeddingMath.EmbeddingDimension)
+                            {
+                                float[]? normalized = SpeakerEmbeddingMath.L2Normalize(raw);
+                                if (normalized is not null)
+                                {
+                                    slotted[i] = normalized;
+                                    validCount++;
+                                }
+                            }
+                        }
+                    }
+
+                    float? minAdjacent = null;
+                    for (int i = 0; i < slotted.Length - 1; i++)
+                    {
+                        float[]? left = slotted[i];
+                        float[]? right = slotted[i + 1];
+                        if (left is null || right is null)
+                            continue;
+                        float sim = SpeakerEmbeddingMath.CosineSimilarity(left, right);
+                        if (!minAdjacent.HasValue || sim < minAdjacent.Value)
+                            minAdjacent = sim;
+                    }
+
+                    if (minAdjacent.HasValue && minAdjacent.Value < safeOverlapThreshold)
+                        return LiveSpeakerHint.Overlap;
+
+                    // Fail closed to Unknown if the trailing window itself failed extraction
+                    // (never fall back to an earlier window's embedding).
+                    float[]? trailingEmbedding = slotted[^1];
+                    if (trailingEmbedding is null)
+                        return LiveSpeakerHint.Unknown;
+
+                    bool hasCompleteCoverage = validCount == ranges.Count;
+                    return ClassifyLiveSpeakerHint(
+                        trailingEmbedding,
+                        normalizedPrototypes,
+                        safeOwnerMedium,
+                        nonOwnerUpperBound,
+                        allowNonOwnerClassification: allowOtherByDuration && hasCompleteCoverage);
+                }
+            }
+        }
+
+        // Single trailing-window path (minDurationMs ..< SlidingWindowActivationMs, or < 2 windows).
+        float[]? embedding = ExtractEmbeddingCore(trailing16k, ct);
+        if (embedding is null)
+            return LiveSpeakerHint.Unknown;
+
+        return ClassifyLiveSpeakerHint(
+            embedding,
+            normalizedPrototypes,
+            safeOwnerMedium,
+            nonOwnerUpperBound,
+            allowNonOwnerClassification: allowOtherByDuration);
+    }
+
+    private static LiveSpeakerHint ClassifyLiveSpeakerHint(
+        ReadOnlySpan<float> embedding,
+        List<float[]> normalizedPrototypes,
+        float ownerMediumThreshold,
+        float nonOwnerUpperBound,
+        bool allowNonOwnerClassification)
+    {
+        float bestSimilarity = -1.0f;
+        for (int i = 0; i < normalizedPrototypes.Count; i++)
+        {
+            float sim = SpeakerEmbeddingMath.CosineSimilarity(embedding, normalizedPrototypes[i]);
+            if (sim > bestSimilarity)
+                bestSimilarity = sim;
+        }
+
+        if (bestSimilarity >= ownerMediumThreshold)
+            return LiveSpeakerHint.Owner;
+
+        if (!allowNonOwnerClassification || bestSimilarity >= nonOwnerUpperBound)
+            return LiveSpeakerHint.Unknown;
+
+        return LiveSpeakerHint.Other;
     }
 }
 
