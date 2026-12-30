@@ -27,7 +27,8 @@ public sealed record TerraClientOptions(
     TerraImageDetail ImageDetail = TerraImageDetail.Auto,
     bool KvWarmupEnabled = true,
     bool VisualKvWarmupEnabled = true,
-    ReplyActionOrder ReplyActionOrder = ReplyActionOrder.ActionBeforeReply)
+    ReplyActionOrder ReplyActionOrder = ReplyActionOrder.ActionBeforeReply,
+    bool IncludeVoiceAdmissionRules = false)
 {
     public const string ImageWatermarkThresholdEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD";
     public const string ImageWatermarkRetainEnvVar = "SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN";
@@ -37,8 +38,10 @@ public sealed record TerraClientOptions(
     /// `SKYDIVE_TERRA_MAX_OUTPUT_TOKENS` (default 1024, clamped 16..16384, PR #62),
     /// `SKYDIVE_TERRA_IMAGE_WATERMARK_THRESHOLD` (default 12, PR #62),
     /// `SKYDIVE_TERRA_IMAGE_WATERMARK_RETAIN` (default 4, clamped strictly below threshold, PR #62),
-    /// `SKYDIVE_IMAGE_DETAIL` (`auto`|`low`|`high`, default `auto`, PR #33), and
-    /// `SKYDIVE_KV_WARMUP` (default `true`, PR #49).
+    /// `SKYDIVE_IMAGE_DETAIL` (`auto`|`low`|`high`, default `auto`, PR #33),
+    /// `SKYDIVE_KV_WARMUP` (default `true`, PR #49),
+    /// `SKYDIVE_REPLY_ACTION_ORDER` (`action_before_reply` default | `reply_before_action`, PR #175), and
+    /// `SKYDIVE_SPEAKER_ADMISSION_MODE` (`active` static voice admission rules, PR #139).
     /// </summary>
     public static TerraClientOptions FromEnvironment(
         Func<string, string?>? envReader = null,
@@ -47,7 +50,8 @@ public sealed record TerraClientOptions(
         int? maxOutputTokens = null,
         TimeSpan? requestTimeout = null,
         string? defaultReasoningEffort = null,
-        int? maxRetainedScreenshots = null)
+        int? maxRetainedScreenshots = null,
+        bool? includeVoiceAdmissionRules = null)
     {
         envReader ??= SkydiveEnvConfig.GetValue;
         string resolvedModel = string.IsNullOrWhiteSpace(model)
@@ -62,6 +66,8 @@ public sealed record TerraClientOptions(
         bool kvWarmupEnabled = SkydiveEnvConfig.ResolveKvWarmupEnabled(envReader);
         bool visualKvWarmupEnabled = SkydiveEnvConfig.ResolveVisualKvWarmupEnabled(envReader);
         ReplyActionOrder replyActionOrder = SkydiveEnvConfig.ResolveReplyActionOrder(envReader);
+        bool resolvedIncludeVoiceAdmissionRules = includeVoiceAdmissionRules
+            ?? (SkydiveEnvConfig.ResolveSpeakerAdmissionMode(envReader) == SpeakerAdmissionRuntimeMode.Active);
         return new TerraClientOptions(
             EnableChaining: enableChaining,
             Model: resolvedModel,
@@ -75,7 +81,8 @@ public sealed record TerraClientOptions(
             ImageDetail: imageDetail,
             KvWarmupEnabled: kvWarmupEnabled,
             VisualKvWarmupEnabled: visualKvWarmupEnabled,
-            ReplyActionOrder: replyActionOrder);
+            ReplyActionOrder: replyActionOrder,
+            IncludeVoiceAdmissionRules: resolvedIncludeVoiceAdmissionRules);
     }
 
     public static int ResolveWatermarkThreshold(string? raw)
@@ -1088,6 +1095,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             visibleOverlaysSummary: null,
             memorySnapshot: _frozenMemorySnapshot,
             userCustomInstructions: _userCustomInstructions,
+            includeVoiceAdmissionRules: _options.IncludeVoiceAdmissionRules,
             replyActionOrder: _options.ReplyActionOrder);
 
         _window = new TerraConversationWindow(
@@ -1127,6 +1135,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     }
 
     public TerraClientOptions Options => _options;
+    public ReplyActionOrder? DefaultReplyActionOrder => _options.ReplyActionOrder;
     public TerraConversationWindow Window => _window;
     public int SyncedPictureWidth => _syncedPictureWidth;
     public int SyncedPictureHeight => _syncedPictureHeight;
@@ -1365,6 +1374,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         visibleOverlaysSummary: null,
                         memorySnapshot: _frozenMemorySnapshot,
                         userCustomInstructions: _userCustomInstructions,
+                        includeVoiceAdmissionRules: _options.IncludeVoiceAdmissionRules,
                         replyActionOrder: _options.ReplyActionOrder);
                     if (kvToCancel is null &&
                         _kvWarmupInFlightPrefix is { } inFlightMem &&
@@ -1420,6 +1430,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     visibleOverlaysSummary: null,
                     memorySnapshot: _frozenMemorySnapshot,
                     userCustomInstructions: _userCustomInstructions,
+                    includeVoiceAdmissionRules: _options.IncludeVoiceAdmissionRules,
                     replyActionOrder: _options.ReplyActionOrder);
                 if (!string.Equals(updated, _currentInstructions, StringComparison.Ordinal))
                 {

@@ -11,8 +11,9 @@ internal static class V165ReplyActionOrderTests
     {
         TestEnvParsingAllAliasesAndWireValues(check);
         TestDualModeSystemPromptContractsAndExampleParseability(check);
-        await TestTier1VisualAndRealTurnPromptCachePrefixParityAsync(check);
-        await TestSpeculativeBudgetSummaryAndIncompleteNarrationTruncationAsync(check);
+        await TestTier1ResetVisualKvSpeculativeAndFormalPromptCacheParityAsync(check);
+        await TestCoreDefaultsInheritanceWithoutPrefixSplitAsync(check);
+        await TestBudgetSummaryAndIncompleteNarrationSafetyAsync(check);
     }
 
     private static void TestEnvParsingAllAliasesAndWireValues(Action<bool, string> check)
@@ -32,12 +33,18 @@ internal static class V165ReplyActionOrderTests
             ReplyActionOrder.ActionBeforeReply);
         bool wireOk = ReplyActionOrder.ActionBeforeReply.ToWireValue() == "action_before_reply" &&
                       ReplyActionOrder.ReplyBeforeAction.ToWireValue() == "reply_before_action";
+        var defaultTerraOpts = TerraClientOptions.FromEnvironment(envReader: _ => null);
+        var activeReplyTerraOpts = TerraClientOptions.FromEnvironment(envReader: k =>
+            k == SkydiveEnvConfig.ReplyActionOrderEnvVar ? "reply_first" :
+            k == SkydiveEnvConfig.SpeakerAdmissionModeEnvVar ? "active" : null);
         bool terraEnvOk =
-            TerraClientOptions.FromEnvironment(envReader: _ => null).ReplyActionOrder == ReplyActionOrder.ActionBeforeReply &&
-            TerraClientOptions.FromEnvironment(envReader: k => k == SkydiveEnvConfig.ReplyActionOrderEnvVar ? "reply_first" : null).ReplyActionOrder == ReplyActionOrder.ReplyBeforeAction;
+            defaultTerraOpts.ReplyActionOrder == ReplyActionOrder.ActionBeforeReply &&
+            !defaultTerraOpts.IncludeVoiceAdmissionRules &&
+            activeReplyTerraOpts.ReplyActionOrder == ReplyActionOrder.ReplyBeforeAction &&
+            activeReplyTerraOpts.IncludeVoiceAdmissionRules;
 
         check(replyOk && actionOk && fallbackOk && wireOk && terraEnvOk,
-            "v1.65 #175: SKYDIVE_REPLY_ACTION_ORDER parses all 10 aliases, handles case/whitespace, falls back safely, and wires TerraClientOptions.FromEnvironment");
+            "v1.65 #175: SKYDIVE_REPLY_ACTION_ORDER parses all 10 aliases, handles case/whitespace, falls back safely, and wires TerraClientOptions.FromEnvironment (including Active voice admission)");
     }
 
     private static void TestDualModeSystemPromptContractsAndExampleParseability(Action<bool, string> check)
@@ -87,22 +94,35 @@ internal static class V165ReplyActionOrderTests
             "v1.65 #175: Default action_before_reply is byte-identical, reply_before_action toggles only narration bullet & example while preserving #167/#173 and parser compatibility");
     }
 
-    private static async Task TestTier1VisualAndRealTurnPromptCachePrefixParityAsync(Action<bool, string> check)
+    private static async Task TestTier1ResetVisualKvSpeculativeAndFormalPromptCacheParityAsync(Action<bool, string> check)
     {
-        string tempVfsDir = Path.Combine(Path.GetTempPath(), $"skydive-v165-vfs-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempVfsDir);
-        try
-        {
-            var vfs = new VFSMemoryStore(tempVfsDir);
-            vfs.PatchMemory("memory.md", "Prefers dark mode.", "replace");
-            var fakeConn = new AzureConnection(
-                _ => ValueTask.FromResult("token"),
-                k => k == SkydiveEnvConfig.AzureEndpointEnvVar ? "https://myres.openai.azure.com" : null);
+        var fakeConn = new AzureConnection(
+            _ => ValueTask.FromResult("token"),
+            k => k == SkydiveEnvConfig.AzureEndpointEnvVar ? "https://myres.openai.azure.com" : null);
 
-            foreach (ReplyActionOrder order in new[] { ReplyActionOrder.ActionBeforeReply, ReplyActionOrder.ReplyBeforeAction })
+        var cases = new[]
+        {
+            (Order: ReplyActionOrder.ActionBeforeReply, Admission: SpeakerAdmissionRuntimeMode.Shadow, Label: "action_before_reply/shadow"),
+            (Order: ReplyActionOrder.ReplyBeforeAction, Admission: SpeakerAdmissionRuntimeMode.Shadow, Label: "reply_before_action/shadow"),
+            (Order: ReplyActionOrder.ReplyBeforeAction, Admission: SpeakerAdmissionRuntimeMode.Active, Label: "reply_before_action/active")
+        };
+
+        int defaultWidth = SkydiveEnvConfig.DefaultCaptureMaxWidth;
+        int defaultHeight = (int)Math.Round(defaultWidth * 9.0 / 16.0);
+
+        foreach (var tc in cases)
+        {
+            // Isolated per-case VFS directory so memory mutations never collide across matrix cases.
+            string tempVfsDir = Path.Combine(Path.GetTempPath(), $"skydive-v165-vfs-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempVfsDir);
+            try
             {
-                var capturedInstructions = new ConcurrentQueue<string>();
-                var handler = new InstructionCapturingSseHandler(capturedInstructions);
+                bool includeVoiceRules = tc.Admission == SpeakerAdmissionRuntimeMode.Active;
+                var vfs = new VFSMemoryStore(tempVfsDir);
+                vfs.PatchMemory("memory.md", $"Initial memory for {tc.Label}.", "replace");
+
+                var captured = new ConcurrentQueue<CapturedModelRequest>();
+                var handler = new InstructionCapturingSseHandler(captured);
                 using var terra = new TerraResponsesClient(
                     fakeConn,
                     handler,
@@ -110,33 +130,58 @@ internal static class V165ReplyActionOrderTests
                         EnableChaining: true,
                         KvWarmupEnabled: true,
                         VisualKvWarmupEnabled: true,
-                        ReplyActionOrder: order),
+                        ReplyActionOrder: tc.Order,
+                        IncludeVoiceAdmissionRules: includeVoiceRules),
                     NullTelemetrySink.Instance,
                     vfsMemory: vfs,
                     allowKvWarmupWithCustomHandler: true);
 
-                // Sync geometry to match 1056x594 frame
-                _ = terra.SyncPictureGeometry(1056, 594, 1.0, CursorSpeedPreset.Balanced);
-                // 1. Tier-1 KV warmup
-                TerraKvWarmupOutcome warmup1 = await terra.PrewarmKvCacheAsync();
-                // 2. Refresh memory via ResetConversation -> must preserve ReplyActionOrder!
-                vfs.PatchMemory("memory.md", "Prefers concise replies.", "replace");
-                terra.ResetConversation();
-                _ = terra.SyncPictureGeometry(1056, 594, 1.0, CursorSpeedPreset.Balanced);
-                TerraKvWarmupOutcome warmup2 = await terra.PrewarmKvCacheAsync(maxIdleSeconds: 0.0);
-
-                string expectedInstructions = SkydiveWireProtocol.Default.BuildSystemPrompt(
+                // 1. Cold Tier-1 KV warmup at default geometry with initial memory.
+                TerraKvWarmupOutcome w1 = await terra.PrewarmKvCacheAsync();
+                string expectedInit = SkydiveWireProtocol.Default.BuildSystemPrompt(
                     SkydiveWireProtocol.Default.SupportedToolNames,
-                    1056,
-                    594,
+                    defaultWidth,
+                    defaultHeight,
                     visibleOverlaysSummary: null,
                     memorySnapshot: vfs.ReadLongTermMemorySnapshotSync(),
                     userCustomInstructions: null,
-                    includeVoiceAdmissionRules: false,
-                    replyActionOrder: order);
+                    includeVoiceAdmissionRules: includeVoiceRules,
+                    replyActionOrder: tc.Order);
 
-                // 3. Visual KV warmup + real turn through AgentSession with exact same ReplyActionOrder
-                var desktop = new StubDesktop();
+                // 2. Mutate VFS memory and call ResetConversation BEFORE SyncPictureGeometry ->
+                //    proves ResetConversation itself preserves ReplyActionOrder and IncludeVoiceAdmissionRules!
+                vfs.PatchMemory("memory.md", $"Updated memory for {tc.Label}.", "replace");
+                terra.ResetConversation();
+                TerraKvWarmupOutcome w2 = await terra.PrewarmKvCacheAsync(maxIdleSeconds: 0.0);
+                string expectedAfterReset = SkydiveWireProtocol.Default.BuildSystemPrompt(
+                    SkydiveWireProtocol.Default.SupportedToolNames,
+                    defaultWidth,
+                    defaultHeight,
+                    visibleOverlaysSummary: null,
+                    memorySnapshot: vfs.ReadLongTermMemorySnapshotSync(),
+                    userCustomInstructions: null,
+                    includeVoiceAdmissionRules: includeVoiceRules,
+                    replyActionOrder: tc.Order);
+
+                // 3. Sync picture geometry to 1600x900 and verify post-sync Tier-1 KV warmup.
+                bool geomChanged = terra.SyncPictureGeometryCheckingChange(1600, 900, 1.0, CursorSpeedPreset.Balanced, out _);
+                TerraKvWarmupOutcome w3 = await terra.PrewarmKvCacheAsync(maxIdleSeconds: 0.0);
+                string expected1600 = SkydiveWireProtocol.Default.BuildSystemPrompt(
+                    SkydiveWireProtocol.Default.SupportedToolNames,
+                    1600,
+                    900,
+                    visibleOverlaysSummary: null,
+                    memorySnapshot: vfs.ReadLongTermMemorySnapshotSync(),
+                    userCustomInstructions: null,
+                    includeVoiceAdmissionRules: includeVoiceRules,
+                    replyActionOrder: tc.Order);
+
+                // 4. Construct real AgentSession OMITTING ReplyActionOrder (inherits from TerraClientOptions!)
+                //    and exercise real Visual KV warmup (OnVoiceSpeechStarted), real Speculative turn
+                //    (OnVoiceStablePartialTranscript + OnVoiceSpeechStopped + HandleVoiceFinalTranscriptAsync),
+                //    and real Formal turn (SubmitTurnAsync).
+                var desktop = new StubDesktop(frameWidth: 1600, frameHeight: 900);
+                double monoNow = 100.0;
                 using var session = new AgentSession(
                     terra,
                     SkydiveWireProtocol.Default,
@@ -150,41 +195,98 @@ internal static class V165ReplyActionOrderTests
                         EnableInterCommandPacing = false,
                         EnableAutoCaptureOnTurnStart = true,
                         VisualKvWarmupEnabled = true,
-                        ReplyActionOrder = order,
-                        SpeakerAdmissionMode = SpeakerAdmissionRuntimeMode.Shadow
-                    });
-                TerraKvWarmupOutcome visualWarmup = await terra.PrewarmVisualKvCacheAsync(
-                    [0xFF, 0xD8, 0xFF, 0xD9],
-                    frameHash: "h1",
-                    instructions: expectedInstructions);
-                var turnReport = await session.SubmitTurnAsync("Check screen", fromVoice: false);
+                        SpeculativePartialAsrEnabled = true,
+                        SpeakerAdmissionMode = tc.Admission
+                    },
+                    monotonicNowProvider: () => monoNow);
 
-                string[] sent = capturedInstructions.ToArray();
-                // sent[0] = first Tier-1 warmup (old memory), sent[1] = post-reset Tier-1 warmup (new memory),
-                // sent[2] = visual KV warmup, sent[3] = real turn!
-                bool prefixParity =
-                    warmup1 == TerraKvWarmupOutcome.Warmed &&
-                    warmup2 == TerraKvWarmupOutcome.Warmed &&
-                    visualWarmup == TerraKvWarmupOutcome.Warmed &&
-                    turnReport.Completed &&
-                    sent.Length >= 4 &&
-                    string.Equals(sent[1], expectedInstructions, StringComparison.Ordinal) &&
-                    string.Equals(sent[2], expectedInstructions, StringComparison.Ordinal) &&
-                    string.Equals(sent[3], expectedInstructions, StringComparison.Ordinal);
+                session.OnVoiceSessionStarted();
+                long? onsetRev = session.OnVoiceSpeechStarted("u_v165");
+                await session.PreFetchVoiceFrameAsync(onsetRevision: onsetRev);
+                await WaitUntilAsync(() => captured.Count >= 4, 2000);
 
-                check(prefixParity,
-                    $"v1.65 #175: Byte-for-byte Prompt Cache instructions parity across Tier-1 warmup, ResetConversation refresh, Visual KV warmup, and real turn ({order.ToWireValue()}; w1={warmup1}, w2={warmup2}, vis={visualWarmup}, sent={sent.Length}, eq1={(sent.Length > 1 && sent[1] == expectedInstructions)}, eq2={(sent.Length > 2 && sent[2] == expectedInstructions)}, eq3={(sent.Length > 3 && sent[3] == expectedInstructions)})");
+                var metrics = new SpeechUtteranceMetrics(0.08, 0.04, 450, 15);
+                session.OnVoiceStablePartialTranscript("Check screen", metrics, "u_v165");
+                session.OnVoiceSpeechStopped(metrics, "u_v165");
+                await WaitUntilAsync(() => captured.Count >= 5, 2000);
+                var voiceReport = await session.HandleVoiceFinalTranscriptAsync("Check screen", metrics, "u_v165");
+
+                var formalReport = await session.SubmitTurnAsync("Check screen again", fromVoice: false);
+
+                CapturedModelRequest[] sent = captured.ToArray();
+                bool ok =
+                    w1 == TerraKvWarmupOutcome.Warmed &&
+                    w2 == TerraKvWarmupOutcome.Warmed &&
+                    geomChanged &&
+                    w3 == TerraKvWarmupOutcome.Warmed &&
+                    session.ReplyActionOrder == tc.Order &&
+                    voiceReport is { Completed: true } &&
+                    formalReport.Completed &&
+                    sent.Length == 6 &&
+                    !sent[0].IsStreaming && string.Equals(sent[0].Instructions, expectedInit, StringComparison.Ordinal) &&
+                    !sent[1].IsStreaming && string.Equals(sent[1].Instructions, expectedAfterReset, StringComparison.Ordinal) &&
+                    !sent[2].IsStreaming && string.Equals(sent[2].Instructions, expected1600, StringComparison.Ordinal) &&
+                    !sent[3].IsStreaming && sent[3].HasImage && string.Equals(sent[3].Instructions, expected1600, StringComparison.Ordinal) &&
+                    sent[4].IsStreaming && string.Equals(sent[4].Instructions, expected1600, StringComparison.Ordinal) &&
+                    sent[5].IsStreaming && string.Equals(sent[5].Instructions, expected1600, StringComparison.Ordinal);
+
+                check(ok,
+                    $"v1.65 #175: Real end-to-end Prompt Cache prefix parity across Tier-1/Reset/GeomSync/Visual-KV/Speculative/Formal ({tc.Label}; sent={sent.Length}, eq0={(sent.Length > 0 && sent[0].Instructions == expectedInit)}, eq1={(sent.Length > 1 && sent[1].Instructions == expectedAfterReset)}, eq2={(sent.Length > 2 && sent[2].Instructions == expected1600)}, vis3={(sent.Length > 3 && !sent[3].IsStreaming && sent[3].HasImage && sent[3].Instructions == expected1600)}, spec4={(sent.Length > 4 && sent[4].IsStreaming && sent[4].Instructions == expected1600)}, formal5={(sent.Length > 5 && sent[5].IsStreaming && sent[5].Instructions == expected1600)})");
             }
-        }
-        finally
-        {
-            try { Directory.Delete(tempVfsDir, recursive: true); } catch { }
+            finally
+            {
+                try { Directory.Delete(tempVfsDir, recursive: true); } catch { }
+            }
         }
     }
 
-    private static async Task TestSpeculativeBudgetSummaryAndIncompleteNarrationTruncationAsync(Action<bool, string> check)
+    private static async Task TestCoreDefaultsInheritanceWithoutPrefixSplitAsync(Action<bool, string> check)
     {
-        // 1. Speculative turn & budget summary both preserve ReplyActionOrder.ReplyBeforeAction!
+        string? priorEnv = Environment.GetEnvironmentVariable(SkydiveEnvConfig.ReplyActionOrderEnvVar);
+        try
+        {
+            Environment.SetEnvironmentVariable(SkydiveEnvConfig.ReplyActionOrderEnvVar, "reply_before_action");
+            var fakeConn = new AzureConnection(
+                _ => ValueTask.FromResult("token"),
+                k => k == SkydiveEnvConfig.AzureEndpointEnvVar ? "https://myres.openai.azure.com" : null);
+            var captured = new ConcurrentQueue<CapturedModelRequest>();
+            var handler = new InstructionCapturingSseHandler(captured);
+            using var terra = new TerraResponsesClient(
+                fakeConn,
+                handler,
+                options: null,
+                telemetry: NullTelemetrySink.Instance,
+                allowKvWarmupWithCustomHandler: true);
+            using var session = new AgentSession(
+                terra,
+                SkydiveWireProtocol.Default,
+                new StubDesktop(),
+                new StubOverlay(),
+                NullTelemetrySink.Instance,
+                new StubArchive(),
+                new StubMemory(),
+                options: null);
+
+            TerraKvWarmupOutcome w = await terra.PrewarmKvCacheAsync();
+            var report = await session.SubmitTurnAsync("Ping", fromVoice: false);
+            CapturedModelRequest[] sent = captured.ToArray();
+            bool ok = w == TerraKvWarmupOutcome.Warmed &&
+                      report.Completed &&
+                      session.ReplyActionOrder == terra.Options.ReplyActionOrder &&
+                      sent.Length == 2 &&
+                      string.Equals(sent[0].Instructions, sent[1].Instructions, StringComparison.Ordinal);
+            check(ok,
+                $"v1.65 #175: Core default options inherit TerraResponsesClient.Options.ReplyActionOrder without prefix split (sent={sent.Length}, terra={terra.Options.ReplyActionOrder}, session={session.ReplyActionOrder})");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(SkydiveEnvConfig.ReplyActionOrderEnvVar, priorEnv);
+        }
+    }
+
+    private static async Task TestBudgetSummaryAndIncompleteNarrationSafetyAsync(Action<bool, string> check)
+    {
+        // 1. Budget exhaustion summary preserves ReplyActionOrder.ReplyBeforeAction.
         var seenInstructions = new ConcurrentQueue<string>();
         var budgetModel = new ScriptedOutcomeModel(
             (req, _) =>
@@ -224,11 +326,10 @@ internal static class V165ReplyActionOrderTests
                 "v1.65 #175: Real turns and budget-exhaustion summary both preserve ReplyActionOrder.ReplyBeforeAction");
         }
 
-        // 2. Playbook C Codex #4: Under reply_before_action, response.incomplete truncated right after a leading
-        //    narration line ("Opening Calculator.\nhotkey sea") MUST NOT falsely return Completed=true!
-        //    (a) When continuation budget remains: continues and executes recovered command cleanly!
-        var incDesktop = new StubDesktop();
+        // 2. Prose-only response.incomplete safety (Codex P1 #1/#2, P2 #3 + Grok P2 #1):
+        //    (a) Mid-command truncation retries, finalizes streaming narration pill (IsStreaming: true -> false, IsTurnContinuing: true), and recovers!
         int incCalls = 0;
+        var incDesktop = new StubDesktop();
         var incRecoverModel = new ScriptedOutcomeModel(
             (_, _) =>
             {
@@ -250,8 +351,10 @@ internal static class V165ReplyActionOrderTests
                 return Task.FromResult(new ModelTurnOutcome("say \"Recovered\"\ndone\n", null, "completed", true, null, 3));
             });
 
+        var narrationEvents = new List<ProseNarrationEvent>();
         bool recoveredContinuationOk;
-        string diagInc = string.Empty;
+        bool narrationFinalizedBeforeRetry;
+        string diagInc;
         using (var recSession = new AgentSession(
             incRecoverModel,
             SkydiveWireProtocol.Default,
@@ -267,42 +370,20 @@ internal static class V165ReplyActionOrderTests
                 ReplyActionOrder = ReplyActionOrder.ReplyBeforeAction
             }))
         {
+            recSession.NarrationUpdated += ev => narrationEvents.Add(ev);
             var r = await recSession.SubmitTurnAsync("Launch calc", fromVoice: false);
             recoveredContinuationOk = r.Completed && r.FinalSay == "Recovered" && incCalls == 3 && incDesktop.ExecutedTools.Contains("click");
-            diagInc = $"r1=({r.Completed},{r.FinalSay},{r.StopReason},calls={incCalls},tools={string.Join(',', incDesktop.ExecutedTools)})";
+            narrationFinalizedBeforeRetry =
+                narrationEvents.Any(e => e.Text == "Opening Calculator." && e.IsStreaming && e.IsTurnContinuing) &&
+                narrationEvents.Any(e => e.Text == "Opening Calculator." && !e.IsStreaming && e.IsTurnContinuing);
+            diagInc = $"r1=({r.Completed},{r.FinalSay},{r.StopReason},calls={incCalls},nar={narrationEvents.Count})";
         }
 
-        //    (b) When on final step (MaxStepsPerTurn = 1): fails closed with Completed=false, StopReason="incomplete_response"!
-        var incLastStepModel = new ScriptedOutcomeModel(
-            (_, _) => Task.FromResult(new ModelTurnOutcome("Opening Calculator.\nhotkey sea", null, "incomplete", false, null, 1)));
-        bool finalStepIncompleteFailedClosed;
-        using (var lastSession = new AgentSession(
-            incLastStepModel,
-            SkydiveWireProtocol.Default,
-            new StubDesktop(),
-            new StubOverlay(),
-            NullTelemetrySink.Instance,
-            new StubArchive(),
-            new StubMemory(),
-            new AgentSessionOptions
-            {
-                EnableInterCommandPacing = false,
-                MaxStepsPerTurn = 1,
-                ReplyActionOrder = ReplyActionOrder.ReplyBeforeAction
-            }))
-        {
-            var r = await lastSession.SubmitTurnAsync("Launch calc single step", fromVoice: false);
-            finalStepIncompleteFailedClosed = !r.Completed && r.StopReason == "incomplete_response";
-            diagInc += $", r2=({r.Completed},{r.StopReason})";
-        }
-
-        //    (c) Newline-boundary truncation right after leading narration ("Opening Calculator.\n", empty trailing buffer):
-        //        MUST ALSO fail closed / continue rather than falsely completing!
-        var incNewlineBoundaryModel = new ScriptedOutcomeModel(
-            (_, _) => Task.FromResult(new ModelTurnOutcome("Opening Calculator.\n", null, "incomplete", false, null, 1)));
+        //    (b) Newline-boundary truncation ("Opening Calculator.\n") on final step fails closed with finalized narration (IsStreaming: false, IsTurnContinuing: false)!
+        var nlNarration = new List<ProseNarrationEvent>();
         bool newlineBoundaryFailedClosed;
         using (var nlSession = new AgentSession(
-            incNewlineBoundaryModel,
+            new ScriptedOutcomeModel((_, _) => Task.FromResult(new ModelTurnOutcome("Opening Calculator.\n", null, "incomplete", false, null, 1))),
             SkydiveWireProtocol.Default,
             new StubDesktop(),
             new StubOverlay(),
@@ -316,16 +397,163 @@ internal static class V165ReplyActionOrderTests
                 ReplyActionOrder = ReplyActionOrder.ReplyBeforeAction
             }))
         {
-            var r = await nlSession.SubmitTurnAsync("Launch calc newline boundary", fromVoice: false);
-            newlineBoundaryFailedClosed = !r.Completed && r.StopReason == "incomplete_response";
-            diagInc += $", r3=({r.Completed},{r.StopReason})";
+            nlSession.NarrationUpdated += ev => nlNarration.Add(ev);
+            var r = await nlSession.SubmitTurnAsync("Launch calc newline", fromVoice: false);
+            newlineBoundaryFailedClosed =
+                !r.Completed &&
+                r.StopReason == "incomplete_response" &&
+                nlNarration.Any(e => e.Text == "Opening Calculator." && !e.IsStreaming && !e.IsTurnContinuing);
+            diagInc += $", r2=({r.Completed},{r.StopReason},nlNar={nlNarration.Count})";
         }
 
-        check(recoveredContinuationOk && finalStepIncompleteFailedClosed && newlineBoundaryFailedClosed,
-            $"v1.65 #175: response.incomplete with leading narration (mid-command or newline-boundary) never falsely completes ({diagInc})");
+        //    (c) Codex P2 #3: Repeated prose-only response.incomplete with MaxStepsPerTurn = 0 (unlimited) is strictly bounded (3 calls max: 1 + 2 retries)!
+        int loopCalls = 0;
+        bool boundedRetryOk;
+        using (var capSession = new AgentSession(
+            new ScriptedOutcomeModel(
+                (_, _) => { loopCalls++; return Task.FromResult(new ModelTurnOutcome("Still working.\n", null, "incomplete", false, null, 1)); },
+                (_, _) => { loopCalls++; return Task.FromResult(new ModelTurnOutcome("Still working.\n", null, "incomplete", false, null, 2)); },
+                (_, _) => { loopCalls++; return Task.FromResult(new ModelTurnOutcome("Still working.\n", null, "incomplete", false, null, 3)); },
+                (_, _) => { loopCalls++; return Task.FromResult(new ModelTurnOutcome("say \"Should not reach\"\ndone\n", null, "completed", true, null, 4)); }),
+            SkydiveWireProtocol.Default,
+            new StubDesktop(),
+            new StubOverlay(),
+            NullTelemetrySink.Instance,
+            new StubArchive(),
+            new StubMemory(),
+            new AgentSessionOptions
+            {
+                EnableInterCommandPacing = false,
+                MaxStepsPerTurn = 0, // unlimited step budget!
+                ReplyActionOrder = ReplyActionOrder.ReplyBeforeAction
+            }))
+        {
+            var r = await capSession.SubmitTurnAsync("Unlimited budget truncation", fromVoice: false);
+            boundedRetryOk = !r.Completed && r.StopReason == "incomplete_response" && loopCalls == 3;
+            diagInc += $", cap=({r.Completed},{r.StopReason},calls={loopCalls})";
+        }
+
+        //    (d) Codex P1 #2: Held inputs (e.g. ctrl held from step 1) are released BEFORE retrying truncated step 2,
+        //        and if release fails, turn fails closed with held_input_release_failed without retrying!
+        var heldDesktop = new StubDesktop();
+        bool heldReleasedBeforeRetry = false;
+        int heldCalls = 0;
+        using (var heldSession = new AgentSession(
+            new ScriptedOutcomeModel(
+                (_, _) => { heldCalls++; return Task.FromResult(new ModelTurnOutcome("hold ctrl\n", null, "completed", true, null, 1)); },
+                (_, _) => { heldCalls++; return Task.FromResult(new ModelTurnOutcome("Working.\nrelea", null, "incomplete", false, null, 2)); },
+                (_, _) =>
+                {
+                    heldCalls++;
+                    heldReleasedBeforeRetry = heldDesktop.HeldInputs.Count == 0 && heldDesktop.ReleaseCalls > 0;
+                    return Task.FromResult(new ModelTurnOutcome("say \"Released\"\ndone\n", null, "completed", true, null, 3));
+                }),
+            SkydiveWireProtocol.Default,
+            heldDesktop,
+            new StubOverlay(),
+            NullTelemetrySink.Instance,
+            new StubArchive(),
+            new StubMemory(),
+            new AgentSessionOptions
+            {
+                EnableInterCommandPacing = false,
+                MaxStepsPerTurn = 4,
+                ReplyActionOrder = ReplyActionOrder.ReplyBeforeAction
+            }))
+        {
+            var r = await heldSession.SubmitTurnAsync("Hold then truncate", fromVoice: false);
+            heldReleasedBeforeRetry = heldReleasedBeforeRetry && r.Completed && heldCalls == 3;
+        }
+
+        var stuckDesktop = new StubDesktop { FailReleaseHeldInputs = true };
+        int stuckCalls = 0;
+        bool stuckFailedClosed;
+        using (var stuckSession = new AgentSession(
+            new ScriptedOutcomeModel(
+                (_, _) => { stuckCalls++; return Task.FromResult(new ModelTurnOutcome("hold ctrl\n", null, "completed", true, null, 1)); },
+                (_, _) => { stuckCalls++; return Task.FromResult(new ModelTurnOutcome("Working.\nrelea", null, "incomplete", false, null, 2)); },
+                (_, _) => { stuckCalls++; return Task.FromResult(new ModelTurnOutcome("say \"Should not retry\"\ndone\n", null, "completed", true, null, 3)); }),
+            SkydiveWireProtocol.Default,
+            stuckDesktop,
+            new StubOverlay(),
+            NullTelemetrySink.Instance,
+            new StubArchive(),
+            new StubMemory(),
+            new AgentSessionOptions
+            {
+                EnableInterCommandPacing = false,
+                MaxStepsPerTurn = 4,
+                ReplyActionOrder = ReplyActionOrder.ReplyBeforeAction
+            }))
+        {
+            var r = await stuckSession.SubmitTurnAsync("Hold then stuck release", fromVoice: false);
+            stuckFailedClosed = !r.Completed && r.StopReason == "held_input_release_failed" && stuckCalls == 2;
+        }
+
+        //    (e) Codex P1 #1: Late steering enqueued during final-step response.incomplete (in the window after line 3938
+        //        before CompleteTurn) is NOT dropped; it yields to the grace step and completes!
+        var steerDesktop = new StubDesktop();
+        steerDesktop.SimulatePreHeldKey("ctrl");
+        bool lateSteerEnqueued = false;
+        int steerCalls = 0;
+        bool lateSteerHonored = false;
+        AgentSession? steerSessionRef = null;
+        steerDesktop.OnReleaseHeldInputs = () =>
+        {
+            if (steerSessionRef is not null && !lateSteerEnqueued)
+                lateSteerEnqueued = steerSessionRef.EnqueueSteering("Actually open Notepad instead", "u_late_steer");
+        };
+        using (var steerSession = new AgentSession(
+            new ScriptedOutcomeModel(
+                (_, _) => { steerCalls++; return Task.FromResult(new ModelTurnOutcome("Opening Calculator.\nhotkey sea", null, "incomplete", false, null, 1)); },
+                (req, _) =>
+                {
+                    steerCalls++;
+                    bool hasSteer = req.UserText.Contains("Actually open Notepad instead", StringComparison.Ordinal);
+                    return Task.FromResult(new ModelTurnOutcome(
+                        hasSteer ? "say \"Steered\"\ndone\n" : "say \"LostSteer\"\ndone\n",
+                        null, "completed", true, null, 2));
+                }),
+            SkydiveWireProtocol.Default,
+            steerDesktop,
+            new StubOverlay(),
+            NullTelemetrySink.Instance,
+            new StubArchive(),
+            new StubMemory(),
+            new AgentSessionOptions
+            {
+                EnableInterCommandPacing = false,
+                MaxStepsPerTurn = 1, // final step!
+                JevMode = JevMode.Off,
+                ReplyActionOrder = ReplyActionOrder.ReplyBeforeAction
+            }))
+        {
+            steerSessionRef = steerSession;
+            var r = await steerSession.SubmitTurnAsync("Open calculator", fromVoice: false);
+            lateSteerHonored = lateSteerEnqueued && r.Completed && r.FinalSay == "Steered" && steerCalls == 2;
+            diagInc += $", steer=(enq={lateSteerEnqueued},{r.Completed},{r.FinalSay},calls={steerCalls})";
+        }
+
+        check(recoveredContinuationOk &&
+              narrationFinalizedBeforeRetry &&
+              newlineBoundaryFailedClosed &&
+              boundedRetryOk &&
+              heldReleasedBeforeRetry &&
+              stuckFailedClosed &&
+              lateSteerHonored,
+            $"v1.65 #175: response.incomplete prose-only safety (retry/narration-finalize/cap/held-release/late-steering) ({diagInc}, heldOk={heldReleasedBeforeRetry}, stuckOk={stuckFailedClosed})");
     }
 
-    private sealed class InstructionCapturingSseHandler(ConcurrentQueue<string> captured) : HttpMessageHandler
+    private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (!predicate() && DateTime.UtcNow < deadline)
+            await Task.Delay(15).ConfigureAwait(false);
+    }
+
+    private sealed record CapturedModelRequest(string Instructions, bool IsStreaming, bool HasImage);
+
+    private sealed class InstructionCapturingSseHandler(ConcurrentQueue<CapturedModelRequest> captured) : HttpMessageHandler
     {
         private int _seq;
 
@@ -333,13 +561,16 @@ internal static class V165ReplyActionOrderTests
         {
             string body = request.Content is not null ? await request.Content.ReadAsStringAsync(cancellationToken) : string.Empty;
             bool isStreaming = true;
+            string instructions = string.Empty;
+            bool hasImage = body.Contains("\"input_image\"", StringComparison.Ordinal);
             using (var doc = JsonDocument.Parse(body))
             {
                 if (doc.RootElement.TryGetProperty("instructions", out var instEl) && instEl.ValueKind == JsonValueKind.String)
-                    captured.Enqueue(instEl.GetString() ?? string.Empty);
+                    instructions = instEl.GetString() ?? string.Empty;
                 if (doc.RootElement.TryGetProperty("stream", out var streamEl) && streamEl.ValueKind == JsonValueKind.False)
                     isStreaming = false;
             }
+            captured.Enqueue(new CapturedModelRequest(instructions, isStreaming, hasImage));
 
             int n = Interlocked.Increment(ref _seq);
             if (!isStreaming)
@@ -386,25 +617,46 @@ internal static class V165ReplyActionOrderTests
         public Task HideAsync(Guid promptId) => Task.CompletedTask;
     }
 
-    private sealed class StubDesktop : IDesktopEnvironment
+    private sealed class StubDesktop(int frameWidth = 1056, int frameHeight = 594) : IDesktopEnvironment
     {
+        private readonly List<string> _heldInputs = [];
+        private uint _inputTick = 1;
         public IActionReviewHost? ReviewHost { get; } = new StubReviewHost();
         public ConcurrentQueue<string> ExecutedTools { get; } = new();
+        public bool FailReleaseHeldInputs { get; set; }
+        public int ReleaseCalls { get; private set; }
+        public Action? OnReleaseHeldInputs { get; set; }
+        public void SimulatePreHeldKey(string key) => _heldInputs.Add(key);
         public string ActiveAppName => "TestApp";
         public string ActiveWindowTitle => "TestWin";
-        public IReadOnlyList<string> HeldInputs => [];
-        public uint GetLastInputTick() => 1;
+        public IReadOnlyList<string> HeldInputs => _heldInputs;
+        public uint GetLastInputTick() => _inputTick;
         public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
         public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct) =>
-            Task.FromResult(new CapturedFrame(1, DateTimeOffset.UtcNow, [0xFF, 0xD8, 0xFF, 0xD9], 1056, 594, new PixelRect(0, 0, 1920, 1080), 1, 10, "TestApp", "TestWin"));
+            Task.FromResult(new CapturedFrame(1, DateTimeOffset.UtcNow, [0xFF, 0xD8, 0xFF, 0xD9], frameWidth, frameHeight, new PixelRect(0, 0, 1920, 1080), 1, 10, "TestApp", "TestWin"));
         public async Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct) =>
             (await CaptureScreenAsync(false, null, ct), false, true);
         public Task<ToolExecutionResult> ExecuteDesktopActionAsync(WireCommand command, CapturedFrame activeFrame, DesktopPixel? anchoredPixel, (double X, double Y)? anchoredImagePoint, CancellationToken ct)
         {
             ExecutedTools.Enqueue(command.ToolName);
+            if (command.Action is HoldAction ha)
+                _heldInputs.Add(ha.Target);
+            else if (command.Action is ReleaseAction)
+                _heldInputs.Clear();
+            _inputTick++;
             return Task.FromResult(ToolExecutionResult.Success("ok"));
         }
-        public Task<int> ReleaseAllHeldInputsAsync() => Task.FromResult(0);
+        public Task<int> ReleaseAllHeldInputsAsync()
+        {
+            ReleaseCalls++;
+            OnReleaseHeldInputs?.Invoke();
+            if (FailReleaseHeldInputs)
+                return Task.FromResult(0);
+            int count = _heldInputs.Count;
+            _heldInputs.Clear();
+            _inputTick++;
+            return Task.FromResult(count);
+        }
         public Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<WindowDescriptor>>([]);
     }
 

@@ -892,6 +892,12 @@ public interface IAgentModelClient
     void ResetConversation();
     void ResetConversation(bool rotateCacheKey) => ResetConversation();
     /// <summary>
+    /// Frozen reply/action ordering configured on the model client (macOS PR #175), used by
+    /// <see cref="AgentSession"/> when <see cref="AgentSessionOptions.ReplyActionOrder"/> is omitted
+    /// so Tier-1 warmup and formal turns share a byte-identical Prompt Cache prefix without concrete downcasts.
+    /// </summary>
+    ReplyActionOrder? DefaultReplyActionOrder => null;
+    /// <summary>
     /// Synchronizes transport geometry metadata without concrete Terra* downcasts (PR #41).
     /// Returns updated prompt character count, or <c>null</c> when unsupported.
     /// </summary>

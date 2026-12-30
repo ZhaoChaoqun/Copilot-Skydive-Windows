@@ -35,8 +35,12 @@ public sealed class AgentSessionOptions
     public bool PushToTalkEnabled { get; set; }
     /// <summary>Opt-in client-side VAD commit barrier (`SKYDIVE_VOICE_HOLD_ENABLED`, default `false`, macOS PR #150 / #146).</summary>
     public bool VoiceHoldEnabled { get; set; } = SkydiveEnvConfig.ResolveVoiceHoldEnabled();
-    /// <summary>Controls narration vs. action ordering in system prompt (`SKYDIVE_REPLY_ACTION_ORDER`, default `action_before_reply`, macOS PR #175).</summary>
-    public ReplyActionOrder ReplyActionOrder { get; set; } = SkydiveEnvConfig.ResolveReplyActionOrder();
+    /// <summary>
+    /// Controls narration vs. action ordering in system prompt (`SKYDIVE_REPLY_ACTION_ORDER`, default `action_before_reply`, macOS PR #175).
+    /// When null, <see cref="AgentSession"/> inherits the frozen value from <see cref="TerraResponsesClient.Options"/> when backed by Terra,
+    /// or resolves <c>SKYDIVE_REPLY_ACTION_ORDER</c> from the environment.
+    /// </summary>
+    public ReplyActionOrder? ReplyActionOrder { get; set; }
     /// <summary>Default voice interaction mode (`SKYDIVE_VOICE_INTERACTION_MODE`, macOS PR #139).</summary>
     public VoiceInteractionMode VoiceInteractionMode { get; set; } = SkydiveEnvConfig.ResolveVoiceInteractionMode();
     /// <summary>Runtime speaker admission enforcement (`SKYDIVE_SPEAKER_ADMISSION_MODE`: off|shadow|active, default shadow, macOS PR #139).</summary>
@@ -434,6 +438,9 @@ public sealed partial class AgentSession : IDisposable
     private Guid? _activePromotedSpeculativeId;
     private bool _activePromotedSpeculativeHasFrame;
 
+    private readonly ReplyActionOrder _replyActionOrder;
+    public ReplyActionOrder ReplyActionOrder => _replyActionOrder;
+
     internal ulong? ActiveResponseGenerationForTesting { get { lock (_turnControlGate) return _activeResponseGeneration; } }
 
     public AgentSession(
@@ -470,6 +477,9 @@ public sealed partial class AgentSession : IDisposable
         _model.RateLimitRetryScheduled += OnModelRateLimitRetryScheduled;
         _userCustomInstructions = string.IsNullOrWhiteSpace(userCustomInstructions) ? null : userCustomInstructions.Trim();
         _options = options ?? new AgentSessionOptions();
+        _replyActionOrder = _options.ReplyActionOrder
+            ?? _model.DefaultReplyActionOrder
+            ?? SkydiveEnvConfig.ResolveReplyActionOrder();
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _monotonicNowProvider = monotonicNowProvider ?? DefaultMonotonicSeconds;
         // Preserve compatibility with callers setting only PushToTalkEnabled = true.
@@ -1151,7 +1161,7 @@ public sealed partial class AgentSession : IDisposable
             memorySnapshot: FrozenMemorySnapshot,
             userCustomInstructions: _userCustomInstructions,
             includeVoiceAdmissionRules: IsActiveSpeakerAdmissionEnabled,
-            replyActionOrder: _options.ReplyActionOrder);
+            replyActionOrder: _replyActionOrder);
     }
 
     private void LogSessionVisualKvWarmupSkipped(string reason)
@@ -2674,6 +2684,7 @@ public sealed partial class AgentSession : IDisposable
             int maxSteps = _options.MaxStepsPerTurn <= 0 ? int.MaxValue : _options.MaxStepsPerTurn;
             int maxBatchCommands = _options.MaxCommandsPerBatch <= 0 ? int.MaxValue : _options.MaxCommandsPerBatch;
             int consecutiveParseErrorSteps = 0;
+            int consecutiveIncompleteProseSteps = 0;
             double? lastModelRttSeconds = null;
             bool turnHasFormalVisualAnswer = false;
             string? pendingInterruptedSummary = ConsumeInterruptedActionSummary();
@@ -3003,6 +3014,7 @@ public sealed partial class AgentSession : IDisposable
                     }
                     if (deliveredSteeringItems.Count > 0)
                     {
+                        consecutiveIncompleteProseSteps = 0;
                         for (int si = deliveredSteeringItems.Count - 1; si >= 0; si--)
                         {
                             deliveredSteeringAdmissionHeader ??= deliveredSteeringItems[si].AdmissionHeader;
@@ -3875,6 +3887,7 @@ public sealed partial class AgentSession : IDisposable
                     continue;
                 }
 
+                string? discardedPartialProse = null;
                 if (!outcome.CompletedCleanly && !outcome.IsIncomplete)
                 {
                     // Failed or server-cancelled model response MUST discard trailing partial buffer
@@ -3889,6 +3902,11 @@ public sealed partial class AgentSession : IDisposable
                     // PR #53 Hygiene Fix #3: response.incomplete MUST discard any unfinalized partial line or
                     // unterminated patch block instead of flushing half-line commands through parser.Finish().
                     CancelActiveStreamingInkPreviewIfAny();
+                    lock (_streamingPreviewGate)
+                    {
+                        discardedPartialProse = _streamedPartialProse;
+                        _streamedPartialProse = null;
+                    }
                     int textIndex = parsedCommands.FindIndex(c => c.Action is TextAction);
                     if (textIndex >= 0 || parser.HasPendingText)
                     {
@@ -3969,13 +3987,58 @@ public sealed partial class AgentSession : IDisposable
                 bool hasNonProseCommands = parsedCommands.Any(static c => c.Action is not ProseNarrationAction);
                 if (!hasNonProseCommands)
                 {
-                    // PR #175 (Playbook C Codex #4): Any response.incomplete without non-prose commands
-                    // (including reply_before_action truncated after a leading progress narration line, whether
-                    // cut off mid-command or right on a newline) MUST NEVER be misclassified as completed!
+                    // PR #175 (Playbook C Codex #4 + Playbook B R1 Codex P1 #1/#2, P2 #3 + Grok P2):
+                    // Any response.incomplete without non-prose commands (including reply_before_action truncated
+                    // after a leading progress narration line, whether mid-command or right on a newline) MUST NEVER
+                    // be misclassified as completed; release held inputs before retry/stop, cap consecutive no-progress
+                    // retries, finalize any streaming narration pill, and preserve late-arriving steering atomically.
                     if (outcome.IsIncomplete)
                     {
-                        if (step + 1 < maxSteps)
+                        void FinalizeIncompleteNarration(bool turnContinuing)
                         {
+                            if (latestStepProse is not null)
+                            {
+                                EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
+                                    text: latestStepProse,
+                                    isStreaming: false,
+                                    hasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                                    isTurnContinuing: turnContinuing,
+                                    activeFrame: activeFrame,
+                                    uncomposedBackdropJpeg: _captureCoordinator.LatestBackdropJpeg));
+                            }
+                            else if (discardedPartialProse is not null)
+                            {
+                                EmitSay(string.Empty);
+                            }
+                        }
+
+                        bool heldInputReleaseFailed = false;
+                        if (_desktop.HeldInputs.Count > 0)
+                        {
+                            await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                            lastKnownInputTick = _desktop.GetLastInputTick();
+                            heldInputReleaseFailed = _desktop.HeldInputs.Count > 0;
+                        }
+
+                        bool canRetryIncomplete = !heldInputReleaseFailed &&
+                                                  step + 1 < maxSteps &&
+                                                  ++consecutiveIncompleteProseSteps <= 2;
+
+                        if (canRetryIncomplete)
+                        {
+                            FinalizeIncompleteNarration(turnContinuing: true);
+                            if (IsSteeringYieldRequested())
+                            {
+                                consecutiveIncompleteProseSteps = 0;
+                                await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
+                                continue;
+                            }
+                            UpdateSnapshot(s => s with
+                            {
+                                State = AgentSessionState.Thinking,
+                                StatusText = "Continuing...",
+                                HeldInputs = _desktop.HeldInputs.ToArray()
+                            });
                             nextUserText = "[INCOMPLETE_RESPONSE] Your previous response was truncated before completing. Continue from the current screen.";
                             nextImages = [];
                             nextImagesAccessRevision = null;
@@ -3983,8 +4046,23 @@ public sealed partial class AgentSession : IDisposable
                             continue;
                         }
 
-                        if (_desktop.HeldInputs.Count > 0)
-                            await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                        bool yieldBeforeIncompleteStop;
+                        lock (_turnControlGate)
+                        {
+                            yieldBeforeIncompleteStop = !heldInputReleaseFailed &&
+                                                        (currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending);
+                            if (!yieldBeforeIncompleteStop)
+                                currentTurn.AcceptingSteering = false;
+                        }
+                        if (yieldBeforeIncompleteStop)
+                        {
+                            FinalizeIncompleteNarration(turnContinuing: true);
+                            consecutiveIncompleteProseSteps = 0;
+                            await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        FinalizeIncompleteNarration(turnContinuing: false);
                         return CompleteTurn(
                             currentTurn,
                             completed: false,
@@ -3992,7 +4070,7 @@ public sealed partial class AgentSession : IDisposable
                             finalSay: string.Empty,
                             stepsExecuted: stepsExecuted,
                             totalToolCalls: totalToolCalls,
-                            stopReason: "incomplete_response",
+                            stopReason: heldInputReleaseFailed ? "held_input_release_failed" : "incomplete_response",
                             totalCaptureMs: totalCaptureMs,
                             firstTtfbMs: firstTtfbMs,
                             totalToolExecMs: totalToolExecMs,
@@ -4016,7 +4094,7 @@ public sealed partial class AgentSession : IDisposable
 
                     string plainText = stepProseLines.Count > 0
                         ? string.Join("\n", stepProseLines)
-                        : outcome.IsIncomplete ? string.Empty : (outcome.FullText ?? string.Empty).Trim();
+                        : (outcome.FullText ?? string.Empty).Trim();
                     if (!string.IsNullOrEmpty(plainText))
                     {
                         EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
@@ -4046,6 +4124,7 @@ public sealed partial class AgentSession : IDisposable
                 }
 
                 // Execute parsed commands serially in FIFO order.
+                consecutiveIncompleteProseSteps = 0;
                 var executedCommands = new List<WireCommand>(parsedCommands.Count);
                 var lineResults = new List<WireLineResult>(parsedCommands.Count);
                 var batchSayLines = new List<string>();
@@ -7190,7 +7269,7 @@ public sealed partial class AgentSession : IDisposable
                 memorySnapshot: null,
                 userCustomInstructions: null,
                 includeVoiceAdmissionRules: false,
-                replyActionOrder: _options.ReplyActionOrder);
+                replyActionOrder: _replyActionOrder);
 
             string summaryUserPrompt =
                 $"{nextUserText}\n\n[BUDGET_EXHAUSTED] Maximum step budget ({maxSteps}) reached. Do NOT emit any desktop, screen, overlay, memory, or recall tools. Summarize what was done and what remains using only `say` and `done`.";

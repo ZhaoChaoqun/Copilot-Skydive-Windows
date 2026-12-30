@@ -775,11 +775,11 @@ public sealed class DesktopAgentHost : IDisposable
         session.DesktopControlEnabled = _desktopControlEnabled;
         session.OnVoiceSessionStarted();
 
-        _telemetry?.RecordEvent("voice_session_started", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+        _telemetry?.RecordEvent("voice_session_started", session.Snapshot.TurnId, new Dictionary<string, object?>
         {
             ["screen_access"] = _screenAccessEnabled,
             ["desktop_control"] = _desktopControlEnabled,
-            ["reply_action_order"] = (_model?.Options.ReplyActionOrder ?? SkydiveEnvConfig.ResolveReplyActionOrder()).ToWireValue()
+            ["reply_action_order"] = session.ReplyActionOrder.ToWireValue()
         });
 
         _audioMeterDispatchGate.Reset();
@@ -1574,13 +1574,15 @@ public sealed class DesktopAgentHost : IDisposable
             }
 
             _connection ??= AzureCliSignIn.Connect();
+            SpeakerAdmissionRuntimeMode speakerAdmissionMode = SkydiveEnvConfig.ResolveSpeakerAdmissionMode();
             if (_model is null)
             {
                 _model = new TerraResponsesClient(
                     _connection,
                     TerraClientOptions.FromEnvironment(
                         enableChaining: true,
-                        defaultReasoningEffort: "none"),
+                        defaultReasoningEffort: "none",
+                        includeVoiceAdmissionRules: speakerAdmissionMode == SpeakerAdmissionRuntimeMode.Active),
                     sink,
                     vfsMemory: _memory,
                     prewarmConnection: AzureCliSignIn.Connect(cachedOnly: true));
@@ -1594,6 +1596,14 @@ public sealed class DesktopAgentHost : IDisposable
                         predicted.DisplayPointsPerPixel,
                         _cursorSpeed);
                 }
+            }
+            else if (_model.Options.IncludeVoiceAdmissionRules)
+            {
+                speakerAdmissionMode = SpeakerAdmissionRuntimeMode.Active;
+            }
+            else if (speakerAdmissionMode == SpeakerAdmissionRuntimeMode.Active)
+            {
+                speakerAdmissionMode = SpeakerAdmissionRuntimeMode.Shadow;
             }
             if (_prewarmCoordinator is null)
             {
@@ -1675,7 +1685,7 @@ public sealed class DesktopAgentHost : IDisposable
                 connection: _connection,
                 telemetry: sink);
 
-            _session = new AgentSession(
+            var session = new AgentSession(
                 _model,
                 SkydiveWireProtocol.Default,
                 _desktop,
@@ -1696,7 +1706,7 @@ public sealed class DesktopAgentHost : IDisposable
                     PushToTalkEnabled = _voiceInteractionMode == VoiceInteractionMode.PushToTalk,
                     VoiceHoldEnabled = SkydiveEnvConfig.ResolveVoiceHoldEnabled(),
                     ReplyActionOrder = _model.Options.ReplyActionOrder,
-                    SpeakerAdmissionMode = SkydiveEnvConfig.ResolveSpeakerAdmissionMode(),
+                    SpeakerAdmissionMode = speakerAdmissionMode,
                     DualRailDiarizationEnabled = dualRailEnabled,
                     EnableAutoCaptureOnTurnStart = true
                 },
@@ -1710,18 +1720,10 @@ public sealed class DesktopAgentHost : IDisposable
                 dualRailDiarizationClient: _dualRailClient,
                 activeCallHintDetector: _activeCallHintDetector);
 
-            _session.MemoryStoreMutated += () => _memoryNotesController?.RefreshMemoryFromDisk();
-
-            _telemetry?.RecordEvent("session.start", 0, new Dictionary<string, object?>
-            {
-                ["backend"] = "terra_responses",
-                ["model"] = _model.Options.Model,
-                ["reply_action_order"] = _model.Options.ReplyActionOrder.ToWireValue()
-            });
-
-            _session.ScreenAccessEnabled = _screenAccessEnabled;
-            _session.DesktopControlEnabled = _desktopControlEnabled;
-            _session.SnapshotChanged += snap =>
+            session.MemoryStoreMutated += () => _memoryNotesController?.RefreshMemoryFromDisk();
+            session.ScreenAccessEnabled = _screenAccessEnabled;
+            session.DesktopControlEnabled = _desktopControlEnabled;
+            session.SnapshotChanged += snap =>
             {
                 // Ensure any open streaming narration capsule exits streaming mode (stopping its 60ms hover timer)
                 // when a turn ends via Error / Interrupted / Idle / Listening without finalizing the stream.
@@ -1733,9 +1735,9 @@ public sealed class DesktopAgentHost : IDisposable
                 var merged = snap with { VoiceActive = _voiceActive };
                 SnapshotChanged?.Invoke(merged);
             };
-            _session.TranscriptFeedback.Changed += feedback => TranscriptFeedbackChanged?.Invoke(feedback);
-            _session.NarrationUpdated += OnSessionNarrationUpdated;
-            _session.SayUpdated += text =>
+            session.TranscriptFeedback.Changed += feedback => TranscriptFeedbackChanged?.Invoke(feedback);
+            session.NarrationUpdated += OnSessionNarrationUpdated;
+            session.SayUpdated += text =>
             {
                 DispatchMessage(text);
                 if (!string.IsNullOrWhiteSpace(text))
@@ -1744,8 +1746,8 @@ public sealed class DesktopAgentHost : IDisposable
                     if (!string.Equals(trimmedSay, _lastStreamingProseText, StringComparison.Ordinal))
                     {
                         bool hasVisualOverlay = !string.IsNullOrWhiteSpace(_overlay?.DescribeVisibleOverlays());
-                        bool midTask = _session.Snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
-                        byte[]? backdrop = _session.LatestBackdropJpeg ?? _session.LatestCapturedFrame?.EffectiveBackdropJpeg;
+                        bool midTask = session.Snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
+                        byte[]? backdrop = session.LatestBackdropJpeg ?? session.LatestCapturedFrame?.EffectiveBackdropJpeg;
                         bool usesLightPill = BackdropContrastResolver.ResolveNarrationUsesLightPill(backdrop);
                         ShowNarration(trimmedSay, hasVisualAnswer: hasVisualOverlay, isMidTask: midTask, usesLightPill: usesLightPill, isStreaming: false);
                     }
@@ -1756,6 +1758,23 @@ public sealed class DesktopAgentHost : IDisposable
                     InterruptNarration(NarrationInterruptReason.NewTask);
                 }
             };
+
+            _session = session;
+
+            try
+            {
+                _telemetry?.RecordEvent("session.start", 0, new Dictionary<string, object?>
+                {
+                    ["backend"] = "terra_responses",
+                    ["model"] = _model.Options.Model,
+                    ["reply_action_order"] = _model.Options.ReplyActionOrder.ToWireValue()
+                });
+            }
+            catch
+            {
+                // Best-effort telemetry only; never leave session construction disrupted.
+            }
+
             return _session;
         }
     }
