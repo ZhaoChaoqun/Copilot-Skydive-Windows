@@ -4316,7 +4316,7 @@ public sealed partial class AgentSession : IDisposable
                         fallbackExpectedPid: keyboardTarget?.ProcessId ?? pendingSubmitTarget?.ProcessId,
                         fallbackExpectedWindowHandle: verifiedSearchTargetHwnd != 0
                             ? verifiedSearchTargetHwnd
-                            : (keyboardTarget?.WindowHandle ?? pendingSubmitTarget?.WindowHandle ?? 0),
+                            : (keyboardTarget?.WindowHandle ?? pendingSubmitTarget?.WindowHandle ?? observedWindow),
                         isVerifiedSearchTarget: verifiedSearchTargetHwnd != 0,
                         allowPendingSearchSelfHeal: revokedSearchRecoveryCandidate is not null).ConfigureAwait(false);
                     if (preStepInterrupted)

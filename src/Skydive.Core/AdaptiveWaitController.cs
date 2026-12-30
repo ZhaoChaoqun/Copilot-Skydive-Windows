@@ -1127,6 +1127,19 @@ public sealed class AdaptiveWaitController
             if (focusObs.RawFrontmost.Pid <= 0 ||
                 focusObs.Disposition is FocusDisposition.PassiveOverlay or FocusDisposition.Unknown)
             {
+                // Codex R2 P1: Without a concrete trusted original HWND (`probeHwnd != 0`), NEVER wait on
+                // PassiveOverlay/Unknown and accept an arbitrary window B as the rapid-press target!
+                if (probeHwnd == 0)
+                {
+                    return (new RapidPressBurstWatchdog.AbortDecision(
+                        RapidPressBurstAbortReason.ForegroundAppChanged,
+                        AbortedCount: 1 + queuedAhead,
+                        ExecutedInBurst: 0,
+                        Diagnostic: RapidPressBurstWatchdog.FormatDiagnostic(
+                            RapidPressBurstAbortReason.ForegroundAppChanged,
+                            1 + queuedAhead)), false);
+                }
+
                 // NEVER synthesize recoveryPid from live ActiveExternalProcessId (which could bind a newly popped
                 // IME/overlay!). Use ONLY trusted probePid/probeHwnd, and enforce sensitive-process rejection!
                 var (confirmed, finalObs) = await WaitForTransientOverlayClearIfNeededAsync(

@@ -418,9 +418,36 @@ internal static class V164FocusDispositionAndOverlayTests
                                                   string.Equals(r?.ToString(), "unconfirmed_target_ownership", StringComparison.Ordinal));
         }
 
+        // Case 6 (Codex R2 P1): First rapid `press right` with NO trusted original HWND (observedWindow == 0)
+        // under `Unknown -> ArbitraryWindowB` MUST fail closed immediately with ZERO keystrokes dispatched!
+        bool rapidPressNoTrustedHwndBlocked;
+        {
+            var desktop = new FocusTestDesktop
+            {
+                CurrentFocus = default, // observedWindow == 0!
+                ActiveExternalProcessIdValue = 0
+            };
+            int obsCalls = 0;
+            desktop.ObserveFocusOverride = (_, _) =>
+            {
+                obsCalls++;
+                if (obsCalls == 1)
+                    return new ForegroundFocusObservation(new FocusAppIdentity(0, string.Empty, string.Empty, 0), FocusDisposition.Unknown, new FocusOverlayEvidence(false), 0);
+                desktop.CurrentFocus = new LiveFocusIdentity(202, 0x2002, 1) with { KeyboardControl = new(2201, 202, 8) };
+                desktop.ActiveExternalProcessIdValue = 202;
+                return new ForegroundFocusObservation(new FocusAppIdentity(202, "ArbitraryB", "WndB", 0x2002), FocusDisposition.InteractiveOrSensitive, new FocusOverlayEvidence(true, true, true), 0x2002);
+            };
+            var model = new ScriptedModel(
+                (_, _) => Task.FromResult("press right\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop);
+            await session.SubmitTurnAsync("Rapid press right with no trusted HWND", fromVoice: false);
+            rapidPressNoTrustedHwndBlocked = obsCalls == 1 && !desktop.ExecutedTools.Contains("press");
+        }
+
         check(passiveRecoveredOk && childControlDriftStillBlocked && imeBlockedImmediately &&
-              physicalTakeoverAbortedWait && noTrustedHwndBlockedImmediately,
-            $"v1.64 #142: AgentSession keyboard preflight recovers after passive toast, blocks child-control drift, blocks IME, aborts on takeover, and refuses Unknown without trusted HWND (rec={passiveRecoveredOk}, child={childControlDriftStillBlocked}, ime={imeBlockedImmediately}, takeover={physicalTakeoverAbortedWait}, noHwnd={noTrustedHwndBlockedImmediately})");
+              physicalTakeoverAbortedWait && noTrustedHwndBlockedImmediately && rapidPressNoTrustedHwndBlocked,
+            $"v1.64 #142: AgentSession keyboard & rapid-press preflight enforces passive recovery, child-control drift, IME, takeover, and zero-dispatch on Unknown without trusted HWND (rec={passiveRecoveredOk}, child={childControlDriftStillBlocked}, ime={imeBlockedImmediately}, takeover={physicalTakeoverAbortedWait}, noHwnd={noTrustedHwndBlockedImmediately}, rapidNoHwnd={rapidPressNoTrustedHwndBlocked})");
     }
 
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, ITelemetrySink? telemetry = null) =>
