@@ -2,7 +2,7 @@
 
 [**迁移设计与上游差异**](docs/Skydive-Windows-Migration.md) · [macOS 原版同步基准 `v1.15` (PR #44–#53, `skydive_31` + TTFT-1..4)](https://github.com/ZhaoChaoqun/Copilot-Skydive)
 
-**Windows 11 原生全功能桌面视觉与语音 Agent（.NET 10 + WPF + WinRT/Win32）。** 启动时默认只显示屏幕顶部的纯悬浮晶体球 / 紧凑悬浮条（HUD）与系统托盘图标；支持从 `%LocalAppData%\CopilotSkydive\.env` 或工作区 `.env` 加载 `AZURE_OPENAI_ENDPOINT` 与全部 `SKYDIVE_*` 运行参数，云端推理（`gpt-4.1` Responses API）与流式语音转写（`azure-streaming-asr` Voice Live v1）默认复用本机 Azure CLI 的 Entra ID 登录凭据（亦支持可选 `AZURE_OPENAI_API_KEY`）。
+**Windows 11 原生全功能桌面视觉与语音 Agent（.NET 10 + WPF + WinRT/Win32）。** 启动时默认只显示屏幕顶部的纯悬浮晶体球 / 紧凑悬浮条（HUD）与系统托盘图标；配置遵循确定性 3 层优先级（进程环境变量 > `SKYDIVE_ENV_FILE` 或 `%LocalAppData%\CopilotSkydive\.env` > 程序同目录 `.env`，不再自动读取 `cwd/.env` 或 `../.env`；高层覆盖不同资源端点时自动清除低层继承 API 密钥以防跨资源拼接），云端推理（Responses API）与流式语音转写（Voice Live v1）默认复用本机 Microsoft Entra ID 登录凭据（亦支持可选 `AZURE_OPENAI_API_KEY`）。
 
 ---
 
@@ -156,7 +156,7 @@
 
 **语音续说**：开启投机推理时，正常补充后半句仍会丢弃不完整的推理结果、按完整语句重新处理，但不再累计触发 35 秒冷却。改口、否定和取消仍按修正处理。
 
-1. 需要 **Windows 11 24H2+**，并提前通过 `az login` 登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `.env` / `%LocalAppData%\CopilotSkydive\.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`）。
+1. 需要 **Windows 11 24H2+**，并提前登录有权访问目标 Azure AI Foundry / OpenAI 资源的 Microsoft Entra 账号（或在 `%LocalAppData%\CopilotSkydive\.env` / `SKYDIVE_ENV_FILE` / 程序同目录 `.env` 中配置 `AZURE_OPENAI_ENDPOINT`，详见 `.env.example`；工作目录 `cwd/.env` 与 `../.env` 不再自动加载）。
 2. 解压对应架构的自包含便携发布包（`dist\Copilot-Skydive-Windows-v1.56.0-win-arm64.zip` 或 `dist\Copilot-Skydive-Windows-v1.56.0-win-x64.zip`），直接运行 `Skydive.Windows.exe`。
 3. 常用操作：
    - 按 **`Ctrl+Alt+Space`** 或点击悬浮条麦克风开启全双工语音对话（支持随时开口打断）。

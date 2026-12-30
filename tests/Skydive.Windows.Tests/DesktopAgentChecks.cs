@@ -3861,6 +3861,20 @@ internal static class DesktopAgentChecks
                 "v1.52 #7: TrayController Mute/Pause Listening toggle tracks active & muted state cleanly");
         }
 
+        // v1.68 #179: TrayController exposes non-secret redacted endpoint host diagnostic (never raw URI/secret/placeholder).
+        {
+            using var trayHost = new TrayController(endpointHostOverride: "https://My-Prod.cognitiveservices.azure.com/openai/v1?api-key=secret");
+            using var trayPlaceholder = new TrayController(endpointHostOverride: "https://your-resource.openai.azure.com");
+            using var trayUserInfo = new TrayController(endpointHostOverride: "https://user:pass@my-prod.openai.azure.com");
+            using var trayUnset = new TrayController(endpointHostOverride: "");
+            Check(
+                trayHost.EndpointDiagnosticMenuTitleForTesting == "服务端点：my-prod.cognitiveservices.azure.com" &&
+                trayPlaceholder.EndpointDiagnosticMenuTitleForTesting == "服务端点：未配置" &&
+                trayUserInfo.EndpointDiagnosticMenuTitleForTesting == "服务端点：未配置" &&
+                trayUnset.EndpointDiagnosticMenuTitleForTesting == "服务端点：未配置",
+                $"v1.68 #179: TrayController shows redacted endpoint host or 未配置 without leaking URLs/secrets ({trayHost.EndpointDiagnosticMenuTitleForTesting})");
+        }
+
         // v1.52 R1 P1: VoiceForwardingGate atomic refresh guard rejects stale restart after emergency stop,
         // and main Blossom HUD displays TPM rate-limit retry countdown during Thinking and clears on resume.
         {

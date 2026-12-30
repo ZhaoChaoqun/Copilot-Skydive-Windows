@@ -389,8 +389,8 @@ public sealed class MemoryConsolidator : IDisposable
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _connection = connection;
         _telemetry = telemetry ?? NullTelemetrySink.Instance;
-        _endpointUri = endpointUri ?? AzureConnection.Responses;
-        _model = string.IsNullOrWhiteSpace(model) ? AzureConnection.ChatModel : model.Trim();
+        _endpointUri = endpointUri ?? _connection?.ResponsesUri ?? AzureConnection.Responses;
+        _model = string.IsNullOrWhiteSpace(model) ? (_connection?.EffectiveChatModel ?? AzureConnection.ChatModel) : model.Trim();
         IsEnabled = enabled;
         _cooldownSeconds = Math.Max(0.0, cooldownSeconds);
         _maxEntriesPerFile = Math.Max(1, maxEntriesPerFile);

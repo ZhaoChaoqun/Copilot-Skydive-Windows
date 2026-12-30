@@ -268,21 +268,26 @@ internal static class V115RoundtableHardeningTests
         // 2. BaseDir == CWD keeps CWD at highest precedence (AFTER parent(CWD))
         string tmp = Path.Combine(Path.GetTempPath(), $"skydive-envprec-{Guid.NewGuid():N}");
         string sub = Path.Combine(tmp, "app");
+        string localData = Path.Combine(tmp, "localdata");
+        string localSkydive = Path.Combine(localData, "CopilotSkydive");
         Directory.CreateDirectory(sub);
+        Directory.CreateDirectory(localSkydive);
         bool precOk;
         bool emptyOverrideOk;
         bool consolEnvOk;
         try
         {
+            // v1.68 #179 3-tier precedence: ProcessEnv > %LocalAppData%\CopilotSkydive\.env > AppBase\.env (cwd/.. excluded!)
             File.WriteAllText(Path.Combine(tmp, ".env"), "AZURE_OPENAI_ENDPOINT=https://parent-wrong.cognitiveservices.azure.com\nSKYDIVE_MEMORY_CONSOLIDATION=1\n");
-            File.WriteAllText(Path.Combine(sub, ".env"), "AZURE_OPENAI_ENDPOINT=https://cwd-right.cognitiveservices.azure.com\nAZURE_OPENAI_API_KEY=file-key\nSKYDIVE_MEMORY_CONSOLIDATION=0\n");
+            File.WriteAllText(Path.Combine(sub, ".env"), "AZURE_OPENAI_ENDPOINT=https://appbase-low.cognitiveservices.azure.com\nSKYDIVE_MEMORY_CONSOLIDATION=1\n");
+            File.WriteAllText(Path.Combine(localSkydive, ".env"), "AZURE_OPENAI_ENDPOINT=https://user-right.cognitiveservices.azure.com\nAZURE_OPENAI_API_KEY=file-key\nSKYDIVE_MEMORY_CONSOLIDATION=0\n");
 
             var paths = SkydiveEnvConfig.DefaultDotEnvSearchPaths(
-                localAppDataDir: Path.Combine(tmp, "localdata"),
+                localAppDataDir: localData,
                 baseDirectory: sub,
-                currentDirectory: sub);
+                currentDirectory: tmp);
             var reader = SkydiveEnvConfig.CreateReader(paths);
-            precOk = SkydiveEnvConfig.ResolveAzureEndpoint(reader) == "https://cwd-right.cognitiveservices.azure.com";
+            precOk = SkydiveEnvConfig.ResolveAzureEndpoint(reader) == "https://user-right.cognitiveservices.azure.com";
 
             // Empty process env var explicitly overrides non-empty .env API key (forces Entra ID fallback)
             var overrideReader = SkydiveEnvConfig.CreateReader(paths, key => key == "AZURE_OPENAI_API_KEY" ? "" : null);

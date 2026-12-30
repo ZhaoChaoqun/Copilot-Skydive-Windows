@@ -1763,12 +1763,14 @@ public sealed class DesktopAgentHost : IDisposable
 
             try
             {
-                _telemetry?.RecordEvent("session.start", 0, new Dictionary<string, object?>
+                if (_telemetry is not null)
                 {
-                    ["backend"] = "terra_responses",
-                    ["model"] = _model.Options.Model,
-                    ["reply_action_order"] = session.ReplyActionOrder.ToWireValue()
-                });
+                    SkydiveEnvConfig.RecordStartupConfigTelemetry(
+                        _telemetry,
+                        SkydiveEnvConfig.LoadCurrentSnapshot(),
+                        _model.Options.Model,
+                        session.ReplyActionOrder);
+                }
             }
             catch
             {

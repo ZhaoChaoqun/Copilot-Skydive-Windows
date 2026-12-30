@@ -131,19 +131,63 @@ if ([string]::IsNullOrWhiteSpace($sourceEnvFile)) {
 
 $config = Parse-DotEnvFile $sourceEnvFile
 
-# Apply optional env-var / parameter overrides (never echoing secrets)
+function Normalize-AzureResourceKey([string]$raw) {
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    $t = $raw.Trim()
+    if ($t.Contains('\')) { return $null }
+    if ($t -notmatch '://') { $t = "https://$t" }
+    try { $u = [Uri]$t } catch { return $null }
+    if ([string]::IsNullOrWhiteSpace($u.Host) -or $u.UserInfo.Length -gt 0) { return $null }
+    $scheme = $u.Scheme.ToLowerInvariant()
+    if ($scheme -eq 'wss') { $scheme = 'https' } elseif ($scheme -eq 'ws') { $scheme = 'http' }
+    $h = $u.IdnHost.ToLowerInvariant()
+    foreach ($suf in @('.cognitiveservices.azure.com', '.services.ai.azure.com', '.openai.azure.com')) {
+        if ($h.EndsWith($suf)) {
+            $prefix = $h.Substring(0, $h.Length - $suf.Length)
+            if ($prefix.Length -eq 0 -or $prefix.Contains('.') -or $prefix -eq 'your-resource') { return $null }
+            $h = "$prefix.openai.azure.com"
+            $portPart = if (($scheme -eq 'https' -and $u.Port -eq 443) -or ($scheme -eq 'http' -and $u.Port -eq 80)) { '' } else { ":$($u.Port)" }
+            return "$scheme://$h$portPart"
+        }
+    }
+    $portPart = if (($scheme -eq 'https' -and $u.Port -eq 443) -or ($scheme -eq 'http' -and $u.Port -eq 80)) { '' } else { ":$($u.Port)" }
+    return "$scheme://$h$portPart$($u.AbsolutePath.TrimEnd('/').ToLowerInvariant())"
+}
+
+$primaryBefore = Normalize-AzureResourceKey ([string]$config['AZURE_OPENAI_ENDPOINT'])
+$sttBefore = Normalize-AzureResourceKey $(if (-not [string]::IsNullOrWhiteSpace([string]$config['SKYDIVE_TRANSCRIPTION_URL'])) { [string]$config['SKYDIVE_TRANSCRIPTION_URL'] } else { [string]$config['AZURE_OPENAI_ENDPOINT'] })
+$decisionBefore = Normalize-AzureResourceKey $(if (-not [string]::IsNullOrWhiteSpace([string]$config['SKYDIVE_DECISION_ENDPOINT'])) { [string]$config['SKYDIVE_DECISION_ENDPOINT'] } else { [string]$config['AZURE_OPENAI_ENDPOINT'] })
+
+# Apply optional env-var / parameter overrides (never echoing secrets) and track explicit key overrides
+$overridePrimaryKey = $false
+$overrideSttKey = $false
 if (-not [string]::IsNullOrWhiteSpace($env:SKYDIVE_BUNDLE_ENDPOINT)) { $config['AZURE_OPENAI_ENDPOINT'] = $env:SKYDIVE_BUNDLE_ENDPOINT.Trim() }
 if (-not [string]::IsNullOrWhiteSpace($env:SKYDIVE_BUNDLE_TENANT_ID)) { $config['SKYDIVE_AZURE_TENANT_ID'] = $env:SKYDIVE_BUNDLE_TENANT_ID.Trim() }
-if (-not [string]::IsNullOrWhiteSpace($env:SKYDIVE_BUNDLE_API_KEY)) { $config['AZURE_OPENAI_API_KEY'] = $env:SKYDIVE_BUNDLE_API_KEY.Trim() }
+if (-not [string]::IsNullOrWhiteSpace($env:SKYDIVE_BUNDLE_API_KEY)) { $config['AZURE_OPENAI_API_KEY'] = $env:SKYDIVE_BUNDLE_API_KEY.Trim(); $overridePrimaryKey = $true }
 if (-not [string]::IsNullOrWhiteSpace($env:SKYDIVE_BUNDLE_TRANSCRIPTION_URL)) { $config['SKYDIVE_TRANSCRIPTION_URL'] = $env:SKYDIVE_BUNDLE_TRANSCRIPTION_URL.Trim() }
-if (-not [string]::IsNullOrWhiteSpace($env:SKYDIVE_BUNDLE_TRANSCRIPTION_API_KEY)) { $config['SKYDIVE_TRANSCRIPTION_API_KEY'] = $env:SKYDIVE_BUNDLE_TRANSCRIPTION_API_KEY.Trim() }
+if (-not [string]::IsNullOrWhiteSpace($env:SKYDIVE_BUNDLE_TRANSCRIPTION_API_KEY)) { $config['SKYDIVE_TRANSCRIPTION_API_KEY'] = $env:SKYDIVE_BUNDLE_TRANSCRIPTION_API_KEY.Trim(); $overrideSttKey = $true }
 if (-not [string]::IsNullOrWhiteSpace($Endpoint)) { $config['AZURE_OPENAI_ENDPOINT'] = $Endpoint.Trim() }
 if (-not [string]::IsNullOrWhiteSpace($TenantId)) { $config['SKYDIVE_AZURE_TENANT_ID'] = $TenantId.Trim() }
-if (-not [string]::IsNullOrWhiteSpace($ApiKey)) { $config['AZURE_OPENAI_API_KEY'] = $ApiKey.Trim() }
+if (-not [string]::IsNullOrWhiteSpace($ApiKey)) { $config['AZURE_OPENAI_API_KEY'] = $ApiKey.Trim(); $overridePrimaryKey = $true }
 if (-not [string]::IsNullOrWhiteSpace($TranscriptionUrl)) { $config['SKYDIVE_TRANSCRIPTION_URL'] = $TranscriptionUrl.Trim() }
-if (-not [string]::IsNullOrWhiteSpace($TranscriptionApiKey)) { $config['SKYDIVE_TRANSCRIPTION_API_KEY'] = $TranscriptionApiKey.Trim() }
+if (-not [string]::IsNullOrWhiteSpace($TranscriptionApiKey)) { $config['SKYDIVE_TRANSCRIPTION_API_KEY'] = $TranscriptionApiKey.Trim(); $overrideSttKey = $true }
 if (-not [string]::IsNullOrWhiteSpace($TerraModel)) { $config['SKYDIVE_TERRA_MODEL'] = $TerraModel.Trim() }
 if (-not [string]::IsNullOrWhiteSpace($TranscriptionModel)) { $config['SKYDIVE_TRANSCRIPTION_MODEL'] = $TranscriptionModel.Trim() }
+
+# Paired-credential anti-splicing at packaging time: never flatten a lower-layer key onto an overridden resource!
+$primaryAfter = Normalize-AzureResourceKey ([string]$config['AZURE_OPENAI_ENDPOINT'])
+$sttAfter = Normalize-AzureResourceKey $(if (-not [string]::IsNullOrWhiteSpace([string]$config['SKYDIVE_TRANSCRIPTION_URL'])) { [string]$config['SKYDIVE_TRANSCRIPTION_URL'] } else { [string]$config['AZURE_OPENAI_ENDPOINT'] })
+$decisionAfter = Normalize-AzureResourceKey $(if (-not [string]::IsNullOrWhiteSpace([string]$config['SKYDIVE_DECISION_ENDPOINT'])) { [string]$config['SKYDIVE_DECISION_ENDPOINT'] } else { [string]$config['AZURE_OPENAI_ENDPOINT'] })
+
+if ($primaryBefore -ne $primaryAfter -and -not $overridePrimaryKey) { $config.Remove('AZURE_OPENAI_API_KEY') }
+if ($sttBefore -ne $sttAfter -and -not $overrideSttKey) { $config.Remove('SKYDIVE_TRANSCRIPTION_API_KEY') }
+if ($decisionBefore -ne $decisionAfter) { $config.Remove('SKYDIVE_DECISION_API_KEY') }
+
+if ($EntraSso) {
+    $config.Remove('AZURE_OPENAI_API_KEY')
+    $config.Remove('SKYDIVE_TRANSCRIPTION_API_KEY')
+    $config.Remove('SKYDIVE_DECISION_API_KEY')
+}
 
 $hasEndpoint = $config.Contains('AZURE_OPENAI_ENDPOINT') -and -not [string]::IsNullOrWhiteSpace($config['AZURE_OPENAI_ENDPOINT'])
 $hasApiKey = $config.Contains('AZURE_OPENAI_API_KEY') -and -not [string]::IsNullOrWhiteSpace($config['AZURE_OPENAI_API_KEY'])

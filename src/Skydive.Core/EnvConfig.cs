@@ -63,9 +63,14 @@ public static class ReplyActionOrderExtensions
 /// </summary>
 public static class SkydiveEnvConfig
 {
+    public const string EnvFileEnvVar = "SKYDIVE_ENV_FILE";
+    public const string ResponsesEndpointEnvVar = "SKYDIVE_RESPONSES_ENDPOINT";
     public const string AzureEndpointEnvVar = "AZURE_OPENAI_ENDPOINT";
+    public const string AzureOpenAiBaseUrlEnvVar = "AZURE_OPENAI_BASE_URL";
     public const string AzureApiKeyEnvVar = "AZURE_OPENAI_API_KEY";
     public const string AzureTenantIdEnvVar = "SKYDIVE_AZURE_TENANT_ID";
+    public const string DecisionEndpointEnvVar = "SKYDIVE_DECISION_ENDPOINT";
+    public const string DecisionApiKeyEnvVar = "SKYDIVE_DECISION_API_KEY";
     public const string TerraModelEnvVar = "SKYDIVE_TERRA_MODEL";
     public const string TerraMaxOutputTokensEnvVar = "SKYDIVE_TERRA_MAX_OUTPUT_TOKENS";
     public const string ReplyActionOrderEnvVar = "SKYDIVE_REPLY_ACTION_ORDER";
@@ -158,30 +163,53 @@ public static class SkydiveEnvConfig
     /// <summary>Minimum interval (seconds) between bounded ASR stall-recovery reconnect attempts (PR #114).</summary>
     public const double DefaultAsrStallRecoveryCooldownSeconds = 10.0;
 
+    private static readonly string[] PrimaryEndpointKeys =
+    [
+        ResponsesEndpointEnvVar,
+        AzureEndpointEnvVar,
+        AzureOpenAiBaseUrlEnvVar
+    ];
+
+    private static readonly string[] PairedCredentialTrackedKeys =
+    [
+        ResponsesEndpointEnvVar,
+        AzureEndpointEnvVar,
+        AzureOpenAiBaseUrlEnvVar,
+        AzureApiKeyEnvVar,
+        DecisionEndpointEnvVar,
+        DecisionApiKeyEnvVar,
+        TranscriptionUrlEnvVar,
+        TranscriptionApiKeyEnvVar
+    ];
+
+    private sealed record CachedDotEnvLayer(string Label, IReadOnlyDictionary<string, string> Values);
+
     private static readonly object DotEnvGate = new();
-    private static IReadOnlyDictionary<string, string>? _cachedDotEnv;
+    private static IReadOnlyList<CachedDotEnvLayer>? _cachedDotEnvLayers;
+    private static string? _cachedExplicitEnvFileRaw;
+    private static bool _cachedUsedOverridePaths;
     private static IReadOnlyList<string>? _dotEnvSearchPathsOverride;
 
     /// <summary>
-    /// Returns the default <c>.env</c> search paths in low-to-high precedence order:
-    /// 1. <c>%LocalAppData%\CopilotSkydive\.env</c>
-    /// 2. <c>AppContext.BaseDirectory\.env</c>
-    /// 3. Parent of current working directory <c>.env</c>
-    /// 4. Current working directory <c>.env</c>
-    /// Process environment variables (<see cref="Environment.GetEnvironmentVariable(string)"/>) always take highest precedence.
+    /// Returns the deterministic 3-tier <c>.env</c> search paths in low-to-high precedence order (macOS PR #179):
+    /// 1. Optional bundled defaults: <c>AppContext.BaseDirectory\.env</c> (and <c>Environment.ProcessPath</c> dir when distinct)
+    /// 2. User runtime <c>.env</c>: <c>SKYDIVE_ENV_FILE</c> (when non-empty in process env), otherwise
+    ///    <c>%LocalAppData%\CopilotSkydive\.env</c>
+    /// Legacy <c>cwd\.env</c> and <c>..\.env</c> auto-loading are intentionally removed so running from a repo or
+    /// arbitrary working directory never silently hijacks endpoints or credentials.
+    /// Process environment variables (<see cref="Environment.GetEnvironmentVariable(string)"/>) always form Tier 3 (highest).
     /// </summary>
     public static IReadOnlyList<string> DefaultDotEnvSearchPaths(
         string? localAppDataDir = null,
         string? baseDirectory = null,
-        string? currentDirectory = null)
+        string? currentDirectory = null,
+        string? explicitEnvFile = null,
+        Func<string, string?>? processEnvReader = null)
     {
-        var paths = new List<string>(4);
-        string localAppData = string.IsNullOrWhiteSpace(localAppDataDir)
-            ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-            : localAppDataDir;
-        if (!string.IsNullOrWhiteSpace(localAppData))
-            AddUniquePath(paths, Path.Combine(localAppData, "CopilotSkydive", ".env"));
+        _ = currentDirectory; // Legacy cwd/.env & ../.env auto-loading retired (macOS PR #179).
+        var paths = new List<string>(3);
 
+        // Tier 1 (lowest fallback): bundled defaults next to the app binary.
         string baseDir = string.IsNullOrWhiteSpace(baseDirectory) ? AppContext.BaseDirectory : baseDirectory;
         if (!string.IsNullOrWhiteSpace(baseDir))
             AddUniquePath(paths, Path.Combine(baseDir, ".env"));
@@ -193,34 +221,216 @@ public static class SkydiveEnvConfig
                 AddUniquePath(paths, Path.Combine(processDir, ".env"));
         }
 
-        string cwd = string.IsNullOrWhiteSpace(currentDirectory) ? Environment.CurrentDirectory : currentDirectory;
-        if (!string.IsNullOrWhiteSpace(cwd))
+        // Tier 2 (user runtime override): SKYDIVE_ENV_FILE when non-empty in process env, else %LocalAppData%\CopilotSkydive\.env.
+        string? resolvedExplicit = ResolveExplicitEnvFilePath(explicitEnvFile, processEnvReader);
+        if (!string.IsNullOrWhiteSpace(resolvedExplicit))
         {
-            string? parent = Directory.GetParent(cwd)?.FullName;
-            if (!string.IsNullOrWhiteSpace(parent))
-                AddUniquePath(paths, Path.Combine(parent, ".env"));
-            AddUniquePath(paths, Path.Combine(cwd, ".env"));
+            AddUniquePath(paths, resolvedExplicit);
+        }
+        else
+        {
+            string localAppData = string.IsNullOrWhiteSpace(localAppDataDir)
+                ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+                : localAppDataDir;
+            if (!string.IsNullOrWhiteSpace(localAppData))
+                AddUniquePath(paths, Path.Combine(localAppData, "CopilotSkydive", ".env"));
         }
 
         return paths;
     }
 
+    private static string? ResolveExplicitEnvFilePath(string? explicitEnvFile, Func<string, string?>? processEnvReader)
+    {
+        string? raw = !string.IsNullOrWhiteSpace(explicitEnvFile)
+            ? explicitEnvFile
+            : (processEnvReader is not null ? processEnvReader(EnvFileEnvVar) : Environment.GetEnvironmentVariable(EnvFileEnvVar));
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        string trimmed = raw.Trim();
+        if (trimmed.StartsWith("~/", StringComparison.Ordinal) || trimmed.StartsWith("~\\", StringComparison.Ordinal))
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrWhiteSpace(home))
+                trimmed = Path.Combine(home, trimmed[2..]);
+        }
+        else if (trimmed == "~")
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrWhiteSpace(home))
+                trimmed = home;
+        }
+        return Environment.ExpandEnvironmentVariables(trimmed);
+    }
+
+    private static string? TryNormalizeFullPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return null;
+        try { return Path.GetFullPath(path); }
+        catch { return null; }
+    }
+
     private static void AddUniquePath(List<string> list, string candidate)
     {
-        try
+        string? full = TryNormalizeFullPath(candidate);
+        if (full is null)
+            return;
+        for (int i = list.Count - 1; i >= 0; i--)
         {
-            string full = Path.GetFullPath(candidate);
-            for (int i = list.Count - 1; i >= 0; i--)
+            if (string.Equals(list[i], full, StringComparison.OrdinalIgnoreCase))
+                list.RemoveAt(i);
+        }
+        list.Add(full);
+    }
+
+    private static List<(string Path, string Label)> LabelSearchPaths(
+        IEnumerable<string> paths,
+        string? localAppDataDir = null,
+        string? baseDirectory = null,
+        string? explicitEnvFile = null,
+        Func<string, string?>? processEnvReader = null)
+    {
+        string? explicitNorm = TryNormalizeFullPath(ResolveExplicitEnvFilePath(explicitEnvFile, processEnvReader));
+        string localRoot = string.IsNullOrWhiteSpace(localAppDataDir)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+            : localAppDataDir;
+        string? localNorm = string.IsNullOrWhiteSpace(localRoot)
+            ? null
+            : TryNormalizeFullPath(Path.Combine(localRoot, "CopilotSkydive", ".env"));
+        string baseRoot = string.IsNullOrWhiteSpace(baseDirectory) ? AppContext.BaseDirectory : baseDirectory;
+        string? baseNorm = string.IsNullOrWhiteSpace(baseRoot) ? null : TryNormalizeFullPath(Path.Combine(baseRoot, ".env"));
+        string? procNorm = string.IsNullOrWhiteSpace(baseDirectory) &&
+                           Path.GetDirectoryName(Environment.ProcessPath) is { Length: > 0 } pDir
+            ? TryNormalizeFullPath(Path.Combine(pDir, ".env"))
+            : null;
+
+        var dedup = new List<string>();
+        foreach (string p in paths)
+        {
+            if (!string.IsNullOrWhiteSpace(p))
+                AddUniquePath(dedup, p);
+        }
+
+        var result = new List<(string Path, string Label)>(dedup.Count);
+        int customIndex = 0;
+        foreach (string full in dedup)
+        {
+            string label;
+            if (explicitNorm is not null && string.Equals(full, explicitNorm, StringComparison.OrdinalIgnoreCase))
+                label = "explicit_env_file";
+            else if (localNorm is not null && string.Equals(full, localNorm, StringComparison.OrdinalIgnoreCase))
+                label = "local_appdata_dotenv";
+            else if ((baseNorm is not null && string.Equals(full, baseNorm, StringComparison.OrdinalIgnoreCase)) ||
+                     (procNorm is not null && string.Equals(full, procNorm, StringComparison.OrdinalIgnoreCase)))
+                label = "app_base_dotenv";
+            else
+                label = $"custom_dotenv_{customIndex++}";
+            result.Add((full, label));
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Canonical resource identity key for paired-credential anti-splicing (macOS PR #179):
+    /// normalizes <c>wss</c>/<c>https</c> -> <c>https</c>, <c>ws</c>/<c>http</c> -> <c>http</c>, host casing,
+    /// default ports, and Azure AI/OpenAI suffixes (<c>.cognitiveservices.azure.com</c>, <c>.services.ai.azure.com</c>,
+    /// <c>.openai.azure.com</c>) onto a single resource host while preserving non-default ports, rejecting userinfo,
+    /// control characters, backslashes, and placeholder <c>your-resource</c> hosts.
+    /// Returns <see langword="null"/> when empty or untrusted/malformed.
+    /// </summary>
+    public static string? NormalizeEndpointComparisonKey(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        string trimmed = raw.Trim();
+        if (trimmed.Contains('\\') || trimmed.Any(char.IsControl))
+            return null;
+
+        string withScheme = trimmed.Contains("://", StringComparison.Ordinal) ? trimmed : "https://" + trimmed;
+        if (!Uri.TryCreate(withScheme, UriKind.Absolute, out Uri? uri) ||
+            string.IsNullOrWhiteSpace(uri.Host) ||
+            uri.UserInfo.Length > 0)
+        {
+            return null;
+        }
+
+        string rawScheme = uri.Scheme.ToLowerInvariant();
+        string scheme = rawScheme switch
+        {
+            "https" or "wss" => "https",
+            "http" or "ws" => "http",
+            _ => rawScheme
+        };
+
+        string host = uri.IdnHost.ToLowerInvariant();
+        bool isAzureResourceHost = false;
+        string normalizedHost = host;
+        ReadOnlySpan<string> azureSuffixes =
+        [
+            ".cognitiveservices.azure.com",
+            ".services.ai.azure.com",
+            ".openai.azure.com"
+        ];
+        foreach (string suffix in azureSuffixes)
+        {
+            if (host.EndsWith(suffix, StringComparison.Ordinal))
             {
-                if (string.Equals(list[i], full, StringComparison.OrdinalIgnoreCase))
-                    list.RemoveAt(i);
+                string prefix = host[..^suffix.Length];
+                if (prefix.Length == 0 || prefix.Contains('.') ||
+                    string.Equals(prefix, AzureConnection.DefaultResource, StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+                normalizedHost = prefix + ".openai.azure.com";
+                isAzureResourceHost = true;
+                break;
             }
-            list.Add(full);
         }
-        catch
+
+        bool isDefaultPort = (scheme == "https" && (uri.Port == 443 || uri.Port <= 0)) ||
+                             (scheme == "http" && (uri.Port == 80 || uri.Port <= 0));
+        string portPart = isDefaultPort ? string.Empty : $":{uri.Port}";
+
+        if (isAzureResourceHost)
+            return $"{scheme}://{normalizedHost}{portPart}";
+
+        string path = uri.AbsolutePath ?? string.Empty;
+        while (path.Length > 1 && path.EndsWith('/'))
+            path = path[..^1];
+        if (path == "/")
+            path = string.Empty;
+        return $"{scheme}://{normalizedHost}{portPart}{path.ToLowerInvariant()}";
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> only when both endpoints normalize to the exact same non-null resource identity.
+    /// </summary>
+    public static bool AreSameNormalizedResource(string? leftEndpoint, string? rightEndpoint)
+    {
+        string? leftKey = NormalizeEndpointComparisonKey(leftEndpoint);
+        string? rightKey = NormalizeEndpointComparisonKey(rightEndpoint);
+        return leftKey is not null && rightKey is not null &&
+               string.Equals(leftKey, rightKey, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Extracts a redacted lowercase host-only display label from an endpoint string (stripping scheme, path, query,
+    /// and rejecting userinfo / malformed / placeholder <c>your-resource</c> values).
+    /// </summary>
+    public static string? TryExtractRedactedEndpointHost(string? raw)
+    {
+        if (NormalizeEndpointComparisonKey(raw) is null || string.IsNullOrWhiteSpace(raw))
+            return null;
+        string trimmed = raw.Trim();
+        string withScheme = trimmed.Contains("://", StringComparison.Ordinal) ? trimmed : "https://" + trimmed;
+        if (!Uri.TryCreate(withScheme, UriKind.Absolute, out Uri? uri) ||
+            string.IsNullOrWhiteSpace(uri.Host) ||
+            uri.UserInfo.Length > 0)
         {
-            // Ignore malformed path segments.
+            return null;
         }
+        return uri.IdnHost.ToLowerInvariant();
     }
 
     /// <summary>
@@ -321,54 +531,370 @@ public static class SkydiveEnvConfig
     }
 
     /// <summary>
-    /// Loads and merges <c>.env</c> files from <paramref name="searchPaths"/> in low-to-high precedence order
-    /// (later files override earlier files; unreadable or missing files are skipped cleanly).
+    /// Non-secret record of a `.env` key shadowed by a higher-priority `.env` layer or `process_env` (macOS PR #179).
+    /// Contains ONLY key names and redacted source labels — never secret values or filesystem paths.
     /// </summary>
-    public static Dictionary<string, string> LoadDotEnvValues(IEnumerable<string>? searchPaths = null)
+    public sealed record EnvConfigOverrideConflict(
+        string Key,
+        string WinningSource,
+        IReadOnlyList<string> OverriddenSources);
+
+    /// <summary>
+    /// Immutable runtime configuration snapshot built by the unified 3-tier merger (macOS PR #179):
+    /// carries effective values, redacted per-key provenance labels, override conflicts, cleared inherited
+    /// API key names (paired-credential anti-splicing), and redacted startup endpoint diagnostics.
+    /// </summary>
+    public sealed class EnvConfigSnapshot
+    {
+        private readonly Func<string, string?>? _untrackedProcessEnvFallback;
+        private readonly HashSet<string> _explicitlyMaskedOrClearedKeys;
+
+        internal EnvConfigSnapshot(
+            IReadOnlyDictionary<string, string> values,
+            IReadOnlyDictionary<string, string> sources,
+            IReadOnlyList<EnvConfigOverrideConflict> overrideConflicts,
+            IReadOnlyList<string> clearedInheritedKeys,
+            string? resolvedEndpointHost,
+            string? resolvedEndpointSource,
+            HashSet<string>? explicitlyMaskedOrClearedKeys = null,
+            Func<string, string?>? untrackedProcessEnvFallback = null)
+        {
+            Values = values;
+            Sources = sources;
+            OverrideConflicts = overrideConflicts;
+            ClearedInheritedKeys = clearedInheritedKeys;
+            ResolvedEndpointHost = resolvedEndpointHost;
+            ResolvedEndpointSource = resolvedEndpointSource;
+            _explicitlyMaskedOrClearedKeys = explicitlyMaskedOrClearedKeys ?? new HashSet<string>(StringComparer.Ordinal);
+            _untrackedProcessEnvFallback = untrackedProcessEnvFallback;
+        }
+
+        public IReadOnlyDictionary<string, string> Values { get; }
+        public IReadOnlyDictionary<string, string> Sources { get; }
+        public IReadOnlyList<EnvConfigOverrideConflict> OverrideConflicts { get; }
+        public IReadOnlyList<string> ClearedInheritedKeys { get; }
+        public string? ResolvedEndpointHost { get; }
+        public string? ResolvedEndpointSource { get; }
+
+        public string? GetValue(string key)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+                return null;
+            if (Values.TryGetValue(key, out string? val) && !string.IsNullOrEmpty(val))
+                return val;
+            if (_explicitlyMaskedOrClearedKeys.Contains(key))
+                return null;
+            if (_untrackedProcessEnvFallback is not null)
+            {
+                string? fallback = _untrackedProcessEnvFallback(key);
+                if (!string.IsNullOrEmpty(fallback))
+                    return fallback;
+            }
+            return null;
+        }
+
+        public string? GetSource(string key)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+                return null;
+            if (Sources.TryGetValue(key, out string? label) && Values.ContainsKey(key))
+                return label;
+            if (!_explicitlyMaskedOrClearedKeys.Contains(key) &&
+                _untrackedProcessEnvFallback is not null &&
+                !string.IsNullOrEmpty(_untrackedProcessEnvFallback(key)))
+                return "process_env";
+            return null;
+        }
+
+        public Func<string, string?> AsReader() => GetValue;
+    }
+
+    private static string? FirstNonEmptyIn(IReadOnlyDictionary<string, string> map, ReadOnlySpan<string> keys, out string? winningKey)
+    {
+        foreach (string key in keys)
+        {
+            if (map.TryGetValue(key, out string? val) && !string.IsNullOrWhiteSpace(val))
+            {
+                winningKey = key;
+                return val.Trim();
+            }
+        }
+        winningKey = null;
+        return null;
+    }
+
+    private static string? EffectivePrimaryEndpointRaw(IReadOnlyDictionary<string, string> map, out string? winningKey) =>
+        FirstNonEmptyIn(map, PrimaryEndpointKeys, out winningKey);
+
+    private static string? EffectiveDecisionEndpointRaw(IReadOnlyDictionary<string, string> map)
+    {
+        if (map.TryGetValue(DecisionEndpointEnvVar, out string? explicitDecision) && !string.IsNullOrWhiteSpace(explicitDecision))
+            return explicitDecision.Trim();
+        return EffectivePrimaryEndpointRaw(map, out _);
+    }
+
+    private static string? EffectiveTranscriptionEndpointRaw(IReadOnlyDictionary<string, string> map)
+    {
+        if (map.TryGetValue(TranscriptionUrlEnvVar, out string? explicitStt) && !string.IsNullOrWhiteSpace(explicitStt))
+            return explicitStt.Trim();
+        return EffectivePrimaryEndpointRaw(map, out _);
+    }
+
+    private static bool LayerSetsNonEmptyPrimaryEndpoint(IReadOnlyDictionary<string, string> layer)
+    {
+        foreach (string key in PrimaryEndpointKeys)
+        {
+            if (layer.TryGetValue(key, out string? val) && !string.IsNullOrWhiteSpace(val))
+                return true;
+        }
+        return false;
+    }
+
+    private static EnvConfigSnapshot MergeLayers(
+        IReadOnlyList<CachedDotEnvLayer> dotEnvLayers,
+        IReadOnlyDictionary<string, string>? processEnvValues,
+        Func<string, string?>? untrackedProcessEnvFallback = null)
     {
         var merged = new Dictionary<string, string>(StringComparer.Ordinal);
-        IEnumerable<string> paths = searchPaths ?? DefaultDotEnvSearchPaths();
-        foreach (string path in paths)
+        var keySources = new Dictionary<string, string>(StringComparer.Ordinal);
+        var dotEnvDefiningSources = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var clearedKeySet = new HashSet<string>(StringComparer.Ordinal);
+        var maskedOrClearedKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        void ClearInheritedApiKeyIfNeeded(string apiKeyName, IReadOnlyDictionary<string, string> layerValues, string label)
         {
-            if (string.IsNullOrWhiteSpace(path))
+            bool layerProvidesNonEmptyKey = layerValues.TryGetValue(apiKeyName, out string? lv) && !string.IsNullOrWhiteSpace(lv);
+            if (!layerProvidesNonEmptyKey &&
+                merged.TryGetValue(apiKeyName, out string? existingKey) &&
+                !string.IsNullOrWhiteSpace(existingKey) &&
+                (!keySources.TryGetValue(apiKeyName, out string? existingSrc) || !string.Equals(existingSrc, label, StringComparison.Ordinal)))
+            {
+                merged.Remove(apiKeyName);
+                keySources.Remove(apiKeyName);
+                clearedKeySet.Add(apiKeyName);
+                maskedOrClearedKeys.Add(apiKeyName);
+            }
+        }
+
+        void ApplyLayer(IReadOnlyDictionary<string, string> layerValues, string label, bool isDotEnv)
+        {
+            if (layerValues.Count == 0)
+                return;
+
+            string? primaryBefore = NormalizeEndpointComparisonKey(EffectivePrimaryEndpointRaw(merged, out _));
+            string? decisionBefore = NormalizeEndpointComparisonKey(EffectiveDecisionEndpointRaw(merged));
+            string? transcriptionBefore = NormalizeEndpointComparisonKey(EffectiveTranscriptionEndpointRaw(merged));
+
+            bool setsPrimaryAlias = LayerSetsNonEmptyPrimaryEndpoint(layerValues);
+            var preview = new Dictionary<string, string>(merged, StringComparer.Ordinal);
+            if (setsPrimaryAlias)
+            {
+                foreach (string alias in PrimaryEndpointKeys)
+                {
+                    if (!layerValues.ContainsKey(alias) &&
+                        keySources.TryGetValue(alias, out string? aliasSrc) &&
+                        !string.Equals(aliasSrc, label, StringComparison.Ordinal))
+                    {
+                        preview.Remove(alias);
+                    }
+                }
+            }
+            foreach (var kv in layerValues)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Value))
+                    preview.Remove(kv.Key);
+                else
+                    preview[kv.Key] = kv.Value;
+            }
+
+            string? primaryAfter = NormalizeEndpointComparisonKey(EffectivePrimaryEndpointRaw(preview, out _));
+            string? decisionAfter = NormalizeEndpointComparisonKey(EffectiveDecisionEndpointRaw(preview));
+            string? transcriptionAfter = NormalizeEndpointComparisonKey(EffectiveTranscriptionEndpointRaw(preview));
+
+            if (!string.Equals(primaryBefore, primaryAfter, StringComparison.Ordinal))
+                ClearInheritedApiKeyIfNeeded(AzureApiKeyEnvVar, layerValues, label);
+            if (!string.Equals(decisionBefore, decisionAfter, StringComparison.Ordinal))
+                ClearInheritedApiKeyIfNeeded(DecisionApiKeyEnvVar, layerValues, label);
+            if (!string.Equals(transcriptionBefore, transcriptionAfter, StringComparison.Ordinal))
+                ClearInheritedApiKeyIfNeeded(TranscriptionApiKeyEnvVar, layerValues, label);
+
+            if (setsPrimaryAlias)
+            {
+                foreach (string alias in PrimaryEndpointKeys)
+                {
+                    if (!layerValues.ContainsKey(alias) &&
+                        keySources.TryGetValue(alias, out string? aliasSrc) &&
+                        !string.Equals(aliasSrc, label, StringComparison.Ordinal))
+                    {
+                        merged.Remove(alias);
+                        keySources.Remove(alias);
+                        maskedOrClearedKeys.Add(alias);
+                    }
+                }
+            }
+
+            foreach (var kv in layerValues)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Value))
+                {
+                    merged.Remove(kv.Key);
+                    keySources.Remove(kv.Key);
+                    maskedOrClearedKeys.Add(kv.Key);
+                }
+                else
+                {
+                    merged[kv.Key] = kv.Value;
+                    keySources[kv.Key] = label;
+                    clearedKeySet.Remove(kv.Key);
+                    maskedOrClearedKeys.Remove(kv.Key);
+                    if (isDotEnv)
+                    {
+                        if (!dotEnvDefiningSources.TryGetValue(kv.Key, out var list))
+                            dotEnvDefiningSources[kv.Key] = list = [];
+                        list.Add(label);
+                    }
+                }
+            }
+        }
+
+        foreach (var layer in dotEnvLayers)
+            ApplyLayer(layer.Values, layer.Label, isDotEnv: true);
+
+        if (processEnvValues is not null && processEnvValues.Count > 0)
+            ApplyLayer(processEnvValues, "process_env", isDotEnv: false);
+
+        var conflicts = new List<EnvConfigOverrideConflict>();
+        foreach (var (key, dotEnvSourcesAsc) in dotEnvDefiningSources)
+        {
+            if (!keySources.TryGetValue(key, out string? winner))
                 continue;
+            List<string>? overridden = null;
+            if (string.Equals(winner, "process_env", StringComparison.Ordinal))
+            {
+                overridden = new List<string>(dotEnvSourcesAsc.Count);
+                for (int i = dotEnvSourcesAsc.Count - 1; i >= 0; i--)
+                    overridden.Add(dotEnvSourcesAsc[i]);
+            }
+            else if (dotEnvSourcesAsc.Count > 1)
+            {
+                overridden = new List<string>(dotEnvSourcesAsc.Count - 1);
+                for (int i = dotEnvSourcesAsc.Count - 2; i >= 0; i--)
+                    overridden.Add(dotEnvSourcesAsc[i]);
+            }
+
+            if (overridden is { Count: > 0 })
+                conflicts.Add(new EnvConfigOverrideConflict(key, winner, overridden));
+        }
+        conflicts.Sort(static (a, b) => string.Compare(a.Key, b.Key, StringComparison.Ordinal));
+
+        var clearedSorted = clearedKeySet.OrderBy(static k => k, StringComparer.Ordinal).ToArray();
+        string? primaryRaw = EffectivePrimaryEndpointRaw(merged, out string? winningPrimaryKey);
+        string? endpointHost = TryExtractRedactedEndpointHost(primaryRaw);
+        string? endpointSource = endpointHost is not null && winningPrimaryKey is not null &&
+                                 keySources.TryGetValue(winningPrimaryKey, out string? epSrc)
+            ? epSrc
+            : null;
+
+        return new EnvConfigSnapshot(
+            merged,
+            keySources,
+            conflicts,
+            clearedSorted,
+            endpointHost,
+            endpointSource,
+            maskedOrClearedKeys,
+            untrackedProcessEnvFallback);
+    }
+
+    private static List<CachedDotEnvLayer> ReadDotEnvLayers(
+        IEnumerable<string> paths,
+        string? localAppDataDir = null,
+        string? baseDirectory = null,
+        string? explicitEnvFile = null,
+        Func<string, string?>? processEnvReader = null)
+    {
+        var labeled = LabelSearchPaths(paths, localAppDataDir, baseDirectory, explicitEnvFile, processEnvReader);
+        var layers = new List<CachedDotEnvLayer>(labeled.Count);
+        foreach (var (path, label) in labeled)
+        {
             try
             {
                 if (!File.Exists(path))
                     continue;
                 string content = File.ReadAllText(path, Encoding.UTF8);
-                foreach (var kv in ParseDotEnv(content))
-                    merged[kv.Key] = kv.Value;
+                var parsed = ParseDotEnv(content);
+                if (parsed.Count > 0)
+                    layers.Add(new CachedDotEnvLayer(label, parsed));
             }
             catch
             {
                 // Ignore unreadable .env files safely.
             }
         }
-        return merged;
+        return layers;
+    }
+
+    /// <summary>
+    /// Loads and merges <c>.env</c> files from <paramref name="searchPaths"/> in low-to-high precedence order
+    /// using the unified 3-tier anti-splicing merger (later files override earlier files; unreadable/missing skipped).
+    /// </summary>
+    public static Dictionary<string, string> LoadDotEnvValues(IEnumerable<string>? searchPaths = null)
+    {
+        var snapshot = LoadSnapshot(searchPaths: searchPaths, processEnvValues: null);
+        return new Dictionary<string, string>(snapshot.Values, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Loads an immutable 3-tier <see cref="EnvConfigSnapshot"/> with paired-credential anti-splicing,
+    /// non-secret key provenance, override conflicts, and redacted endpoint diagnostics (macOS PR #179).
+    /// </summary>
+    public static EnvConfigSnapshot LoadSnapshot(
+        IEnumerable<string>? searchPaths = null,
+        IReadOnlyDictionary<string, string>? processEnvValues = null,
+        string? localAppDataDir = null,
+        string? baseDirectory = null,
+        string? explicitEnvFile = null)
+    {
+        Func<string, string?>? envLookup = processEnvValues is not null
+            ? k => processEnvValues.TryGetValue(k, out string? v) ? v : null
+            : null;
+        IEnumerable<string> resolvedPaths = searchPaths ??
+            DefaultDotEnvSearchPaths(
+                localAppDataDir: localAppDataDir,
+                baseDirectory: baseDirectory,
+                explicitEnvFile: explicitEnvFile,
+                processEnvReader: envLookup);
+        var dotEnvLayers = ReadDotEnvLayers(resolvedPaths, localAppDataDir, baseDirectory, explicitEnvFile, envLookup);
+        return MergeLayers(dotEnvLayers, processEnvValues);
     }
 
     /// <summary>
     /// Creates a deterministic environment reader that layers <paramref name="searchPaths"/> (low-to-high)
-    /// beneath <paramref name="processEnvReader"/> (highest precedence).
+    /// beneath <paramref name="processEnvReader"/> (highest precedence) via the unified anti-splicing merger.
     /// </summary>
     public static Func<string, string?> CreateReader(
         IEnumerable<string> searchPaths,
         Func<string, string?>? processEnvReader = null)
     {
-        var dotEnv = LoadDotEnvValues(searchPaths);
-        return key =>
+        var dotEnvLayers = ReadDotEnvLayers(searchPaths, processEnvReader: processEnvReader);
+        Dictionary<string, string>? procValues = null;
+        if (processEnvReader is not null)
         {
-            if (processEnvReader is not null)
+            var probeKeys = new HashSet<string>(PairedCredentialTrackedKeys, StringComparer.Ordinal);
+            foreach (var layer in dotEnvLayers)
             {
-                string? procVal = processEnvReader(key);
-                if (procVal is not null)
-                    return procVal.Length == 0 ? null : procVal;
+                foreach (string k in layer.Values.Keys)
+                    probeKeys.Add(k);
             }
-            return dotEnv.TryGetValue(key, out string? fileVal) && !string.IsNullOrEmpty(fileVal)
-                ? fileVal
-                : null;
-        };
+            procValues = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (string k in probeKeys)
+            {
+                string? val = processEnvReader(k);
+                if (val is not null)
+                    procValues[k] = val;
+            }
+        }
+        return MergeLayers(dotEnvLayers, procValues, untrackedProcessEnvFallback: processEnvReader).AsReader();
     }
 
     internal static void SetDotEnvSearchPathsForTesting(IReadOnlyList<string>? paths)
@@ -376,56 +902,180 @@ public static class SkydiveEnvConfig
         lock (DotEnvGate)
         {
             _dotEnvSearchPathsOverride = paths;
-            _cachedDotEnv = null;
+            _cachedDotEnvLayers = null;
+            _cachedExplicitEnvFileRaw = null;
+            _cachedUsedOverridePaths = false;
         }
     }
 
     internal static void ReloadDotEnvCache()
     {
         lock (DotEnvGate)
-            _cachedDotEnv = null;
+        {
+            _cachedDotEnvLayers = null;
+            _cachedExplicitEnvFileRaw = null;
+            _cachedUsedOverridePaths = false;
+        }
+    }
+
+    private static IReadOnlyList<CachedDotEnvLayer> GetCachedDotEnvLayers()
+    {
+        string? liveExplicitEnvFile = Environment.GetEnvironmentVariable(EnvFileEnvVar);
+        lock (DotEnvGate)
+        {
+            bool hasOverride = _dotEnvSearchPathsOverride is not null;
+            if (_cachedDotEnvLayers is not null &&
+                _cachedUsedOverridePaths == hasOverride &&
+                (hasOverride || string.Equals(_cachedExplicitEnvFileRaw, liveExplicitEnvFile, StringComparison.Ordinal)))
+            {
+                return _cachedDotEnvLayers;
+            }
+
+            if (hasOverride)
+            {
+                _cachedDotEnvLayers = ReadDotEnvLayers(_dotEnvSearchPathsOverride!);
+                _cachedExplicitEnvFileRaw = null;
+                _cachedUsedOverridePaths = true;
+            }
+            else if (TelemetryLogger.IsRunningUnderTestHarness)
+            {
+                _cachedDotEnvLayers = Array.Empty<CachedDotEnvLayer>();
+                _cachedExplicitEnvFileRaw = liveExplicitEnvFile;
+                _cachedUsedOverridePaths = false;
+            }
+            else
+            {
+                _cachedDotEnvLayers = ReadDotEnvLayers(DefaultDotEnvSearchPaths());
+                _cachedExplicitEnvFileRaw = liveExplicitEnvFile;
+                _cachedUsedOverridePaths = false;
+            }
+            return _cachedDotEnvLayers;
+        }
     }
 
     /// <summary>
-    /// Unified runtime lookup checking process environment variables FIRST (highest precedence),
-    /// then lazily cached <c>.env</c> files from <see cref="DefaultDotEnvSearchPaths"/>.
-    /// Under test harnesses, ambient host <c>.env</c> files are skipped unless an explicit override was installed via
-    /// <see cref="SetDotEnvSearchPathsForTesting"/> so developer-local <c>.env</c> files never pollute offline tests.
+    /// Builds a live 3-tier <see cref="EnvConfigSnapshot"/> layering cached <c>.env</c> tiers beneath the current
+    /// process environment (honoring dynamic <c>Environment.SetEnvironmentVariable</c> updates and test harness isolation).
+    /// </summary>
+    public static EnvConfigSnapshot LoadCurrentSnapshot()
+    {
+        var dotEnvLayers = GetCachedDotEnvLayers();
+        var procValues = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+        {
+            if (entry.Key is string key && !string.IsNullOrWhiteSpace(key) && entry.Value is string val)
+                procValues[key] = val;
+        }
+        return MergeLayers(dotEnvLayers, procValues);
+    }
+
+    /// <summary>
+    /// Unified runtime lookup checking process environment variables FIRST (Tier 3),
+    /// then lazily cached <c>.env</c> tiers from <see cref="DefaultDotEnvSearchPaths"/> via the unified
+    /// paired-credential anti-splicing merger. Under test harnesses, ambient host <c>.env</c> files are skipped
+    /// unless an explicit override was installed via <see cref="SetDotEnvSearchPathsForTesting"/>.
     /// </summary>
     public static string? GetValue(string key)
     {
         if (string.IsNullOrWhiteSpace(key))
             return null;
 
-        string? procVal = Environment.GetEnvironmentVariable(key);
-        if (procVal is not null)
-            return procVal.Length == 0 ? null : procVal;
-
-        IReadOnlyDictionary<string, string> dotEnv;
-        lock (DotEnvGate)
+        var dotEnvLayers = GetCachedDotEnvLayers();
+        // Fast path when no .env layers exist (e.g., unit tests without SetDotEnvSearchPathsForTesting):
+        if (dotEnvLayers.Count == 0)
         {
-            if (_cachedDotEnv is null)
-            {
-                if (_dotEnvSearchPathsOverride is not null)
-                    _cachedDotEnv = LoadDotEnvValues(_dotEnvSearchPathsOverride);
-                else if (TelemetryLogger.IsRunningUnderTestHarness)
-                    _cachedDotEnv = new Dictionary<string, string>(StringComparer.Ordinal);
-                else
-                    _cachedDotEnv = LoadDotEnvValues(DefaultDotEnvSearchPaths());
-            }
-            dotEnv = _cachedDotEnv;
+            string? procVal = Environment.GetEnvironmentVariable(key);
+            return string.IsNullOrWhiteSpace(procVal) ? null : procVal;
         }
 
-        return dotEnv.TryGetValue(key, out string? fileVal) && !string.IsNullOrEmpty(fileVal)
-            ? fileVal
-            : null;
+        // For endpoint/credential keys, run the exact paired-credential merger so anti-splicing & alias
+        // precedence stay 100% consistent across GetValue, CreateReader, and LoadCurrentSnapshot.
+        foreach (string tracked in PairedCredentialTrackedKeys)
+        {
+            if (string.Equals(key, tracked, StringComparison.Ordinal))
+            {
+                var procTracked = new Dictionary<string, string>(PairedCredentialTrackedKeys.Length, StringComparer.Ordinal);
+                foreach (string tk in PairedCredentialTrackedKeys)
+                {
+                    string? pv = Environment.GetEnvironmentVariable(tk);
+                    if (pv is not null)
+                        procTracked[tk] = pv;
+                }
+                return MergeLayers(dotEnvLayers, procTracked).GetValue(key);
+            }
+        }
+
+        string? directProc = Environment.GetEnvironmentVariable(key);
+        if (directProc is not null)
+            return string.IsNullOrWhiteSpace(directProc) ? null : directProc;
+
+        for (int i = dotEnvLayers.Count - 1; i >= 0; i--)
+        {
+            if (dotEnvLayers[i].Values.TryGetValue(key, out string? fileVal))
+                return string.IsNullOrWhiteSpace(fileVal) ? null : fileVal;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Emits redacted startup endpoint diagnostics on <c>session.start</c> and records <c>config.override_applied</c>
+    /// whenever higher-priority tiers shadowed `.env` keys or cleared inherited API keys (macOS PR #179).
+    /// Emits ONLY redacted hostnames, fixed provenance labels, key names, and counts — never secret values or paths.
+    /// </summary>
+    public static void RecordStartupConfigTelemetry(
+        ITelemetrySink telemetry,
+        EnvConfigSnapshot snapshot,
+        string model,
+        ReplyActionOrder replyActionOrder)
+    {
+        ArgumentNullException.ThrowIfNull(telemetry);
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        var sessionStart = new Dictionary<string, object?>
+        {
+            ["backend"] = "terra_responses",
+            ["model"] = model,
+            ["reply_action_order"] = replyActionOrder.ToWireValue()
+        };
+        if (!string.IsNullOrWhiteSpace(snapshot.ResolvedEndpointHost))
+            sessionStart["endpoint_host"] = snapshot.ResolvedEndpointHost;
+        if (!string.IsNullOrWhiteSpace(snapshot.ResolvedEndpointSource))
+            sessionStart["endpoint_source"] = snapshot.ResolvedEndpointSource;
+        telemetry.RecordEvent("session.start", 0, sessionStart);
+
+        if (snapshot.OverrideConflicts.Count == 0 && snapshot.ClearedInheritedKeys.Count == 0)
+            return;
+
+        var conflictPayload = new List<Dictionary<string, object?>>(snapshot.OverrideConflicts.Count);
+        foreach (var conflict in snapshot.OverrideConflicts)
+        {
+            conflictPayload.Add(new Dictionary<string, object?>
+            {
+                ["key"] = conflict.Key,
+                ["winning_source"] = conflict.WinningSource,
+                ["overridden_sources"] = conflict.OverriddenSources
+            });
+        }
+        var overrideFields = new Dictionary<string, object?>
+        {
+            ["conflict_count"] = snapshot.OverrideConflicts.Count,
+            ["conflicts"] = conflictPayload
+        };
+        if (snapshot.ClearedInheritedKeys.Count > 0)
+            overrideFields["cleared_inherited_keys"] = snapshot.ClearedInheritedKeys;
+        telemetry.RecordEvent("config.override_applied", 0, overrideFields);
     }
 
     public static string? ResolveAzureEndpoint(Func<string, string?>? envReader = null)
     {
         envReader ??= GetValue;
-        string? raw = envReader(AzureEndpointEnvVar);
-        return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+        foreach (string key in PrimaryEndpointKeys)
+        {
+            string? raw = envReader(key);
+            if (!string.IsNullOrWhiteSpace(raw))
+                return raw.Trim();
+        }
+        return null;
     }
 
     public static string? ResolveAzureApiKey(Func<string, string?>? envReader = null)
@@ -524,8 +1174,8 @@ public static class SkydiveEnvConfig
 
     /// <summary>
     /// Resolves an optional dedicated ASR API key (<c>SKYDIVE_TRANSCRIPTION_API_KEY</c>),
-    /// falling back to <see cref="ResolveAzureApiKey"/> when unset so single-resource and split-resource
-    /// tester bundles both authenticate without Azure CLI.
+    /// falling back to <see cref="ResolveAzureApiKey"/> ONLY when <c>SKYDIVE_TRANSCRIPTION_URL</c> is unset
+    /// or targets the exact same normalized Azure resource as the primary endpoint (macOS PR #179 anti-splicing).
     /// </summary>
     public static string? ResolveTranscriptionApiKey(Func<string, string?>? envReader = null)
     {
@@ -533,6 +1183,13 @@ public static class SkydiveEnvConfig
         string? dedicated = envReader(TranscriptionApiKeyEnvVar);
         if (!string.IsNullOrWhiteSpace(dedicated))
             return dedicated.Trim();
+
+        string? explicitSttUrl = ResolveTranscriptionUrl(envReader);
+        if (!string.IsNullOrWhiteSpace(explicitSttUrl) &&
+            !AreSameNormalizedResource(explicitSttUrl, ResolveAzureEndpoint(envReader)))
+        {
+            return null;
+        }
         return ResolveAzureApiKey(envReader);
     }
 

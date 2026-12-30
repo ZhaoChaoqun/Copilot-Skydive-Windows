@@ -54,6 +54,7 @@ public sealed class TrayController : IDisposable
     private readonly MenuItem _voiceModeMenuItem;
     private readonly MenuItem _activeCallHintMenuItem;
     private readonly MenuItem _clearSpeakerProfilesMenuItem;
+    private readonly MenuItem _endpointDiagnosticMenuItem;
 
     private Skydive.Core.ClickEffectStyle _clickEffectStyle = Skydive.Core.ClickEffectStyle.Aurora;
     private Skydive.Core.VoiceInteractionMode _voiceInteractionMode = Skydive.Core.VoiceInteractionMode.Personal;
@@ -95,7 +96,8 @@ public sealed class TrayController : IDisposable
         bool? overlayCapturable = null,
         Skydive.Core.ClickEffectStyle? clickEffectStyle = null,
         bool? voiceCueSoundsEnabled = null,
-        Skydive.Core.VoiceInteractionMode? voiceInteractionMode = null)
+        Skydive.Core.VoiceInteractionMode? voiceInteractionMode = null,
+        string? endpointHostOverride = null)
     {
         if (ownerWindow != null)
         {
@@ -232,6 +234,15 @@ public sealed class TrayController : IDisposable
         var openLogsItem = new MenuItem { Header = "打开日志与回放目录" };
         openLogsItem.Click += (_, _) => OpenLogsRequested?.Invoke();
 
+        string? resolvedHost = endpointHostOverride is not null
+            ? Skydive.Core.SkydiveEnvConfig.TryExtractRedactedEndpointHost(endpointHostOverride)
+            : Skydive.Core.SkydiveEnvConfig.LoadCurrentSnapshot().ResolvedEndpointHost;
+        _endpointDiagnosticMenuItem = new MenuItem
+        {
+            Header = $"服务端点：{resolvedHost ?? "未配置"}",
+            IsEnabled = false
+        };
+
         var signInItem = new MenuItem { Header = "登录 / 切换微软账号" };
         signInItem.Click += (_, _) => SignInRequested?.Invoke();
 
@@ -261,6 +272,7 @@ public sealed class TrayController : IDisposable
         _contextMenu.Items.Add(new Separator());
         _contextMenu.Items.Add(openMemoryNotesItem);
         _contextMenu.Items.Add(openLogsItem);
+        _contextMenu.Items.Add(_endpointDiagnosticMenuItem);
         _contextMenu.Items.Add(signInItem);
         _contextMenu.Items.Add(openPanelItem);
         _contextMenu.Items.Add(new Separator());
@@ -290,6 +302,7 @@ public sealed class TrayController : IDisposable
     }
 
     public int DisplayMenuItemCount => RunOnUi(() => _displaysMenuItem.Items.Count);
+    internal string? EndpointDiagnosticMenuTitleForTesting => RunOnUi(() => _endpointDiagnosticMenuItem.Header as string);
 
     public void RefreshDisplayMenu() => RunOnUi(RefreshDisplayMenuOnUi);
 

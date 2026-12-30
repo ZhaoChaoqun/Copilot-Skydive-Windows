@@ -100,12 +100,11 @@ public static class TTFT4SpeculativePartialAsrTests
             var defaultPaths = SkydiveEnvConfig.DefaultDotEnvSearchPaths(
                 localAppDataDir: @"C:\Users\demo\AppData\Local",
                 baseDirectory: @"C:\App\bin",
-                currentDirectory: @"C:\Repo\sub");
-            bool pathOrderOk = defaultPaths.Count == 4 &&
-                               defaultPaths[0].EndsWith(@"CopilotSkydive\.env", StringComparison.OrdinalIgnoreCase) &&
-                               defaultPaths[1].EndsWith(@"C:\App\bin\.env", StringComparison.OrdinalIgnoreCase) &&
-                               defaultPaths[2].EndsWith(@"C:\Repo\.env", StringComparison.OrdinalIgnoreCase) &&
-                               defaultPaths[3].EndsWith(@"C:\Repo\sub\.env", StringComparison.OrdinalIgnoreCase);
+                currentDirectory: @"C:\Repo\sub",
+                processEnvReader: _ => null);
+            bool pathOrderOk = defaultPaths.Count == 2 &&
+                               defaultPaths[0].EndsWith(@"C:\App\bin\.env", StringComparison.OrdinalIgnoreCase) &&
+                               defaultPaths[1].EndsWith(@"CopilotSkydive\.env", StringComparison.OrdinalIgnoreCase);
 
             // 0c. Endpoint URL normalization for cognitiveservices, openai, services.ai, pre-suffixed, and defaults.
             Uri jpeResponses = AzureConnection.ResolveResponsesUri(reader);

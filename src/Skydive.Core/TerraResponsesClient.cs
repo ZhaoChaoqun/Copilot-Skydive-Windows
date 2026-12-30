@@ -1747,7 +1747,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     httpClient = EnsureHttpClientLocked();
             }
 
-            using var request = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
+            using var request = new HttpRequestMessage(HttpMethod.Post, _connection.ResponsesUri);
             ApplyAuthHeaders(request, authHeaders);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             request.Content = new ByteArrayContent(bodyBytes);
@@ -2191,7 +2191,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 return TerraKvWarmupOutcome.Cancelled;
             }
 
-            using var request = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
+            using var request = new HttpRequestMessage(HttpMethod.Post, _connection.ResponsesUri);
             ApplyAuthHeaders(request, authHeaders);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             request.Content = new ByteArrayContent(bodyBytes);
@@ -2532,11 +2532,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
             var token = timeoutCts.Token;
 
-            var authHeaders = await _prewarmConnection.GetWebSocketAuthHeadersAsync(token).ConfigureAwait(false);
+            Uri prewarmUri = _prewarmConnection.ResponsesUri;
+            var authHeaders = await _prewarmConnection.GetWebSocketAuthHeadersForTargetAsync(prewarmUri, token).ConfigureAwait(false);
             if (IsPrewarmConnectionAborted(generation, prewarmToken))
                 return false;
 
-            using var probe = new HttpRequestMessage(HttpMethod.Head, AzureConnection.Responses);
+            using var probe = new HttpRequestMessage(HttpMethod.Head, prewarmUri);
             ApplyAuthHeaders(probe, authHeaders);
 
             if (_rateLimitGate.IsCoolingDown)
@@ -2587,7 +2588,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             {
                 ["status_code"] = statusCode,
                 ["duration_ms"] = durationMs,
-                ["host"] = AzureConnection.Responses.Host
+                ["host"] = prewarmUri.Host
             });
             return true;
         }
@@ -3666,7 +3667,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     return;
                 }
 
-                using var httpRequest = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
+                using var httpRequest = new HttpRequestMessage(HttpMethod.Post, _connection.ResponsesUri);
                 ApplyAuthHeaders(httpRequest, authHeaders);
                 httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
                 httpRequest.Content = new ByteArrayContent(requestBody);
@@ -4217,7 +4218,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         httpClient = EnsureHttpClientLocked();
                 }
 
-                using var httpRequest = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
+                using var httpRequest = new HttpRequestMessage(HttpMethod.Post, _connection.ResponsesUri);
                 ApplyAuthHeaders(httpRequest, authHeaders);
                 httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
                 httpRequest.Content = new ByteArrayContent(body);

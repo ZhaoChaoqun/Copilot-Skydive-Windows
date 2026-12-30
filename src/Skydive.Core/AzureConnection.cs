@@ -22,6 +22,15 @@ public sealed class AzureConnection(
     public static Uri Responses => ResolveResponsesUri();
     public static Uri VoiceLive => ResolveVoiceLiveUri();
 
+    /// <summary>Instance-bound primary Responses API URI resolved from this connection's <c>envReader</c>.</summary>
+    internal Uri ResponsesUri => ResolveResponsesUri(envReader);
+    /// <summary>Instance-bound Voice Live WebSocket URI resolved from this connection's <c>envReader</c>.</summary>
+    internal Uri VoiceLiveUri => ResolveVoiceLiveUri(envReader);
+    /// <summary>Instance-bound chat model resolved from this connection's <c>envReader</c>.</summary>
+    internal string EffectiveChatModel => SkydiveEnvConfig.ResolveTerraModel(envReader);
+    /// <summary>Instance-bound speech transcription model resolved from this connection's <c>envReader</c>.</summary>
+    internal string EffectiveSpeechModel => SkydiveEnvConfig.ResolveTranscriptionModel(envReader);
+
     internal const string AccessDenied = "当前微软账号无法访问此 Azure AI 服务。请用有资源权限的工作账号重新登录，或联系管理员授予 Cognitive Services OpenAI User 与 Cognitive Services User 权限。";
 
     /// <summary>
@@ -252,15 +261,26 @@ public sealed class AzureConnection(
         PooledConnectionLifetime = TimeSpan.FromMinutes(5)
     };
 
+    private static bool MatchesConfiguredEndpoint(Uri? targetUri, string? configuredEndpointRaw, Uri resolvedFallbackUri)
+    {
+        if (targetUri is null)
+            return true;
+        if (!string.IsNullOrWhiteSpace(configuredEndpointRaw))
+            return SkydiveEnvConfig.AreSameNormalizedResource(targetUri.AbsoluteUri, configuredEndpointRaw);
+        return string.Equals(targetUri.Host, resolvedFallbackUri.Host, StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>
     /// Applies authentication to an outgoing HTTP request: uses optional <c>AZURE_OPENAI_API_KEY</c> (<c>api-key</c> header)
-    /// when non-empty in <c>.env</c>/environment, otherwise acquires an Entra ID Bearer token via <c>az login</c>.
+    /// strictly when <paramref name="request"/> targets the configured primary resource (anti-splicing),
+    /// otherwise acquires an Entra ID Bearer token.
     /// </summary>
     internal async ValueTask ApplyAuthAsync(HttpRequestMessage request, CancellationToken cancellation)
     {
         ArgumentNullException.ThrowIfNull(request);
         string? apiKey = SkydiveEnvConfig.ResolveAzureApiKey(envReader);
-        if (!string.IsNullOrWhiteSpace(apiKey))
+        if (!string.IsNullOrWhiteSpace(apiKey) &&
+            MatchesConfiguredEndpoint(request.RequestUri, SkydiveEnvConfig.ResolveAzureEndpoint(envReader), ResponsesUri))
         {
             request.Headers.Remove("api-key");
             request.Headers.TryAddWithoutValidation("api-key", apiKey);
@@ -274,15 +294,60 @@ public sealed class AzureConnection(
     /// otherwise acquires an Entra ID Bearer <c>Authorization</c> header.
     /// </summary>
     internal async ValueTask<IReadOnlyDictionary<string, string>> GetWebSocketAuthHeadersAsync(CancellationToken cancellation) =>
-        await GetWebSocketAuthHeadersAsync(cancellation, forTranscription: false).ConfigureAwait(false);
+        await GetWebSocketAuthHeadersForTargetAsync(null, cancellation, forTranscription: false).ConfigureAwait(false);
 
     internal async ValueTask<IReadOnlyDictionary<string, string>> GetWebSocketAuthHeadersAsync(
         CancellationToken cancellation,
-        bool forTranscription)
+        bool forTranscription) =>
+        await GetWebSocketAuthHeadersForTargetAsync(null, cancellation, forTranscription).ConfigureAwait(false);
+
+    /// <summary>
+    /// Target-URI-verified WebSocket / HTTP auth header resolution (macOS PR #179 anti-splicing):
+    /// never splices <c>SKYDIVE_TRANSCRIPTION_API_KEY</c> or <c>AZURE_OPENAI_API_KEY</c> onto a target URI
+    /// belonging to a different normalized Azure resource, falling back to Entra ID Bearer auth instead.
+    /// </summary>
+    internal async ValueTask<IReadOnlyDictionary<string, string>> GetWebSocketAuthHeadersForTargetAsync(
+        Uri? targetUri,
+        CancellationToken cancellation,
+        bool forTranscription = false)
     {
-        string? apiKey = forTranscription
-            ? SkydiveEnvConfig.ResolveTranscriptionApiKey(envReader)
-            : SkydiveEnvConfig.ResolveAzureApiKey(envReader);
+        string? apiKey = null;
+        if (forTranscription)
+        {
+            string? dedicatedSttKey = envReader is not null
+                ? envReader(SkydiveEnvConfig.TranscriptionApiKeyEnvVar)?.Trim()
+                : SkydiveEnvConfig.GetValue(SkydiveEnvConfig.TranscriptionApiKeyEnvVar)?.Trim();
+            string? explicitSttUrl = SkydiveEnvConfig.ResolveTranscriptionUrl(envReader);
+            string? primaryEndpoint = SkydiveEnvConfig.ResolveAzureEndpoint(envReader);
+
+            if (!string.IsNullOrWhiteSpace(dedicatedSttKey))
+            {
+                string? effectiveSttSource = !string.IsNullOrWhiteSpace(explicitSttUrl) ? explicitSttUrl : primaryEndpoint;
+                if (MatchesConfiguredEndpoint(targetUri, effectiveSttSource, VoiceLiveUri))
+                    apiKey = dedicatedSttKey;
+            }
+            else
+            {
+                string? primaryKey = SkydiveEnvConfig.ResolveAzureApiKey(envReader);
+                if (!string.IsNullOrWhiteSpace(primaryKey) &&
+                    MatchesConfiguredEndpoint(targetUri, primaryEndpoint, VoiceLiveUri) &&
+                    (string.IsNullOrWhiteSpace(explicitSttUrl) ||
+                     SkydiveEnvConfig.AreSameNormalizedResource(explicitSttUrl, primaryEndpoint)))
+                {
+                    apiKey = primaryKey;
+                }
+            }
+        }
+        else
+        {
+            string? primaryKey = SkydiveEnvConfig.ResolveAzureApiKey(envReader);
+            if (!string.IsNullOrWhiteSpace(primaryKey) &&
+                MatchesConfiguredEndpoint(targetUri, SkydiveEnvConfig.ResolveAzureEndpoint(envReader), ResponsesUri))
+            {
+                apiKey = primaryKey;
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(apiKey))
         {
             return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)

@@ -555,7 +555,7 @@ public sealed class DualRailDiarizationClient : IDisposable
             if (_headersOverride is not null)
                 headers = await _headersOverride(ct).ConfigureAwait(false);
             else if (_connection is not null)
-                headers = await _connection.GetWebSocketAuthHeadersAsync(ct, forTranscription: true).ConfigureAwait(false);
+                headers = await _connection.GetWebSocketAuthHeadersForTargetAsync(uri, ct, forTranscription: true).ConfigureAwait(false);
             else
                 throw new InvalidOperationException("auth_unavailable");
         }

@@ -21,7 +21,9 @@ public sealed class VoiceLive : IDisposable
     public async Task<string> TranscribeAsync(AzureConnection connection, IAsyncEnumerable<byte[]> audio,
         IProgress<VoiceUpdate> progress, CancellationToken cancellation)
     {
-        var authHeaders = await connection.GetWebSocketAuthHeadersAsync(cancellation, forTranscription: true).ConfigureAwait(false);
+        Uri voiceUri = connection.VoiceLiveUri;
+        string speechModel = connection.EffectiveSpeechModel;
+        var authHeaders = await connection.GetWebSocketAuthHeadersForTargetAsync(voiceUri, cancellation, forTranscription: true).ConfigureAwait(false);
         using var socket = new ClientWebSocket();
         foreach (var (key, value) in authHeaders)
             socket.Options.SetRequestHeader(key, value);
@@ -30,8 +32,8 @@ public sealed class VoiceLive : IDisposable
         session.CancelAfter(TimeSpan.FromSeconds(20));
         try
         {
-            await socket.ConnectAsync(AzureConnection.VoiceLive, _transport, session.Token).ConfigureAwait(false);
-            return await RunSessionAsync(socket, audio, progress, session).ConfigureAwait(false);
+            await socket.ConnectAsync(voiceUri, _transport, session.Token).ConfigureAwait(false);
+            return await RunSessionAsync(socket, audio, progress, session, speechModel).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
@@ -56,11 +58,11 @@ public sealed class VoiceLive : IDisposable
     }
 
     internal static async Task<string> RunSessionAsync(WebSocket socket, IAsyncEnumerable<byte[]> audio,
-        IProgress<VoiceUpdate> progress, CancellationTokenSource session)
+        IProgress<VoiceUpdate> progress, CancellationTokenSource session, string? speechModel = null)
     {
         var token = session.Token;
         var buffer = new byte[65_536];
-        await ConfigureAsync(socket, buffer, token).ConfigureAwait(false);
+        await ConfigureAsync(socket, buffer, token, speechModel ?? AzureConnection.SpeechModel).ConfigureAwait(false);
 
         // The microphone is a lazy stream: don't enumerate it before the server acknowledges the session.
         token.ThrowIfCancellationRequested();
@@ -95,7 +97,7 @@ public sealed class VoiceLive : IDisposable
         }
     }
 
-    private static async Task ConfigureAsync(WebSocket socket, byte[] buffer, CancellationToken token)
+    private static async Task ConfigureAsync(WebSocket socket, byte[] buffer, CancellationToken token, string speechModel)
     {
         var created = await ReadEventAsync(socket, buffer, token).ConfigureAwait(false);
         if (Text(created, "type") != "session.created") throw InvalidEvent();
@@ -110,7 +112,7 @@ public sealed class VoiceLive : IDisposable
                     input = new
                     {
                         format = new { type = "audio/pcm", rate = SampleRate },
-                        transcription = new { model = AzureConnection.SpeechModel },
+                        transcription = new { model = speechModel },
                         turn_detection = (object?)null
                     }
                 }
@@ -123,7 +125,7 @@ public sealed class VoiceLive : IDisposable
         var rate = Field(format, "rate");
         if (Text(updated, "type") != "session.updated" ||
             Text(settings, "type") != "transcription" ||
-            Text(Field(input, "transcription"), "model") != AzureConnection.SpeechModel ||
+            Text(Field(input, "transcription"), "model") != speechModel ||
             Text(format, "type") != "audio/pcm" || rate.ValueKind != JsonValueKind.Number ||
             !rate.TryGetInt32(out var hz) || hz != SampleRate ||
             Field(input, "turn_detection").ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))

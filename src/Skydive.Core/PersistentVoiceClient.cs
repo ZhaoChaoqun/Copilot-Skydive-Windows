@@ -187,6 +187,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private readonly Func<IVoiceSocketAdapter> _socketFactory;
     private readonly Func<CancellationToken, ValueTask<IReadOnlyDictionary<string, string>?>>? _headerProvider;
     private readonly Uri _endpoint;
+    private readonly string _speechModel;
     private readonly IAcousticTurnDetector _turnDetector;
     private readonly AcousticTurnOptions _turnOptions;
     private readonly HybridVoiceActivityDetector? _hybridVad;
@@ -282,16 +283,16 @@ public sealed partial class PersistentVoiceClient : IDisposable
         ITelemetrySink? telemetry = null,
         Func<double>? nowProvider = null)
         : this(
-            () => new ClientWebSocketAdapter(connection.NotifyAuthRejected),
-            async ct => await connection.GetWebSocketAuthHeadersAsync(ct, forTranscription: true).ConfigureAwait(false),
-            AzureConnection.VoiceLive,
+            () => new ClientWebSocketAdapter((connection ?? throw new ArgumentNullException(nameof(connection))).NotifyAuthRejected),
+            async ct => await connection.GetWebSocketAuthHeadersForTargetAsync(connection.VoiceLiveUri, ct, forTranscription: true).ConfigureAwait(false),
+            connection.VoiceLiveUri,
             turnDetector,
             turnOptions,
             connectOnStart,
             telemetry,
             nowProvider)
     {
-        ArgumentNullException.ThrowIfNull(connection);
+        _speechModel = connection.EffectiveSpeechModel;
     }
 
     public PersistentVoiceClient(
@@ -307,6 +308,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         _socketFactory = socketFactory ?? throw new ArgumentNullException(nameof(socketFactory));
         _headerProvider = headerProvider;
         _endpoint = endpoint ?? AzureConnection.VoiceLive;
+        _speechModel = AzureConnection.SpeechModel;
         _turnOptions = turnOptions ?? new AcousticTurnOptions();
         _turnDetector = turnDetector ?? new AcousticTurnDetector(_turnOptions);
         _turnDetectionMode = AzureTurnDetectionMode.ClientEnergyVad;
@@ -343,7 +345,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
     {
         _socketFactory = socketFactory ?? (() => new ClientWebSocketAdapter());
         _headerProvider = headerProvider;
-        _endpoint = endpoint ?? AzureConnection.VoiceLive;
+        _endpoint = endpoint ?? AzureConnection.ResolveVoiceLiveUri(envReader);
+        _speechModel = SkydiveEnvConfig.ResolveTranscriptionModel(envReader);
         _turnDetectionMode = turnDetectionMode;
         _telemetry = telemetry ?? NullTelemetrySink.Instance;
         _nowProvider = nowProvider ?? DefaultMonotonicSeconds;
@@ -2898,7 +2901,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
             SetConnectionState(VoiceConnectionState.Ready);
             if (Volatile.Read(ref _stopped) == 0 && !ct.IsCancellationRequested)
-                TranscriptionConnected?.Invoke(AzureConnection.SpeechModel, ActiveVadMode);
+                TranscriptionConnected?.Invoke(_speechModel, ActiveVadMode);
             TouchActivity();
             _receiveTask = Task.Run(() => ReceiveLoopAsync(socket, generation, wsGeneration, socketCts.Token), CancellationToken.None);
             return socket;
@@ -2909,7 +2912,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         }
     }
 
-    private static async Task PerformHandshakeAsync(IVoiceSocketAdapter socket, CancellationToken ct)
+    private async Task PerformHandshakeAsync(IVoiceSocketAdapter socket, CancellationToken ct)
     {
         string? createdText = await socket.ReceiveTextAsync(ct).ConfigureAwait(false)
             ?? throw new WebSocketException(WebSocketError.ConnectionClosedPrematurely, "语音连接在握手阶段意外关闭。");
@@ -2931,7 +2934,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     input = new
                     {
                         format = new { type = "audio/pcm", rate = SampleRate },
-                        transcription = new { model = AzureConnection.SpeechModel },
+                        transcription = new { model = _speechModel },
                         turn_detection = (object?)null
                     }
                 }
@@ -2955,8 +2958,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
             if (detail.Length > 200)
                 detail = detail[..200];
             string suffix = string.IsNullOrEmpty(detail)
-                ? $"（model={AzureConnection.SpeechModel}）"
-                : $"（model={AzureConnection.SpeechModel}: {detail}）";
+                ? $"（model={_speechModel}）"
+                : $"（model={_speechModel}: {detail}）";
             throw new AssistantException("语音服务拒绝了本次转写会话设置。" + suffix);
         }
 
@@ -2967,7 +2970,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
         if (type != "session.updated" ||
             GetString(settings, "type") != "transcription" ||
-            GetString(GetProperty(input, "transcription"), "model") != AzureConnection.SpeechModel ||
+            GetString(GetProperty(input, "transcription"), "model") != _speechModel ||
             GetString(format, "type") != "audio/pcm" ||
             rate.ValueKind != JsonValueKind.Number ||
             !rate.TryGetInt32(out int hz) || hz != SampleRate ||
@@ -6032,7 +6035,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     input = new
                     {
                         format = new { type = "audio/pcm", rate = SampleRate },
-                        transcription = new { model = AzureConnection.SpeechModel },
+                        transcription = new { model = _speechModel },
                         turn_detection = turnDetection
                     }
                 }
@@ -6262,7 +6265,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     return;
         }
         if (Volatile.Read(ref _stopped) == 0)
-            TranscriptionConnected?.Invoke(AzureConnection.SpeechModel, ActiveVadMode);
+            TranscriptionConnected?.Invoke(_speechModel, ActiveVadMode);
         if (_outboundSenderOverride is not null)
         {
             lock (_stateLock)

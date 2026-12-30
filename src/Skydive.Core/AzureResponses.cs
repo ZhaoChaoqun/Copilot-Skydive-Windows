@@ -42,7 +42,9 @@ public sealed class AzureResponses : IDisposable
         if (string.IsNullOrWhiteSpace(question) || question.Length > 4000)
             throw new AssistantException("请填写 1 到 4000 个字符的问题。");
         if (image != null) ValidateImage(image);
-        var authHeaders = await connection.GetWebSocketAuthHeadersAsync(cancellation).ConfigureAwait(false);
+        Uri responsesUri = connection.ResponsesUri;
+        string chatModel = connection.EffectiveChatModel;
+        var authHeaders = await connection.GetWebSocketAuthHeadersForTargetAsync(responsesUri, cancellation).ConfigureAwait(false);
         if (screen != null)
         {
             screen.RequireCurrent(cancellation);
@@ -55,11 +57,11 @@ public sealed class AzureResponses : IDisposable
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(TimeSpan.FromSeconds(75));
         var token = deadline.Token;
-        byte[] body = CreateBody(question, history, image);
+        byte[] body = CreateBody(question, history, image, chatModel);
         bool receivedEvent = false;
         for (int attempt = 0; ; attempt++)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, AzureConnection.Responses);
+            using var request = new HttpRequestMessage(HttpMethod.Post, responsesUri);
             foreach (var (key, value) in authHeaders)
             {
                 if (key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) &&
@@ -81,7 +83,7 @@ public sealed class AzureResponses : IDisposable
                 {
                     if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                         connection.NotifyAuthRejected(AzureConnection.TryExtractBearerToken(request));
-                    throw ServiceError(response.StatusCode);
+                    throw ServiceError(response.StatusCode, chatModel);
                 }
                 if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream",
                     StringComparison.OrdinalIgnoreCase))
@@ -130,7 +132,7 @@ public sealed class AzureResponses : IDisposable
             throw new AssistantException("图片为空或超出本次分享的大小限制。");
     }
 
-    private static byte[] CreateBody(string question, IReadOnlyList<TextExchange> history, WindowImage? image)
+    private static byte[] CreateBody(string question, IReadOnlyList<TextExchange> history, WindowImage? image, string chatModel)
     {
         var input = new List<object>();
         const string common = """
@@ -172,7 +174,7 @@ public sealed class AzureResponses : IDisposable
         }
         return JsonSerializer.SerializeToUtf8Bytes(new
         {
-            model = AzureConnection.ChatModel,
+            model = chatModel,
             instructions,
             input,
             stream = true,
@@ -181,10 +183,10 @@ public sealed class AzureResponses : IDisposable
         });
     }
 
-    private static AssistantException ServiceError(HttpStatusCode status) => new(status switch
+    private static AssistantException ServiceError(HttpStatusCode status, string chatModel) => new(status switch
     {
         HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => AzureConnection.AccessDenied,
-        HttpStatusCode.NotFound => $"指定资源中找不到 {AzureConnection.ChatModel} 服务。",
+        HttpStatusCode.NotFound => $"指定资源中找不到 {chatModel} 服务。",
         HttpStatusCode.TooManyRequests => "已达到服务配额或速率限制，请稍后再试。",
         HttpStatusCode.BadRequest => "服务拒绝了本次请求或所选输入类型。",
         _ => $"Azure 请求失败（HTTP {(int)status}）。"
