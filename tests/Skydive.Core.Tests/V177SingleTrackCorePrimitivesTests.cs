@@ -257,17 +257,39 @@ internal static class V177SingleTrackCorePrimitivesTests
             "v1.77: ShouldSuppressCompletedFinal suppresses duplicate Final for hard-refused UID");
 
         // R1 P1#3 + P2#1/#2/#3 regressions:
-        // (a) Late Final A with textless younger B clears A's stale partial and preserves SpeechConfirmed=false in both Feed and Plan!
+        // (a) Late Final A with textless younger B clears A's stale partial and preserves SpeechConfirmed=false in both Feed and Plan,
+        //     and an unrelated Final C does NOT clear pending B until B itself confirms!
         var raceFeed = new TranscriptFeed();
         raceFeed.IngestPartial("打开", "uA", now: 50.0);
         raceFeed.IngestFinal("打开 Teams", "uA", now: 50.5, activeNewerUtteranceId: "uB");
         var racePlan = new SingleTrackPlan();
         racePlan.Begin(raceFeed.Text, turnEpoch: 7, speechConfirmed: raceFeed.SpeechConfirmed, raceFeed.UtteranceIds, raceFeed.GoalSegments);
+        racePlan.ApplyInFlightRun("顺便最小化窗口", speechConfirmed: true, ["uC"]);
+        bool stillUnconfirmedAfterC = !racePlan.SpeechConfirmed;
+        racePlan.ApplyInFlightRun("给欣然发消息", speechConfirmed: true, ["uB"]);
+        bool confirmedAfterB = racePlan.SpeechConfirmed;
         check(raceFeed.LivePartialText.Length == 0 &&
               raceFeed.ActiveUtteranceId == "uB" &&
               !raceFeed.SpeechConfirmed &&
-              !racePlan.SpeechConfirmed,
-            "v1.77 R1: late Final A with textless younger B clears stale A partial and keeps SpeechConfirmed=false in Feed & Plan");
+              stillUnconfirmedAfterC &&
+              confirmedAfterB,
+            "v1.77 R1/R2: textless pending uB stays unconfirmed across unrelated uC Final and confirms only when uB confirms");
+
+        // (d) Multi-UID full revision changing leading prefix cleanly replaces without stale prefix;
+        //     anonymous first dispatch followed by dirty uDirty does NOT absorb uDirty into hard-refusal anchor!
+        var revPlan = new SingleTrackPlan();
+        revPlan.Begin("打开 Teams", turnEpoch: 9, speechConfirmed: true, ["m1"]);
+        revPlan.ApplyInFlightRun("给欣然", speechConfirmed: true, ["m2"]);
+        revPlan.ApplyInFlightRun("改为打开 Slack 给欣然", speechConfirmed: true, ["m1", "m2"]);
+        bool cleanMultiRev = revPlan.ActiveGoal == "改为打开 Slack 给欣然";
+
+        var anonFreezePlan = new SingleTrackPlan();
+        anonFreezePlan.Begin("匿名首句", turnEpoch: 10, speechConfirmed: true, []);
+        anonFreezePlan.ApplyInFlightRun("后续追问", speechConfirmed: true, ["uNotDispatched"]);
+        anonFreezePlan.Complete(executedExternalOrVisual: false, hadHardRefusal: true, now: 250.0);
+        bool anonAnchorClean = !anonFreezePlan.ShouldSuppressCompletedFinal("后续追问", ["uNotDispatched"], now: 251.0);
+        check(cleanMultiRev && anonAnchorClean,
+            "v1.77 R2: multi-UID full revision replaces changed prefix cleanly and anonymous first dispatch never absorbs un-dispatched dirty UIDs");
 
         // (b) Same-text-different-UID bumps Revision; ClearPartial restores committed segment UID & SpeechConfirmed=true;
         //     ConsumeMatching(empty) is a no-op and ConsumeMatching(uid) preserves anonymous segments!
@@ -644,12 +666,45 @@ internal static class V177SingleTrackCorePrimitivesTests
                 _ = await liveTap.GetEvaluationAsync("u-cross", maxWaitMs: 2000).ConfigureAwait(false);
                 bool staysUnknownAfterFinal = liveTap.GetLiveSpeakerHint("u-cross") == LiveSpeakerHint.Unknown;
 
-                // ClearProfiles bumps ProfileGeneration -> cached hints for u-live-1 immediately return Unknown!
+                // R2 P1#3: Publishing Final Unknown atomically removes pre-Final live Owner hint so evicting
+                // the 8-entry Final cache (9 subsequent utterances) NEVER resurrects the stale live Owner hint!
+                now += 2.0;
+                extractor = () =>
+                {
+                    Interlocked.Increment(ref extractCalls);
+                    return ownerVec;
+                };
+                liveTap.MarkSpeechStarted("u-evict", routeEpoch: 1, AudioDeviceBucket.BuiltInMic);
+                liveTap.AppendPcm24kChunk(voiced800ms, routeEpoch: 1, AudioDeviceBucket.BuiltInMic);
+                await liveTap.AwaitLiveWindowEvaluationForTestingAsync().ConfigureAwait(false);
+                bool liveOwnerBeforeFinal = liveTap.GetLiveSpeakerHint("u-evict") == LiveSpeakerHint.Owner;
+
+                // Stop with null embedding on Final -> finalized Unknown, removing u-evict from live cache.
+                extractor = () =>
+                {
+                    Interlocked.Increment(ref extractCalls);
+                    return null;
+                };
+                liveTap.MarkSpeechStopped("u-evict", voicedDurationMs: 800);
+                _ = await liveTap.GetEvaluationAsync("u-evict", maxWaitMs: 2000).ConfigureAwait(false);
+
+                // Push 9 more finalized utterances to evict u-evict from the 8-entry _completedByUtteranceId cache!
+                for (int k = 0; k < 9; k++)
+                {
+                    string fillerUid = $"u-fill-{k}";
+                    liveTap.MarkSpeechStarted(fillerUid, routeEpoch: 1, AudioDeviceBucket.BuiltInMic);
+                    liveTap.MarkSpeechStopped(fillerUid, voicedDurationMs: 500);
+                    _ = await liveTap.GetEvaluationAsync(fillerUid, maxWaitMs: 2000).ConfigureAwait(false);
+                }
+                bool neverResurrectedAfterEviction = liveTap.GetLiveSpeakerHint("u-evict") == LiveSpeakerHint.Unknown;
+
+                // ClearProfiles bumps ProfileGeneration -> cached hints immediately return Unknown!
                 _ = store.ClearProfiles(AudioDeviceBucket.BuiltInMic);
                 bool invalidatedByClearProfiles = liveTap.GetLiveSpeakerHint("u-live-1") == LiveSpeakerHint.Unknown;
 
-                check(wasOwnerBeforeSwitch && clearedOnSwitch && staysUnknownAfterFinal && invalidatedByClearProfiles,
-                    $"v1.77 R1: cross-route audio immediately clears stale live hint ({wasOwnerBeforeSwitch}/{clearedOnSwitch}/{staysUnknownAfterFinal}) and ClearProfiles invalidates cached hints ({invalidatedByClearProfiles})");
+                check(wasOwnerBeforeSwitch && clearedOnSwitch && staysUnknownAfterFinal &&
+                      liveOwnerBeforeFinal && neverResurrectedAfterEviction && invalidatedByClearProfiles,
+                    $"v1.77 R1/R2: cross-route clears stale hint ({wasOwnerBeforeSwitch}/{clearedOnSwitch}/{staysUnknownAfterFinal}), Final eviction never resurrects live hint ({liveOwnerBeforeFinal}/{neverResurrectedAfterEviction}), ClearProfiles invalidates ({invalidatedByClearProfiles})");
             }
         }
         finally

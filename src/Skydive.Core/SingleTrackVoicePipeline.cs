@@ -398,7 +398,9 @@ public sealed class SingleTrackPlan
     private readonly List<GoalSegment> _segments = [];
     private readonly List<string> _trackedAnonymousUtteranceIds = [];
     private readonly List<string> _lastDispatchedUtteranceIds = [];
-    private bool _hasUnconfirmedActiveUtterance;
+    private readonly HashSet<string> _pendingUnconfirmedUtteranceIds = new(StringComparer.Ordinal);
+    private bool _hasAnonymousUnconfirmedUtterance;
+    private bool _hasFrozenDispatchedSnapshot;
 
     public bool IsActive { get; private set; }
     public ulong TurnEpoch { get; private set; }
@@ -422,13 +424,13 @@ public sealed class SingleTrackPlan
 
     /// <summary>
     /// <c>true</c> ONLY when every contributing segment has been confirmed by an authoritative Final
-    /// AND no younger textless utterance is still pending confirmation.
+    /// AND no pending textless utterance ID remains unconfirmed.
     /// </summary>
     public bool SpeechConfirmed
     {
         get
         {
-            if (_hasUnconfirmedActiveUtterance)
+            if (_hasAnonymousUnconfirmedUtterance || _pendingUnconfirmedUtteranceIds.Count > 0)
                 return false;
             for (int i = 0; i < _segments.Count; i++)
             {
@@ -495,6 +497,8 @@ public sealed class SingleTrackPlan
 
         _segments.Clear();
         _trackedAnonymousUtteranceIds.Clear();
+        _pendingUnconfirmedUtteranceIds.Clear();
+        _hasAnonymousUnconfirmedUtterance = false;
 
         if (validIncoming.Count > 0)
         {
@@ -529,14 +533,16 @@ public sealed class SingleTrackPlan
         IsActive = rendered.Length > 0;
         TurnEpoch = turnEpoch;
         LastDispatchedGoal = rendered;
-        _hasUnconfirmedActiveUtterance = IsActive && !speechConfirmed;
+        if (IsActive && !speechConfirmed)
+            TrackUnconfirmedUtterances(cleanUids, validIncoming);
         _lastDispatchedUtteranceIds.Clear();
         _lastDispatchedUtteranceIds.AddRange(UtteranceIds);
+        _hasFrozenDispatchedSnapshot = IsActive;
     }
 
     /// <summary>
     /// Updates an in-flight active plan on a compatible <c>Run</c> verdict WITHOUT cancelling the active SSE stream,
-    /// preserving ordered UID segments and lossless literal dirty semantics.
+    /// preserving ordered UID segments, per-UID pending confirmation tracking, and lossless literal dirty semantics.
     /// </summary>
     public bool ApplyInFlightRun(
         string incomingText,
@@ -577,13 +583,10 @@ public sealed class SingleTrackPlan
             IReadOnlyList<string> existingUids = UtteranceIds;
             bool coversAllExisting = existingUids.Count > 0 &&
                                      existingUids.All(u => ContainsOrdinal(cleanIncomingUids, u));
-            string renderedCurrent = NormalizeForDedup(ActiveGoal);
-            string normIncoming = NormalizeForDedup(trimmed);
-            if (coversAllExisting &&
-                renderedCurrent.Length > 0 &&
-                (string.Equals(normIncoming, renderedCurrent, StringComparison.Ordinal) ||
-                 normIncoming.StartsWith(renderedCurrent, StringComparison.Ordinal)))
+            if (coversAllExisting)
             {
+                // Multi-UID full revision covering all existing UIDs: replace the rendered goal cleanly
+                // (even when the ASR revision changed the leading prefix) while retaining all UIDs.
                 _segments.Clear();
                 _segments.Add(new GoalSegment(cleanIncomingUids[^1], trimmed, speechConfirmed));
                 for (int i = 0; i < cleanIncomingUids.Count; i++)
@@ -598,7 +601,40 @@ public sealed class SingleTrackPlan
             }
         }
 
-        _hasUnconfirmedActiveUtterance = !speechConfirmed;
+        // Per-UID confirmation reconciliation: confirming UID C MUST NEVER clear a still-pending textless UID B!
+        if (validIncomingSegments.Count > 0)
+        {
+            for (int i = 0; i < validIncomingSegments.Count; i++)
+            {
+                GoalSegment seg = validIncomingSegments[i];
+                if (seg.UtteranceId is not null)
+                {
+                    if (seg.SpeechConfirmed)
+                        _pendingUnconfirmedUtteranceIds.Remove(seg.UtteranceId);
+                    else
+                        _pendingUnconfirmedUtteranceIds.Add(seg.UtteranceId);
+                }
+                else if (seg.SpeechConfirmed)
+                {
+                    _hasAnonymousUnconfirmedUtterance = false;
+                }
+            }
+        }
+        else if (speechConfirmed)
+        {
+            if (cleanIncomingUids.Count > 0)
+            {
+                for (int i = 0; i < cleanIncomingUids.Count; i++)
+                    _pendingUnconfirmedUtteranceIds.Remove(cleanIncomingUids[i]);
+            }
+            else
+            {
+                _hasAnonymousUnconfirmedUtterance = false;
+            }
+        }
+
+        if (!speechConfirmed)
+            TrackUnconfirmedUtterances(cleanIncomingUids, validIncomingSegments);
 
         IReadOnlyList<string> finalUids = UtteranceIds;
         for (int i = 0; i < cleanIncomingUids.Count; i++)
@@ -613,6 +649,13 @@ public sealed class SingleTrackPlan
         return IsDirty;
     }
 
+    /// <summary>Explicitly retires a pending textless utterance ID (e.g. when its empty Final arrives).</summary>
+    public void RetirePendingUtteranceId(string? utteranceId)
+    {
+        if (!string.IsNullOrEmpty(utteranceId))
+            _pendingUnconfirmedUtteranceIds.Remove(utteranceId);
+    }
+
     public string? ConsumeDirtyForDrain()
     {
         if (!IsActive || !IsDirty)
@@ -623,6 +666,7 @@ public sealed class SingleTrackPlan
         LastDispatchedGoal = rendered;
         _lastDispatchedUtteranceIds.Clear();
         _lastDispatchedUtteranceIds.AddRange(UtteranceIds);
+        _hasFrozenDispatchedSnapshot = true;
         return rendered;
     }
 
@@ -631,8 +675,9 @@ public sealed class SingleTrackPlan
         string goalSource = LastDispatchedGoal.Length > 0 ? LastDispatchedGoal : ActiveGoal;
         string norm = NormalizeForDedup(goalSource);
         var uidSet = new HashSet<string>(StringComparer.Ordinal);
-        // Freeze anchor UIDs strictly to those actually dispatched (never marking un-dispatched dirty follow-up UIDs completed).
-        IReadOnlyList<string> ids = _lastDispatchedUtteranceIds.Count > 0 ? _lastDispatchedUtteranceIds : UtteranceIds;
+        // Strictly honor the frozen dispatched snapshot (even when legitimately empty for anonymous turns)
+        // so un-dispatched dirty follow-up UIDs are NEVER absorbed into LastCompletedAnchor!
+        IReadOnlyList<string> ids = _hasFrozenDispatchedSnapshot ? _lastDispatchedUtteranceIds : UtteranceIds;
         for (int i = 0; i < ids.Count; i++)
         {
             if (!string.IsNullOrEmpty(ids[i]))
@@ -765,6 +810,24 @@ public sealed class SingleTrackPlan
         _segments.Add(new GoalSegment(null, trimmed, confirmed));
     }
 
+    private void TrackUnconfirmedUtterances(List<string> cleanUids, List<GoalSegment> incomingSegments)
+    {
+        bool addedUid = false;
+        for (int i = 0; i < cleanUids.Count; i++)
+        {
+            string uid = cleanUids[i];
+            bool explicitlyConfirmedInSegments = incomingSegments.Any(s =>
+                string.Equals(s.UtteranceId, uid, StringComparison.Ordinal) && s.SpeechConfirmed);
+            if (!explicitlyConfirmedInSegments)
+            {
+                _pendingUnconfirmedUtteranceIds.Add(uid);
+                addedUid = true;
+            }
+        }
+        if (!addedUid && cleanUids.Count == 0 && !incomingSegments.Any(static s => !s.SpeechConfirmed))
+            _hasAnonymousUnconfirmedUtterance = true;
+    }
+
     private void ClearActiveOnly()
     {
         IsActive = false;
@@ -773,7 +836,9 @@ public sealed class SingleTrackPlan
         LastDispatchedGoal = string.Empty;
         _trackedAnonymousUtteranceIds.Clear();
         _lastDispatchedUtteranceIds.Clear();
-        _hasUnconfirmedActiveUtterance = false;
+        _pendingUnconfirmedUtteranceIds.Clear();
+        _hasAnonymousUnconfirmedUtterance = false;
+        _hasFrozenDispatchedSnapshot = false;
     }
 
     private static List<string> Deduplicate(IReadOnlyList<string>? ids)

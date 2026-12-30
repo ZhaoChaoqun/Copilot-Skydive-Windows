@@ -1120,6 +1120,7 @@ public sealed class CloudDecisionSidecar : IDisposable
         }
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, shutdownToken);
+        bool IsCanceled() => ct.IsCancellationRequested || shutdownToken.IsCancellationRequested || linkedCts.IsCancellationRequested;
         HttpRequestMessage? request = null;
         bool handedOffToShieldedDrain = false;
         try
@@ -1132,14 +1133,14 @@ public sealed class CloudDecisionSidecar : IDisposable
                 else
                     request.Headers.Add("api-key", _key);
             }
-            catch (OperationCanceledException) when (linkedCts.IsCancellationRequested)
+            catch (OperationCanceledException) when (IsCanceled())
             {
                 double cancelMs = Math.Max(0.0, _nowMs() - startedMs);
                 return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, cancelMs, "cancelled");
             }
             catch
             {
-                if (linkedCts.IsCancellationRequested)
+                if (IsCanceled())
                 {
                     double cancelMs = Math.Max(0.0, _nowMs() - startedMs);
                     return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, cancelMs, "cancelled");
@@ -1152,8 +1153,9 @@ public sealed class CloudDecisionSidecar : IDisposable
                 ? (_foreground() ?? string.Empty)
                 : frontmostApp.Trim();
 
-            // Strict pre-POST cancellation check: never upload voice transcript after caller/shutdown cancellation!
-            if (linkedCts.IsCancellationRequested)
+            // Strict pre-POST cancellation check directly on source tokens (immune to CancelAsync callback lag):
+            // never upload voice transcript after caller/shutdown cancellation!
+            if (IsCanceled())
             {
                 double cancelMs = Math.Max(0.0, _nowMs() - startedMs);
                 return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, cancelMs, "cancelled");
@@ -1216,11 +1218,11 @@ public sealed class CloudDecisionSidecar : IDisposable
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
                 double timeoutMs = Math.Max(0.0, _nowMs() - startedMs);
-                if (linkedCts.IsCancellationRequested)
+                if (IsCanceled())
                     return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, timeoutMs, "cancelled");
                 return DeterministicFallbackRoute(input, reason: "cloud_timeout", latencyMs: timeoutMs);
             }
-            catch (OperationCanceledException) when (linkedCts.IsCancellationRequested)
+            catch (OperationCanceledException) when (IsCanceled())
             {
                 handedOffToShieldedDrain = true;
                 HttpRequestMessage reqToDispose = request;
@@ -1241,7 +1243,7 @@ public sealed class CloudDecisionSidecar : IDisposable
             using (reply)
             {
                 double latencyMs = Math.Max(0.0, _nowMs() - startedMs);
-                if (linkedCts.IsCancellationRequested)
+                if (IsCanceled())
                     return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, latencyMs, "cancelled");
 
                 int statusCode = (int)reply.StatusCode;
@@ -1253,7 +1255,7 @@ public sealed class CloudDecisionSidecar : IDisposable
 
                 byte[] bytes = await reply.Content.ReadAsByteArrayAsync(linkedCts.Token).ConfigureAwait(false);
                 latencyMs = Math.Max(0.0, _nowMs() - startedMs);
-                if (linkedCts.IsCancellationRequested)
+                if (IsCanceled())
                     return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, latencyMs, "cancelled");
 
                 bool parsed;
@@ -1356,7 +1358,7 @@ public sealed class CloudDecisionSidecar : IDisposable
                     null);
             }
         }
-        catch (OperationCanceledException) when (linkedCts.IsCancellationRequested)
+        catch (OperationCanceledException) when (IsCanceled())
         {
             double cancelMs = Math.Max(0.0, _nowMs() - startedMs);
             return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, cancelMs, "cancelled");
@@ -1364,7 +1366,7 @@ public sealed class CloudDecisionSidecar : IDisposable
         catch
         {
             double errMs = Math.Max(0.0, _nowMs() - startedMs);
-            if (linkedCts.IsCancellationRequested)
+            if (IsCanceled())
                 return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, errMs, "cancelled");
             return DeterministicFallbackRoute(input, reason: "cloud_transport_failed", latencyMs: errMs);
         }

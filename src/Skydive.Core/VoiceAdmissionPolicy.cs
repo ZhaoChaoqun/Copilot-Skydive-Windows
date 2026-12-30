@@ -2175,6 +2175,9 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
                         }
                     }
                     _completedByUtteranceId[utteranceId] = evaluation;
+                    // Retire any pre-Final live sliding-window hint atomically under the same lock so
+                    // later eviction of _completedByUtteranceId (cap 8) can NEVER resurrect a stale live hint (cap 16)!
+                    _liveSpeakerByUtteranceId.Remove(utteranceId);
                     if (retainDualRailPcm)
                         _retainedPcmByUtteranceId[utteranceId] = (pcm24kData, completedAt);
                     else
