@@ -1039,19 +1039,16 @@ public sealed partial class AgentSession
             if (_activeTurn is { } turn &&
                 string.Equals(turn.PreflightSteeringBrakeUid, key, StringComparison.Ordinal))
             {
-                // Leaf lock _voiceAdmissionGate inside _turnControlGate: atomically verify no other caller has
-                // claimed admission for key before allowing an unclaimed exit to revoke the turn's steering gate!
-                if (!callerClaimedAdmission)
+                // Leaf lock _voiceAdmissionGate inside _turnControlGate: atomically verify unclaimed state AND
+                // clear gate + mark HardRevoked inside the same critical section so a valid claimant can never race!
+                lock (_voiceAdmissionGate)
                 {
-                    lock (_voiceAdmissionGate)
-                    {
-                        if (_claimedVoiceAdmissionUids.Contains(key))
-                            return null;
-                    }
+                    if (!callerClaimedAdmission && _claimedVoiceAdmissionUids.Contains(key))
+                        return null;
+                    turn.PreflightSteeringBrakeUid = null;
+                    turn.HardRevoked = true;
+                    turn.AcceptingSteering = false;
                 }
-                turn.PreflightSteeringBrakeUid = null;
-                turn.HardRevoked = true;
-                turn.AcceptingSteering = false;
                 waitersToResume = turn.Permit.RevokeDetachingWaiters();
                 holdWaiter = DetachContinuationHoldWaiterLocked(turn, clearFollowUpUids: true);
                 stepCtsToCancel = turn.StepCts;

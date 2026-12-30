@@ -2935,7 +2935,9 @@ public sealed partial class AgentSession : IDisposable
                             if (!stepStillOwned)
                             {
                                 currentTurn.AcceptingSteering = false;
-                                if (currentTurn.PreflightSteeringBrakeUid is { } expiredGateUid)
+                                if (ReferenceEquals(_activeTurn, currentTurn) &&
+                                    currentTurn.Epoch == TurnEpoch &&
+                                    currentTurn.PreflightSteeringBrakeUid is { } expiredGateUid)
                                 {
                                     currentTurn.PreflightSteeringBrakeUid = null;
                                     RemovePendingBargeInLocked(expiredGateUid, out expiredWindowGateTimer);
@@ -3117,7 +3119,9 @@ public sealed partial class AgentSession : IDisposable
                         if (!steeringPermitValid)
                         {
                             currentTurn.AcceptingSteering = false;
-                            if (currentTurn.PreflightSteeringBrakeUid is { } expiredGateUid)
+                            if (ReferenceEquals(_activeTurn, currentTurn) &&
+                                currentTurn.Epoch == TurnEpoch &&
+                                currentTurn.PreflightSteeringBrakeUid is { } expiredGateUid)
                             {
                                 currentTurn.PreflightSteeringBrakeUid = null;
                                 RemovePendingBargeInLocked(expiredGateUid, out expiredPermitGateTimer);
