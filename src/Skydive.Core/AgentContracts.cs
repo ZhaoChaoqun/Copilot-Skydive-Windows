@@ -903,6 +903,12 @@ public interface IAgentModelClient
     /// </summary>
     bool? DefaultIncludeVoiceAdmissionRules => null;
     /// <summary>
+    /// Synchronizes the session's effective system-prompt ordering and static Active speaker admission flag
+    /// into the model client so Tier-1 / Reset / Geometry-sync warmups match formal turns byte-for-byte
+    /// without downgrading environment-configured policies.
+    /// </summary>
+    void SyncSystemPromptOptions(ReplyActionOrder replyActionOrder, bool includeVoiceAdmissionRules) { }
+    /// <summary>
     /// Synchronizes transport geometry metadata without concrete Terra* downcasts (PR #41).
     /// Returns updated prompt character count, or <c>null</c> when unsupported.
     /// </summary>

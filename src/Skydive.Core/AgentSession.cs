@@ -501,6 +501,7 @@ public sealed partial class AgentSession : IDisposable
                         : SpeakerAdmissionRuntimeMode.Shadow))
                 : SkydiveEnvConfig.ResolveSpeakerAdmissionMode());
         Volatile.Write(ref _speakerAdmissionModeRaw, (int)resolvedAdmissionMode);
+        _model.SyncSystemPromptOptions(_replyActionOrder, resolvedAdmissionMode == SpeakerAdmissionRuntimeMode.Active);
         _speakerEmbeddingEngine = speakerEmbeddingEngine ?? new SpeakerEmbeddingEngine(UnavailableSpeakerEmbeddingBackend.Instance);
         _speakerProfileStore = speakerProfileStore ?? new SpeakerProfileStore(
             Path.Combine(Path.GetTempPath(), $"skydive-speaker-profiles-session-{Guid.NewGuid():N}.json"),
@@ -3913,6 +3914,8 @@ public sealed partial class AgentSession : IDisposable
                 string? discardedPartialProse = null;
                 void FinalizeIncompleteNarration(bool turnContinuing)
                 {
+                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                        return;
                     string? partialProse = discardedPartialProse;
                     lock (_streamingPreviewGate)
                     {
@@ -7517,7 +7520,13 @@ public sealed partial class AgentSession : IDisposable
             if (lockAcquired)
             {
                 if (_desktop.HeldInputs.Count > 0)
+                {
                     await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                    string[] remainingHeld = _desktop.HeldInputs.ToArray();
+                    UpdateSnapshotIf(
+                        () => currentTurn.Epoch == TurnEpoch,
+                        s => s with { HeldInputs = remainingHeld });
+                }
                 await SafeHideAgentCursorAsync().ConfigureAwait(false);
             }
 
@@ -8098,15 +8107,21 @@ public sealed partial class AgentSession : IDisposable
 
         if (turn.Epoch == TurnEpoch)
         {
-            UpdateSnapshot(s => s with
-            {
-                State = AgentSessionState.Idle,
-                StatusText = budgetExhausted ? "Step budget reached" : "Ready",
-                LiveSayText = finalSay,
-                StepCount = stepsExecuted,
-                VoiceActive = false,
-                HeldInputs = Array.Empty<string>()
-            });
+            bool heldReleaseFailed = string.Equals(stopReason, "held_input_release_failed", StringComparison.Ordinal);
+            string[] liveHeld = _desktop.HeldInputs.ToArray();
+            UpdateSnapshotIf(
+                () => turn.Epoch == TurnEpoch,
+                s => s with
+                {
+                    State = heldReleaseFailed ? AgentSessionState.Error : AgentSessionState.Idle,
+                    StatusText = heldReleaseFailed
+                        ? "Error: Failed to release held input"
+                        : budgetExhausted ? "Step budget reached" : "Ready",
+                    LiveSayText = finalSay,
+                    StepCount = stepsExecuted,
+                    VoiceActive = false,
+                    HeldInputs = liveHeld
+                });
         }
 
         return new AgentTurnReport(

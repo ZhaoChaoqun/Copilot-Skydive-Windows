@@ -291,12 +291,14 @@ internal static class V165ReplyActionOrderTests
             CapturedModelRequest[] sent = captured.ToArray();
             bool ok = w == TerraKvWarmupOutcome.Warmed &&
                       report.Completed &&
-                      session.ReplyActionOrder == terra.Options.ReplyActionOrder &&
-                      session.IsActiveSpeakerAdmissionEnabled == terra.Options.IncludeVoiceAdmissionRules &&
+                      session.ReplyActionOrder == ReplyActionOrder.ReplyBeforeAction &&
+                      session.IsActiveSpeakerAdmissionEnabled &&
                       sent.Length == 2 &&
+                      sent[0].Instructions.Contains("- Brief progress narration:", StringComparison.Ordinal) &&
+                      sent[0].Instructions.Contains("Voice admission", StringComparison.Ordinal) &&
                       string.Equals(sent[0].Instructions, sent[1].Instructions, StringComparison.Ordinal);
             check(ok,
-                $"v1.65 #175: Core default options inherit TerraResponsesClient ReplyActionOrder and Active admission parity without prefix split (sent={sent.Length}, terraOrder={terra.Options.ReplyActionOrder}, sessionOrder={session.ReplyActionOrder}, activeMatch={session.IsActiveSpeakerAdmissionEnabled == terra.Options.IncludeVoiceAdmissionRules})");
+                $"v1.65 #175: Core dual-default options preserve env ReplyBeforeAction and Active admission and sync Tier-1 without prefix split (sent={sent.Length}, sessionOrder={session.ReplyActionOrder}, active={session.IsActiveSpeakerAdmissionEnabled}, eq={(sent.Length == 2 && sent[0].Instructions == sent[1].Instructions)})");
         }
         finally
         {
@@ -508,7 +510,12 @@ internal static class V165ReplyActionOrderTests
             }))
         {
             var r = await stuckSession.SubmitTurnAsync("Hold then stuck release", fromVoice: false);
-            stuckFailedClosed = !r.Completed && r.StopReason == "held_input_release_failed" && stuckCalls == 2;
+            stuckFailedClosed =
+                !r.Completed &&
+                r.StopReason == "held_input_release_failed" &&
+                stuckCalls == 2 &&
+                stuckSession.Snapshot.State == AgentSessionState.Error &&
+                stuckSession.Snapshot.HeldInputs.Contains("ctrl");
         }
 
         //    (e) Codex P1 #1: Late steering enqueued during final-step response.incomplete (in the window after line 3938
@@ -637,6 +644,51 @@ internal static class V165ReplyActionOrderTests
             diagInc += $", resetHud=({triggeredReset},{r.Interrupted},{resetSession.Snapshot.State})";
         }
 
+        //    (h) Codex R3 P2 #3: Reset triggered inside model.turn telemetry callback (no held inputs) MUST NOT
+        //        re-emit stale prose narration from the obsolete turn!
+        bool noStaleNarrationAfterModelTurnReset;
+        AgentSession? modelTurnResetRef = null;
+        bool resetFiredOnModelTurn = false;
+        int narrationAfterResetCount = 0;
+        var modelTurnResetTelemetry = new CallbackTelemetrySink((eventType, _) =>
+        {
+            if (eventType == "model.turn" && !resetFiredOnModelTurn && modelTurnResetRef is not null)
+            {
+                resetFiredOnModelTurn = true;
+                modelTurnResetRef.ResetSession();
+            }
+        });
+        using (var mtResetSession = new AgentSession(
+            new ScriptedOutcomeModel(
+                (_, _) => Task.FromResult(new ModelTurnOutcome("Opening Calculator.\n", null, "incomplete", false, null, 1))),
+            SkydiveWireProtocol.Default,
+            new StubDesktop(),
+            new StubOverlay(),
+            modelTurnResetTelemetry,
+            new StubArchive(),
+            new StubMemory(),
+            new AgentSessionOptions
+            {
+                EnableInterCommandPacing = false,
+                MaxStepsPerTurn = 1,
+                ReplyActionOrder = ReplyActionOrder.ReplyBeforeAction
+            }))
+        {
+            modelTurnResetRef = mtResetSession;
+            mtResetSession.NarrationUpdated += _ =>
+            {
+                if (resetFiredOnModelTurn)
+                    narrationAfterResetCount++;
+            };
+            var r = await mtResetSession.SubmitTurnAsync("Reset in model.turn callback", fromVoice: false);
+            noStaleNarrationAfterModelTurnReset =
+                resetFiredOnModelTurn &&
+                r.Interrupted &&
+                narrationAfterResetCount == 0 &&
+                mtResetSession.Snapshot.State == AgentSessionState.Idle;
+            diagInc += $", mtReset=({resetFiredOnModelTurn},{r.Interrupted},postNar={narrationAfterResetCount})";
+        }
+
         check(recoveredContinuationOk &&
               narrationFinalizedBeforeRetry &&
               newlineBoundaryFailedClosed &&
@@ -645,8 +697,9 @@ internal static class V165ReplyActionOrderTests
               stuckFailedClosed &&
               lateSteerHonored &&
               earlySteerSafeOk &&
-              resetDuringFinalizeSafe,
-            $"v1.65 #175: response.incomplete prose-only safety (retry/narration-finalize/cap/held-release/late+early-steering/reset-HUD) ({diagInc}, heldOk={heldReleasedBeforeRetry}, stuckOk={stuckFailedClosed})");
+              resetDuringFinalizeSafe &&
+              noStaleNarrationAfterModelTurnReset,
+            $"v1.65 #175: response.incomplete prose-only safety (retry/narration-finalize/cap/held-release/late+early-steering/reset-HUD+narration) ({diagInc}, heldOk={heldReleasedBeforeRetry}, stuckOk={stuckFailedClosed})");
     }
 
     private static async Task<bool> WaitUntilAsync(Func<bool> predicate, int timeoutMs)

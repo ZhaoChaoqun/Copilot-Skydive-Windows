@@ -740,9 +740,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
     private sealed class TerraStreamRateLimitException(string message) : Exception(message);
     private readonly object _turnGate = new();
+    private readonly bool _optionsExplicit;
     private readonly bool _managesSystemPrompt;
     private readonly string? _userCustomInstructions;
     private readonly Func<string?>? _memorySnapshotLoader;
+    private ReplyActionOrder _replyActionOrder;
+    private bool _includeVoiceAdmissionRules;
 
     private sealed class SpeculativeEntry(
         Guid id,
@@ -1056,7 +1059,10 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         _injectedHandler = handler;
         _hasCustomHttpHandler = hasCustomHttpHandler;
         _allowKvWarmupWithCustomHandler = allowKvWarmupWithCustomHandler;
+        _optionsExplicit = options is not null;
         _options = options ?? new TerraClientOptions();
+        _replyActionOrder = _options.ReplyActionOrder;
+        _includeVoiceAdmissionRules = _options.IncludeVoiceAdmissionRules;
         _telemetry = telemetry ?? NullTelemetrySink.Instance;
         _streamExecutorOverride = streamExecutorOverride;
         _prewarmHandlerOverride = prewarmHandlerOverride;
@@ -1095,8 +1101,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             visibleOverlaysSummary: null,
             memorySnapshot: _frozenMemorySnapshot,
             userCustomInstructions: _userCustomInstructions,
-            includeVoiceAdmissionRules: _options.IncludeVoiceAdmissionRules,
-            replyActionOrder: _options.ReplyActionOrder);
+            includeVoiceAdmissionRules: _includeVoiceAdmissionRules,
+            replyActionOrder: _replyActionOrder);
 
         _window = new TerraConversationWindow(
             _options.ImageHighWatermark,
@@ -1135,8 +1141,14 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     }
 
     public TerraClientOptions Options => _options;
-    public ReplyActionOrder? DefaultReplyActionOrder => _options.ReplyActionOrder;
-    public bool? DefaultIncludeVoiceAdmissionRules => _options.IncludeVoiceAdmissionRules;
+    public ReplyActionOrder? DefaultReplyActionOrder
+    {
+        get { if (!_optionsExplicit) return null; lock (_turnGate) return _replyActionOrder; }
+    }
+    public bool? DefaultIncludeVoiceAdmissionRules
+    {
+        get { if (!_optionsExplicit) return null; lock (_turnGate) return _includeVoiceAdmissionRules; }
+    }
     public TerraConversationWindow Window => _window;
     public int SyncedPictureWidth => _syncedPictureWidth;
     public int SyncedPictureHeight => _syncedPictureHeight;
@@ -1375,14 +1387,60 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         visibleOverlaysSummary: null,
                         memorySnapshot: _frozenMemorySnapshot,
                         userCustomInstructions: _userCustomInstructions,
-                        includeVoiceAdmissionRules: _options.IncludeVoiceAdmissionRules,
-                        replyActionOrder: _options.ReplyActionOrder);
+                        includeVoiceAdmissionRules: _includeVoiceAdmissionRules,
+                        replyActionOrder: _replyActionOrder);
                     if (kvToCancel is null &&
                         _kvWarmupInFlightPrefix is { } inFlightMem &&
                         inFlightMem != CurrentKvWarmupPrefixKeyLocked())
                     {
                         kvToCancel = DetachKvWarmupLocked();
                     }
+                }
+            }
+        }
+        TryCancel(specToCancel);
+        CancelAll(rollbackCancels);
+        EmitAbortedSpeculativeUsages(abortedUsages);
+        TryCancelAndDispose(kvToCancel);
+        TryCancel(visualToCancel);
+    }
+
+    public void SyncSystemPromptOptions(ReplyActionOrder replyActionOrder, bool includeVoiceAdmissionRules)
+    {
+        CancellationTokenSource? kvToCancel = null;
+        CancellationTokenSource? visualToCancel = null;
+        CancellationTokenSource? specToCancel = null;
+        List<CancellationTokenSource>? rollbackCancels = null;
+        List<(ModelTokenUsage Usage, string? ReasoningEffort, int RetainedImages)>? abortedUsages = null;
+        lock (_turnGate)
+        {
+            if (_replyActionOrder == replyActionOrder && _includeVoiceAdmissionRules == includeVoiceAdmissionRules)
+                return;
+            _replyActionOrder = replyActionOrder;
+            _includeVoiceAdmissionRules = includeVoiceAdmissionRules;
+            if (_managesSystemPrompt)
+            {
+                int width = _syncedPictureWidth > 0 ? _syncedPictureWidth : SkydiveEnvConfig.DefaultCaptureMaxWidth;
+                int height = _syncedPictureHeight > 0 ? _syncedPictureHeight : (int)Math.Round(width * 9.0 / 16.0);
+                string updated = SkydiveWireProtocol.Default.BuildSystemPrompt(
+                    SkydiveWireProtocol.Default.SupportedToolNames,
+                    width,
+                    height,
+                    visibleOverlaysSummary: null,
+                    memorySnapshot: _frozenMemorySnapshot,
+                    userCustomInstructions: _userCustomInstructions,
+                    includeVoiceAdmissionRules: _includeVoiceAdmissionRules,
+                    replyActionOrder: _replyActionOrder);
+                if (!string.Equals(updated, _currentInstructions, StringComparison.Ordinal))
+                {
+                    specToCancel = DetachUnpromotedSpeculativeLocked(out rollbackCancels, out abortedUsages);
+                    _currentInstructions = updated;
+                    unchecked { _conversationStateVersion++; }
+                    _window.InvalidateChain();
+                    if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != CurrentKvWarmupPrefixKeyLocked())
+                        kvToCancel = DetachKvWarmupLocked();
+                    if (_visualKvWarmupInFlightKey is not null)
+                        visualToCancel = DetachVisualKvWarmupLocked();
                 }
             }
         }
@@ -1431,8 +1489,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     visibleOverlaysSummary: null,
                     memorySnapshot: _frozenMemorySnapshot,
                     userCustomInstructions: _userCustomInstructions,
-                    includeVoiceAdmissionRules: _options.IncludeVoiceAdmissionRules,
-                    replyActionOrder: _options.ReplyActionOrder);
+                    includeVoiceAdmissionRules: _includeVoiceAdmissionRules,
+                    replyActionOrder: _replyActionOrder);
                 if (!string.Equals(updated, _currentInstructions, StringComparison.Ordinal))
                 {
                     // PR #111 P0 fix: restore any awaiting pre-adoption promotion BEFORE bumping _conversationStateVersion!
