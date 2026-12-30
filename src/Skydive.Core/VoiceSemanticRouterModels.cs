@@ -121,7 +121,7 @@ public sealed class RouterRecentAmbientBuffer
     public const int DefaultMaxTotalChars = 200;
     public const double DefaultTtlSeconds = 90.0;
 
-    public sealed record Entry(string Text, LiveSpeakerHint Speaker, double CapturedAt);
+    public sealed record Entry(string Text, LiveSpeakerHint Speaker, double CapturedAt, string? UtteranceId = null);
 
     private readonly object _sync = new();
     private readonly Func<double> _clock;
@@ -154,31 +154,32 @@ public sealed class RouterRecentAmbientBuffer
     }
 
     /// <summary>
-    /// Appends a sanitized ambient utterance at <paramref name="now"/>, evicting expired entries first
+    /// Appends a sanitized ambient utterance at <paramref name="now"/>, evicting expired entries first,
+    /// deduplicating partial-&gt;final revisions sharing a non-empty <paramref name="utteranceId"/> in place,
     /// and enforcing both <see cref="MaxEntries"/> and <see cref="MaxTotalChars"/> FIFO caps.
     /// </summary>
-    public void Append(string? text, LiveSpeakerHint speaker, double now)
+    public void Append(string? text, LiveSpeakerHint speaker, double now, string? utteranceId = null)
     {
         if (!double.IsFinite(now))
             return;
 
         lock (_sync)
-            AppendLocked(text, speaker, now);
+            AppendLocked(text, speaker, now, utteranceId);
     }
 
     /// <summary>Convenience overload reading the injected monotonic clock inside <c>_sync</c>.</summary>
-    public void Append(string? text, LiveSpeakerHint speaker)
+    public void Append(string? text, LiveSpeakerHint speaker, string? utteranceId = null)
     {
         lock (_sync)
         {
             double now = _clock();
             if (!double.IsFinite(now))
                 return;
-            AppendLocked(text, speaker, now);
+            AppendLocked(text, speaker, now, utteranceId);
         }
     }
 
-    private void AppendLocked(string? text, LiveSpeakerHint speaker, double now)
+    private void AppendLocked(string? text, LiveSpeakerHint speaker, double now, string? utteranceId)
     {
         PruneExpiredLocked(now);
         string sanitized = Sanitize(text);
@@ -189,7 +190,21 @@ public sealed class RouterRecentAmbientBuffer
         if (boundedText.Length == 0)
             return;
 
-        _entries.Add(new Entry(boundedText, speaker, now));
+        string? normalizedUid = string.IsNullOrEmpty(utteranceId) ? null : utteranceId;
+        var entry = new Entry(boundedText, speaker, now, normalizedUid);
+
+        if (normalizedUid is not null)
+        {
+            int existingIdx = _entries.FindLastIndex(e => string.Equals(e.UtteranceId, normalizedUid, StringComparison.Ordinal));
+            if (existingIdx >= 0)
+                _entries[existingIdx] = entry;
+            else
+                _entries.Add(entry);
+        }
+        else
+        {
+            _entries.Add(entry);
+        }
 
         if (_entries.Count > MaxEntries)
             _entries.RemoveRange(0, _entries.Count - MaxEntries);

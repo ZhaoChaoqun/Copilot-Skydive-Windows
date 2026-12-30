@@ -460,6 +460,8 @@ public sealed record EffectLedgerEntry(
 public sealed class EffectLedger
 {
     public const int DefaultMaxEntriesPerBucket = 24;
+    public const string ContinuationLedgerNote =
+        "Earlier commands may already have taken effect. Use this picture to decide what to do next.";
     public const string InterruptedHonestNote =
         "Earlier commands may already have taken effect. Use this picture to decide what to do next. Do not repeat those actions blindly.";
 
@@ -572,13 +574,23 @@ public sealed class EffectLedger
         }
     }
 
-    public bool CompleteExecutingExternalAsFailed(string description, string? detail = null, string? expectedCommandId = null)
+    public bool CompleteExecutingExternalAsFailed(
+        string description,
+        string? detail = null,
+        string? expectedCommandId = null,
+        int postedEvents = 0,
+        int deliveredUtf16Units = 0)
     {
         lock (_gate)
         {
+            // Snapshot counter BEFORE clearing _executingCounter so partial OS dispatches on failure
+            // are preserved and normalized to Interrupted (never lost as 0,0 Failed).
+            int effPosted = Math.Max(Math.Max(0, postedEvents), _executingCounter?.PostedEvents ?? 0);
+            int effUnits = Math.Max(Math.Max(0, deliveredUtf16Units), _executingCounter?.DeliveredUtf16Units ?? 0);
             if (expectedCommandId is not null &&
                 string.Equals(_lastSettledInterruptedCommandId, expectedCommandId, StringComparison.Ordinal))
             {
+                MergeInterruptedCountsLocked(expectedCommandId, effPosted, effUnits);
                 return false;
             }
             string? cmdId = expectedCommandId ?? _executingCommandId;
@@ -586,8 +598,10 @@ public sealed class EffectLedger
             _executingExternalDescription = null;
             _executingCommandId = null;
             _executingCounter = null;
-            RecordReceiptLocked(cmdId, description, CommandExecutionStatus.Failed, 0, 0, detail,
+            CommandReceipt? settled = RecordReceiptLocked(cmdId, description, CommandExecutionStatus.Failed, effPosted, effUnits, detail,
                 isExternalAction: true, isVisualAction: false);
+            if (settled is { Status: CommandExecutionStatus.Interrupted })
+                _lastSettledInterruptedCommandId = settled.CommandId;
             return true;
         }
     }
@@ -866,6 +880,20 @@ public sealed class EffectLedger
         }
     }
 
+    /// <summary>
+    /// Production Tier-2 <c>[EffectLedger]</c> block rendered on continuation, post-stop, and post-redirect
+    /// turns so the planner always sees exact 4-state receipts and honest continuation guidance.
+    /// </summary>
+    public string? RenderTier2CommandLedgerBlock()
+    {
+        string body = RenderCommandReceiptsSummary();
+        if (body.Length == 0)
+            return null;
+        if (body.Contains(ContinuationLedgerNote, StringComparison.Ordinal))
+            return $"[EffectLedger]\n{body}";
+        return $"[EffectLedger]\n{body}\n{ContinuationLedgerNote}";
+    }
+
     public string BuildSummary()
     {
         lock (_gate)
@@ -981,18 +1009,27 @@ public sealed class EffectLedger
             resolvedId = $"#{_nextCommandSequence++}";
         }
         string? cleanDetail = SanitizeDetail(detail);
+        int clampedPosted = Math.Max(0, postedEvents);
+        int clampedUnits = Math.Max(0, deliveredUtf16Units);
+
+        // 4-state invariant (#190): a failed command that already dispatched OS events or UTF-16 text
+        // MUST normalize to Interrupted so partial external side effects can never bypass no-replay guards.
+        CommandExecutionStatus normalizedStatus =
+            status == CommandExecutionStatus.Failed && (clampedPosted > 0 || clampedUnits > 0)
+                ? CommandExecutionStatus.Interrupted
+                : status;
 
         var receipt = new CommandReceipt(
             resolvedId,
             cleanKind,
-            status,
-            postedEvents,
-            deliveredUtf16Units,
+            normalizedStatus,
+            clampedPosted,
+            clampedUnits,
             cleanDetail,
             isExternalAction,
             isVisualAction);
 
-        switch (status)
+        switch (normalizedStatus)
         {
             case CommandExecutionStatus.Succeeded:
                 _confirmedCount++;
@@ -1020,12 +1057,12 @@ public sealed class EffectLedger
         int statusCount = 0;
         for (int i = 0; i < _receipts.Count; i++)
         {
-            if (_receipts[i].Status == status)
+            if (_receipts[i].Status == normalizedStatus)
                 statusCount++;
         }
         if (statusCount > _maxEntriesPerBucket)
         {
-            int oldestIdx = _receipts.FindIndex(r => r.Status == status);
+            int oldestIdx = _receipts.FindIndex(r => r.Status == normalizedStatus);
             if (oldestIdx >= 0)
                 _receipts.RemoveAt(oldestIdx);
         }

@@ -133,15 +133,6 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
         "hang on", "hang on a second", "hang on a sec"
     };
 
-    private static readonly HashSet<string> PureDirectiveCancelPhrases = new(StringComparer.Ordinal)
-    {
-        "stop right now", "cancel right now", "abort right now",
-        "stop immediately", "cancel immediately", "abort immediately",
-        "stop everything", "cancel everything", "abort everything"
-    };
-
-    private static readonly char[] ClauseSeparators = [',', '，', '。', '.', ';', '；', ':', '：', '!', '?', '！', '？', '、', '—', '-'];
-
     internal const string CanStartNowInstructions =
         "Can a desktop assistant safely start one concrete, reversible leading step in user_partial_transcript now? Judge the first step, not whether the sentence is complete. 首步明确且安全可逆即可，不必等整句说完。";
     internal const string CanStartNowTrueCriteria =
@@ -410,34 +401,7 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
         if (trimmed.Length == 0 || IsExplicitHoldPhrase(trimmed))
             return false;
 
-        if (IsSinglePureEmergencyBrakeClause(trimmed))
-            return true;
-
-        // Multi-clause pure brakes (e.g. "cancel, don't do it", "停，别发了") match iff EVERY non-empty
-        // clause is a pure brake (never a compound redirect such as "不对，别开 Teams 了，开 Slack").
-        if (trimmed.IndexOfAny(ClauseSeparators) < 0)
-            return false;
-
-        string[] parts = trimmed.Split(ClauseSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (parts.Length < 2)
-            return false;
-
-        for (int i = 0; i < parts.Length; i++)
-        {
-            if (!IsSinglePureEmergencyBrakeClause(parts[i]))
-                return false;
-        }
-        return true;
-    }
-
-    private static bool IsSinglePureEmergencyBrakeClause(string clause)
-    {
-        if (clause.Length == 0 || IsExplicitHoldPhrase(clause))
-            return false;
-        if (VoiceAdmissionPolicy.IsUrgentBrakePhrase(clause))
-            return true;
-        string normalized = NormalizeHoldOrDirectivePhrase(clause);
-        return normalized.Length > 0 && PureDirectiveCancelPhrases.Contains(normalized);
+        return VoiceBrakeClassifier.ClassifyBrakeIntent(trimmed).Kind == VoiceBrakeIntentKind.BrakeOnly;
     }
 
     private static string NormalizeHoldOrDirectivePhrase(string? text)

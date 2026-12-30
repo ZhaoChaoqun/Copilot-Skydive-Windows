@@ -1109,8 +1109,18 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         PcmChunk,
         PcmDropped,
         SpeechStarted,
-        SpeechStopped
+        SpeechStopped,
+        Barrier
     }
+
+    /// <summary>Minimum accumulated active voiced audio (ms) before running live sliding-window CAM++.</summary>
+    public const double DefaultLiveWindowMinDurationMs = 600.0;
+    /// <summary>Target refresh cadence (seconds) for asynchronous live sliding-window CAM++ updates.</summary>
+    public const double DefaultLiveWindowRefreshIntervalSeconds = 0.5;
+    /// <summary>Trailing voiced PCM window (seconds) evaluated by live sliding-window CAM++.</summary>
+    public const double DefaultLiveWindowSeconds = 1.5;
+    /// <summary>Maximum trailing PCM span (bytes @ 24 kHz PCM16 mono, 3.5 s) snapshotted for live multi-window evaluation.</summary>
+    private const int MaxLiveWindowSnapshotBytes = 3 * SampleRate24k * 2 + (SampleRate24k / 2) * 2;
 
     private readonly struct TapEvent
     {
@@ -1124,6 +1134,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         public int? VoicedDurationMs { get; init; }
         public TaskCompletionSource<VoiceSpeakerUtteranceEvaluation?>? PreRegisteredTcs { get; init; }
         public CancellationTokenSource? PreRegisteredCts { get; init; }
+        public TaskCompletionSource? BarrierTcs { get; init; }
     }
 
     private readonly SpeakerEmbeddingEngine _engine;
@@ -1162,6 +1173,13 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
     private readonly Dictionary<string, (byte[] Pcm, double CompletedAt)> _retainedPcmByUtteranceId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (TaskCompletionSource<VoiceSpeakerUtteranceEvaluation?> Tcs, CancellationTokenSource Cts)> _inFlightByUtteranceId =
         new(StringComparer.Ordinal);
+    private readonly Dictionary<string, LiveSpeakerHint> _liveSpeakerByUtteranceId = new(StringComparer.Ordinal);
+    private readonly Queue<string> _liveSpeakerOrder = new();
+    private double _lastLiveEvalAtMonotonic = double.NegativeInfinity;
+    private ulong _activeLiveEvalToken;
+    private bool _liveEvalInFlight;
+    private CancellationTokenSource? _liveEvalCts;
+    private Task? _liveEvalTask;
     private bool _disposed;
 
     public VoiceSpeakerAudioTap(
@@ -1172,12 +1190,22 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         double pcmRetentionTtlSeconds = DefaultPcmRetentionTtlSeconds,
         Func<double>? nowProvider = null,
         Func<AudioDeviceBucket>? deviceBucketProvider = null,
-        Func<ulong>? routeEpochProvider = null)
+        Func<ulong>? routeEpochProvider = null,
+        bool liveSlidingWindowEnabled = false,
+        double liveWindowMinDurationMs = DefaultLiveWindowMinDurationMs,
+        double liveWindowRefreshIntervalSeconds = DefaultLiveWindowRefreshIntervalSeconds)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _profileStore = profileStore ?? throw new ArgumentNullException(nameof(profileStore));
         _proximityEstimator = proximityEstimator ?? new AcousticProximityEstimator();
         DualRailEnabled = dualRailEnabled;
+        LiveSlidingWindowEnabled = liveSlidingWindowEnabled;
+        LiveWindowMinDurationMs = double.IsFinite(liveWindowMinDurationMs) && liveWindowMinDurationMs >= 0.0
+            ? liveWindowMinDurationMs
+            : DefaultLiveWindowMinDurationMs;
+        LiveWindowRefreshIntervalSeconds = double.IsFinite(liveWindowRefreshIntervalSeconds) && liveWindowRefreshIntervalSeconds >= 0.0
+            ? liveWindowRefreshIntervalSeconds
+            : DefaultLiveWindowRefreshIntervalSeconds;
         PcmRetentionTtlSeconds = double.IsFinite(pcmRetentionTtlSeconds) && pcmRetentionTtlSeconds > 0.0
             ? pcmRetentionTtlSeconds
             : DefaultPcmRetentionTtlSeconds;
@@ -1189,6 +1217,9 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
     }
 
     public bool DualRailEnabled { get; }
+    public bool LiveSlidingWindowEnabled { get; }
+    public double LiveWindowMinDurationMs { get; }
+    public double LiveWindowRefreshIntervalSeconds { get; }
     public double PcmRetentionTtlSeconds { get; }
 
     public ulong CurrentSessionGeneration
@@ -1312,6 +1343,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         ulong fallbackProfileGen = _profileStore.CurrentProfileGeneration;
 
         bool releaseSignal = false;
+        CancellationTokenSource? liveCtsToCancel = null;
         lock (_stateLock)
         {
             if (_disposed)
@@ -1324,6 +1356,17 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             {
                 string evictedUid = _stoppedUtteranceOrder.Dequeue();
                 _stoppedUtteranceIds.Remove(evictedUid);
+            }
+
+            // Synchronously cancel any in-flight sliding-window liveEvalTask for this utterance so it
+            // never contends with Final EvaluateCapturedPcmAsync (macOS PR #190 Round-1).
+            if (_activeUtteranceId is null || string.Equals(_activeUtteranceId, utteranceId, StringComparison.Ordinal))
+            {
+                _activeLiveEvalToken = unchecked(_activeLiveEvalToken + 1);
+                _liveEvalInFlight = false;
+                liveCtsToCancel = _liveEvalCts;
+                _liveEvalCts = null;
+                _liveEvalTask = null;
             }
 
             // Synchronously pre-register the identity-fenced wait slot BEFORE returning so a fast Final
@@ -1352,8 +1395,75 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             releaseSignal = true;
         }
 
+        if (liveCtsToCancel is not null)
+        {
+            try { liveCtsToCancel.Cancel(); } catch { }
+        }
+
         if (releaseSignal)
             SafeReleaseSignal();
+    }
+
+    /// <summary>
+    /// Returns the best current <see cref="LiveSpeakerHint"/> for <paramref name="utteranceId"/>:
+    /// checks finalized utterance scoring first, then streaming sliding-window CAM++ evaluations;
+    /// NEVER borrows another utterance's hint.
+    /// </summary>
+    public LiveSpeakerHint GetLiveSpeakerHint(string? utteranceId)
+    {
+        if (string.IsNullOrWhiteSpace(utteranceId))
+            return LiveSpeakerHint.Unknown;
+
+        double now = _nowProvider();
+        lock (_stateLock)
+        {
+            PruneExpiredPcmRetentionLocked(now);
+            if (_completedByUtteranceId.TryGetValue(utteranceId, out VoiceSpeakerUtteranceEvaluation? completed))
+            {
+                if (completed.Match.OverlapDetected)
+                    return LiveSpeakerHint.Overlap;
+                if (completed.Match.IsCalibratedForDevice)
+                {
+                    if (completed.Match.SpeakerLabel.Kind == SpeakerLabelKind.Owner)
+                        return LiveSpeakerHint.Owner;
+                    if (completed.Match.SpeakerLabel.Kind == SpeakerLabelKind.Other &&
+                        completed.Match.Confidence == SpeakerMatchConfidence.High &&
+                        completed.Match.VoicedMs >= SpeakerProfileStore.Configuration.HardFloorMinReliableVoicedMs)
+                    {
+                        return LiveSpeakerHint.Other;
+                    }
+                }
+            }
+            return _liveSpeakerByUtteranceId.TryGetValue(utteranceId, out LiveSpeakerHint hint)
+                ? hint
+                : LiveSpeakerHint.Unknown;
+        }
+    }
+
+    /// <summary>Deterministically drains queued PCM/control events and awaits any in-flight sliding-window evaluation (tests).</summary>
+    public async Task AwaitLiveWindowEvaluationForTestingAsync(CancellationToken ct = default)
+    {
+        var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool enqueued = false;
+        lock (_stateLock)
+        {
+            if (!_disposed)
+            {
+                _eventQueue.Enqueue(new TapEvent { Kind = TapEventKind.Barrier, BarrierTcs = barrier });
+                enqueued = true;
+            }
+        }
+        if (enqueued)
+        {
+            SafeReleaseSignal();
+            await barrier.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+
+        Task? liveTask;
+        lock (_stateLock)
+            liveTask = _liveEvalTask;
+        if (liveTask is not null)
+            await liveTask.WaitAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1441,10 +1551,17 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
     public void Reset()
     {
         List<(TaskCompletionSource<VoiceSpeakerUtteranceEvaluation?> Tcs, CancellationTokenSource Cts)> toCancel;
+        List<TaskCompletionSource> barriersToComplete = [];
+        CancellationTokenSource? liveCtsToCancel;
         lock (_stateLock)
         {
             _sessionGeneration++;
-            _eventQueue.Clear();
+            while (_eventQueue.Count > 0)
+            {
+                TapEvent queued = _eventQueue.Dequeue();
+                if (queued.Kind == TapEventKind.Barrier && queued.BarrierTcs is not null)
+                    barriersToComplete.Add(queued.BarrierTcs);
+            }
             _queuedPcmCount = 0;
             _lastQueuedWasPcmDropped = false;
             _isSpeechActive = false;
@@ -1461,6 +1578,14 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             _completedByUtteranceId.Clear();
             _completedOrder.Clear();
             _retainedPcmByUtteranceId.Clear();
+            _liveSpeakerByUtteranceId.Clear();
+            _liveSpeakerOrder.Clear();
+            _lastLiveEvalAtMonotonic = double.NegativeInfinity;
+            _activeLiveEvalToken = unchecked(_activeLiveEvalToken + 1);
+            _liveEvalInFlight = false;
+            liveCtsToCancel = _liveEvalCts;
+            _liveEvalCts = null;
+            _liveEvalTask = null;
 
             toCancel = new List<(TaskCompletionSource<VoiceSpeakerUtteranceEvaluation?>, CancellationTokenSource)>(_inFlightByUtteranceId.Count);
             foreach (var (_, pair) in _inFlightByUtteranceId)
@@ -1469,6 +1594,12 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         }
 
         _proximityEstimator.Reset();
+        if (liveCtsToCancel is not null)
+        {
+            try { liveCtsToCancel.Cancel(); } catch { }
+        }
+        for (int i = 0; i < barriersToComplete.Count; i++)
+            barriersToComplete[i].TrySetResult();
         for (int i = 0; i < toCancel.Count; i++)
         {
             toCancel[i].Tcs.TrySetResult(null);
@@ -1527,6 +1658,9 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
                         case TapEventKind.SpeechStopped:
                             HandleSpeechStoppedOnWorker(evt);
                             break;
+                        case TapEventKind.Barrier:
+                            evt.BarrierTcs?.TrySetResult();
+                            break;
                     }
                 }
             }
@@ -1547,8 +1681,13 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         if (data is null || data.Length == 0)
             return;
 
+        double now = _nowProvider();
+        bool hasAnyPrototypes = LiveSlidingWindowEnabled && _engine.IsAvailable && _profileStore.HasAnyPrototypes;
+
         bool routeChanged = false;
         bool isSpeech;
+        (string Uid, byte[] SnapshotPcm, ulong EvalToken, ulong SessionGen, ulong ProfileGen, AudioDeviceBucket Bucket, CancellationTokenSource EvalCts)? liveDispatch = null;
+
         lock (_stateLock)
         {
             if (_sessionGeneration != evt.SessionGeneration)
@@ -1583,6 +1722,44 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
                         _activePcm.AddRange(data);
                     }
                 }
+
+                // Event-driven opt-in sliding-window CAM++ (zero polling timers, zero-copy fast path when no prototypes).
+                // Guard against queued pre-Stop PCM arriving after synchronous MarkSpeechStopped via _stoppedUtteranceIds.
+                if (hasAnyPrototypes &&
+                    !_activeUtteranceCrossRouteOrIncomplete &&
+                    !_liveEvalInFlight &&
+                    !string.IsNullOrEmpty(_activeUtteranceId) &&
+                    !_stoppedUtteranceIds.Contains(_activeUtteranceId) &&
+                    !_handledStoppedUtteranceIds.Contains(_activeUtteranceId))
+                {
+                    double durationMs = ((_activePcm.Count / 2) * 1000.0) / SampleRate24k;
+                    bool cadenceDue = double.IsFinite(now) &&
+                                      (!double.IsFinite(_lastLiveEvalAtMonotonic) ||
+                                       (now - _lastLiveEvalAtMonotonic) >= LiveWindowRefreshIntervalSeconds);
+                    if (durationMs >= LiveWindowMinDurationMs && cadenceDue)
+                    {
+                        int copyLen = Math.Min(_activePcm.Count, MaxLiveWindowSnapshotBytes);
+                        int copyStart = _activePcm.Count - copyLen;
+                        byte[] snapshot = new byte[copyLen];
+                        _activePcm.CopyTo(copyStart, snapshot, 0, copyLen);
+
+                        _activeLiveEvalToken = unchecked(_activeLiveEvalToken + 1);
+                        ulong evalToken = _activeLiveEvalToken;
+                        _liveEvalInFlight = true;
+                        _lastLiveEvalAtMonotonic = now;
+                        var evalCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+                        _liveEvalCts = evalCts;
+
+                        liveDispatch = (
+                            _activeUtteranceId,
+                            snapshot,
+                            evalToken,
+                            _sessionGeneration,
+                            _activeUtteranceProfileGeneration,
+                            _activeUtteranceBucket,
+                            evalCts);
+                    }
+                }
             }
             else
             {
@@ -1594,7 +1771,96 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             _proximityEstimator.Reset();
 
         if (!isSpeech)
+        {
             _proximityEstimator.ObserveAmbientPcm24k(data);
+            return;
+        }
+
+        if (liveDispatch is { } work)
+        {
+            Task evalTask = Task.Run(() => RunLiveSlidingWindowEvalAsync(
+                work.Uid, work.SnapshotPcm, work.EvalToken, work.SessionGen, work.ProfileGen, work.Bucket, work.EvalCts));
+            lock (_stateLock)
+            {
+                if (_activeLiveEvalToken == work.EvalToken)
+                    _liveEvalTask = evalTask;
+            }
+        }
+    }
+
+    private async Task RunLiveSlidingWindowEvalAsync(
+        string uid,
+        byte[] snapshotPcm,
+        ulong evalToken,
+        ulong sessionGen,
+        ulong onsetProfileGen,
+        AudioDeviceBucket bucket,
+        CancellationTokenSource evalCts)
+    {
+        LiveSpeakerHint hint = LiveSpeakerHint.Unknown;
+        bool completedSuccessfully = false;
+        try
+        {
+            if (!evalCts.IsCancellationRequested)
+            {
+                double noiseFloor = _proximityEstimator.CurrentNoiseFloorRms;
+                SpeakerEmbeddingEngine.LiveOwnerSpeakerProfile ownerProfile =
+                    SpeakerEmbeddingEngine.LiveOwnerSpeakerProfile.From(
+                        _profileStore,
+                        bucket,
+                        noiseFloorRms: noiseFloor);
+
+                hint = await _engine.EvaluateLiveWindowAsync(
+                    snapshotPcm,
+                    ownerProfile,
+                    minDurationMs: LiveWindowMinDurationMs,
+                    windowSeconds: DefaultLiveWindowSeconds,
+                    ct: evalCts.Token).ConfigureAwait(false);
+                completedSuccessfully = !evalCts.IsCancellationRequested;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+        }
+        finally
+        {
+            ulong currentProfileGen = _profileStore.CurrentProfileGeneration;
+            lock (_stateLock)
+            {
+                // Monotonic token guard: a cancelled older utterance can NEVER clear a younger
+                // utterance's _liveEvalInFlight flag or overwrite its task/hint!
+                if (_activeLiveEvalToken == evalToken)
+                {
+                    _liveEvalInFlight = false;
+                    if (ReferenceEquals(_liveEvalCts, evalCts))
+                        _liveEvalCts = null;
+                    if (completedSuccessfully &&
+                        _sessionGeneration == sessionGen &&
+                        !_disposed &&
+                        !_stoppedUtteranceIds.Contains(uid) &&
+                        !_handledStoppedUtteranceIds.Contains(uid) &&
+                        currentProfileGen == onsetProfileGen)
+                    {
+                        RecordLiveSpeakerHintLocked(hint, uid);
+                    }
+                }
+            }
+            try { evalCts.Dispose(); } catch { }
+        }
+    }
+
+    private void RecordLiveSpeakerHintLocked(LiveSpeakerHint hint, string utteranceId)
+    {
+        if (!_liveSpeakerByUtteranceId.ContainsKey(utteranceId))
+        {
+            _liveSpeakerOrder.Enqueue(utteranceId);
+            while (_liveSpeakerOrder.Count > 16)
+                _liveSpeakerByUtteranceId.Remove(_liveSpeakerOrder.Dequeue());
+        }
+        _liveSpeakerByUtteranceId[utteranceId] = hint;
     }
 
     private void HandlePcmDroppedOnWorker(TapEvent evt)
@@ -1624,6 +1890,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             return;
 
         bool routeChanged = false;
+        CancellationTokenSource? previousLiveCts = null;
         lock (_stateLock)
         {
             if (_sessionGeneration != evt.SessionGeneration)
@@ -1649,6 +1916,13 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             _activeUtteranceProfileGeneration = evt.ProfileGenerationAtOnset;
             _activeUtteranceCrossRouteOrIncomplete = _channelOverflowSinceLastStart;
             _channelOverflowSinceLastStart = false;
+            _lastLiveEvalAtMonotonic = double.NegativeInfinity;
+            _activeLiveEvalToken = unchecked(_activeLiveEvalToken + 1);
+            _liveEvalInFlight = false;
+            previousLiveCts = _liveEvalCts;
+            _liveEvalCts = null;
+            _liveEvalTask = null;
+            RecordLiveSpeakerHintLocked(LiveSpeakerHint.Unknown, uid);
 
             _activePcm.Clear();
             if (!_activeUtteranceCrossRouteOrIncomplete && _preRoll.Count > 0)
@@ -1656,6 +1930,10 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
             _preRoll.Clear();
         }
 
+        if (previousLiveCts is not null)
+        {
+            try { previousLiveCts.Cancel(); } catch { }
+        }
         if (routeChanged)
             _proximityEstimator.Reset();
     }
@@ -1674,6 +1952,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
         bool crossRouteOrIncomplete;
         CancellationToken evalToken;
         bool abortSlot = false;
+        CancellationTokenSource? workerLiveCtsToCancel = null;
 
         lock (_stateLock)
         {
@@ -1718,8 +1997,18 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
                 _activeUtteranceId = null;
                 _activeUtteranceCrossRouteOrIncomplete = false;
                 _activePcm.Clear();
+                _activeLiveEvalToken = unchecked(_activeLiveEvalToken + 1);
+                _liveEvalInFlight = false;
+                workerLiveCtsToCancel = _liveEvalCts;
+                _liveEvalCts = null;
+                _liveEvalTask = null;
                 evalToken = evalCts.Token;
             }
+        }
+
+        if (workerLiveCtsToCancel is not null)
+        {
+            try { workerLiveCtsToCancel.Cancel(); } catch { }
         }
 
         if (abortSlot)

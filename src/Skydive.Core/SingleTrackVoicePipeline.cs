@@ -1,0 +1,762 @@
+namespace Skydive.Core;
+
+/// <summary>
+/// Single unified ASR transcript pipeline flattening live partials (<c>delta</c>/<c>intermediate</c>)
+/// and authoritative Finals (<c>completed</c>) into one continuous stream (aligned 1:1 with macOS PR #190
+/// <c>TranscriptFeed</c>).
+/// </summary>
+public sealed class TranscriptFeed
+{
+    public const double DefaultTtlSeconds = 12.0;
+    public const int DefaultMaxSegments = 4;
+
+    public sealed record Segment(string? UtteranceId, string Text, double CommittedAtMonotonic);
+
+    public readonly record struct ConsumedSnapshot(
+        string Text,
+        IReadOnlyList<string> UtteranceIds,
+        bool SpeechConfirmed,
+        IReadOnlyList<SingleTrackPlan.GoalSegment> Segments);
+
+    private readonly List<Segment> _committedSegments = [];
+
+    public double TtlSeconds { get; }
+    public int MaxSegments { get; }
+    public IReadOnlyList<Segment> CommittedSegments => _committedSegments;
+    public string LivePartialText { get; private set; } = string.Empty;
+    public string? ActiveUtteranceId { get; private set; }
+    public bool SpeechConfirmed { get; private set; }
+    public double? LastActivityAtMonotonic { get; private set; }
+    public ulong Revision { get; private set; }
+    public ulong LastEvaluatedRevision { get; private set; }
+
+    public TranscriptFeed(double ttlSeconds = DefaultTtlSeconds, int maxSegments = DefaultMaxSegments)
+    {
+        TtlSeconds = double.IsFinite(ttlSeconds) && ttlSeconds > 0.0 ? ttlSeconds : DefaultTtlSeconds;
+        MaxSegments = Math.Max(1, maxSegments);
+    }
+
+    public bool IsEmpty => _committedSegments.Count == 0 && LivePartialText.Length == 0;
+
+    /// <summary>Unified authoritative text visible to the 5-class semantic router and single-track planner.</summary>
+    public string Text
+    {
+        get
+        {
+            if (_committedSegments.Count == 0)
+                return LivePartialText;
+            var parts = new List<string>(_committedSegments.Count + (LivePartialText.Length > 0 ? 1 : 0));
+            for (int i = 0; i < _committedSegments.Count; i++)
+                parts.Add(_committedSegments[i].Text);
+            if (LivePartialText.Length > 0)
+                parts.Add(LivePartialText);
+            return PersistentVoiceClient.JoinContinuationSegments(parts);
+        }
+    }
+
+    /// <summary>Ordered unique non-empty utterance IDs contributing to the current pending feed.</summary>
+    public IReadOnlyList<string> UtteranceIds
+    {
+        get
+        {
+            var ids = new List<string>(_committedSegments.Count + 1);
+            for (int i = 0; i < _committedSegments.Count; i++)
+            {
+                string? uid = _committedSegments[i].UtteranceId;
+                if (!string.IsNullOrEmpty(uid) && !ids.Contains(uid, StringComparer.Ordinal))
+                    ids.Add(uid);
+            }
+            if (!string.IsNullOrEmpty(ActiveUtteranceId) && !ids.Contains(ActiveUtteranceId, StringComparer.Ordinal))
+                ids.Add(ActiveUtteranceId);
+            return ids;
+        }
+    }
+
+    /// <summary>Current ordered segments (<see cref="CommittedSegments"/> + live unconfirmed partial) for lossless transfer into <see cref="SingleTrackPlan"/>.</summary>
+    public IReadOnlyList<SingleTrackPlan.GoalSegment> GoalSegments
+    {
+        get
+        {
+            var result = new List<SingleTrackPlan.GoalSegment>(_committedSegments.Count + (LivePartialText.Length > 0 ? 1 : 0));
+            for (int i = 0; i < _committedSegments.Count; i++)
+            {
+                Segment seg = _committedSegments[i];
+                result.Add(new SingleTrackPlan.GoalSegment(seg.UtteranceId, seg.Text, speechConfirmed: true));
+            }
+            if (LivePartialText.Length > 0)
+            {
+                if (!string.IsNullOrEmpty(ActiveUtteranceId))
+                {
+                    int existingIdx = result.FindIndex(s => string.Equals(s.UtteranceId, ActiveUtteranceId, StringComparison.Ordinal));
+                    var liveSeg = new SingleTrackPlan.GoalSegment(ActiveUtteranceId, LivePartialText, speechConfirmed: false);
+                    if (existingIdx >= 0)
+                        result[existingIdx] = liveSeg;
+                    else
+                        result.Add(liveSeg);
+                }
+                else
+                {
+                    result.Add(new SingleTrackPlan.GoalSegment(null, LivePartialText, speechConfirmed: false));
+                }
+            }
+            return result;
+        }
+    }
+
+    /// <summary>Evicts stale <c>.wait</c> segments whose monotonic inactivity exceeds <see cref="TtlSeconds"/>.</summary>
+    public void PruneExpired(double now)
+    {
+        if (LastActivityAtMonotonic is not { } lastAt)
+            return;
+
+        double age = now - lastAt;
+        if (!double.IsFinite(age) || age < 0.0 || age > TtlSeconds)
+        {
+            bool hadContent = _committedSegments.Count > 0;
+            _committedSegments.Clear();
+            if (LivePartialText.Length == 0)
+            {
+                SpeechConfirmed = false;
+                ActiveUtteranceId = null;
+                LastActivityAtMonotonic = null;
+            }
+            if (hadContent)
+                Revision = unchecked(Revision + 1);
+        }
+    }
+
+    /// <summary>
+    /// Feeds a live ASR partial into the unified feed, keeping <see cref="SpeechConfirmed"/> <c>false</c>.
+    /// When <paramref name="singleUtteranceOnly"/> is <c>true</c> (Confirm Gate), clears any prior distinct UID's
+    /// segments so separate utterances can NEVER stitch together into a synthetic approval phrase.
+    /// </summary>
+    public bool IngestPartial(string? rawText, string? utteranceId, double now, bool singleUtteranceOnly = false)
+    {
+        string trimmed = (rawText ?? string.Empty).Trim();
+        if (trimmed.Length == 0 || !double.IsFinite(now))
+            return false;
+
+        PruneExpired(now);
+        string? normalizedUid = string.IsNullOrEmpty(utteranceId) ? null : utteranceId;
+        string previousText = Text;
+        bool previousConfirmed = SpeechConfirmed;
+        string? previousUid = ActiveUtteranceId;
+
+        if (singleUtteranceOnly)
+            _committedSegments.Clear();
+
+        if (normalizedUid is not null)
+            ActiveUtteranceId = normalizedUid;
+        else if (singleUtteranceOnly)
+            ActiveUtteranceId = null;
+
+        LivePartialText = trimmed;
+        SpeechConfirmed = false;
+        LastActivityAtMonotonic = now;
+
+        bool changed = !string.Equals(Text, previousText, StringComparison.Ordinal) ||
+                       SpeechConfirmed != previousConfirmed ||
+                       (singleUtteranceOnly && !string.Equals(ActiveUtteranceId, previousUid, StringComparison.Ordinal));
+        if (changed)
+            Revision = unchecked(Revision + 1);
+        return changed;
+    }
+
+    /// <summary>
+    /// Commits an authoritative ASR Final into the same feed pipeline and flips <see cref="SpeechConfirmed"/>
+    /// to <c>true</c> unless a distinct younger utterance is actively streaming partials.
+    /// </summary>
+    public bool IngestFinal(
+        string? rawText,
+        string? utteranceId,
+        double now,
+        string? activeNewerUtteranceId = null,
+        bool singleUtteranceOnly = false)
+    {
+        if (!double.IsFinite(now))
+            return false;
+
+        string trimmed = (rawText ?? string.Empty).Trim();
+        string? normalizedUid = string.IsNullOrEmpty(utteranceId) ? null : utteranceId;
+        string? normalizedNewer = string.IsNullOrEmpty(activeNewerUtteranceId) ? null : activeNewerUtteranceId;
+
+        if (trimmed.Length == 0)
+        {
+            if (singleUtteranceOnly)
+            {
+                Clear();
+                return false;
+            }
+            if (normalizedUid is null || string.Equals(normalizedUid, ActiveUtteranceId, StringComparison.Ordinal))
+            {
+                bool hadLive = LivePartialText.Length > 0;
+                LivePartialText = string.Empty;
+                if (_committedSegments.Count == 0)
+                {
+                    ActiveUtteranceId = null;
+                    SpeechConfirmed = false;
+                    LastActivityAtMonotonic = null;
+                }
+                if (hadLive)
+                    Revision = unchecked(Revision + 1);
+            }
+            return false;
+        }
+
+        PruneExpired(now);
+
+        if (singleUtteranceOnly)
+        {
+            _committedSegments.Clear();
+            _committedSegments.Add(new Segment(normalizedUid, trimmed, now));
+            LivePartialText = string.Empty;
+            ActiveUtteranceId = normalizedUid;
+            SpeechConfirmed = true;
+            LastActivityAtMonotonic = now;
+            Revision = unchecked(Revision + 1);
+            return true;
+        }
+
+        int existingIndex = normalizedUid is not null
+            ? _committedSegments.FindIndex(s => string.Equals(s.UtteranceId, normalizedUid, StringComparison.Ordinal))
+            : -1;
+        if (existingIndex >= 0)
+        {
+            _committedSegments[existingIndex] = new Segment(normalizedUid, trimmed, now);
+        }
+        else
+        {
+            _committedSegments.Add(new Segment(normalizedUid, trimmed, now));
+            if (_committedSegments.Count > MaxSegments)
+                _committedSegments.RemoveRange(0, _committedSegments.Count - MaxSegments);
+        }
+
+        bool youngerStillSpeaking = normalizedNewer is not null &&
+                                    !string.Equals(normalizedNewer, normalizedUid, StringComparison.Ordinal);
+        if (youngerStillSpeaking)
+        {
+            ActiveUtteranceId = normalizedNewer;
+            SpeechConfirmed = false;
+        }
+        else
+        {
+            LivePartialText = string.Empty;
+            ActiveUtteranceId = normalizedUid;
+            SpeechConfirmed = true;
+        }
+        LastActivityAtMonotonic = now;
+        Revision = unchecked(Revision + 1);
+        return true;
+    }
+
+    public void MarkEvaluated(ulong evaluatedRevision)
+    {
+        if (evaluatedRevision > LastEvaluatedRevision)
+            LastEvaluatedRevision = evaluatedRevision;
+    }
+
+    public ConsumedSnapshot ConsumeAll()
+    {
+        var snapshot = new ConsumedSnapshot(Text, UtteranceIds, SpeechConfirmed, GoalSegments);
+        Clear();
+        return snapshot;
+    }
+
+    /// <summary>
+    /// Removes ONLY entries belonging to <paramref name="matchingUids"/>, preserving any younger utterance
+    /// that arrived while an async router call for <c>Stop</c> was in flight.
+    /// </summary>
+    public void ConsumeMatching(IReadOnlySet<string> matchingUids)
+    {
+        if (matchingUids is null || matchingUids.Count == 0)
+        {
+            Clear();
+            return;
+        }
+
+        string beforeText = Text;
+        int beforeCount = _committedSegments.Count;
+
+        for (int i = _committedSegments.Count - 1; i >= 0; i--)
+        {
+            string? uid = _committedSegments[i].UtteranceId;
+            if (string.IsNullOrEmpty(uid) || matchingUids.Contains(uid))
+                _committedSegments.RemoveAt(i);
+        }
+
+        if (!string.IsNullOrEmpty(ActiveUtteranceId) && matchingUids.Contains(ActiveUtteranceId))
+        {
+            LivePartialText = string.Empty;
+            ActiveUtteranceId = _committedSegments.Count > 0 ? _committedSegments[^1].UtteranceId : null;
+        }
+        else if (ActiveUtteranceId is null)
+        {
+            LivePartialText = string.Empty;
+        }
+
+        if (_committedSegments.Count == 0 && LivePartialText.Length == 0)
+        {
+            SpeechConfirmed = false;
+            ActiveUtteranceId = null;
+            LastActivityAtMonotonic = null;
+        }
+        else
+        {
+            SpeechConfirmed = LivePartialText.Length == 0;
+        }
+
+        if (!string.Equals(Text, beforeText, StringComparison.Ordinal) || _committedSegments.Count != beforeCount)
+            Revision = unchecked(Revision + 1);
+    }
+
+    /// <summary>Clears an unconfirmed partial belonging to <paramref name="utteranceId"/> and bumps <see cref="Revision"/>.</summary>
+    public void ClearPartial(string? utteranceId)
+    {
+        string? normalizedUid = string.IsNullOrEmpty(utteranceId) ? null : utteranceId;
+        if (normalizedUid is not null && !string.Equals(ActiveUtteranceId, normalizedUid, StringComparison.Ordinal))
+            return;
+
+        if (LivePartialText.Length > 0 || (_committedSegments.Count == 0 && ActiveUtteranceId is not null))
+        {
+            LivePartialText = string.Empty;
+            if (_committedSegments.Count == 0)
+            {
+                ActiveUtteranceId = null;
+                SpeechConfirmed = false;
+                LastActivityAtMonotonic = null;
+            }
+            Revision = unchecked(Revision + 1);
+        }
+    }
+
+    public void Clear()
+    {
+        bool hadState = _committedSegments.Count > 0 || LivePartialText.Length > 0 || ActiveUtteranceId is not null || SpeechConfirmed;
+        _committedSegments.Clear();
+        LivePartialText = string.Empty;
+        ActiveUtteranceId = null;
+        SpeechConfirmed = false;
+        LastActivityAtMonotonic = null;
+        if (hadState)
+            Revision = unchecked(Revision + 1);
+    }
+}
+
+/// <summary>
+/// Single-track execution plan owning ordered UID-segmented <c>ActiveGoal</c> storage, lossless
+/// outer-whitespace literal comparison (<c>ABC != abc</c>, <c>1.5 != 1,5</c>), and single-flight
+/// <see cref="IsDirty"/> drain semantics (aligned 1:1 with macOS PR #190 <c>SingleTrackPlan</c>).
+/// </summary>
+public sealed class SingleTrackPlan
+{
+    public sealed record GoalSegment
+    {
+        public string? UtteranceId { get; }
+        public string Text { get; }
+        public bool SpeechConfirmed { get; }
+
+        public GoalSegment(string? utteranceId, string text, bool speechConfirmed)
+        {
+            UtteranceId = string.IsNullOrEmpty(utteranceId) ? null : utteranceId;
+            Text = (text ?? string.Empty).Trim();
+            SpeechConfirmed = speechConfirmed;
+        }
+    }
+
+    public sealed record CompletedTurnAnchor(
+        IReadOnlySet<string> UtteranceIds,
+        string NormalizedGoal,
+        bool ExecutedExternalOrVisual,
+        bool HadHardRefusal,
+        double CompletedAtMonotonic);
+
+    private readonly List<GoalSegment> _segments = [];
+    private readonly List<string> _trackedAnonymousUtteranceIds = [];
+
+    public bool IsActive { get; private set; }
+    public ulong TurnEpoch { get; private set; }
+    public IReadOnlyList<GoalSegment> Segments => _segments;
+    public string LastDispatchedGoal { get; private set; } = string.Empty;
+    public CompletedTurnAnchor? LastCompletedAnchor { get; private set; }
+
+    /// <summary>Complete rendered <c>ActiveGoal</c> joined across all contributing UID segments in order.</summary>
+    public string ActiveGoal
+    {
+        get
+        {
+            if (_segments.Count == 0)
+                return string.Empty;
+            var texts = new string[_segments.Count];
+            for (int i = 0; i < _segments.Count; i++)
+                texts[i] = _segments[i].Text;
+            return PersistentVoiceClient.JoinContinuationSegments(texts);
+        }
+    }
+
+    /// <summary>
+    /// <c>true</c> ONLY when every contributing segment has been confirmed by an authoritative Final
+    /// (an unconfirmed follow-up segment B NEVER inherits segment A's confirmed status).
+    /// </summary>
+    public bool SpeechConfirmed
+    {
+        get
+        {
+            for (int i = 0; i < _segments.Count; i++)
+            {
+                if (!_segments[i].SpeechConfirmed)
+                    return false;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>Lossless literal dirty invariant: <c>A -&gt; B -&gt; A</c> cleanly resets <see cref="IsDirty"/> to <c>false</c>.</summary>
+    public bool IsDirty
+    {
+        get
+        {
+            if (!IsActive)
+                return false;
+            string rendered = NormalizeForDedup(ActiveGoal);
+            string dispatched = NormalizeForDedup(LastDispatchedGoal);
+            return rendered.Length > 0 && !string.Equals(rendered, dispatched, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>Ordered unique non-empty utterance IDs contributing to this plan.</summary>
+    public IReadOnlyList<string> UtteranceIds
+    {
+        get
+        {
+            var ids = new List<string>(_segments.Count + _trackedAnonymousUtteranceIds.Count);
+            for (int i = 0; i < _segments.Count; i++)
+            {
+                string? uid = _segments[i].UtteranceId;
+                if (!string.IsNullOrEmpty(uid) && !ContainsOrdinal(ids, uid))
+                    ids.Add(uid);
+            }
+            for (int i = 0; i < _trackedAnonymousUtteranceIds.Count; i++)
+            {
+                string uid = _trackedAnonymousUtteranceIds[i];
+                if (!string.IsNullOrEmpty(uid) && !ContainsOrdinal(ids, uid))
+                    ids.Add(uid);
+            }
+            return ids;
+        }
+    }
+
+    public void Begin(
+        string goal,
+        ulong turnEpoch,
+        bool speechConfirmed,
+        IReadOnlyList<string> utteranceIds,
+        IReadOnlyList<GoalSegment>? incomingSegments = null)
+    {
+        string trimmed = (goal ?? string.Empty).Trim();
+        List<string> cleanUids = Deduplicate(utteranceIds);
+        var validIncoming = new List<GoalSegment>();
+        if (incomingSegments is not null)
+        {
+            for (int i = 0; i < incomingSegments.Count; i++)
+            {
+                if (incomingSegments[i].Text.Length > 0)
+                    validIncoming.Add(incomingSegments[i]);
+            }
+        }
+
+        _segments.Clear();
+        _trackedAnonymousUtteranceIds.Clear();
+
+        if (validIncoming.Count > 0)
+        {
+            var texts = new string[validIncoming.Count];
+            for (int i = 0; i < validIncoming.Count; i++)
+                texts[i] = validIncoming[i].Text;
+            string renderedIncoming = PersistentVoiceClient.JoinContinuationSegments(texts);
+            if (string.Equals(NormalizeForDedup(renderedIncoming), NormalizeForDedup(trimmed), StringComparison.Ordinal))
+            {
+                _segments.AddRange(validIncoming);
+                for (int i = 0; i < cleanUids.Count; i++)
+                {
+                    string uid = cleanUids[i];
+                    if (!validIncoming.Any(s => string.Equals(s.UtteranceId, uid, StringComparison.Ordinal)))
+                        _trackedAnonymousUtteranceIds.Add(uid);
+                }
+            }
+            else if (trimmed.Length > 0)
+            {
+                _segments.Add(new GoalSegment(cleanUids.Count == 1 ? cleanUids[0] : null, trimmed, speechConfirmed));
+                _trackedAnonymousUtteranceIds.AddRange(cleanUids);
+            }
+        }
+        else if (trimmed.Length > 0)
+        {
+            string? primaryUid = cleanUids.Count == 1 ? cleanUids[0] : null;
+            _segments.Add(new GoalSegment(primaryUid, trimmed, speechConfirmed));
+            _trackedAnonymousUtteranceIds.AddRange(cleanUids);
+        }
+
+        string rendered = ActiveGoal;
+        IsActive = rendered.Length > 0;
+        TurnEpoch = turnEpoch;
+        LastDispatchedGoal = rendered;
+    }
+
+    /// <summary>
+    /// Updates an in-flight active plan on a compatible <c>Run</c> verdict WITHOUT cancelling the active SSE stream,
+    /// preserving ordered UID segments and lossless literal dirty semantics.
+    /// </summary>
+    public bool ApplyInFlightRun(
+        string incomingText,
+        bool speechConfirmed,
+        IReadOnlyList<string> incomingUids,
+        IReadOnlyList<GoalSegment>? incomingSegments = null)
+    {
+        string trimmed = (incomingText ?? string.Empty).Trim();
+        if (!IsActive || trimmed.Length == 0)
+            return false;
+
+        List<string> cleanIncomingUids = Deduplicate(incomingUids);
+        var validIncomingSegments = new List<GoalSegment>();
+        if (incomingSegments is not null)
+        {
+            for (int i = 0; i < incomingSegments.Count; i++)
+            {
+                if (incomingSegments[i].Text.Length > 0)
+                    validIncomingSegments.Add(incomingSegments[i]);
+            }
+        }
+
+        if (validIncomingSegments.Count > 0)
+        {
+            for (int i = 0; i < validIncomingSegments.Count; i++)
+                UpsertSegment(validIncomingSegments[i]);
+        }
+        else if (cleanIncomingUids.Count == 1)
+        {
+            UpsertSegment(new GoalSegment(cleanIncomingUids[0], trimmed, speechConfirmed));
+        }
+        else if (cleanIncomingUids.Count == 0)
+        {
+            UpsertAnonymousSegment(trimmed, speechConfirmed);
+        }
+        else
+        {
+            IReadOnlyList<string> existingUids = UtteranceIds;
+            bool allOverlap = cleanIncomingUids.All(u => existingUids.Contains(u, StringComparer.Ordinal));
+            string renderedCurrent = NormalizeForDedup(ActiveGoal);
+            string normIncoming = NormalizeForDedup(trimmed);
+            if (allOverlap ||
+                (renderedCurrent.Length > 0 &&
+                 (string.Equals(normIncoming, renderedCurrent, StringComparison.Ordinal) ||
+                  normIncoming.StartsWith(renderedCurrent, StringComparison.Ordinal))))
+            {
+                _segments.Clear();
+                _segments.Add(new GoalSegment(cleanIncomingUids[^1], trimmed, speechConfirmed));
+                for (int i = 0; i < cleanIncomingUids.Count; i++)
+                {
+                    if (!ContainsOrdinal(_trackedAnonymousUtteranceIds, cleanIncomingUids[i]))
+                        _trackedAnonymousUtteranceIds.Add(cleanIncomingUids[i]);
+                }
+            }
+            else
+            {
+                UpsertSegment(new GoalSegment(cleanIncomingUids[^1], trimmed, speechConfirmed));
+            }
+        }
+
+        IReadOnlyList<string> finalUids = UtteranceIds;
+        for (int i = 0; i < cleanIncomingUids.Count; i++)
+        {
+            if (!ContainsOrdinal(finalUids, cleanIncomingUids[i]) &&
+                !ContainsOrdinal(_trackedAnonymousUtteranceIds, cleanIncomingUids[i]))
+            {
+                _trackedAnonymousUtteranceIds.Add(cleanIncomingUids[i]);
+            }
+        }
+
+        return IsDirty;
+    }
+
+    public string? ConsumeDirtyForDrain()
+    {
+        if (!IsActive || !IsDirty)
+            return null;
+        string rendered = ActiveGoal;
+        if (rendered.Length == 0)
+            return null;
+        LastDispatchedGoal = rendered;
+        return rendered;
+    }
+
+    public void Complete(bool executedExternalOrVisual, bool hadHardRefusal, double now)
+    {
+        string goalSource = LastDispatchedGoal.Length > 0 ? LastDispatchedGoal : ActiveGoal;
+        string norm = NormalizeForDedup(goalSource);
+        var uidSet = new HashSet<string>(StringComparer.Ordinal);
+        IReadOnlyList<string> ids = UtteranceIds;
+        for (int i = 0; i < ids.Count; i++)
+        {
+            if (!string.IsNullOrEmpty(ids[i]))
+                uidSet.Add(ids[i]);
+        }
+
+        if (uidSet.Count > 0 && norm.Length > 0 && double.IsFinite(now))
+        {
+            LastCompletedAnchor = new CompletedTurnAnchor(
+                uidSet,
+                norm,
+                executedExternalOrVisual,
+                hadHardRefusal,
+                now);
+        }
+
+        ClearActiveOnly();
+    }
+
+    public void ClearGoal(bool clearCompletedAnchor = false)
+    {
+        ClearActiveOnly();
+        if (clearCompletedAnchor)
+            LastCompletedAnchor = null;
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> when an arriving Final belongs to the exact utterance that JUST completed
+    /// with the exact same literal goal and external/visual execution (or hit a hard refusal) and must not
+    /// redundantly re-dispatch. Case/punctuation revisions (<c>ABC -&gt; abc</c>, <c>1.5 -&gt; 1,5</c>) and
+    /// zero-action non-refusal turns (<c>ExecutedExternalOrVisual == false</c>) are NEVER suppressed.
+    /// </summary>
+    public bool ShouldSuppressCompletedFinal(
+        string text,
+        IReadOnlyList<string> incomingUids,
+        double now,
+        double maxAgeSeconds = 10.0)
+    {
+        if (LastCompletedAnchor is not { } anchor)
+            return false;
+
+        double age = now - anchor.CompletedAtMonotonic;
+        if (!double.IsFinite(age) || age < 0.0 || age > maxAgeSeconds)
+            return false;
+
+        bool overlaps = false;
+        if (incomingUids is not null)
+        {
+            for (int i = 0; i < incomingUids.Count; i++)
+            {
+                string uid = incomingUids[i];
+                if (!string.IsNullOrEmpty(uid) && anchor.UtteranceIds.Contains(uid))
+                {
+                    overlaps = true;
+                    break;
+                }
+            }
+        }
+        if (!overlaps)
+            return false;
+
+        string norm = NormalizeForDedup(text);
+        if (anchor.HadHardRefusal)
+            return true;
+
+        return norm.Length > 0 &&
+               string.Equals(norm, anchor.NormalizedGoal, StringComparison.Ordinal) &&
+               anchor.ExecutedExternalOrVisual;
+    }
+
+    /// <summary>Lossless outer-whitespace normalization preserving exact case and internal punctuation.</summary>
+    public static string NormalizeForDedup(string? text) =>
+        (text ?? string.Empty).Trim();
+
+    private void UpsertSegment(GoalSegment incoming)
+    {
+        if (incoming.Text.Length == 0)
+            return;
+
+        if (incoming.UtteranceId is { } uid)
+        {
+            int existingIdx = _segments.FindIndex(s => string.Equals(s.UtteranceId, uid, StringComparison.Ordinal));
+            if (existingIdx >= 0)
+            {
+                _segments[existingIdx] = incoming;
+                return;
+            }
+
+            string renderedCurrent = NormalizeForDedup(ActiveGoal);
+            string normIncoming = NormalizeForDedup(incoming.Text);
+            if (_segments.Count == 1 &&
+                _segments[0].UtteranceId is null &&
+                ContainsOrdinal(_trackedAnonymousUtteranceIds, uid) &&
+                renderedCurrent.Length > 0 &&
+                (string.Equals(normIncoming, renderedCurrent, StringComparison.Ordinal) ||
+                 normIncoming.StartsWith(renderedCurrent, StringComparison.Ordinal)))
+            {
+                _segments[0] = incoming;
+                return;
+            }
+
+            _segments.Add(incoming);
+        }
+        else
+        {
+            UpsertAnonymousSegment(incoming.Text, incoming.SpeechConfirmed);
+        }
+    }
+
+    private void UpsertAnonymousSegment(string trimmed, bool confirmed)
+    {
+        string normIncoming = NormalizeForDedup(trimmed);
+        string normCurrent = NormalizeForDedup(ActiveGoal);
+        if (_segments.Count == 1 &&
+            _segments[0].UtteranceId is null &&
+            normCurrent.Length > 0 &&
+            (string.Equals(normIncoming, normCurrent, StringComparison.Ordinal) ||
+             normIncoming.StartsWith(normCurrent, StringComparison.Ordinal)))
+        {
+            _segments[0] = new GoalSegment(null, trimmed, confirmed);
+            return;
+        }
+        if (_segments.Count > 0 &&
+            _segments[^1].UtteranceId is null &&
+            !_segments[^1].SpeechConfirmed)
+        {
+            _segments[^1] = new GoalSegment(null, trimmed, confirmed);
+            return;
+        }
+        _segments.Add(new GoalSegment(null, trimmed, confirmed));
+    }
+
+    private void ClearActiveOnly()
+    {
+        IsActive = false;
+        TurnEpoch = 0;
+        _segments.Clear();
+        LastDispatchedGoal = string.Empty;
+        _trackedAnonymousUtteranceIds.Clear();
+    }
+
+    private static List<string> Deduplicate(IReadOnlyList<string>? ids)
+    {
+        var result = new List<string>();
+        if (ids is null)
+            return result;
+        for (int i = 0; i < ids.Count; i++)
+        {
+            string id = ids[i];
+            if (!string.IsNullOrEmpty(id) && !ContainsOrdinal(result, id))
+                result.Add(id);
+        }
+        return result;
+    }
+
+    private static bool ContainsOrdinal(IReadOnlyList<string> list, string target)
+    {
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (string.Equals(list[i], target, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+}

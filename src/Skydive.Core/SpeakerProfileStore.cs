@@ -1069,6 +1069,28 @@ public sealed class SpeakerProfileStore
         _space.LoadStatus != StoreLoadStatus.Failed &&
         _space.LoadedDiskRevision == _coordinator.DiskRevision;
 
+    /// <summary>
+    /// Zero-allocation fast check returning whether at least one Owner prototype is enrolled on any
+    /// non-unknown device bucket (aligned with macOS PR #190 <c>SpeakerProfileStore.hasAnyPrototypes</c>).
+    /// </summary>
+    public bool HasAnyPrototypes
+    {
+        get
+        {
+            lock (_coordinator.StateLock)
+            {
+                if (!IsSnapshotFreshAndReadableLocked())
+                    return false;
+                foreach (DeviceProfileState state in _space.Profiles.Values)
+                {
+                    if (!state.Bucket.IsUnknown && state.Prototypes.Count > 0)
+                        return true;
+                }
+                return false;
+            }
+        }
+    }
+
     public bool IsCalibrated(AudioDeviceBucket deviceBucket)
     {
         if (deviceBucket.IsUnknown)

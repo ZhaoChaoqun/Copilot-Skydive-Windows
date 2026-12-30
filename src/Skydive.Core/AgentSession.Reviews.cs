@@ -214,21 +214,10 @@ public sealed partial class AgentSession
             return false;
 
         var segments = ActiveTurnBargeInGuard.NormalizeSegments(text);
-        string compact = string.Concat(segments);
         bool brake = ActiveTurnBargeInGuard.IsStandaloneBrake(segments);
-        bool cancel = brake ||
-            compact.Contains("不要", StringComparison.Ordinal) || compact.Contains("别发", StringComparison.Ordinal) ||
-            compact.Contains("取消", StringComparison.Ordinal) || compact.Contains("算了", StringComparison.Ordinal) ||
-            segments.Any(word => word is "not" or "dont" or "cancel" or "stop" or "never" or "no");
-        string phrase = segments.Any(s => s.Any(char.IsAsciiLetter)) ? string.Join(' ', segments) : compact;
-        ReviewActionKind? intent = phrase switch
-        {
-            "确认发送" or "确认发" or "发送吧" or "发吧" or "同意发送" or "confirm send" or "send it" or "yes send it" => ReviewActionKind.Send,
-            "确认删除" or "删除吧" or "同意删除" or "confirm delete" or "delete it" or "yes delete it" => ReviewActionKind.Delete,
-            "确认提交" or "confirm submit" => ReviewActionKind.Submit,
-            "确认" or "确认执行" or "批准" or "同意执行" or "approve" or "confirm" or "go ahead" or "yes confirm" => ReviewActionKind.Pacing,
-            _ => null
-        };
+        ActionReviewVoiceMatch voiceMatch = ActionReviewVoiceMatcher.EvaluateFinalTranscript(text);
+        bool cancel = voiceMatch.Kind == ActionReviewVoiceOutcomeKind.Cancel;
+        ReviewActionKind? intent = voiceMatch.ApprovedActionKind;
         if (!cancel && intent is null)
             return false; // Normal steering revokes this plan before the hold can open.
 
