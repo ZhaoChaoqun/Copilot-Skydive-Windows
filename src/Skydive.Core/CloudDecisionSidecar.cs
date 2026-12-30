@@ -16,8 +16,10 @@ public sealed class CloudDecisionSidecar : IDisposable
     private const double PredecessorMaxRetentionMs = 2.0 * PredecessorInactivityTtlMs;
     private static readonly Regex Words = new("[A-Za-z0-9]+", RegexOptions.NonBacktracking);
     private readonly object _gate = new();
-    private readonly AzureConnection _connection;
-    private readonly HttpClient _http;
+    private readonly DecisionBackend _backend;
+    private readonly AzureConnection? _connection;
+    private readonly HttpClient? _http;
+    private readonly ILocalDecisionPredictor? _localPredictor;
     private readonly ITelemetrySink _telemetry;
     private readonly Func<string?> _foreground;
     private readonly Func<double> _nowMs;
@@ -65,29 +67,82 @@ public sealed class CloudDecisionSidecar : IDisposable
         long EvalSeq = 0, bool SalvagedPostStop = false);
 
     internal bool IsActive { get; }
+    internal DecisionBackend Backend => _backend;
     internal event Action<Proposal>? PlanSuggested;
     internal Task WhenIdle { get { lock (_gate) return _drain; } }
 
     public static CloudDecisionSidecar? FromEnvironment(AzureConnection cachedConnection, ITelemetrySink telemetry,
+        Func<string?> foreground) => FromEnvironment(() => cachedConnection, telemetry, foreground);
+
+    public static CloudDecisionSidecar? FromEnvironment(Func<AzureConnection> cachedConnectionFactory, ITelemetrySink telemetry,
         Func<string?> foreground) => TelemetryLogger.IsRunningUnderTestHarness ? null :
-        Create(cachedConnection, telemetry, foreground, SkydiveEnvConfig.GetValue);
+        Create(cachedConnectionFactory, telemetry, foreground, SkydiveEnvConfig.GetValue);
 
     internal static CloudDecisionSidecar? Create(AzureConnection connection, ITelemetrySink telemetry, Func<string?> foreground,
-        Func<string, string?> read, HttpMessageHandler? handler = null, Func<double>? nowMs = null)
-    {
-        string? deployment = read("SKYDIVE_DECISION_DEPLOYMENT")?.Trim();
-        string? mode = read("SKYDIVE_CLOUD_DECISION_MODE")?.Trim().ToLowerInvariant();
-        if (string.IsNullOrEmpty(deployment) || mode is "off" or "0" or "false" or "no" or "disabled" or "none")
-            return null;
+        Func<string, string?> read, HttpMessageHandler? handler = null, Func<double>? nowMs = null,
+        ILocalDecisionPredictor? localPredictor = null) =>
+        Create(() => connection, telemetry, foreground, read, handler, nowMs, localPredictor);
 
+    internal static DecisionBackend ParseBackend(Func<string, string?> read)
+    {
+        string? raw = read(SkydiveEnvConfig.DecisionBackendEnvVar)?.Trim().ToLowerInvariant();
+        return raw switch
+        {
+            null or "" or "cloud" => DecisionBackend.Cloud,
+            "local" => DecisionBackend.Local,
+            _ => DecisionBackend.Invalid
+        };
+    }
+
+    internal static CloudDecisionSidecar? Create(Func<AzureConnection> connectionFactory, ITelemetrySink telemetry, Func<string?> foreground,
+        Func<string, string?> read, HttpMessageHandler? handler = null, Func<double>? nowMs = null,
+        ILocalDecisionPredictor? localPredictor = null)
+    {
         CloudDecisionSidecar? Disabled(string reason)
         {
             telemetry.RecordEvent("voice.cloud_decision_disabled", 0, new Dictionary<string, object?> { ["reason"] = reason });
             return null;
         }
 
+        DecisionBackend backend = ParseBackend(read);
+        if (backend == DecisionBackend.Invalid)
+            return Disabled("invalid_backend");
+
+        string? mode = read("SKYDIVE_CLOUD_DECISION_MODE")?.Trim().ToLowerInvariant();
+        if (mode is "off" or "0" or "false" or "no" or "disabled" or "none")
+            return null;
         if (mode is not (null or "" or "shadow" or "observe" or "dryrun" or "dry_run" or "active"))
             return Disabled("unsupported_mode");
+
+        Func<double> clock = nowMs ?? (() => Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency);
+
+        if (backend == DecisionBackend.Local)
+        {
+            Uri? localUri = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl(read(SkydiveEnvConfig.DecisionLocalUrlEnvVar));
+            if (localUri is null)
+                return Disabled("non_loopback_local_url");
+
+            ILocalDecisionPredictor predictor = localPredictor ?? new LlamaGemmaDecisionClient(localUri, handler);
+            // Windows safety invariant: local backend defaults to shadow (observe-only) unless active is explicitly configured!
+            return new CloudDecisionSidecar(
+                backend: DecisionBackend.Local,
+                connection: null,
+                localPredictor: predictor,
+                telemetry: telemetry,
+                foreground: foreground,
+                endpoint: null,
+                deployment: "gemma-local",
+                key: null,
+                active: mode == "active",
+                read: read,
+                handler: null,
+                nowMs: clock);
+        }
+
+        string? deployment = read("SKYDIVE_DECISION_DEPLOYMENT")?.Trim();
+        if (string.IsNullOrEmpty(deployment))
+            return null;
+
         if (deployment.Length > 128 || deployment.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
             return Disabled("invalid_deployment");
         if (ResolveEndpoint(read) is not { } endpoint)
@@ -96,14 +151,38 @@ public sealed class CloudDecisionSidecar : IDisposable
         if (key?.Any(c => c is < '!' or > '~') == true)
             return Disabled("invalid_decision_key");
 
-        return new CloudDecisionSidecar(connection, telemetry, foreground, endpoint, deployment, key, mode == "active",
-            read, handler ?? AzureConnection.CreateHandler(), nowMs ?? (() => Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency));
+        return new CloudDecisionSidecar(
+            backend: DecisionBackend.Cloud,
+            connection: connectionFactory(),
+            localPredictor: null,
+            telemetry: telemetry,
+            foreground: foreground,
+            endpoint: endpoint,
+            deployment: deployment,
+            key: key,
+            active: mode == "active",
+            read: read,
+            handler: handler ?? AzureConnection.CreateHandler(),
+            nowMs: clock);
     }
 
-    private CloudDecisionSidecar(AzureConnection connection, ITelemetrySink telemetry, Func<string?> foreground,
-        Uri endpoint, string deployment, string? key, bool active, Func<string, string?> read, HttpMessageHandler handler, Func<double> nowMs)
+    private CloudDecisionSidecar(
+        DecisionBackend backend,
+        AzureConnection? connection,
+        ILocalDecisionPredictor? localPredictor,
+        ITelemetrySink telemetry,
+        Func<string?> foreground,
+        Uri? endpoint,
+        string deployment,
+        string? key,
+        bool active,
+        Func<string, string?> read,
+        HttpMessageHandler? handler,
+        Func<double> nowMs)
     {
+        _backend = backend;
         _connection = connection;
+        _localPredictor = localPredictor;
         _telemetry = telemetry;
         _foreground = foreground;
         _nowMs = nowMs;
@@ -113,17 +192,58 @@ public sealed class CloudDecisionSidecar : IDisposable
         int Milliseconds(string name, int fallback, int min, int max) =>
             int.TryParse(read(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) &&
             value >= min && value <= max ? value : fallback;
-        _minElapsedMs = Milliseconds("SKYDIVE_DECISION_MIN_ELAPSED_MS", 1200, 1200, 60_000);
-        _cadenceMs = Milliseconds("SKYDIVE_DECISION_CADENCE_MS", 400, 400, 60_000);
-        _timeoutMs = Milliseconds("SKYDIVE_DECISION_TIMEOUT_MS", 850, 10, 3000);
-        _threshold = double.TryParse(read("SKYDIVE_DECISION_THRESHOLD"), NumberStyles.Float, CultureInfo.InvariantCulture,
-            out double value) && value is >= 0 and <= 1 ? value : 0.85;
-        _http = new HttpClient(handler)
+        if (backend == DecisionBackend.Local)
         {
-            BaseAddress = endpoint,
-            Timeout = TimeSpan.FromSeconds(3),
-            MaxResponseContentBufferSize = 64 * 1024
-        };
+            _minElapsedMs = Milliseconds("SKYDIVE_DECISION_MIN_ELAPSED_MS", 0, 0, 60_000);
+            _cadenceMs = Milliseconds("SKYDIVE_DECISION_CADENCE_MS", 0, 0, 60_000);
+            _timeoutMs = Milliseconds("SKYDIVE_DECISION_TIMEOUT_MS", 850, 10, 3000);
+            _threshold = ResolveLocalThreshold(read);
+        }
+        else
+        {
+            _minElapsedMs = Milliseconds("SKYDIVE_DECISION_MIN_ELAPSED_MS", 1200, 1200, 60_000);
+            _cadenceMs = Milliseconds("SKYDIVE_DECISION_CADENCE_MS", 400, 400, 60_000);
+            _timeoutMs = Milliseconds("SKYDIVE_DECISION_TIMEOUT_MS", 850, 10, 3000);
+            _threshold = double.TryParse(read("SKYDIVE_DECISION_THRESHOLD"), NumberStyles.Float, CultureInfo.InvariantCulture,
+                out double value) && double.IsFinite(value) && value is >= 0 and <= 1 ? value : 0.85;
+            _http = new HttpClient(handler!)
+            {
+                BaseAddress = endpoint!,
+                Timeout = TimeSpan.FromSeconds(3),
+                MaxResponseContentBufferSize = 64 * 1024
+            };
+        }
+    }
+
+    private static double ResolveLocalThreshold(Func<string, string?> read)
+    {
+        if (double.TryParse(read(SkydiveEnvConfig.GemmaDecisionThresholdEnvVar), NumberStyles.Float, CultureInfo.InvariantCulture, out double gemmaVal) &&
+            double.IsFinite(gemmaVal) && gemmaVal is > 0.0 and < 1.0)
+        {
+            return gemmaVal;
+        }
+        if (double.TryParse(read("SKYDIVE_DECISION_THRESHOLD"), NumberStyles.Float, CultureInfo.InvariantCulture, out double fallbackVal) &&
+            double.IsFinite(fallbackVal) && fallbackVal is > 0.0 and < 1.0)
+        {
+            return fallbackVal;
+        }
+        return 0.85;
+    }
+
+    internal void WarmUp()
+    {
+        if (_backend != DecisionBackend.Local || _localPredictor is null)
+            return;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+        }
+        _ = Task.Run(async () =>
+        {
+            try { await _localPredictor.WarmUpAsync(_shutdown.Token).ConfigureAwait(false); }
+            catch { /* best-effort local slot pre-warm */ }
+        }, CancellationToken.None);
     }
 
     internal static Uri? ResolveEndpoint(Func<string, string?> read)
@@ -418,7 +538,12 @@ public sealed class CloudDecisionSidecar : IDisposable
                 if (wait > 0)
                     await Task.Delay((int)Math.Ceiling(wait), _shutdown.Token).ConfigureAwait(false);
                 else if (HasMeaningfulChange(sample.Chain.LastScored, sample.Text))
-                    await ScoreAsync(sample, _shutdown.Token).ConfigureAwait(false);
+                {
+                    if (_backend == DecisionBackend.Local)
+                        await ScoreLocalAsync(sample, _shutdown.Token).ConfigureAwait(false);
+                    else
+                        await ScoreAsync(sample, _shutdown.Token).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { return; }
             catch (ObjectDisposedException) when (_disposed) { return; }
@@ -431,11 +556,103 @@ public sealed class CloudDecisionSidecar : IDisposable
         }
     }
 
+    private async Task ScoreLocalAsync(Sample sample, CancellationToken ct)
+    {
+        ILocalDecisionPredictor predictor = _localPredictor!;
+
+        // Codex Playbook A Race #1: Ensure local setup (/health, /tokenize, /apply-template) BEFORE
+        // marking _inFlight or assigning eval_seq, then re-verify latest/StoppedMs/predecessor TTL!
+        using (var setupTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            setupTimeoutCts.CancelAfter(TimeSpan.FromMilliseconds(_timeoutMs));
+            string? setupError = await predictor.EnsureSetupAsync(setupTimeoutCts.Token).ConfigureAwait(false);
+            if (setupError is not null)
+            {
+                bool timedOut = setupTimeoutCts.IsCancellationRequested && !ct.IsCancellationRequested;
+                Record(sample, timedOut ? "timeout" : setupError);
+                return;
+            }
+        }
+
+        lock (_gate)
+            if (!ReferenceEquals(_latest, sample)) return;
+
+        string? app = _foreground();
+        if (string.IsNullOrWhiteSpace(app))
+        {
+            Record(sample, "desktop_unavailable");
+            lock (_gate)
+                if (ReferenceEquals(_latest, sample)) ClearLocked();
+            return;
+        }
+
+        using var liveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<LocalDecisionOutcome> flight;
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_latest, sample) || sample.Chain.StoppedMs.HasValue)
+                return;
+            double now = _nowMs();
+            PruneExpiredPredecessorsLocked(sample.Chain, now);
+            if (!PredecessorsMatchLocked(sample.Chain, sample.Predecessors))
+            {
+                _latest = null;
+                QueueLatestLocked(sample.Chain);
+                return;
+            }
+            sample.EvalSeq = ++_evalSequence;
+            sample.DeltaChars = Math.Max(1, Math.Abs(sample.Text.Length - (sample.Chain.LastScored?.Length ?? 0)));
+            sample.SentMs = _lastPostMs = now;
+            sample.Chain.LastScored = sample.Text;
+            _inFlight = sample;
+            flight = predictor.ClassifyAsync(sample.Text, app, "idle", liveCts.Token);
+        }
+
+        try
+        {
+            LocalDecisionOutcome outcome;
+            try
+            {
+                outcome = await flight.WaitAsync(TimeSpan.FromMilliseconds(_timeoutMs), ct).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                Record(sample, "timeout");
+                try { liveCts.Cancel(); } catch { }
+                // Drain in-flight slot completions cleanly (up to 3s hard cap) before releasing _inFlight!
+                try { _ = await flight.WaitAsync(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false); }
+                catch { /* drained or shutdown */ }
+                return;
+            }
+
+            if (!outcome.HasScores)
+            {
+                Record(sample, outcome.AbstainReason ?? "local_server_unreachable");
+                return;
+            }
+
+            lock (_gate)
+                if (!ReferenceEquals(_latest, sample)) return;
+            if (_foreground() == app)
+                Record(sample, null, outcome.Start, outcome.Cancel, app);
+            else
+                Record(sample, "desktop_changed");
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_inFlight, sample))
+                    _inFlight = null;
+            }
+        }
+    }
+
     private async Task ScoreAsync(Sample sample, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, _http.BaseAddress) { Version = HttpVersion.Version20 };
+        using var request = new HttpRequestMessage(HttpMethod.Post, _http!.BaseAddress) { Version = HttpVersion.Version20 };
         if (string.IsNullOrEmpty(_key))
-            request.Headers.Authorization = await _connection.AuthorizeAsync(ct).ConfigureAwait(false);
+            request.Headers.Authorization = await _connection!.AuthorizeAsync(ct).ConfigureAwait(false);
         else
             request.Headers.Add("api-key", _key);
 
@@ -559,8 +776,20 @@ public sealed class CloudDecisionSidecar : IDisposable
             if (!predecessorsUnchanged && reason is null)
                 reason = "predecessor_expired";
             bool postStopSalvaged = sample.Chain.StoppedMs.HasValue;
-            bool positive = reason is null && start >= _threshold && cancel <= 0.15;
-            string outcome = reason is not null ? "abstain" : cancel >= 0.85 ? "cancel_or_correction" :
+            bool correction;
+            bool positive;
+            if (_backend == DecisionBackend.Local)
+            {
+                // macOS Platt-calibrated Gemma cancel threshold (0.32847715446080833), independent from cloud 0.15/0.85!
+                correction = reason is null && cancel >= LlamaGemmaDecisionClient.GemmaCancelThreshold;
+                positive = reason is null && !correction && start >= _threshold;
+            }
+            else
+            {
+                correction = reason is null && cancel >= 0.85;
+                positive = reason is null && start >= _threshold && cancel <= 0.15;
+            }
+            string outcome = reason is not null ? "abstain" : correction ? "cancel_or_correction" :
                 !positive ? "hold" : IsActive ? "plan_eligible" : "shadow_would_dispatch";
             if (IsActive && positive && app is not null && !sample.Chain.Claimed && predecessorsUnchanged)
             {
@@ -571,6 +800,7 @@ public sealed class CloudDecisionSidecar : IDisposable
             _telemetry.RecordEvent("voice.cloud_decision_tick", 0, new Dictionary<string, object?>
             {
                 ["chain_id"] = $"chain_{sample.Chain.Id}", ["eval_seq"] = sample.EvalSeq,
+                ["backend"] = _backend == DecisionBackend.Local ? "local" : "cloud",
                 ["mode"] = IsActive ? "active" : "shadow", ["outcome"] = outcome,
                 ["would_dispatch"] = positive, ["post_stop_salvaged"] = postStopSalvaged,
                 ["elapsed_ms"] = Math.Round(sample.ElapsedMs, 1),
@@ -639,7 +869,8 @@ public sealed class CloudDecisionSidecar : IDisposable
             ClearLocked();
         }
         _shutdown.Cancel();
-        _http.Dispose();
+        _http?.Dispose();
+        _localPredictor?.Dispose();
         _shutdown.Dispose();
     }
 }

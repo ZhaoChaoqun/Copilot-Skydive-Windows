@@ -1717,7 +1717,7 @@ public sealed class DesktopAgentHost : IDisposable
                 },
                 memoryConsolidator: _memoryConsolidator,
                 cloudDecision: _qaConfig is null && _telemetryEnabled
-                    ? CloudDecisionSidecar.FromEnvironment(AzureCliSignIn.Connect(cachedOnly: true), sink, _desktop.TryGetDecisionApp)
+                    ? CloudDecisionSidecar.FromEnvironment(() => AzureCliSignIn.Connect(cachedOnly: true), sink, _desktop.TryGetDecisionApp)
                     : null,
                 speakerEmbeddingEngine: speakerEngine,
                 speakerProfileStore: _speakerProfileStore,

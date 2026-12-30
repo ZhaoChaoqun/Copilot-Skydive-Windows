@@ -421,6 +421,7 @@ public sealed partial class AgentSession
         lock (_latencyGate)
             _lastSpeechStoppedAtMonotonic = null;
         _transcriptFeedback.Clear();
+        _cloudDecision?.WarmUp();
     }
 
     public void OnVoiceMutedChanged(bool isMuted)

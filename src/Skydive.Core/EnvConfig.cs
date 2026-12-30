@@ -69,6 +69,9 @@ public static class SkydiveEnvConfig
     public const string AzureOpenAiBaseUrlEnvVar = "AZURE_OPENAI_BASE_URL";
     public const string AzureApiKeyEnvVar = "AZURE_OPENAI_API_KEY";
     public const string AzureTenantIdEnvVar = "SKYDIVE_AZURE_TENANT_ID";
+    public const string DecisionBackendEnvVar = "SKYDIVE_DECISION_BACKEND";
+    public const string DecisionLocalUrlEnvVar = "SKYDIVE_DECISION_LOCAL_URL";
+    public const string GemmaDecisionThresholdEnvVar = "SKYDIVE_GEMMA_DECISION_THRESHOLD";
     public const string DecisionEndpointEnvVar = "SKYDIVE_DECISION_ENDPOINT";
     public const string DecisionApiKeyEnvVar = "SKYDIVE_DECISION_API_KEY";
     public const string TerraModelEnvVar = "SKYDIVE_TERRA_MODEL";
