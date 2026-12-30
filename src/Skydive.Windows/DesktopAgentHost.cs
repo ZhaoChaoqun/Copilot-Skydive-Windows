@@ -502,7 +502,9 @@ public sealed class DesktopAgentHost : IDisposable
             _session?.ClearWarmedSpeechStartFrame();
             _narrationCapsule?.SetTargetMonitor(_targetMonitorHandle);
             if (_prewarmCoordinator is not null &&
-                ScreenCaptureService.PredictLiveActiveDisplayPictureGeometry(_targetMonitorHandle) is { } predicted)
+                ScreenCaptureService.PredictLiveActiveDisplayPictureGeometry(
+                    _targetMonitorHandle,
+                    foregroundHwnd: _desktop?.AppTracker.GetCurrentForegroundInfo().Hwnd ?? 0) is { } predicted)
             {
                 _ = _prewarmCoordinator.SyncPictureGeometryAndRewarmIfNeeded(
                     predicted.Width,
@@ -1588,7 +1590,9 @@ public sealed class DesktopAgentHost : IDisposable
                     prewarmConnection: AzureCliSignIn.Connect(cachedOnly: true));
                 // PR #49: predict live active display picture geometry (cursor display -> pinned -> primary,
                 // skipped under test harnesses) so cold-start Tier-1 KV Cache warmup matches Turn 1 byte-for-byte.
-                if (ScreenCaptureService.PredictLiveActiveDisplayPictureGeometry(_targetMonitorHandle) is { } predicted)
+                if (ScreenCaptureService.PredictLiveActiveDisplayPictureGeometry(
+                        _targetMonitorHandle,
+                        foregroundHwnd: _desktop?.AppTracker.GetCurrentForegroundInfo().Hwnd ?? 0) is { } predicted)
                 {
                     _ = _model.SyncPictureGeometry(
                         predicted.Width,

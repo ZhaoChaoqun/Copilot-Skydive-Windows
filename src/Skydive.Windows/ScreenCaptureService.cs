@@ -434,14 +434,27 @@ public sealed class ScreenCaptureService : IDisposable
     /// </summary>
     public static (int Width, int Height, double DisplayPointsPerPixel)? PredictLiveActiveDisplayPictureGeometry(
         nint? targetMonitorHandle = null,
-        int? captureMaxWidth = null)
+        int? captureMaxWidth = null,
+        nint foregroundHwnd = 0)
     {
         if (TelemetryLogger.IsRunningUnderTestHarness)
             return null;
 
-        // Codex R3/R4 P2: Reuse GetActiveMonitorHandle (pinned -> foreground window -> cursor -> primary)
-        // so cold-start prediction matches live ScreenCaptureService monitor selection across dual-DPI displays!
-        nint resolvedMon = GetActiveMonitorHandle(targetMonitorHandle, GetForegroundWindow());
+        // Codex R5 P2: Prefer caller's self-filtered external foreground HWND (or filter out own process HWND)
+        // so Skydive's own HUD on a secondary monitor never hijacks cold-start display prediction!
+        nint effectiveForeground = foregroundHwnd;
+        if (effectiveForeground == 0)
+        {
+            nint rawFg = GetForegroundWindow();
+            if (rawFg != 0 &&
+                GetWindowThreadProcessId(rawFg, out int fgPid) != 0 &&
+                fgPid != Environment.ProcessId)
+            {
+                effectiveForeground = rawFg;
+            }
+        }
+
+        nint resolvedMon = GetActiveMonitorHandle(targetMonitorHandle, effectiveForeground);
         PixelRect bounds = resolvedMon != 0 ? GetMonitorBounds(resolvedMon) : default;
         if (!bounds.IsValid)
             return null;
