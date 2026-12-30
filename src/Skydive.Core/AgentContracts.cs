@@ -292,6 +292,10 @@ public sealed record ToolExecutionResult(
 {
     /// <summary>Verified destination of an explicit click or window activation, not a later foreground sample.</summary>
     public LiveFocusIdentity? KeyboardTarget { get; init; }
+    /// <summary>Exact Win32 input events accepted by the OS during this command (macOS PR #189).</summary>
+    public int PostedEvents { get; init; }
+    /// <summary>Exact UTF-16 code units delivered by this command (macOS PR #189).</summary>
+    public int DeliveredUtf16Units { get; init; }
 
     public static ToolExecutionResult Success(
         string summaryObjectOrJson,

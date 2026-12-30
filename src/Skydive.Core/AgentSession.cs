@@ -5854,6 +5854,8 @@ public sealed partial class AgentSession : IDisposable
                             bool executedAnyOsMutation = false;
                             bool dispatchYieldedToSteering = false;
                             bool dispatchUnknownOutcome = false;
+                            CommandDispatchCounter? activeCmdCounter = null;
+                            string? activeCmdId = null;
                             bool revokedFocusForCurrentCommand = false;
                             ActionReviewTarget? approvedTarget = null;
                             WithheldBeforeDispatchException? retryAfterBlock = null;
@@ -6239,10 +6241,16 @@ public sealed partial class AgentSession : IDisposable
                                     }
 
                                     if (isExternalOsAction)
-                                        currentTurn.EffectLedger.BeginExecutingExternalAction(cmdDesc);
+                                    {
+                                        activeCmdCounter ??= new CommandDispatchCounter();
+                                        activeCmdId = currentTurn.EffectLedger.BeginExecutingExternalAction(cmdDesc, activeCmdCounter, activeCmdId);
+                                    }
 
                                     try
                                     {
+                                        using var counterScope = activeCmdCounter is not null
+                                            ? CommandDispatchCounter.BeginScope(activeCmdCounter)
+                                            : CommandDispatchCounter.SuppressScope();
                                         using var permitScope = ExecutionPermit.PushCurrent(stepPermit, approvedRevision,
                                             guarded || pinKeyboard ? preCommandFocus : null, approvedTarget, currentTurn.PhysicalInput, commandScope);
                                         if (invalidatedVirtualAnchor && (isAnchorConsumingMouseHold || isAnchorConsumingScroll))
@@ -6497,10 +6505,18 @@ public sealed partial class AgentSession : IDisposable
                                     catch (Exception partialEx) when (partialEx is PartiallyDispatchedOutcomeUnknownException ||
                                         (executedAnyOsMutation && partialEx is WithheldBeforeDispatchException or VoiceSupersededInputException))
                                     {
-                                        currentTurn.EffectLedger.ConvertExecutingExternalToUnknownIfActive();
+                                        int exPosted = partialEx is PartiallyDispatchedOutcomeUnknownException p ? p.PostedEvents : 0;
+                                        int exUnits = partialEx is PartiallyDispatchedOutcomeUnknownException p2 ? p2.DeliveredUtf16Units : 0;
+                                        currentTurn.EffectLedger.ConvertExecutingExternalToUnknownIfActive(
+                                            Math.Max(exPosted, activeCmdCounter?.PostedEvents ?? 0),
+                                            Math.Max(exUnits, activeCmdCounter?.DeliveredUtf16Units ?? 0));
                                         TryYieldToPhysicalInput(currentTurn, commandScope);
                                         dispatchUnknownOutcome = true;
-                                        result = ToolExecutionResult.Failure("input.partially_dispatched_outcome_unknown", partialEx.Message);
+                                        result = ToolExecutionResult.Failure("input.partially_dispatched_outcome_unknown", partialEx.Message) with
+                                        {
+                                            PostedEvents = Math.Max(exPosted, activeCmdCounter?.PostedEvents ?? 0),
+                                            DeliveredUtf16Units = Math.Max(exUnits, activeCmdCounter?.DeliveredUtf16Units ?? 0)
+                                        };
                                         break;
                                     }
                                     catch (VoiceSupersededInputException)
@@ -6563,9 +6579,18 @@ public sealed partial class AgentSession : IDisposable
                             else if (result.Ok || executedAnyOsMutation)
                             {
                                 if (isExternalOsAction)
-                                    currentTurn.EffectLedger.CompleteExecutingExternalAsExecuted(cmdDesc);
+                                {
+                                    currentTurn.EffectLedger.CompleteExecutingExternalAsExecuted(
+                                        cmdDesc,
+                                        postedEvents: Math.Max(result.PostedEvents, activeCmdCounter?.PostedEvents ?? 0),
+                                        deliveredUtf16Units: Math.Max(result.DeliveredUtf16Units, activeCmdCounter?.DeliveredUtf16Units ?? 0),
+                                        detail: result.Ok ? null : result.Code,
+                                        expectedCommandId: activeCmdId);
+                                }
                                 else
+                                {
                                     currentTurn.EffectLedger.RecordExecuted(cmdDesc, isExternalAction: false, isVisualAction: false);
+                                }
 
                                 if (isExternalOsAction)
                                 {
@@ -6582,9 +6607,9 @@ public sealed partial class AgentSession : IDisposable
                             else
                             {
                                 if (isExternalOsAction)
-                                    currentTurn.EffectLedger.CompleteExecutingExternalAsFailed(cmdDesc);
+                                    currentTurn.EffectLedger.CompleteExecutingExternalAsFailed(cmdDesc, detail: result.Code, expectedCommandId: activeCmdId);
                                 else
-                                    currentTurn.EffectLedger.RecordFailed(cmdDesc, isExternalAction: false, isVisualAction: false);
+                                    currentTurn.EffectLedger.RecordFailed(cmdDesc, isExternalAction: false, isVisualAction: false, detail: result.Code);
                             }
 
                             // Record tick immediately after real OS actions (never on pure virtual moves so user input is never swallowed, PR #91).

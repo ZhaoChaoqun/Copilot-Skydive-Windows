@@ -5275,6 +5275,120 @@ internal static class DesktopAgentChecks
         Check(hrDeniedOk && micDeniedSet && micHonestPendingVerify && micClearedOk && statusOk &&
               nonDeviceNotMarked && reentrantPreserved && staleIgnored && stopBarrierHeldDuringSnapshot,
             $"v1.73 #138: WASAPI 0x80070005 device classification, MicrophoneDenied isolation, reentrant/stale HandleVoiceFault, atomic stop barrier, and single-snapshot HUD preservation verified (hr={hrDeniedOk}, nonDev={nonDeviceNotMarked}, reent={reentrantPreserved}, stale={staleIgnored}, barrier={stopBarrierHeldDuringSnapshot}, status={statusOk})");
+
+        await RunV174CommandReceiptAndKeyPairChecksAsync(ct);
+    }
+
+    private static async Task RunV174CommandReceiptAndKeyPairChecksAsync(CancellationToken ct)
+    {
+        var actions = new DesktopActions(new ActionGate { AllowAllForUnitTests = true });
+
+        // 1. Unicode TypeTextAsync("A😀") full dispatch: 6 events / 3 UTF-16 units!
+        actions.SendInputInvokerForTesting = batch => (uint)batch.Count;
+        var fullText = await actions.TypeTextAsync("A😀", ct);
+        bool fullUnicodeOk = fullText.Ok && fullText.PostedEvents == 6 && fullText.DeliveredUtf16Units == 3;
+
+        // 2. Unicode short write: SendInput accepts 3 of 6 (A down/up + high-surrogate down), then 1 compensation UP -> 4 events / 2 UTF-16 units!
+        int shortCall = 0;
+        actions.SendInputInvokerForTesting = batch =>
+        {
+            shortCall++;
+            return shortCall == 1 ? 3u : (uint)batch.Count;
+        };
+        int shortPosted = -1, shortUnits = -1;
+        try { await actions.TypeTextAsync("A😀", ct); }
+        catch (PartiallyDispatchedOutcomeUnknownException ex)
+        {
+            shortPosted = ex.PostedEvents;
+            shortUnits = ex.DeliveredUtf16Units;
+        }
+        bool shortUnicodeOk = shortPosted == 4 && shortUnits == 2;
+
+        // 3. Failed Unicode VK=0 compensation UP is retained in _pendingReleaseUnicodeInputs, blocks next DOWN if drain fails, and drains cleanly without inflating next command!
+        int uniFailStep = 0;
+        actions.SendInputInvokerForTesting = batch =>
+        {
+            uniFailStep++;
+            if (uniFailStep == 1) return 1u; // A DOWN only
+            if (uniFailStep == 2) return 0u; // compensation A UP FAILS!
+            if (uniFailStep == 3) return 0u; // next command's drain ALSO fails -> must refuse new DOWN!
+            return (uint)batch.Count;        // step 4 drain succeeds, step 5 new text succeeds!
+        };
+        bool uniFirstThrew = false;
+        try { await actions.TypeTextAsync("A", ct); }
+        catch (PartiallyDispatchedOutcomeUnknownException) { uniFirstThrew = true; }
+        var refusedNext = await actions.TypeTextAsync("B", ct);
+        var afterDrain = await actions.TypeTextAsync("B", ct);
+        bool unicodePendingDrainOk = uniFirstThrew && !refusedNext.Ok && refusedNext.Code == "input.pending_release_failed" &&
+                                     afterDrain.Ok && afterDrain.PostedEvents == 2 && afterDrain.DeliveredUtf16Units == 1;
+
+        // 4. Qt WM_CHAR exact counts ("A😀" -> 3/3; partial 1/3 -> PartiallyDispatchedOutcomeUnknownException 1/1)
+        var qtFocus = new LiveFocusIdentity(1001, (nint)2001, (nint)3001) { KeyboardControl = new((nint)2001, 1001, 9) };
+        var qtActions = new DesktopActions(new ActionGate { AllowAllForUnitTests = true })
+        {
+            WindowClassNameProviderForTesting = _ => "Qt51514QWindowIcon",
+            KeyboardFocusForTesting = () => qtFocus
+        };
+        qtActions.PostCharInvokerForTesting = (_, _) => true;
+        var qtFull = await qtActions.TypeTextAsync("A😀", ct);
+        int qtSent = 0;
+        qtActions.PostCharInvokerForTesting = (_, _) => ++qtSent <= 1;
+        int qtPartialPosted = -1, qtPartialUnits = -1;
+        try { await qtActions.TypeTextAsync("A😀", ct); }
+        catch (PartiallyDispatchedOutcomeUnknownException ex)
+        {
+            qtPartialPosted = ex.PostedEvents;
+            qtPartialUnits = ex.DeliveredUtf16Units;
+        }
+        bool qtOk = qtFull.Ok && qtFull.PostedEvents == 3 && qtFull.DeliveredUtf16Units == 3 &&
+                    qtPartialPosted == 1 && qtPartialUnits == 1;
+
+        // 5. PressKeyAsync cancelled during hold emits UP strictly ONCE (no duplicate UP) and counts 2 events (1 DOWN + 1 UP)!
+        var pressProbes = new List<DesktopActions.SyntheticInputProbe>();
+        using var pressCts = new CancellationTokenSource();
+        actions.SendInputInvokerForTesting = batch =>
+        {
+            pressProbes.AddRange(batch);
+            if (pressProbes.Count == 1)
+                pressCts.Cancel(); // cancel right after first DOWN!
+            return (uint)batch.Count;
+        };
+        int pressCancelPosted = -1;
+        try { await actions.PressKeyAsync("a", repeat: 2, pressCts.Token); }
+        catch (PartiallyDispatchedOutcomeUnknownException ex) { pressCancelPosted = ex.PostedEvents; }
+        bool pressSingleUpOk = pressProbes.Count == 2 && !pressProbes[0].IsKeyUp && pressProbes[1].IsKeyUp && pressCancelPosted == 2;
+
+        // 6. HotkeyAsync pre-allocates full chord pairs (ctrl+c -> 4 events; invalid chord -> 0 events)
+        var chordProbes = new List<DesktopActions.SyntheticInputProbe>();
+        actions.SendInputInvokerForTesting = batch => { chordProbes.AddRange(batch); return (uint)batch.Count; };
+        var chordRes = await actions.HotkeyAsync("ctrl+c", ct);
+        int probesAfterValid = chordProbes.Count;
+        var badChord = await actions.HotkeyAsync("ctrl+bogus_nonexistent_key", ct);
+        bool hotkeyOk = chordRes.Ok && chordRes.PostedEvents == 4 && probesAfterValid == 4 && !badChord.Ok && chordProbes.Count == 4;
+
+        // 7. ReleaseAsync fails closed: 0 posted + failed UP -> Failure("input.release_failed"); partial posted + failed UP -> PartiallyDispatchedOutcomeUnknownException!
+        actions.SendInputInvokerForTesting = batch => (uint)batch.Count;
+        _ = await actions.HoldAsync("shift", null, ct);
+        actions.SendInputInvokerForTesting = _ => 0u; // UP fails!
+        var relZeroFail = await actions.ReleaseAsync(ct);
+        bool relZeroOk = !relZeroFail.Ok && relZeroFail.Code == "input.release_failed";
+
+        // Now recover shift, hold both ctrl + a, let first UP succeed and second UP fail -> partial exception with PostedEvents == 1!
+        actions.SendInputInvokerForTesting = batch => (uint)batch.Count;
+        _ = await actions.ReleaseAsync(ct);
+        _ = await actions.HoldAsync("ctrl", null, ct);
+        _ = await actions.HoldAsync("a", null, ct);
+        int relCalls = 0;
+        actions.SendInputInvokerForTesting = batch => ++relCalls == 1 ? (uint)batch.Count : 0u;
+        int relPartialPosted = -1;
+        try { await actions.ReleaseAsync(ct); }
+        catch (PartiallyDispatchedOutcomeUnknownException ex) { relPartialPosted = ex.PostedEvents; }
+        actions.SendInputInvokerForTesting = batch => (uint)batch.Count;
+        _ = await actions.ReleaseAsync(ct);
+        bool relPartialOk = relPartialPosted == 1;
+
+        Check(fullUnicodeOk && shortUnicodeOk && unicodePendingDrainOk && qtOk && pressSingleUpOk && hotkeyOk && relZeroOk && relPartialOk,
+            $"v1.74 #189: DesktopActions exact PostedEvents/DeliveredUtf16Units, Unicode VK=0 pending drain, Qt WM_CHAR, single-UP PressKey, pre-allocated Hotkey, and fail-closed ReleaseAsync verified (uni={fullUnicodeOk}, short={shortUnicodeOk}, uDrain={unicodePendingDrainOk}, qt={qtOk}, press={pressSingleUpOk}, hk={hotkeyOk}, rel0={relZeroOk}, relP={relPartialOk})");
     }
 
     private static void Check(bool condition, string name)

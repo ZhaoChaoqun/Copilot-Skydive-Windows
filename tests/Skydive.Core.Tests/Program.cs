@@ -106,6 +106,7 @@ await Skydive.Core.Tests.V169ResponseTerminalTests.RunAsync(Check);
 await Skydive.Core.Tests.V170PromptCacheAndDecisionTests.RunAsync(Check);
 await Skydive.Core.Tests.V171LocalGemmaDecisionTests.RunAsync(Check);
 await Skydive.Core.Tests.V172SpeculativeSemanticRescueTests.RunAsync(Check);
+Skydive.Core.Tests.V174CommandReceiptAndEffectLedgerTests.Run(Check);
 await Skydive.Core.Tests.ArchitectureContractTests.RunAsync(Check);
 
 // Eval suite dry-run & storage isolation verification

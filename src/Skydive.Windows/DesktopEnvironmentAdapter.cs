@@ -558,6 +558,33 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         ArgumentNullException.ThrowIfNull(activeFrame);
         ct.ThrowIfCancellationRequested();
 
+        var (counter, scope) = CommandDispatchCounter.EnterOrReuseScope();
+        using (scope)
+        {
+            try
+            {
+                ToolExecutionResult raw = await ExecuteDesktopActionCoreAsync(command, activeFrame, anchoredPixel, anchoredImagePoint, ct)
+                    .ConfigureAwait(false);
+                return raw with
+                {
+                    PostedEvents = Math.Max(raw.PostedEvents, counter.PostedEvents),
+                    DeliveredUtf16Units = Math.Max(raw.DeliveredUtf16Units, counter.DeliveredUtf16Units)
+                };
+            }
+            catch (PartiallyDispatchedOutcomeUnknownException ex) when (ex.PostedEvents == 0 && counter.HasDispatchedOutput)
+            {
+                throw new PartiallyDispatchedOutcomeUnknownException(ex.Message, counter.PostedEvents, counter.DeliveredUtf16Units);
+            }
+        }
+    }
+
+    private async Task<ToolExecutionResult> ExecuteDesktopActionCoreAsync(
+        WireCommand command,
+        CapturedFrame activeFrame,
+        DesktopPixel? anchoredPixel,
+        (double X, double Y)? anchoredImagePoint,
+        CancellationToken ct)
+    {
         try
         {
             switch (command.Action)

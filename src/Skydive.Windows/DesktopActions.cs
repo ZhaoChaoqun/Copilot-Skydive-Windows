@@ -59,6 +59,7 @@ public sealed class DesktopActions
     // forgotten (subsequent modifier classification stays accurate, ReleaseAll retries it, and
     // no new DOWN is dispatched until every pending release actually succeeds).
     private readonly List<KeySpec> _pendingReleaseKeys = [];
+    private readonly List<INPUT> _pendingReleaseUnicodeInputs = [];
     private string? _pendingReleaseMouseButton;
     internal readonly record struct SyntheticInputProbe(bool IsKeyboard, ushort VirtualKey, bool IsKeyUp, uint MouseFlags, nuint ExtraInfo,
         ushort ScanCode = 0, bool IsUnicode = false);
@@ -68,6 +69,8 @@ public sealed class DesktopActions
     internal Func<LiveFocusIdentity?>? KeyboardFocusForTesting { get; set; }
     internal Func<nint>? DocumentEditForTesting { get; set; }
     internal bool CalculatorForTesting { get; set; }
+
+    private readonly record struct PreparedKeyPair(KeySpec Spec, INPUT[] DownInput, INPUT[] UpInput);
 
     private readonly record struct KeySpec(string CanonicalName, ushort VirtualKey, bool IsExtended)
     {
@@ -553,18 +556,45 @@ public sealed class DesktopActions
     public async Task<ToolExecutionResult> ReleaseAsync(CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        int released = await ReleaseAllHeldInputsAsync().ConfigureAwait(false);
-        return ToolExecutionResult.Success(
-            JsonSerializer.Serialize(new { ok = true, releasedCount = released }),
-            visualChange: released > 0,
-            mutatesDesktop: released > 0);
+        var (counter, scope) = CommandDispatchCounter.EnterOrReuseScope();
+        using (scope)
+        {
+            (int released, int failed) = ReleaseAllHeldInputsCore(suppressCounter: false);
+            if (failed > 0)
+            {
+                if (counter.PostedEvents > 0)
+                {
+                    throw new PartiallyDispatchedOutcomeUnknownException(
+                        $"release partially released {released} input(s) with {failed} failed key-up/mouse-up(s).",
+                        counter.PostedEvents,
+                        counter.DeliveredUtf16Units);
+                }
+                return ToolExecutionResult.Failure(
+                    "input.release_failed",
+                    $"Failed to release {failed} held input(s).");
+            }
+            return StampCounts(
+                ToolExecutionResult.Success(
+                    JsonSerializer.Serialize(new { ok = true, releasedCount = released }),
+                    visualChange: released > 0,
+                    mutatesDesktop: released > 0),
+                counter);
+        }
     }
 
     public Task<int> ReleaseAllHeldInputsAsync()
     {
+        (int released, _) = ReleaseAllHeldInputsCore(suppressCounter: true);
+        return Task.FromResult(released);
+    }
+
+    private (int Released, int Failed) ReleaseAllHeldInputsCore(bool suppressCounter)
+    {
+        using IDisposable? suppress = suppressCounter ? CommandDispatchCounter.SuppressScope() : null;
         string? mouseButton;
         string? pendingMouseButton;
         List<KeySpec> keys;
+        List<INPUT> pendingUnicode;
         lock (_heldLock)
         {
             mouseButton = _heldMouseButton;
@@ -582,9 +612,15 @@ public sealed class DesktopActions
             }
             _heldKeys.Clear();
             _pendingReleaseKeys.Clear();
+
+            pendingUnicode = _pendingReleaseUnicodeInputs.Count > 0
+                ? [.. _pendingReleaseUnicodeInputs]
+                : [];
+            _pendingReleaseUnicodeInputs.Clear();
         }
 
         int released = 0;
+        int failed = 0;
 
         void ReleaseKeys(bool modifiers)
         {
@@ -599,9 +635,24 @@ public sealed class DesktopActions
                 }
                 catch
                 {
+                    failed++;
                     // Keep failed UPs in the existing fail-closed retry queue.
                     RecordPendingReleaseKey(keys[i]);
                 }
+            }
+        }
+
+        for (int i = pendingUnicode.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                SendInputs([pendingUnicode[i]], gateWithPermit: false);
+                released++;
+            }
+            catch
+            {
+                failed++;
+                RecordPendingReleaseUnicodeInput(pendingUnicode[i]);
             }
         }
 
@@ -617,6 +668,7 @@ public sealed class DesktopActions
             }
             catch
             {
+                failed++;
                 // PR #120 Round-3 P1: Retain unreleased mouse button so future actions retry release before any DOWN!
                 RecordPendingReleaseMouseButton(buttonToRelease);
             }
@@ -633,13 +685,14 @@ public sealed class DesktopActions
             }
             catch
             {
+                failed++;
                 RecordPendingReleaseMouseButton(pendingMouseButton);
             }
         }
 
         ReleaseKeys(modifiers: true);
 
-        return Task.FromResult(released);
+        return (released, failed);
     }
 
     private void RecordPendingReleaseKey(KeySpec entry)
@@ -648,6 +701,17 @@ public sealed class DesktopActions
         {
             if (!_pendingReleaseKeys.Any(k => k.VirtualKey == entry.VirtualKey))
                 _pendingReleaseKeys.Add(entry);
+        }
+    }
+
+    private void RecordPendingReleaseUnicodeInput(INPUT input)
+    {
+        lock (_heldLock)
+        {
+            ushort scan = input.Union.Keyboard.ScanCode;
+            uint flags = input.Union.Keyboard.Flags;
+            if (!_pendingReleaseUnicodeInputs.Any(u => u.Union.Keyboard.ScanCode == scan && u.Union.Keyboard.Flags == flags))
+                _pendingReleaseUnicodeInputs.Add(input);
         }
     }
 
@@ -661,11 +725,13 @@ public sealed class DesktopActions
 
     private bool TryDrainPendingReleasesBeforeDown(out ToolExecutionResult? failure)
     {
+        using var suppress = CommandDispatchCounter.SuppressScope();
         string? pendingMouse;
         List<KeySpec>? pendingKeys = null;
+        List<INPUT>? pendingUnicode = null;
         lock (_heldLock)
         {
-            if (_pendingReleaseMouseButton is null && _pendingReleaseKeys.Count == 0)
+            if (_pendingReleaseMouseButton is null && _pendingReleaseKeys.Count == 0 && _pendingReleaseUnicodeInputs.Count == 0)
             {
                 failure = null;
                 return true;
@@ -676,6 +742,11 @@ public sealed class DesktopActions
             {
                 pendingKeys = [.. _pendingReleaseKeys];
                 _pendingReleaseKeys.Clear();
+            }
+            if (_pendingReleaseUnicodeInputs.Count > 0)
+            {
+                pendingUnicode = [.. _pendingReleaseUnicodeInputs];
+                _pendingReleaseUnicodeInputs.Clear();
             }
         }
 
@@ -691,6 +762,22 @@ public sealed class DesktopActions
             {
                 RecordPendingReleaseMouseButton(pendingMouse);
                 stillFailed.Add(pendingMouse);
+            }
+        }
+
+        if (pendingUnicode is not null)
+        {
+            for (int i = pendingUnicode.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    SendInputs([pendingUnicode[i]], gateWithPermit: false);
+                }
+                catch
+                {
+                    RecordPendingReleaseUnicodeInput(pendingUnicode[i]);
+                    stillFailed.Add($"unicode_0x{pendingUnicode[i].Union.Keyboard.ScanCode:X4}");
+                }
             }
         }
 
@@ -726,6 +813,23 @@ public sealed class DesktopActions
         TypeTextAsync(new TextAction(literal), ct, expectedForegroundHwnd);
 
     internal async Task<ToolExecutionResult> TypeTextAsync(TextAction text, CancellationToken ct, nint expectedForegroundHwnd = 0)
+    {
+        var (counter, scope) = CommandDispatchCounter.EnterOrReuseScope();
+        using (scope)
+        {
+            try
+            {
+                ToolExecutionResult result = await TypeTextCoreAsync(text, ct, expectedForegroundHwnd).ConfigureAwait(false);
+                return StampCounts(result, counter);
+            }
+            catch (PartiallyDispatchedOutcomeUnknownException ex) when (ex.PostedEvents == 0 && counter.HasDispatchedOutput)
+            {
+                throw new PartiallyDispatchedOutcomeUnknownException(ex.Message, counter.PostedEvents, counter.DeliveredUtf16Units);
+            }
+        }
+    }
+
+    private async Task<ToolExecutionResult> TypeTextCoreAsync(TextAction text, CancellationToken ct, nint expectedForegroundHwnd = 0)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -1017,6 +1121,8 @@ public sealed class DesktopActions
                     break;
                 }
                 posted++;
+                CommandDispatchCounter.Current?.AddPostedEvents(1);
+                CommandDispatchCounter.Current?.AddDeliveredUtf16Units(1);
             }
             return posted;
         }
@@ -1025,7 +1131,7 @@ public sealed class DesktopActions
         if (sent != (uint)chunk.Count)
         {
             if (sent > 0 || ExecutionPermit.HasPostedInput)
-                throw new PartiallyDispatchedOutcomeUnknownException(
+                throw CreatePartiallyDispatchedException(
                     $"PostMessageW(WM_CHAR) partially posted {sent}/{chunk.Count} char(s) (win32_err={err}).");
             if (err != 0)
                 throw new Win32Exception(err);
@@ -1133,101 +1239,110 @@ public sealed class DesktopActions
         bool canNavigate = repeat > 1 && keyTarget?.KeyboardControl is not null &&
             expectedForegroundHwnd == 0 && ExecutionPermit.CurrentApprovedTarget is null &&
             SessionCaptureCoordinator.IsFieldNavigationKey(keySpec.CanonicalName, heldInputs);
-        int dispatchedTaps = 0;
-        for (int i = 0; i < repeat; i++)
+        // PR #189: Pre-allocate paired (down, up) INPUT buffers atomically BEFORE posting any keyDown
+        // so scan-code lookup or event construction can never fail after keyDown has entered the OS queue!
+        PreparedKeyPair preparedKey = PrepareKeyPair(keySpec);
+
+        var (counter, scope) = CommandDispatchCounter.EnterOrReuseScope();
+        using (scope)
         {
-            try
+            int dispatchedTaps = 0;
+            for (int i = 0; i < repeat; i++)
             {
-                ct.ThrowIfCancellationRequested();
-                if (i > 0 && canNavigate && keyTarget is { } prior)
-                {
-                    if (ReadKeyboardFocus() is not { } next || !prior.AllowsFieldNavigationTo(next))
-                        throw new PartiallyDispatchedOutcomeUnknownException("The keyboard destination changed during navigation.");
-                    keyTarget = next;
-                }
-                SendKeyEvent(keySpec.VirtualKey, keyUp: false, keySpec.IsExtended, gateWithPermit: true,
-                    commitRisk: pressCommitRisk, expectedRevision: pressCommitRisk ? pressPermitRev : null, keyboardTarget: keyTarget);
-                dispatchedTaps++;
-            }
-            catch (PartiallyDispatchedOutcomeUnknownException)
-            {
-                throw;
-            }
-            catch (Exception) when (dispatchedTaps > 0)
-            {
-                throw new PartiallyDispatchedOutcomeUnknownException(
-                    $"press {keySpec.CanonicalName} interrupted after {dispatchedTaps}/{repeat} tap(s)");
-            }
-
-            bool keyReleased = false;
-            bool keyUpFailed = false;
-            try
-            {
-                await Task.Delay(pacing.KeyDownHoldMs, ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (dispatchedTaps < repeat)
-            {
+                bool downPosted = false;
                 try
                 {
-                    SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended);
-                    keyReleased = true;
-                }
-                catch
-                {
-                    keyUpFailed = true;
-                    RecordPendingReleaseKey(keySpec);
-                }
-                throw new PartiallyDispatchedOutcomeUnknownException(
-                    $"press {keySpec.CanonicalName} interrupted during tap {dispatchedTaps}/{repeat}");
-            }
-            finally
-            {
-                if (!keyReleased)
-                {
-                    // Key-up is NEVER gated by ExecutionPermit!
-                    try
+                    ct.ThrowIfCancellationRequested();
+                    if (i > 0 && canNavigate && keyTarget is { } prior)
                     {
-                        SendKeyEvent(keySpec.VirtualKey, keyUp: true, keySpec.IsExtended);
-                        keyReleased = true;
+                        if (ReadKeyboardFocus() is not { } next || !prior.AllowsFieldNavigationTo(next))
+                            throw CreatePartiallyDispatchedException("The keyboard destination changed during navigation.");
+                        keyTarget = next;
                     }
-                    catch
-                    {
-                        keyUpFailed = true;
-                        RecordPendingReleaseKey(keySpec);
-                    }
+                    SendInputs(preparedKey.DownInput, gateWithPermit: true,
+                        commitRisk: pressCommitRisk, expectedRevision: pressCommitRisk ? pressPermitRev : null, keyboardTarget: keyTarget);
+                    downPosted = true;
+                    dispatchedTaps++;
                 }
-            }
-            if (keyUpFailed)
-            {
-                throw new PartiallyDispatchedOutcomeUnknownException(
-                    $"press {keySpec.CanonicalName} key-up failed after key-down {dispatchedTaps}/{repeat}");
-            }
+                catch (PartiallyDispatchedOutcomeUnknownException)
+                {
+                    throw;
+                }
+                catch (Exception) when (dispatchedTaps > 0)
+                {
+                    throw CreatePartiallyDispatchedException(
+                        $"press {keySpec.CanonicalName} interrupted after {dispatchedTaps}/{repeat} tap(s)");
+                }
 
-            if (i + 1 < repeat)
-            {
+                bool keyUpFailed = false;
+                bool interruptedDuringHold = false;
                 try
                 {
-                    await Task.Delay(pacing.PostKeyUpSettleMs, ct).ConfigureAwait(false);
+                    await Task.Delay(pacing.KeyDownHoldMs, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (dispatchedTaps < repeat)
+                {
+                    interruptedDuringHold = true;
                 }
                 catch (OperationCanceledException)
                 {
-                    throw new PartiallyDispatchedOutcomeUnknownException(
-                        $"press {keySpec.CanonicalName} interrupted after {dispatchedTaps}/{repeat} tap(s)");
+                    // Final tap already dispatched; finish single ungated UP in finally below.
+                }
+                finally
+                {
+                    // Single ungated key-up release point (eliminates duplicate UP between cancel catch & finally!).
+                    if (downPosted)
+                    {
+                        try
+                        {
+                            SendInputs(preparedKey.UpInput, gateWithPermit: false);
+                        }
+                        catch
+                        {
+                            keyUpFailed = true;
+                            RecordPendingReleaseKey(keySpec);
+                        }
+                    }
+                }
+                if (keyUpFailed)
+                {
+                    throw CreatePartiallyDispatchedException(
+                        $"press {keySpec.CanonicalName} key-up failed after key-down {dispatchedTaps}/{repeat}");
+                }
+                if (interruptedDuringHold)
+                {
+                    throw CreatePartiallyDispatchedException(
+                        $"press {keySpec.CanonicalName} interrupted during tap {dispatchedTaps}/{repeat}");
+                }
+
+                if (i + 1 < repeat)
+                {
+                    try
+                    {
+                        await Task.Delay(pacing.PostKeyUpSettleMs, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw CreatePartiallyDispatchedException(
+                            $"press {keySpec.CanonicalName} interrupted after {dispatchedTaps}/{repeat} tap(s)");
+                    }
+                }
+                else if (pacing.PostKeyUpSettleMs > 0)
+                {
+                    // All requested taps have already been delivered; ignore post-final-tap settle cancel
+                    // so a completed single/final press is NEVER misclassified as unexecuted!
+                    try { await Task.Delay(pacing.PostKeyUpSettleMs, ct).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { }
                 }
             }
-            else if (pacing.PostKeyUpSettleMs > 0)
-            {
-                // All requested taps have already been delivered; ignore post-final-tap settle cancel
-                // so a completed single/final press is NEVER misclassified as unexecuted!
-                try { await Task.Delay(pacing.PostKeyUpSettleMs, ct).ConfigureAwait(false); }
-                catch (OperationCanceledException) { }
-            }
-        }
 
-        return ToolExecutionResult.Success(
-            JsonSerializer.Serialize(new { ok = true, key = keySpec.CanonicalName, repeat, rapid = pacing.IsRapidUnmodified }),
-            visualChange: true,
-            mutatesDesktop: true);
+            return StampCounts(
+                ToolExecutionResult.Success(
+                    JsonSerializer.Serialize(new { ok = true, key = keySpec.CanonicalName, repeat, rapid = pacing.IsRapidUnmodified }),
+                    visualChange: true,
+                    mutatesDesktop: true),
+                counter);
+        }
     }
 
     public async Task<ToolExecutionResult> HotkeyAsync(string chord, CancellationToken ct, nint expectedForegroundHwnd = 0)
@@ -1278,57 +1393,69 @@ public sealed class DesktopActions
         ExecutionPermit.CheckDispatch(chordCommitRisk);
         ulong? chordPermitRev = ExecutionPermit.CurrentApprovedRevision ?? ExecutionPermit.Current?.Revision;
 
-        var pressed = new List<KeySpec>(keys.Count);
-        bool chordReleaseFailed = false;
-        try
+        // PR #189: Pre-allocate ALL chord (down, up) pairs atomically BEFORE posting the first keyDown!
+        var preparedPairs = new PreparedKeyPair[keys.Count];
+        for (int idx = 0; idx < keys.Count; idx++)
+            preparedPairs[idx] = PrepareKeyPair(keys[idx]);
+
+        var (counter, scope) = CommandDispatchCounter.EnterOrReuseScope();
+        using (scope)
         {
-            foreach (var k in keys)
+            var pressed = new List<PreparedKeyPair>(preparedPairs.Length);
+            bool chordReleaseFailed = false;
+            try
             {
-                try
+                foreach (var pair in preparedPairs)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    SendKeyEvent(k.VirtualKey, keyUp: false, k.IsExtended, gateWithPermit: true, commitRisk: chordCommitRisk, expectedRevision: chordCommitRisk ? chordPermitRev : null);
-                    pressed.Add(k);
+                    try
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        SendInputs(pair.DownInput, gateWithPermit: true, commitRisk: chordCommitRisk,
+                            expectedRevision: chordCommitRisk ? chordPermitRev : null);
+                        pressed.Add(pair);
+                    }
+                    catch (PartiallyDispatchedOutcomeUnknownException)
+                    {
+                        throw;
+                    }
+                    catch (Exception) when (pressed.Count > 0)
+                    {
+                        throw CreatePartiallyDispatchedException(
+                            $"hotkey {trimmed} interrupted after {pressed.Count}/{preparedPairs.Length} key(s)");
+                    }
                 }
-                catch (PartiallyDispatchedOutcomeUnknownException)
+
+                try { await Task.Delay(15, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { /* All chord keys pressed; finish ungated release in finally. */ }
+            }
+            finally
+            {
+                for (int i = pressed.Count - 1; i >= 0; i--)
                 {
-                    throw;
-                }
-                catch (Exception) when (pressed.Count > 0)
-                {
-                    throw new PartiallyDispatchedOutcomeUnknownException(
-                        $"hotkey {trimmed} interrupted after {pressed.Count}/{keys.Count} key(s)");
+                    try
+                    {
+                        SendInputs(pressed[i].UpInput, gateWithPermit: false);
+                    }
+                    catch
+                    {
+                        chordReleaseFailed = true;
+                        RecordPendingReleaseKey(pressed[i].Spec);
+                    }
                 }
             }
-
-            try { await Task.Delay(15, ct).ConfigureAwait(false); }
-            catch (OperationCanceledException) { /* All chord keys pressed; finish ungated release in finally. */ }
-        }
-        finally
-        {
-            for (int i = pressed.Count - 1; i >= 0; i--)
+            if (chordReleaseFailed && pressed.Count > 0)
             {
-                try
-                {
-                    SendKeyEvent(pressed[i].VirtualKey, keyUp: true, pressed[i].IsExtended);
-                }
-                catch
-                {
-                    chordReleaseFailed = true;
-                    RecordPendingReleaseKey(pressed[i]);
-                }
+                throw CreatePartiallyDispatchedException(
+                    $"hotkey {trimmed} key-up failed after pressing {pressed.Count}/{preparedPairs.Length} key(s)");
             }
-        }
-        if (chordReleaseFailed && pressed.Count > 0)
-        {
-            throw new PartiallyDispatchedOutcomeUnknownException(
-                $"hotkey {trimmed} key-up failed after pressing {pressed.Count}/{keys.Count} key(s)");
-        }
 
-        return ToolExecutionResult.Success(
-            JsonSerializer.Serialize(new { ok = true, chord = trimmed, resolved = resolvedChord }),
-            visualChange: true,
-            mutatesDesktop: true);
+            return StampCounts(
+                ToolExecutionResult.Success(
+                    JsonSerializer.Serialize(new { ok = true, chord = trimmed, resolved = resolvedChord }),
+                    visualChange: true,
+                    mutatesDesktop: true),
+                counter);
+        }
     }
 
     public async Task<ToolExecutionResult> ScrollAsync(int dy, int dx, DesktopPixel? at, CancellationToken ct)
@@ -1899,6 +2026,82 @@ public sealed class DesktopActions
         SendInputs([input], gateWithPermit, commitRisk: false);
     }
 
+    private PreparedKeyPair PrepareKeyPair(KeySpec spec)
+    {
+        if (spec.VirtualKey == 0)
+            throw new ArgumentException($"Invalid virtual key for '{spec.CanonicalName}'.", nameof(spec));
+        uint ext = spec.IsExtended ? KEYEVENTF_EXTENDEDKEY : 0;
+        ushort scanCode = (ushort)MapVirtualKeyW(spec.VirtualKey, MAPVK_VK_TO_VSC);
+        var down = new INPUT[]
+        {
+            new INPUT
+            {
+                Type = INPUT_KEYBOARD,
+                Union = new InputUnion
+                {
+                    Keyboard = new KEYBDINPUT
+                    {
+                        VirtualKey = spec.VirtualKey,
+                        ScanCode = scanCode,
+                        Flags = ext
+                    }
+                }
+            }
+        };
+        var up = new INPUT[]
+        {
+            new INPUT
+            {
+                Type = INPUT_KEYBOARD,
+                Union = new InputUnion
+                {
+                    Keyboard = new KEYBDINPUT
+                    {
+                        VirtualKey = spec.VirtualKey,
+                        ScanCode = scanCode,
+                        Flags = ext | KEYEVENTF_KEYUP
+                    }
+                }
+            }
+        };
+        return new PreparedKeyPair(spec, down, up);
+    }
+
+    private static ToolExecutionResult StampCounts(ToolExecutionResult result, CommandDispatchCounter counter) =>
+        result with
+        {
+            PostedEvents = Math.Max(result.PostedEvents, counter.PostedEvents),
+            DeliveredUtf16Units = Math.Max(result.DeliveredUtf16Units, counter.DeliveredUtf16Units)
+        };
+
+    private static PartiallyDispatchedOutcomeUnknownException CreatePartiallyDispatchedException(string detail) =>
+        new(
+            detail,
+            CommandDispatchCounter.Current?.PostedEvents ?? 0,
+            CommandDispatchCounter.Current?.DeliveredUtf16Units ?? 0);
+
+    private static void RecordAcceptedSendInputs(INPUT[] inputs, uint sentCount)
+    {
+        if (sentCount == 0 || CommandDispatchCounter.Current is not { } counter)
+            return;
+        int accepted = (int)Math.Min(sentCount, (uint)inputs.Length);
+        if (accepted <= 0)
+            return;
+        counter.AddPostedEvents(accepted);
+        int unicodeDowns = 0;
+        for (int i = 0; i < accepted; i++)
+        {
+            if (inputs[i].Type == INPUT_KEYBOARD)
+            {
+                uint flags = inputs[i].Union.Keyboard.Flags;
+                if ((flags & KEYEVENTF_UNICODE) != 0 && (flags & KEYEVENTF_KEYUP) == 0)
+                    unicodeDowns++;
+            }
+        }
+        if (unicodeDowns > 0)
+            counter.AddDeliveredUtf16Units(unicodeDowns);
+    }
+
     private void SendKeyEvent(ushort vk, bool keyUp, bool isExtended, bool gateWithPermit = false, bool commitRisk = false,
         ulong? expectedRevision = null, LiveFocusIdentity? keyboardTarget = null)
     {
@@ -2066,6 +2269,7 @@ public sealed class DesktopActions
             uint count = InvokeSendInput(inputs);
             if (count != (uint)inputs.Length && SendInputInvokerForTesting is null)
                 err = Marshal.GetLastWin32Error();
+            RecordAcceptedSendInputs(inputs, count);
             return count;
         }
 
@@ -2074,17 +2278,17 @@ public sealed class DesktopActions
             : Send();
         if (sent != (uint)inputs.Length)
         {
-            // PR #120 Round-1 P1 #9 + Round-3 P1: When a non-empty prefix (0 < sent < inputs.Length) was injected into the OS,
-            // compensate any unpaired DOWN events (retaining any uncompensated UP in _pendingRelease*!) AND throw
-            // PartiallyDispatchedOutcomeUnknownException so callers NEVER misclassify or blindly retry!
+            // PR #120 Round-1 P1 #9 + Round-3 P1 + PR #189: When a non-empty prefix (0 < sent < inputs.Length) was injected into the OS,
+            // compensate any unpaired DOWN events (retaining any uncompensated UP — including Unicode VK=0 UPs — in _pendingRelease*!)
+            // AND throw PartiallyDispatchedOutcomeUnknownException carrying exact PostedEvents/DeliveredUtf16Units!
             if (sent > 0)
             {
                 TryCompensatePartialPrefixDownInputs(inputs, (int)Math.Min(sent, (uint)inputs.Length));
-                throw new PartiallyDispatchedOutcomeUnknownException(
+                throw CreatePartiallyDispatchedException(
                     $"SendInput partially injected {sent}/{inputs.Length} event(s) (win32_err={err}); compensated unpaired DOWNs.");
             }
             if (gateWithPermit && ExecutionPermit.HasPostedInput)
-                throw new PartiallyDispatchedOutcomeUnknownException($"SendInput stopped after an earlier post (win32_err={err}).");
+                throw CreatePartiallyDispatchedException($"SendInput stopped after an earlier post (win32_err={err}).");
             if (err != 0)
                 throw new Win32Exception(err);
             throw new InvalidOperationException($"SendInput injected 0/{inputs.Length} events (blocked by UIPI or security boundary).");
@@ -2154,6 +2358,7 @@ public sealed class DesktopActions
         {
             var arr = compensations.ToArray();
             uint compSent = InvokeSendInput(arr);
+            RecordAcceptedSendInputs(arr, compSent);
             if (compSent < (uint)arr.Length)
             {
                 for (int i = (int)compSent; i < arr.Length; i++)
@@ -2165,10 +2370,13 @@ public sealed class DesktopActions
                         else if ((f & MOUSEEVENTF_RIGHTUP) != 0) RecordPendingReleaseMouseButton("right");
                         else if ((f & MOUSEEVENTF_MIDDLEUP) != 0) RecordPendingReleaseMouseButton("middle");
                     }
-                    else if (arr[i].Type == INPUT_KEYBOARD && arr[i].Union.Keyboard.VirtualKey != 0)
+                    else if (arr[i].Type == INPUT_KEYBOARD)
                     {
                         var k = arr[i].Union.Keyboard;
-                        RecordPendingReleaseKey(new KeySpec($"vk_{k.VirtualKey:X2}", k.VirtualKey, (k.Flags & KEYEVENTF_EXTENDEDKEY) != 0));
+                        if (k.VirtualKey != 0)
+                            RecordPendingReleaseKey(new KeySpec($"vk_{k.VirtualKey:X2}", k.VirtualKey, (k.Flags & KEYEVENTF_EXTENDEDKEY) != 0));
+                        else if ((k.Flags & KEYEVENTF_UNICODE) != 0)
+                            RecordPendingReleaseUnicodeInput(arr[i]);
                     }
                 }
             }

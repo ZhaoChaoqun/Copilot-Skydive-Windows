@@ -68,8 +68,128 @@ public sealed class WithheldBeforeDispatchException : Exception
 /// </summary>
 public sealed class PartiallyDispatchedOutcomeUnknownException : Exception
 {
-    public PartiallyDispatchedOutcomeUnknownException(string detail)
-        : base(detail) { }
+    public int PostedEvents { get; init; }
+    public int DeliveredUtf16Units { get; init; }
+
+    public PartiallyDispatchedOutcomeUnknownException(string detail, int postedEvents = 0, int deliveredUtf16Units = 0)
+        : base(detail)
+    {
+        PostedEvents = Math.Max(0, postedEvents);
+        DeliveredUtf16Units = Math.Max(0, deliveredUtf16Units);
+    }
+}
+
+/// <summary>
+/// Thread-safe, per-logical-command Win32 event &amp; UTF-16 delivery counter scoped via <see cref="AsyncLocal{T}"/>
+/// so nested helpers (such as Search focus+clear+text) accumulate into the single logical command's receipt
+/// while emergency/virtual input teardown never contaminates another command.
+/// </summary>
+public sealed class CommandDispatchCounter
+{
+    private static readonly AsyncLocal<CommandDispatchCounter?> CurrentHolder = new();
+    private int _postedEvents;
+    private int _deliveredUtf16Units;
+
+    public static CommandDispatchCounter? Current => CurrentHolder.Value;
+
+    public int PostedEvents => Volatile.Read(ref _postedEvents);
+    public int DeliveredUtf16Units => Volatile.Read(ref _deliveredUtf16Units);
+    public bool HasDispatchedOutput => PostedEvents > 0 || DeliveredUtf16Units > 0;
+
+    public void AddPostedEvents(int count)
+    {
+        if (count > 0)
+            Interlocked.Add(ref _postedEvents, count);
+    }
+
+    public void AddDeliveredUtf16Units(int count)
+    {
+        if (count > 0)
+            Interlocked.Add(ref _deliveredUtf16Units, count);
+    }
+
+    public static IDisposable BeginScope(CommandDispatchCounter counter)
+    {
+        ArgumentNullException.ThrowIfNull(counter);
+        CommandDispatchCounter? previous = CurrentHolder.Value;
+        CurrentHolder.Value = counter;
+        return new ScopeRestore(previous);
+    }
+
+    public static (CommandDispatchCounter Counter, IDisposable? Scope) EnterOrReuseScope()
+    {
+        if (CurrentHolder.Value is { } existing)
+            return (existing, null);
+        var created = new CommandDispatchCounter();
+        return (created, BeginScope(created));
+    }
+
+    /// <summary>Temporarily hides any active command counter (e.g. emergency release or virtual cursor warp).</summary>
+    public static IDisposable SuppressScope()
+    {
+        CommandDispatchCounter? previous = CurrentHolder.Value;
+        CurrentHolder.Value = null;
+        return new ScopeRestore(previous);
+    }
+
+    private sealed class ScopeRestore(CommandDispatchCounter? previous) : IDisposable
+    {
+        private bool _disposed;
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            CurrentHolder.Value = previous;
+        }
+    }
+}
+
+/// <summary>Original-Skydive-aligned 4-state command execution status (macOS PR #189).</summary>
+public enum CommandExecutionStatus
+{
+    Succeeded,
+    Failed,
+    Skipped,
+    Interrupted
+}
+
+/// <summary>
+/// Per-command execution receipt tracking exact dispatched OS events and delivered UTF-16 units
+/// across the 4 canonical execution states (macOS PR #189).
+/// </summary>
+public sealed record CommandReceipt
+{
+    public string CommandId { get; }
+    public string Kind { get; }
+    public CommandExecutionStatus Status { get; }
+    public int PostedEvents { get; }
+    public int DeliveredUtf16Units { get; }
+    public string? Detail { get; }
+    public bool IsExternalAction { get; }
+    public bool IsVisualAction { get; }
+
+    public CommandReceipt(
+        string commandId,
+        string kind,
+        CommandExecutionStatus status,
+        int postedEvents = 0,
+        int deliveredUtf16Units = 0,
+        string? detail = null,
+        bool isExternalAction = true,
+        bool isVisualAction = false)
+    {
+        CommandId = commandId ?? string.Empty;
+        Kind = kind ?? string.Empty;
+        Status = status;
+        PostedEvents = Math.Max(0, postedEvents);
+        DeliveredUtf16Units = Math.Max(0, deliveredUtf16Units);
+        Detail = detail;
+        IsExternalAction = isExternalAction;
+        IsVisualAction = isVisualAction;
+    }
+
+    public bool HasDispatchedOutput => PostedEvents > 0 || DeliveredUtf16Units > 0;
 }
 
 /// <summary>
@@ -340,13 +460,13 @@ public sealed record EffectLedgerEntry(
 public sealed class EffectLedger
 {
     public const int DefaultMaxEntriesPerBucket = 24;
+    public const string InterruptedHonestNote =
+        "Earlier commands may already have taken effect. Use this picture to decide what to do next. Do not repeat those actions blindly.";
 
     private readonly object _gate = new();
     private readonly int _maxEntriesPerBucket;
-    private readonly List<EffectLedgerEntry> _confirmed = [];
-    private readonly List<EffectLedgerEntry> _unknownOutcome = [];
-    private readonly List<EffectLedgerEntry> _failed = [];
-    private readonly List<EffectLedgerEntry> _cancelled = [];
+    private readonly List<CommandReceipt> _receipts = [];
+    private int _nextCommandSequence = 1;
     // Dedicated external-only tails (5 confirmed, 3 unknown) so 24+ overlay strokes can never evict OS receipts (Codex R1 P2 #5).
     private readonly List<string> _recentExternalConfirmed = [];
     private readonly List<string> _recentExternalUnknown = [];
@@ -354,8 +474,12 @@ public sealed class EffectLedger
     private int _cancelledCount;
     private bool _hasAnyConfirmedExternal;
     private bool _hasAnyUnknownExternal;
+    private bool _hasAnyDispatchedInterrupted;
     private bool _executingExternalAction;
     private string? _executingExternalDescription;
+    private string? _executingCommandId;
+    private CommandDispatchCounter? _executingCounter;
+    private string? _lastSettledInterruptedCommandId;
 
     public EffectLedger(int maxEntriesPerBucket = DefaultMaxEntriesPerBucket)
     {
@@ -371,17 +495,26 @@ public sealed class EffectLedger
             {
                 _executingExternalAction = value;
                 if (!value)
+                {
                     _executingExternalDescription = null;
+                    _executingCommandId = null;
+                    _executingCounter = null;
+                }
             }
         }
     }
 
-    public void BeginExecutingExternalAction(string description)
+    public string BeginExecutingExternalAction(string description, CommandDispatchCounter? counter = null, string? existingCommandId = null)
     {
         lock (_gate)
         {
+            string cmdId = string.IsNullOrWhiteSpace(existingCommandId) ? $"#{_nextCommandSequence++}" : existingCommandId.Trim();
             _executingExternalAction = true;
             _executingExternalDescription = Sanitize(description);
+            _executingCommandId = cmdId;
+            _executingCounter = counter;
+            _lastSettledInterruptedCommandId = null;
+            return cmdId;
         }
     }
 
@@ -392,40 +525,77 @@ public sealed class EffectLedger
             list.RemoveAt(0);
     }
 
-    public void CompleteExecutingExternalAsExecuted(string description)
+    public void CompleteExecutingExternalAsExecuted(
+        string description,
+        int postedEvents = 0,
+        int deliveredUtf16Units = 0,
+        string? detail = null,
+        string? expectedCommandId = null)
     {
         lock (_gate)
         {
-            string clean = Sanitize(description);
+            // Single-settlement per logical command ID: if an interrupt already settled this command
+            // as Interrupted, never duplicate it or upgrade Interrupted -> Succeeded!
+            if (expectedCommandId is not null &&
+                string.Equals(_lastSettledInterruptedCommandId, expectedCommandId, StringComparison.Ordinal))
+            {
+                return;
+            }
+            string? cmdId = expectedCommandId ?? _executingCommandId;
+            int effPosted = Math.Max(postedEvents, _executingCounter?.PostedEvents ?? 0);
+            int effUnits = Math.Max(deliveredUtf16Units, _executingCounter?.DeliveredUtf16Units ?? 0);
             _executingExternalAction = false;
             _executingExternalDescription = null;
-            _confirmedCount++;
-            _hasAnyConfirmedExternal = true;
-            AppendBoundedStringLocked(_recentExternalConfirmed, clean, 5);
-            AppendLocked(_confirmed, new EffectLedgerEntry(clean, true, false, EffectLedgerStatus.ConfirmedExecuted));
+            _executingCommandId = null;
+            _executingCounter = null;
+            RecordReceiptLocked(cmdId, description, CommandExecutionStatus.Succeeded, effPosted, effUnits, detail,
+                isExternalAction: true, isVisualAction: false);
         }
     }
 
-    public void CompleteExecutingExternalAsFailed(string description)
+    public void CompleteExecutingExternalAsFailed(string description, string? detail = null, string? expectedCommandId = null)
     {
         lock (_gate)
         {
+            if (expectedCommandId is not null &&
+                string.Equals(_lastSettledInterruptedCommandId, expectedCommandId, StringComparison.Ordinal))
+            {
+                return;
+            }
+            string? cmdId = expectedCommandId ?? _executingCommandId;
             _executingExternalAction = false;
             _executingExternalDescription = null;
-            AppendLocked(_failed, new EffectLedgerEntry(Sanitize(description), true, false, EffectLedgerStatus.Failed));
+            _executingCommandId = null;
+            _executingCounter = null;
+            RecordReceiptLocked(cmdId, description, CommandExecutionStatus.Failed, 0, 0, detail,
+                isExternalAction: true, isVisualAction: false);
         }
     }
 
-    public void CompleteExecutingExternalAsUnknown(string description)
+    public void CompleteExecutingExternalAsUnknown(
+        string description,
+        int postedEvents = 0,
+        int deliveredUtf16Units = 0,
+        string? detail = null,
+        string? expectedCommandId = null)
     {
         lock (_gate)
         {
-            string clean = Sanitize(description);
+            if (expectedCommandId is not null &&
+                string.Equals(_lastSettledInterruptedCommandId, expectedCommandId, StringComparison.Ordinal))
+            {
+                return;
+            }
+            string? cmdId = expectedCommandId ?? _executingCommandId;
+            int effPosted = Math.Max(postedEvents, _executingCounter?.PostedEvents ?? 0);
+            int effUnits = Math.Max(deliveredUtf16Units, _executingCounter?.DeliveredUtf16Units ?? 0);
             _executingExternalAction = false;
             _executingExternalDescription = null;
-            _hasAnyUnknownExternal = true;
-            AppendBoundedStringLocked(_recentExternalUnknown, clean, 3);
-            AppendLocked(_unknownOutcome, new EffectLedgerEntry(clean, true, false, EffectLedgerStatus.DispatchedOutcomeUnknown));
+            _executingCommandId = null;
+            _executingCounter = null;
+            _lastSettledInterruptedCommandId = cmdId;
+            RecordReceiptLocked(cmdId, description, CommandExecutionStatus.Interrupted, effPosted, effUnits, detail,
+                isExternalAction: true, isVisualAction: false);
         }
     }
 
@@ -435,49 +605,56 @@ public sealed class EffectLedger
         {
             _executingExternalAction = false;
             _executingExternalDescription = null;
+            _executingCommandId = null;
+            _executingCounter = null;
         }
     }
 
-    public void ConvertExecutingExternalToUnknownIfActive()
+    public void ConvertExecutingExternalToUnknownIfActive(
+        int postedEvents = 0,
+        int deliveredUtf16Units = 0,
+        string? detail = null)
     {
         lock (_gate)
         {
             if (_executingExternalAction && !string.IsNullOrEmpty(_executingExternalDescription))
             {
-                _hasAnyUnknownExternal = true;
-                AppendBoundedStringLocked(_recentExternalUnknown, _executingExternalDescription, 3);
-                AppendLocked(_unknownOutcome, new EffectLedgerEntry(
-                    _executingExternalDescription,
-                    IsExternalAction: true,
-                    IsVisualAction: false,
-                    EffectLedgerStatus.DispatchedOutcomeUnknown));
+                int effPosted = Math.Max(postedEvents, _executingCounter?.PostedEvents ?? 0);
+                int effUnits = Math.Max(deliveredUtf16Units, _executingCounter?.DeliveredUtf16Units ?? 0);
+                string desc = _executingExternalDescription;
+                string? cmdId = _executingCommandId;
+                _executingExternalAction = false;
+                _executingExternalDescription = null;
+                _executingCommandId = null;
+                _executingCounter = null;
+                _lastSettledInterruptedCommandId = cmdId;
+                RecordReceiptLocked(cmdId, desc, CommandExecutionStatus.Interrupted, effPosted, effUnits, detail,
+                    isExternalAction: true, isVisualAction: false);
+                return;
             }
             _executingExternalAction = false;
             _executingExternalDescription = null;
+            _executingCommandId = null;
+            _executingCounter = null;
         }
     }
 
     public int ConfirmedCount { get { lock (_gate) return _confirmedCount; } }
     public int CancelledCount { get { lock (_gate) return _cancelledCount; } }
 
+    public IReadOnlyList<CommandReceipt> Receipts { get { lock (_gate) return _receipts.ToArray(); } }
+
     public bool IsEmpty
     {
         get
         {
             lock (_gate)
-            {
-                return _confirmed.Count == 0 &&
-                       _unknownOutcome.Count == 0 &&
-                       _failed.Count == 0 &&
-                       _cancelled.Count == 0 &&
-                       _confirmedCount == 0 &&
-                       _cancelledCount == 0;
-            }
+                return _receipts.Count == 0 && _confirmedCount == 0 && _cancelledCount == 0;
         }
     }
 
     /// <summary>
-    /// True if any external OS action is currently executing, confirmed executed, or dispatched with unknown outcome.
+    /// True if any external OS action is currently executing, confirmed succeeded, or interrupted/unknown.
     /// Used for no-replay safety guards (interrupt prewarm invalidation, steering/barge-in safety).
     /// </summary>
     public bool HasExternalSideEffect
@@ -489,15 +666,16 @@ public sealed class EffectLedger
                 return _executingExternalAction ||
                        _hasAnyConfirmedExternal ||
                        _hasAnyUnknownExternal ||
-                       _confirmed.Any(static e => e.IsExternalAction) ||
-                       _unknownOutcome.Any(static e => e.IsExternalAction);
+                       _receipts.Any(static r => r.IsExternalAction &&
+                           (r.Status == CommandExecutionStatus.Succeeded ||
+                            (r.Status == CommandExecutionStatus.Interrupted && r.HasDispatchedOutput)));
             }
         }
     }
 
     /// <summary>
     /// True ONLY when at least one external OS action has verified confirmed execution AND zero external
-    /// OS actions ended with an unknown/partial outcome (survives bounded 24-entry bucket eviction, macOS PR #185).
+    /// OS actions ended with an unknown/partial outcome (survives bounded 24-entry bucket eviction, macOS PR #185/#189).
     /// </summary>
     public bool HasConfirmedExternalExecution
     {
@@ -510,10 +688,10 @@ public sealed class EffectLedger
         }
     }
 
-    public IReadOnlyList<EffectLedgerEntry> ConfirmedEntries { get { lock (_gate) return _confirmed.ToArray(); } }
-    public IReadOnlyList<EffectLedgerEntry> UnknownOutcomeEntries { get { lock (_gate) return _unknownOutcome.ToArray(); } }
-    public IReadOnlyList<EffectLedgerEntry> FailedEntries { get { lock (_gate) return _failed.ToArray(); } }
-    public IReadOnlyList<EffectLedgerEntry> CancelledEntries { get { lock (_gate) return _cancelled.ToArray(); } }
+    public IReadOnlyList<EffectLedgerEntry> ConfirmedEntries => ProjectEntries(CommandExecutionStatus.Succeeded, EffectLedgerStatus.ConfirmedExecuted);
+    public IReadOnlyList<EffectLedgerEntry> UnknownOutcomeEntries => ProjectEntries(CommandExecutionStatus.Interrupted, EffectLedgerStatus.DispatchedOutcomeUnknown);
+    public IReadOnlyList<EffectLedgerEntry> FailedEntries => ProjectEntries(CommandExecutionStatus.Failed, EffectLedgerStatus.Failed);
+    public IReadOnlyList<EffectLedgerEntry> CancelledEntries => ProjectEntries(CommandExecutionStatus.Skipped, EffectLedgerStatus.CancelledUnexecuted);
 
     public string? InterruptedExternalSummary
     {
@@ -531,49 +709,99 @@ public sealed class EffectLedger
         }
     }
 
-    public void RecordExecuted(string description, bool isExternalAction, bool isVisualAction)
+    public CommandReceipt? RecordReceipt(
+        string kind,
+        CommandExecutionStatus status,
+        int postedEvents = 0,
+        int deliveredUtf16Units = 0,
+        string? detail = null,
+        bool isExternalAction = true,
+        bool isVisualAction = false,
+        string? commandId = null)
     {
         lock (_gate)
         {
-            string clean = Sanitize(description);
-            _confirmedCount++;
-            if (isExternalAction)
+            return RecordReceiptLocked(commandId, kind, status, postedEvents, deliveredUtf16Units, detail, isExternalAction, isVisualAction);
+        }
+    }
+
+    public void Record(CommandReceipt receipt)
+    {
+        ArgumentNullException.ThrowIfNull(receipt);
+        lock (_gate)
+        {
+            _ = RecordReceiptLocked(receipt.CommandId, receipt.Kind, receipt.Status, receipt.PostedEvents,
+                receipt.DeliveredUtf16Units, receipt.Detail, receipt.IsExternalAction, receipt.IsVisualAction);
+        }
+    }
+
+    public void RecordExecuted(
+        string description,
+        bool isExternalAction,
+        bool isVisualAction,
+        int postedEvents = 0,
+        int deliveredUtf16Units = 0,
+        string? detail = null)
+    {
+        lock (_gate)
+        {
+            _ = RecordReceiptLocked(null, description, CommandExecutionStatus.Succeeded, postedEvents, deliveredUtf16Units,
+                detail, isExternalAction, isVisualAction);
+        }
+    }
+
+    public void RecordFailed(string description, bool isExternalAction, bool isVisualAction, string? detail = null)
+    {
+        lock (_gate)
+        {
+            _ = RecordReceiptLocked(null, description, CommandExecutionStatus.Failed, 0, 0, detail, isExternalAction, isVisualAction);
+        }
+    }
+
+    public void RecordCancelled(string description, bool isExternalAction, bool isVisualAction, string? detail = null)
+    {
+        lock (_gate)
+        {
+            _ = RecordReceiptLocked(null, description, CommandExecutionStatus.Skipped, 0, 0, detail, isExternalAction, isVisualAction);
+        }
+    }
+
+    public void RecordDispatchedOutcomeUnknown(
+        string description,
+        bool isExternalAction,
+        bool isVisualAction,
+        int postedEvents = 0,
+        int deliveredUtf16Units = 0,
+        string? detail = null)
+    {
+        lock (_gate)
+        {
+            _ = RecordReceiptLocked(null, description, CommandExecutionStatus.Interrupted, postedEvents, deliveredUtf16Units,
+                detail, isExternalAction, isVisualAction);
+        }
+    }
+
+    /// <summary>
+    /// Crisp chronological renderer formatting per-command 4-state receipts and appending
+    /// <see cref="InterruptedHonestNote"/> whenever any interrupted receipt dispatched OS events or UTF-16 units.
+    /// </summary>
+    public string RenderCommandReceiptsSummary()
+    {
+        lock (_gate)
+        {
+            if (_receipts.Count == 0)
+                return string.Empty;
+            var lines = new List<string>(_receipts.Count + 1);
+            bool anyDispatchedInterrupted = _hasAnyDispatchedInterrupted;
+            foreach (var r in _receipts)
             {
-                _hasAnyConfirmedExternal = true;
-                AppendBoundedStringLocked(_recentExternalConfirmed, clean, 5);
+                lines.Add(FormatReceiptLine(r));
+                if (r.Status == CommandExecutionStatus.Interrupted && r.HasDispatchedOutput)
+                    anyDispatchedInterrupted = true;
             }
-            AppendLocked(_confirmed, new EffectLedgerEntry(clean, isExternalAction, isVisualAction, EffectLedgerStatus.ConfirmedExecuted));
-        }
-    }
-
-    public void RecordFailed(string description, bool isExternalAction, bool isVisualAction)
-    {
-        lock (_gate)
-        {
-            AppendLocked(_failed, new EffectLedgerEntry(Sanitize(description), isExternalAction, isVisualAction, EffectLedgerStatus.Failed));
-        }
-    }
-
-    public void RecordCancelled(string description, bool isExternalAction, bool isVisualAction)
-    {
-        lock (_gate)
-        {
-            _cancelledCount++;
-            AppendLocked(_cancelled, new EffectLedgerEntry(Sanitize(description), isExternalAction, isVisualAction, EffectLedgerStatus.CancelledUnexecuted));
-        }
-    }
-
-    public void RecordDispatchedOutcomeUnknown(string description, bool isExternalAction, bool isVisualAction)
-    {
-        lock (_gate)
-        {
-            string clean = Sanitize(description);
-            if (isExternalAction)
-            {
-                _hasAnyUnknownExternal = true;
-                AppendBoundedStringLocked(_recentExternalUnknown, clean, 3);
-            }
-            AppendLocked(_unknownOutcome, new EffectLedgerEntry(clean, isExternalAction, isVisualAction, EffectLedgerStatus.DispatchedOutcomeUnknown));
+            if (anyDispatchedInterrupted)
+                lines.Add(InterruptedHonestNote);
+            return string.Join("\n", lines);
         }
     }
 
@@ -581,10 +809,10 @@ public sealed class EffectLedger
     {
         lock (_gate)
         {
-            var confirmed = TakeLastDescriptions(_confirmed, 8);
-            var unknown = TakeLastDescriptions(_unknownOutcome, 6);
-            var failed = TakeLastDescriptions(_failed, 6);
-            var cancelled = TakeLastDescriptions(_cancelled, 6);
+            var confirmed = TakeLastKindsLocked(CommandExecutionStatus.Succeeded, 8);
+            var unknown = TakeLastKindsLocked(CommandExecutionStatus.Interrupted, 6);
+            var failed = TakeLastKindsLocked(CommandExecutionStatus.Failed, 6);
+            var cancelled = TakeLastKindsLocked(CommandExecutionStatus.Skipped, 6);
 
             var parts = new List<string>(4)
             {
@@ -611,13 +839,120 @@ public sealed class EffectLedger
         }
     }
 
-    private static List<string> TakeLastDescriptions(List<EffectLedgerEntry> bucket, int max)
+    private List<string> TakeLastKindsLocked(CommandExecutionStatus status, int max)
     {
-        int start = Math.Max(0, bucket.Count - max);
-        var result = new List<string>(bucket.Count - start);
-        for (int i = start; i < bucket.Count; i++)
-            result.Add(bucket[i].Description);
-        return result;
+        var matching = new List<string>();
+        for (int i = 0; i < _receipts.Count; i++)
+        {
+            if (_receipts[i].Status == status)
+                matching.Add(_receipts[i].Kind);
+        }
+        if (matching.Count <= max)
+            return matching;
+        return matching.GetRange(matching.Count - max, max);
+    }
+
+    private static string FormatReceiptLine(CommandReceipt r)
+    {
+        var meta = new List<string>(3);
+        if (r.PostedEvents > 0)
+            meta.Add($"{r.PostedEvents} {(r.PostedEvents == 1 ? "event" : "events")}");
+        if (r.DeliveredUtf16Units > 0)
+            meta.Add($"delivered {r.DeliveredUtf16Units} utf16 {(r.DeliveredUtf16Units == 1 ? "unit" : "units")}");
+        if (!string.IsNullOrEmpty(r.Detail))
+            meta.Add(r.Detail);
+        string suffix = meta.Count == 0 ? string.Empty : $" ({string.Join(", ", meta)})";
+        string statusText = r.Status switch
+        {
+            CommandExecutionStatus.Succeeded => "succeeded",
+            CommandExecutionStatus.Failed => "failed",
+            CommandExecutionStatus.Skipped => "skipped",
+            CommandExecutionStatus.Interrupted => "interrupted",
+            _ => "failed"
+        };
+        return $"{r.CommandId} {r.Kind} -> {statusText}{suffix}";
+    }
+
+    private IReadOnlyList<EffectLedgerEntry> ProjectEntries(CommandExecutionStatus status, EffectLedgerStatus legacyStatus)
+    {
+        lock (_gate)
+        {
+            var list = new List<EffectLedgerEntry>();
+            foreach (var r in _receipts)
+            {
+                if (r.Status == status)
+                    list.Add(new EffectLedgerEntry(r.Kind, r.IsExternalAction, r.IsVisualAction, legacyStatus));
+            }
+            return list;
+        }
+    }
+
+    private CommandReceipt? RecordReceiptLocked(
+        string? commandId,
+        string kind,
+        CommandExecutionStatus status,
+        int postedEvents,
+        int deliveredUtf16Units,
+        string? detail,
+        bool isExternalAction,
+        bool isVisualAction)
+    {
+        string cleanKind = Sanitize(kind);
+        if (cleanKind.Length == 0)
+            return null;
+
+        string? cleanId = string.IsNullOrWhiteSpace(commandId) ? null : commandId.Trim();
+        string resolvedId = cleanId ?? $"#{_nextCommandSequence++}";
+        string? cleanDetail = SanitizeDetail(detail);
+
+        var receipt = new CommandReceipt(
+            resolvedId,
+            cleanKind,
+            status,
+            postedEvents,
+            deliveredUtf16Units,
+            cleanDetail,
+            isExternalAction,
+            isVisualAction);
+
+        switch (status)
+        {
+            case CommandExecutionStatus.Succeeded:
+                _confirmedCount++;
+                if (isExternalAction)
+                {
+                    _hasAnyConfirmedExternal = true;
+                    AppendBoundedStringLocked(_recentExternalConfirmed, cleanKind, 5);
+                }
+                break;
+            case CommandExecutionStatus.Skipped:
+                _cancelledCount++;
+                break;
+            case CommandExecutionStatus.Interrupted:
+                if (isExternalAction)
+                {
+                    _hasAnyUnknownExternal = true;
+                    AppendBoundedStringLocked(_recentExternalUnknown, cleanKind, 3);
+                }
+                if (receipt.HasDispatchedOutput)
+                    _hasAnyDispatchedInterrupted = true;
+                break;
+        }
+
+        _receipts.Add(receipt);
+        int statusCount = 0;
+        for (int i = 0; i < _receipts.Count; i++)
+        {
+            if (_receipts[i].Status == status)
+                statusCount++;
+        }
+        if (statusCount > _maxEntriesPerBucket)
+        {
+            int oldestIdx = _receipts.FindIndex(r => r.Status == status);
+            if (oldestIdx >= 0)
+                _receipts.RemoveAt(oldestIdx);
+        }
+        return receipt;
     }
 
     private static string Sanitize(string? description)
@@ -628,13 +963,12 @@ public sealed class EffectLedger
         return trimmed.Length <= 120 ? trimmed : trimmed[..120];
     }
 
-    private void AppendLocked(List<EffectLedgerEntry> bucket, EffectLedgerEntry entry)
+    private static string? SanitizeDetail(string? raw)
     {
-        if (string.IsNullOrEmpty(entry.Description))
-            return;
-        bucket.Add(entry);
-        if (bucket.Count > _maxEntriesPerBucket)
-            bucket.RemoveRange(0, bucket.Count - _maxEntriesPerBucket);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        string trimmed = raw.Trim().Replace('\r', ' ').Replace('\n', ' ');
+        return trimmed.Length > 160 ? trimmed[..160] : trimmed;
     }
 }
 
