@@ -1812,13 +1812,10 @@ public sealed partial class AgentSession
         }
         finally
         {
-            // Only the call that claimed admission (or a pre-claim exit when no other caller has claimed this UID)
-            // may revoke the turn's PreflightSteeringBrakeUid gate — duplicate concurrent Finals NEVER kill the claimant!
-            if ((claimedAdmissionByThisCall[0] || !IsUtteranceAdmissionClaimed(normalizedItemId)) &&
-                TryRevokePreflightSteeringBrake(normalizedItemId) is { } residualRevoked)
-            {
+            // Atomically checked inside _turnControlGate: only the claimant (or a pre-claim exit while the turn's
+            // gate is still unclaimed) can revoke the gate — zero TOCTOU race with concurrent duplicate Finals!
+            if (TryRevokePreflightSteeringBrake(normalizedItemId, callerClaimedAdmission: claimedAdmissionByThisCall[0]) is { } residualRevoked)
                 await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: residualRevoked).ConfigureAwait(false);
-            }
         }
     }
 
@@ -2761,9 +2758,9 @@ public sealed partial class AgentSession
             return null;
 
         // 6. TTFT-4 Final Verification Gate when a pending speculative turn exists!
-        // Atomically capture (pending, publishSequence) so even a null-pending fallback enforces monotonic publishSequence!
-        if (!HasActiveTurn && !IsPromotingSpeculative &&
-            TryPeekPendingSpeculativeForFinal(out PendingSpeculativeTurn? capturedPending, out long capturedPublishSequence))
+        // Atomically capture (pending, publishSequence) ONCE so both pending and idle fallbacks enforce monotonic publishSequence!
+        bool hasPendingSpec = TryPeekPendingSpeculativeForFinal(out PendingSpeculativeTurn? capturedPending, out long capturedPublishSequence);
+        if (!HasActiveTurn && !IsPromotingSpeculative && hasPendingSpec)
         {
             return await HandleFinalTranscriptWithPendingSpeculativeAsync(finalPrompt, ct, immutableTelemetryUid,
                 EffectiveEntryStillValid, initialRouteEpoch,
@@ -2779,7 +2776,8 @@ public sealed partial class AgentSession
             forceFreshCapture: false,
             voiceUtteranceId: immutableTelemetryUid,
             entryStillValid: EffectiveEntryStillValid,
-            expectedEpochForFallback: initialRouteEpoch).ConfigureAwait(false);
+            expectedEpochForFallback: initialRouteEpoch,
+            expectedSpeculativePublishSequence: capturedPublishSequence).ConfigureAwait(false);
     }
 
     private void ClearPendingVoiceTranscriptionHud(bool cancelAwaitingFinal)
@@ -3824,7 +3822,7 @@ public sealed partial class AgentSession
                         finalChars: finalText.Length);
                     DiscardPendingSpeculative(reason: "text_mismatch", utteranceId: effectiveUid, onlyIfSameInstance: pending,
                         mismatchKind: mismatchKind);
-                    return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
+                    return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch, expectedSpeculativePublishSequence: pending.PublishSequence).ConfigureAwait(false);
                 }
 
                 uint preVerifyInputTick = _desktop.GetLastInputTick();
@@ -4087,14 +4085,14 @@ public sealed partial class AgentSession
             {
                 DiscardPendingSpeculative(reason: "text_mismatch", utteranceId: effectiveUid, onlyIfSameInstance: pending,
                     mismatchKind: mismatchKind);
-                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
+                return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch, expectedSpeculativePublishSequence: pending.PublishSequence).ConfigureAwait(false);
             }
         }
 
         if (initialStatus == SpeculativeLaunchStatus.Failed)
         {
             DiscardPendingSpeculative(reason: initialFailureReason ?? "speculative_failed", utteranceId: effectiveUid, onlyIfSameInstance: pending);
-            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
+            return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch, expectedSpeculativePublishSequence: pending.PublishSequence).ConfigureAwait(false);
         }
 
         // PR #111 Round-2 P1 #1: Anchor verifyEpoch strictly to pending.TurnEpoch (never re-sample after foreground queries!).
@@ -4168,7 +4166,8 @@ public sealed partial class AgentSession
                     forceFreshCapture: true,
                     voiceUtteranceId: voiceUtteranceId,
                     entryStillValid: entryStillValid,
-                    expectedEpochForFallback: verifyEpoch).ConfigureAwait(false);
+                    expectedEpochForFallback: verifyEpoch,
+                    expectedSpeculativePublishSequence: pending.PublishSequence).ConfigureAwait(false);
             }
             return null;
         }

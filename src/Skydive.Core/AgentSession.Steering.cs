@@ -1023,7 +1023,7 @@ public sealed partial class AgentSession
     /// (bound strictly to that turn instance's epoch, independent of desktop validity or voice holds!).
     /// Returns the revoked turn's epoch so callers can unwind via <see cref="InterruptInternalAsync"/>.
     /// </summary>
-    internal long? TryRevokePreflightSteeringBrake(string? uid)
+    internal long? TryRevokePreflightSteeringBrake(string? uid, bool callerClaimedAdmission = true)
     {
         if (string.IsNullOrWhiteSpace(uid))
             return null;
@@ -1036,8 +1036,19 @@ public sealed partial class AgentSession
 
         lock (_turnControlGate)
         {
-            if (_activeTurn is { } turn && string.Equals(turn.PreflightSteeringBrakeUid, key, StringComparison.Ordinal))
+            if (_activeTurn is { } turn &&
+                string.Equals(turn.PreflightSteeringBrakeUid, key, StringComparison.Ordinal))
             {
+                // Leaf lock _voiceAdmissionGate inside _turnControlGate: atomically verify no other caller has
+                // claimed admission for key before allowing an unclaimed exit to revoke the turn's steering gate!
+                if (!callerClaimedAdmission)
+                {
+                    lock (_voiceAdmissionGate)
+                    {
+                        if (_claimedVoiceAdmissionUids.Contains(key))
+                            return null;
+                    }
+                }
                 turn.PreflightSteeringBrakeUid = null;
                 turn.HardRevoked = true;
                 turn.AcceptingSteering = false;

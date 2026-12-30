@@ -2161,6 +2161,8 @@ public sealed partial class AgentSession : IDisposable
                 {
                     previousTurn.PreflightSteeringBrakeUid = null;
                     RemovePendingBargeInLocked(prevGateUid, out previousGateHoldTimer);
+                    lock (_speculativeGate)
+                        _ = _voiceUtteranceLedger.Insert(prevGateUid, VoiceUtteranceFlags.Resolved);
                 }
                 previousPermitWaiters = previousTurn.Permit.RevokeDetachingWaiters();
                 previousCancelBarrierGeneration = _model.ReserveResponseGeneration();
@@ -2926,12 +2928,23 @@ public sealed partial class AgentSession : IDisposable
                     if (window is not null)
                     {
                         await window.WaitAsync(_monotonicNowProvider(), turnCt).ConfigureAwait(false);
+                        CancellationTokenSource? expiredWindowGateTimer = null;
                         lock (_turnControlGate)
                         {
                             stepStillOwned = CanDeliverSteeringLocked(currentTurn, turnCt);
                             if (!stepStillOwned)
+                            {
                                 currentTurn.AcceptingSteering = false;
+                                if (currentTurn.PreflightSteeringBrakeUid is { } expiredGateUid)
+                                {
+                                    currentTurn.PreflightSteeringBrakeUid = null;
+                                    RemovePendingBargeInLocked(expiredGateUid, out expiredWindowGateTimer);
+                                    _lateReceiptRouter.MigrateTargets(LateReceiptTarget.ActiveEffectLedger, LateReceiptTarget.RetainedPostStopLedger);
+                                    _lateReceiptRouter.RegisterEpoch(currentTurn.Epoch, LateReceiptTarget.RetainedPostStopLedger, currentTurn.EffectLedger);
+                                }
+                            }
                         }
+                        TryCancel(expiredWindowGateTimer);
                         if (!stepStillOwned)
                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                     }
@@ -3096,12 +3109,22 @@ public sealed partial class AgentSession : IDisposable
                     // PR #120 Round-3 P0 #1: Re-verify turn ownership, HardRevoked == false, and Yielding
                     // (non-Revoked) permit atomically under `_turnControlGate` BEFORE minting a fresh Open permit!
                     List<TaskCompletionSource<bool>>? oldPermitWaiters;
+                    CancellationTokenSource? expiredPermitGateTimer = null;
                     bool steeringPermitValid;
                     lock (_turnControlGate)
                     {
                         steeringPermitValid = CanDeliverSteeringLocked(currentTurn, turnCt);
                         if (!steeringPermitValid)
+                        {
                             currentTurn.AcceptingSteering = false;
+                            if (currentTurn.PreflightSteeringBrakeUid is { } expiredGateUid)
+                            {
+                                currentTurn.PreflightSteeringBrakeUid = null;
+                                RemovePendingBargeInLocked(expiredGateUid, out expiredPermitGateTimer);
+                                _lateReceiptRouter.MigrateTargets(LateReceiptTarget.ActiveEffectLedger, LateReceiptTarget.RetainedPostStopLedger);
+                                _lateReceiptRouter.RegisterEpoch(currentTurn.Epoch, LateReceiptTarget.RetainedPostStopLedger, currentTurn.EffectLedger);
+                            }
+                        }
 
                         if (steeringPermitValid)
                         {
@@ -3150,6 +3173,7 @@ public sealed partial class AgentSession : IDisposable
                         }
                     }
                     ExecutionPermit.ResumeWaiters(oldPermitWaiters);
+                    TryCancel(expiredPermitGateTimer);
                     if (!steeringPermitValid)
                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
