@@ -252,14 +252,14 @@ internal static class V172SpeculativeSemanticRescueTests
         // 1. New speech onset during semantic verify cancels verify, preserves interrupted Final in _unactedVoiceBuffer,
         //    and NEVER double-submits!
         var enteredVerify = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        bool verifyCancelled = false;
+        var verifyCancelObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var stubInt = new ControlledLocalPredictor
         {
             HandoffVerdictFactory = async (_, _, ct) =>
             {
                 enteredVerify.TrySetResult();
                 try { await Task.Delay(5000, ct); return LocalHandoffVerdict.Compatible(0.95); }
-                catch (OperationCanceledException) { verifyCancelled = true; throw; }
+                catch (OperationCanceledException) { verifyCancelObserved.TrySetResult(); throw; }
             }
         };
         var telInt = new RecordingTelemetry();
@@ -297,6 +297,8 @@ internal static class V172SpeculativeSemanticRescueTests
         // User starts speaking continuation while Gemma verification is still in flight!
         sessionInt.OnVoiceSpeechStarted("u_int_2");
         var interruptedReport = await interruptedFinalTask.WaitAsync(TimeSpan.FromSeconds(2));
+        await verifyCancelObserved.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        bool verifyCancelled = verifyCancelObserved.Task.IsCompletedSuccessfully;
         bool bufferedPreserved = sessionInt.HasDeferredPreemptedVoiceFragmentsForTesting;
 
         // Finish second utterance -> should compose buffered "打开设置" with "查一下蓝牙"!

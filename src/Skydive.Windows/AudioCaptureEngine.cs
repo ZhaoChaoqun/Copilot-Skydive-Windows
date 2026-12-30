@@ -120,6 +120,15 @@ public sealed class AudioCaptureEngine
         _ => false
     };
 
+    /// <summary>
+    /// Strict audio-device-originated 0x80070005 classifier for aggregated transport fault handlers
+    /// (never misclassifying unrelated file/telemetry <see cref="UnauthorizedAccessException"/> as mic revocation).
+    /// </summary>
+    internal static bool IsMicrophoneDeviceAccessDenied(Exception? error) =>
+        error is AssistantException ae &&
+        ae.Data[DeviceHResultDataKey] is int hr &&
+        unchecked((uint)hr) == 0x80070005;
+
     public static void RequireInputDevice()
     {
         try
@@ -261,6 +270,7 @@ public sealed class AudioCaptureEngine
 
             void RecordFailure(int? hresult, AssistantException exception)
             {
+                Interlocked.Exchange(ref closing, 1);
                 Interlocked.CompareExchange(ref failure, new SessionFailure(hresult, exception), null);
                 channel.Writer.TryComplete();
             }
@@ -410,12 +420,16 @@ public sealed class AudioCaptureEngine
             float smoothedVisualLevel = 0f;
             try
             {
-                while (await channel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+                while (Volatile.Read(ref failure) is null &&
+                       await channel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
                 {
-                    while (channel.Reader.TryRead(out var item))
+                    while (Volatile.Read(ref failure) is null &&
+                           channel.Reader.TryRead(out var item))
                     {
                         byte[] chunk = item.Chunk;
                         ct.ThrowIfCancellationRequested();
+                        if (Volatile.Read(ref failure) is not null)
+                            break;
                         chunksInSession++;
                         if (chunksInSession >= StableSessionChunkThreshold)
                             hotPlugRetries = 0;
@@ -433,8 +447,10 @@ public sealed class AudioCaptureEngine
                         smoothedVisualLevel = StepSmoothedVisualLevel(smoothedVisualLevel, (float)rms);
                         double peakOut = Math.Min(1.0, peak * 1.4);
                         LevelChanged?.Invoke(smoothedVisualLevel, peakOut);
-                        // Re-verify original mute epoch AFTER LevelChanged callback and right BEFORE tap & ASR yield
-                        // so a mute->unmute toggle during LevelChanged can NEVER leak an older-epoch frame!
+                        // Re-verify original mute epoch & failure state AFTER LevelChanged callback and right
+                        // BEFORE tap & ASR yield so a mute toggle or 0x80070005 revocation can NEVER forward queued PCM!
+                        if (Volatile.Read(ref failure) is not null)
+                            break;
                         if (_isMutedForTap || item.MuteEpoch != Volatile.Read(ref _muteEpoch))
                         {
                             smoothedVisualLevel = 0f;
@@ -442,6 +458,8 @@ public sealed class AudioCaptureEngine
                             continue;
                         }
                         PcmChunkTap?.Invoke(chunk, sessionRouteEpoch, resolvedBucket);
+                        if (Volatile.Read(ref failure) is not null)
+                            break;
                         if (_isMutedForTap || item.MuteEpoch != Volatile.Read(ref _muteEpoch))
                             continue;
                         yield return chunk;

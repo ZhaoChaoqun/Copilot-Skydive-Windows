@@ -5193,15 +5193,18 @@ internal static class DesktopAgentChecks
         Check(deniedImmediately && keptDenial && handled && !removed.ScreenDenied,
             $"Slow device enumeration cannot erase a denial; unplug is an outage (immediate={deniedImmediately}, retained={keptDenial}, handled={handled})");
 
-        // v1.73 #138: Exact WASAPI HResult 0x80070005 microphone access denial classification,
-        // non-polling LocalAccessCheck.MicrophoneDenied isolation from ScreenDenied, and non-clobbering text-turn status!
+        // v1.73 #138: Exact WASAPI HResult 0x80070005 microphone access denial classification (raw vs device-originated),
+        // non-polling LocalAccessCheck.MicrophoneDenied isolation from ScreenDenied, real DesktopAgentHost.HandleVoiceFault
+        // reentrancy & stale-generation isolation, and single-snapshot active text-turn HUD status preservation!
         bool hrDeniedOk =
             AudioCaptureEngine.IsMicrophoneAccessDenied(new UnauthorizedAccessException()) &&
             AudioCaptureEngine.IsMicrophoneAccessDenied(new System.Runtime.InteropServices.COMException("denied", unchecked((int)0x80070005))) &&
             AudioCaptureEngine.IsMicrophoneAccessDenied(AudioCaptureEngine.DeviceError(unchecked((int)0x80070005))) &&
             !AudioCaptureEngine.IsMicrophoneAccessDenied(AudioCaptureEngine.DeviceError(unchecked((int)0x88890004))) &&
             !AudioCaptureEngine.IsMicrophoneAccessDenied(AudioCaptureEngine.DeviceError(unchecked((int)0x80070490))) &&
-            !AudioCaptureEngine.IsMicrophoneAccessDenied(new AssistantException("network drop"));
+            !AudioCaptureEngine.IsMicrophoneAccessDenied(new AssistantException("network drop")) &&
+            AudioCaptureEngine.IsMicrophoneDeviceAccessDenied(AudioCaptureEngine.DeviceError(unchecked((int)0x80070005))) &&
+            !AudioCaptureEngine.IsMicrophoneDeviceAccessDenied(new UnauthorizedAccessException("telemetry file denied"));
 
         bool denyMic = true;
         var micCheck = new LocalAccessCheck((_, _) => Task.CompletedTask, () =>
@@ -5221,13 +5224,46 @@ internal static class DesktopAgentChecks
         bool micClearedOk = !micCheck.MicrophoneDenied &&
                             micClearedSummary is not null && micClearedSummary.Contains("录音权限在开启语音时验证", StringComparison.Ordinal);
 
-        string activePreserved = DesktopAgentHost.ResolveStatusAfterVoiceStop(hasActiveTurn: true, activeTurnStatusText: "正在执行桌面任务…");
-        string activeFallback = DesktopAgentHost.ResolveStatusAfterVoiceStop(hasActiveTurn: true, activeTurnStatusText: "   ");
-        string idleStopped = DesktopAgentHost.ResolveStatusAfterVoiceStop(hasActiveTurn: false, activeTurnStatusText: "正在聆听…");
-        bool statusOk = activePreserved == "正在执行桌面任务…" && activeFallback == "处理中…" && idleStopped == "语音已关闭";
+        var activeSnap = new AgentHudSnapshot(AgentSessionState.Executing, "正在执行桌面任务…", "", "", 1, 1, [], true, true, true);
+        var blankActiveSnap = activeSnap with { StatusText = "   " };
+        var idleSnap = new AgentHudSnapshot(AgentSessionState.Listening, "正在聆听…", "", "", 0, 0, [], true, true, true);
+        var postActive = DesktopAgentHost.ResolveSnapshotAfterVoiceStop(activeSnap, hasActiveTurn: true, desktopControlEnabled: true, screenAccessEnabled: true);
+        var postBlankActive = DesktopAgentHost.ResolveSnapshotAfterVoiceStop(blankActiveSnap, hasActiveTurn: true, desktopControlEnabled: true, screenAccessEnabled: true);
+        var postIdle = DesktopAgentHost.ResolveSnapshotAfterVoiceStop(idleSnap, hasActiveTurn: false, desktopControlEnabled: true, screenAccessEnabled: true);
+        bool statusOk = postActive.StatusText == "正在执行桌面任务…" && !postActive.VoiceActive &&
+                        postBlankActive.StatusText == "处理中…" && !postBlankActive.VoiceActive &&
+                        postIdle.StatusText == "语音已关闭" && !postIdle.VoiceActive;
 
-        Check(hrDeniedOk && micDeniedSet && micHonestPendingVerify && micClearedOk && statusOk,
-            $"v1.73 #138: WASAPI 0x80070005 classification, MicrophoneDenied isolation from ScreenDenied, honest post-denial check, and active text-turn HUD status preservation verified (hr={hrDeniedOk}, denied={micDeniedSet}, honest={micHonestPendingVerify}, cleared={micClearedOk}, status={statusOk})");
+        // Real DesktopAgentHost.HandleVoiceFault tests:
+        // (a) Non-device UnauthorizedAccessException MUST NOT mark MicrophoneAccessDenied;
+        // (b) Reentrant StartVoice inside ErrorMessageChanged MUST NOT be cancelled by old fault callback;
+        // (c) Stale generation fault is completely ignored!
+        using var host = new DesktopAgentHost();
+        var errors = new List<string>();
+        long reentrantNewGen = 0;
+        host.ErrorMessageChanged += msg =>
+        {
+            errors.Add(msg);
+            if (errors.Count == 2)
+                reentrantNewGen = host.BeginVoiceStartForTesting(); // simulates Stop->Start inside DispatchError!
+        };
+        long gen1 = host.BeginVoiceStartForTesting();
+        host.HandleVoiceFault(gen1, new UnauthorizedAccessException("telemetry file denied"), session: null);
+        bool nonDeviceNotMarked = !host.MicrophoneAccessDenied && errors.Count == 1;
+
+        long gen2 = host.BeginVoiceStartForTesting();
+        host.HandleVoiceFault(gen2, AudioCaptureEngine.DeviceError(unchecked((int)0x80070005)), session: null);
+        bool reentrantPreserved = host.MicrophoneAccessDenied && !host.ScreenAccessDenied &&
+                                  reentrantNewGen > gen2 && host.CurrentVoiceGenerationForTesting == reentrantNewGen &&
+                                  errors.Count == 2 && errors[1] == LocalAccessCheck.MicrophoneDeniedMessage;
+
+        // Stale gen2 fault MUST be ignored without firing a 3rd error or touching reentrantNewGen!
+        host.HandleVoiceFault(gen2, AudioCaptureEngine.DeviceError(unchecked((int)0x80070005)), session: null);
+        bool staleIgnored = host.CurrentVoiceGenerationForTesting == reentrantNewGen && errors.Count == 2;
+
+        Check(hrDeniedOk && micDeniedSet && micHonestPendingVerify && micClearedOk && statusOk &&
+              nonDeviceNotMarked && reentrantPreserved && staleIgnored,
+            $"v1.73 #138: WASAPI 0x80070005 device classification, MicrophoneDenied isolation, reentrant/stale HandleVoiceFault, and single-snapshot HUD preservation verified (hr={hrDeniedOk}, nonDev={nonDeviceNotMarked}, reent={reentrantPreserved}, stale={staleIgnored}, status={statusOk})");
     }
 
     private static void Check(bool condition, string name)

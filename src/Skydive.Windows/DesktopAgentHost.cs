@@ -777,7 +777,8 @@ public sealed class DesktopAgentHost : IDisposable
             }
             catch (Exception ex) when (AudioCaptureEngine.IsMicrophoneAccessDenied(ex))
             {
-                _accessCheck.MarkMicrophoneDenied();
+                if (_voiceForwardingGate.IsCurrent(generation))
+                    _accessCheck.MarkMicrophoneDenied();
                 throw new AssistantException(LocalAccessCheck.MicrophoneDeniedMessage);
             }
         }
@@ -1177,36 +1178,87 @@ public sealed class DesktopAgentHost : IDisposable
             return _stopVoiceTask;
     }
 
-    internal void HandleVoiceFault(long generation, Exception ex, AgentSession session)
+    internal long BeginVoiceStartForTesting() => _voiceForwardingGate.BeginStart();
+    internal long CurrentVoiceGenerationForTesting => _voiceForwardingGate.CurrentGeneration;
+
+    internal void HandleVoiceFault(long generation, Exception ex, AgentSession? session)
     {
-        if (!_voiceForwardingGate.IsCurrent(generation))
+        // Codex R1 P1 #2: Atomically claim & advance ONLY the faulted generation BEFORE tearing down
+        // and BEFORE invoking synchronous DispatchError so reentrant Stop->Start inside DispatchError
+        // can NEVER be cancelled by this stale fault callback!
+        if (!_voiceForwardingGate.TryDisableAndAdvanceIfCurrent(generation, out long disabledGen))
             return;
-        bool micDenied = AudioCaptureEngine.IsMicrophoneAccessDenied(ex);
+
+        // Codex R1 P2 #4: Only classify device-originated 0x80070005 AudioDevice errors as mic revocation
+        // on the aggregated Faulted channel (never unrelated file/telemetry UnauthorizedAccessException).
+        bool micDenied = AudioCaptureEngine.IsMicrophoneDeviceAccessDenied(ex);
         if (micDenied)
             _accessCheck.MarkMicrophoneDenied();
+
         // PR #120 Round-2 P1 + PR #138 + PR #150: Synchronously retire voice holds while preserving any
         // active text turn that has no real voice commit hold; never wipe desktop annotations on mic/transport fault.
-        session.OnVoiceFaulted(micDenied ? "microphone_revoked" : ex.Message);
+        session?.OnVoiceFaulted(micDenied ? "microphone_revoked" : ex.Message);
+        _ = StopVoiceCore(
+            playCue: false,
+            clearDesktopAnnotations: false,
+            keepRefreshPending: false,
+            stopReason: micDenied ? "microphone_revoked" : "voice_faulted",
+            expectedPostDisableGen: disabledGen);
         DispatchError(micDenied
             ? LocalAccessCheck.MicrophoneDeniedMessage
             : (ex is AssistantException ? ex.Message : $"语音连接异常：{ex.Message}"));
-        _ = StopVoiceAsync(
-            playCue: false,
-            clearDesktopAnnotations: false,
-            stopReason: micDenied ? "microphone_revoked" : "voice_faulted");
     }
 
-    internal static string ResolveStatusAfterVoiceStop(bool hasActiveTurn, string? activeTurnStatusText) =>
-        hasActiveTurn
-            ? (string.IsNullOrWhiteSpace(activeTurnStatusText) ? "处理中…" : activeTurnStatusText)
-            : "语音已关闭";
+    internal static AgentHudSnapshot ResolveSnapshotAfterVoiceStop(
+        AgentHudSnapshot? current,
+        bool hasActiveTurn,
+        bool desktopControlEnabled,
+        bool screenAccessEnabled)
+    {
+        // Codex R1 P2 #5: Derive post-stop HUD snapshot from ONE single AgentHudSnapshot instance so
+        // an active text turn transitioning state can never have stale StatusText written onto a newer snapshot!
+        if (current is not null)
+        {
+            bool preserveActiveStatus = hasActiveTurn ||
+                current.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
+            string statusText = preserveActiveStatus
+                ? (string.IsNullOrWhiteSpace(current.StatusText) ? "处理中…" : current.StatusText)
+                : "语音已关闭";
+            return current with
+            {
+                StatusText = statusText,
+                VoiceActive = false,
+                DesktopControlEnabled = desktopControlEnabled,
+                ScreenAccessEnabled = screenAccessEnabled
+            };
+        }
 
-    private long StopVoiceCore(bool playCue, bool clearDesktopAnnotations, bool keepRefreshPending, string stopReason = "user_stopped")
+        return new AgentHudSnapshot(
+            AgentSessionState.Idle,
+            "语音已关闭",
+            string.Empty,
+            string.Empty,
+            0,
+            0,
+            Array.Empty<string>(),
+            false,
+            desktopControlEnabled,
+            screenAccessEnabled);
+    }
+
+    private long StopVoiceCore(
+        bool playCue,
+        bool clearDesktopAnnotations,
+        bool keepRefreshPending,
+        string stopReason = "user_stopped",
+        long? expectedPostDisableGen = null)
     {
         _voiceShortcut.Reset();
         // PR #33 Issue #28 + PR #129 R5/R7 P1 #3/#4: synchronously disable audio forwarding, advance Core voice
         // generation, close voice admission, and cancel armed watchdog BEFORE stopping capture/WS or clearing annotations!
-        long disabledGen = _voiceForwardingGate.DisableAndAdvance();
+        long disabledGen = expectedPostDisableGen ?? _voiceForwardingGate.DisableAndAdvance();
+        if (expectedPostDisableGen is { } preCheckGen && _voiceForwardingGate.CurrentGeneration != preCheckGen)
+            return preCheckGen;
         _session?.InvalidateVoiceSessionGeneration(markSessionInactive: true);
 
         PersistentVoiceClient? voice;
@@ -1216,6 +1268,8 @@ public sealed class DesktopAgentHost : IDisposable
         bool wasVoiceActive;
         lock (_sync)
         {
+            if (expectedPostDisableGen is { } lockGen && _voiceForwardingGate.CurrentGeneration != lockGen)
+                return lockGen;
             if (!keepRefreshPending)
             {
                 _voiceTransitionToken++;
@@ -1285,9 +1339,13 @@ public sealed class DesktopAgentHost : IDisposable
         // PR #45 + #47: clear un-acted voice fragments and allow substantive wrap-up memory consolidation.
         try { _session?.OnVoiceSessionStopped(triggerConsolidation: !_disposed && !keepRefreshPending); } catch { }
 
-        // PR #138: Standalone voice stop/revocation while a text turn is actively running must flip
-        // VoiceActive=false without clobbering the active text turn's HUD status text!
-        RaiseSnapshot(ResolveStatusAfterVoiceStop(_session?.HasActiveTurn == true, _session?.Snapshot.StatusText));
+        // PR #138 + Codex R1 P2 #5: Derive post-stop HUD snapshot from ONE single AgentHudSnapshot so
+        // standalone voice stop/revocation flips VoiceActive=false without clobbering an active text turn!
+        SnapshotChanged?.Invoke(ResolveSnapshotAfterVoiceStop(
+            _session?.Snapshot,
+            _session?.HasActiveTurn == true,
+            _desktopControlEnabled,
+            _screenAccessEnabled));
         return disabledGen;
     }
 
