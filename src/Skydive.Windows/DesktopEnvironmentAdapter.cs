@@ -571,9 +571,14 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
                     DeliveredUtf16Units = Math.Max(raw.DeliveredUtf16Units, counter.DeliveredUtf16Units)
                 };
             }
-            catch (PartiallyDispatchedOutcomeUnknownException ex) when (ex.PostedEvents == 0 && counter.HasDispatchedOutput)
+            catch (PartiallyDispatchedOutcomeUnknownException ex)
+                when ((ex.PostedEvents < counter.PostedEvents || ex.DeliveredUtf16Units < counter.DeliveredUtf16Units) &&
+                      counter.HasDispatchedOutput)
             {
-                throw new PartiallyDispatchedOutcomeUnknownException(ex.Message, counter.PostedEvents, counter.DeliveredUtf16Units);
+                throw new PartiallyDispatchedOutcomeUnknownException(
+                    ex.Message,
+                    Math.Max(ex.PostedEvents, counter.PostedEvents),
+                    Math.Max(ex.DeliveredUtf16Units, counter.DeliveredUtf16Units));
             }
         }
     }

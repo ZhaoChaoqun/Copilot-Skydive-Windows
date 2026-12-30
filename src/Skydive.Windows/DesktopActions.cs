@@ -197,10 +197,11 @@ public sealed class DesktopActions
                 if (_heldMouseButton is null &&
                     _pendingReleaseMouseButton is null &&
                     _heldKeys.Count == 0 &&
-                    _pendingReleaseKeys.Count == 0)
+                    _pendingReleaseKeys.Count == 0 &&
+                    _pendingReleaseUnicodeInputs.Count == 0)
                     return Array.Empty<string>();
 
-                var list = new List<string>(_heldKeys.Count + _pendingReleaseKeys.Count + 2);
+                var list = new List<string>(_heldKeys.Count + _pendingReleaseKeys.Count + 3);
                 if (_heldMouseButton is not null)
                     list.Add(_heldMouseButton);
                 if (_pendingReleaseMouseButton is not null &&
@@ -213,6 +214,10 @@ public sealed class DesktopActions
                     if (!_heldKeys.Any(h => h.VirtualKey == k.VirtualKey))
                         list.Add(k.HoldTarget);
                 }
+                // Codex R1 P1#2 + P2#7: Expose pending Unicode compensation UPs to HeldInputs so turn-exit &
+                // EmergencyStop always drain them, using a privacy-safe constant token (zero UTF-16 code unit leak)!
+                if (_pendingReleaseUnicodeInputs.Count > 0)
+                    list.Add("unicode");
                 return list;
             }
         }
@@ -767,6 +772,7 @@ public sealed class DesktopActions
 
         if (pendingUnicode is not null)
         {
+            int failedUnicodeCount = 0;
             for (int i = pendingUnicode.Count - 1; i >= 0; i--)
             {
                 try
@@ -776,9 +782,11 @@ public sealed class DesktopActions
                 catch
                 {
                     RecordPendingReleaseUnicodeInput(pendingUnicode[i]);
-                    stillFailed.Add($"unicode_0x{pendingUnicode[i].Union.Keyboard.ScanCode:X4}");
+                    failedUnicodeCount++;
                 }
             }
+            if (failedUnicodeCount > 0)
+                stillFailed.Add(failedUnicodeCount == 1 ? "unicode" : $"unicode({failedUnicodeCount})");
         }
 
         if (pendingKeys is not null)
@@ -822,9 +830,14 @@ public sealed class DesktopActions
                 ToolExecutionResult result = await TypeTextCoreAsync(text, ct, expectedForegroundHwnd).ConfigureAwait(false);
                 return StampCounts(result, counter);
             }
-            catch (PartiallyDispatchedOutcomeUnknownException ex) when (ex.PostedEvents == 0 && counter.HasDispatchedOutput)
+            catch (PartiallyDispatchedOutcomeUnknownException ex)
+                when ((ex.PostedEvents < counter.PostedEvents || ex.DeliveredUtf16Units < counter.DeliveredUtf16Units) &&
+                      counter.HasDispatchedOutput)
             {
-                throw new PartiallyDispatchedOutcomeUnknownException(ex.Message, counter.PostedEvents, counter.DeliveredUtf16Units);
+                throw new PartiallyDispatchedOutcomeUnknownException(
+                    ex.Message,
+                    Math.Max(ex.PostedEvents, counter.PostedEvents),
+                    Math.Max(ex.DeliveredUtf16Units, counter.DeliveredUtf16Units));
             }
         }
     }
@@ -1403,6 +1416,7 @@ public sealed class DesktopActions
         {
             var pressed = new List<PreparedKeyPair>(preparedPairs.Length);
             bool chordReleaseFailed = false;
+            string? partialInterruptDetail = null;
             try
             {
                 foreach (var pair in preparedPairs)
@@ -1414,19 +1428,23 @@ public sealed class DesktopActions
                             expectedRevision: chordCommitRisk ? chordPermitRev : null);
                         pressed.Add(pair);
                     }
-                    catch (PartiallyDispatchedOutcomeUnknownException)
+                    catch (PartiallyDispatchedOutcomeUnknownException ex)
                     {
-                        throw;
+                        partialInterruptDetail = ex.Message;
+                        break;
                     }
                     catch (Exception) when (pressed.Count > 0)
                     {
-                        throw CreatePartiallyDispatchedException(
-                            $"hotkey {trimmed} interrupted after {pressed.Count}/{preparedPairs.Length} key(s)");
+                        partialInterruptDetail = $"hotkey {trimmed} interrupted after {pressed.Count}/{preparedPairs.Length} key(s)";
+                        break;
                     }
                 }
 
-                try { await Task.Delay(15, ct).ConfigureAwait(false); }
-                catch (OperationCanceledException) { /* All chord keys pressed; finish ungated release in finally. */ }
+                if (partialInterruptDetail is null)
+                {
+                    try { await Task.Delay(15, ct).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { /* All chord keys pressed; finish ungated release in finally. */ }
+                }
             }
             finally
             {
@@ -1443,10 +1461,16 @@ public sealed class DesktopActions
                     }
                 }
             }
+            // Codex R1 P2#5: Construct PartiallyDispatchedOutcomeUnknownException AFTER reverse ungated UPs
+            // complete in finally so counter.PostedEvents accurately includes the released key-up events!
             if (chordReleaseFailed && pressed.Count > 0)
             {
                 throw CreatePartiallyDispatchedException(
                     $"hotkey {trimmed} key-up failed after pressing {pressed.Count}/{preparedPairs.Length} key(s)");
+            }
+            if (partialInterruptDetail is not null)
+            {
+                throw CreatePartiallyDispatchedException(partialInterruptDetail);
             }
 
             return StampCounts(

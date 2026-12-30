@@ -5281,7 +5281,14 @@ internal static class DesktopAgentChecks
 
     private static async Task RunV174CommandReceiptAndKeyPairChecksAsync(CancellationToken ct)
     {
-        var actions = new DesktopActions(new ActionGate { AllowAllForUnitTests = true });
+        var nonQtFocus = new LiveFocusIdentity(1001, (nint)2001, (nint)3001) { KeyboardControl = new((nint)2001, 1001, 9) };
+        var actions = new DesktopActions(new ActionGate { AllowAllForUnitTests = true })
+        {
+            KeyboardFocusForTesting = () => nonQtFocus,
+            WindowClassNameProviderForTesting = _ => "Edit",
+            PostCharInvokerForTesting = (_, _) => throw new InvalidOperationException("Non-Qt test must never post WM_CHAR"),
+            CalculatorForTesting = false
+        };
 
         // 1. Unicode TypeTextAsync("A😀") full dispatch: 6 events / 3 UTF-16 units!
         actions.SendInputInvokerForTesting = batch => (uint)batch.Count;
@@ -5304,7 +5311,8 @@ internal static class DesktopAgentChecks
         }
         bool shortUnicodeOk = shortPosted == 4 && shortUnits == 2;
 
-        // 3. Failed Unicode VK=0 compensation UP is retained in _pendingReleaseUnicodeInputs, blocks next DOWN if drain fails, and drains cleanly without inflating next command!
+        // 3. Failed Unicode VK=0 compensation UP is exposed via privacy-safe HeldInputs ("unicode", no 0x0041 code unit leak),
+        //    blocks next DOWN if drain fails without leaking 0x0041, and drains via ReleaseAllHeldInputsAsync even without a next DOWN!
         int uniFailStep = 0;
         actions.SendInputInvokerForTesting = batch =>
         {
@@ -5312,14 +5320,21 @@ internal static class DesktopAgentChecks
             if (uniFailStep == 1) return 1u; // A DOWN only
             if (uniFailStep == 2) return 0u; // compensation A UP FAILS!
             if (uniFailStep == 3) return 0u; // next command's drain ALSO fails -> must refuse new DOWN!
-            return (uint)batch.Count;        // step 4 drain succeeds, step 5 new text succeeds!
+            return (uint)batch.Count;        // step 4 emergency ReleaseAllHeldInputsAsync succeeds, step 5 new text succeeds!
         };
         bool uniFirstThrew = false;
         try { await actions.TypeTextAsync("A", ct); }
         catch (PartiallyDispatchedOutcomeUnknownException) { uniFirstThrew = true; }
+        bool heldExposesUnicode = actions.HeldInputs.Contains("unicode", StringComparer.Ordinal) &&
+                                  !actions.HeldInputs.Any(h => h.Contains("0041", StringComparison.OrdinalIgnoreCase));
         var refusedNext = await actions.TypeTextAsync("B", ct);
+        bool refusedNoCodeUnitLeak = !refusedNext.Ok && refusedNext.Code == "input.pending_release_failed" &&
+                                     refusedNext.SummaryJson.Contains("unicode", StringComparison.Ordinal) &&
+                                     !refusedNext.SummaryJson.Contains("0041", StringComparison.OrdinalIgnoreCase);
+        int emergencyReleased = await actions.ReleaseAllHeldInputsAsync();
+        bool emergencyClearedHeld = emergencyReleased == 1 && actions.HeldInputs.Count == 0;
         var afterDrain = await actions.TypeTextAsync("B", ct);
-        bool unicodePendingDrainOk = uniFirstThrew && !refusedNext.Ok && refusedNext.Code == "input.pending_release_failed" &&
+        bool unicodePendingDrainOk = uniFirstThrew && heldExposesUnicode && refusedNoCodeUnitLeak && emergencyClearedHeld &&
                                      afterDrain.Ok && afterDrain.PostedEvents == 2 && afterDrain.DeliveredUtf16Units == 1;
 
         // 4. Qt WM_CHAR exact counts ("A😀" -> 3/3; partial 1/3 -> PartiallyDispatchedOutcomeUnknownException 1/1)
@@ -5327,7 +5342,9 @@ internal static class DesktopAgentChecks
         var qtActions = new DesktopActions(new ActionGate { AllowAllForUnitTests = true })
         {
             WindowClassNameProviderForTesting = _ => "Qt51514QWindowIcon",
-            KeyboardFocusForTesting = () => qtFocus
+            KeyboardFocusForTesting = () => qtFocus,
+            SendInputInvokerForTesting = _ => throw new InvalidOperationException("Qt WM_CHAR test must never call SendInput"),
+            CalculatorForTesting = false
         };
         qtActions.PostCharInvokerForTesting = (_, _) => true;
         var qtFull = await qtActions.TypeTextAsync("A😀", ct);
@@ -5358,13 +5375,20 @@ internal static class DesktopAgentChecks
         catch (PartiallyDispatchedOutcomeUnknownException ex) { pressCancelPosted = ex.PostedEvents; }
         bool pressSingleUpOk = pressProbes.Count == 2 && !pressProbes[0].IsKeyUp && pressProbes[1].IsKeyUp && pressCancelPosted == 2;
 
-        // 6. HotkeyAsync pre-allocates full chord pairs (ctrl+c -> 4 events; invalid chord -> 0 events)
+        // 6. HotkeyAsync pre-allocates full chord pairs (ctrl+c -> 4 events; invalid chord -> 0 events;
+        //    partial failure on 2nd key includes reverse-released Ctrl UP -> PostedEvents == 2, Codex R1 P2#5!)
         var chordProbes = new List<DesktopActions.SyntheticInputProbe>();
         actions.SendInputInvokerForTesting = batch => { chordProbes.AddRange(batch); return (uint)batch.Count; };
         var chordRes = await actions.HotkeyAsync("ctrl+c", ct);
         int probesAfterValid = chordProbes.Count;
         var badChord = await actions.HotkeyAsync("ctrl+bogus_nonexistent_key", ct);
-        bool hotkeyOk = chordRes.Ok && chordRes.PostedEvents == 4 && probesAfterValid == 4 && !badChord.Ok && chordProbes.Count == 4;
+        int hkFailStep = 0;
+        actions.SendInputInvokerForTesting = batch => ++hkFailStep == 2 ? 0u : (uint)batch.Count; // Ctrl DOWN ok, C DOWN fails, Ctrl UP ok!
+        int hkPartialPosted = -1;
+        try { await actions.HotkeyAsync("ctrl+c", ct); }
+        catch (PartiallyDispatchedOutcomeUnknownException ex) { hkPartialPosted = ex.PostedEvents; }
+        bool hotkeyOk = chordRes.Ok && chordRes.PostedEvents == 4 && probesAfterValid == 4 &&
+                        !badChord.Ok && chordProbes.Count == 4 && hkPartialPosted == 2;
 
         // 7. ReleaseAsync fails closed: 0 posted + failed UP -> Failure("input.release_failed"); partial posted + failed UP -> PartiallyDispatchedOutcomeUnknownException!
         actions.SendInputInvokerForTesting = batch => (uint)batch.Count;

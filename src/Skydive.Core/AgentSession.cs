@@ -6578,9 +6578,10 @@ public sealed partial class AgentSession : IDisposable
                             }
                             else if (result.Ok || executedAnyOsMutation)
                             {
+                                bool settledExternalExecuted = false;
                                 if (isExternalOsAction)
                                 {
-                                    currentTurn.EffectLedger.CompleteExecutingExternalAsExecuted(
+                                    settledExternalExecuted = currentTurn.EffectLedger.CompleteExecutingExternalAsExecuted(
                                         cmdDesc,
                                         postedEvents: Math.Max(result.PostedEvents, activeCmdCounter?.PostedEvents ?? 0),
                                         deliveredUtf16Units: Math.Max(result.DeliveredUtf16Units, activeCmdCounter?.DeliveredUtf16Units ?? 0),
@@ -6592,7 +6593,9 @@ public sealed partial class AgentSession : IDisposable
                                     currentTurn.EffectLedger.RecordExecuted(cmdDesc, isExternalAction: false, isVisualAction: false);
                                 }
 
-                                if (isExternalOsAction)
+                                // Codex R1 P1#3: If an interrupt already settled this command as Interrupted, do NOT
+                                // run post-success side effects or clear a newer turn's _unactedVoiceBuffer!
+                                if (isExternalOsAction && settledExternalExecuted)
                                 {
                                     // PR #50 + PR #170 R2 P2 #6: Count each completed external OS action strictly ONCE (never per retry)!
                                     batchExternalOsActionsExecuted++;
@@ -6601,7 +6604,10 @@ public sealed partial class AgentSession : IDisposable
                                     if (!result.Ok)
                                         needsPostActionSettle = true;
                                     lock (_turnControlGate)
-                                        _unactedVoiceBuffer.Clear();
+                                    {
+                                        if (ReferenceEquals(_activeTurn, currentTurn) && TurnEpoch == currentTurn.Epoch)
+                                            _unactedVoiceBuffer.Clear();
+                                    }
                                 }
                             }
                             else

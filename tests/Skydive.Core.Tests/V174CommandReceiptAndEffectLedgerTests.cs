@@ -90,19 +90,30 @@ internal static class V174CommandReceiptAndEffectLedgerTests
         string id1Retry = ledger.BeginExecutingExternalAction("press enter", counter, existingCommandId: id1);
         counter.AddPostedEvents(1);
 
-        // Concurrent interrupt thread settles #1 as Interrupted with live counter count:
+        // Concurrent interrupt thread settles #1 as Interrupted with live counter count (DOWN=1):
         ledger.ConvertExecutingExternalToUnknownIfActive(detail: "voice_brake");
-        // Late completion call for the SAME command ID MUST NOT duplicate or upgrade Interrupted -> Succeeded!
-        ledger.CompleteExecutingExternalAsExecuted("press enter", postedEvents: 2, expectedCommandId: id1Retry);
+        // Late ungated UP finishes afterwards -> Complete returns false (never upgrades Interrupted->Succeeded)
+        // AND monotonically merges the late UP event count (1 -> 2) onto the existing #1 receipt!
+        bool lateSettled = ledger.CompleteExecutingExternalAsExecuted("press enter", postedEvents: 2, expectedCommandId: id1Retry);
+
+        // Pre-dispatch yield before any OS output rewinds unused #1 so RecordCancelled starts cleanly at #1 (Codex R1 P2#6):
+        var yieldLedger = new EffectLedger();
+        _ = yieldLedger.BeginExecutingExternalAction("click 10,10");
+        yieldLedger.EndExecutingExternalAction();
+        yieldLedger.RecordCancelled("click 10,10", isExternalAction: true, isVisualAction: false);
 
         check(id1 == "#1" &&
               id1Retry == "#1" &&
+              !lateSettled &&
               ledger.Receipts.Count == 1 &&
               ledger.Receipts[0].CommandId == "#1" &&
               ledger.Receipts[0].Status == CommandExecutionStatus.Interrupted &&
-              ledger.Receipts[0].PostedEvents == 1 &&
-              !ledger.HasConfirmedExternalExecution,
-            $"v1.74 #189: single-settlement prevents duplicate/upgraded receipts on interrupt+late complete and reuses #N on pre-dispatch retry (count={ledger.Receipts.Count}, status={ledger.Receipts[0].Status}, posted={ledger.Receipts[0].PostedEvents})");
+              ledger.Receipts[0].PostedEvents == 2 &&
+              !ledger.HasConfirmedExternalExecution &&
+              yieldLedger.Receipts.Count == 1 &&
+              yieldLedger.Receipts[0].CommandId == "#1" &&
+              yieldLedger.Receipts[0].Status == CommandExecutionStatus.Skipped,
+            $"v1.74 #189: single-settlement returns false on late complete, merges late UP count (1->2) on Interrupted, reuses #N on retry, and rewinds unused #1 on pre-dispatch yield (count={ledger.Receipts.Count}, status={ledger.Receipts[0].Status}, posted={ledger.Receipts[0].PostedEvents}, yieldId={yieldLedger.Receipts[0].CommandId})");
     }
 
     private static void TestCommandDispatchCounterScopeAndSuppression(Action<bool, string> check)
