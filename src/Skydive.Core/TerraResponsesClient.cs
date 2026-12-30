@@ -178,12 +178,14 @@ public sealed class TerraConversationWindow
     private sealed class PendingTurnCheckpoint(
         int startIndex,
         string? previousResponseId,
+        Uri? previousResponseUri,
         bool chainInvalidated,
         int prunedItemCountBefore,
         int prunedScreenshotCountBefore)
     {
         public int StartIndex { get; } = startIndex;
         public string? PreviousResponseId { get; } = previousResponseId;
+        public Uri? PreviousResponseUri { get; } = previousResponseUri;
         public bool ChainInvalidated { get; } = chainInvalidated;
         public int PrunedItemCountBefore { get; } = prunedItemCountBefore;
         public int PrunedScreenshotCountBefore { get; } = prunedScreenshotCountBefore;
@@ -236,6 +238,7 @@ public sealed class TerraConversationWindow
     public int LastPrunedScreenshotCount { get; private set; }
     public int ImageCount => CountImages();
     public string? PreviousResponseId { get; private set; }
+    public Uri? PreviousResponseUri { get; private set; }
     public bool ChainInvalidated { get; private set; }
     public bool HasPendingTurn => _pendingTurn is not null;
 
@@ -259,6 +262,7 @@ public sealed class TerraConversationWindow
         clone.PrunedScreenshotCount = PrunedScreenshotCount;
         clone.LastPrunedScreenshotCount = 0;
         clone.PreviousResponseId = PreviousResponseId;
+        clone.PreviousResponseUri = PreviousResponseUri;
         clone.ChainInvalidated = ChainInvalidated;
         clone._pendingTurn = null;
         return clone;
@@ -270,7 +274,7 @@ public sealed class TerraConversationWindow
         bool isContinuation = false,
         TerraImageDetail imageDetail = TerraImageDetail.Auto)
     {
-        var checkpoint = new PendingTurnCheckpoint(_items.Count, PreviousResponseId, ChainInvalidated, PrunedItemCount, PrunedScreenshotCount);
+        var checkpoint = new PendingTurnCheckpoint(_items.Count, PreviousResponseId, PreviousResponseUri, ChainInvalidated, PrunedItemCount, PrunedScreenshotCount);
         LastPrunedScreenshotCount = 0;
         var parts = new List<ContentPart>();
 
@@ -328,11 +332,12 @@ public sealed class TerraConversationWindow
         return prunedItems || prunedImages;
     }
 
-    public void CommitAssistantTurn(string assistantText, string? responseId)
+    public void CommitAssistantTurn(string assistantText, string? responseId, Uri? responseUri = null)
     {
         _items.Add(new MessageItem("assistant", [new TextPart(assistantText ?? string.Empty)], isContinuation: false));
         _pendingTurn = null;
         PreviousResponseId = string.IsNullOrWhiteSpace(responseId) ? null : responseId;
+        PreviousResponseUri = PreviousResponseId is not null ? responseUri : null;
         ChainInvalidated = false;
     }
 
@@ -438,6 +443,7 @@ public sealed class TerraConversationWindow
         PrunedScreenshotCount = checkpoint.PrunedScreenshotCountBefore;
         LastPrunedScreenshotCount = 0;
         PreviousResponseId = checkpoint.PreviousResponseId;
+        PreviousResponseUri = checkpoint.PreviousResponseUri;
         ChainInvalidated = checkpoint.ChainInvalidated;
         _pendingTurn = null;
         return new TurnRollbackStats(
@@ -471,6 +477,7 @@ public sealed class TerraConversationWindow
     public void InvalidateChain()
     {
         PreviousResponseId = null;
+        PreviousResponseUri = null;
         ChainInvalidated = true;
     }
 
@@ -482,6 +489,7 @@ public sealed class TerraConversationWindow
         PrunedScreenshotCount = 0;
         LastPrunedScreenshotCount = 0;
         PreviousResponseId = null;
+        PreviousResponseUri = null;
         ChainInvalidated = false;
         if (rotateCacheKey)
             PromptCacheKey = MakePromptCacheKey();
@@ -772,6 +780,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
         public bool ReceivedResponseCreated { get; set; }
         public string? ResponseId { get; set; }
+        public Uri? TargetUri { get; set; }
         public List<string> BufferedDeltas { get; } = [];
         public string? FullAssistantTextIfNoDeltas { get; set; }
         public StringBuilder AccumulatedText { get; } = new();
@@ -2030,6 +2039,14 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 return TerraKvWarmupOutcome.SkippedActiveTurn;
             }
 
+            // R3 P2 #1/#2: Verify target resource & PreviousResponseUri BEFORE detaching any in-flight text KV or HEAD prewarm!
+            Uri visualWarmupUri = _prewarmConnection.ResponsesUri;
+            if (IsCrossResourceVisualWarmupLocked(visualWarmupUri))
+            {
+                LogVisualKvWarmupSkipped("cross_resource_prewarm");
+                return TerraKvWarmupOutcome.SkippedDisabled;
+            }
+
             VisualKvWarmupKey visualKey = CurrentVisualKvWarmupKeyLocked(instructions, resolvedHash);
             double now = _nowProvider();
             if (_visualKvWarmupLastWarmedAt.TryGetValue(visualKey, out double last) &&
@@ -2081,6 +2098,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 _visualKvWarmupWaiters.Add(waiterId);
                 double startedAt = now;
                 taskToAwait = Task.Run(() => PerformVisualKvWarmupAsync(
+                    visualWarmupUri,
                     jpegData,
                     instructions,
                     visualKey,
@@ -2120,7 +2138,25 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         }
     }
 
+    private static bool IsSameResponsesTarget(Uri left, Uri right) =>
+        SkydiveEnvConfig.AreSameNormalizedResource(left.AbsoluteUri, right.AbsoluteUri) ||
+        string.Equals(left.AbsoluteUri, right.AbsoluteUri, StringComparison.OrdinalIgnoreCase);
+
+    private bool IsCrossResourceVisualWarmupLocked(Uri visualWarmupUri)
+    {
+        Uri formalResponsesUri = _connection.ResponsesUri;
+        if (!ReferenceEquals(_prewarmConnection, _connection) &&
+            !IsSameResponsesTarget(visualWarmupUri, formalResponsesUri))
+        {
+            return true;
+        }
+        return _window.PreviousResponseId is not null &&
+               _window.PreviousResponseUri is { } prevUri &&
+               !IsSameResponsesTarget(visualWarmupUri, prevUri);
+    }
+
     private async Task<TerraKvWarmupOutcome> PerformVisualKvWarmupAsync(
+        Uri visualWarmupUri,
         byte[] jpegData,
         string? instructions,
         VisualKvWarmupKey visualKey,
@@ -2147,15 +2183,6 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
             CancellationToken token = timeoutCts.Token;
 
-            Uri visualWarmupUri = _prewarmConnection.ResponsesUri;
-            Uri formalResponsesUri = _connection.ResponsesUri;
-            if (!ReferenceEquals(_prewarmConnection, _connection) &&
-                !SkydiveEnvConfig.AreSameNormalizedResource(visualWarmupUri.AbsoluteUri, formalResponsesUri.AbsoluteUri) &&
-                !string.Equals(visualWarmupUri.AbsoluteUri, formalResponsesUri.AbsoluteUri, StringComparison.OrdinalIgnoreCase))
-            {
-                LogVisualKvWarmupSkipped("cross_resource_prewarm", startedAt);
-                return TerraKvWarmupOutcome.SkippedDisabled;
-            }
             var authHeaders = await _prewarmConnection.GetWebSocketAuthHeadersForTargetAsync(visualWarmupUri, token).ConfigureAwait(false);
 
             byte[] bodyBytes;
@@ -3097,7 +3124,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         out ModelTokenUsage? usageToLog,
         out int retainedImages,
         out TerraConversationWindow.TurnRollbackStats rollbackStats,
-        bool storeDisabledForTurn = false)
+        bool storeDisabledForTurn = false,
+        Uri? responseUri = null)
     {
         usageToLog = null;
         retainedImages = 0;
@@ -3107,7 +3135,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         {
             _window.CommitAssistantTurn(
                 outcome.FullText,
-                _options.EnableChaining && !storeDisabledForTurn ? outcome.ResponseId : null);
+                _options.EnableChaining && !storeDisabledForTurn ? outcome.ResponseId : null,
+                responseUri);
             if (storeDisabledForTurn)
                 _window.InvalidateChain();
             _completedRealTurnInConversation = true;
@@ -3240,6 +3269,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
             // Strictly immutable snapshot of the formal conversation window — NEVER mutates _window!
             TerraConversationWindow snapshotWindow = _window.CloneSnapshot();
+            if (snapshotWindow.PreviousResponseId is not null &&
+                snapshotWindow.PreviousResponseUri is { } prevSpecUri &&
+                !IsSameResponsesTarget(_connection.ResponsesUri, prevSpecUri))
+            {
+                snapshotWindow.InvalidateChain();
+            }
             snapshotWindow.AppendUserTurn(
                 request.UserText ?? string.Empty,
                 request.Images,
@@ -3357,7 +3392,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     {
                         _window.CommitAssistantTurn(
                             entry.AccumulatedText.ToString(),
-                            _options.EnableChaining ? entry.ResponseId : null);
+                            _options.EnableChaining ? entry.ResponseId : null,
+                            entry.TargetUri);
                         _completedRealTurnInConversation = true;
                         RecordCompletedRealTurnPrefixLocked(entry.TurnPrefixKey);
                         completedUsageToLog = entry.Usage;
@@ -3630,6 +3666,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         try
         {
             Uri turnUri = _connection.ResponsesUri;
+            entry.TargetUri = turnUri;
             var authHeaders = await _connection.GetWebSocketAuthHeadersForTargetAsync(turnUri, linkedToken).ConfigureAwait(false);
             linkedToken.ThrowIfCancellationRequested();
 
@@ -3969,7 +4006,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             }
             else
             {
-                CommitTerminalOutcomeLocked(outcome, entry.TurnPrefixKey, out usageToLog, out retainedImages, out rollbackStats);
+                CommitTerminalOutcomeLocked(outcome, entry.TurnPrefixKey, out usageToLog, out retainedImages, out rollbackStats, responseUri: entry.TargetUri);
                 if (usageToLog is { } u)
                 {
                     immediatePromoted = entry.PromotedGeneration is { } pGen
@@ -4197,6 +4234,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 string? ephemeralContext = request.EphemeralUserContextProvider?.Invoke();
                 lock (_turnGate)
                 {
+                    if (_window.PreviousResponseId is not null &&
+                        _window.PreviousResponseUri is { } prevUri &&
+                        !IsSameResponsesTarget(formalUri, prevUri))
+                    {
+                        _window.InvalidateChain();
+                    }
                     useDeltaChain = _options.EnableChaining &&
                                     !string.IsNullOrEmpty(_window.PreviousResponseId) &&
                                     !_window.ChainInvalidated;
@@ -4343,7 +4386,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                                 {
                                     if (_activeStreamGeneration != streamGeneration)
                                         throw new OperationCanceledException(token);
-                                    CommitTerminalOutcomeLocked(outcome, turnPrefixKey, out usageToLog, out retainedImages, out rollbackStats, storeDisabledForTurn: sentWithEphemeralContext);
+                                    CommitTerminalOutcomeLocked(outcome, turnPrefixKey, out usageToLog, out retainedImages, out rollbackStats, storeDisabledForTurn: sentWithEphemeralContext, responseUri: formalUri);
                                 }
 
                                 EmitRollbackTelemetry(rollbackStats);

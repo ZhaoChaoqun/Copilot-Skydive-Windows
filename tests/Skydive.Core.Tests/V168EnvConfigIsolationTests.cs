@@ -500,13 +500,87 @@ internal static class V168EnvConfigIsolationTests
             warmupPostCount == 1;
 
         // Establish formal conversation history on primary resource A (sets previous_response_id = resp_formal_a),
-        // then request Visual KV warmup -> MUST skip cleanly instead of sending resp_formal_a to prewarm resource B!
-        _ = await terraSplitPrewarm.StreamTurnAsync(new ModelTurnRequest("sys", "hi", []), _ => { }, CancellationToken.None);
-        TerraKvWarmupOutcome crossResVisualOutcome = await terraSplitPrewarm.PrewarmVisualKvCacheAsync(
+        // then start a blocked in-flight text KV warmup and call cross-resource Visual KV warmup concurrently ->
+        // Visual KV warmup MUST skip BEFORE detaching/cancelling the in-flight text KV warmup!
+        var textKvEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var textKvRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool holdNextWarmup = false;
+        using var terraConcurrent = new TerraResponsesClient(
+            conn,
+            prewarmConnection: prewarmConn,
+            streamExecutorOverride: (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"done\\n\"}\n\n" +
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_formal_a\",\"status\":\"completed\"}}\n\n",
+                    System.Text.Encoding.UTF8,
+                    "text/event-stream")
+            }),
+            kvWarmupExecutorOverride: async (req, ct) =>
+            {
+                if (holdNextWarmup)
+                {
+                    holdNextWarmup = false;
+                    textKvEntered.TrySetResult();
+                    await textKvRelease.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+                return ("{\"id\":\"w2\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}", 200);
+            },
+            telemetry: NullTelemetrySink.Instance);
+        holdNextWarmup = true;
+        Task<TerraKvWarmupOutcome> inFlightTextKv = terraConcurrent.PrewarmKvCacheAsync(ct: CancellationToken.None);
+        await textKvEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        TerraKvWarmupOutcome crossResVisualOutcome = await terraConcurrent.PrewarmVisualKvCacheAsync(
             new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 },
             instructions: null,
             ct: CancellationToken.None);
-        bool crossResVisualSkipped = crossResVisualOutcome == TerraKvWarmupOutcome.SkippedDisabled && warmupPostCount == 1;
+        textKvRelease.TrySetResult();
+        TerraKvWarmupOutcome textKvOutcome = await inFlightTextKv.WaitAsync(TimeSpan.FromSeconds(3));
+        bool crossResVisualSkipped = crossResVisualOutcome == TerraKvWarmupOutcome.SkippedDisabled &&
+                                     textKvOutcome == TerraKvWarmupOutcome.Warmed;
+
+        // R3 P2 #2: Dynamic endpoint switch A -> B after formal turn A invalidates A's PreviousResponseId on BOTH
+        // Visual KV warmup (skips without sending A's chain to B!) AND next formal turn on B (no previous_response_id)!
+        string activeDynamicEndpoint = "https://dyn-a.cognitiveservices.azure.com";
+        var dynConn = new AzureConnection(_ => ValueTask.FromResult("dyn-token"),
+            k => k == SkydiveEnvConfig.AzureEndpointEnvVar ? activeDynamicEndpoint : null);
+        var dynBodies = new List<string>();
+        int dynVisualWarmups = 0;
+        using var dynTerra = new TerraResponsesClient(
+            dynConn,
+            streamExecutorOverride: async (req, ct) =>
+            {
+                string body = req.Content is not null ? await req.Content.ReadAsStringAsync(ct).ConfigureAwait(false) : "";
+                dynBodies.Add(body);
+                string rid = dynBodies.Count == 1 ? "resp_on_a" : "resp_on_b";
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"done\\n\"}\n\n" +
+                        $"event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"{rid}\",\"status\":\"completed\"}}}}\n\n",
+                        System.Text.Encoding.UTF8,
+                        "text/event-stream")
+                };
+            },
+            kvWarmupExecutorOverride: (_, _) =>
+            {
+                Interlocked.Increment(ref dynVisualWarmups);
+                return Task.FromResult(("{\"id\":\"vw\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}", 200));
+            },
+            telemetry: NullTelemetrySink.Instance);
+        _ = await dynTerra.StreamTurnAsync(new ModelTurnRequest("sys", "turn1", []), _ => { }, CancellationToken.None);
+        // Switch both _connection and _prewarmConnection dynamically from dyn-a -> dyn-b!
+        activeDynamicEndpoint = "https://dyn-b.cognitiveservices.azure.com";
+        TerraKvWarmupOutcome switchedVisual = await dynTerra.PrewarmVisualKvCacheAsync(
+            new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 },
+            instructions: null,
+            ct: CancellationToken.None);
+        _ = await dynTerra.StreamTurnAsync(new ModelTurnRequest("sys", "turn2", []), _ => { }, CancellationToken.None);
+        bool dynamicChainIsolated =
+            switchedVisual == TerraKvWarmupOutcome.SkippedDisabled &&
+            Volatile.Read(ref dynVisualWarmups) == 0 &&
+            dynBodies.Count == 2 &&
+            !dynBodies[1].Contains("resp_on_a", StringComparison.Ordinal);
 
         // Non-Azure proxy base URL preserves api-key on canonical /openai/v1/responses while blocking sibling path /team-b!
         var proxyConn = new AzureConnection(
@@ -567,7 +641,8 @@ internal static class V168EnvConfigIsolationTests
         }
 
         check(instanceUrisOk && primaryGotKey && otherGotEntra && sttNoSplice && dualRailNoSplice &&
-              terraUsesInstanceUriAndModel && prewarmMatchedOwnConnection && crossResVisualSkipped && proxyPathGuardOk && caseInsensitiveAndDynamicOk,
-            $"v1.68 #179: AzureConnection instance URIs/model, prewarm isolation, cross-res visual skip, proxy base URL auth, case-insensitivity, and dynamic CreateReader pass (uris={instanceUrisOk}, priKey={primaryGotKey}, othEntra={otherGotEntra}, stt={sttNoSplice}, dual={dualRailNoSplice}, terra={terraUsesInstanceUriAndModel}, prewarm={prewarmMatchedOwnConnection}, xVis={crossResVisualSkipped}, proxy={proxyPathGuardOk}, ciDyn={caseInsensitiveAndDynamicOk})");
+              terraUsesInstanceUriAndModel && prewarmMatchedOwnConnection && crossResVisualSkipped &&
+              dynamicChainIsolated && proxyPathGuardOk && caseInsensitiveAndDynamicOk,
+            $"v1.68 #179: AzureConnection instance URIs/model, prewarm isolation, non-cancelling cross-res visual skip, dynamic chain isolation, proxy base URL auth, case-insensitivity, and dynamic CreateReader pass (uris={instanceUrisOk}, priKey={primaryGotKey}, othEntra={otherGotEntra}, stt={sttNoSplice}, dual={dualRailNoSplice}, terra={terraUsesInstanceUriAndModel}, prewarm={prewarmMatchedOwnConnection}, xVis={crossResVisualSkipped}, dynChain={dynamicChainIsolated}, proxy={proxyPathGuardOk}, ciDyn={caseInsensitiveAndDynamicOk})");
     }
 }
