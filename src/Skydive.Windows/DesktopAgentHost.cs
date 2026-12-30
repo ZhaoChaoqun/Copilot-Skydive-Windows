@@ -1110,6 +1110,7 @@ public sealed class DesktopAgentHost : IDisposable
             }
 
             string finalTranscript = (transcript ?? string.Empty).Trim();
+            long preflightExpectedEpoch = session.TurnEpoch;
             // PR #190 P0: Synchronously hard-revoke ExecutionPermit on BrakeOnly / BrakeAndSteer Finals
             // BEFORE Task.Run scheduling so queued Enter/Send can NEVER fire during thread-pool dispatch!
             _ = session.TryPreflightSyncBrakeRevoke(
@@ -1118,6 +1119,7 @@ public sealed class DesktopAgentHost : IDisposable
                 resolvedUtteranceId,
                 itemId,
                 entryStillValid: () => _voiceForwardingGate.IsCurrent(generation) && ActionGate.HasInteractiveDesktop(),
+                expectedTurnEpoch: preflightExpectedEpoch,
                 isPartial: false);
 
             _ = Task.Run(async () =>

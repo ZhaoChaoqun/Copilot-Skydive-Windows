@@ -1788,9 +1788,13 @@ public sealed partial class AgentSession
         if (entryStillValid is not null && !entryStillValid())
             return null;
 
-        // PR #129 R4 P1 #1: Freeze TurnEpoch and voiceSessionGeneration on initial route entry so even within the
-        // same live voice session (e.g. after idle/busy double-Esc), a stale Final can NEVER brake, steer, or preempt a newer turn!
-        long initialRouteEpoch = TurnEpoch;
+        // PR #129 R4 P1 #1 + PR #190 P0 #2: Freeze TurnEpoch and voiceSessionGeneration on initial route entry,
+        // honoring any synchronous Host preflight-braked epoch so a stale Final for braked turn A can NEVER
+        // re-sample replacement turn B's epoch or steer/merge/preempt turn B!
+        string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
+        long initialRouteEpoch = TryPeekPreflightFinalBrake(normalizedItemId, out long preflightEntryEpoch)
+            ? preflightEntryEpoch
+            : TurnEpoch;
         long capturedVoiceGen = Volatile.Read(ref _voiceSessionGeneration);
         ulong initialWatchdogGen;
         lock (_voiceStateGate)
@@ -1803,7 +1807,6 @@ public sealed partial class AgentSession
             Volatile.Read(ref _voiceSessionGeneration) == capturedVoiceGen &&
             (entryStillValid is null || entryStillValid());
         string text = rawText ?? string.Empty;
-        string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
         if (SuppressPushToTalkInput(normalizedItemId, text, utteranceMetrics, final: true,
                 identityVerified: normalizedItemId is not null, EffectiveEntryStillValid))
             return null;
@@ -1863,7 +1866,7 @@ public sealed partial class AgentSession
                 // Preserve the original brakedTurnEpoch if this Final matched an earlier PartialBrake or Final preflight
                 // revoke so a late revised Final can NEVER revoke a newer replacement turn or wipe its deferred chain!
                 bool matchedPartialBrake = MatchPartialBrake(normalizedItemId, normalizedItemId, consume: true, out long partialBrakedEpoch);
-                bool matchedPreflightBrake = TryConsumePreflightFinalBrake(normalizedItemId, out long preflightBrakedEpoch);
+                bool matchedPreflightBrake = TryConsumePreflightFinalBrake(normalizedItemId, out long admPreflightEpoch);
 
                 bool matchesForeground = false;
                 bool ownsForegroundWatchdog = false;
@@ -1873,7 +1876,7 @@ public sealed partial class AgentSession
                 ulong postDetachWatchdogGen = initialWatchdogGen;
                 long targetBrakeEpoch = matchedPartialBrake
                     ? partialBrakedEpoch
-                    : matchedPreflightBrake ? preflightBrakedEpoch : initialRouteEpoch;
+                    : matchedPreflightBrake ? admPreflightEpoch : initialRouteEpoch;
                 CancellationTokenSource? suppressedWatchdog = null;
                 List<string>? retiredForBrake = null;
 
@@ -2024,6 +2027,38 @@ public sealed partial class AgentSession
                 }
                 return null;
             }
+        }
+
+        // 0b. P0 #2 + P1 #4: Consume any Final preflight brake recorded BEFORE Task.Run / admission await!
+        //     - If a newer replacement turn B already started (TurnEpoch != preflightBrakedEpoch), retire this stale
+        //       Final cleanly without steering, merging, or preempting turn B!
+        //     - If this Final is a pure BrakeOnly (even when turn A already finished unwinding to Idle!), finalize
+        //       locally via InterruptInternalAsync(expectedTurnEpoch: preflightBrakedEpoch) and NEVER submit to Idle!
+        if (TryConsumePreflightFinalBrake(normalizedItemId, out long preflightBrakedEpoch))
+        {
+            if (TurnEpoch != preflightBrakedEpoch && (HasActiveTurn || IsPromotingSpeculative))
+            {
+                ClearPendingVoiceAdmissionForUid(normalizedItemId);
+                if (normalizedItemId is not null)
+                    MarkUtteranceResolved(normalizedItemId);
+                ReleaseVoiceHold(normalizedItemId);
+                return null;
+            }
+
+            if (VoiceBrakeClassifier.ClassifyBrakeIntent(trimmedForAdmission).Kind == VoiceBrakeIntentKind.BrakeOnly)
+            {
+                ClearPendingVoiceAdmissionForUid(normalizedItemId);
+                if (normalizedItemId is not null)
+                    MarkUtteranceResolved(normalizedItemId);
+                ReleaseVoiceHold(normalizedItemId);
+                if (TurnEpoch == preflightBrakedEpoch)
+                    await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: preflightBrakedEpoch).ConfigureAwait(false);
+                return null;
+            }
+
+            // Admitted compound BrakeAndSteer Final whose active turn was synchronously preflight-revoked:
+            // re-anchor initialRouteEpoch strictly to preflightBrakedEpoch and let Step 4 / Idle submit ONCE!
+            initialRouteEpoch = preflightBrakedEpoch;
         }
 
         // 0. PR #120 + PR #129 R6 P1 #2: Partial-brake revised-Final promotion (must run BEFORE cancelled/superseded filtering!).
@@ -2535,8 +2570,8 @@ public sealed partial class AgentSession
                         _telemetry.KeepText);
                     _telemetry.RecordEvent("voice.barge_in_ignored", Snapshot.TurnId, ignoreFields);
                     ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
-                    if (TryConsumePreflightFinalBrake(normalizedItemId ?? immutableTelemetryUid, out long preflightBrakedEpoch))
-                        await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: preflightBrakedEpoch).ConfigureAwait(false);
+                    if (TryConsumePreflightFinalBrake(normalizedItemId ?? immutableTelemetryUid, out long ignorePreflightEpoch))
+                        await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: ignorePreflightEpoch).ConfigureAwait(false);
                     return null;
                 }
 
@@ -2650,6 +2685,13 @@ public sealed partial class AgentSession
             return null;
 
         // 6. TTFT-4 Final Verification Gate when a pending speculative turn exists!
+        if (!HasActiveTurn && !IsPromotingSpeculative && HasPendingSpeculativeTurnForTesting)
+        {
+            // P1 #6: When post-stop 4-state receipts are waiting for lazy delivery, NEVER adopt a pre-stop
+            // speculative response that lacks the [EffectLedger] block!
+            if (_lateReceiptRouter.HasAnyReceipts())
+                DiscardPendingSpeculative(reason: "retained_effect_ledger_sync");
+        }
         if (!HasActiveTurn && !IsPromotingSpeculative && HasPendingSpeculativeTurnForTesting)
         {
             return await HandleFinalTranscriptWithPendingSpeculativeAsync(finalPrompt, ct, immutableTelemetryUid,

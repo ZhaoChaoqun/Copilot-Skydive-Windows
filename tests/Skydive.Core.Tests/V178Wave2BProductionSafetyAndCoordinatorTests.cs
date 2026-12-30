@@ -178,8 +178,14 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
             session.SpeakerAdmissionMode = SpeakerAdmissionRuntimeMode.Active;
             bool reEnabledTap = tap.LiveSlidingWindowEnabled;
 
-            check(presentAt0 && expiredAt91 && clearedOnModeSwitch && reEnabledTap,
-                "v1.78: AgentSession SpeakerAdmissionMode toggle clears 90s RouterRecentAmbientBuffer, syncs tap sliding window, and enforces 90s TTL");
+            // R1 P1#7: ClearSpeakerProfilesAsync wipes 90s RouterRecentAmbientBuffer at entry cleanly!
+            session.RouterRecentAmbientBuffer.Append("清除前旁白", LiveSpeakerHint.Other, now, "u-amb-clear");
+            bool hadBeforeClear = !session.RouterRecentAmbientBuffer.IsEmpty;
+            _ = await session.ClearSpeakerProfilesAsync().ConfigureAwait(false);
+            bool clearedByClearProfiles = session.RouterRecentAmbientBuffer.IsEmpty;
+
+            check(presentAt0 && expiredAt91 && clearedOnModeSwitch && reEnabledTap && hadBeforeClear && clearedByClearProfiles,
+                "v1.78: AgentSession SpeakerAdmissionMode toggle & ClearSpeakerProfilesAsync clear 90s RouterRecentAmbientBuffer, sync tap sliding window, and enforce 90s TTL");
         }
         finally
         {
@@ -237,6 +243,87 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
               desktop.ExecutedTools.Contains("click") &&
               !desktop.ExecutedTools.Contains("press"),
             $"v1.78 P0: TryPreflightSyncBrakeRevoke synchronously blocks queued Enter on BrakeAndSteer while ignoring hold/object/low-RMS (tools=[{string.Join(",", desktop.ExecutedTools)}])");
+
+        // R1 P0#2 + P1#4 + P1#5 + P1#6: Real outbound turn B receives [EffectLedger] from preflight-revoked turn A,
+        // stale preflight Final for A cannot hijack newer turn B, and pure BrakeOnly Final after A exited NEVER triggers an Idle model call!
+        var observedModelPrompts = new ConcurrentQueue<string>();
+        var turnAEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTurnA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var turnBEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTurnB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int multiRound = 0;
+
+        var desktop2 = new BlockingToolDesktop(turnAEntered, releaseTurnA);
+        var model2 = new FakeModelClient(async req =>
+        {
+            observedModelPrompts.Enqueue(req.UserText);
+            int r = Interlocked.Increment(ref multiRound);
+            if (r == 1)
+                return "move 100,200\nclick\npress return\ndone\n";
+            if (r == 2)
+            {
+                turnBEntered.TrySetResult();
+                await releaseTurnB.Task.ConfigureAwait(false);
+                return "say \"Turn B done\"\ndone\n";
+            }
+            return "done\n";
+        });
+        using var session2 = new AgentSession(
+            model2, SkydiveWireProtocol.Default, desktop2, new FakeOverlay(),
+            NullTelemetrySink.Instance, new FakeArchive(), new InMemoryStore(),
+            new AgentSessionOptions { VoiceHoldEnabled = false });
+        session2.OnVoiceSessionStarted();
+
+        Task<AgentTurnReport> turnA = session2.SubmitTurnAsync("Draft A", fromVoice: false);
+        await turnAEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        long epochA = session2.TurnEpoch;
+        bool preflightA = session2.TryPreflightSyncBrakeRevoke("别发，改给玉林", goodMetrics, "u-stale-a", expectedTurnEpoch: epochA);
+        releaseTurnA.TrySetResult();
+        _ = await turnA.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+
+        // Start replacement turn B BEFORE stale Final for A arrives!
+        Task<AgentTurnReport> turnB = session2.SubmitTurnAsync("New Turn B", fromVoice: false);
+        await turnBEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+
+        // Stale Final for A arrives while turn B is running -> MUST be retired cleanly (NEVER hijack turn B)!
+        AgentTurnReport? staleARes = await session2.HandleVoiceFinalTranscriptAsync("别发，改给玉林", goodMetrics, "u-stale-a").ConfigureAwait(false);
+        releaseTurnB.TrySetResult();
+        AgentTurnReport reportB = await turnB.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+
+        // Also test pure BrakeOnly Final after turn exits to Idle -> 0 extra model calls!
+        int modelCallsBeforePureBrake = Volatile.Read(ref multiRound);
+        var turnCEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTurnC = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var desktop3 = new BlockingToolDesktop(turnCEntered, releaseTurnC);
+        int pureBrakeModelCalls = 0;
+        var model3 = new FakeModelClient(_ =>
+        {
+            int c = Interlocked.Increment(ref pureBrakeModelCalls);
+            return Task.FromResult(c == 1 ? "move 100,200\nclick\npress return\ndone\n" : "done\n");
+        });
+        using var session3 = new AgentSession(
+            model3, SkydiveWireProtocol.Default, desktop3, new FakeOverlay(),
+            NullTelemetrySink.Instance, new FakeArchive(), new InMemoryStore(),
+            new AgentSessionOptions { VoiceHoldEnabled = false });
+        session3.OnVoiceSessionStarted();
+        Task<AgentTurnReport> turnC = session3.SubmitTurnAsync("Send C", fromVoice: false);
+        await turnCEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        _ = session3.TryPreflightSyncBrakeRevoke("别发", goodMetrics, "u-pure-brake", expectedTurnEpoch: session3.TurnEpoch);
+        releaseTurnC.TrySetResult();
+        _ = await turnC.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        _ = await session3.HandleVoiceFinalTranscriptAsync("别发", goodMetrics, "u-pure-brake").ConfigureAwait(false);
+
+        string[] sentPrompts = observedModelPrompts.ToArray();
+        bool turnBReceivedTurnALedger = sentPrompts.Length >= 2 &&
+                                        sentPrompts[1].Contains("[EffectLedger]", StringComparison.Ordinal) &&
+                                        sentPrompts[1].Contains("click left", StringComparison.Ordinal);
+        check(preflightA &&
+              staleARes is null &&
+              reportB.Completed &&
+              turnBReceivedTurnALedger &&
+              Volatile.Read(ref multiRound) == modelCallsBeforePureBrake &&
+              Volatile.Read(ref pureBrakeModelCalls) == 1,
+            $"v1.78 R1: stale preflight Final cannot hijack Turn B (B.Completed={reportB.Completed}), Turn B receives A's [EffectLedger] ({turnBReceivedTurnALedger}), and pure BrakeOnly after unwind triggers 0 Idle model calls (calls={pureBrakeModelCalls})");
     }
 
     private static async Task TestSingleTrackVoiceCoordinatorConcurrencyAsync(Action<bool, string> check)
@@ -383,6 +470,57 @@ internal static class V178Wave2BProductionSafetyAndCoordinatorTests
               !leakedBystander &&
               runCoord.AmbientBuffer.ActiveCount(now) == 1,
             "v1.78: SingleTrackVoiceCoordinator drains dirty Running goal exactly once, buffers Active ambient, and never leaks bystander text to telemetry");
+
+        // 5. R1 P1#10 + P1#11 + P1#12:
+        //    (a) Reset() during blocked router await unblocks coordinator so subsequent utterance drains cleanly!
+        //    (b) Live speaker upgrade Unknown -> Other during router await strips text_preview from voice.router_decision!
+        //    (c) Running A -> Running B cross-epoch staleness re-evaluates cleanly without applying A's verdict to B!
+        var resetBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResetRoute = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int resetRouteCount = 0;
+        host.RunGoals.Clear();
+        host.State = VoiceRouterState.Idle;
+        host.TurnEpoch = 50;
+        host.SpeakerAdmissionActive = true;
+        host.SpeakerHints["u-upg"] = LiveSpeakerHint.Unknown;
+
+        using var resetCoord = new SingleTrackVoiceCoordinator(
+            host,
+            async (inp, _, ct) =>
+            {
+                int idx = Interlocked.Increment(ref resetRouteCount);
+                if (idx == 1)
+                {
+                    resetBlocked.TrySetResult();
+                    await releaseResetRoute.Task.WaitAsync(ct).ConfigureAwait(false);
+                    return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 1.0);
+                }
+                if (inp.Text.Contains("UPGRADE_BYSTANDER_SECRET", StringComparison.Ordinal))
+                {
+                    // Simulate CAM++ upgrading speaker from Unknown -> Other WHILE router await is running!
+                    host.SpeakerHints["u-upg"] = LiveSpeakerHint.Other;
+                }
+                return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 1.0);
+            },
+            telemetry: telemetry,
+            clock: () => now);
+
+        resetCoord.IngestFinal("阻塞中的旧句", "u-blocked");
+        await resetBlocked.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        resetCoord.Reset(); // Must NOT permanently wedge _drainInFlight!
+        releaseResetRoute.TrySetResult();
+
+        resetCoord.IngestFinal("重置后的新句", "u-after-reset");
+        await resetCoord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+
+        resetCoord.IngestFinal("UPGRADE_BYSTANDER_SECRET", "u-upg");
+        await resetCoord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool leakedUpgradedBystander = telemetry.Events.Any(e =>
+            e.Properties is not null &&
+            e.Properties.Values.Any(v => v is string s && s.Contains("UPGRADE_BYSTANDER_SECRET", StringComparison.Ordinal)));
+
+        check(host.RunGoals.Contains("重置后的新句") && !leakedUpgradedBystander,
+            $"v1.78 R1: Coordinator Reset() during blocked await unblocks fresh drains (runs=[{string.Join(",", host.RunGoals)}]) and post-await Unknown->Other upgrade strips text_preview");
     }
 
     private static float[] MakeUnitVector(int hotIndex)

@@ -60,16 +60,36 @@ public sealed partial class AgentSession
         get => (SpeakerAdmissionRuntimeMode)Volatile.Read(ref _speakerAdmissionModeRaw);
         set
         {
-            int next = (int)value;
-            int prev = Interlocked.Exchange(ref _speakerAdmissionModeRaw, next);
-            if (prev == next)
+            CancellationTokenSource? prevCts = null;
+            bool changed = false;
+            lock (_voiceAdmissionGate)
+            {
+                int next = (int)value;
+                if (_speakerAdmissionModeRaw != next)
+                {
+                    Volatile.Write(ref _speakerAdmissionModeRaw, next);
+                    _voiceAdmissionEpoch++;
+                    prevCts = _admissionEpochCts;
+                    _admissionEpochCts = new CancellationTokenSource();
+                    _recentAmbientBuffer.Clear();
+                    _routerRecentAmbientBuffer.Clear();
+                    _pendingVoiceAdmissionByUid.Clear();
+                    _pendingVoiceAdmissionUidOrder.Clear();
+                    _claimedVoiceAdmissionUids.Clear();
+                    _claimedVoiceAdmissionUidOrder.Clear();
+                    _pendingAnonymousVoiceAdmission = null;
+                    changed = true;
+                }
+            }
+            if (!changed)
                 return;
 
-            // Mode switch atomically advances voice admission epoch, clears volatile ambient buffers,
-            // cancels in-flight admission/sliding-window evaluations outside locks, and syncs prompt options!
-            _ = AdvanceVoiceAdmissionEpoch(out CancellationTokenSource prevCts);
-            try { prevCts.Cancel(); } catch { }
-            try { prevCts.Dispose(); } catch { }
+            // Cancel previous epoch CTS and toggle tap sliding window strictly OUTSIDE _voiceAdmissionGate!
+            if (prevCts is not null)
+            {
+                try { prevCts.Cancel(); } catch { }
+                try { prevCts.Dispose(); } catch { }
+            }
             _speakerAudioTap.SetLiveSlidingWindowEnabled(value == SpeakerAdmissionRuntimeMode.Active);
             _model.SyncSystemPromptOptions(_replyActionOrder, value == SpeakerAdmissionRuntimeMode.Active);
         }
@@ -204,6 +224,7 @@ public sealed partial class AgentSession
                 prevEpochCts = _admissionEpochCts;
                 _admissionEpochCts = new CancellationTokenSource();
                 _recentAmbientBuffer.Clear();
+                _routerRecentAmbientBuffer.Clear();
                 _pendingVoiceAdmissionByUid.Clear();
                 _pendingVoiceAdmissionUidOrder.Clear();
                 _claimedVoiceAdmissionUids.Clear();
@@ -450,9 +471,10 @@ public sealed partial class AgentSession
         RecordVoiceSpeakerShadowTelemetry(match, effectiveVoicedMs, interactionMode, admissionMode, decision, utteranceId);
 
         // Active mode: wake-confirmed silent Owner auto-enrollment fenced by audio-onset profileGeneration,
-        // revocable _voiceAdmissionEpoch, single-route completeness, and non-paused clear state.
+        // revocable _voiceAdmissionEpoch, Active mode re-verification, single-route completeness, and non-paused clear state.
         if (!admissionEpochInvalidated &&
             decision.ShouldExecute &&
+            IsActiveSpeakerAdmissionEnabled &&
             Volatile.Read(ref _enrollmentPausedForClear) == 0 &&
             tapEvaluation is { IsCrossRouteOrIncomplete: false, Analysis: { } analysis })
         {
@@ -467,6 +489,7 @@ public sealed partial class AgentSession
                 _ = Task.Run(() =>
                 {
                     if (Volatile.Read(ref _enrollmentPausedForClear) != 0 ||
+                        !IsActiveSpeakerAdmissionEnabled ||
                         Volatile.Read(ref _voiceAdmissionEpoch) != capturedAdmissionEpoch)
                     {
                         return;
@@ -484,6 +507,7 @@ public sealed partial class AgentSession
         // Opt-in selective Dual-Rail cloud diarization — strictly non-blocking, epoch-fenced, and immediately
         // revoked if ClearSpeakerProfiles / StopVoice / Mute / ModeSwitch runs before Task.Run starts!
         if (!admissionEpochInvalidated &&
+            IsActiveSpeakerAdmissionEnabled &&
             _dualRailClient.Configuration.Enabled &&
             !epochToken.IsCancellationRequested &&
             _speakerAudioTap.ConsumeRetainedPcm(utteranceId) is { Length: > 0 } pcmData)
@@ -503,6 +527,7 @@ public sealed partial class AgentSession
                 _ = Task.Run(async () =>
                 {
                     if (epochToken.IsCancellationRequested ||
+                        !IsActiveSpeakerAdmissionEnabled ||
                         Volatile.Read(ref _voiceAdmissionEpoch) != capturedAdmissionEpoch)
                     {
                         return;
@@ -652,13 +677,17 @@ public sealed partial class AgentSession
         long expectedEpoch = ctx.AdmissionEpoch;
         Func<string?>? ephemeralProvider = () =>
         {
-            if (!IsActiveSpeakerAdmissionEnabled)
+            if (!IsActiveSpeakerAdmissionEnabled || Volatile.Read(ref _enrollmentPausedForClear) != 0)
                 return null;
             double liveNow = _monotonicNowProvider();
             lock (_voiceAdmissionGate)
             {
-                if (_voiceAdmissionEpoch != expectedEpoch || !IsActiveSpeakerAdmissionEnabled)
+                if (_voiceAdmissionEpoch != expectedEpoch ||
+                    !IsActiveSpeakerAdmissionEnabled ||
+                    Volatile.Read(ref _enrollmentPausedForClear) != 0)
+                {
                     return null;
+                }
                 string? routerBlock = _routerRecentAmbientBuffer.FormatTier2Block(liveNow);
                 if (routerBlock is not null)
                     return routerBlock;

@@ -3208,6 +3208,7 @@ public sealed partial class AgentSession : IDisposable
                 var (reviewSummary, observedRevision) = stepPermit.ObserveReviewForStep();
 
                 ModelTurnRequest request;
+                IReadOnlyList<(long Epoch, int ReceiptCount)> pendingDeliveredHistoricalEpochs = [];
                 string stepBaseUserText;
                 if (promotedStep is null && pendingRolledBackRetry is { } replayStep)
                 {
@@ -3290,15 +3291,18 @@ public sealed partial class AgentSession : IDisposable
                             : (deliveredSteeringAdmissionHeader, deliveredSteeringAmbientProvider);
                     // Unified Tier-2 4-state [EffectLedger] block across continuation, post-stop lazy sync,
                     // physical-yield handoff, and voice-steering turns (rendered once per turn, never duplicated!).
+                    // Capture exact delivered epoch snapshots and clear ONLY AFTER StreamTurnAsync succeeds!
                     bool needsLedgerForHandoffOrSteer = deliveredSteeringItems.Count > 0 || handoff is not null;
-                    string? stepEffectLedgerBlock =
-                        (isContinuation || step > 0 || needsLedgerForHandoffOrSteer || _lateReceiptRouter.TrackedCount > 0)
-                            ? _lateReceiptRouter.RenderTier2Block(currentTurn.EffectLedger, LateReceiptTarget.ActiveEffectLedger)
-                            : null;
+                    string? stepEffectLedgerBlock = null;
+                    IReadOnlyList<(long Epoch, int ReceiptCount)> stepDeliveredHistoricalEpochs = [];
+                    if (isContinuation || step > 0 || needsLedgerForHandoffOrSteer || _lateReceiptRouter.TrackedCount > 0)
+                    {
+                        (stepEffectLedgerBlock, stepDeliveredHistoricalEpochs) =
+                            _lateReceiptRouter.RenderTier2BlockWithSnapshot(currentTurn.EffectLedger, LateReceiptTarget.ActiveEffectLedger);
+                    }
                     if (stepEffectLedgerBlock is null && needsLedgerForHandoffOrSteer)
                         stepEffectLedgerBlock = currentTurn.EffectLedger.BuildSummary();
-                    if (step == 0 && !isContinuation && !needsLedgerForHandoffOrSteer && stepEffectLedgerBlock is not null)
-                        _lateReceiptRouter.ClearTarget(LateReceiptTarget.ActiveEffectLedger);
+                    pendingDeliveredHistoricalEpochs = stepDeliveredHistoricalEpochs;
                     string turnHeader = _wire.BuildTurnHeader(
                         _clock(),
                         _sessionClock.Elapsed.TotalSeconds,
@@ -4109,6 +4113,13 @@ public sealed partial class AgentSession : IDisposable
                             HandleIncomingModelDelta,
                             stepGeneration,
                             stepCt).ConfigureAwait(false);
+                        // P1 #6: Clear ONLY the exact historical receipt epochs that were actually delivered on
+                        // a real completed outbound model call (preserving any newer late receipts added mid-flight!).
+                        if (pendingDeliveredHistoricalEpochs.Count > 0)
+                        {
+                            _lateReceiptRouter.ClearDeliveredEpochs(pendingDeliveredHistoricalEpochs, LateReceiptTarget.ActiveEffectLedger);
+                            pendingDeliveredHistoricalEpochs = [];
+                        }
                     }
                 }
                 catch (Exception ex) when ((ex is OperationCanceledException or AssistantException) && !IsPromotedStepScreenAccessValid())

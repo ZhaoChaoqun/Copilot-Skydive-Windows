@@ -1783,8 +1783,10 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
                 }
 
                 // Event-driven opt-in sliding-window CAM++ (zero polling timers, zero-copy fast path when no prototypes).
-                // Guard against queued pre-Stop PCM arriving after synchronous MarkSpeechStopped via _stoppedUtteranceIds.
+                // Re-check LiveSlidingWindowEnabled atomically INSIDE _stateLock so concurrent SetLiveSlidingWindowEnabled(false)
+                // can NEVER race with worker dispatch!
                 if (hasAnyPrototypes &&
+                    LiveSlidingWindowEnabled &&
                     !_activeUtteranceCrossRouteOrIncomplete &&
                     !_liveEvalInFlight &&
                     !string.IsNullOrEmpty(_activeUtteranceId) &&
@@ -1913,6 +1915,7 @@ public sealed class VoiceSpeakerAudioTap : IDisposable
                     if (ReferenceEquals(_liveEvalCts, evalCts))
                         _liveEvalCts = null;
                     if (completedSuccessfully &&
+                        LiveSlidingWindowEnabled &&
                         _sessionGeneration == sessionGen &&
                         !_disposed &&
                         !_activeUtteranceCrossRouteOrIncomplete &&
